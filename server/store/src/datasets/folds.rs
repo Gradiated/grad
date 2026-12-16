@@ -625,6 +625,24 @@ impl Store {
         })))
     }
 
+    /// Whether the oldest queued fold is older than the oldest queued import,
+    /// so a worker that runs both takes the older first.
+    pub async fn fold_first(&self) -> Result<bool> {
+        Ok(self
+            .client()
+            .await?
+            .query_one(
+                "WITH f AS (SELECT min(created_at) AS t FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
+                   AND status='queued' AND waiting_on IS NULL),
+                 i AS (SELECT min(created_at) AS t FROM grad_jobs WHERE kind='import' AND status='queued'
+                   AND waiting_on IS NULL)
+                 SELECT coalesce(f.t<i.t, f.t IS NOT NULL) FROM f,i",
+                &[],
+            )
+            .await?
+            .try_get(0)?)
+    }
+
     /// Extends the lease of a fold the worker still holds.
     pub async fn fold_heartbeat(&self, id: &str, req: &Value) -> Result<Value> {
         let row = self
@@ -922,13 +940,17 @@ async fn commit_fold(
     // The dataset's row first, as inline writers lock it: a version at or
     // below the published ready version may already be pinned by a reader in
     // its inline order, so a fold of it only records a checkpoint.
-    let published: i32 = tx
-        .query_one(
+    let Some(dataset) = tx
+        .query_opt(
             "SELECT ready_version FROM grad_datasets WHERE id=$1 FOR UPDATE",
             &[&input.dataset_id],
         )
         .await?
-        .try_get(0)?;
+    else {
+        // Deleted while it ran: nothing to commit to.
+        return Ok(false);
+    };
+    let published: i32 = dataset.try_get(0)?;
     let Some(target) = tx
         .query_opt(
             "SELECT state='pending',base_fold IS NULL AND delta_fold IS NULL FROM grad_dataset_versions

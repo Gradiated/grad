@@ -2664,6 +2664,58 @@ async fn local_folds_sign_a_bounded_number_of_inputs_and_need_their_uploads() {
 }
 
 #[tokio::test]
+async fn folds_take_turns_with_imports_and_survive_a_deleted_dataset() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "gone", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    s.append_records("a", "gone", &[json!({"id":"one","prompt":"a"})], None)
+        .await
+        .unwrap();
+    let mut client = s.client().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
+             UPDATE grad_datasets SET ready_version=0 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    assert!(!s.fold_first().await.unwrap(), "nothing queued");
+    assert!(request_fold(s, &mut client, &id).await);
+    assert!(s.fold_first().await.unwrap(), "no import is queued");
+    let payload = json!({"dataset":"gone","dataset_id":id,"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    s.queue_import("a", &payload, None).await.unwrap();
+    assert!(s.fold_first().await.unwrap(), "the fold is older");
+    client
+        .execute(
+            "UPDATE grad_jobs SET created_at=now()-interval '1 hour' WHERE kind='import'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(!s.fold_first().await.unwrap(), "the import is older");
+    // A dataset deleted while its fold runs: the completion closes as a no-op.
+    let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    client
+        .execute("DELETE FROM grad_datasets WHERE id=$1", &[&id])
+        .await
+        .unwrap();
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"rewritten":[],"rows":1,"records":1,"files":[]}});
+    let job = claim["id"].as_str().unwrap();
+    assert_eq!(
+        s.fold_complete(job, &done).await.unwrap()["status"],
+        "completed"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     let Some(db) = Database::new().await else {
         return;
