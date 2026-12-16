@@ -2406,6 +2406,49 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     db.cleanup().await;
 }
 
+#[tokio::test]
+async fn bounded_auth_query_releases_only_slot() {
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let store = Store::connect_auth_lazy(&url, 1).unwrap();
+    let probe = || store.auth_query_opt("SELECT 1", &[]);
+    let setting = store
+        .auth_query_opt("SHOW statement_timeout", &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(setting.get::<_, &str>(0), "2500ms");
+    // Disable the backend deadline on this connection to exercise the
+    // independent client-side transport timeout on the first attempt.
+    store
+        .client()
+        .await
+        .unwrap()
+        .batch_execute("SET statement_timeout = 0")
+        .await
+        .unwrap();
+    for cancel in [false, true] {
+        let stalled = store.auth_query_opt("SELECT pg_sleep(30)", &[]);
+        if cancel {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(100), stalled)
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(matches!(stalled.await, Err(StoreError::Unavailable)));
+        }
+        assert_eq!(store.pool.status().size, 0);
+        let row = tokio::time::timeout(std::time::Duration::from_secs(2), probe())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 1);
+    }
+}
+
 #[test]
 fn bounded_pool_size() {
     let url = "postgres://localhost/unused";
@@ -2418,7 +2461,7 @@ fn bounded_pool_size() {
         10
     );
     assert_eq!(
-        crate::Store::connect_lazy_with_pool_size(url, 1)
+        crate::Store::connect_auth_lazy(url, 1)
             .unwrap()
             .pool
             .status()
@@ -2426,7 +2469,7 @@ fn bounded_pool_size() {
         1
     );
     for size in [0, 11] {
-        assert!(crate::Store::connect_lazy_with_pool_size(url, size).is_err());
+        assert!(crate::Store::connect_auth_lazy(url, size).is_err());
     }
 }
 

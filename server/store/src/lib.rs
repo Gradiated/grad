@@ -121,14 +121,19 @@ pub struct WorkspaceKey {
 
 impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
-        Self::connect_lazy_with_pool_size(url, 10)
+        Self::from_pool(connection::pool(url, 10, None)?)
     }
 
-    pub fn connect_lazy_with_pool_size(url: &str, max_size: usize) -> Result<Self, StoreError> {
+    /// Dedicated Cloud lookup pool. Never use this for jobs or transfers.
+    pub fn connect_auth_lazy(url: &str, max_size: usize) -> Result<Self, StoreError> {
         if !(1..=10).contains(&max_size) {
             return Err(StoreError::Configuration);
         }
-        let pool = connection::pool(url, max_size)?;
+        // Bound backend work even if the request or the socket disappears.
+        Self::from_pool(connection::pool(url, max_size, Some(2500))?)
+    }
+
+    fn from_pool(pool: Pool) -> Result<Self, StoreError> {
         // Leave capacity for health checks and ordinary requests even when
         // all transfer queries are waiting on stalled database connections.
         let slots = pool.status().max_size.saturating_sub(2).max(1);
@@ -163,6 +168,37 @@ impl Store {
 
     pub async fn client(&self) -> Result<Client, StoreError> {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
+    }
+
+    /// Bound a Cloud auth lookup after checkout. Dropping a query future
+    /// alone leaves the driver executing it on the pooled connection.
+    pub async fn auth_query_opt(
+        &self,
+        sql: &str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<Option<tokio_postgres::Row>, StoreError> {
+        struct Lookup(Option<Client>);
+        impl Drop for Lookup {
+            fn drop(&mut self) {
+                // Timeout or caller cancellation: detach the connection and
+                // abort its driver instead of returning a busy socket.
+                if let Some(client) = self.0.take() {
+                    drop(Client::take(client));
+                }
+            }
+        }
+
+        let mut lookup = Lookup(Some(self.client().await?));
+        let client = lookup.0.as_ref().expect("checked out auth client");
+        let row = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.query_opt(sql, params),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|_| StoreError::Unavailable)?;
+        drop(lookup.0.take());
+        Ok(row)
     }
 
     /// Readiness follows durable storage. A Valkey outage degrades live
