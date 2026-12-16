@@ -326,19 +326,31 @@ pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
     local_read_url(state, key, 900).await
 }
 
-/// Check once per input list, not once per object.
-pub(crate) async fn prepare_fold_links(state: &AppState) -> Result<()> {
-    if matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
-        state.uploads.signers.prepare_fold(&state.store).await?;
-    }
-    Ok(())
+pub(crate) struct FoldLinks(Option<transfer::FoldSigner>);
+
+pub(crate) async fn prepare_fold_links(state: &AppState) -> Result<FoldLinks> {
+    let signer = if matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
+        Some(state.uploads.signers.prepare_fold(&state.store).await?)
+    } else {
+        None
+    };
+    Ok(FoldLinks(signer))
 }
 
-pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
-    if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
-        return Ok(url);
+impl FoldLinks {
+    pub(crate) async fn url(&self, state: &AppState, key: &str, seconds: u64) -> Result<String> {
+        if let Some(signer) = &self.0 {
+            let token = signer.token(key, seconds)?;
+            let origin = state.public_url.as_deref().unwrap_or_default();
+            return Ok(format!("{origin}/objects/{token}"));
+        }
+        state
+            .store
+            .objects()?
+            .signed_get_for(key, seconds)
+            .await?
+            .ok_or_else(Problem::internal)
     }
-    local_read_url(state, key, seconds).await
 }
 
 async fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
@@ -455,9 +467,7 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
         let folds = futures_util::future::join_all((0..8).map(|_| signers.prepare_fold(store)));
         let upload = signers.sign(store, "PUT", &key, 900);
         let (results, issued) = tokio::join!(biased; folds, upload);
-        for result in results {
-            result.unwrap();
-        }
+        assert!(results.iter().all(Result::is_err));
         issued.unwrap();
         signers.sign(store, "GET", &key, ttl).await.unwrap().0
     };
@@ -465,8 +475,8 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
     let during = result.expect("overlapping folds must share the failed lookup");
     lock.commit().await.unwrap();
     // A separate fold must detect the deletion inside the ordinary retry window.
-    signers.prepare_fold(store).await.unwrap();
-    let after = signers.sign(store, "GET", &key, ttl).await.unwrap().0;
+    let prepared = signers.prepare_fold(store).await.unwrap();
+    let after = prepared.token(key, ttl).unwrap();
     assert_eq!(
         signers.open::<String>(store, "GET", &after).await.unwrap(),
         key
