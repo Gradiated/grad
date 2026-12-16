@@ -547,7 +547,12 @@ async fn source_records(
     }
     let rows = s
         .store
-        .source_records(&ws, &id, replay.unwrap_or(version))
+        .source_records(
+            &ws,
+            &id,
+            replay.unwrap_or(version),
+            replay.is_none().then_some(&ids),
+        )
         .await
         .map_err(|e| match e {
             StoreError::Conflict => Problem::new(

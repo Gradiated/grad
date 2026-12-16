@@ -221,6 +221,8 @@ impl Store {
                      AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
                        AND f.status='completed' AND f.payload->>'dataset_id'=d.id AND (f.payload#>>'{result,version}')::int>=p.version) ORDER BY p.id LIMIT 1",
                 &[&id]).await? {
+                // Give other workers a turn even during slow storage I/O.
+                tx.execute("UPDATE grad_jobs SET payload=payload||jsonb_build_object('retry_at',now()+interval '30 seconds') WHERE id=$1",&[&id]).await?;
                 // Convert one historical part per poll. Release the queue lock
                 // and connection before doing any storage I/O.
                 tx.commit().await?;
@@ -236,6 +238,10 @@ impl Store {
                 if let Ok((key,bytes,rows))=converted {
                     tx.execute("UPDATE grad_dataset_parts SET key=$2,bytes=$3,rows=$4,format='parquet'
                         WHERE id=$1 AND format='jsonl' AND key=$5", &[&part,&key,&bytes,&rows,&old]).await?;
+                    tx.execute("UPDATE grad_jobs SET payload=(payload-'conversion_retries'-'retry_at')||
+                       CASE WHEN EXISTS(SELECT FROM grad_dataset_parts WHERE dataset_id=$2 AND version IS NOT NULL AND format='jsonl' AND key IS NOT NULL)
+                         THEN jsonb_build_object('retry_at',now()+interval '1 second') ELSE '{}'::jsonb END
+                       WHERE id=$1 AND attempt=$3", &[&id,&text(&payload,"dataset_id")?,&row.try_get::<_,i32>(5)?]).await?;
                     tx.commit().await?;
                     return Ok(None);
                 }
@@ -273,7 +279,7 @@ impl Store {
                  FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0)),
                  greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
                      WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
-                     <=now()-interval '15 minutes' AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
+                     <=now()-interval '15 minutes' AND NOT (j.payload ? 'continuation') AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
                      AND f.payload->>'dataset_id'=d.id AND (f.status='queued'
                      OR (f.status='running' AND f.lease_expires_at>now())))
                  FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
@@ -355,7 +361,7 @@ impl Store {
             .query_opt(
                 "SELECT 1 FROM grad_dataset_parts WHERE job_id=$1
             AND attempt=$2 AND batch=$3 AND key=$4 AND sha256=$5 AND rows=$6 AND count=$7
-            AND resets=$8 AND updates=$9 AND score_names=$10 AND version IS NULL",
+            AND resets=$8 AND updates=$9 AND score_names=$10 AND version IS NULL AND import_validated",
                 &[
                     &id,
                     &attempt,
@@ -381,9 +387,13 @@ impl Store {
         let tx = client.transaction().await?;
         let job = lock(&tx, id, req).await?;
         let data: Value = job.try_get("payload")?;
-        let n=tx.execute("INSERT INTO grad_dataset_parts (dataset_id,job_id,attempt,batch,key,count,resets,sha256,bytes,format,rows,updates,score_names,min_ts,max_ts,created_at,source_id)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,$11,$12,$13::text::timestamptz,$14::text::timestamptz,now(),$15)
-            ON CONFLICT(job_id,attempt,batch) DO NOTHING",
+        let n=tx.execute("INSERT INTO grad_dataset_parts (dataset_id,job_id,attempt,batch,key,count,resets,sha256,bytes,format,rows,updates,score_names,min_ts,max_ts,created_at,source_id,import_validated)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,$11,$12,$13::text::timestamptz,$14::text::timestamptz,now(),$15,true)
+            ON CONFLICT(job_id,attempt,batch) DO UPDATE SET import_validated=true
+            WHERE NOT grad_dataset_parts.import_validated AND grad_dataset_parts.version IS NULL
+              AND grad_dataset_parts.key=excluded.key AND grad_dataset_parts.rows=excluded.rows
+              AND grad_dataset_parts.sha256=excluded.sha256 AND grad_dataset_parts.count=excluded.count
+              AND grad_dataset_parts.resets=excluded.resets AND grad_dataset_parts.updates=excluded.updates",
             &[&text(&data,"dataset_id")?,&id,&attempt,&integer(req,"seq")?,&key,&count,&req["resets"].as_bool().unwrap_or(false),
             &digest(req,"sha256")?,&size,&rows,&updates,&scores,&req["min_ts"].as_str(),&req["max_ts"].as_str(),&data["source"]["source_id"].as_str()]).await?;
         tx.commit().await?;
@@ -446,7 +456,16 @@ impl Store {
                         return Err(StoreError::SourceDatasetChanged);
                     }
                 }
-                let parts=tx.query("SELECT batch,bytes,resets,count,score_names,rows FROM grad_dataset_parts WHERE job_id=$1 AND attempt=$2 AND version IS NULL ORDER BY batch LIMIT 10001",&[&id,&attempt]).await?;
+                let parts=tx.query("SELECT batch,bytes,resets,count,score_names,rows,import_validated FROM grad_dataset_parts WHERE job_id=$1 AND attempt=$2 AND version IS NULL ORDER BY batch LIMIT 10001",&[&id,&attempt]).await?;
+                if parts.iter().any(|r| !r.get::<_, bool>(6)) {
+                    status = if attempt < job.try_get::<_, i32>("max_attempts")? {
+                        "queued"
+                    } else {
+                        "failed"
+                    };
+                    error=Some("An older server staged unvalidated parts. Retry the import to restage them.");
+                    break 'dataset;
+                }
                 let (mut bytes, mut rows) = (0i64, 0i64);
                 for part in &parts {
                     bytes = bytes.saturating_add(part.try_get(1)?);

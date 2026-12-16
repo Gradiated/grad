@@ -222,9 +222,27 @@ impl Objects {
                         .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
                         .ok_or(StoreError::InvalidRecord)?;
                     for value in values.iter().flatten() {
+                        if name == "payload" && !value.trim_start().starts_with('{') {
+                            return Err(StoreError::InvalidRecord);
+                        }
                         serde_json::from_str::<serde::de::IgnoredAny>(value)
                             .map_err(|_| StoreError::InvalidRecord)?;
                     }
+                }
+                let metadata = batch
+                    .column_by_name("metadata")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::MapArray>())
+                    .ok_or(StoreError::InvalidRecord)?;
+                let values = metadata
+                    .values()
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringArray>()
+                    .ok_or(StoreError::InvalidRecord)?;
+                for value in values.iter() {
+                    serde_json::from_str::<serde::de::IgnoredAny>(
+                        value.ok_or(StoreError::InvalidRecord)?,
+                    )
+                    .map_err(|_| StoreError::InvalidRecord)?;
                 }
                 seen += batch.num_rows() as i64;
             }

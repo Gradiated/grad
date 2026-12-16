@@ -57,9 +57,56 @@ fn decode_rows(
     budget: &mut Option<usize>,
 ) -> Result<Vec<Value>> {
     let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).map_err(bad)?;
+    decode_file(&file, arrival_order, budget, None)
+}
+
+pub(crate) fn bucket_for_id(id: &str, bits: u64) -> u64 {
+    if bits == 0 {
+        return 0;
+    }
+    let hash = Md5::digest(id.as_bytes());
+    u64::from_be_bytes(hash[..8].try_into().expect("MD5 prefix")) >> (64 - bits)
+}
+
+pub(crate) async fn matching_records(
+    objects: &crate::Objects,
+    key: &str,
+    ids: &std::collections::BTreeSet<&str>,
+    remaining: usize,
+) -> Result<(Vec<Value>, usize)> {
+    use futures_util::TryStreamExt;
+    use tokio::io::AsyncWriteExt;
+    let stream = objects.stream(key).await?;
+    tokio::pin!(stream);
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+    while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    let file = file.into_std().await;
+    let wanted = ids.iter().map(|id| id.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let file = SerializedFileReader::new(file).map_err(bad)?;
+        let mut budget = Some(remaining);
+        let rows = decode_file(&file, false, &mut budget, Some(&wanted))?;
+        Ok((rows, budget.unwrap_or_default()))
+    })
+    .await
+    .map_err(bad)?
+}
+
+fn decode_file(
+    file: &dyn FileReader,
+    arrival_order: bool,
+    budget: &mut Option<usize>,
+    wanted: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     for row in file.get_row_iter(None).map_err(bad)? {
         let row = row.map_err(bad)?.to_json_value();
+        if wanted.is_some_and(|ids| !row["id"].as_str().is_some_and(|id| ids.contains(id))) {
+            continue;
+        }
         // Dictionary-encoded payloads can expand far beyond the file size.
         // Charge every occurrence before retaining its parsed JSON tree.
         if let Some(left) = budget {

@@ -26,6 +26,7 @@ pub(crate) fn start_recovery(store: Store) -> tokio_util::task::AbortOnDropHandl
             if let Err(e) = store.recover_pending_datasets().await {
                 eprintln!("Could not finish pending dataset folds ({e}). Retrying in 30 seconds.");
             }
+            crate::evals::recover_scores(&store).await;
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     }))

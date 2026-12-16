@@ -1265,6 +1265,17 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
         Err(StoreError::InvalidRecord)
     ));
     assert_eq!(s.import_part(id, &part).await.unwrap()["staged"], true);
+    s.client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_dataset_parts SET import_validated=false WHERE job_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    // An acknowledgement from an older server must be revalidated once.
+    assert_eq!(s.import_part(id, &part).await.unwrap()["staged"], true);
     assert_eq!(s.import_part(id, &part).await.unwrap()["staged"], false);
     assert_eq!(
         s.dataset("a", "remote").await.unwrap().unwrap()["record_count"],
@@ -1409,6 +1420,112 @@ async fn stale_source_attempt_cannot_publish_staged_rows_or_advance_checkpoint()
         s.import_complete(id, &req).await,
         Err(StoreError::SourceRemoved)
     ));
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn expanded_delta_compacts_before_leasing_the_next_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut client = s.client().await.unwrap();
+    client.batch_execute("INSERT INTO grad_datasets(id,workspace_id,name,version,ready_version,record_count,created_at,updated_at)
+        VALUES('ds_a','a','wide',2,1,1,now(),now());
+        INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
+        VALUES('delta','ds_a','delta',1,0,1,1,57599999999,now());
+        INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
+        VALUES('delta',0,0,'delta.parquet',1,1,57599999999);
+        INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at,delta_fold)
+        VALUES('ds_a',1,'ready',1,now(),now(),'delta');
+        INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES('ds_a',2,now());
+        INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,format,created_at)
+        VALUES('ds_a',2,'later.parquet',1,1,100,'parquet',now())").await.unwrap();
+    assert!(request_fold(s, &mut client, "ds_a").await);
+    let req = json!({"worker_id":"folder","worker_key":"k","lease_seconds":60});
+    let claim = s.claim_fold(&req).await.unwrap().unwrap();
+    let spec = &claim["dataset_job"];
+    assert_eq!(spec["version"], 1);
+    assert_eq!(spec["mode"], "major");
+    assert_eq!(spec["parts"], json!([]));
+    let id = claim["id"].as_str().unwrap();
+    let bytes = segments::encode(&[json!({"id":"one","prompt":"before"})], false).unwrap();
+    let sha = blobs::hash(&bytes);
+    s.objects()
+        .unwrap()
+        .put(&crate::queue::job_blob("a", id, 1, &sha), bytes)
+        .await
+        .unwrap();
+    let done = json!({"worker_id":"folder","worker_key":"k","attempt":1,"status":"completed",
+        "fold":{"kind":"base","bucket_bits":0,"rewritten":[0],"rows":1,"records":1,
+        "files":[{"upload_id":sha,"bucket":0,"ordinal":0,"rows":1,"records":1}]}});
+    assert_eq!(
+        s.fold_complete(id, &done).await.unwrap()["status"],
+        "completed"
+    );
+    let next = s.claim_fold(&req).await.unwrap().unwrap();
+    assert_eq!(next["dataset_job"]["version"], 2);
+    assert_eq!(next["dataset_job"]["delta"], json!([]));
+    assert_eq!(
+        s.folded_plan("a", "ds_a", 1).await.unwrap().unwrap()["deltas"][0]["key"],
+        "delta.parquet"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn provider_queries_only_retain_requested_records() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let (source, _) = s
+        .add_source(
+            "a",
+            "traces",
+            &json!({"provider":{"kind":"gradiated","filters":{}}}),
+            None,
+        )
+        .await
+        .unwrap();
+    let rows = vec![
+        json!({"id":"first","prompt":"one"}),
+        json!({"id":"second","prompt":"two"}),
+    ];
+    s.push_records("a", "traces", &rows, json!({}), None)
+        .await
+        .unwrap();
+    let client = s.client().await.unwrap();
+    client.batch_execute("UPDATE grad_datasets SET ready_version=0; UPDATE grad_dataset_versions SET state='pending',ready_at=NULL").await.unwrap();
+    s.recover_pending_datasets().await.unwrap();
+    fold_as_worker(s, &rows, 2).await;
+    client
+        .batch_execute("UPDATE grad_dataset_parts SET key='never-read'")
+        .await
+        .unwrap();
+    s.sync_source("a", source["id"].as_str().unwrap(), json!({}))
+        .await
+        .unwrap();
+    let claim = s
+        .claim_import(&json!({"worker_key":"k","worker_id":"w"}))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = claim["id"].as_str().unwrap();
+    assert!(s
+        .source_records("a", id, 1, Some(&Default::default()))
+        .await
+        .unwrap()
+        .is_empty());
+    let keys = ["second"].into_iter().collect();
+    assert_eq!(
+        s.source_records("a", id, 1, Some(&keys)).await.unwrap(),
+        vec![rows[1].clone()]
+    );
+    drop(client);
     db.cleanup().await;
 }
 
@@ -2562,6 +2679,38 @@ async fn queued_eval(s: &Store) {
          INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at,waiting_on)
             VALUES ('dependent','a','train','queued',2,now(),now(),'eval');"
     ).await.unwrap();
+}
+
+#[tokio::test]
+async fn final_scores_survive_a_crash_before_aggregation() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    queued_eval(s).await;
+    let client = s.client().await.unwrap();
+    client
+        .batch_execute("UPDATE grad_jobs SET status='awaiting_scores' WHERE id='eval'")
+        .await
+        .unwrap();
+    assert_eq!(
+        s.set_eval_scores("a", "eval", &json!([])).await.unwrap(),
+        (0, 0)
+    );
+    assert!(s.due_score_finalizations().await.unwrap().is_empty());
+    client
+        .batch_execute(
+            "UPDATE grad_jobs SET updated_at=now()-interval '31 seconds' WHERE id='eval'",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        s.due_score_finalizations().await.unwrap(),
+        vec![("a".to_owned(), "eval".to_owned())]
+    );
+    assert!(s.due_score_finalizations().await.unwrap().is_empty());
+    drop(client);
+    db.cleanup().await;
 }
 
 async fn claim_eval_attempt(s: &Store, attempt: i32) -> evals::Lease {

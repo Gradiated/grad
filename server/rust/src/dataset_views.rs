@@ -81,7 +81,7 @@ pub(super) async fn export(
     let ws = user.require("datasets:read")?;
     let ds = s
         .store
-        .dataset_records(ws, &name, body.version)
+        .preview_records(ws, &name, body.version)
         .await?
         .ok_or_else(|| missing(&name))?;
     let format = body.format.as_deref().unwrap_or("jsonl");
@@ -134,7 +134,7 @@ pub(super) async fn render(
     opts.insert("kind".into(), json!("sft"));
     let ds = s
         .store
-        .dataset_records(ws, &name, None)
+        .preview_records(ws, &name, None)
         .await?
         .ok_or_else(|| missing(&name))?;
     let mut examples = Vec::new();
@@ -263,7 +263,7 @@ pub(super) async fn filter(
         .collect::<Result<Vec<_>>>()?;
     let mut ds = s
         .store
-        .dataset_records(ws, &name, input.version)
+        .preview_records(ws, &name, input.version)
         .await?
         .ok_or_else(|| missing(&name))?;
     if let Some(options) = body.as_object_mut() {

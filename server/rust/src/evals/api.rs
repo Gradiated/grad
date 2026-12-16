@@ -387,7 +387,7 @@ pub(super) async fn post_scores(
         .await?;
     let mut status = json!("awaiting_scores");
     if pending == 0 {
-        aggregate::finish(
+        if let Err(e) = aggregate::finish(
             &state.store,
             ws,
             &id,
@@ -396,7 +396,12 @@ pub(super) async fn post_scores(
                 status: "awaiting_scores",
             },
         )
-        .await?;
+        .await
+        {
+            if e.code() != "dataset_busy" {
+                return Err(e);
+            }
+        }
         status = load(&state.store, ws, &id).await?["status"].clone();
     }
     Ok(Json(

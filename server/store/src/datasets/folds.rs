@@ -143,6 +143,9 @@ fn fold_plan(input: &FoldInput, s: &FoldSettings) -> (&'static str, i32) {
         .as_ref()
         .map_or(0, |b| b.bucket_bits)
         .max(split_bits(base_rows + delta_rows));
+    if input.version == input.ready_version && input.delta.is_some() && input.parts.is_empty() {
+        return ("major", bits);
+    }
     match &input.base {
         None if delta_rows > s.base_min_rows => ("major", bits),
         None => ("minor", 0),
@@ -247,6 +250,15 @@ async fn chunk(
             })
         })
         .collect::<Result<_>>()?;
+    // A previous fold can expand a small input into a wider delta after
+    // admission. Compact it alone and resume the pending version afterwards.
+    if input.parts.iter().map(|p| p.bytes).sum::<i64>() > remaining {
+        if input.delta.is_none() || remaining < 0 {
+            return Err(StoreError::InvalidRecord);
+        }
+        input.parts.clear();
+        input.version = input.ready_version;
+    }
     Ok(())
 }
 
@@ -447,7 +459,7 @@ impl Store {
                    SELECT (payload#>>'{result,version}')::int,payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'
                    FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
                      AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL) c
-                 ORDER BY version DESC LIMIT 1",
+                 ORDER BY version DESC,delta_fold NULLS FIRST LIMIT 1",
                 &[&dataset],
             )
             .await?;
@@ -717,7 +729,7 @@ impl Store {
                          SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id'
                          AND (greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
                              WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
-                             > now()-interval '15 minutes' OR EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
+                             > now()-interval '15 minutes' OR j.payload ? 'continuation' OR EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
                      AND f.payload->>'dataset_id'=d.id AND (f.status='queued'
                      OR (f.status='running' AND f.lease_expires_at>now()))))
                          AND d.version>greatest(d.ready_version,
@@ -1166,7 +1178,12 @@ async fn commit_fold(
         )
         .await?
         .try_get(0)?;
-    if !target.try_get::<_, bool>(1)? || caught_up {
+    let compacting = input.version == input.ready_version
+        && input.parts.is_empty()
+        && input.delta.is_some()
+        && kind == "base"
+        && input.version <= published;
+    if !compacting && (!target.try_get::<_, bool>(1)? || caught_up) {
         return Ok(false);
     }
     let pending = target.try_get::<_, bool>(0)? && input.version > published;

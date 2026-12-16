@@ -22,6 +22,23 @@ use axum::{
 };
 use serde_json::Value;
 
+pub(crate) async fn recover_scores(store: &grad_store::Store) {
+    match store.due_score_finalizations().await {
+        Ok(jobs) => {
+            for (ws, id) in jobs {
+                let guard = grad_store::evals::Guard::Client {
+                    workspace: &ws,
+                    status: "awaiting_scores",
+                };
+                if let Err(e) = aggregate::finish(store, &ws, &id, &guard).await {
+                    eprintln!("Score finalization for {id} will retry ({})", e.code());
+                }
+            }
+        }
+        Err(e) => eprintln!("Could not check pending score finalizations ({e})"),
+    }
+}
+
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/evals", get(crate::runs::evals).post(api::create))

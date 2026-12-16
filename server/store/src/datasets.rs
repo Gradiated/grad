@@ -17,7 +17,7 @@ pub(crate) async fn pending_input_bytes(tx: &Transaction<'_>, id: &str) -> Resul
             SELECT (payload#>>'{result,version}')::int,payload#>>'{result,delta_fold}'
             FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
                 AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL
-        ) f ORDER BY version DESC LIMIT 1),
+        ) f ORDER BY version DESC,delta_fold NULLS FIRST LIMIT 1),
         parts AS (SELECT version,coalesce(batch,2147483647) AS batch,id,bytes,resets FROM grad_dataset_parts
             WHERE dataset_id=$1 AND version>coalesce((SELECT version FROM last_fold),0)),
         reset AS (SELECT version,batch,id FROM parts WHERE resets ORDER BY version DESC,batch DESC,id DESC LIMIT 1)
@@ -295,7 +295,27 @@ impl Store {
         self.read_parts_for_version(tx, ws, id, version, None).await
     }
 
-    async fn read_parts_for_version(
+    pub(crate) async fn check_read_size(
+        tx: &Transaction<'_>,
+        id: &str,
+        version: i32,
+    ) -> Result<(), StoreError> {
+        let large: bool = tx.query_one(
+                "WITH active AS (SELECT version,batch,id,bytes,rows,count,resets FROM grad_dataset_parts
+                   WHERE dataset_id=$1 AND version<=$2),
+                 reset AS (SELECT version,coalesce(batch,2147483647) AS batch,id FROM active WHERE resets
+                   ORDER BY version DESC,2 DESC,id DESC LIMIT 1)
+                 SELECT coalesce(sum(greatest(rows,count)),0)>100000 OR coalesce(sum(bytes),0)>33554432
+                 FROM active a LEFT JOIN reset r ON true WHERE r.id IS NULL OR
+                   (a.version,coalesce(a.batch,2147483647),a.id)>=(r.version,r.batch,r.id)",
+                &[&id,&version]).await?.try_get(0)?;
+        if large {
+            return Err(StoreError::PreviewTooLarge);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn read_parts_for_version(
         &self,
         tx: &Transaction<'_>,
         ws: &str,
@@ -420,18 +440,7 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         if preview {
-            let large: bool = tx.query_one(
-                "WITH active AS (SELECT version,batch,id,bytes,rows,count,resets FROM grad_dataset_parts
-                   WHERE dataset_id=$1 AND version<=$2),
-                 reset AS (SELECT version,coalesce(batch,2147483647) AS batch,id FROM active WHERE resets
-                   ORDER BY version DESC,2 DESC,id DESC LIMIT 1)
-                 SELECT coalesce(sum(greatest(rows,count)),0)>100000 OR coalesce(sum(bytes),0)>33554432
-                 FROM active a LEFT JOIN reset r ON true WHERE r.id IS NULL OR
-                   (a.version,coalesce(a.batch,2147483647),a.id)>=(r.version,r.batch,r.id)",
-                &[&id,&(version as i32)]).await?.try_get(0)?;
-            if large {
-                return Err(StoreError::PreviewTooLarge);
-            }
+            Self::check_read_size(&tx, &id, version as i32).await?;
         }
         let records = segments::merge(
             self.read_parts_for_version(

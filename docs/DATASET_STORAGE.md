@@ -147,7 +147,9 @@ corruption.
 
 - `grad_dataset_parts` stays the table of ingest parts, so staging, idempotent pushes and a
   source's settled parts are unchanged. It gains `format` (`parquet`, or `jsonl` until
-  converted), `rows`, `updates`, `min_ts`, `max_ts` and `score_names`.
+  converted), `rows`, `updates`, `min_ts`, `max_ts` and `score_names`. Registration sets
+  `import_validated` after checking the checksum and decoding the part in batches. A worker
+  must restage unverified parts from an older server before publishing a new version.
 - `grad_dataset_folds` (`id`, `dataset_id`, `kind` base|delta, `version`, `bucket_bits`,
   `rows`, `records`, `bytes`) and `grad_dataset_fold_files` (`fold_id`, `bucket`, `ordinal`,
   `key`, `rows`, `records`, `bytes`, `min_ts`, `max_ts`). A base fold reuses the file rows of
@@ -203,14 +205,18 @@ lease immediately and reports completion once the scored version is readable.
 
 **Compatibility and previews.** Before claiming an incremental import into a legacy dataset,
 the server converts one JSONL part per poll, up to 32 MiB compressed and uncompressed per
-part. Larger parts require a replacement import. The HTTP records endpoint still merges
-raw parts. Until it can page through folded files, it returns `dataset_preview_too_large`
-(422) above 100,000 input rows or 32 MiB of stored parts since the last reset.
+part. Larger parts require a replacement import. Record previews, filters, rendering and
+exports still merge raw parts. These APIs return `dataset_preview_too_large` (422) above
+100,000 input rows or 32 MiB of stored or decoded input since the last reset. Provider
+lookups on a folded version scan matching buckets one file at a time, retaining only
+requested IDs within the decoded byte limit. An empty lookup checks the version pin only.
 
 **Bounded disk.** A fold downloads the delta and the new parts (at most the delta cap), then a
 major fold takes the base one input bucket at a time: download it, write the new bucket files,
 upload each as it's written, and delete both. A worker's disk holds the delta plus one bucket's
-input and output, never the whole base.
+input and output, never the whole base. If a new delta leaves too little room for the
+next version, the worker first compacts the delta into a temporary base checkpoint.
+Existing published versions retain their original file references.
 
 **Freshness limit.** One fold runs per dataset at a time, so versions committed during a major
 fold become ready only after it, plus one minor fold. At 1B rows a major fold rewrites up to 64
