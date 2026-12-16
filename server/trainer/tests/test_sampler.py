@@ -78,8 +78,11 @@ while True:
         if mode == "fail_init" or (mode == "warm_oom" and warm):
             send_msg(sock, {"ok": False, "error": "injected init failure"})
             break
-        if mode in ("warm_short", "warm_first") and warm:
-            send_msg(sock, {"ok": True, "max_model_len": 2 if mode == "warm_short" else 1024})
+        if mode == "warm_first" and warm and msg["max_model_len"] > 1024:
+            send_msg(sock, {"ok": False, "code": "kv_capacity", "retry_max_model_len": 1024})
+            break
+        if mode == "warm_short" and warm:
+            send_msg(sock, {"ok": True, "max_model_len": 2})
             continue
         send_msg(sock, {"ok": True})
     elif cmd == "sample":
@@ -1890,8 +1893,8 @@ class SampleOnlyLazyTorchTests(TorchCase):
         def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
             return real_load(res, torch.device("cpu"), packed=packed)
 
-        for mode in ("auto", "vllm"):
-            with self.subTest(mode=mode), mock.patch.dict(os.environ, {"GRAD_SAMPLER": mode}), mock.patch(
+        for mode, route in (("auto", "direct"), ("vllm", "tokens"), ("vllm", "messages"), ("vllm", "direct")):
+            with self.subTest(mode=mode, route=route), mock.patch.dict(os.environ, {"GRAD_SAMPLER": mode}), mock.patch(
                 "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
             ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
                 "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
@@ -1931,6 +1934,23 @@ class SampleOnlyLazyTorchTests(TorchCase):
                 eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
                 self.assertIs(eng._sampler._proc, worker)
                 self.assertIs(eng.model, resident)
+                if mode == "vllm":
+                    # Scoring came first, so only the warm limit has been measured.
+                    # A later request may fit only on the original solo plan.
+                    long_prompt = [prompt[0]] * (1023 if route == "messages" else 1025)
+                    if route == "direct":
+                        samples = eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                        self.assertEqual(len(samples[0][0]["tokens"]), 2)
+                    else:
+                        wire = {"messages": []} if route == "messages" else {"tokens": long_prompt}
+                        result = session._sample(
+                            {"prompts": [wire], "max_tokens": 2},
+                            weights="current", abort=None, seed=3, pre_prompts=[(long_prompt, False, ())],
+                        )
+                        self.assertEqual(result[0][2], 2)
+                    self.assertIsNone(eng.model)
+                    self.assertIsNot(eng._sampler._proc, worker)
+                    self.assertGreaterEqual(eng.sample_max_len(), len(long_prompt) + 2)
                 eng.close()
 
     def test_strict_replan_retries_original_worker_on_oom_or_lost_context(self) -> None:

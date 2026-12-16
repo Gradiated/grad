@@ -347,11 +347,11 @@ class TokenizerRenderer:
         return None
 
 
-def _effective_sample_max_len(engine: LoraEngine) -> int:
+def _effective_sample_max_len(engine: LoraEngine, required_tokens: int = 0) -> int:
     """Maximum total tokens (prompt + max_tokens) accepted for sampling on ``engine``."""
     fn = getattr(engine, "sample_max_len", None)
     if callable(fn):
-        return int(fn())
+        return int(fn(required_tokens))
     sampler = getattr(engine, "_sampler", None)
     if sampler is not None and bool(getattr(sampler, "strict", False)):
         ensure = getattr(sampler, "ensure_ready", None)
@@ -459,7 +459,16 @@ class Session:
             return
         # Zero-token prompt scoring runs solely in PyTorch. Validating it must
         # not start vLLM or evict the model that will score the request.
-        sample_limit = e.max_len if asked == 0 else _effective_sample_max_len(e)
+        sample_limit = e.max_len
+        if asked > 0:
+            # Raw prompts need the full budget. Messages and continuations can
+            # use any extra space up to the trainer limit before being clamped.
+            required = max((
+                min(len(tokens) + asked, e.max_len)
+                for p, (tokens, _, _) in zip(wire, prompts)
+                if len(tokens) < e.max_len and ("messages" in p or "continue" in p or len(tokens) + asked <= e.max_len)
+            ), default=0)
+            sample_limit = _effective_sample_max_len(e, required)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
             if sample_limit < e.max_len

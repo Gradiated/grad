@@ -870,6 +870,15 @@ class _VLLMPlan:
     base_bytes: int | None = None
     kv_per_tok: int | None = None
 
+    def max_model_len(self, engine: LoraEngine) -> int:
+        return _vllm_max_model_len(
+            engine,
+            total_vram=self.total_vram,
+            gpu_memory_utilization=self.gpu_memory_utilization,
+            base_bytes=self.base_bytes,
+            kv_per_tok=self.kv_per_tok,
+        )
+
 
 def _plan_vllm(engine: LoraEngine) -> tuple[_VLLMPlan | None, str]:
     if engine.device.type != "cuda":
@@ -960,6 +969,7 @@ class VLLMSampler:
         self.engine = engine
         self._use_plan(_VLLMPlan(python_bin, memory_mode, gpu_memory_utilization, total_vram, base_bytes, kv_per_tok))
         self._solo_plan: _VLLMPlan | None = None
+        self._solo_known_max_model_len: int | None = None
         self._warm_failed = False
         self._max_model_len: int | None = None
         self._known_max_model_len: int | None = None
@@ -1003,13 +1013,7 @@ class VLLMSampler:
             return self._max_model_len
         if self._known_max_model_len is not None:
             return self._known_max_model_len
-        return _vllm_max_model_len(
-            self.engine,
-            total_vram=self.total_vram,
-            gpu_memory_utilization=self.gpu_memory_utilization,
-            base_bytes=self._base_bytes,
-            kv_per_tok=self._kv_per_tok,
-        )
+        return self._plan.max_model_len(self.engine)
 
     def ensure_ready(self) -> bool:
         """Start the worker if needed so ``max_model_len`` reflects the profiled vLLM limit."""
@@ -1271,13 +1275,7 @@ class VLLMSampler:
         max_model_len = (
             self._known_max_model_len
             if self._known_max_model_len is not None and allow_retry
-            else _vllm_max_model_len(
-                self.engine,
-                total_vram=self.total_vram,
-                gpu_memory_utilization=self.gpu_memory_utilization,
-                base_bytes=self._base_bytes,
-                kv_per_tok=self._kv_per_tok,
-            )
+            else self._plan.max_model_len(self.engine)
         )
         initial_max_len = max_model_len
         if max_model_len < int(self.engine.max_len):
@@ -1347,7 +1345,10 @@ class VLLMSampler:
                         and init_reply.get("code") == "kv_capacity"
                         and isinstance(retry_len, int)
                         and 0 < retry_len < max_model_len
-                        and (self._solo_plan is None or retry_len >= (self._known_max_model_len or 0))
+                        # Keep a measured limit across restarts. Before the first
+                        # profile we can try a smaller cache, since ensure_capacity
+                        # can still switch to the solo plan for a longer request.
+                        and (self._solo_plan is None or self._known_max_model_len is None)
                     ):
                         logs.log(
                             "info",
@@ -1384,6 +1385,30 @@ class VLLMSampler:
             return self.engine.runtime.backend.sample_budget(self.engine.micro_batch_tokens)
         return self._hf_sample_batch_tokens
 
+    def _restore_solo_plan(self, reason: str) -> None:
+        assert self._solo_plan is not None
+        if self.engine._sampler is not self:
+            raise RuntimeError("Cannot restart a replaced vLLM sampler.")
+        self._cleanup_worker(graceful=True)
+        logs.log("warn", f"Cannot keep PyTorch beside vLLM ({reason}). Restarting vLLM alone.", sampler="vllm")
+        self._use_plan(self._solo_plan)
+        self._solo_plan = None
+        self._known_max_model_len = self._solo_known_max_model_len
+        self._vllm_only = True
+        self._warm_failed = True
+
+    def ensure_capacity(self, required_tokens: int) -> None:
+        """Try the larger solo cache before rejecting or truncating a generation."""
+        if self._solo_plan is None or required_tokens <= self.max_model_len:
+            return
+        solo_limit = self._solo_known_max_model_len or self._solo_plan.max_model_len(self.engine)
+        if solo_limit <= self.max_model_len:
+            return
+        # Scoring came first. The warm worker's measured limit must not cap
+        # the first profile of the solo worker.
+        self._restore_solo_plan(f"request needs {required_tokens} tokens, warm limit is {self.max_model_len}")
+        self.ensure_ready()
+
     def _ensure_worker_or_fallback(self) -> bool:
         """Start the worker lazily; returns False if ``auto`` mode fell back to ``HFSampler``."""
         if self._fallback is not None:
@@ -1410,13 +1435,7 @@ class VLLMSampler:
                 reason = f"profiled context {self.max_model_len} below {limit}"
             except Exception as exc:
                 reason = str(exc)
-            self._cleanup_worker(graceful=True)
-            logs.log("warn", f"Cannot keep PyTorch beside vLLM ({reason}). Restarting vLLM alone.", sampler="vllm")
-            self._use_plan(self._solo_plan)
-            self._solo_plan = None
-            self._known_max_model_len = limit
-            self._vllm_only = True
-            self._warm_failed = True
+            self._restore_solo_plan(reason)
         if self._vllm_only:
             self.engine.release_torch_model()
             self.engine.sample_batch_tokens = self._vllm_batch_tokens
@@ -1694,6 +1713,9 @@ class VLLMSampler:
             return self._fallback.sample_many(items, weights=weights, abort=abort)
 
         vllm_max_len = getattr(self, "_max_model_len", None)
+        if vllm_max_len is not None and self.strict and self._solo_plan is not None:
+            self.ensure_capacity(max(len(item.prompt_tokens) + item.max_tokens for item in active_items))
+            vllm_max_len = self.max_model_len
         hf_overflow: list[tuple[int, SampleItem]] = []
         if vllm_max_len is not None:
             kept_indices: list[int] = []
@@ -1999,6 +2021,7 @@ def make_sampler(engine: LoraEngine, *, strict_fallback: Sampler | None = None) 
     )
     if solo is not None:
         sampler._solo_plan = solo._plan
+        sampler._solo_known_max_model_len = solo._known_max_model_len
         sampler._known_max_model_len = solo._known_max_model_len
         sampler._worker_script = solo._worker_script
     return sampler
