@@ -840,6 +840,9 @@ impl Store {
                 finish(&commit, id, "completed", None).await?;
                 match commit_fold(&commit, &input, id, result, written).await {
                     Ok(applied) => {
+                        if applied {
+                            retire_checkpoints(&commit, &input.dataset_id, input.version).await?;
+                        }
                         commit.commit().await?;
                         // A backlog's next chunk starts at once.
                         continuing = applied && input.head > input.version;
@@ -979,6 +982,33 @@ fn mismatch(e: &StoreError) -> bool {
 
 fn fold_response(id: &str, status: &str) -> Value {
     json!({"job_id":id,"kind":"dataset","status":status,"run":null,"artifact":null,"import":null})
+}
+
+/// Catch-up jobs store temporary checkpoints. A later commit replaces them,
+/// even when it shares their base. Published versions remain immutable and
+/// pin their own files until the version itself is removed.
+async fn retire_checkpoints(tx: &Transaction<'_>, dataset: &str, version: i32) -> Result<()> {
+    tx.execute(
+        "UPDATE grad_jobs SET payload=payload-'result'
+         WHERE kind='dataset' AND status='completed' AND payload->>'op'='fold'
+           AND payload->>'dataset_id'=$1 AND (payload#>>'{result,version}')::int<$2",
+        &[&dataset, &version],
+    )
+    .await?;
+    // Cascading file rows releases only unreferenced keys to the orphan sweep.
+    tx.execute(
+        "WITH pinned AS (
+           SELECT unnest(ARRAY[base_fold,delta_fold]) AS id FROM grad_dataset_versions WHERE dataset_id=$1
+           UNION ALL
+           SELECT unnest(ARRAY[payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'])
+             FROM grad_jobs WHERE kind='dataset' AND status='completed'
+               AND payload->>'op'='fold' AND payload->>'dataset_id'=$1)
+         DELETE FROM grad_dataset_folds f WHERE f.dataset_id=$1 AND f.version<$2
+           AND NOT EXISTS (SELECT FROM pinned WHERE pinned.id=f.id)",
+        &[&dataset, &version],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Records a completed fold and makes its pending version ready. For a version

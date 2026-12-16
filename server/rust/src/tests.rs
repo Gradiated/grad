@@ -264,7 +264,7 @@ async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest()
         fixture.send(put(url, contents)).await.status(),
         StatusCode::OK
     );
-    let uploads = uploads::Uploads::new(fixture.tmp.path().join("uploads"));
+    let uploads = uploads::Uploads::new(fixture.tmp.path().join("uploads")).unwrap();
     assert_eq!(
         uploads.read("local", &sha, None).await.unwrap(),
         vec![json!({})]

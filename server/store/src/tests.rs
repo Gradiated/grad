@@ -2475,6 +2475,23 @@ async fn folds_catch_up_inline_versions_in_bounded_chunks() {
         next["dataset_job"]["input_bucket_bits"],
         spec["bucket_bits"]
     );
+    let mut second = done.clone();
+    second["fold"]["bucket_bits"] = next["dataset_job"]["bucket_bits"].clone();
+    assert_eq!(
+        s.fold_complete(next["id"].as_str().unwrap(), &second)
+            .await
+            .unwrap()["status"],
+        "completed"
+    );
+    let remaining = client
+        .query(
+            "SELECT version FROM grad_dataset_folds WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].get::<_, i32>(0), 2);
     drop(client);
     db.cleanup().await;
 }
