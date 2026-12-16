@@ -545,17 +545,59 @@ pub(crate) async fn dataset_plan(
         None => s.store.dataset_plan(ws, id, version).await?,
     };
     for field in ["base", "deltas"] {
-        for link in plan[field].as_array_mut().into_iter().flatten() {
+        if let Some(links) = plan[field].as_array_mut() {
+            sign_links(s, links).await?;
+        }
+    }
+    Ok(plan)
+}
+
+/// Replaces each link's storage `key` with a download `url`.
+pub(crate) async fn sign_links(s: &AppState, links: &mut [Value]) -> Result<()> {
+    for link in links {
+        let key = link
+            .as_object_mut()
+            .and_then(|l| l.remove("key"))
+            .ok_or_else(Problem::internal)?;
+        link["url"] =
+            json!(crate::uploads::get_url(s, key.as_str().ok_or_else(Problem::internal)?).await?);
+    }
+    Ok(())
+}
+
+/// A fold's inputs stay readable for a week, as in v0.4.2: a worker downloads
+/// a large chunk's changes one file after another.
+pub(crate) const FOLD_INPUT_SECONDS: u64 = 7 * 24 * 3600;
+
+pub(crate) async fn sign_fold_links(s: &AppState, plan: &mut Value, fields: &[&str]) -> Result<()> {
+    // Check once per response, even when a claim includes several input lists.
+    let mut prepared = None;
+    for &field in fields {
+        let links = plan[field].as_array_mut().ok_or_else(Problem::internal)?;
+        if links.is_empty() {
+            continue;
+        }
+        let signer = match &prepared {
+            Some(signer) => signer,
+            None => prepared.insert(crate::uploads::prepare_fold_links(s).await?),
+        };
+        for link in links {
             let key = link
                 .as_object_mut()
                 .and_then(|l| l.remove("key"))
                 .ok_or_else(Problem::internal)?;
             link["url"] = json!(
-                crate::uploads::get_url(s, key.as_str().ok_or_else(Problem::internal)?).await?
+                signer
+                    .url(
+                        s,
+                        key.as_str().ok_or_else(Problem::internal)?,
+                        FOLD_INPUT_SECONDS
+                    )
+                    .await?
             );
         }
     }
-    Ok(plan)
+    Ok(())
 }
 
 pub(crate) fn validate_repo(source: &Value) -> Result<&str> {

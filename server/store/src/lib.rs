@@ -98,6 +98,7 @@ impl From<tokio_postgres::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    signer_slots: std::sync::Arc<tokio::sync::Semaphore>,
     policy: JobPolicy,
     limits: QueueLimits,
     legacy_models: Vec<String>,
@@ -108,6 +109,8 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    /// Where maintenance's next batches start: pending datasets, unclaimed folds.
+    fold_cursor: std::sync::Arc<std::sync::Mutex<(String, String)>>,
 }
 
 pub struct WorkspaceKey {
@@ -125,8 +128,13 @@ impl Store {
         if !(1..=10).contains(&max_size) {
             return Err(StoreError::Configuration);
         }
+        let pool = connection::pool(url, max_size)?;
+        // Leave capacity for health checks and ordinary requests even when
+        // all transfer queries are waiting on stalled database connections.
+        let slots = pool.status().max_size.saturating_sub(2).max(1);
         Ok(Self {
-            pool: connection::pool(url, max_size)?,
+            pool,
+            signer_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
             policy: JobPolicy::default(),
             limits: QueueLimits::default(),
             legacy_models: vec!["test/tiny-qwen3".into()],
@@ -137,6 +145,7 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            fold_cursor: Default::default(),
         })
     }
 

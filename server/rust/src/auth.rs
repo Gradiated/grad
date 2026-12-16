@@ -115,6 +115,20 @@ pub(crate) async fn principal(state: &AppState, headers: &HeaderMap) -> Result<P
 mod tests {
     use super::*;
     #[test]
+    fn import_workers_also_run_dataset_jobs() {
+        let worker = |kinds: &[&str]| Worker {
+            grant_fingerprint: None,
+            host: None,
+            gpu_memory_gb: None,
+            key: "key".into(),
+            kinds: kinds.iter().map(|k| k.to_string()).collect(),
+        };
+        assert!(worker(&["import", "eval"]).require("dataset").is_ok());
+        assert!(worker(&["dataset"]).require("dataset").is_ok());
+        assert!(worker(&["dataset"]).require("import").is_err());
+        assert!(!worker(&["train", "eval"]).allows("dataset"));
+    }
+    #[test]
     fn run_grants_apply_within_their_resource_only() {
         let user = Principal {
             actor: "example".into(),
@@ -147,8 +161,16 @@ pub(crate) struct Worker {
 }
 
 impl Worker {
+    /// Dataset jobs (folds) read and write datasets only: the workers that run
+    /// imports run them, as in v0.4.2.
+    pub fn allows(&self, kind: &str) -> bool {
+        self.kinds
+            .iter()
+            .any(|k| k == kind || (kind == "dataset" && k == "import"))
+    }
+
     pub fn require(&self, kind: &str) -> Result<()> {
-        if self.kinds.iter().any(|k| k == kind) {
+        if self.allows(kind) {
             Ok(())
         } else {
             Err(Problem::new(

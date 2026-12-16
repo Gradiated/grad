@@ -1,5 +1,6 @@
 //! Local equivalent of a short-lived, checksum-bound PUT URL. A ticket grants
 //! write access only to the exact bytes requested by the authenticated caller.
+mod transfer;
 use axum::{
     body::Body,
     extract::{Path, State},
@@ -17,7 +18,6 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{
     error::{Problem, Result},
-    tickets::Tickets,
     AppState, Principal,
 };
 
@@ -27,8 +27,7 @@ const MAX_INFLATED: u64 = 256 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Uploads {
     directory: PathBuf,
-    tickets: Tickets<Ticket>,
-    read_tickets: Tickets<String>,
+    signers: transfer::Signers,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -50,11 +49,10 @@ fn validate_hash(sha: &str) -> Result<()> {
 }
 
 impl Uploads {
-    pub fn new(directory: PathBuf) -> Self {
+    pub fn new(root: PathBuf) -> Self {
         Self {
-            directory,
-            tickets: Tickets::new(),
-            read_tickets: Tickets::new(),
+            directory: root.join("uploads"),
+            signers: Default::default(),
         }
     }
 
@@ -201,10 +199,12 @@ async fn issue(
         sha: sha256.to_owned(),
         size,
     };
-    let (token, expires_at) = match transfer::shared_key()? {
-        Some(cipher) => transfer::issue(&cipher, &grant)?,
-        None => state.uploads.tickets.issue(grant)?,
-    };
+    let (token, until) = state
+        .uploads
+        .signers
+        .sign(&state.store, "PUT", &grant, 900)
+        .await?;
+    let expires_at = crate::tickets::timestamp(until)?;
     Ok(
         json!({"method":"PUT","upload_id":sha256,"url":format!("{origin}/uploads/{token}"),"headers":{},"expires_at":expires_at}),
     )
@@ -248,10 +248,14 @@ pub(super) async fn receive(
     Path(token): Path<String>,
     mut body: Body,
 ) -> Result<StatusCode> {
-    let ticket = match transfer::shared_key()? {
-        Some(cipher) => transfer::open(&cipher, &token)?,
-        None => state.uploads.tickets.resolve(&token)?,
-    };
+    if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
+        return Err(invalid());
+    }
+    let ticket: Ticket = state
+        .uploads
+        .signers
+        .open(&state.store, "PUT", &token)
+        .await?;
     let directory = &state.uploads.directory;
     tokio::fs::create_dir_all(directory)
         .await
@@ -284,11 +288,7 @@ pub(super) async fn receive(
     }
     file.flush().await.map_err(|_| Problem::internal())?;
     drop(file);
-    if let Some(key) = ticket
-        .key
-        .strip_prefix("uploads/")
-        .filter(|_| !matches!(state.store.objects(), Ok(grad_store::Objects::S3(_))))
-    {
+    if let Some(key) = ticket.key.strip_prefix("uploads/") {
         let path = directory.join(key);
         tokio::fs::create_dir_all(path.parent().ok_or_else(Problem::internal)?)
             .await
@@ -308,20 +308,222 @@ pub(crate) async fn receive_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Body> {
-    let key = state.uploads.read_tickets.resolve(&token)?;
-    Ok(Body::from_stream(
-        state.store.objects()?.stream(&key).await?,
-    ))
+    let objects = state.store.objects()?;
+    if !matches!(objects, grad_store::Objects::Local(_)) {
+        return Err(invalid());
+    }
+    let key: String = state
+        .uploads
+        .signers
+        .open(&state.store, "GET", &token)
+        .await?;
+    Ok(Body::from_stream(objects.stream(&key).await?))
 }
 pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
     if let Some(url) = state.store.objects()?.signed_get(key).await? {
         return Ok(url);
     }
-    let (token, _) = state.uploads.read_tickets.issue(key.to_owned())?;
-    Ok(format!(
-        "{}/objects/{token}",
-        state.public_url.as_deref().unwrap_or_default()
-    ))
+    local_read_url(state, key, 900).await
+}
+
+pub(crate) struct FoldLinks(Option<transfer::FoldSigner>);
+
+pub(crate) async fn prepare_fold_links(state: &AppState) -> Result<FoldLinks> {
+    let signer = if matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
+        Some(state.uploads.signers.prepare_fold(&state.store).await?)
+    } else {
+        None
+    };
+    Ok(FoldLinks(signer))
+}
+
+impl FoldLinks {
+    pub(crate) async fn url(&self, state: &AppState, key: &str, seconds: u64) -> Result<String> {
+        if let Some(signer) = &self.0 {
+            let token = signer.token(key, seconds)?;
+            let origin = state.public_url.as_deref().unwrap_or_default();
+            return Ok(format!("{origin}/objects/{token}"));
+        }
+        state
+            .store
+            .objects()?
+            .signed_get_for(key, seconds)
+            .await?
+            .ok_or_else(Problem::internal)
+    }
+}
+
+async fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
+    let (token, _) = state
+        .uploads
+        .signers
+        .sign(&state.store, "GET", &key, seconds)
+        .await?;
+    let origin = state.public_url.as_deref().unwrap_or_default();
+    Ok(format!("{origin}/objects/{token}"))
+}
+
+#[cfg(test)]
+pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> String {
+    let signers = transfer::Signers::default();
+    signers.check_short_registration(store).await;
+    use base64::Engine;
+    let ttl = crate::datasets::FOLD_INPUT_SECONDS;
+    let (token, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&token)
+        .unwrap();
+    assert!(!raw.windows(key.len()).any(|part| part == key.as_bytes()));
+    assert!(signers.sign(store, "GET", &key, ttl + 1).await.is_err());
+    assert!(signers
+        .sign(store, "GET", &"x".repeat(8192), ttl)
+        .await
+        .is_err());
+    for i in 1..8192 {
+        signers
+            .sign(store, "GET", &format!("parts/{i}"), ttl)
+            .await
+            .unwrap();
+    }
+    let mut client = store.client().await.unwrap();
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    assert!(signers.open::<String>(store, "PUT", &token).await.is_err());
+    assert!(signers
+        .open::<String>(store, "GET", &token[1..])
+        .await
+        .is_err());
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    // An ordinary request joining a rotation must use the replacement key.
+    // Allow the lookup but hold registration beyond the 100ms warm wait.
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN SHARE MODE")
+        .await
+        .unwrap();
+    let ordinary = async {
+        let issued = signers.sign(store, "GET", &key, ttl);
+        tokio::pin!(issued);
+        assert!(futures_util::poll!(&mut issued).is_pending());
+        signers.wait_for_revocation().await;
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            lock.rollback().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(issued, release);
+        result
+    };
+    let (fold, issued) = tokio::join!(biased; signers.prepare_fold(store), ordinary);
+    fold.unwrap();
+    let (new_token, _) = issued.unwrap();
+    assert!(signers.open::<String>(store, "GET", &token).await.is_err());
+    assert_eq!(
+        signers
+            .open::<String>(store, "GET", &new_token)
+            .await
+            .unwrap(),
+        key
+    );
+    signers.check_grace_deadline(store).await;
+    signers.prepare_fold(store).await.unwrap();
+    // Fill all eight slots for over two seconds. Exercise both a cold
+    // check and a warm fold whose registration disappeared on failover.
+    for failover in [false, true] {
+        let lock = client.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        if failover {
+            lock.execute("DELETE FROM grad_local_transfer_signers", &[])
+                .await
+                .unwrap();
+        }
+        // In the cold case the permit queue alone outlasts the store's
+        // three-second transaction watchdog.
+        let (requests, hold_ms) = if failover { (16, 2350) } else { (32, 3800) };
+        let queued =
+            futures_util::future::join_all((0..requests).map(|_| store.transfer_signer(&[1; 32])));
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+            lock.commit().await.unwrap();
+        };
+        let checks = async {
+            signers.check_queued_deadline(store).await;
+            if failover {
+                signers.prepare_fold(store).await.unwrap();
+            } else {
+                signers.check_ordinary_timeout(store).await;
+            }
+        };
+        let (_, (), ()) = tokio::join!(biased; queued, checks, release);
+    }
+    let (rotated, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    assert_eq!(
+        signers
+            .open::<String>(store, "GET", &rotated)
+            .await
+            .unwrap(),
+        key
+    );
+
+    // A stalled lookup must not make every queued fold wait for its own
+    // timeout or stop unrelated uploads from using the verified signer.
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    lock.execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    let burst = async {
+        let folds = futures_util::future::join_all((0..8).map(|_| signers.prepare_fold(store)));
+        let upload = signers.sign(store, "PUT", &key, 900);
+        let (results, issued) = tokio::join!(biased; folds, upload);
+        assert!(results.iter().all(Result::is_err));
+        issued.unwrap();
+        signers.sign(store, "GET", &key, ttl).await.unwrap().0
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(4), burst).await;
+    let during = result.expect("overlapping folds must share the failed lookup");
+    lock.commit().await.unwrap();
+    // A separate fold must detect the deletion inside the ordinary retry window.
+    let prepared = signers.prepare_fold(store).await.unwrap();
+    let after = prepared.token(key, ttl).unwrap();
+    assert_eq!(
+        signers.open::<String>(store, "GET", &after).await.unwrap(),
+        key
+    );
+    assert!(signers.open::<String>(store, "GET", &during).await.is_err());
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    // A cold signer cannot use the grace period. A failed lookup must
+    // leave the very next caller free to recheck after recovery.
+    signers.simulate_idle().await;
+    let cold = futures_util::future::join_all((0..20).map(|_| signers.prepare_fold(store)));
+    let cold_result = tokio::time::timeout(std::time::Duration::from_secs(4), cold).await;
+    lock.rollback().await.unwrap();
+    let errors = cold_result.expect("cold requests must share one failed check");
+    assert!(errors.iter().all(Result::is_err));
+    signers.prepare_fold(store).await.unwrap();
+    assert_eq!(
+        signers.open::<String>(store, "GET", &after).await.unwrap(),
+        key
+    );
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    assert!(signers.open::<String>(store, "GET", &after).await.is_err());
+    // Observing a local revocation invalidates the cache immediately.
+    signers.sign(store, "GET", &key, 900).await.unwrap().0
 }
 
 pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String> {
@@ -331,85 +533,11 @@ pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String
     get_url(state, key).await
 }
 
-// A transfer is valid on every replica sharing the configured encryption
-// key. Derive a separate AEAD key so tickets and integration ciphertexts
-// are never interchangeable, and keep storage paths opaque to the client.
-mod transfer {
-    use super::*;
-    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
-    use base64::{
-        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-        Engine,
-    };
-    use time::OffsetDateTime;
-
-    fn invalid() -> Problem {
-        Problem::new(
-            StatusCode::FORBIDDEN,
-            "invalid_ticket",
-            "Invalid transfer ticket",
-            "Request a new transfer ticket.",
-        )
-    }
-    fn cipher(key: &[u8; 32]) -> Aes256Gcm {
-        let digest = Sha256::new()
-            .chain_update(b"grad-upload-ticket-v1:")
-            .chain_update(key)
-            .finalize();
-        Aes256Gcm::new(&digest)
-    }
-    pub(super) fn shared_key() -> Result<Option<Aes256Gcm>> {
-        let Some(key) = std::env::var("GRAD_SECRETS_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        else {
-            return Ok(None);
-        };
-        let key: [u8; 32] = STANDARD
-            .decode(key.trim())
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(Problem::unavailable)?;
-        Ok(Some(cipher(&key)))
-    }
-    pub(super) fn issue(cipher: &Aes256Gcm, ticket: &Ticket) -> Result<(String, String)> {
-        let until = OffsetDateTime::now_utc() + time::Duration::minutes(15);
-        let payload = serde_json::to_vec(&(until.unix_timestamp(), ticket))
-            .map_err(|_| Problem::internal())?;
-        let mut nonce = [0u8; 12];
-        getrandom::fill(&mut nonce).map_err(|_| Problem::internal())?;
-        let sealed = cipher
-            .encrypt(Nonce::from_slice(&nonce), payload.as_slice())
-            .map_err(|_| Problem::internal())?;
-        let token = URL_SAFE_NO_PAD.encode([nonce.as_slice(), &sealed].concat());
-        Ok((token, crate::tickets::timestamp(until)?))
-    }
-    pub(super) fn open(cipher: &Aes256Gcm, token: &str) -> Result<Ticket> {
-        if token.len() > 4096 {
-            return Err(invalid());
-        }
-        let sealed = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
-        let (nonce, payload) = sealed.split_at_checked(12).ok_or_else(invalid)?;
-        let bytes = cipher
-            .decrypt(Nonce::from_slice(nonce), payload)
-            .map_err(|_| invalid())?;
-        let (expiry, ticket): (i64, Ticket) =
-            serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if expiry <= OffsetDateTime::now_utc().unix_timestamp() {
-            return Err(invalid());
-        }
-        Ok(ticket)
-    }
-    #[test]
-    fn cross_replica_upload_tickets() {
-        let grant = Ticket {
-            key: "ws/test/part".into(),
-            size: 55,
-            sha: "a".repeat(64),
-        };
-        let (token, _) = issue(&cipher(&[7; 32]), &grant).unwrap();
-        assert_eq!(open(&cipher(&[7; 32]), &token).unwrap().key, grant.key);
-        assert!(open(&cipher(&[8; 32]), &token).is_err());
-        assert!(open(&cipher(&[7; 32]), &token[1..]).is_err());
-    }
+fn invalid() -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "invalid_ticket",
+        "Invalid transfer ticket",
+        "Request a new transfer ticket.",
+    )
 }

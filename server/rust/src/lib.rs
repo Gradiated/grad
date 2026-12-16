@@ -218,7 +218,7 @@ fn router(
         catalog: Arc::new(catalog),
         downloads: tickets::Tickets::new(),
         public_url: config.public_url.map(Into::into),
-        uploads: uploads::Uploads::new(config.storage_dir.join("uploads")),
+        uploads: uploads::Uploads::new(config.storage_dir),
         ui: Arc::new(ui::Ui::load(config.ui_enabled, config.ui_dir.as_deref())?),
     };
     let api = Router::new()
