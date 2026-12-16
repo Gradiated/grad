@@ -895,7 +895,7 @@ class LoraEngine:
                 ensure_capacity(required_tokens, preferred_tokens)
             if callable(ensure) and getattr(sampler, "_known_max_model_len", None) is None:
                 # A limit query after scoring can reuse the previous solo profile.
-                solo = getattr(sampler, "_solo_known_max_model_len", None)
+                solo = getattr(getattr(sampler, "_solo_context", None), "last", None)
                 if not (required_tokens or preferred_tokens) and solo is not None:
                     return min(int(self.max_len), solo)
                 ensure()
