@@ -19,10 +19,11 @@ async fn execute(
     client: &mut Client,
     public_key: &[u8],
     op: Operation,
+    reusable: &mut bool,
 ) -> Result<Option<Row>, StoreError> {
     let tx = client.transaction().await?;
     let result = async {
-        tx.batch_execute("SET LOCAL statement_timeout = '750ms'")
+        tx.batch_execute("SET LOCAL statement_timeout = '1200ms'")
             .await?;
         match op {
             Operation::Lookup => tx.query_opt(
@@ -42,10 +43,11 @@ async fn execute(
     match result {
         Ok(row) => {
             tx.commit().await?;
+            *reusable = true;
             Ok(row)
         }
         Err(e) => {
-            tx.rollback().await?;
+            *reusable = tx.rollback().await.is_ok();
             Err(e.into())
         }
     }
@@ -57,26 +59,34 @@ impl Store {
         public_key: &[u8],
         op: Operation,
     ) -> Result<Option<Row>, StoreError> {
-        // Acquire before spawning. Cancellation while queued starts no work.
-        // Once started, the task owns the pool slot through commit or rollback,
-        // even if the HTTP request is cancelled while PostgreSQL is busy.
+        // Acquire before checkout. The task keeps both permits until the
+        // transaction finishes, even when its HTTP caller goes away.
+        let permit = self
+            .signer_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::Unavailable)?;
         let mut client = self.client().await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let key = public_key.to_vec();
-        tokio::spawn(async move {
-            match tokio::time::timeout(Duration::from_secs(10), execute(&mut client, &key, op))
-                .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    // A broken transport can outlive the server-side timeout.
-                    // Never recycle a session whose transaction state is unknown.
-                    drop(Client::take(client));
-                    Err(StoreError::Unavailable)
-                }
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            let mut reusable = false;
+            let result =
+                tokio::time::timeout_at(deadline, execute(&mut client, &key, op, &mut reusable))
+                    .await;
+            if !reusable {
+                // Transport timeout or incomplete transaction cleanup.
+                drop(Client::take(client));
             }
-        })
-        .await
-        .map_err(|_| StoreError::Unavailable)?
+            result.unwrap_or(Err(StoreError::Unavailable))
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(_) => Err(StoreError::Unavailable),
+        }
     }
 
     pub async fn register_transfer_signer(
