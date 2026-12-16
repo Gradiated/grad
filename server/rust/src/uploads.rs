@@ -407,18 +407,19 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
     lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN SHARE MODE")
         .await
         .unwrap();
-    let release = async {
-        // The biased join has polled both callers. Model a concurrent
-        // redemption observing revocation without racing the lookup latency.
-        signers.simulate_revocation().await;
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        lock.rollback().await.unwrap();
+    let ordinary = async {
+        let issued = signers.sign(store, "GET", &key, ttl);
+        tokio::pin!(issued);
+        assert!(futures_util::poll!(&mut issued).is_pending());
+        signers.wait_for_revocation().await;
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            lock.rollback().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(issued, release);
+        result
     };
-    let (fold, issued, ()) = tokio::join!(biased;
-        signers.prepare_fold(store),
-        signers.sign(store, "GET", &key, ttl),
-        release
-    );
+    let (fold, issued) = tokio::join!(biased; signers.prepare_fold(store), ordinary);
     fold.unwrap();
     let (new_token, _) = issued.unwrap();
     assert!(signers.open::<String>(store, "GET", &token).await.is_err());
@@ -443,10 +444,13 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
                 .await
                 .unwrap();
         }
+        // In the cold case the permit queue alone outlasts the store's
+        // three-second transaction watchdog.
+        let (requests, hold_ms) = if failover { (16, 2350) } else { (32, 3800) };
         let queued =
-            futures_util::future::join_all((0..16).map(|_| store.transfer_signer(&[1; 32])));
+            futures_util::future::join_all((0..requests).map(|_| store.transfer_signer(&[1; 32])));
         let release = async {
-            tokio::time::sleep(std::time::Duration::from_millis(2350)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
             lock.commit().await.unwrap();
         };
         let checks = async {

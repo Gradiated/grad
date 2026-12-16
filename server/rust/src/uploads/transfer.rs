@@ -38,7 +38,7 @@ struct CachedSigner {
 
 struct LookupFailure {
     at: Instant,
-    short_ordinary_timeout: bool,
+    ordinary_deadline: bool,
 }
 
 impl CachedSigner {
@@ -66,8 +66,14 @@ pub(super) struct Signers {
 
 impl Signers {
     #[cfg(test)]
-    pub(super) async fn simulate_revocation(&self) {
-        *self.cache.lock().await = None;
+    pub(super) async fn wait_for_revocation(&self) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self.cache.lock().await.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the fold lookup must clear the revoked signer before registration");
     }
 
     #[cfg(test)]
@@ -122,7 +128,7 @@ impl Signers {
     #[cfg(test)]
     pub(super) async fn check_ordinary_timeout(&self, store: &Store) {
         self.simulate_idle().await;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(3100);
         let ordinary = self.refresh(
             store,
             OffsetDateTime::now_utc().unix_timestamp(),
@@ -225,7 +231,7 @@ impl Signers {
                 if cache
                     .failure
                     .as_ref()
-                    .is_some_and(|f| f.at >= requested && !(force && f.short_ordinary_timeout))
+                    .is_some_and(|f| f.at >= requested && !(force && f.ordinary_deadline))
                 {
                     if force || cache.remaining().is_zero() {
                         return Err(Problem::unavailable());
@@ -284,10 +290,12 @@ impl Signers {
         if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
             let signer = cache.signer.clone();
             drop(current);
-            // The store allows three seconds for a complete transaction.
-            // Only a caller with less time can cut that watchdog short.
-            let shortened = deadline.saturating_duration_since(tokio::time::Instant::now())
-                < Duration::from_secs(3);
+            // The store watchdog starts only after admission. Its expiry
+            // returns Ok(Err(_)) below. The outer Err(_) only tells us that
+            // this request ran out of time, possibly still in the queue.
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Problem::unavailable());
+            }
             let lookup = store.transfer_signer(signer.key.public_key().as_ref());
             let result = tokio::time::timeout_at(deadline, lookup).await;
             current = self.cache.lock().await;
@@ -311,7 +319,7 @@ impl Signers {
                     Err(_) | Ok(Err(_)) => {
                         cache.failure = Some(LookupFailure {
                             at: Instant::now(),
-                            short_ordinary_timeout: !force && shortened && result.is_err(),
+                            ordinary_deadline: !force && result.is_err(),
                         });
                         return Err(Problem::unavailable());
                     }
