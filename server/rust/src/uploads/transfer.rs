@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 const DAY: i64 = 86400;
 const MAX_TTL: u64 = crate::datasets::FOLD_INPUT_SECONDS;
 const MAX_TOKEN: usize = 8192;
+const RETRY: Duration = Duration::from_secs(2);
 const RECHECK: Duration = Duration::from_secs(30);
 
 struct Signer {
@@ -62,19 +63,20 @@ impl Signers {
     pub(super) async fn check_queued_deadline(&self, store: &Store) {
         let before = self.0.lock().await.as_ref().unwrap().verified;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        let result = self
-            .refresh(
-                store,
-                OffsetDateTime::now_utc().unix_timestamp(),
-                true,
-                deadline,
-            )
-            .await;
-        assert!(result.is_ok());
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let first = self.refresh(store, now, true, deadline);
+        let folds = futures_util::future::join_all((0..8).map(|_| self.prepare_fold(store)));
+        let upload = self.current(store, now, false);
+        let burst = async { tokio::join!(biased; first, folds, upload) };
+        let (result, queued, issued) = tokio::time::timeout(Duration::from_secs(1), burst)
+            .await
+            .expect("queued callers must share the first deadline");
+        assert!(result.is_ok() && issued.is_ok());
+        assert!(queued.iter().all(Result::is_ok));
         let current = self.0.lock().await;
         let cache = current.as_ref().unwrap();
         assert_eq!(cache.verified, before);
-        assert!(cache.failed_at.is_none() && cache.retry_after.is_none());
+        assert!(cache.failed_at.is_none() && cache.retry_after.is_some());
     }
 
     pub(super) async fn prepare_fold(&self, store: &Store) -> Result<()> {
@@ -117,11 +119,24 @@ impl Signers {
             }) {
                 return Ok(signer.clone());
             }
-            // One deadline covers queueing, lookup and any required rotation.
-            // Expiring in the queue is neither a failed check nor a renewal.
+            // Leave time for queued callers to use a warm signer. Cold checks
+            // need the full request budget to get through the permit queue.
+            let grace_end = cache.verified.map(|t| t + RECHECK * 2);
+            let warm_limit = tokio::time::Instant::now() + RETRY;
+            let lookup_deadline = if grace_end.is_some_and(|end| end > warm_limit.into_std()) {
+                deadline.min(warm_limit)
+            } else {
+                deadline
+            };
             let lookup = store.transfer_signer(signer.key.public_key().as_ref());
-            match tokio::time::timeout_at(deadline, lookup).await {
-                Err(_) => return cache.during_outage(),
+            match tokio::time::timeout_at(lookup_deadline, lookup).await {
+                Err(_) => {
+                    // Share queue contention only within the original grace
+                    // period. No failed check or renewed verification.
+                    let signer = cache.during_outage()?;
+                    cache.retry_after = grace_end.map(|end| end.min(Instant::now() + RETRY));
+                    return Ok(signer);
+                }
                 Ok(Ok(registration)) => {
                     // A missing or changed row must not survive a failed rotation.
                     if registration.is_some_and(|row| {
@@ -141,9 +156,9 @@ impl Signers {
                     // one extra check interval, and keep retrying during it.
                     let failed = Instant::now();
                     cache.failed_at = Some(failed);
-                    cache.retry_after = cache.verified.map(|verified| {
-                        (verified + RECHECK * 2).min(failed + Duration::from_secs(2))
-                    });
+                    cache.retry_after = cache
+                        .verified
+                        .map(|verified| (verified + RECHECK * 2).min(failed + RETRY));
                     return cache.during_outage();
                 }
             }
