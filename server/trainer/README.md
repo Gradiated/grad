@@ -232,6 +232,13 @@ in-process sampling.
   a separate `/opt/vllm-venv` (`requirements-vllm.lock`) and sets
   `GRAD_VLLM_PYTHON=/opt/vllm-venv/bin/python`, leaving `/opt/venv` (`requirements-gpu.lock`,
   `torch==2.15.0`, `transformers==5.23.0`, `fla-core==0.6.0`) untouched.
+- **Sampling-only trainers** (`mode="sample"`) on NVIDIA GPUs can plan vLLM from
+  checkpoint metadata and read the starting adapter directly from disk. This leaves up to
+  90% of GPU memory for vLLM. A forward pass, scaled prompt scoring or a Hugging Face
+  fallback shuts down the worker before loading PyTorch. Subsequent sampling can use
+  Hugging Face if both copies no longer fit. Strict vLLM sessions keep both copies
+  when possible. Otherwise they release PyTorch before restarting the worker. Checkpoints
+  with saved snapshots or missing architecture or weight metadata load PyTorch on startup.
 - **Memory modes:** `VLLMSampler` selects `coresident` (trainer and vLLM stay resident side by
   side) when the GPU has room for both, and `sleep` (`sleep(level=1)` before training, `wake_up()`
   before sampling) on tighter GPUs or larger models.

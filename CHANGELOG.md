@@ -9,6 +9,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - GPU orchestrators can check replacement readiness and retire an idle training lease atomically. Retirement permanently closes that host and lease ID pair. Ordinary token revocation still permits rotation.
 
+- Sampling-only trainers can use vLLM without a second copy of the base model on NVIDIA GPUs. Thanks to @andyzzhao ([#184](https://github.com/Gradiated/grad/pull/184)).
 - Cloud replicas report `grad_price_list_confirmed 0` and a price age of `+Inf` until the first successful refresh. Billing backlog samples now flag missing data and counts above 10,000.
 - `grad local reset` keeps PostgreSQL binaries. Detached startup shows download progress.
 - On Apple silicon, `grad train --local --plan` previews Metal memory for local files without installing PyTorch.

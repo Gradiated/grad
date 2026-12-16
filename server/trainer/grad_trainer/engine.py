@@ -23,8 +23,10 @@ a hand-written ``forward_backward`` + ``optim_step`` give the same losses:
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import math
+import os
 import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -40,7 +42,7 @@ from .errors import RecipeConfigError, RecipeDataError
 from .losses import CrossEntropy, Datum, Loss
 from .models import ResolvedModel, describe_model, resolve_model
 from .multimodal import MediaItem, build_mm_inputs, group_mm_rows, load_processor, tokenize_multimodal
-from .sampler import SampleItem, Sampler, StreamCallback, make_sampler
+from .sampler import HFSampler, SampleItem, Sampler, StreamCallback, _estimate_base_bytes_from_path, make_sampler
 from .telemetry import setup_step
 from .templates import end_of_turn_ids, render_chat
 
@@ -81,7 +83,7 @@ class LoraEngine:
         *,
         resolved: ResolvedModel,
         tokenizer: Any,
-        model: Any,
+        model: Any = None,
         lora: dict[str, Any],
         device: torch.device,
         max_len: int,
@@ -91,31 +93,46 @@ class LoraEngine:
         sample_only: bool = False,
         processor: Any = None,
         runtime: TorchRuntime | None = None,
+        model_config: Any = None,
+        generation_config: Any = None,
+        initial_adapter_dir: Path | None = None,
+        initial_adapter: dict[str, Any] | None = None,
+        auto_batch: bool = False,
     ) -> None:
         self.resolved = resolved
         self.tokenizer = tokenizer
         self.processor = processor
+        self.sample_only = bool(sample_only)
+        if model is None and not self.sample_only:
+            raise RecipeConfigError("Training mode requires loaded model weights.")
         self.model = model
-        self.lm = tc.base_causal_lm(model)
+        self.lm = tc.base_causal_lm(model) if model is not None else None
+        self.model_config = self.lm.config if self.lm is not None else model_config
+        self.generation_config = getattr(self.lm, "generation_config", None) if self.lm is not None else generation_config
+        self._initial_adapter_dir = initial_adapter_dir
+        self._initial_adapter = dict(initial_adapter) if initial_adapter is not None else lora
+        self._auto_batch = auto_batch
         self.lora = lora
         self.device = device
         self.max_len = max_len
         self.micro_batch_tokens = micro_batch_tokens
         self.work_dir = work_dir
-        self.sample_only = bool(sample_only)
         # Rows x (prompt + max_tokens) per generate call, which sizes the KV cache: at 8B
         # (147 KB a token) 64K tokens is 9.6 GB, and 128K tokens peaks at ~34 GB on an 80 GB GPU.
         self.runtime = runtime or TorchRuntime.for_device(device)
         self.sample_batch_tokens = self.runtime.backend.sample_budget(micro_batch_tokens)
         self.template_revision = template_revision
-        self.varlen = tc.uses_varlen(self.lm)
+        self.varlen = tc.uses_varlen(self.lm) if self.lm is not None else False
         self.pad_id = int(tokenizer.pad_token_id)
         self.optimizer: torch.optim.Optimizer | None = None
         if self.sample_only:
-            self.params = tc.trainable_named(model) if hasattr(model, "peft_config") else {}
-            for p in model.parameters():
-                p.requires_grad_(False)
-            model.eval()
+            if model is not None:
+                self.params = tc.trainable_named(model) if hasattr(model, "peft_config") else {}
+                for p in model.parameters():
+                    p.requires_grad_(False)
+                model.eval()
+            else:
+                self.params = {}
         else:
             self.params = tc.trainable_named(model)
             if not self.params:
@@ -139,6 +156,65 @@ class LoraEngine:
         self._external_adapters: dict[str, Path] = {}
         self._sampler: Sampler = make_sampler(self)
 
+    def ensure_torch_model(self, *, replan_sampler: bool = True) -> None:
+        """Lazily load PyTorch weights on demand for a vLLM-only ``sample_only`` engine.
+
+        Called before in-process PyTorch operations (``forward``, ``HFSampler`` fallback/overflow,
+        or ``export_peft``). Releases any active vLLM worker first so GPU VRAM is free before
+        loading PyTorch weights.
+        """
+        if self.model is not None:
+            return
+        self._sampler.close()
+        if self.device.type == "cuda" and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+        rng = tc.rng_state()
+        try:
+            with setup_step("model_load"):
+                base = self.runtime.adapter.load(self.resolved, self.runtime.backend, packed=True)
+            micro_batch = tc.default_micro_batch_tokens(base) if self._auto_batch else self.micro_batch_tokens
+            with setup_step("adapter"):
+                model, lora = self.runtime.adapter.attach(
+                    base, self.resolved, self._initial_adapter, self._initial_adapter_dir, False, sample_only=True
+                )
+        finally:
+            tc.set_rng_state(rng)
+        # Switch budgets only after a successful load. vLLM can use much larger batches than HF.
+        self.micro_batch_tokens = micro_batch
+        self.sample_batch_tokens = self.runtime.backend.sample_budget(micro_batch)
+        self.model = model
+        self.lm = tc.base_causal_lm(model)
+        self.model_config = self.lm.config
+        self.generation_config = getattr(self.lm, "generation_config", None)
+        self.lora = lora
+        self.varlen = tc.uses_varlen(self.lm)
+        self.params = tc.trainable_named(model) if hasattr(model, "peft_config") else {}
+        for p in model.parameters():
+            p.requires_grad_(False)
+        model.eval()
+        if replan_sampler:
+            # Prefer a warm worker alongside PyTorch. If both copies cannot fit,
+            # strict mode can still score now and evict PyTorch on the next generation.
+            self._sampler = make_sampler(self, strict_fallback=self._sampler)
+        for seq in list(self.snapshots):
+            if not self.snapshots[seq] and self.params:
+                self.snapshots[seq] = {n: p.detach().clone() for n, p in self.params.items()}
+
+    def release_torch_model(self) -> None:
+        """Free a lazy read-only copy before restarting its vLLM-only worker."""
+        if self.model is None:
+            return
+        assert self.sample_only
+        self.params = {}
+        # Lazy sessions have immutable weights and no restored snapshots.
+        # Each snapshot is the starting adapter, which remains on disk.
+        self.snapshots = {seq: {} for seq in self.snapshots}
+        self.model = self.lm = None
+        self.varlen = False
+        gc.collect()
+        if self.device.type == "cuda" and torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+
     @classmethod
     def load(
         cls,
@@ -159,8 +235,9 @@ class LoraEngine:
     ) -> LoraEngine:
         """The base from the models cache plus a fresh LoRA, or the adapter in ``adapter_dir``
         (an artifact's or a saved state's). ``gradient_checkpointing`` None: on CUDA only.
-        When ``sample_only=True``, skips optimizer creation and gradient buffers (and skips
-        attaching a fresh LoRA when ``adapter_dir`` is None)."""
+        When ``sample_only=True``, skips optimizer creation and gradient buffers (and on CUDA
+        defers loading a duplicate in-process PyTorch copy when colocated vLLM can serve the
+        session directly)."""
         if resolved is None:
             with setup_step("model_download"):
                 resolved = resolve_model(model_id)
@@ -168,6 +245,61 @@ class LoraEngine:
             raise RecipeConfigError(f"Model '{model_id}' is a {resolved.family} model; a trainer needs a causal LM.")
         tokenizer = tc.load_tokenizer(resolved)
         processor = load_processor(resolved, tokenizer=tokenizer)
+        config = None
+        est_bytes = 0
+        if (
+            sample_only
+            and tc.nvidia(device)
+            and not (adapter_dir and any((adapter_dir / STATE_DIR / "snapshots").glob("*/weights.safetensors")))
+            and os.environ.get("GRAD_SAMPLER", "auto").strip().lower() != "hf"
+        ):
+            from transformers import AutoConfig
+
+            config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
+            est_bytes = _estimate_base_bytes_from_path(Path(resolved.path), config)
+        # Without both hints, let the eager path inspect the model class and parameter count.
+        if config is not None and getattr(config, "architectures", None) and est_bytes > 0:
+            from transformers import GenerationConfig
+
+            gen_config = GenerationConfig.from_model_config(config)
+            gen_cfg_path = Path(resolved.path) / "generation_config.json"
+            if gen_cfg_path.is_file():
+                try:
+                    raw_gen = json.loads(gen_cfg_path.read_text())
+                    if isinstance(raw_gen, dict) and "eos_token_id" in raw_gen:
+                        gen_config.eos_token_id = raw_gen["eos_token_id"]
+                except (OSError, json.JSONDecodeError):
+                    pass
+            lora_preview = (
+                tc.lora_settings(adapter)
+                if adapter_dir is None
+                else tc.validate_lora_adapter_dir(adapter_dir, adapter, resolved)
+            )
+            max_len = tc.text_max_len(config, max_seq_len)
+            mbt = micro_batch_tokens or tc.default_micro_batch_tokens_for_params(est_bytes // 2)
+            torch.manual_seed(seed)
+            engine = cls(
+                runtime=runtime,
+                resolved=resolved,
+                tokenizer=tokenizer,
+                processor=processor,
+                model=None,
+                model_config=config,
+                generation_config=gen_config,
+                initial_adapter_dir=adapter_dir,
+                initial_adapter=adapter,
+                auto_batch=micro_batch_tokens is None,
+                lora=lora_preview,
+                device=device,
+                max_len=max_len,
+                micro_batch_tokens=mbt,
+                template_revision=template_revision or resolved.template_revision,
+                work_dir=work_dir,
+                sample_only=True,
+            )
+            if isinstance(engine._sampler, HFSampler):
+                engine.ensure_torch_model(replan_sampler=False)
+            return engine
         with setup_step("model_load"):
             runtime = runtime or TorchRuntime.for_device(device)
             base = runtime.adapter.load(resolved, runtime.backend, packed=True)
@@ -191,6 +323,7 @@ class LoraEngine:
             template_revision=template_revision or resolved.template_revision,
             work_dir=work_dir,
             sample_only=sample_only,
+            initial_adapter_dir=adapter_dir,
         )
         if adapter_dir is not None and not sample_only:
             engine.initial = {n: p.detach().to("cpu", copy=True) for n, p in engine.params.items()}
@@ -251,7 +384,13 @@ class LoraEngine:
         """Every sequence fits the trainer and names only vocabulary ids, before any compute: a
         bad id would be an IndexError on the CPU and a device-side assert (a dead CUDA
         context) on a GPU."""
-        vocab = int(self.lm.get_input_embeddings().num_embeddings)
+        if self.lm is not None:
+            vocab = int(self.lm.get_input_embeddings().num_embeddings)
+        else:
+            cfg = self.model_config
+            text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+            raw_vocab = getattr(text_cfg, "vocab_size", None) or getattr(cfg, "vocab_size", None)
+            vocab = int(raw_vocab) if raw_vocab else len(self.tokenizer)
         for i, ids in enumerate(sequences):
             n = len(ids)
             if n < 1:
@@ -516,6 +655,7 @@ class LoraEngine:
         adapter the trainer started from (a fresh LoRA's is the base); ``snapshot:<seq>``: a
         snapshot's frozen copy; or a registered external adapter key (``checkpoint:<id>`` /
         ``artifact:<id>``) for hot-swap sampling."""
+        self.ensure_torch_model()
         if which in self._external_adapters:
             ext_dir = self._external_adapters[which]
             prev_configs = getattr(self.model, "peft_config", None) or {}
@@ -606,6 +746,7 @@ class LoraEngine:
         """Per-token log-probs ``[T]`` for each prompt under the currently active weights (index 0
         is 0: nothing predicts it), matching ``forward`` at ``temperature`` (``temperature=0``
         reports plain ``1.0`` log-probs)."""
+        self.ensure_torch_model()
         self._sampler.on_train_start()
         eff_temp = 1.0 if temperature == 0.0 else float(temperature)
         media_seq = media if media is not None else [() for _ in prompts]
@@ -634,6 +775,7 @@ class LoraEngine:
         """Per-token log-probs ``[T]`` of every datum (index 0 is 0: nothing predicts it) under
         ``weights`` at ``temperature``, and the cross_entropy metrics when every datum carries
         weights."""
+        self.ensure_torch_model()
         self._sampler.on_train_start()
         mask = []
         for d in datums:
@@ -699,7 +841,7 @@ class LoraEngine:
         template's own turn ends are always among them (Gemma 4 stops a tool-calling turn on
         ``<|tool_response>``, which its generation_config may not list)."""
         ids: set[int] = set(end_of_turn_ids(self.tokenizer, self.template_revision))
-        for source in (getattr(self.lm, "generation_config", None), self.tokenizer):
+        for source in (getattr(self.lm, "generation_config", None) or self.generation_config, self.tokenizer):
             eos = getattr(source, "eos_token_id", None)
             ids.update([eos] if isinstance(eos, int) else list(eos or []))
         return sorted(ids)
@@ -744,17 +886,37 @@ class LoraEngine:
         sampler = self._sampler
         return isinstance(sampler, HFSampler) or getattr(sampler, "_fallback", None) is not None
 
-    def sample_max_len(self) -> int:
+    def sample_max_len(self, required_tokens: int = 0, preferred_tokens: int = 0) -> int:
         """Effective maximum total tokens (prompt + max_tokens) for sampling.
 
-        In strict vLLM mode, ensures the worker is started so the limit reflects the profiled
-        KV-cache capacity; in auto mode, items over vLLM's limit route per-item to HFSampler so
-        the full ``self.max_len`` remains available."""
+        In strict vLLM mode the first call profiles the worker. Pass the requested
+        budget to try a larger solo cache if the shared one is too small. In auto mode, items
+        over vLLM's limit route to HFSampler so the full ``self.max_len`` remains available."""
         sampler = getattr(self, "_sampler", None)
         if sampler is not None and bool(getattr(sampler, "strict", False)):
             ensure = getattr(sampler, "ensure_ready", None)
-            if callable(ensure):
-                ensure()
+            if required_tokens or preferred_tokens:
+                cap = getattr(sampler, "context_cap", self.max_len)
+                if required_tokens > cap:
+                    measured = getattr(sampler, "_known_max_model_len", None)
+                    return min(cap, measured) if isinstance(measured, int) and measured > 0 else cap
+                # Plan first so a known-short shared worker need not be started.
+                # A restarted worker must then report its actual KV capacity
+                # before we validate raw prompts or clamp chat completions.
+                ensure_capacity = getattr(sampler, "ensure_capacity", None)
+                if callable(ensure_capacity):
+                    ensure_capacity(required_tokens, preferred_tokens)
+                if callable(ensure):
+                    ensure()
+            elif callable(ensure):
+                # A metadata query after scoring must not evict PyTorch.
+                if getattr(sampler, "_init_error", None) is not None:
+                    ensure()
+                elif getattr(sampler, "_known_max_model_len", None) is None:
+                    solo = getattr(getattr(sampler, "_solo_context", None), "last", None)
+                    if solo is not None:
+                        return min(int(self.max_len), solo)
+                    ensure()
             vllm_max = getattr(sampler, "max_model_len", None)
             if isinstance(vllm_max, int) and vllm_max > 0:
                 return min(int(self.max_len), vllm_max)
@@ -798,6 +960,10 @@ class LoraEngine:
             if scaled_plp_indices
             else items
         )
+        # Zero-token prompt scoring runs in PyTorch. Switch before dispatch so a
+        # mixed streaming batch keeps its original sample indices.
+        if self.model is None and any(item.max_tokens == 0 and item.prompt_logprobs for item in sampler_items):
+            self.ensure_torch_model()
         results = self._sampler.sample_many(sampler_items, weights=weights, abort=abort, on_chunk=on_chunk)
         if scaled_plp_indices:
             by_temp: dict[float, list[int]] = {}
@@ -888,6 +1054,7 @@ class LoraEngine:
     # -- state ------------------------------------------------------------------------------
     def export_peft(self, directory: Path) -> dict[str, Any]:
         """The PEFT adapter (``adapter_config.json`` + ``adapter_model.safetensors``) at ``directory``."""
+        self.ensure_torch_model()
         return tc.export_peft_adapter(self.model, directory, self.resolved)
 
     def manifest(self) -> dict[str, Any]:
@@ -953,7 +1120,10 @@ class LoraEngine:
             self._initial_version += 1
         self._sampler.drop_snapshots(set())
         self.snapshots = {}
-        for path in sorted((state / "snapshots").glob("*/weights.safetensors")):
+        snapshot_files = sorted((state / "snapshots").glob("*/weights.safetensors"))
+        if snapshot_files:
+            self.ensure_torch_model()
+        for path in snapshot_files:
             loaded = load_file(str(path))
             if set(loaded) != set(self.params):
                 raise RecipeConfigError("A saved snapshot doesn't match this model's trainable parameters.")
