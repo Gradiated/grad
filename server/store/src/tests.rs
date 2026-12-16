@@ -2843,6 +2843,49 @@ async fn a_fold_overtaken_by_an_inline_publish_keeps_its_read_plan() {
 }
 
 #[tokio::test]
+async fn local_folds_sign_a_bounded_number_of_inputs_and_need_their_uploads() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "many", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    // 600 pending versions of one part each, on local storage.
+    let mut client = s.client().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_datasets SET version=600 WHERE id='{id}';
+             INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,created_at,format)
+               SELECT '{id}',v,'part-'||v,1,1,1,now(),'parquet' FROM generate_series(1,600) v;"
+        ))
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, &id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            claim["dataset_job"]["version"].as_i64(),
+            claim["dataset_job"]["parts"].as_array().unwrap().len()
+        ),
+        (Some(512), 512)
+    );
+    // A completion naming a file the worker never uploaded fails the attempt.
+    let missing = "0".repeat(64);
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"rewritten":[],"rows":1,"records":1,
+            "files":[{"upload_id":missing,"bucket":0,"ordinal":0,"rows":1,"records":1,"min_ts":null,"max_ts":null}]}});
+    let job = claim["id"].as_str().unwrap();
+    assert_eq!(
+        s.fold_complete(job, &done).await.unwrap()["status"],
+        "failed"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     let Some(db) = Database::new().await else {
         return;

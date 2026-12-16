@@ -19,6 +19,8 @@ const MAX_BITS: i32 = 12;
 /// Rows per base file: a bucket spans a few files sorted by time.
 const FOLD_FILE_ROWS: i64 = 256_000;
 const FOLD_ATTEMPTS: i32 = 3;
+/// The most inputs (base, delta and part files) a fold signs on local storage.
+const LOCAL_INPUTS: usize = 512;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FoldSettings {
@@ -414,7 +416,16 @@ impl Store {
             .max_rows
             .max(base.as_ref().map_or(0, |b| b.rows))
             .min(SETTINGS.max_chunk_rows);
-        let version = chunk_end(&parts, head, max_rows, SETTINGS.max_parts);
+        // Local storage signs each input with a ticket from a bounded registry
+        // (4,096, shared): a fold's inputs stay well within it.
+        let max_parts = match self.objects()? {
+            crate::Objects::Local(_) => LOCAL_INPUTS
+                .saturating_sub(base.as_ref().map_or(0, |b| b.files.len()))
+                .saturating_sub(delta.as_ref().map_or(0, |d| d.files.len()))
+                .max(1),
+            crate::Objects::S3(_) => SETTINGS.max_parts,
+        };
+        let version = chunk_end(&parts, head, max_rows, max_parts);
         parts.retain(|p| p.version <= version);
         Ok(Window::Input(Box::new(FoldInput {
             dataset_id: dataset.into(),
@@ -857,7 +868,12 @@ impl Store {
             .ok_or(StoreError::InvalidRecord)?
         {
             let key = job_blob(ws, id, attempt, &digest(f, "upload_id")?);
-            let bytes = self.objects()?.head(&key).await? as i64;
+            // A file the worker never uploaded is a result that can't commit.
+            let bytes = match self.objects()?.head(&key).await {
+                Ok(size) => size as i64,
+                Err(StoreError::NotFound) => return Err(StoreError::InvalidRecord),
+                Err(e) => return Err(e),
+            };
             written.push(FoldFile {
                 bucket: small(f, "bucket")?,
                 ordinal: small(f, "ordinal")?,
