@@ -38,7 +38,7 @@ struct CachedSigner {
 
 struct LookupFailure {
     at: Instant,
-    ordinary_timeout: bool,
+    short_ordinary_timeout: bool,
 }
 
 impl CachedSigner {
@@ -65,6 +65,19 @@ pub(super) struct Signers {
 }
 
 impl Signers {
+    #[cfg(test)]
+    pub(super) async fn simulate_revocation(&self) {
+        *self.cache.lock().await = None;
+    }
+
+    #[cfg(test)]
+    pub(super) async fn check_short_registration(&self, store: &Store) {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        assert!(self.refresh(store, now, false, deadline).await.is_err());
+        assert!(self.cache.lock().await.is_none());
+    }
+
     #[cfg(test)]
     pub(super) async fn simulate_idle(&self) {
         let mut current = self.cache.lock().await;
@@ -212,7 +225,7 @@ impl Signers {
                 if cache
                     .failure
                     .as_ref()
-                    .is_some_and(|f| f.at >= requested && !(force && f.ordinary_timeout))
+                    .is_some_and(|f| f.at >= requested && !(force && f.short_ordinary_timeout))
                 {
                     if force || cache.remaining().is_zero() {
                         return Err(Problem::unavailable());
@@ -271,6 +284,10 @@ impl Signers {
         if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
             let signer = cache.signer.clone();
             drop(current);
+            // The store allows three seconds for a complete transaction.
+            // Only a caller with less time can cut that watchdog short.
+            let shortened = deadline.saturating_duration_since(tokio::time::Instant::now())
+                < Duration::from_secs(3);
             let lookup = store.transfer_signer(signer.key.public_key().as_ref());
             let result = tokio::time::timeout_at(deadline, lookup).await;
             current = self.cache.lock().await;
@@ -294,7 +311,7 @@ impl Signers {
                     Err(_) | Ok(Err(_)) => {
                         cache.failure = Some(LookupFailure {
                             at: Instant::now(),
-                            ordinary_timeout: !force && result.is_err(),
+                            short_ordinary_timeout: !force && shortened && result.is_err(),
                         });
                         return Err(Problem::unavailable());
                     }
@@ -303,6 +320,13 @@ impl Signers {
         }
         *current = None;
         drop(current);
+        // Never start a new registration at the tail of a queued request.
+        // Leave at least one full PostgreSQL statement timeout for its insert.
+        if deadline.saturating_duration_since(tokio::time::Instant::now())
+            < Duration::from_millis(1200)
+        {
+            return Err(Problem::unavailable());
+        }
         let bytes = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| Problem::internal())?;
         let key = Ed25519KeyPair::from_pkcs8(bytes.as_ref()).map_err(|_| Problem::internal())?;
@@ -358,6 +382,8 @@ impl Signers {
         if now >= signer.rotate_at {
             return Err(Problem::unavailable());
         }
+        // Lifetime starts at signer selection so every URL in the response
+        // expires inside its registration, even across a rotation boundary.
         let until = now + seconds as i64;
         let plain = serde_json::to_vec(&(method, until, grant)).map_err(|_| Problem::internal())?;
         let mut nonce = [0u8; 12];
