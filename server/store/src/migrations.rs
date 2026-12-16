@@ -45,9 +45,16 @@ impl Store {
         client.batch_execute(
             "SET statement_timeout = 0; SET idle_in_transaction_session_timeout = 0; SET lock_timeout = 0"
         ).await?;
-        client
-            .query_one("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
-            .await?;
+        // A blocking SELECT would hold a snapshot while waiting for the
+        // migrator, which must itself wait for old snapshots during CREATE
+        // INDEX CONCURRENTLY. Release the snapshot between attempts.
+        while !client
+            .query_one("SELECT pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
+            .await?
+            .try_get::<_, bool>(0)?
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         client.batch_execute(
             "SET lock_timeout = 5000;
              CREATE TABLE IF NOT EXISTS grad_schema_migrations (
@@ -88,8 +95,31 @@ async fn versions(client: &PgClient) -> Result<HashSet<String>, Error> {
 }
 
 async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<(), Error> {
+    // A concurrent index build cannot run inside a transaction. The session
+    // advisory lock still serializes migrations. A cancelled build can leave
+    // an invalid index, and a crash before recording success can leave a valid one.
+    let concurrent = migration.version == "0035";
+    if concurrent {
+        if client
+            .query_opt(
+                "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+             WHERE c.relname='grad_jobs_dataset_fold_history_idx'
+               AND i.indrelid='grad_jobs'::regclass AND NOT i.indisvalid",
+                &[],
+            )
+            .await?
+            .is_some()
+        {
+            client
+                .batch_execute("DROP INDEX CONCURRENTLY grad_jobs_dataset_fold_history_idx")
+                .await?;
+        }
+        client.batch_execute(migration.sql).await?;
+    }
     let tx = client.transaction().await?;
-    tx.batch_execute(migration.sql).await?;
+    if !concurrent {
+        tx.batch_execute(migration.sql).await?;
+    }
     tx.execute(
         "INSERT INTO grad_schema_migrations(version,name) VALUES ($1,$2)",
         &[&migration.version, &migration.name],

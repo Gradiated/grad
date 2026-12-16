@@ -397,7 +397,20 @@ async fn complete(
     match job_kind(&id)? {
         "trainer" => return Ok(Json(s.store.trainer_complete(&id, &req).await?)),
         "import" => return Ok(Json(s.store.import_complete(&id, &req).await?)),
-        "dataset" => return Ok(Json(s.store.fold_complete(&id, &req).await?)),
+        "dataset" => {
+            if !matches!(
+                req["status"].as_str(),
+                Some("completed" | "failed" | "abandoned")
+            ) {
+                return Err(Problem::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unsupported_completion",
+                    "Unsupported completion",
+                    "A fold must be completed, failed or abandoned.",
+                ));
+            }
+            return Ok(Json(s.store.fold_complete(&id, &req).await?));
+        }
         "eval" => {
             return Ok(Json(
                 evals::complete_worker(&s.store, &w.key, &id, &req).await?,

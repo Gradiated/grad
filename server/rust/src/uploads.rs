@@ -28,9 +28,8 @@ const MAX_INFLATED: u64 = 256 * 1024 * 1024;
 pub(super) struct Uploads {
     directory: PathBuf,
     tickets: Tickets<Ticket>,
-    read_tickets: Tickets<String>,
-    // Stateless local fold grants use a dedicated key, separate from PUT grants.
-    fold_cipher: std::sync::Arc<aes_gcm::Aes256Gcm>,
+    // Stateless local download grants use a dedicated key, separate from PUT grants.
+    read_cipher: std::sync::Arc<aes_gcm::Aes256Gcm>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,13 +51,12 @@ fn validate_hash(sha: &str) -> Result<()> {
 }
 
 impl Uploads {
-    pub fn new(directory: PathBuf) -> Self {
-        Self {
+    pub fn new(directory: PathBuf) -> Result<Self> {
+        Ok(Self {
             directory,
             tickets: Tickets::new(),
-            read_tickets: Tickets::new(),
-            fold_cipher: std::sync::Arc::new(transfer::fold_cipher()),
-        }
+            read_cipher: std::sync::Arc::new(transfer::read_cipher()?),
+        })
     }
 
     fn location(&self, workspace: &str, sha: &str) -> Result<PathBuf> {
@@ -311,11 +309,7 @@ pub(crate) async fn receive_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Body> {
-    let key = state
-        .uploads
-        .read_tickets
-        .resolve(&token)
-        .or_else(|_| transfer::decrypt(&state.uploads.fold_cipher, &token))?;
+    let key: String = transfer::decrypt(&state.uploads.read_cipher, &token)?;
     Ok(Body::from_stream(
         state.store.objects()?.stream(&key).await?,
     ))
@@ -324,11 +318,7 @@ pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
     if let Some(url) = state.store.objects()?.signed_get(key).await? {
         return Ok(url);
     }
-    let (token, _) = state.uploads.read_tickets.issue(key.to_owned())?;
-    Ok(format!(
-        "{}/objects/{token}",
-        state.public_url.as_deref().unwrap_or_default()
-    ))
+    local_read_url(state, key, 900)
 }
 
 /// Local grants last as long as S3 links without retaining per-file state.
@@ -336,8 +326,12 @@ pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Resul
     if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
         return Ok(url);
     }
+    local_read_url(state, key, seconds)
+}
+
+fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
     let (token, _) = transfer::seal(
-        &state.uploads.fold_cipher,
+        &state.uploads.read_cipher,
         &key,
         time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds),
     )?;
@@ -375,13 +369,19 @@ mod transfer {
         )
     }
     fn cipher(key: &[u8; 32]) -> Aes256Gcm {
+        derive(key, b"grad-upload-ticket-v1:")
+    }
+    fn derive(key: &[u8; 32], domain: &[u8]) -> Aes256Gcm {
         let digest = Sha256::new()
-            .chain_update(b"grad-upload-ticket-v1:")
+            .chain_update(domain)
             .chain_update(key)
             .finalize();
         Aes256Gcm::new(&digest)
     }
     pub(super) fn shared_key() -> Result<Option<Aes256Gcm>> {
+        Ok(configured_key()?.as_ref().map(cipher))
+    }
+    fn configured_key() -> Result<Option<[u8; 32]>> {
         let Some(key) = std::env::var("GRAD_SECRETS_KEY")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -393,13 +393,19 @@ mod transfer {
             .ok()
             .and_then(|b| b.try_into().ok())
             .ok_or_else(Problem::unavailable)?;
-        Ok(Some(cipher(&key)))
+        Ok(Some(key))
     }
     pub(super) fn issue(cipher: &Aes256Gcm, ticket: &Ticket) -> Result<(String, String)> {
         let until = OffsetDateTime::now_utc() + time::Duration::minutes(15);
         seal(cipher, ticket, until)
     }
-    pub(super) fn fold_cipher() -> Aes256Gcm {
+    pub(super) fn read_cipher() -> Result<Aes256Gcm> {
+        Ok(download_key(configured_key()?))
+    }
+    fn download_key(key: Option<[u8; 32]>) -> Aes256Gcm {
+        if let Some(key) = key {
+            return derive(&key, b"grad-download-ticket-v1:");
+        }
         use aes_gcm::aead::OsRng;
         Aes256Gcm::new(&Aes256Gcm::generate_key(&mut OsRng))
     }
@@ -441,15 +447,19 @@ mod transfer {
     }
     #[test]
     fn local_fold_grants_are_stateless_and_expire() {
-        let key = fold_cipher();
+        let key = download_key(Some([7; 32]));
         let now = OffsetDateTime::now_utc();
         let until = now + std::time::Duration::from_secs(crate::datasets::FOLD_INPUT_SECONDS);
         let (first, _) = seal(&key, &"first", until).unwrap();
         for i in 0..8192 {
             seal(&key, &i.to_string(), until).unwrap();
         }
-        assert_eq!(decrypt::<String>(&key, &first).unwrap(), "first");
-        assert!(open(&cipher(&[7; 32]), &first).is_err());
+        assert_eq!(
+            decrypt::<String>(&download_key(Some([7; 32])), &first).unwrap(),
+            "first"
+        );
+        assert!(decrypt::<String>(&cipher(&[7; 32]), &first).is_err());
+        assert!(decrypt::<String>(&download_key(None), &first).is_err());
         let (expired, _) = seal(&key, &"old", now).unwrap();
         assert!(decrypt::<String>(&key, &expired).is_err());
     }
