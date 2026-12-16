@@ -17,6 +17,8 @@ WHERE j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
   -- A provider sync pins the dataset's head: it waits for a pending version's fold.
   AND (j.kind<>'import' OR j.payload->'source'->>'kind' IS DISTINCT FROM 'provider' OR NOT EXISTS (
       SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.version>d.ready_version))
+  -- Workers run only dataset folds; the recovery loop retires legacy filters and exports.
+  AND (j.kind<>'dataset' OR j.payload->>'op'='fold')
   AND ($4::float8 IS NULL OR j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=$4)
   AND (j.kind<>'train' OR EXISTS (
       SELECT FROM grad_runs r WHERE r.id=j.id AND ($3::text[] IS NULL OR r.recipe_kind=ANY($3))
