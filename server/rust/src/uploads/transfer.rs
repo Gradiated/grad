@@ -58,6 +58,25 @@ impl Signers {
         cache.retry_after = None;
     }
 
+    #[cfg(test)]
+    pub(super) async fn check_queued_deadline(&self, store: &Store) {
+        let before = self.0.lock().await.as_ref().unwrap().verified;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let result = self
+            .refresh(
+                store,
+                OffsetDateTime::now_utc().unix_timestamp(),
+                true,
+                deadline,
+            )
+            .await;
+        assert!(result.is_ok());
+        let current = self.0.lock().await;
+        let cache = current.as_ref().unwrap();
+        assert_eq!(cache.verified, before);
+        assert!(cache.failed_at.is_none() && cache.retry_after.is_none());
+    }
+
     pub(super) async fn prepare_fold(&self, store: &Store) -> Result<()> {
         self.current(store, OffsetDateTime::now_utc().unix_timestamp(), true)
             .await?;
@@ -65,16 +84,23 @@ impl Signers {
     }
 
     async fn current(&self, store: &Store, now: i64, force: bool) -> Result<Arc<Signer>> {
-        tokio::time::timeout(Duration::from_secs(5), self.refresh(store, now, force))
-            .await
-            .map_err(|_| Problem::unavailable())?
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        self.refresh(store, now, force, deadline).await
     }
 
-    async fn refresh(&self, store: &Store, now: i64, force: bool) -> Result<Arc<Signer>> {
+    async fn refresh(
+        &self,
+        store: &Store,
+        now: i64,
+        force: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<Signer>> {
         // Concurrent fold preparations share the lookup that completed while
         // they waited. A later fold still checks before issuing long links.
         let requested = Instant::now();
-        let mut current = self.0.lock().await;
+        let mut current = tokio::time::timeout_at(deadline, self.0.lock())
+            .await
+            .map_err(|_| Problem::unavailable())?;
         if let Some(cache) = current.as_mut().filter(|c| now < c.signer.rotate_at) {
             let signer = &cache.signer;
             // Only callers already waiting share a failed cold lookup.
@@ -91,13 +117,12 @@ impl Signers {
             }) {
                 return Ok(signer.clone());
             }
-            // current() bounds queueing and execution together. Cancellation
-            // while waiting for capacity must not mark the signer as failed.
-            match store
-                .transfer_signer(signer.key.public_key().as_ref())
-                .await
-            {
-                Ok(registration) => {
+            // One deadline covers queueing, lookup and any required rotation.
+            // Expiring in the queue is neither a failed check nor a renewal.
+            let lookup = store.transfer_signer(signer.key.public_key().as_ref());
+            match tokio::time::timeout_at(deadline, lookup).await {
+                Err(_) => return cache.during_outage(),
+                Ok(Ok(registration)) => {
                     // A missing or changed row must not survive a failed rotation.
                     if registration.is_some_and(|row| {
                         let key = row.payload_key.map(Zeroizing::new);
@@ -111,7 +136,7 @@ impl Signers {
                         return Ok(signer.clone());
                     }
                 }
-                Err(_) => {
+                Ok(Err(_)) => {
                     // A failed lookup is not a revocation. Limit stale use to
                     // one extra check interval, and keep retrying during it.
                     let failed = Instant::now();
@@ -130,13 +155,14 @@ impl Signers {
         let mut payload_key = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *payload_key).map_err(|_| Problem::internal())?;
         let rotate_at = now + DAY;
-        store
-            .register_transfer_signer(
-                key.public_key().as_ref(),
-                rotate_at + MAX_TTL as i64,
-                payload_key.as_slice(),
-            )
-            .await?;
+        let registration = store.register_transfer_signer(
+            key.public_key().as_ref(),
+            rotate_at + MAX_TTL as i64,
+            payload_key.as_slice(),
+        );
+        tokio::time::timeout_at(deadline, registration)
+            .await
+            .map_err(|_| Problem::unavailable())??;
         let signer = Arc::new(Signer {
             key,
             payload_key,
