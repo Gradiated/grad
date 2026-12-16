@@ -891,7 +891,7 @@ class LoraEngine:
                 cap = getattr(sampler, "context_cap", self.max_len)
                 if required_tokens > cap:
                     measured = getattr(sampler, "_known_max_model_len", None)
-                    return min(cap, measured) if isinstance(measured, int) else cap
+                    return min(cap, measured) if isinstance(measured, int) and measured > 0 else cap
                 # Plan first so a known-short shared worker need not be started.
                 # A restarted worker must then report its actual KV capacity
                 # before we validate raw prompts or clamp chat completions.

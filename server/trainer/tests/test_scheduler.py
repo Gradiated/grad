@@ -433,16 +433,19 @@ class WorkerSchedulerTests(TorchCase):
         second = _QueuedSample({}, {"prompts": [{"continue": {}}]}, prompts, (), 2)
         small = _QueuedSample({}, {"prompts": [{"tokens": []}]}, [([5], False, ())], (), 3)
         with mock.patch("grad_trainer.session.MAX_MEDIA_BYTES_PER_OP", 10):
-            self.assertEqual(_next_sample_batch([first, second, small], 128), [first, small])
+            self.assertEqual(_next_sample_batch([first, second, small], 128, 256), [first, small])
 
         mixed = _QueuedSample(
             {}, {"prompts": [{"continue": {}}, {"continue": {}}], "prompt_logprobs": True},
             [([5], False, ()), ([5] * 128, False, ())], (), 2,
         )
         small.request["prompt_logprobs"] = True
-        self.assertEqual(_next_sample_batch([small, mixed], 128), [small])
-        self.assertEqual(_next_sample_batch([mixed, small], 128), [mixed])
-        self.assertEqual(_next_sample_batch([mixed, small], 256), [mixed, small])
+        self.assertEqual(_next_sample_batch([small, mixed], 128, 256), [small])
+        self.assertEqual(_next_sample_batch([mixed, small], 128, 256), [mixed])
+        self.assertEqual(_next_sample_batch([mixed, small], 256, 256), [mixed, small])
+        # Past the trainer limit there is no PyTorch scoring pass to isolate.
+        mixed.prompts[1] = ([5] * 257, False, ())
+        self.assertEqual(_next_sample_batch([mixed, small], 128, 256), [mixed, small])
 
     def test_stalled_continuation_runs_after_claimed_requests_that_fit(self) -> None:
         from grad_trainer.sampler import HFSampler

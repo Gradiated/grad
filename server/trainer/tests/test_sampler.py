@@ -2092,6 +2092,19 @@ class SampleOnlyLazyTorchTests(TorchCase):
             self.assertTrue(sampler._vllm_only)
             self.assertEqual(eng.sample_max_len(), 2048)
 
+    def test_single_multi_chat_request_uses_largest_preferred_budget(self) -> None:
+        with self._shared_session() as (eng, session, prompt, long_prompt, _):
+            chat = {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []}
+            prompts = [(long_prompt[:950], False, ()), (prompt, False, ())]
+            # The same two prompts can be two independent operations or one.
+            merged = session.sample_batch(0, [chat, chat], weights="current", pre_prompts=prompts)
+            self.assertEqual([outcome.sampled_tokens for outcome in merged], [74, 100])
+            self.assertFalse(eng._sampler._vllm_only)
+            single = {**chat, "prompts": chat["prompts"] * 2}
+            outcomes = session.sample_batch(0, [single], weights="current", pre_prompts=prompts)
+            self.assertEqual(outcomes[0].sampled_tokens, 200)
+            self.assertTrue(eng._sampler._vllm_only)
+
     def test_merged_chat_clamps_without_disrupting_raw_sibling(self) -> None:
         with self._shared_session() as (eng, session, prompt, long_prompt, _):
             worker = eng._sampler._proc

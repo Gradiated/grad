@@ -373,7 +373,7 @@ class _QueuedSample:
     minimum: int
 
 
-def _next_sample_batch(pending: list[_QueuedSample], limit: int) -> list[_QueuedSample]:
+def _next_sample_batch(pending: list[_QueuedSample], limit: int, trainer_limit: int) -> list[_QueuedSample]:
     """Select compatible ops against the live cache, preserving order among runnable ops."""
     first = next((op for op in pending if op.minimum <= limit), None)
     if first is None:
@@ -388,7 +388,7 @@ def _next_sample_batch(pending: list[_QueuedSample], limit: int) -> list[_Queued
         # A full continuation requesting prompt logprobs needs a separate
         # PyTorch scoring pass. Keep a loader failure local to that op.
         if op.request.get("prompt_logprobs") and any(
-            "continue" in wire and len(tokens) >= limit
+            "continue" in wire and limit <= len(tokens) <= trainer_limit
             for wire, (tokens, _, _) in zip(op.request["prompts"], op.prompts)
         ):
             if op is first:
@@ -397,7 +397,7 @@ def _next_sample_batch(pending: list[_QueuedSample], limit: int) -> list[_Queued
         # Individual requests were checked at claim time. The merged call
         # also has to fit the decoded media budget.
         size = sum(len(item.raw_bytes) for _, _, media in op.prompts for item in media)
-        if size <= remaining:
+        if op is first or size <= remaining:
             batch.append(op)
             remaining -= size
     return batch
@@ -477,7 +477,7 @@ class Session:
 
     def validate_sample_prompts(
         self, request: dict[str, Any], prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]],
-        *, check_capacity: bool = True,
+        *, check_capacity: bool = True, merged_ops: bool = False,
     ) -> int:
         """Validate one op and return the context needed to start generation.
 
@@ -518,14 +518,14 @@ class Session:
                     continue
                 if "messages" in p:
                     required = max(required, len(tokens) + 1)
-                    # A preferred-only resize could invalidate other prompts
-                    # already admitted to a batch. Clamp those completions.
-                    if len(wire) == 1:
-                        preferred = min(len(tokens) + asked, e.max_len)
+                    preferred = max(preferred, min(len(tokens) + asked, e.max_len))
                 else:
                     required = max(required, len(tokens) + asked)
             if check_capacity and required <= e.max_len:
-                sample_limit = _effective_sample_max_len(e, required, preferred)
+                # Honor a single chat request's longest prompt. An optional
+                # resize must not invalidate other ops or raw token budgets.
+                allow_growth = not merged_ops and all("messages" in p for p in wire)
+                sample_limit = _effective_sample_max_len(e, required, preferred if allow_growth else 0)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
             if sample_limit < e.max_len
@@ -555,6 +555,7 @@ class Session:
         weights: str,
         seed: int | None,
         seeds: list[int | None] | None = None,
+        merged_ops: bool = False,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
         media_resolver: MediaResolver | None = None,
         on_chunk: StreamCallback = None,
@@ -568,7 +569,7 @@ class Session:
             if pre_prompts is None
             else pre_prompts
         )
-        minimum = self.validate_sample_prompts(request, prompts)
+        minimum = self.validate_sample_prompts(request, prompts, merged_ops=merged_ops)
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
         temperature = float(request.get("temperature", 1.0))
@@ -776,6 +777,7 @@ class Session:
                     abort=abort,
                     weights=resolved_weights,
                     seed=secrets.randbelow(2**31),
+                    merged_ops=len(unseeded_reqs) > 1,
                     pre_prompts=unseeded_pre,
                     on_chunk=None,
                 )
@@ -798,6 +800,7 @@ class Session:
             weights=resolved_weights,
             seed=None,
             seeds=per_prompt_seeds,
+            merged_ops=len(requests) > 1,
             pre_prompts=pre_prompts,
             on_chunk=on_chunk if len(requests) == 1 else None,
         )
@@ -1385,7 +1388,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 strict = getattr(sampler, "strict", False)
                 cap = getattr(sampler, "context_cap", engine.max_len) if strict else engine.max_len
                 limit = _dispatch_limit(sampler, cap) if strict else cap
-                batch = _next_sample_batch(pending, limit)
+                batch = _next_sample_batch(pending, limit, engine.max_len)
                 need = batch[0].minimum
                 if strict and need and (need > limit or not getattr(sampler, "worker_ready", True)):
                     # Profile once at dispatch. A cold start may shrink the
@@ -1395,7 +1398,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     else:
                         sampler.ensure_ready()
                         limit = _dispatch_limit(sampler, cap)
-                    batch = _next_sample_batch(pending, limit)
+                    batch = _next_sample_batch(pending, limit, engine.max_len)
                 valid_ops = [item.op for item in batch]
                 valid_reqs = [item.request for item in batch]
                 valid_prompts = [prompt for item in batch for prompt in item.prompts]
