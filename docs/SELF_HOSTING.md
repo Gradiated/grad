@@ -361,7 +361,7 @@ phase arrives too late. A missing Secret or key can leave the hook Pod in
 `CreateContainerConfigError`. The Job has no deadline by default.
 
 With `migrations.enabled=true`, set `migrations.activeDeadlineSeconds` to a
-positive integer to bound the entire Job, including startup, database
+value from 1 to 2147483647 seconds to bound the Job, including startup, database
 locks and retries. This works with either database Secret. Rehearse the
 longest upgrade on a disposable database before choosing a limit. Leave
 time for Pod termination and failure reporting before the Helm or Argo CD

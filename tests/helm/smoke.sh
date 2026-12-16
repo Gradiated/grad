@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install the grad chart on a throwaway kind cluster and exercise it:
-# readiness, the migrations Job, worker auth by service-account token
+# readiness, migration Job deadlines for a missing Secret and missing key,
+# successful migrations, worker auth by service-account token
 # (workers.auth=kubernetes), a run claimed by a `train` worker while both
 # API pods are force-deleted, `helm upgrade` under traffic (no request may fail
 # while the API pods roll) and `helm uninstall`.
@@ -68,20 +69,24 @@ step "migration deadline with a missing Secret or key"
 kubectl -n "$NS" create secret generic missing-key
 for fixture in missing-secret missing-key; do
   helm template "$fixture" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" \
-    --set "migrations.databaseSecretName=$fixture,migrations.activeDeadlineSeconds=45" \
+    --set "migrations.databaseSecretName=$fixture,migrations.activeDeadlineSeconds=90" \
     --show-only templates/migrations-job.yaml | kubectl -n "$NS" create -f -
-done
-for fixture in missing-secret missing-key; do
+  # Wait on the named Job until its controller has created an active Pod.
+  # Observe this fixture before starting the next fixture's deadline.
   job="$fixture-grad-migrate"
-  kubectl -n "$NS" wait --for=create pod -l "job-name=$job" --timeout=15s
+  kubectl -n "$NS" wait --for=jsonpath='{.status.active}'=1 "job/$job" --timeout=25s
+  pod=$(kubectl -n "$NS" get pods -l "job-name=$job" -o name)
+  [[ $pod == pod/* && $pod != *$'\n'* ]] || { echo "FAIL: expected one Pod for $job, got '$pod'" >&2; exit 1; }
   kubectl -n "$NS" wait --for=jsonpath='{.status.containerStatuses[0].state.waiting.reason}'=CreateContainerConfigError \
-    pod -l "job-name=$job" --timeout=20s
+    "$pod" --timeout=40s
 done
 for fixture in missing-secret missing-key; do
   job="$fixture-grad-migrate"
-  kubectl -n "$NS" wait --for=condition=Failed "job/$job" --timeout=120s
-  test "$(kubectl -n "$NS" get "job/$job" -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}')" = DeadlineExceeded
+  kubectl -n "$NS" wait --for=condition=Failed "job/$job" --timeout=150s
+  reason=$(kubectl -n "$NS" get "job/$job" -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}')
+  [ "$reason" = DeadlineExceeded ] || { echo "FAIL: $job failed with '$reason'" >&2; exit 1; }
 done
+kubectl -n "$NS" delete job/missing-secret-grad-migrate job/missing-key-grad-migrate secret/missing-key --timeout=60s
 
 step "helm install"
 helm install "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --wait --timeout 6m

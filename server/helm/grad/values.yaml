@@ -174,6 +174,7 @@ migrations:
   # the migration hook only. Empty uses the API Secret as before.
   databaseSecretName: ""
   # Optional positive Job deadline in seconds, including startup and retries.
+  # The chart limits values to 2147483647 to stay within signed 32-bit tooling.
   # Omit for no deadline. Allow enough time for the longest migration.
   # activeDeadlineSeconds: 900
   backoffLimit: 3
