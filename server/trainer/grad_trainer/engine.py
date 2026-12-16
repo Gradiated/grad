@@ -878,7 +878,7 @@ class LoraEngine:
         sampler = self._sampler
         return isinstance(sampler, HFSampler) or getattr(sampler, "_fallback", None) is not None
 
-    def sample_max_len(self, required_tokens: int = 0) -> int:
+    def sample_max_len(self, required_tokens: int = 0, preferred_tokens: int = 0) -> int:
         """Effective maximum total tokens (prompt + max_tokens) for sampling.
 
         In strict vLLM mode the first call profiles the worker. Pass the requested
@@ -886,12 +886,16 @@ class LoraEngine:
         over vLLM's limit route to HFSampler so the full ``self.max_len`` remains available."""
         sampler = getattr(self, "_sampler", None)
         if sampler is not None and bool(getattr(sampler, "strict", False)):
+            ensure_capacity = getattr(sampler, "ensure_capacity", None)
+            if (required_tokens or preferred_tokens) and callable(ensure_capacity):
+                ensure_capacity(required_tokens, preferred_tokens)
             ensure = getattr(sampler, "ensure_ready", None)
             if callable(ensure) and getattr(sampler, "_known_max_model_len", None) is None:
+                # A limit query after scoring can reuse the previous solo profile.
+                solo = getattr(sampler, "_solo_known_max_model_len", None)
+                if not (required_tokens or preferred_tokens) and solo is not None:
+                    return min(int(self.max_len), solo)
                 ensure()
-            ensure_capacity = getattr(sampler, "ensure_capacity", None)
-            if required_tokens and callable(ensure_capacity):
-                ensure_capacity(required_tokens)
             vllm_max = getattr(sampler, "max_model_len", None)
             if isinstance(vllm_max, int) and vllm_max > 0:
                 return min(int(self.max_len), vllm_max)

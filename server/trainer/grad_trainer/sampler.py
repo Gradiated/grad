@@ -970,6 +970,7 @@ class VLLMSampler:
         self._use_plan(_VLLMPlan(python_bin, memory_mode, gpu_memory_utilization, total_vram, base_bytes, kv_per_tok))
         self._solo_plan: _VLLMPlan | None = None
         self._solo_known_max_model_len: int | None = None
+        self._warm_known_max_model_len: int | None = None
         self._warm_failed = False
         self._max_model_len: int | None = None
         self._known_max_model_len: int | None = None
@@ -1385,28 +1386,55 @@ class VLLMSampler:
             return self.engine.runtime.backend.sample_budget(self.engine.micro_batch_tokens)
         return self._hf_sample_batch_tokens
 
-    def _restore_solo_plan(self, reason: str) -> None:
+    def _switch_to_solo(self, *, warm_failed: bool) -> None:
         assert self._solo_plan is not None
         if self.engine._sampler is not self:
             raise RuntimeError("Cannot restart a replaced vLLM sampler.")
         self._cleanup_worker(graceful=True)
-        logs.log("warn", f"Cannot keep PyTorch beside vLLM ({reason}). Restarting vLLM alone.", sampler="vllm")
         self._use_plan(self._solo_plan)
         self._solo_plan = None
+        self._warm_known_max_model_len = self._known_max_model_len
         self._known_max_model_len = self._solo_known_max_model_len
         self._vllm_only = True
-        self._warm_failed = True
+        self._warm_failed = warm_failed
 
-    def ensure_capacity(self, required_tokens: int) -> None:
-        """Try the larger solo cache before rejecting or truncating a generation."""
-        if self._solo_plan is None or required_tokens <= self.max_model_len:
+    def ensure_capacity(self, required_tokens: int, preferred_tokens: int = 0) -> None:
+        """Try solo vLLM only if it can meet the minimum and improve the usable budget."""
+        if self._solo_plan is None:
+            return
+        target = max(required_tokens, preferred_tokens)
+        if self._known_max_model_len is None and target <= self.max_model_len:
+            # The warm estimate fits, but the first KV profile may be smaller.
+            self.ensure_ready()
+        if self._solo_plan is None or target <= self.max_model_len:
             return
         solo_limit = self._solo_known_max_model_len or self._solo_plan.max_model_len(self.engine)
-        if solo_limit <= self.max_model_len:
+        if required_tokens > solo_limit or solo_limit <= self.max_model_len:
             return
-        # Scoring came first. The warm worker's measured limit must not cap
-        # the first profile of the solo worker.
-        self._restore_solo_plan(f"request needs {required_tokens} tokens, warm limit is {self.max_model_len}")
+
+        # A long request is not a failure of the warm worker. Keep its profile
+        # for the next forward, and roll back if the larger cache doesn't work.
+        warm_plan = self._plan
+        self._switch_to_solo(warm_failed=False)
+        self.engine.release_torch_model()
+        self.engine.sample_batch_tokens = self._vllm_batch_tokens
+        try:
+            # A speculative startup must not cache an init error on the session.
+            self._start_worker()
+            if self.max_model_len >= required_tokens and self.max_model_len > (self._warm_known_max_model_len or 0):
+                return
+            reason = f"profiled context {self.max_model_len} cannot improve this request"
+        except Exception as exc:
+            reason = str(exc)
+        logs.log("warn", f"Cannot extend vLLM context ({reason}). Restoring shared worker.", sampler="vllm")
+        self._cleanup_worker(graceful=True)
+        self._solo_plan = self._plan
+        self._solo_known_max_model_len = self._known_max_model_len
+        self._use_plan(warm_plan)
+        self._known_max_model_len = self._warm_known_max_model_len
+        self._vllm_only = False
+        self.engine.ensure_torch_model(replan_sampler=False)
+        self.engine.sample_batch_tokens = self._vllm_batch_tokens
         self.ensure_ready()
 
     def _ensure_worker_or_fallback(self) -> bool:
@@ -1435,7 +1463,8 @@ class VLLMSampler:
                 reason = f"profiled context {self.max_model_len} below {limit}"
             except Exception as exc:
                 reason = str(exc)
-            self._restore_solo_plan(reason)
+            logs.log("warn", f"Cannot keep PyTorch beside vLLM ({reason}). Restarting vLLM alone.", sampler="vllm")
+            self._switch_to_solo(warm_failed=True)
         if self._vllm_only:
             self.engine.release_torch_model()
             self.engine.sample_batch_tokens = self._vllm_batch_tokens
@@ -1706,6 +1735,8 @@ class VLLMSampler:
                     raise
                 return results
 
+        if getattr(self, "_solo_plan", None) is not None:
+            self.ensure_capacity(max(len(item.prompt_tokens) + item.max_tokens for item in active_items))
         if not self._ensure_worker_or_fallback():
             assert self._fallback is not None
             if on_chunk is not None:
@@ -1713,9 +1744,6 @@ class VLLMSampler:
             return self._fallback.sample_many(items, weights=weights, abort=abort)
 
         vllm_max_len = getattr(self, "_max_model_len", None)
-        if vllm_max_len is not None and self.strict and self._solo_plan is not None:
-            self.ensure_capacity(max(len(item.prompt_tokens) + item.max_tokens for item in active_items))
-            vllm_max_len = self.max_model_len
         hf_overflow: list[tuple[int, SampleItem]] = []
         if vllm_max_len is not None:
             kept_indices: list[int] = []
@@ -2022,6 +2050,6 @@ def make_sampler(engine: LoraEngine, *, strict_fallback: Sampler | None = None) 
     if solo is not None:
         sampler._solo_plan = solo._plan
         sampler._solo_known_max_model_len = solo._known_max_model_len
-        sampler._known_max_model_len = solo._known_max_model_len
+        sampler._known_max_model_len = solo._warm_known_max_model_len
         sampler._worker_script = solo._worker_script
     return sampler

@@ -347,11 +347,11 @@ class TokenizerRenderer:
         return None
 
 
-def _effective_sample_max_len(engine: LoraEngine, required_tokens: int = 0) -> int:
+def _effective_sample_max_len(engine: LoraEngine, required_tokens: int = 0, preferred_tokens: int = 0) -> int:
     """Maximum total tokens (prompt + max_tokens) accepted for sampling on ``engine``."""
     fn = getattr(engine, "sample_max_len", None)
     if callable(fn):
-        return int(fn(required_tokens))
+        return int(fn(required_tokens, preferred_tokens))
     sampler = getattr(engine, "_sampler", None)
     if sampler is not None and bool(getattr(sampler, "strict", False)):
         ensure = getattr(sampler, "ensure_ready", None)
@@ -463,12 +463,17 @@ class Session:
         if asked > 0:
             # Raw prompts need the full budget. Messages and continuations can
             # use any extra space up to the trainer limit before being clamped.
-            required = max((
-                min(len(tokens) + asked, e.max_len)
-                for p, (tokens, _, _) in zip(wire, prompts)
-                if len(tokens) < e.max_len and ("messages" in p or "continue" in p or len(tokens) + asked <= e.max_len)
-            ), default=0)
-            sample_limit = _effective_sample_max_len(e, required)
+            required = preferred = 0
+            for p, (tokens, _, _) in zip(wire, prompts):
+                if "messages" in p or "continue" in p:
+                    if "messages" in p:
+                        required = max(required, len(tokens) + 1)
+                    if len(tokens) < e.max_len:
+                        preferred = max(preferred, min(len(tokens) + asked, e.max_len))
+                else:
+                    required = max(required, len(tokens) + asked)
+            if required <= e.max_len:
+                sample_limit = _effective_sample_max_len(e, required, preferred)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
             if sample_limit < e.max_len

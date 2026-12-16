@@ -75,7 +75,10 @@ while True:
         continue
     if cmd == "init":
         warm = msg["gpu_memory_utilization"] < 0.9
-        if mode == "fail_init" or (mode == "warm_oom" and warm):
+        if mode == "solo_short" and not warm:
+            send_msg(sock, {"ok": True, "max_model_len": 512})
+            continue
+        if mode == "fail_init" or (mode == "warm_oom" and warm) or (mode == "solo_oom" and not warm):
             send_msg(sock, {"ok": False, "error": "injected init failure"})
             break
         if mode == "warm_first" and warm and msg["max_model_len"] > 1024:
@@ -1951,7 +1954,81 @@ class SampleOnlyLazyTorchTests(TorchCase):
                     self.assertIsNone(eng.model)
                     self.assertIsNot(eng._sampler._proc, worker)
                     self.assertGreaterEqual(eng.sample_max_len(), len(long_prompt) + 2)
+                    # A capacity switch should leave warm scoring available. When
+                    # the next generation is long, skip the known-short warm init.
+                    eng.device = torch.device("cuda", 0)
+                    eng.ensure_torch_model()
+                    eng.device = torch.device("cpu")
+                    self.assertFalse(eng._sampler._vllm_only)
+                    self.assertEqual(eng.sample_max_len(), 1024)
+                    log = self.tmpdir() / "restart.jsonl"
+                    with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log)}):
+                        if route == "tokens":
+                            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                            self.assertIsNotNone(eng.model)
+                        else:
+                            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                            self.assertIsNone(eng.model)
+                    cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
+                    self.assertEqual(
+                        [m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"],
+                        [0.75 if route == "tokens" else 0.9],
+                    )
                 eng.close()
+
+    def test_strict_context_probe_preserves_short_requests(self) -> None:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import _GiB, _VLLMPlan
+        from grad_trainer.session import Session
+
+        resolved = resolve_model(QWEN_ID)
+        real_load = tc.load_causal_lm
+
+        def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "vllm"}), mock.patch(
+            "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
+        ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+            "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+        ), mock.patch.object(tc, "load_causal_lm", new=load_cpu):
+            eng = LoraEngine.load(
+                QWEN_ID, ADAPTER, device=torch.device("cuda", 0), seed=3, resolved=resolved, sample_only=True
+            )
+            self.addCleanup(eng.close)
+            eng.ensure_torch_model()
+            eng.device = torch.device("cpu")
+            eng._sampler._worker_script = _write_fake_worker(self.tmpdir())
+            session = Session(eng)
+            prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+            long_prompt = [prompt[0]] * 1500
+            req = {"prompts": [{"tokens": long_prompt}], "max_tokens": 2}
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_first"}):
+                self.assertEqual(eng.sample_max_len(), 1024)
+            worker, model = eng._sampler._proc, eng.model
+            # The exact request cannot fit either plan. Do not disturb the worker.
+            with mock.patch.object(_VLLMPlan, "max_model_len", return_value=1400):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertIs(eng._sampler._proc, worker)
+            self.assertIs(eng.model, model)
+            for failure in ("solo_oom", "solo_short"):
+                with self.subTest(failure=failure), mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": failure}):
+                    with self.assertRaises(RecipeDataError):
+                        session.validate_sample_prompts(req, [(long_prompt, False, ())])
+                    self.assertIsNot(eng._sampler._proc, worker)
+                    worker = eng._sampler._proc
+                    self.assertIsNotNone(eng.model)
+                    self.assertEqual(eng.sample_max_len(), 1024)
+                    self.assertIsNone(eng._sampler._init_error)
+                    samples = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                    self.assertEqual(len(samples[0][0]["tokens"]), 2)
+                    self.assertIs(eng._sampler._proc, worker)
 
     def test_strict_replan_retries_original_worker_on_oom_or_lost_context(self) -> None:
         import torch
