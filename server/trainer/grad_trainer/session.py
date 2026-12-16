@@ -1297,6 +1297,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 list[tuple[list[int], bool, tuple[MediaItem, ...]]],
             ],
         ] = {}
+        validated = []
         for idx, sop in enumerate(sample_ops):
             op_id = str(sop["id"])
             try:
@@ -1320,15 +1321,13 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     for p, (tokens, _, _) in zip(req["prompts"], rendered_prompts)
                 )
                 isolate = bool(req.get("stream", False)) or needs_hf_overflow
-                # Keep stalled continuations in a separate group so their
-                # optional restart runs after work the current worker can serve.
-                limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
-                deferred = (
-                    asked > 0 and isinstance(limit, int)
-                    and all("continue" in p for p in req["prompts"])
-                    and limit <= min((len(t) for t, _, _ in rendered_prompts), default=engine.max_len) < engine.max_len
-                )
-                gkey: Any = (deferred, snap_seq, weights, _generation_key(req), idx if isolate else None)
+                first_token = 0
+                if asked > 0 and getattr(sampler, "strict", False) and all("continue" in p for p in req["prompts"]):
+                    first_token = min((len(t) + 1 for t, _, _ in rendered_prompts), default=0)
+                    if first_token > engine.max_len:
+                        first_token = 0
+                key = (snap_seq, weights, _generation_key(req), idx if isolate else None)
+                validated.append((key, first_token, sop, req, rendered_prompts))
             except Exception as exc:
                 submit_result(
                     post_sample,
@@ -1336,8 +1335,16 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
                 )
                 continue
+        # Later validations can change the active cache. Partition against
+        # the final limit and run continuation groups shortest first, so even
+        # a subsequent shrink leaves runnable groups ahead of optional growth.
+        sampler = getattr(engine, "_sampler", None)
+        limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
+        for key, first_token, sop, req, rendered_prompts in sorted(validated, key=lambda item: item[1]):
+            stalled = isinstance(limit, int) and first_token > limit
+            gkey = (key, bool(first_token), stalled)
             if gkey not in grouped:
-                grouped[gkey] = (snap_seq, weights, [], [], [])
+                grouped[gkey] = (key[0], key[1], [], [], [])
             _, _, g_ops, g_reqs, g_prompts = grouped[gkey]
             g_ops.append(sop)
             g_reqs.append(req)
@@ -1346,16 +1353,19 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         # A later op can trigger vLLM recovery with a smaller cache. Recheck
         # affected groups one op at a time so an earlier oversized request
         # cannot fail its healthy siblings during merged validation.
-        pending = collections.deque(grouped[key] for key in sorted(grouped, key=lambda key: key[0]))
+        pending = collections.deque(grouped.values())
         while pending:
             group = pending.popleft()
             snap_seq, weights, valid_ops, valid_reqs, valid_prompts = group
             sampler = getattr(engine, "_sampler", None)
             limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
             asked = int(valid_reqs[0]["max_tokens"])
-            if len(valid_ops) > 1 and asked > 0 and isinstance(limit, int) and any(
-                len(tokens) + asked > limit and "continue" not in p and ("messages" not in p or len(tokens) >= limit)
-                for p, (tokens, _, _) in zip((p for req in valid_reqs for p in req["prompts"]), valid_prompts)
+            if len(valid_ops) > 1 and asked > 0 and isinstance(limit, int) and (
+                not getattr(sampler, "worker_ready", True)
+                or any(
+                    len(tokens) + asked > limit and "continue" not in p and ("messages" not in p or len(tokens) >= limit)
+                    for p, (tokens, _, _) in zip((p for req in valid_reqs for p in req["prompts"]), valid_prompts)
+                )
             ):
                 end = len(valid_prompts)
                 for op, req in zip(reversed(valid_ops), reversed(valid_reqs)):

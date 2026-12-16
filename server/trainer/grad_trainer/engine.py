@@ -887,18 +887,24 @@ class LoraEngine:
         sampler = getattr(self, "_sampler", None)
         if sampler is not None and bool(getattr(sampler, "strict", False)):
             ensure = getattr(sampler, "ensure_ready", None)
-            # If both plans failed, no previous profile is currently usable.
-            if callable(ensure) and getattr(sampler, "_init_error", None) is not None:
-                ensure()
-            ensure_capacity = getattr(sampler, "ensure_capacity", None)
-            if (required_tokens or preferred_tokens) and callable(ensure_capacity):
-                ensure_capacity(required_tokens, preferred_tokens)
-            if callable(ensure) and getattr(sampler, "_known_max_model_len", None) is None:
-                # A limit query after scoring can reuse the previous solo profile.
-                solo = getattr(getattr(sampler, "_solo_context", None), "last", None)
-                if not (required_tokens or preferred_tokens) and solo is not None:
-                    return min(int(self.max_len), solo)
-                ensure()
+            if required_tokens or preferred_tokens:
+                # Plan first so a known-short shared worker need not be started.
+                # A restarted worker must then report its actual KV capacity
+                # before we validate raw prompts or clamp chat completions.
+                ensure_capacity = getattr(sampler, "ensure_capacity", None)
+                if callable(ensure_capacity):
+                    ensure_capacity(required_tokens, preferred_tokens)
+                if callable(ensure):
+                    ensure()
+            elif callable(ensure):
+                # A metadata query after scoring must not evict PyTorch.
+                if getattr(sampler, "_init_error", None) is not None:
+                    ensure()
+                elif getattr(sampler, "_known_max_model_len", None) is None:
+                    solo = getattr(getattr(sampler, "_solo_context", None), "last", None)
+                    if solo is not None:
+                        return min(int(self.max_len), solo)
+                    ensure()
             vllm_max = getattr(sampler, "max_model_len", None)
             if isinstance(vllm_max, int) and vllm_max > 0:
                 return min(int(self.max_len), vllm_max)

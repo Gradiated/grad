@@ -465,6 +465,9 @@ class WorkerSchedulerTests(TorchCase):
             return ([5] * 150, False, ()) if "continue" in wire else render(session, wire, **kwargs)
 
         def capacity(sampler: Any, required: int, preferred: int) -> None:
+            # The continuation looked runnable at 192. Validating the next
+            # op shrinks the cache, so it must move behind both short ops.
+            sampler.max_model_len = 128
             if max(required, preferred) > 128:
                 events.append("growth")
                 raise RuntimeError("restart failed")
@@ -475,7 +478,7 @@ class WorkerSchedulerTests(TorchCase):
 
         with mock.patch.object(Session, "prompt", prompt), mock.patch.object(
             HFSampler, "strict", True, create=True
-        ), mock.patch.object(HFSampler, "max_model_len", 128, create=True), mock.patch.object(
+        ), mock.patch.object(HFSampler, "max_model_len", 192, create=True), mock.patch.object(
             HFSampler, "ensure_capacity", capacity, create=True
         ), mock.patch.object(HFSampler, "sample_many", generate):
             serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())

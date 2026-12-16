@@ -1046,6 +1046,10 @@ class VLLMSampler:
             return self._known_max_model_len
         return self._plan.max_model_len(self.engine)
 
+    @property
+    def worker_ready(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None and self._sock is not None
+
     def ensure_ready(self) -> bool:
         """Start the worker if needed so ``max_model_len`` reflects the profiled vLLM limit."""
         return self._ensure_worker_or_fallback()
@@ -1297,7 +1301,7 @@ class VLLMSampler:
             pass
 
     def _start_worker(self, *, recovering: bool = False) -> None:
-        if self._proc is not None and self._proc.poll() is None and self._sock is not None:
+        if self.worker_ready:
             return
         if self._proc is not None:
             self._cleanup_worker(graceful=False)
@@ -1493,6 +1497,11 @@ class VLLMSampler:
         if required_tokens > solo_limit or solo_limit <= self.max_model_len:
             return
 
+        if early and self._solo_context.last is None:
+            # The first probe found room for this request. Retry at the
+            # measured size while retaining the original growth target.
+            assert self._solo_probe_limit is not None
+            self._solo_context = _ContextProfile(self._solo_probe_limit, solo_limit, self._solo_retry_after)
         self._early_probe_used = early
         self._solo_then_shared(max(required_tokens, (self._known_max_model_len or 0) + 1))
 
@@ -1567,7 +1576,7 @@ class VLLMSampler:
         """Start the worker lazily; returns False if ``auto`` mode fell back to ``HFSampler``."""
         if self._fallback is not None:
             return False
-        if self._proc is not None and self._proc.poll() is None and self._sock is not None:
+        if self.worker_ready:
             return True
         recovering = self._init_error is not None
         if self.strict and self._init_error is not None:

@@ -2085,6 +2085,30 @@ class SampleOnlyLazyTorchTests(TorchCase):
                 eng.sample([long_prompt[:1050]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             self.assertIs(sampler._proc, worker)
 
+    def test_strict_budgets_use_the_restarted_worker_profile(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            sampler = eng._sampler
+            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 2048)
+            sampler._proc.kill()
+            sampler._proc.wait(timeout=5)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                result = session._sample(
+                    {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []},
+                    weights="current", abort=None, seed=3, pre_prompts=[(long_prompt[:1380], False, ())],
+                )
+            self.assertEqual(result[0][2], 20)
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_shrink"}):
+                with self.assertRaisesRegex(RecipeDataError, "1100"):
+                    session.validate_sample_prompts(
+                        {"prompts": [{"tokens": long_prompt[:1200]}], "max_tokens": 2},
+                        [(long_prompt[:1200], False, ())],
+                    )
+            self.assertEqual(eng.sample_max_len(), 1100)
+
     def test_continuation_grows_solo_cache_only_when_no_token_fits(self) -> None:
         with self._shared_session() as (eng, session, _, long_prompt, _):
             sampler = eng._sampler
@@ -2193,6 +2217,9 @@ class SampleOnlyLazyTorchTests(TorchCase):
             with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
                 with self.assertRaises(RecipeDataError):
                     session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            # A larger launch now fails outright. The early retry can use
+            # the measured size directly without a second growth attempt.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "grow_oom"}):
                 eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             self.assertFalse(sampler._early_probe_used)
             self.assertEqual(sampler._solo_retry_after, 0.0)
