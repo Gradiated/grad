@@ -14,7 +14,8 @@ struct Migration {
 
 const MIGRATIONS: &[Migration] = include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 // The exact lock and tracking table used by the existing grad-server replicas.
-const MIGRATION_LOCK_KEY: i64 = 7_241_903_118;
+const LEGACY_LOCK: i64 = 7_241_903_118;
+const MIGRATION_LOCK_KEY: i64 = 7_241_903_119;
 
 impl Store {
     pub async fn pending_migrations(&self) -> Result<Vec<&'static str>, StoreError> {
@@ -55,6 +56,11 @@ impl Store {
         {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // v0.5.0 only knows the schema through 0034. Coordinate those
+        // changes with it, then let it start while online indexes build.
+        client
+            .query_one("SELECT pg_advisory_lock($1)", &[&LEGACY_LOCK])
+            .await?;
         client.batch_execute(
             "SET lock_timeout = 5000;
              CREATE TABLE IF NOT EXISTS grad_schema_migrations (
@@ -63,7 +69,15 @@ impl Store {
         ).await?;
         let applied = versions(&client).await?;
         let mut ran = Vec::new();
-        for migration in MIGRATIONS.iter().filter(|m| !applied.contains(m.version)) {
+        for migration in MIGRATIONS {
+            if migration.version == "0035" {
+                client
+                    .query_one("SELECT pg_advisory_unlock($1)", &[&LEGACY_LOCK])
+                    .await?;
+            }
+            if applied.contains(migration.version) {
+                continue;
+            }
             for attempt in 1..=12 {
                 match apply_one(&mut client, migration).await {
                     Ok(()) => break,
@@ -98,26 +112,32 @@ async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<(), E
     // A concurrent index build cannot run inside a transaction. The session
     // advisory lock still serializes migrations. A cancelled build can leave
     // an invalid index, and a crash before recording success can leave a valid one.
-    let concurrent = migration.version == "0035";
-    if concurrent {
+    let index = match migration.version {
+        "0035" => Some("grad_jobs_dataset_fold_history_idx"),
+        "0036" => Some("grad_dataset_versions_base_fold_idx"),
+        "0037" => Some("grad_dataset_versions_delta_fold_idx"),
+        _ => None,
+    };
+    if let Some(name) = index {
+        // Old snapshots may outlive the short lock budget for blocking DDL.
+        client.batch_execute("SET lock_timeout = 0").await?;
         if client
             .query_opt(
-                "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
-             WHERE c.relname='grad_jobs_dataset_fold_history_idx'
-               AND i.indrelid='grad_jobs'::regclass AND NOT i.indisvalid",
-                &[],
+                "SELECT 1 FROM pg_index WHERE indexrelid=to_regclass($1) AND NOT indisvalid",
+                &[&name],
             )
             .await?
             .is_some()
         {
             client
-                .batch_execute("DROP INDEX CONCURRENTLY grad_jobs_dataset_fold_history_idx")
+                .batch_execute(&format!("DROP INDEX CONCURRENTLY {name}"))
                 .await?;
         }
         client.batch_execute(migration.sql).await?;
+        client.batch_execute("SET lock_timeout = 5000").await?;
     }
     let tx = client.transaction().await?;
-    if !concurrent {
+    if index.is_none() {
         tx.batch_execute(migration.sql).await?;
     }
     tx.execute(
