@@ -306,12 +306,16 @@ Before the first install or upgrade with a separate migration login:
    that `to_regclass('grad_schema_migrations')::oid` returns the same non-null
    OID for both. Grad uses unqualified table names.
 2. Ensure both roles have schema `USAGE` and the migration role has `CREATE`
-   on that schema. Before switching an existing installation, arrange ownership
+   on that schema. On fresh installs and upgrades where migration 0026 is
+   pending, verify the migration role also has database-level `TEMP`. That
+   migration creates a temporary table. If `PUBLIC` lacks this privilege,
+   check the role's effective access before running the hook.
+3. Before switching an existing installation, arrange ownership
    of existing Grad objects, including the migration history table. Transfer
    those objects to the migration role or ensure it inherits the owning role's
    rights. Table grants alone cannot authorize ownership changes or DDL such
    as altering a table or creating an index.
-3. Preserve the API's runtime permissions on existing tables and sequences.
+4. Preserve the API's runtime permissions on existing tables and sequences.
    Configure default privileges for the role creating future objects so the
    API can read migration history and use new tables and sequences. Rehearse
    the upgrade and verify API startup and runtime reads and writes before
