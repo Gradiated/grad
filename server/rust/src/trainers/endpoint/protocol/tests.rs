@@ -200,6 +200,25 @@ fn fallback_parses_truncated_generations_without_exposing_markup() {
 }
 
 #[test]
+fn compatibility_effort_overrides() {
+    for (alias, expected) in [("high", "xhigh"), ("minimal", "low"), ("none", "low")] {
+        assert_eq!(
+            endpoint_effort(Protocol::Chat, &json!({"reasoning_effort":alias})).unwrap(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        endpoint_effort(
+            Protocol::Messages,
+            &json!({"output_config":{"effort":"low"}})
+        )
+        .unwrap(),
+        Some("low")
+    );
+    assert!(endpoint_effort(Protocol::Messages, &json!({"output_config":{"effort":42}})).is_err());
+}
+
+#[test]
 fn effort_survives_continuation_for_both_protocols() {
     for protocol in [Protocol::Chat, Protocol::Messages] {
         let mut body = json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}],"reasoning_effort":"low"});

@@ -53,8 +53,8 @@ class TurnRequest:
     deadline_s: float = 900.0
     thinking: str | None = None
     preserve_thinking: bool | None = None
-    reasoning_effort: str | None = None
     metadata: dict[str, str] = field(default_factory=dict)
+    reasoning_effort: str | None = None
 
 
 @dataclass
@@ -122,7 +122,8 @@ class OpenAI:
     is sent as a bearer token; ``headers`` are added to every request (the Cloud gateway's
     ``X-Grad-Workspace`` and ``X-Grad-Eval`` are added when an eval runs it). ``label`` names
     it in eval results (default: ``model``). Transient failures (connection errors, 408, 429,
-    5xx) are retried ``retries`` times with backoff.
+    5xx) are retried ``retries`` times with backoff. Set ``forward_reasoning_effort=True``
+    for endpoints that accept the rollout's effort. Explicit ``extra_body`` values take precedence.
     """
 
     def __init__(
@@ -134,6 +135,7 @@ class OpenAI:
         headers: Mapping[str, str] | None = None,
         label: str | None = None,
         extra_body: Mapping[str, Any] | None = None,
+        forward_reasoning_effort: bool = False,
         timeout_s: float = 600.0,
         retries: int = 3,
         transport: httpx.BaseTransport | None = None,
@@ -149,6 +151,7 @@ class OpenAI:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.label = label or model
+        self.forward_reasoning_effort = forward_reasoning_effort
         self.extra_body = dict(extra_body) if extra_body is not None else None
         self.retries = retries
         auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -187,8 +190,8 @@ class OpenAI:
             body["tools"] = request.tools
         if request.seed is not None:
             body["seed"] = request.seed
-        if request.reasoning_effort is not None:
-            body["reasoning_effort"] = request.reasoning_effort
+        if self.forward_reasoning_effort and request.reasoning_effort is not None:
+            body.setdefault("reasoning_effort", request.reasoning_effort)
         headers = {}
         if request.metadata.get("workspace_id"):
             headers["X-Grad-Workspace"] = request.metadata["workspace_id"]

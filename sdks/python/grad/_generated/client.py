@@ -743,6 +743,7 @@ EvalEnvConfig = TypedDict(
     {
         "name": "str",
         "max_turns": "int",
+        "reasoning_effort": "NotRequired[ReasoningEffort]",
         "fingerprint": "NotRequired[str]",
     },
 )
@@ -3319,7 +3320,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
     "EnvironmentTaskMeta": frozenset({"cpus", "instruction_summary", "memory_mb", "name", "requires_compose", "timeout_s"}),
     "EvalBaselineRef": frozenset({"id", "model"}),
-    "EvalEnvConfig": frozenset({"fingerprint", "max_turns", "name"}),
+    "EvalEnvConfig": frozenset({"fingerprint", "max_turns", "name", "reasoning_effort"}),
     "EvalGateInput": frozenset({"max_drop", "rule"}),
     "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
     "EvalModelSummary": frozenset({"by_scorer", "ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "mean_turns", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),

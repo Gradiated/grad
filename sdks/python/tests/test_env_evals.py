@@ -360,9 +360,11 @@ class EnvEvalClient(unittest.TestCase):
         self.assertTrue(seen and all(x == ("off", False, "low") for x in seen))
 
         # Resume forwards thinking/preserve_thinking too, and invalid values or non-env evals raise.
-        ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1)
+        ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, reasoning_effort="medium")
         seen.clear()
-        client.evals.resume(ev2.id, env=calc_env(), models=[p], thinking=True, preserve_thinking=True, reasoning_effort="medium").wait()
+        with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+            client.evals.resume(ev2.id, env=calc_env(), models=[p], reasoning_effort="low")
+        client.evals.resume(ev2.id, env=calc_env(), models=[p], thinking=True, preserve_thinking=True).wait()
         self.assertTrue(seen and all(x == ("on", True, "medium") for x in seen))
         with self.assertRaises(ValueError):
             client.evals.create(env=calc_env(), dataset="calc", models=[p], preserve_thinking="bad")  # type: ignore[arg-type]

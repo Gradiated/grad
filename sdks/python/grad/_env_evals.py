@@ -273,6 +273,8 @@ def create_env_eval(
             "rubric": rubric.to_wire_items(),
             "env": {"name": type(env).__name__, "max_turns": turns, "fingerprint": env.fingerprint()},
         }
+        if effort is not None:
+            body["env"]["reasoning_effort"] = effort
         if name is not None:
             body["name"] = h.check_slug(name, "eval name")
         for key, value in (("dataset_version", dataset_version), ("samples", samples), ("temperature", temperature), ("max_tokens", max_tokens), ("limit", limit)):
@@ -339,6 +341,10 @@ def resume_env_eval(
             raise ValueError(f"Eval {eval_id} is mode {ev.raw.get('mode')!r}, not an agent eval ('env').")
         raw_env = ev.raw.get("env")
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
+        saved_effort = _reasoning_effort(env_info.get("reasoning_effort"))
+        if effort is not None and saved_effort is not None and saved_effort != effort:
+            raise ValueError(f"Eval {eval_id} was created with reasoning_effort={saved_effort!r}.")
+        effort = saved_effort or effort
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
         ev._gate = gate
         ev._env_run = _EnvEvalRun(

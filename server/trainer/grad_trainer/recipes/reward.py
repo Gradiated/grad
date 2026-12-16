@@ -272,7 +272,11 @@ class RewardTask(PooledLMTask):
             "format_version": FORMAT_VERSIONS[self.artifact_format],
             **self.backbone_manifest(),
             # The input is the whole conversation, answer included: no generation header.
-            "chat_template_kwargs": {"add_generation_prompt": False, "enable_thinking": True},
+            "chat_template_kwargs": {
+                "add_generation_prompt": False,
+                "enable_thinking": True,
+                **({"reasoning_effort": self.spec.reasoning_effort} if self.spec.reasoning_effort is not None else {}),
+            },
             "input_format": "chat template over the whole conversation (prompt + the answer to score)",
             "head_file": self.head_file,
             "score": "sigmoid",

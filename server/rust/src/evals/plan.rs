@@ -366,6 +366,7 @@ pub(crate) async fn prepare(
         return Err(invalid("invalid_baseline", "Provide only one baseline."));
     }
     if let Some(config) = &request.env {
+        crate::trainers::reasoning_effort(config)?;
         if text(config, "name").is_empty()
             || config["max_turns"]
                 .as_u64()
@@ -556,7 +557,7 @@ pub(crate) async fn prepare(
             || comparable(&other["rubric"]) != comparable(&json!(items))
             || other["samples"] != samples
             || other["temperature"].as_f64() != Some(temperature)
-            || ["fingerprint", "max_turns"]
+            || ["fingerprint", "max_turns", "reasoning_effort"]
                 .iter()
                 .any(|key| other["env"][*key] != request.env.as_ref().unwrap_or(&Value::Null)[*key])
         {

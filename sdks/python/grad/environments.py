@@ -235,7 +235,7 @@ class Environment(Generic[H]):
                 seed=seed,
                 thinking=thinking,
                 preserve_thinking=preserve_thinking,
-                reasoning_effort=reasoning_effort,
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
             )
         )
         return sorted(groups, key=lambda g: g[0].task_index or 0)

@@ -467,6 +467,7 @@ class _PolicyProxy:
         *,
         auth_token: str | None = None,
         default_max_tokens: int = 1024,
+        reasoning_effort: str | None = None,
         temperature: float = 1.0,
         top_p: float = 1.0,
         metadata: Mapping[str, str] | None = None,
@@ -549,6 +550,7 @@ class _PolicyProxy:
                     temperature=float(raw_temp) if raw_temp is not None else proxy_self.temperature,
                     top_p=float(raw_top_p) if raw_top_p is not None else proxy_self.top_p,
                     metadata=proxy_self.metadata,
+                    reasoning_effort=reasoning_effort,
                 )
                 try:
                     res = proxy_self._record_turn(messages, req.tools, req)
@@ -606,6 +608,7 @@ class _PolicyProxy:
                     temperature=float(raw_temp) if raw_temp is not None else proxy_self.temperature,
                     top_p=float(raw_top_p) if raw_top_p is not None else proxy_self.top_p,
                     metadata=proxy_self.metadata,
+                    reasoning_effort=reasoning_effort,
                 )
                 try:
                     res = proxy_self._record_turn(messages, None, req)
@@ -815,6 +818,7 @@ class HarnessEnvironment(SandboxEnvironment):
                     scoped_policy,
                     auth_token=token,
                     default_max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
                     temperature=temperature,
                     top_p=top_p,
                     metadata=metadata,

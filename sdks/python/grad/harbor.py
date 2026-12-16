@@ -615,7 +615,7 @@ class HarborEnvironment(SandboxEnvironment):
                 seed=seed,
                 thinking=thinking,
                 preserve_thinking=preserve_thinking,
-                reasoning_effort=reasoning_effort,
+                **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
             )
             return
         yield from super().iter_rollout_groups(

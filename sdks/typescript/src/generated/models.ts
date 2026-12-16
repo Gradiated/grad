@@ -761,6 +761,7 @@ export interface EvalEnvConfig {
   name: string;
   /** Maximum agent turns per rollout. */
   maxTurns: number;
+  reasoningEffort?: ReasoningEffort | undefined;
   /** Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval. */
   fingerprint?: string | undefined;
 }

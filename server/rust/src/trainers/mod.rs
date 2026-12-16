@@ -22,8 +22,12 @@ use crate::{
     AppState,
 };
 
-fn reasoning_effort(body: &Value) -> Result<Option<&str>> {
-    match &body["reasoning_effort"] {
+pub(crate) fn reasoning_effort(body: &Value) -> Result<Option<&str>> {
+    parse_effort(&body["reasoning_effort"])
+}
+
+fn parse_effort(value: &Value) -> Result<Option<&str>> {
+    match value {
         Value::Null => Ok(None),
         Value::String(s) if matches!(s.as_str(), "low" | "medium" | "xhigh") => Ok(Some(s)),
         _ => Err(Problem::invalid(

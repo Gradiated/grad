@@ -122,7 +122,10 @@ Other templates ignore valid effort levels.
 Use the same effort for dataset previews, training and sampling. Pass `--reasoning-effort low`
 with `grad datasets render` or `grad train`, or set `reasoning_effort` on a recipe, chat datum,
 sample prompt or endpoint token. A request to either trainer endpoint can override
-the token default. Keep the effort consistent across turns to preserve the token prefix.
+the token default. Chat accepts `reasoning_effort` and Messages also accepts
+`output_config.effort`. These compatibility endpoints map `high` and `max` to `xhigh`,
+and `minimal` and `none` to `low`. Use `thinking="off"` to disable thinking.
+Keep the effort consistent across turns to preserve the token prefix.
 
 ### Multi-turn `continue` prompts
 
