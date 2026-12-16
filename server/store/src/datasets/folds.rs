@@ -19,6 +19,7 @@ const MAX_BITS: i32 = 12;
 /// Rows per base file: a bucket spans a few files sorted by time.
 const FOLD_FILE_ROWS: i64 = 256_000;
 const FOLD_ATTEMPTS: i32 = 3;
+const PREPARATION_LIMIT: i32 = 3;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FoldSettings {
@@ -688,19 +689,29 @@ impl Store {
             .try_get(0)?)
     }
 
-    /// Hands back a fold the server couldn't prepare (its inputs couldn't be
-    /// signed) without spending a try: the worker never saw it. The attempt
-    /// number still rises at the next claim, so an old plan can't pass the
-    /// fence, and the fold waits a minute so it can't win every poll.
+    /// Preparation failures have a separate per-job budget. Preserve worker
+    /// attempts on hand-back, then let dataset recovery back off a failed job.
     pub async fn fold_unclaim(&self, id: &str, req: &Value) -> Result<()> {
         self.client()
             .await?
             .execute(
-                "UPDATE grad_jobs SET status='queued',max_attempts=max_attempts+1,worker_id=NULL,worker_key=NULL,
-                   lease_expires_at=NULL,updated_at=now(),
-                   payload=payload||jsonb_build_object('retry_at',now()+interval '1 minute')
-                 WHERE id=$1 AND kind='dataset' AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4",
-                &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
+                "UPDATE grad_jobs SET failed_attempts=failed_attempts+1,
+               last_error='Could not prepare dataset fold input links.',
+               worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,updated_at=now(),
+               status=CASE WHEN failed_attempts+1 >= $5 THEN 'failed' ELSE 'queued' END,
+               finished_at=CASE WHEN failed_attempts+1 >= $5 THEN now() END,
+               max_attempts=max_attempts+(failed_attempts+1 < $5)::int,
+               payload=CASE WHEN failed_attempts+1 >= $5 THEN payload-'retry_at'
+                 ELSE payload||jsonb_build_object('retry_at',now()+interval '1 minute') END
+             WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold' AND status='running'
+               AND attempt=$2 AND worker_id=$3 AND worker_key=$4",
+                &[
+                    &id,
+                    &small(req, "attempt")?,
+                    &text(req, "worker_id")?,
+                    &text(req, "worker_key")?,
+                    &PREPARATION_LIMIT,
+                ],
             )
             .await?;
         Ok(())
@@ -860,6 +871,16 @@ impl Store {
                 finish(&tx, id, "failed", Some(MISMATCH)).await?;
                 "failed"
             }
+            ("completed", None, Some(_)) => {
+                finish(
+                    &tx,
+                    id,
+                    "failed",
+                    Some("Could not read the stored fold plan."),
+                )
+                .await?;
+                "failed"
+            }
             ("completed", ..) => {
                 finish(
                     &tx,
@@ -959,7 +980,7 @@ impl Store {
             .await?
             .query_opt(
                 "SELECT status FROM grad_jobs WHERE id=$1 AND kind='dataset' AND attempt=$2
-                   AND status IN ('completed','failed') AND worker_id IS NULL AND worker_key=$3",
+                   AND status IN ('queued','completed','failed') AND worker_id IS NULL AND worker_key=$3",
                 &[&id, &attempt, &key],
             )
             .await?
