@@ -99,6 +99,14 @@ async fn claim(
             "No requested kind is allowed.",
         ));
     }
+    // A fold reads provider-pending rows and snapshot scores: a worker that
+    // doesn't declare it handles them is not a dataset worker at all.
+    if !body["capabilities"]
+        .as_array()
+        .is_some_and(|c| c.iter().any(|c| c == "dataset_provider_snapshots"))
+    {
+        allowed.retain(|k| k != "dataset");
+    }
     let mut claim = s.store.worker_claim(&body)?;
     if reported_gpu {
         claim.gpu_grant = w.grant_fingerprint;
@@ -113,20 +121,19 @@ async fn claim(
             allowed.retain(|k| *k == kind);
         }
     }
-    // Folds and imports share workers: the older queued job goes first.
+    // Folds and imports share workers: the older claimable job goes first.
+    // Only those two trade places; the other kinds keep their order.
     if let (Some(i), Some(d)) = (
         allowed.iter().position(|k| k == "import"),
         allowed.iter().position(|k| k == "dataset"),
     ) {
-        if (d > i) == s.store.fold_first().await? {
-            allowed.swap(i, d);
+        let fold_first = s.store.fold_first().await?;
+        if (d > i) == fold_first {
+            let (from, to) = if fold_first { (d, i) } else { (i, d) };
+            let kind = allowed.remove(from);
+            allowed.insert(to, kind);
         }
     }
-    // A fold reads provider-pending rows and snapshot scores: only a worker
-    // that declares it handles them gets one.
-    let snapshots = body["capabilities"]
-        .as_array()
-        .is_some_and(|c| c.iter().any(|c| c == "dataset_provider_snapshots"));
     let mut job = None;
     for kind in allowed {
         job = match kind.as_str() {
@@ -134,7 +141,7 @@ async fn claim(
             "train" => s.store.claim_training(&claim).await?,
             "eval" => evals::claim_worker(&s, &body).await?,
             "import" => datasets::claim_import(&s, &body).await?,
-            "dataset" if snapshots => s.store.claim_fold(&body).await?,
+            "dataset" => s.store.claim_fold(&body).await?,
             _ => None,
         };
         if let Some(ref mut job) = job {

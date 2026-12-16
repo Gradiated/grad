@@ -88,12 +88,12 @@ pub(crate) struct Part {
 pub(crate) struct FoldInput {
     dataset_id: String,
     workspace_id: String,
-    version: i32,
+    pub(crate) version: i32,
     ready_version: i32,
     head: i32,
     base: Option<Fold>,
     delta: Option<Fold>,
-    parts: Vec<Part>,
+    pub(crate) parts: Vec<Part>,
     #[serde(default)]
     mode: String,
     #[serde(default)]
@@ -159,21 +159,68 @@ fn throttled(input: &FoldInput, s: &FoldSettings, now: f64) -> bool {
     now - last < s.interval_seconds
 }
 
-/// The last version a fold of `parts` (in fold order) takes: the head, or the
-/// last whole version within the limits, and at least the first version.
-fn chunk_end(parts: &[Part], head: i32, max_rows: i64, max_parts: usize) -> i32 {
-    let (mut rows, mut end) = (0i64, 0);
-    for (i, part) in parts.iter().enumerate() {
-        rows += part.rows;
-        if parts.get(i + 1).is_some_and(|n| n.version == part.version) {
-            continue;
-        }
-        if end > 0 && (rows > max_rows || i + 1 > max_parts) {
-            return end;
-        }
-        end = part.version;
-    }
-    head
+/// Sets the fold's chunk: whole versions from `from` within `max_rows` and
+/// `max_parts` (and at least the first), or every one up to the head, and
+/// their parts in fold order.
+async fn chunk(
+    tx: &Transaction<'_>,
+    input: &mut FoldInput,
+    from: (i32, i32, i64),
+    max_rows: i64,
+    max_parts: usize,
+) -> Result<()> {
+    const WINDOW: &str = "dataset_id=$1 AND version<=$2 AND key IS NOT NULL
+        AND (version,coalesce(batch,2147483647),id)>=($3::int4,$4::int4,$5::int8)";
+    let row = tx
+        .query_one(
+            &format!(
+                "WITH v AS (SELECT version,sum(coalesce(rows,0)) AS r,count(*) AS n FROM grad_dataset_parts
+                   WHERE {WINDOW} GROUP BY version),
+                 c AS (SELECT version,sum(r) OVER w<=$6::int8 AND sum(n) OVER w<=$7::int8 AS fits FROM v
+                   WINDOW w AS (ORDER BY version))
+                 SELECT CASE WHEN coalesce(bool_and(fits),true) THEN $2::int4
+                   ELSE coalesce(max(version) FILTER (WHERE fits),min(version)) END FROM c"
+            ),
+            &[
+                &input.dataset_id,
+                &input.head,
+                &from.0,
+                &from.1,
+                &from.2,
+                &max_rows,
+                &(max_parts as i64),
+            ],
+        )
+        .await?;
+    input.version = row.try_get(0)?;
+    input.parts = tx
+        .query(
+            &format!(
+                "SELECT version,key,coalesce(rows,0),coalesce(bytes,0),resets FROM grad_dataset_parts
+                 WHERE {WINDOW} AND version<=$6 ORDER BY version,coalesce(batch,2147483647),id"
+            ),
+            &[
+                &input.dataset_id,
+                &input.head,
+                &from.0,
+                &from.1,
+                &from.2,
+                &input.version,
+            ],
+        )
+        .await?
+        .into_iter()
+        .map(|r| {
+            Ok(Part {
+                version: r.try_get(0)?,
+                key: r.try_get(1)?,
+                rows: r.try_get(2)?,
+                bytes: r.try_get(3)?,
+                resets: r.try_get(4)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(())
 }
 
 fn files(fold: Option<&Fold>, records: bool) -> Vec<Value> {
@@ -369,78 +416,87 @@ impl Store {
         };
         let mut base = load_fold(tx, base).await?;
         let mut delta = load_fold(tx, delta).await?;
-        // The order the server's own readers merge in, resets on parts without
-        // a file included (load_parts).
-        let mut parts = tx
-            .query(
-                "SELECT version,key,coalesce(rows,0),coalesce(bytes,0),resets,format='parquet' FROM grad_dataset_parts
-                 WHERE dataset_id=$1 AND version>$2 AND version<=$3
-                 ORDER BY version,batch,id",
+        // The parts since `after`, in the order the server's readers merge them
+        // (load_parts: version, batch with NULLs last, id). A reset on a part
+        // without a file counts too. PostgreSQL finds the reset and the chunk,
+        // so the API holds only the chunk's parts, however long the backlog.
+        let reset = tx
+            .query_opt(
+                "SELECT version,coalesce(batch,2147483647),id FROM grad_dataset_parts
+                 WHERE dataset_id=$1 AND version>$2 AND version<=$3 AND resets
+                 ORDER BY version DESC,coalesce(batch,2147483647) DESC,id DESC LIMIT 1",
                 &[&dataset, &after, &head],
             )
-            .await?
-            .into_iter()
-            .map(|r| {
-                Ok((
-                    r.try_get::<_, Option<String>>(1)?,
-                    Part {
-                        version: r.try_get(0)?,
-                        key: String::new(),
-                        rows: r.try_get(2)?,
-                        bytes: r.try_get(3)?,
-                        resets: r.try_get(4)?,
-                    },
-                    r.try_get::<_, bool>(5)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
+            .await?;
         // A full resync since: the fold starts over from its resetting part.
-        if let Some(reset) = parts.iter().rposition(|(_, p, _)| p.resets) {
-            parts.drain(..reset);
-            base = None;
-            delta = None;
-            after = 0;
-        }
+        let from: (i32, i32, i64) = match reset {
+            Some(r) => {
+                base = None;
+                delta = None;
+                after = 0;
+                (r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)
+            }
+            None => (after + 1, i32::MIN, i64::MIN),
+        };
+        const WINDOW: &str = "dataset_id=$1 AND version<=$2 AND key IS NOT NULL
+            AND (version,coalesce(batch,2147483647),id)>=($3::int4,$4::int4,$5::int8)";
         // Only a part the fold reads can block it.
-        if parts
-            .iter()
-            .any(|(key, _, parquet)| key.is_some() && !parquet)
-        {
+        let blocked: bool = tx
+            .query_one(
+                &format!("SELECT EXISTS(SELECT 1 FROM grad_dataset_parts WHERE {WINDOW} AND format<>'parquet')"),
+                &[&dataset, &head, &from.0, &from.1, &from.2],
+            )
+            .await?
+            .try_get(0)?;
+        if blocked {
             return Ok(Window::Unsupported);
         }
-        let mut parts: Vec<Part> = parts
-            .into_iter()
-            .filter_map(|(key, p, _)| key.map(|key| Part { key, ..p }))
-            .collect();
         // A chunk is at least the base's size, so a major fold's base at least
         // doubles, and at most max_chunk_rows, so its inputs fit a worker's disk.
         let max_rows = SETTINGS
             .max_rows
             .max(base.as_ref().map_or(0, |b| b.rows))
             .min(SETTINGS.max_chunk_rows);
-        // Local storage signs each input with a ticket from a bounded registry
-        // (4,096, shared): a fold's inputs stay well within it.
-        let max_parts = match self.objects()? {
-            crate::Objects::Local(_) => LOCAL_INPUTS
-                .saturating_sub(base.as_ref().map_or(0, |b| b.files.len()))
-                .saturating_sub(delta.as_ref().map_or(0, |d| d.files.len()))
-                .max(1),
-            crate::Objects::S3(_) => SETTINGS.max_parts,
-        };
-        let version = chunk_end(&parts, head, max_rows, max_parts);
-        parts.retain(|p| p.version <= version);
-        Ok(Window::Input(Box::new(FoldInput {
+        let mut input = FoldInput {
             dataset_id: dataset.into(),
             workspace_id: row.try_get(0)?,
-            version,
+            version: head,
             ready_version: after,
             head,
             base,
             delta,
-            parts,
+            parts: Vec::new(),
             mode: String::new(),
             bucket_bits: 0,
-        })))
+        };
+        let deltas = input.delta.as_ref().map_or(0, |d| d.files.len());
+        let bases = input.base.as_ref().map_or(0, |b| b.files.len());
+        match self.objects()? {
+            crate::Objects::S3(_) => {
+                chunk(tx, &mut input, from, max_rows, SETTINGS.max_parts).await?;
+            }
+            // Local storage signs each input with a ticket from a bounded,
+            // shared registry: a fold signs at most LOCAL_INPUTS. A minor fold
+            // never reads the base. A version too large for that folds inline.
+            crate::Objects::Local(_) => {
+                let room = LOCAL_INPUTS.saturating_sub(deltas);
+                chunk(tx, &mut input, from, max_rows, room).await?;
+                if fold_plan(&input, &SETTINGS).0 == "major" {
+                    chunk(tx, &mut input, from, max_rows, room.saturating_sub(bases)).await?;
+                }
+                let signed = input.parts.len()
+                    + deltas
+                    + if fold_plan(&input, &SETTINGS).0 == "major" {
+                        bases
+                    } else {
+                        0
+                    };
+                if signed > LOCAL_INPUTS {
+                    return Ok(Window::Unsupported);
+                }
+            }
+        }
+        Ok(Window::Input(Box::new(input)))
     }
 
     /// Queues a fold of the dataset's pending versions unless one is queued or
@@ -627,17 +683,19 @@ impl Store {
         })))
     }
 
-    /// Whether the oldest queued fold is older than the oldest queued import,
-    /// so a worker that runs both takes the older first.
+    /// Whether the oldest claimable fold (queued, or an expired attempt with
+    /// attempts left) is older than the oldest claimable import, so a worker
+    /// that runs both takes the older first.
     pub async fn fold_first(&self) -> Result<bool> {
         Ok(self
             .client()
             .await?
             .query_one(
                 "WITH f AS (SELECT min(created_at) AS t FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
-                   AND status='queued' AND waiting_on IS NULL),
-                 i AS (SELECT min(created_at) AS t FROM grad_jobs WHERE kind='import' AND status='queued'
-                   AND waiting_on IS NULL)
+                   AND waiting_on IS NULL AND (status='queued'
+                     OR (status='running' AND lease_expires_at<=now() AND attempt<max_attempts))),
+                 i AS (SELECT min(created_at) AS t FROM grad_jobs WHERE kind='import' AND waiting_on IS NULL
+                   AND (status='queued' OR (status='running' AND lease_expires_at<=now() AND attempt<max_attempts)))
                  SELECT coalesce(f.t<i.t, f.t IS NOT NULL) FROM f,i",
                 &[],
             )
@@ -1158,16 +1216,6 @@ mod tests {
             ),
             ("major", 6)
         );
-    }
-
-    #[test]
-    fn a_backlog_folds_in_whole_versions() {
-        let parts = [part(1, 5), part(2, 5), part(2, 5), part(3, 5)];
-        assert_eq!(chunk_end(&parts, 3, 100, 100), 3);
-        assert_eq!(chunk_end(&parts, 3, 12, 100), 1);
-        assert_eq!(chunk_end(&parts, 3, 15, 100), 2);
-        assert_eq!(chunk_end(&parts, 3, 1, 100), 1, "at least one version");
-        assert_eq!(chunk_end(&parts, 3, 100, 3), 2);
     }
 
     #[test]

@@ -18,13 +18,18 @@ impl Store {
                 &[],
             )
             .await?;
-        // Every dataset a fold can be queued for now, with no limit, so ones
-        // that keep failing can't hold back the rest. request_fold checks the
-        // same conditions.
+        // Datasets a fold can be queued for now, 100 a pass, taken in turn
+        // from where the last pass stopped: ones that keep failing can't hold
+        // back the rest. request_fold checks the same conditions.
+        let cursor = self
+            .fold_cursor
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
         let ids = client
             .query(
                 "SELECT v.dataset_id FROM grad_dataset_versions v JOIN grad_datasets d ON d.id=v.dataset_id
-                 WHERE v.state='pending'
+                 WHERE v.state='pending' AND v.dataset_id COLLATE \"C\">$1
                    AND NOT EXISTS (SELECT 1 FROM grad_jobs j WHERE j.kind='dataset'
                      AND j.status IN ('queued','running') AND j.payload->>'op'='fold'
                      AND j.payload->>'dataset_id'=v.dataset_id)
@@ -46,17 +51,30 @@ impl Store {
                    AND NOT EXISTS (SELECT 1 FROM grad_dataset_folds f WHERE f.dataset_id=v.dataset_id
                      AND f.created_at>now()-interval '120 seconds' AND EXISTS (SELECT 1 FROM grad_dataset_folds b
                        WHERE b.dataset_id=v.dataset_id AND b.kind='base' AND b.rows>=4000000))
-                 GROUP BY v.dataset_id ORDER BY min(v.created_at)",
-                &[],
+                 GROUP BY v.dataset_id ORDER BY v.dataset_id COLLATE \"C\" LIMIT 100",
+                &[&cursor],
             )
             .await?;
-        // A fold nobody has claimed for 10 minutes, of a dataset no fold can
-        // read (JSONL, say one an older writer queued): merge it here.
+        // A short batch reached the end: the next pass starts over.
+        let next = match ids.last() {
+            Some(last) if ids.len() == 100 => last.try_get::<_, String>(0)?,
+            _ => String::new(),
+        };
+        if let Ok(mut c) = self.fold_cursor.lock() {
+            *c = next;
+        }
+        // A fold nobody has claimed for 10 minutes, of a dataset with JSONL
+        // parts (one an older writer queued, say): merge it here if no fold can
+        // read it. Only datasets with such parts, so Parquet folds waiting for
+        // a worker can't fill the batch.
         let unclaimed = client
             .query(
-                "SELECT DISTINCT payload->>'dataset_id' FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
-                   AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
-                   AND updated_at<now()-interval '10 minutes' AND payload->>'dataset_id' IS NOT NULL",
+                "SELECT j.payload->>'dataset_id' FROM grad_jobs j WHERE j.kind='dataset' AND j.payload->>'op'='fold'
+                   AND (j.status='queued' OR (j.status='running' AND j.lease_expires_at<=now()))
+                   AND j.updated_at<now()-interval '10 minutes'
+                   AND EXISTS (SELECT 1 FROM grad_dataset_parts p WHERE p.dataset_id=j.payload->>'dataset_id'
+                     AND p.key IS NOT NULL AND p.format<>'parquet')
+                 ORDER BY j.updated_at LIMIT 100",
                 &[],
             )
             .await?;

@@ -108,6 +108,8 @@ pub struct Store {
     updates: tokio::sync::broadcast::Sender<std::sync::Arc<str>>,
     blob_dir: Option<PathBuf>,
     objects: Option<Objects>,
+    /// Where maintenance's next batch of pending datasets starts.
+    fold_cursor: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
 pub struct WorkspaceKey {
@@ -130,6 +132,7 @@ impl Store {
             updates: tokio::sync::broadcast::Sender::new(256),
             blob_dir: None,
             objects: None,
+            fold_cursor: Default::default(),
         })
     }
 

@@ -2734,6 +2734,61 @@ async fn folds_take_turns_with_imports_and_survive_a_deleted_dataset() {
 }
 
 #[tokio::test]
+async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let mut client = s.client().await.unwrap();
+    // Rows per part, by version; the limit is 16M rows a chunk.
+    for (name, versions, expected) in [
+        ("fits", vec![vec![1], vec![1, 1], vec![1]], 3),
+        (
+            "first",
+            vec![vec![10_000_000], vec![5_000_000, 5_000_000], vec![1]],
+            1,
+        ),
+        (
+            "two",
+            vec![vec![5_000_000], vec![5_000_000, 5_000_000], vec![5_000_000]],
+            2,
+        ),
+        ("alone", vec![vec![20_000_000], vec![1]], 1),
+    ] {
+        let ds = s.create_dataset("a", name, &json!({})).await.unwrap();
+        let id = ds["id"].as_str().unwrap().to_owned();
+        client
+            .execute(
+                "UPDATE grad_datasets SET version=$2 WHERE id=$1",
+                &[&id, &(versions.len() as i32)],
+            )
+            .await
+            .unwrap();
+        for (v, parts) in versions.iter().enumerate() {
+            for (b, rows) in parts.iter().enumerate() {
+                client
+                    .execute(
+                        "INSERT INTO grad_dataset_parts(dataset_id,version,batch,key,count,rows,bytes,created_at,format)
+                         VALUES($1,$2,$3,$4,1,$5,1,now(),'parquet')",
+                        &[&id, &(v as i32 + 1), &(b as i32), &format!("{name}-{v}-{b}"), &(*rows as i64)],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let tx = client.transaction().await.unwrap();
+        let input = s.fold_input(&tx, &id).await.unwrap().unwrap();
+        assert_eq!(input.version, expected, "{name}");
+        let parts: usize = versions.iter().take(expected as usize).map(Vec::len).sum();
+        assert_eq!(input.parts.len(), parts, "{name}: the chunk's parts only");
+        tx.rollback().await.unwrap();
+    }
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     let Some(db) = Database::new().await else {
         return;
