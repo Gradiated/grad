@@ -38,6 +38,15 @@ impl Store {
         tx.commit().await?;
         client
             .execute(
+                "DELETE FROM grad_local_transfers WHERE digest IN (
+                SELECT digest FROM grad_local_transfers WHERE expires_at<=now()
+                ORDER BY expires_at LIMIT 5000 FOR UPDATE SKIP LOCKED
+            )",
+                &[],
+            )
+            .await?;
+        client
+            .execute(
                 "DELETE FROM grad_job_events WHERE seq IN (
                 SELECT seq FROM grad_job_events WHERE created_at < now() - make_interval(days => $1)
                 ORDER BY created_at LIMIT 5000 FOR UPDATE SKIP LOCKED
