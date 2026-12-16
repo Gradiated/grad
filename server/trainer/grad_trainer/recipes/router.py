@@ -923,6 +923,27 @@ def _percentile(sorted_vals: Sequence[int], q: float) -> float | None:
     return float(sorted_vals[lo] + (pos - lo) * (sorted_vals[hi] - sorted_vals[lo]))
 
 
+def quality_resolution_warning(
+    fold: str,
+    rows: Sequence[tuple[dict[str, float], dict[str, float]]],
+    candidates: Sequence[str],
+    max_quality_drop: float,
+) -> str | None:
+    """Binary quality-drop increments use complete prompt groups, not response records."""
+    scores = [s for _, s in rows if all(m in s for m in candidates)]
+    if not scores or max_quality_drop <= 0:
+        return None
+    resolution = 1 / len(scores)
+    if max_quality_drop + 1e-12 >= resolution or any(s[m] not in (0.0, 1.0) for s in scores for m in candidates):
+        return None
+    return (
+        f"{fold} fold has {len(scores)} fully scored prompts with binary scores: one net extra failure "
+        f"changes quality by 1/{len(scores)} (about {100 * resolution:.3g} percentage points), above "
+        f"max_quality_drop={max_quality_drop:g} ({100 * max_quality_drop:g} percentage points). "
+        "Add more fully scored prompts for finer measurement."
+    )
+
+
 def compute_truncation_stats(raw_lengths: Sequence[int], max_seq_len: int) -> dict[str, Any]:
     total = len(raw_lengths)
     truncated = sum(1 for length in raw_lengths if length > max_seq_len)
@@ -1218,6 +1239,8 @@ class RouterTask(PooledLMTask):
                 f"Small selection fold ({len(select_rows)} complete prompts < {SMALL_FOLD_WARNING_THRESHOLD}): "
                 "temperature and routing calibration may have high variance."
             )
+        if warning := quality_resolution_warning("Selection", select_rows, self.candidates, self.max_quality_drop):
+            warnings.append(warning)
 
         self.calibration = {
             "policy": policy,
@@ -1314,6 +1337,8 @@ class RouterTask(PooledLMTask):
                     f"Small report fold ({len(report_rows)} complete prompts < {SMALL_FOLD_WARNING_THRESHOLD}): "
                     "held-out quality_drop and its 95% bootstrap CI have high variance and may look degenerate."
                 )
+            if warning := quality_resolution_warning("Report", report_rows, self.candidates, self.max_quality_drop):
+                warnings.append(warning)
             if summary["quality_drop"] > self.max_quality_drop + 1e-9:
                 choice_label = "lambda" if policy == "utility" else "threshold"
                 warnings.append(
