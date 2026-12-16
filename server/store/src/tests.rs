@@ -78,6 +78,35 @@ fn plan(name: &str) -> Value {
 }
 
 #[tokio::test]
+async fn cancelled_signer_lookup_releases_pool_capacity_while_locked() {
+    use tokio::time::{timeout, Duration};
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.pool.resize(1);
+    s.health().await.unwrap();
+    let mut admin = db.admin.client().await.unwrap();
+    let lock = admin.transaction().await.unwrap();
+    lock.batch_execute(&format!(
+        "LOCK TABLE {}.grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE",
+        db.schema
+    ))
+    .await
+    .unwrap();
+    let lookup = timeout(Duration::from_millis(250), s.transfer_signer(&[1; 32])).await;
+    assert!(lookup.is_err());
+    assert_eq!(s.pool.status().size, 0);
+    timeout(Duration::from_secs(2), s.health())
+        .await
+        .expect("unrelated query queued behind cancelled lookup")
+        .unwrap();
+    lock.rollback().await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn signer_migration_upgrades_all_preview_schemas() {
     for (name, previous) in [
         (

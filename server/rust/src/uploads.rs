@@ -372,7 +372,7 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
             .await
             .unwrap();
     }
-    let client = store.client().await.unwrap();
+    let mut client = store.client().await.unwrap();
     let count: i64 = client
         .query_one("SELECT count(*) FROM grad_local_transfer_signers", &[])
         .await
@@ -400,8 +400,8 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
     );
     // A stalled lookup must not make every queued fold wait for its own
     // timeout or stop unrelated uploads from using the verified signer.
-    client
-        .batch_execute("BEGIN; LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
     let burst = async {
@@ -416,7 +416,12 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
         signers.sign(store, "GET", &key, ttl).await.unwrap().0
     };
     let result = tokio::time::timeout(std::time::Duration::from_secs(4), burst).await;
-    client.batch_execute("ROLLBACK").await.unwrap();
+    // A cold signer cannot use the grace period. A failed lookup must
+    // leave the very next caller free to recheck after recovery.
+    signers.simulate_idle().await;
+    assert!(signers.prepare_fold(store).await.is_err());
+    lock.rollback().await.unwrap();
+    signers.prepare_fold(store).await.unwrap();
     let during = result.expect("folds must share the failed lookup and its backoff");
     assert_eq!(
         signers.open::<String>(store, "GET", &during).await.unwrap(),
