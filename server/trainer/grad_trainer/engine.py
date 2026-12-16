@@ -166,23 +166,22 @@ class LoraEngine:
         if self.model is not None:
             return
         self._sampler.close()
-        # The vLLM batch budget can be much larger than an in-process HF batch.
-        self.sample_batch_tokens = self.runtime.backend.sample_budget(self.micro_batch_tokens)
         if self.device.type == "cuda" and torch.cuda.is_initialized():
             torch.cuda.empty_cache()
         rng = tc.rng_state()
         try:
             with setup_step("model_load"):
                 base = self.runtime.adapter.load(self.resolved, self.runtime.backend, packed=True)
-            if self._auto_batch:
-                self.micro_batch_tokens = tc.default_micro_batch_tokens(base)
-                self.sample_batch_tokens = self.runtime.backend.sample_budget(self.micro_batch_tokens)
+            micro_batch = tc.default_micro_batch_tokens(base) if self._auto_batch else self.micro_batch_tokens
             with setup_step("adapter"):
                 model, lora = self.runtime.adapter.attach(
                     base, self.resolved, self._initial_adapter, self._initial_adapter_dir, False, sample_only=True
                 )
         finally:
             tc.set_rng_state(rng)
+        # Switch budgets only after a successful load. vLLM can use much larger batches than HF.
+        self.micro_batch_tokens = micro_batch
+        self.sample_batch_tokens = self.runtime.backend.sample_budget(micro_batch)
         self.model = model
         self.lm = tc.base_causal_lm(model)
         self.model_config = self.lm.config
@@ -193,10 +192,10 @@ class LoraEngine:
         for p in model.parameters():
             p.requires_grad_(False)
         model.eval()
-        # Strict sessions reuse their original vLLM-only plan. The next worker
-        # start evicts this read-only copy, so scoring never requires both to fit.
-        if replan_sampler and not getattr(self._sampler, "strict", False):
-            self._sampler = make_sampler(self)
+        if replan_sampler:
+            # Prefer a warm worker alongside PyTorch. If both copies cannot fit,
+            # strict mode can still score now and evict PyTorch on the next generation.
+            self._sampler = make_sampler(self, strict_fallback=self._sampler)
         for seq in list(self.snapshots):
             if not self.snapshots[seq] and self.params:
                 self.snapshots[seq] = {n: p.detach().clone() for n, p in self.params.items()}
@@ -267,7 +266,7 @@ class LoraEngine:
             if gen_cfg_path.is_file():
                 try:
                     raw_gen = json.loads(gen_cfg_path.read_text())
-                    if isinstance(raw_gen, dict) and raw_gen.get("eos_token_id") is not None:
+                    if isinstance(raw_gen, dict) and "eos_token_id" in raw_gen:
                         gen_config.eos_token_id = raw_gen["eos_token_id"]
                 except (OSError, json.JSONDecodeError):
                     pass
@@ -882,13 +881,13 @@ class LoraEngine:
     def sample_max_len(self) -> int:
         """Effective maximum total tokens (prompt + max_tokens) for sampling.
 
-        In strict vLLM mode, ensures the worker is started so the limit reflects the profiled
-        KV-cache capacity; in auto mode, items over vLLM's limit route per-item to HFSampler so
-        the full ``self.max_len`` remains available."""
+        In strict vLLM mode, reuse the profiled KV-cache limit across worker restarts
+        so validation alone never evicts PyTorch after scoring. In auto mode, items
+        over vLLM's limit route to HFSampler so the full ``self.max_len`` remains available."""
         sampler = getattr(self, "_sampler", None)
         if sampler is not None and bool(getattr(sampler, "strict", False)):
             ensure = getattr(sampler, "ensure_ready", None)
-            if callable(ensure):
+            if callable(ensure) and getattr(sampler, "_known_max_model_len", None) is None:
                 ensure()
             vllm_max = getattr(sampler, "max_model_len", None)
             if isinstance(vllm_max, int) and vllm_max > 0:

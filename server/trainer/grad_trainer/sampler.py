@@ -1386,6 +1386,8 @@ class VLLMSampler:
         if self.strict and self._init_error is not None and time.monotonic() < self._init_error_until:
             raise RecipeConfigError(f"vLLM sampler initialization failed: {self._init_error}") from self._init_error
         if self._vllm_only:
+            if self.engine._sampler is not self:
+                raise RuntimeError("Cannot restart a replaced vLLM sampler.")
             self.engine.release_torch_model()
             self.engine.sample_batch_tokens = self._vllm_batch_tokens
         try:
@@ -1928,7 +1930,7 @@ class VLLMSampler:
             self._fallback.close()
 
 
-def make_sampler(engine: LoraEngine) -> Sampler:
+def make_sampler(engine: LoraEngine, *, strict_fallback: Sampler | None = None) -> Sampler:
     """Construct the active ``Sampler`` backend for ``engine``."""
     mode = os.environ.get("GRAD_SAMPLER", "auto").strip().lower() or "auto"
     if mode not in ("auto", "vllm", "hf"):
@@ -1938,6 +1940,8 @@ def make_sampler(engine: LoraEngine) -> Sampler:
     plan, reason = _plan_vllm(engine)
     if plan is None:
         if mode == "vllm":
+            if isinstance(strict_fallback, VLLMSampler) and strict_fallback.strict and strict_fallback._vllm_only:
+                return strict_fallback
             raise RecipeConfigError(f"GRAD_SAMPLER=vllm requested, but vLLM sampler is unavailable: {reason}.")
         if engine.device.type == "cuda":
             logs.log(

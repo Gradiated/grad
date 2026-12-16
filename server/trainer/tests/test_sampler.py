@@ -1868,6 +1868,55 @@ class SampleOnlyLazyTorchTests(TorchCase):
         (d2 / "part2.safetensors").write_bytes(b"\x00" * 256)
         self.assertEqual(_estimate_base_bytes_from_path(d2), 384)
 
+    def test_replan_keeps_both_models_when_they_fit(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import _GiB
+
+        resolved = resolve_model(QWEN_ID)
+        real_load = tc.load_causal_lm
+
+        def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        for mode in ("auto", "vllm"):
+            with self.subTest(mode=mode), mock.patch.dict(os.environ, {"GRAD_SAMPLER": mode}), mock.patch(
+                "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
+            ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+                "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+            ), mock.patch.object(tc, "load_causal_lm", new=load_cpu):
+                eng = LoraEngine.load(
+                    QWEN_ID, ADAPTER, device=torch.device("cuda", 0), seed=3, resolved=resolved, sample_only=True
+                )
+                self.addCleanup(eng.close)
+                original = eng._sampler
+                eng.ensure_torch_model()
+                self.assertIsNot(eng._sampler, original)
+                self.assertFalse(eng._sampler._vllm_only)
+                self.assertEqual(eng._sampler.strict, mode == "vllm")
+                resident = eng.model
+                with self.assertRaisesRegex(RuntimeError, "replaced"):
+                    original.ensure_ready()
+                self.assertIs(eng.model, resident)
+                eng.device = torch.device("cpu")
+                eng._sampler._worker_script = _write_fake_worker(self.tmpdir())
+                prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                worker = eng._sampler._proc
+                self.assertIsNotNone(worker)
+                eng.forward([Datum(tokens=np.array(prompt))])
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                self.assertIs(eng._sampler._proc, worker)
+                self.assertIs(eng.model, resident)
+                eng.close()
+
     def test_strict_worker_restarts_after_scoring_without_rewinding_rng(self) -> None:
         import weakref
         from types import SimpleNamespace
@@ -1902,13 +1951,18 @@ class SampleOnlyLazyTorchTests(TorchCase):
             eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             rng = torch.get_rng_state()
             eng.device = torch.device("cpu")  # no second vLLM plan is possible
+            original_budgets = (eng.micro_batch_tokens, eng.sample_batch_tokens)
             with mock.patch.object(eng.runtime.adapter, "attach", side_effect=RuntimeError("attach failed")):
                 with self.assertRaisesRegex(RuntimeError, "attach failed"):
                     eng.ensure_torch_model()
+            self.assertEqual((eng.micro_batch_tokens, eng.sample_batch_tokens), original_budgets)
             self.assertTrue(torch.equal(torch.get_rng_state(), rng))
             eng.forward([Datum(tokens=np.array(prompt))], weights="snapshot:1")
             self.assertTrue(torch.equal(torch.get_rng_state(), rng))
             ref = weakref.ref(eng.model)
+            self.assertEqual(eng.sample_max_len(), eng._sampler._known_max_model_len)
+            self.assertIsNone(eng._sampler._proc)
+            self.assertIsNotNone(ref())
             out = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0, weights="snapshot:1")
             self.assertIsNone(ref())
             self.assertTrue(out[0][0]["tokens"])
