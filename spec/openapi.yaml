@@ -6758,10 +6758,6 @@ components:
           type: string
           pattern: ^[0-9a-f]{64}$
           description: The uploaded Parquet segment (`grad.dataset/2`; its sha256, from a `records` upload ticket).
-        validated_upload_sha256:
-          type: string
-          pattern: ^[0-9a-f]{64}$
-          description: SHA256 of the uploaded file after the worker decoded every Parquet page and checked the row count. Omit for server-side validation.
         sha256:
           type: string
           pattern: ^[0-9a-f]{64}$
@@ -6811,7 +6807,7 @@ components:
         - sha256
         - count
         - records
-      description: A dataset part uploaded with a presigned PUT. The server checks its metadata and validates pages for workers that omit the validation digest.
+      description: "A dataset part the worker uploaded with a presigned PUT: grad-server verifies the checksum and decodes Parquet in small batches before staging the part."
     PostTrainerEvalOutputsResponse:
       type: object
       properties:

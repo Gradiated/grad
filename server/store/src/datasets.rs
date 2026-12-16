@@ -1,4 +1,5 @@
 mod folds;
+pub(crate) use folds::import_fits;
 mod recovery;
 use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};
@@ -131,7 +132,7 @@ impl Store {
         records: &[Value],
         (idempotency_key, request_hash): (Option<&str>, Option<&str>),
     ) -> Result<(Value, bool), StoreError> {
-        let row=tx.query_opt("SELECT version,ready_version FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
+        let row=tx.query_opt("SELECT version,ready_version,metadata ? 'view' FROM grad_datasets WHERE workspace_id=$1 AND id=$2 FOR UPDATE",
             &[&workspace,&id]).await?.ok_or(StoreError::NotFound)?;
         let current: i32 = row.try_get(0)?;
         let mut data = records.to_vec();
@@ -145,7 +146,10 @@ impl Store {
             .await?;
         let mut replayed = false;
         if previous.is_empty() {
-            if current != row.try_get::<_, i32>(1)? {
+            let pending = current != row.try_get::<_, i32>(1)?;
+            // Never fold through a placeholder view or legacy recovery. A Parquet
+            // import can accept another version while its worker is busy.
+            if pending && (row.try_get::<_, bool>(2)? || self.fold_blocked(tx, id).await?) {
                 return Err(StoreError::DatasetBusy);
             }
             for (i, r) in data.iter_mut().enumerate() {
@@ -156,7 +160,11 @@ impl Store {
                     r["id"] = json!(format!("rec_{}", &hash(format!("{fingerprint}:{i}"))[..16]));
                 }
             }
-            let mut rows = self.load_parts(tx, workspace, id, current).await?;
+            let history = if pending {
+                None
+            } else {
+                Some(self.load_parts(tx, workspace, id, current).await?)
+            };
             let version = current.checked_add(1).ok_or(StoreError::Conflict)?;
             let n = data.len() as i64;
             let updates = data
@@ -166,8 +174,11 @@ impl Store {
             let (bytes, content) = tokio::task::spawn_blocking(move || {
                 let bytes = segments::encode(&data, false)?;
                 let content = records_sha(&data);
-                rows.extend(data);
-                Ok::<_, StoreError>((bytes, (content, segments::merge(rows).len() as i64)))
+                let total = history.map(|mut rows| {
+                    rows.extend(data);
+                    segments::merge(rows).len() as i64
+                });
+                Ok::<_, StoreError>((bytes, (content, total)))
             })
             .await
             .map_err(|_| StoreError::Storage)??;
@@ -183,9 +194,21 @@ impl Store {
             tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",
                    &[&id,&version,&key,&(n-updates),&n,&sha,&fingerprint,&(bytes.len() as i64),&idempotency_key,&updates,&request_hash]).await?;
-            tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
-            tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
+            if let Some(total) = total {
+                tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
+                tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
                 SELECT id,version,'ready',record_count,now(),now() FROM grad_datasets WHERE id=$1",&[&id]).await?;
+            } else {
+                // Commit only this batch. The active fold queues its successor,
+                // or maintenance picks up the pending version after a crash.
+                tx.execute(
+                    "UPDATE grad_datasets SET version=$2,updated_at=now() WHERE id=$1",
+                    &[&id, &version],
+                )
+                .await?;
+                tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,$2,now())",&[&id,&version]).await?;
+                self.request_fold(tx, id, false).await?;
+            }
             self.objects()?.put(&key, bytes).await?;
         } else if let Some(hit) = previous.iter().find(|r| {
             idempotency_key.is_some()

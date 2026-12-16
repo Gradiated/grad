@@ -101,20 +101,40 @@ impl Objects {
         }
         Path::parse(key).map_err(|_| StoreError::InvalidRecord)
     }
-    /// Compatibility for workers predating validation at upload. Stream to
-    /// temporary storage, then decode small batches off the async executor.
-    pub(crate) async fn validate_legacy_upload(
+    /// The upload checksum covers bytes, not whether DuckDB can read them.
+    /// Never hold a PostgreSQL connection while downloading or decoding.
+    pub(crate) async fn validate_upload(
         &self,
         key: &str,
         digest: &str,
         rows: i64,
+        size: u64,
+    ) -> Result<(), StoreError> {
+        use std::time::Duration;
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let permit = tokio::time::timeout(Duration::from_secs(5), SLOTS.acquire())
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            .map_err(|_| StoreError::Unavailable)?;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            self.check_import_part(key, size, rows).await?;
+            self.decode_upload(key, digest, rows, permit).await
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+    }
+
+    async fn decode_upload(
+        &self,
+        key: &str,
+        digest: &str,
+        rows: i64,
+        permit: tokio::sync::SemaphorePermit<'static>,
     ) -> Result<(), StoreError> {
         use futures_util::TryStreamExt;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use sha2::{Digest, Sha256};
         use tokio::io::AsyncWriteExt;
-        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        let permit = SLOT.acquire().await.map_err(|_| StoreError::Unavailable)?;
         let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
         let mut hash = Sha256::new();
         let stream = self.stream(key).await?;
@@ -130,14 +150,34 @@ impl Objects {
         let file = file.into_std().await;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-                .map_err(|_| StoreError::InvalidRecord)?
-                .with_batch_size(1024)
+            let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(|_| StoreError::InvalidRecord)?;
+            let expected = crate::segments::columns(&[], false)?.schema();
+            let schema = builder.schema();
+            for field in expected.fields() {
+                let actual = schema
+                    .field_with_name(field.name())
+                    .map_err(|_| StoreError::InvalidRecord)?;
+                if !field.data_type().equals_datatype(actual.data_type()) {
+                    return Err(StoreError::InvalidRecord);
+                }
+            }
+            let reader = builder
+                .with_batch_size(256)
                 .build()
                 .map_err(|_| StoreError::InvalidRecord)?;
             let mut seen = 0i64;
             for batch in reader {
-                seen += batch.map_err(|_| StoreError::InvalidRecord)?.num_rows() as i64;
+                let batch = batch.map_err(|_| StoreError::InvalidRecord)?;
+                for name in ["id", "id_hash", "seq", "kind"] {
+                    if batch
+                        .column_by_name(name)
+                        .is_none_or(|c| c.null_count() != 0)
+                    {
+                        return Err(StoreError::InvalidRecord);
+                    }
+                }
+                seen += batch.num_rows() as i64;
             }
             if seen != rows {
                 return Err(StoreError::InvalidRecord);

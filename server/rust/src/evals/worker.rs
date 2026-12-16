@@ -539,14 +539,7 @@ async fn execute(
         if stop.is_cancelled() {
             return Ok(());
         }
-        aggregate::finish_with_retry(
-            store,
-            text(spec, "workspace_id"),
-            id,
-            &Guard::Worker(lease),
-            true,
-        )
-        .await
+        aggregate::finish(store, text(spec, "workspace_id"), id, &Guard::Worker(lease)).await
     };
     tokio::pin!(run);
     loop {

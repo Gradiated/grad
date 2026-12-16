@@ -161,7 +161,7 @@ impl Store {
                 tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                     worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&LEGACY_ERROR]).await?;
                 crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
-                    &json!({"error_code":"legacy_dataset","error":LEGACY_ERROR}), "failed", self.policy.max_attempts).await?;
+                    &json!({"error_code":"dataset_input","error":LEGACY_ERROR}), "failed", self.policy.max_attempts).await?;
                 tx.commit().await?;
                 return Ok(None);
             }
@@ -249,15 +249,8 @@ impl Store {
             return Err(StoreError::InvalidRecord);
         }
         self.objects()?
-            .check_import_part(&key, size as u64, rows)
+            .validate_upload(&key, &upload, rows, size as u64)
             .await?;
-        // A trusted import worker validates all pages before the
-        // checksum-bound PUT. Older workers omit the validation digest.
-        if req["validated_upload_sha256"].as_str() != Some(upload.as_str()) {
-            self.objects()?
-                .validate_legacy_upload(&key, &upload, rows)
-                .await?;
-        }
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let job = lock(&tx, id, req).await?;
@@ -327,7 +320,17 @@ impl Store {
                         return Err(StoreError::SourceDatasetChanged);
                     }
                 }
-                let parts=tx.query("SELECT batch,key,resets,count,score_names FROM grad_dataset_parts WHERE job_id=$1 AND attempt=$2 AND version IS NULL ORDER BY batch",&[&id,&attempt]).await?;
+                let parts=tx.query("SELECT batch,bytes,resets,count,score_names,rows FROM grad_dataset_parts WHERE job_id=$1 AND attempt=$2 AND version IS NULL ORDER BY batch LIMIT 10001",&[&id,&attempt]).await?;
+                let (mut bytes, mut rows) = (0i64, 0i64);
+                for part in &parts {
+                    bytes = bytes.saturating_add(part.try_get(1)?);
+                    rows = rows.saturating_add(part.try_get(5)?);
+                }
+                if !crate::datasets::import_fits(parts.len(), rows, bytes) {
+                    status = "failed";
+                    error=Some("Import exceeds the worker fold input limit. Split it into smaller imports or increase the worker disk budget.");
+                    break 'dataset;
+                }
                 let mut count = 0i64;
                 let mut scores = std::collections::BTreeSet::<String>::new();
 
@@ -410,7 +413,7 @@ impl Store {
              &[&id,&status,&payload,&error]).await?;
         let failure;
         let outcome = if status == "failed" && req["status"] == "completed" {
-            failure = json!({"status":"failed","error":error,"error_code":"legacy_dataset"});
+            failure = json!({"status":"failed","error":error,"error_code":"dataset_input"});
             &failure
         } else {
             req

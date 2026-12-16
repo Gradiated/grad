@@ -190,16 +190,6 @@ pub(super) fn summarize(spec: &Value, rows: &[Value], baseline: &Value) -> Value
 }
 
 pub(super) async fn finish(store: &Store, ws: &str, id: &str, guard: &Guard<'_>) -> Result<()> {
-    finish_with_retry(store, ws, id, guard, false).await
-}
-
-pub(super) async fn finish_with_retry(
-    store: &Store,
-    ws: &str,
-    id: &str,
-    guard: &Guard<'_>,
-    embedded: bool,
-) -> Result<()> {
     let (spec, rows) = store.eval_summary_rows(id, guard).await?;
     if spec["mode"] == "eval" && !rows.is_empty() && rows.iter().all(|r| r["answered"] != true) {
         store
@@ -232,17 +222,8 @@ pub(super) async fn finish_with_retry(
     let report = tokio::task::spawn_blocking(move || summarize(&spec, &rows, &baseline))
         .await
         .map_err(|_| crate::Problem::internal())?;
-    // The embedded worker renews the lease while waiting. Each failed
-    // transaction releases its locks before sleeping. Keep the computed report.
-    loop {
-        match store
-            .transition_eval(id, guard, "completed", None, Some(&report))
-            .await
-        {
-            Err(grad_store::StoreError::DatasetBusy) if embedded => {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            }
-            result => return Ok(result?),
-        }
-    }
+    store
+        .transition_eval(id, guard, "completed", None, Some(&report))
+        .await?;
+    Ok(())
 }

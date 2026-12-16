@@ -4,8 +4,8 @@ An import buffers its records into parts of up to ``PART_RECORDS`` records or ``
 of JSON (``GRAD_IMPORT_PART_RECORDS`` / ``GRAD_IMPORT_PART_BYTES``) and hands each full part
 to ``upload`` as a ``grad.dataset/2`` segment (``segments.py``): the worker PUTs it to a
 presigned URL (content-addressed key, checksum) and registers it with ``/parts``, keyed by
-(job, attempt, seq). grad-server checks the object and never reads the records, so it stays
-off the data path. A small import is one small part. A reset marker (a full source resync)
+(job, attempt, seq). grad-server validates each part in small batches before staging it.
+A worker merges the parts. A small import is one small part. A reset marker (a full source resync)
 drops the part's earlier rows and marks the part ``resets``: readers start the version there.
 
 Before a record is written its boolean scores become 1.0 / 0.0, it is checked against the API's

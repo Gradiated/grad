@@ -1109,11 +1109,13 @@ async fn a_push_cannot_merge_a_pending_import_in_the_api() {
          UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
          UPDATE grad_datasets SET version=1,ready_version=0,record_count=2 WHERE name='mixed';"
     ).await.unwrap();
-    assert!(matches!(
-        s.append_records("a", "mixed", &[json!({"id":"third","prompt":"x"})], None)
-            .await,
-        Err(StoreError::DatasetBusy)
-    ));
+    let push = s
+        .append_records("a", "mixed", &[json!({"id":"third","prompt":"x"})], None)
+        .await
+        .unwrap();
+    assert_eq!(push["version"], 2);
+    assert_eq!(push["ready_version"], 0);
+    assert!(s.fold_first().await.unwrap());
     let versions = s
         .versions("a", "mixed", &RunQuery::default())
         .await
@@ -1174,8 +1176,21 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
         s.import_part(id, &invalid).await,
         Err(StoreError::InvalidRecord)
     ));
-    // An older worker omits the validation digest. A valid footer alone
-    // must not let a damaged data page through the compatibility path.
+    // A readable export lacks the internal columns needed by the fold.
+    let export = segments::encode(&rows, true).unwrap();
+    let digest = blobs::hash(&export);
+    s.objects()
+        .unwrap()
+        .put(&crate::queue::job_blob("a", id, 1, &digest), export)
+        .await
+        .unwrap();
+    invalid["upload_id"] = json!(digest);
+    invalid["validated_upload_sha256"] = json!(digest);
+    assert!(matches!(
+        s.import_part(id, &invalid).await,
+        Err(StoreError::InvalidRecord)
+    ));
+    // A valid footer alone must not let a damaged data page through.
     let mut broken = s.objects().unwrap().get(&key).await.unwrap();
     broken[4..12].fill(0);
     let digest = blobs::hash(&broken);
@@ -1341,6 +1356,46 @@ async fn stale_source_attempt_cannot_publish_staged_rows_or_advance_checkpoint()
         Err(StoreError::SourceRemoved)
     ));
     db.cleanup().await;
+}
+
+#[test]
+fn single_import_has_hard_fold_limits() {
+    use crate::datasets::import_fits;
+    assert!(import_fits(1, 1, 1));
+    assert!(!import_fits(10001, 1, 1));
+    assert!(!import_fits(1, 128_000_001, 1));
+    assert!(!import_fits(1, 1, i64::MAX));
+}
+
+#[tokio::test]
+async fn rejected_incremental_sync_preserves_pending_full_sync() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let input = json!({"provider":{"kind":"gradiated","filters":{}}});
+    let (source, _) = s.add_source("a", "traces", &input, None).await.unwrap();
+    let id = source["id"].as_str().unwrap();
+    let client = s.client().await.unwrap();
+    client.batch_execute("UPDATE grad_datasets SET version=1,ready_version=1,record_count=1 WHERE name='traces';
+        INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at) SELECT id,1,'ready',now(),now() FROM grad_datasets;
+        INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+        SELECT id,1,'legacy.jsonl.gz',1,now(),'jsonl' FROM grad_datasets;").await.unwrap();
+    s.sync_source("a", id, json!({})).await.unwrap();
+    client
+        .batch_execute("UPDATE grad_sources SET pending_full=true")
+        .await
+        .unwrap();
+    let req = json!({"worker_id":"test","worker_key":"test"});
+    assert!(s.claim_import(&req).await.unwrap().is_none());
+    let next = s.claim_import(&req).await.unwrap().unwrap();
+    assert_eq!(
+        s.source_worker_spec("a", next["id"].as_str().unwrap())
+            .await
+            .unwrap()["full"],
+        true
+    );
 }
 
 #[tokio::test]
@@ -2560,7 +2615,7 @@ async fn eval_preemption_limit_is_independent_of_failure_budget() {
 }
 
 #[tokio::test]
-async fn busy_score_writeback_retries_with_the_same_lease_and_report() {
+async fn busy_score_writeback_stages_patches_and_releases_the_lease() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -2572,19 +2627,6 @@ async fn busy_score_writeback_retries_with_the_same_lease_and_report() {
     let client = s.client().await.unwrap();
     client
         .batch_execute("UPDATE grad_evals SET mode='score'; UPDATE grad_datasets SET version=2")
-        .await
-        .unwrap();
-    assert!(matches!(
-        s.transition_eval("eval", &guard, "completed", None, Some(&report))
-            .await,
-        Err(StoreError::DatasetBusy)
-    ));
-    assert_eq!(
-        s.heartbeat_eval("eval", &lease, None).await.unwrap()["should_stop"],
-        false
-    );
-    client
-        .batch_execute("UPDATE grad_datasets SET ready_version=2")
         .await
         .unwrap();
     s.transition_eval("eval", &guard, "completed", None, Some(&report))
@@ -2601,6 +2643,12 @@ async fn busy_score_writeback_retries_with_the_same_lease_and_report() {
             .get::<_, i32>(0),
         3
     );
+    assert_eq!(s.eval_closed_by("eval", &lease).await.unwrap(), "a");
+    assert_eq!(
+        s.dataset("a", "demo").await.unwrap().unwrap()["ready_version"],
+        1
+    );
+    assert!(s.fold_first().await.unwrap());
     drop(client);
     db.cleanup().await;
 }

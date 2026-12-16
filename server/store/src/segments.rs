@@ -231,7 +231,7 @@ pub(crate) fn merge_for_source(rows: Vec<Value>) -> Vec<Value> {
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
+pub(crate) fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
     let mut ids = StringBuilder::new();
     let mut hashes = Vec::new();
     let mut ts = Vec::new();

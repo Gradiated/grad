@@ -258,8 +258,9 @@ parts. The cut is at whole versions, and always at least one.
   fold's worker holds its change inputs on disk, about 450 bytes a row of Parquet, so about 58 GB
   at the cap. The base streams one input bucket at a time. Past the cap, a backlog on a bigger
   base folds in 128M chunks, each rewriting the base.
-- A single version bigger than the limits still folds whole, and its worker needs the disk for
-  it.
+- A version folds whole. Before advancing the dataset head, the server rejects an import
+  above 10,000 parts, 128M rows, or `GRAD_DATASET_FOLD_MAX_INPUT_BYTES` (57.6 GB by default).
+  Leave additional worker disk space for the base bucket and temporary files.
 - Past 64 buckets, a fold partitions into 64 groups, and each bucket's merge opens its group's
   files. Measured at 1,024 buckets (200k rows of 2 KB): 55 s, against 48 s with one group per
   bucket. That's per-bucket overhead, not data read: the hash filter is pushed into the scan.
