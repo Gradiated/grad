@@ -2202,6 +2202,12 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         s.fold_lease(&job, &lease("first", 1)).await,
         Err(StoreError::Conflict)
     ));
+    let beat = s.fold_heartbeat(&job, &lease("second", 2)).await.unwrap();
+    assert_eq!(beat["status"], "running");
+    assert!(matches!(
+        s.fold_heartbeat(&job, &lease("first", 1)).await,
+        Err(StoreError::Conflict)
+    ));
     let inputs = s.fold_inputs(&job, 2, "key").await.unwrap();
     assert_eq!(
         (inputs["version"].as_i64(), inputs["base"].clone()),
@@ -2223,6 +2229,13 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
     assert!(matches!(
         s.fold_complete(&job, &done("first", 1)).await,
         Err(StoreError::Conflict)
+    ));
+    // A result that isn't the planned fold (a base for a minor fold) is refused.
+    let mut wrong = done("second", 2);
+    wrong["fold"]["kind"] = json!("base");
+    assert!(matches!(
+        s.fold_complete(&job, &wrong).await,
+        Err(StoreError::InvalidRecord)
     ));
     for _ in 0..2 {
         // A retried completion answers as the first one did.
@@ -2275,8 +2288,16 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         "it folds onto the delta"
     );
     assert_eq!(third["dataset_job"]["parts"].as_array().unwrap().len(), 1);
+    // Version 3 is made ready elsewhere, and version 4 is committed while it runs.
     client
-        .execute("UPDATE grad_dataset_versions SET state='ready',record_count=2,ready_at=now() WHERE version=3", &[])
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='ready',record_count=2,ready_at=now() WHERE version=3;
+             UPDATE grad_datasets SET version=4 WHERE id='{id}';
+             INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES('{id}',4,now());
+             INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,format,created_at)
+               SELECT dataset_id,4,key,count,rows,bytes,format,now() FROM grad_dataset_parts
+               WHERE dataset_id='{id}' AND version=3"
+        ))
         .await
         .unwrap();
     let mut req = lease("third", 1);
@@ -2290,6 +2311,83 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         1
     );
     assert!(s.folded_plan("a", &id, 3).await.unwrap().is_none());
+    let queued = "SELECT count(*) FROM grad_jobs WHERE kind='dataset' AND status='queued'";
+    assert_eq!(
+        client
+            .query_one(queued, &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1,
+        "version 4 folds next, though this fold changed nothing"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "replay", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    s.append_records("a", "replay", &[json!({"id":"one","prompt":"a"})], None)
+        .await
+        .unwrap();
+    let mut client = s.client().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
+             UPDATE grad_datasets SET ready_version=0 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, &id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let held = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(held["dataset_job"]["version"], 1);
+    // Version 2 is committed before the worker's claim response arrives.
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_datasets SET version=2 WHERE id='{id}';
+             INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES('{id}',2,now());
+             INSERT INTO grad_dataset_parts(dataset_id,version,key,count,rows,bytes,format,created_at)
+               SELECT dataset_id,2,key,count,rows,bytes,format,now() FROM grad_dataset_parts
+               WHERE dataset_id='{id}' AND version=1"
+        ))
+        .await
+        .unwrap();
+    let again = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            again["id"].clone(),
+            again["attempt"].as_i64(),
+            again["dataset_job"]["version"].as_i64()
+        ),
+        (held["id"].clone(), Some(1), Some(1))
+    );
+    let job = held["id"].as_str().unwrap();
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"rewritten":[],"rows":1,"records":1,"files":[]}});
+    assert_eq!(
+        s.fold_complete(job, &done).await.unwrap()["status"],
+        "completed"
+    );
+    let dataset = s.dataset("a", "replay").await.unwrap().unwrap();
+    assert_eq!(dataset["ready_version"], 1);
+    let queued = "SELECT count(*) FROM grad_jobs WHERE kind='dataset' AND status='queued'";
+    assert_eq!(
+        client
+            .query_one(queued, &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        1,
+        "version 2 folds next"
+    );
     drop(client);
     db.cleanup().await;
 }
