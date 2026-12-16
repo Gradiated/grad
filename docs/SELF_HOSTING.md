@@ -297,6 +297,18 @@ before the install or upgrade hook runs. This setting requires
 `migrations.enabled=true` and changes only the Job's Secret reference.
 The chart does not create roles or grant privileges.
 
+On a fresh install or an upgrade with migration 0026 pending, the login
+running migrations needs database-level `TEMP` to create a temporary table.
+Use the Job's connection for this check, or the API's connection when
+`migrations.enabled=false` and the API migrates at startup.
+
+```sql
+SELECT has_database_privilege(current_user, current_database(), 'TEMP');
+```
+
+If the result is false, have the database owner authorize `TEMP` for that
+login on the Grad database before proceeding. No change to `PUBLIC` is needed.
+
 Before the first install or upgrade with a separate migration login:
 
 1. Point both URLs at the same database with the configured CA. Set the same
@@ -306,10 +318,7 @@ Before the first install or upgrade with a separate migration login:
    that `to_regclass('grad_schema_migrations')::oid` returns the same non-null
    OID for both. Grad uses unqualified table names.
 2. Ensure both roles have schema `USAGE` and the migration role has `CREATE`
-   on that schema. On fresh installs and upgrades where migration 0026 is
-   pending, verify the migration role also has database-level `TEMP`. That
-   migration creates a temporary table. If `PUBLIC` lacks this privilege,
-   check the role's effective access before running the hook.
+   on that schema. Run the applicable `TEMP` check above with the separate login.
 3. Before switching an existing installation, arrange ownership
    of existing Grad objects, including the migration history table. Transfer
    those objects to the migration role or ensure it inherits the owning role's
