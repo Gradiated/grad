@@ -360,6 +360,7 @@ class WorkerSchedulerTests(TorchCase):
         train_queue = [{"seq": 1, "type": "snapshot", "request": {}}]
         # max_seq_len=256 in _job(); a 300-word chat exceeds 256 tokens, and token 999999 is OOV.
         sample_batch = [
+            {"id": "smp_trigger", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 220, "int32")}], "max_tokens": 5}},
             {"id": "smp_good_1", "snapshot_seq": 1, "request": {"prompts": [{"messages": CHATS[0][:1]}], "max_tokens": 4, "num_samples": 1}},
             {"id": "smp_before_shrink", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 200, "int32")}], "max_tokens": 4}},
             {"id": "smp_oov", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5, 999999], "int32")}], "max_tokens": 4, "num_samples": 1}},
@@ -369,7 +370,6 @@ class WorkerSchedulerTests(TorchCase):
                 "request": {"prompts": [{"messages": [{"role": "user", "content": "word " * 400}]}], "max_tokens": 4, "num_samples": 1},
             },
             {"id": "smp_good_2", "snapshot_seq": 1, "request": {"prompts": [{"messages": CHATS[1][:1]}], "max_tokens": 4, "num_samples": 1}},
-            {"id": "smp_trigger", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 220, "int32")}], "max_tokens": 4}},
         ]
         sample_results: dict[str, dict[str, Any]] = {}
         snap1_live = False
@@ -400,17 +400,17 @@ class WorkerSchedulerTests(TorchCase):
 
         # Emulate strict vLLM recovering at 128 after the 200-token op has
         # already passed validation. The two shorter requests must still run.
-        validate = Session.validate_sample_prompts
+        sample_batch_fn = Session.sample_batch
 
-        def shrink_on_last(session: Session, request: Any, prompts: Any) -> None:
-            if len(prompts[0][0]) == 220:
+        def shrink_on_first_group(session: Session, snapshot_seq: int, requests: Any, **kwargs: Any) -> Any:
+            if requests[0]["max_tokens"] == 5:
                 session.engine._sampler.max_model_len = 128
-            validate(session, request, prompts)
+            return sample_batch_fn(session, snapshot_seq, requests, **kwargs)
 
         worker = _FakeTrainerWorker(handle)
         with mock.patch.object(HFSampler, "strict", True, create=True), mock.patch.object(
             HFSampler, "max_model_len", 256, create=True
-        ), mock.patch.object(Session, "validate_sample_prompts", shrink_on_last):
+        ), mock.patch.object(Session, "sample_batch", shrink_on_first_group):
             out = serve(worker, self._job(), _FakeState(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(sample_results["smp_good_1"]["status"], "done", sample_results["smp_good_1"])

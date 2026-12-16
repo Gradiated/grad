@@ -1331,25 +1331,24 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         # A later op can trigger vLLM recovery with a smaller cache. Recheck
         # affected groups one op at a time so an earlier oversized request
         # cannot fail its healthy siblings during merged validation.
-        groups_list = []
-        sampler = getattr(engine, "_sampler", None)
-        limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
-        for group in grouped.values():
-            snap, weights, ops, reqs, rendered = group
-            asked = int(reqs[0]["max_tokens"])
-            if len(ops) > 1 and asked > 0 and isinstance(limit, int) and any(
+        pending = collections.deque(grouped.values())
+        while pending:
+            group = pending.popleft()
+            snap_seq, weights, valid_ops, valid_reqs, valid_prompts = group
+            sampler = getattr(engine, "_sampler", None)
+            limit = getattr(sampler, "max_model_len", None) if getattr(sampler, "strict", False) else None
+            asked = int(valid_reqs[0]["max_tokens"])
+            if len(valid_ops) > 1 and asked > 0 and isinstance(limit, int) and any(
                 len(tokens) + asked > limit and "continue" not in p and ("messages" not in p or len(tokens) >= limit)
-                for p, (tokens, _, _) in zip((p for req in reqs for p in req["prompts"]), rendered)
+                for p, (tokens, _, _) in zip((p for req in valid_reqs for p in req["prompts"]), valid_prompts)
             ):
-                offset = 0
-                for op, req in zip(ops, reqs):
-                    end = offset + len(req["prompts"])
-                    groups_list.append((snap, weights, [op], [req], rendered[offset:end]))
-                    offset = end
-            else:
-                groups_list.append(group)
+                end = len(valid_prompts)
+                for op, req in zip(reversed(valid_ops), reversed(valid_reqs)):
+                    start = end - len(req["prompts"])
+                    pending.appendleft((snap_seq, weights, [op], [req], valid_prompts[start:end]))
+                    end = start
+                continue
 
-        for g_pos, (snap_seq, weights, valid_ops, valid_reqs, valid_prompts) in enumerate(groups_list):
             _sync(device)
             started = time.monotonic()
             chunk_sender: _ChunkSender | None = None
@@ -1370,7 +1369,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     chunk_sender.flush()
                 fetcher.close()
                 settle()
-                for _, _, rem_ops, _, _ in groups_list[g_pos:]:
+                for _, _, rem_ops, _, _ in (group, *pending):
                     for sop in rem_ops:
                         post_sample(str(sop["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
                 fetcher = _Fetcher(take, state.stop)
