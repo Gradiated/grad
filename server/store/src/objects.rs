@@ -21,6 +21,7 @@ pub struct S3Clients {
     region: String,
     internal: Arc<AmazonS3>,
     public: Arc<AmazonS3>,
+    http: reqwest::Client,
 }
 impl S3Clients {
     fn new(builder: AmazonS3Builder, public_endpoint: Option<String>) -> Result<Self, StoreError> {
@@ -43,10 +44,14 @@ impl S3Clients {
             ),
             None => internal.clone(),
         };
+        let http = reqwest::Client::builder()
+            .build()
+            .map_err(|_| StoreError::Configuration)?;
         Ok(Self {
             region,
             internal,
             public,
+            http,
         })
     }
 }
@@ -163,6 +168,18 @@ impl Objects {
             .into_stream())
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
+        // S3 only stores a FULL_OBJECT SHA-256 checksum on single-part PutObject
+        // (up to 5 GiB). Multipart uploads via BufWriter omit SHA-256 or store
+        // COMPOSITE, which Cloud's HeadObject checksum verification rejects.
+        const S3_SINGLE_PUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+        if let Self::S3(clients) = self {
+            let (size, sha256) = hash_file(file).await?;
+            if size <= S3_SINGLE_PUT_MAX_BYTES {
+                return self
+                    .put_file_s3_single(clients, key, file, size, &sha256)
+                    .await;
+            }
+        }
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await?;
         let mut writer = object_store::buffered::BufWriter::new(self.client()?, Self::path(key)?);
@@ -179,6 +196,47 @@ impl Objects {
         }
         tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
         Ok(())
+    }
+
+    async fn put_file_s3_single(
+        &self,
+        clients: &S3Clients,
+        key: &str,
+        file: &std::path::Path,
+        size: u64,
+        sha256: &str,
+    ) -> Result<(), StoreError> {
+        let upload = self
+            .signed_put(key, sha256, size, false)
+            .await?
+            .ok_or(StoreError::Storage)?;
+        for attempt in 0..3u32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)))
+                    .await;
+            }
+            let handle = tokio::fs::File::open(file).await?;
+            let stream = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
+            let mut req = clients
+                .http
+                .put(&upload.url)
+                .header(http::header::CONTENT_TYPE, "application/octet-stream");
+            for (name, value) in &upload.headers {
+                req = req.header(*name, value);
+            }
+            match req.body(reqwest::Body::wrap_stream(stream)).send().await {
+                Ok(resp) if resp.status().is_success() => return Ok(()),
+                Ok(resp)
+                    if resp.status().is_server_error()
+                        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    continue;
+                }
+                Ok(_) => return Err(StoreError::Storage),
+                Err(_) => continue,
+            }
+        }
+        Err(StoreError::Storage)
     }
     pub async fn signed_get(&self, key: &str) -> Result<Option<String>, StoreError> {
         self.signed_get_for(key, 3600).await
@@ -211,6 +269,25 @@ impl Objects {
             .map_err(err)?;
         Ok(Some(url.to_string()))
     }
+}
+
+async fn hash_file(path: &std::path::Path) -> Result<(u64, String), StoreError> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut hash = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        size = size.checked_add(n as u64).ok_or(StoreError::Storage)?;
+        hash.update(&buf[..n]);
+    }
+    Ok((size, hex::encode(hash.finalize())))
 }
 
 impl Objects {
@@ -292,5 +369,97 @@ mod tests {
             assert!(query["X-Amz-Credential"].ends_with("/eu-central-1/s3/aws4_request"));
             assert_eq!(query["X-Amz-Signature"].len(), 64);
         }
+    }
+
+    #[tokio::test]
+    async fn put_file_sends_single_part_sha256_put_to_s3() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut payload = vec![0u8; 128 * 1024 + 37];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let expected_sha_b64 = STANDARD.encode(Sha256::digest(&payload));
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&payload).unwrap();
+        file.flush().unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let header_end = loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading headers");
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8(raw[..header_end].to_vec()).unwrap();
+            let content_length: usize = head
+                .lines()
+                .skip(1)
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().unwrap())
+                })
+                .expect("missing content-length header");
+            let mut body = raw[header_end..].to_vec();
+            while body.len() < content_length {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading body");
+                body.extend_from_slice(&buf[..n]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            (head, body)
+        });
+
+        let builder = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_region("us-east-1")
+            .with_bucket_name("grad")
+            .with_allow_http(true)
+            .with_endpoint(format!("http://{addr}"));
+        let objects = Objects::S3(Arc::new(S3Clients::new(builder, None).unwrap()));
+        objects
+            .put_file("artifacts/ws_1/deadbeef", file.path())
+            .await
+            .unwrap();
+
+        let (head, body) = server.await.unwrap();
+        let request_line = head.lines().next().unwrap();
+        assert!(
+            request_line.starts_with("PUT /grad/artifacts/ws_1/deadbeef?"),
+            "unexpected request line: {request_line}"
+        );
+        assert!(
+            !request_line.contains("uploads") && !request_line.contains("partNumber"),
+            "put_file must not use multipart upload: {request_line}"
+        );
+        let headers: std::collections::BTreeMap<String, String> = head
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            })
+            .collect();
+        assert_eq!(headers["content-length"], payload.len().to_string());
+        assert_eq!(headers["x-amz-checksum-sha256"], expected_sha_b64);
+        assert_eq!(headers["content-type"], "application/octet-stream");
+        assert!(!headers.contains_key("transfer-encoding"));
+        assert_eq!(body, payload);
     }
 }
