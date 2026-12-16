@@ -298,7 +298,7 @@ pub(super) async fn receive(
         state
             .store
             .objects()?
-            .put_file(&ticket.key, &temp_path)
+            .put_file_verified(&ticket.key, &temp_path, ticket.size, &ticket.sha)
             .await?;
     }
     Ok(StatusCode::OK)

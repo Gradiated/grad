@@ -28,6 +28,7 @@ impl S3Clients {
         let region = builder
             .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
             .unwrap_or_else(|| "us-east-1".to_owned());
+        let http = build_http_client(&builder)?;
         let internal = Arc::new(
             builder
                 .clone()
@@ -44,9 +45,6 @@ impl S3Clients {
             ),
             None => internal.clone(),
         };
-        let http = reqwest::Client::builder()
-            .build()
-            .map_err(|_| StoreError::Configuration)?;
         Ok(Self {
             region,
             internal,
@@ -54,6 +52,31 @@ impl S3Clients {
             http,
         })
     }
+}
+
+fn build_http_client(builder: &AmazonS3Builder) -> Result<reqwest::Client, StoreError> {
+    use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey};
+    use std::time::Duration;
+
+    let get = |key| builder.get_config_value(&AmazonS3ConfigKey::Client(key));
+    let mut http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .pool_idle_timeout(Duration::from_secs(90));
+    if matches!(
+        get(ClientConfigKey::AllowInvalidCertificates).as_deref(),
+        Some("true" | "1" | "yes")
+    ) {
+        http = http.danger_accept_invalid_certs(true);
+    }
+    if let Some(proxy_url) = get(ClientConfigKey::ProxyUrl).filter(|v| !v.is_empty()) {
+        let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(|_| StoreError::Configuration)?;
+        if let Some(excludes) = get(ClientConfigKey::ProxyExcludes).filter(|v| !v.is_empty()) {
+            proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&excludes));
+        }
+        http = http.proxy(proxy);
+    }
+    http.build().map_err(|_| StoreError::Configuration)
 }
 impl Store {
     pub fn objects(&self) -> Result<&Objects, StoreError> {
@@ -168,18 +191,43 @@ impl Objects {
             .into_stream())
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
+        if matches!(self, Self::S3(_)) {
+            let meta = tokio::fs::metadata(file).await?;
+            if meta.len() > S3_SINGLE_PUT_MAX_BYTES {
+                return Err(StoreError::InvalidRecord);
+            }
+            let (size, sha256) = hash_file(file).await?;
+            return self.put_file_verified(key, file, size, &sha256).await;
+        }
+        self.put_file_multipart(key, file).await
+    }
+
+    pub async fn put_file_verified(
+        &self,
+        key: &str,
+        file: &std::path::Path,
+        size: u64,
+        sha256: &str,
+    ) -> Result<(), StoreError> {
         // S3 only stores a FULL_OBJECT SHA-256 checksum on single-part PutObject
         // (up to 5 GiB). Multipart uploads via BufWriter omit SHA-256 or store
         // COMPOSITE, which Cloud's HeadObject checksum verification rejects.
-        const S3_SINGLE_PUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
         if let Self::S3(clients) = self {
-            let (size, sha256) = hash_file(file).await?;
-            if size <= S3_SINGLE_PUT_MAX_BYTES {
-                return self
-                    .put_file_s3_single(clients, key, file, size, &sha256)
-                    .await;
+            if size > S3_SINGLE_PUT_MAX_BYTES {
+                return Err(StoreError::InvalidRecord);
             }
+            return self
+                .put_file_s3_single(clients, key, file, size, sha256)
+                .await;
         }
+        self.put_file_multipart(key, file).await
+    }
+
+    async fn put_file_multipart(
+        &self,
+        key: &str,
+        file: &std::path::Path,
+    ) -> Result<(), StoreError> {
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await?;
         let mut writer = object_store::buffered::BufWriter::new(self.client()?, Self::path(key)?);
@@ -206,14 +254,22 @@ impl Objects {
         size: u64,
         sha256: &str,
     ) -> Result<(), StoreError> {
+        use std::time::Duration;
+
         let upload = self
             .signed_put(key, sha256, size, false)
             .await?
             .ok_or(StoreError::Storage)?;
-        for attempt in 0..3u32 {
+        // Bound each attempt so a stalled connection cannot hang renew_while indefinitely.
+        let attempt_timeout = Duration::from_secs(120 + size / (1024 * 1024));
+        const MAX_ATTEMPTS: u32 = 6;
+
+        for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(200 * u64::from(attempt)))
-                    .await;
+                let backoff_ms = 200u64
+                    .saturating_mul(1u64 << (attempt - 1).min(5))
+                    .min(5_000);
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
             let handle = tokio::fs::File::open(file).await?;
             let stream = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
@@ -224,16 +280,52 @@ impl Objects {
             for (name, value) in &upload.headers {
                 req = req.header(*name, value);
             }
-            match req.body(reqwest::Body::wrap_stream(stream)).send().await {
-                Ok(resp) if resp.status().is_success() => return Ok(()),
-                Ok(resp)
-                    if resp.status().is_server_error()
-                        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
-                {
-                    continue;
+            let send = tokio::time::timeout(
+                attempt_timeout,
+                req.body(reqwest::Body::wrap_stream(stream)).send(),
+            )
+            .await;
+            match send {
+                Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    let body = read_error_body(resp).await;
+                    // Older S3-compatible backends without flexible checksum support
+                    // return 501 Not Implemented; AWS S3 always supports SHA256.
+                    if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+                        eprintln!(
+                            "S3 PUT {key} returned 501 Not Implemented; falling back to multipart upload."
+                        );
+                        return self.put_file_multipart(key, file).await;
+                    }
+                    let retryable = status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                        || (status == reqwest::StatusCode::BAD_REQUEST
+                            && (body.contains("RequestTimeout") || body.contains("SlowDown")));
+                    if retryable && attempt + 1 < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    eprintln!("S3 PUT {key} failed ({status}): {body}");
+                    return Err(StoreError::Storage);
                 }
-                Ok(_) => return Err(StoreError::Storage),
-                Err(_) => continue,
+                Ok(Err(error)) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    eprintln!("S3 PUT {key} failed: {error}");
+                    return Err(StoreError::Storage);
+                }
+                Err(_) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        continue;
+                    }
+                    eprintln!(
+                        "S3 PUT {key} timed out after {}s",
+                        attempt_timeout.as_secs()
+                    );
+                    return Err(StoreError::Storage);
+                }
             }
         }
         Err(StoreError::Storage)
@@ -269,6 +361,20 @@ impl Objects {
             .map_err(err)?;
         Ok(Some(url.to_string()))
     }
+}
+
+const S3_SINGLE_PUT_MAX_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+async fn read_error_body(mut resp: reqwest::Response) -> String {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let take = chunk.len().min(4096usize.saturating_sub(out.len()));
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= 4096 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_owned()
 }
 
 async fn hash_file(path: &std::path::Path) -> Result<(u64, String), StoreError> {
