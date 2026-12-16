@@ -78,6 +78,68 @@ fn plan(name: &str) -> Value {
 }
 
 #[tokio::test]
+async fn signer_migration_upgrades_all_preview_schemas() {
+    for (name, previous) in [
+        (
+            "0038_local_transfer_key.sql",
+            "CREATE TABLE grad_local_transfer_key (
+            singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+            material bytea NOT NULL CHECK (octet_length(material) = 32))",
+        ),
+        (
+            "0038_local_transfers.sql",
+            "CREATE TABLE grad_local_transfers (
+            digest text PRIMARY KEY, grant_data jsonb NOT NULL, expires_at timestamptz NOT NULL);
+            CREATE INDEX grad_local_transfers_expiry ON grad_local_transfers (expires_at)",
+        ),
+        ("0038_local_transfer_signers.sql", ""),
+    ] {
+        let Some(db) = Database::new().await else {
+            return;
+        };
+        let s = &db.store;
+        s.migrate().await.unwrap();
+        let client = s.client().await.unwrap();
+        client
+            .execute(
+                "UPDATE grad_schema_migrations SET version='0038', name=$1 WHERE version='0039'",
+                &[&name],
+            )
+            .await
+            .unwrap();
+        let until = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 900;
+        if previous.is_empty() {
+            s.register_transfer_signer(&[1; 32], until).await.unwrap();
+        } else {
+            client
+                .batch_execute("DROP TABLE grad_local_transfer_signers")
+                .await
+                .unwrap();
+            client.batch_execute(previous).await.unwrap();
+        }
+        assert!(matches!(
+            s.ready().await,
+            Err(StoreError::PendingMigrations)
+        ));
+        assert_eq!(s.migrate().await.unwrap(), ["0039"]);
+        s.ready().await.unwrap();
+        assert_eq!(
+            s.transfer_signer_valid(&[1; 32], until).await.unwrap(),
+            previous.is_empty()
+        );
+        s.register_transfer_signer(&[2; 32], until).await.unwrap();
+        assert!(s.transfer_signer_valid(&[2; 32], until).await.unwrap());
+        assert!(s.migrate().await.unwrap().is_empty());
+        drop(client);
+        db.cleanup().await;
+    }
+}
+
+#[tokio::test]
 async fn migrations_are_serialized_and_repeatable() {
     let Some(db) = Database::new().await else {
         return;
