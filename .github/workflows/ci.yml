@@ -546,6 +546,7 @@ jobs:
           grep -A4 'name: DATABASE_URL$' "$RUNNER_TEMP/migration-job.yaml" | grep -Fq 'name: "migration-db"'
           refuses "a migration Secret without the hook" "${migration_case[@]}" --set migrations.enabled=false,migrations.databaseSecretName=migration-db
           refuses "an invalid migration Secret name" "${migration_case[@]}" --set migrations.databaseSecretName=bad_name
+          [[ $out == *migrations*databaseSecretName* ]] || exit 1
           refuses "multiple replicas without Valkey" "${base[@]}" --set api.replicaCount=2
           refuses "an API HPA without Valkey" "${base[@]}" --set api.autoscaling.enabled=true
           helm template grad "$chart" "${base[@]}" --set api.replicaCount=2 --set secrets.redisUrl=redis://valkey:6379 >/dev/null

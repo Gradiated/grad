@@ -293,12 +293,29 @@ Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave
 By default the migration Job reads the API's `database-url`. To separate
 schema changes from runtime access, set `migrations.databaseSecretName` to
 an existing Secret in the release namespace. Provision its `database-url`
-before the install or upgrade hook runs. Both URLs must point to the same
-database and use the configured CA. The migration role needs to apply the
-schema and preserve the API role's access to new objects. Verify an upgrade
-and the API's runtime permissions before retiring any existing grants.
-This setting changes only the Job's Secret reference. It requires
-`migrations.enabled=true` and does not create database roles or grants.
+before the install or upgrade hook runs. This setting requires
+`migrations.enabled=true` and changes only the Job's Secret reference.
+The chart does not create roles or grant privileges.
+
+Before the first install or upgrade with a separate migration login:
+
+1. Point both URLs at the same database with the configured CA. Set the same
+   explicit `search_path` for both roles, with the intended Grad schema first.
+   The default `"$user", public` can resolve differently by login. Check
+   `current_schema()` under both connections. On an existing install, verify
+   that `to_regclass('grad_schema_migrations')::oid` returns the same non-null
+   OID for both. Grad uses unqualified table names.
+2. Ensure both roles have schema `USAGE` and the migration role has `CREATE`
+   on that schema. Before switching an existing installation, arrange ownership
+   of existing Grad objects, including the migration history table. Transfer
+   those objects to the migration role or ensure it inherits the owning role's
+   rights. Table grants alone cannot authorize ownership changes or DDL such
+   as altering a table or creating an index.
+3. Preserve the API's runtime permissions on existing tables and sequences.
+   Configure default privileges for the role creating future objects so the
+   API can read migration history and use new tables and sequences. Rehearse
+   the upgrade and verify API startup and runtime reads and writes before
+   retiring any prior access.
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
 
