@@ -22,6 +22,8 @@ The API binds to loopback and prefers port 18787. Use `--port` to pin it. Grad w
 
 Data lives under `$XDG_DATA_HOME/gradiated/local/native` (default `~/.local/share/gradiated/local/native`). Valkey persists an append-only log and syncs it every second. A crash can lose recent stream updates. PostgreSQL retains the completed operations. Set `GRAD_DATABASE_URL` to use a dedicated existing PostgreSQL database or `REDIS_URL` to use an existing Valkey instance. Grad applies migrations to the selected database. Keep the local files together with their database when backing up.
 
+Filesystem storage keeps its upload and download signing key in `.grad-private/transfer-key` under the storage root. Protect this owner-only file and share the same volume and service user across replicas. The key survives restarts and integration key rotation. To revoke outstanding links, stop all replicas, remove this file and restart them. Workers with old links may need to retry. S3 deployments use S3 presigning instead.
+
 **Upgrading from Compose.** Stop the previous stack using the previous CLI. Preserve the volumes and export any data you want to move. The native server starts with separate storage and does not import Docker volumes. When Grad detects old Compose state it saves the previous local profile as `local-compose` (with a numeric suffix if needed). `grad local reset --yes` deletes local native data. It leaves Compose volumes alone.
 
 ## Container deployments

@@ -11,17 +11,12 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    io::Read,
-    path::PathBuf,
-    sync::{Arc, OnceLock},
-};
+use std::{io::Read, path::PathBuf, sync::Arc};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 
 use crate::{
     error::{Problem, Result},
-    tickets::Tickets,
     AppState, Principal,
 };
 
@@ -31,9 +26,8 @@ const MAX_INFLATED: u64 = 256 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Uploads {
     directory: PathBuf,
-    tickets: Tickets<Ticket>,
     // Stateless local download grants use a dedicated key, separate from PUT grants.
-    transfer_keys: Arc<OnceLock<transfer::TransferKeys>>,
+    transfer_keys: Option<Arc<transfer::TransferKeys>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,18 +49,20 @@ fn validate_hash(sha: &str) -> Result<()> {
 }
 
 impl Uploads {
-    pub fn new(directory: PathBuf) -> Self {
-        Self {
-            directory,
-            tickets: Tickets::new(),
-            transfer_keys: Default::default(),
-        }
+    pub fn new(root: PathBuf, local: bool) -> std::io::Result<Self> {
+        let transfer_keys = if local {
+            Some(Arc::new(transfer::load(&root.join(".grad-private"))?))
+        } else {
+            None
+        };
+        Ok(Self {
+            directory: root.join("uploads"),
+            transfer_keys,
+        })
     }
 
-    // Only local transfers need these keys. An invalid optional key must not
-    // prevent startup or disable S3-backed installations.
-    fn transfer_keys(&self) -> &transfer::TransferKeys {
-        self.transfer_keys.get_or_init(transfer::transfer_keys)
+    fn transfer_keys(&self) -> Result<&transfer::TransferKeys> {
+        self.transfer_keys.as_deref().ok_or_else(transfer::invalid)
     }
 
     fn location(&self, workspace: &str, sha: &str) -> Result<PathBuf> {
@@ -212,10 +208,7 @@ async fn issue(
         sha: sha256.to_owned(),
         size,
     };
-    let (token, expires_at) = match &state.uploads.transfer_keys().upload {
-        Some(cipher) => transfer::issue(cipher, &grant)?,
-        None => state.uploads.tickets.issue(grant)?,
-    };
+    let (token, expires_at) = transfer::issue(&state.uploads.transfer_keys()?.upload, &grant)?;
     Ok(
         json!({"method":"PUT","upload_id":sha256,"url":format!("{origin}/uploads/{token}"),"headers":{},"expires_at":expires_at}),
     )
@@ -262,10 +255,7 @@ pub(super) async fn receive(
     if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
         return Err(transfer::invalid());
     }
-    let ticket = match &state.uploads.transfer_keys().upload {
-        Some(cipher) => transfer::open(cipher, &token)?,
-        None => state.uploads.tickets.resolve(&token)?,
-    };
+    let ticket = transfer::open(&state.uploads.transfer_keys()?.upload, &token)?;
     let directory = &state.uploads.directory;
     tokio::fs::create_dir_all(directory)
         .await
@@ -322,7 +312,7 @@ pub(crate) async fn receive_get(
     if !matches!(objects, grad_store::Objects::Local(_)) {
         return Err(transfer::invalid());
     }
-    let key: String = transfer::decrypt(&state.uploads.transfer_keys().download, &token)?;
+    let key: String = transfer::decrypt(&state.uploads.transfer_keys()?.download, &token)?;
     Ok(Body::from_stream(objects.stream(&key).await?))
 }
 pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
@@ -337,15 +327,12 @@ pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Resul
     if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
         return Ok(url);
     }
-    if state.uploads.transfer_keys().misconfigured {
-        return Err(Problem::unavailable());
-    }
     local_read_url(state, key, seconds)
 }
 
 fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
     let (token, _) = transfer::seal(
-        &state.uploads.transfer_keys().download,
+        &state.uploads.transfer_keys()?.download,
         &key,
         time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds),
     )?;
@@ -362,16 +349,12 @@ pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String
     get_url(state, key).await
 }
 
-// A transfer is valid on every replica sharing the configured encryption
-// key. Derive a separate AEAD key so tickets and integration ciphertexts
-// are never interchangeable, and keep storage paths opaque to the client.
+// Replicas sharing a local volume use separate upload and download keys
+// independent of the integration credential lifecycle.
 mod transfer {
     use super::*;
     use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
-    use base64::{
-        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-        Engine,
-    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use time::OffsetDateTime;
 
     pub(super) fn invalid() -> Problem {
@@ -392,52 +375,63 @@ mod transfer {
             .finalize();
         Aes256Gcm::new(&digest)
     }
-    fn configured_key() -> Result<Option<[u8; 32]>> {
-        let Some(key) = std::env::var("GRAD_SECRETS_KEY")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-        else {
-            return Ok(None);
-        };
-        decode_key(&key).map(Some)
-    }
-    fn decode_key(key: &str) -> Result<[u8; 32]> {
-        STANDARD
-            .decode(key.trim())
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(Problem::unavailable)
-    }
     pub(super) fn issue(cipher: &Aes256Gcm, ticket: &Ticket) -> Result<(String, String)> {
         let until = OffsetDateTime::now_utc() + time::Duration::minutes(15);
         seal(cipher, ticket, until)
     }
-    // Retired integration keys are for credential migration only. Rotating
-    // the current key invalidates outstanding local transfer links.
     pub(super) struct TransferKeys {
-        pub(super) upload: Option<Aes256Gcm>,
+        pub(super) upload: Aes256Gcm,
         pub(super) download: Aes256Gcm,
-        pub(super) misconfigured: bool,
     }
-    pub(super) fn transfer_keys() -> TransferKeys {
-        let configured = configured_key();
-        let misconfigured = configured.is_err();
-        if misconfigured {
-            eprintln!("Invalid GRAD_SECRETS_KEY: local transfers are process-local and long-lived fold links are disabled.");
+
+    // Only replicas sharing the local volume serve these grants. Publish a
+    // fully written private file once, even when several replicas start at once.
+    pub(super) fn load(directory: &std::path::Path) -> std::io::Result<TransferKeys> {
+        use std::io::{Error, ErrorKind, Write};
+        use zeroize::Zeroizing;
+        std::fs::create_dir_all(directory)?;
+        let path = directory.join("transfer-key");
+        if !path.try_exists()? {
+            let mut tmp = NamedTempFile::new_in(directory)?;
+            let mut random = Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut *random)
+                .map_err(|_| Error::other("transfer key generation failed"))?;
+            tmp.write_all(&*random)?;
+            tmp.as_file().sync_all()?;
+            if let Err(e) = tmp.persist_noclobber(&path) {
+                if e.error.kind() != ErrorKind::AlreadyExists {
+                    return Err(e.error);
+                }
+            }
         }
-        let key = configured.unwrap_or_default();
-        TransferKeys {
-            upload: key.as_ref().map(cipher),
-            download: download_key(key),
-            misconfigured,
+        let mut key = Zeroizing::new([0u8; 32]);
+        let mut file = std::fs::File::open(path)?;
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "local transfer key must be owner-only",
+                ));
+            }
         }
+        if !meta.is_file() || meta.len() != 32 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "invalid local transfer key",
+            ));
+        }
+        file.read_exact(&mut *key)?;
+        Ok(TransferKeys {
+            upload: cipher(&key),
+            download: download_key(&key),
+        })
     }
-    fn download_key(key: Option<[u8; 32]>) -> Aes256Gcm {
-        if let Some(key) = key {
-            return derive(&key, b"grad-download-ticket-v1:");
-        }
-        use aes_gcm::aead::OsRng;
-        Aes256Gcm::new(&Aes256Gcm::generate_key(&mut OsRng))
+
+    fn download_key(key: &[u8; 32]) -> Aes256Gcm {
+        derive(key, b"grad-download-ticket-v1:")
     }
     pub(super) fn seal(
         cipher: &Aes256Gcm,
@@ -477,7 +471,7 @@ mod transfer {
     }
     #[test]
     fn local_fold_grants_are_stateless_and_expire() {
-        let key = download_key(Some([7; 32]));
+        let key = download_key(&[7; 32]);
         let now = OffsetDateTime::now_utc();
         let until = now + std::time::Duration::from_secs(crate::datasets::FOLD_INPUT_SECONDS);
         let (first, _) = seal(&key, &"first", until).unwrap();
@@ -485,19 +479,34 @@ mod transfer {
             seal(&key, &i.to_string(), until).unwrap();
         }
         assert_eq!(
-            decrypt::<String>(&download_key(Some([7; 32])), &first).unwrap(),
+            decrypt::<String>(&download_key(&[7; 32]), &first).unwrap(),
             "first"
         );
         assert!(decrypt::<String>(&cipher(&[7; 32]), &first).is_err());
-        assert!(decrypt::<String>(&download_key(None), &first).is_err());
+        assert!(decrypt::<String>(&download_key(&[8; 32]), &first).is_err());
         let (expired, _) = seal(&key, &"old", now).unwrap();
         assert!(decrypt::<String>(&key, &expired).is_err());
     }
     #[test]
-    fn rotating_the_current_key_revokes_existing_downloads() {
+    fn replicas_share_transfer_keys_only_on_the_same_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let first = load(dir.path()).unwrap();
         let until = OffsetDateTime::now_utc() + time::Duration::days(7);
-        let (old, _) = seal(&download_key(Some([7; 32])), &"part", until).unwrap();
-        assert!(decrypt::<String>(&download_key(Some([8; 32])), &old).is_err());
+        let (token, _) = seal(&first.download, &"part", until).unwrap();
+        let restarted = load(dir.path()).unwrap();
+        assert_eq!(
+            decrypt::<String>(&restarted.download, &token).unwrap(),
+            "part"
+        );
+        assert!(decrypt::<String>(&load(other.path()).unwrap().download, &token).is_err());
+        let ticket = Ticket {
+            key: "test".into(),
+            sha: "a".repeat(64),
+            size: 1,
+        };
+        let (put, _) = issue(&first.upload, &ticket).unwrap();
+        assert_eq!(open(&restarted.upload, &put).unwrap().key, "test");
     }
     #[test]
     fn cross_replica_upload_tickets() {

@@ -202,6 +202,7 @@ fn router(
         std::env::var("GRAD_EXTRA_MODELS_JSON").ok().as_deref(),
     )
     .map_err(|_| ServerError::Configuration("Invalid GRAD_EXTRA_MODELS_JSON"))?;
+    let local_storage = matches!(store.objects()?, grad_store::Objects::Local(_));
     let state = AppState {
         billing,
         local_notice: config.local_notice().map(Into::into),
@@ -218,7 +219,7 @@ fn router(
         catalog: Arc::new(catalog),
         downloads: tickets::Tickets::new(),
         public_url: config.public_url.map(Into::into),
-        uploads: uploads::Uploads::new(config.storage_dir.join("uploads")),
+        uploads: uploads::Uploads::new(config.storage_dir, local_storage)?,
         ui: Arc::new(ui::Ui::load(config.ui_enabled, config.ui_dir.as_deref())?),
     };
     let api = Router::new()
