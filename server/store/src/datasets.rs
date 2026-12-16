@@ -1,3 +1,4 @@
+mod folds;
 mod recovery;
 use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};

@@ -545,17 +545,24 @@ pub(crate) async fn dataset_plan(
         None => s.store.dataset_plan(ws, id, version).await?,
     };
     for field in ["base", "deltas"] {
-        for link in plan[field].as_array_mut().into_iter().flatten() {
-            let key = link
-                .as_object_mut()
-                .and_then(|l| l.remove("key"))
-                .ok_or_else(Problem::internal)?;
-            link["url"] = json!(
-                crate::uploads::get_url(s, key.as_str().ok_or_else(Problem::internal)?).await?
-            );
+        if let Some(links) = plan[field].as_array_mut() {
+            sign_links(s, links).await?;
         }
     }
     Ok(plan)
+}
+
+/// Replaces each link's storage `key` with a download `url`.
+pub(crate) async fn sign_links(s: &AppState, links: &mut [Value]) -> Result<()> {
+    for link in links {
+        let key = link
+            .as_object_mut()
+            .and_then(|l| l.remove("key"))
+            .ok_or_else(Problem::internal)?;
+        link["url"] =
+            json!(crate::uploads::get_url(s, key.as_str().ok_or_else(Problem::internal)?).await?);
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_repo(source: &Value) -> Result<&str> {

@@ -2123,3 +2123,173 @@ async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_b
     drop(client);
     db.cleanup().await;
 }
+
+async fn request_fold(s: &Store, client: &mut deadpool_postgres::Client, id: &str) -> bool {
+    let tx = client.transaction().await.unwrap();
+    let queued = s.request_fold(&tx, id, false).await.unwrap();
+    tx.commit().await.unwrap();
+    queued
+}
+
+#[tokio::test]
+async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "folded", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    for prompt in ["old", "new"] {
+        s.append_records("a", "folded", &[json!({"id":"one","prompt":prompt})], None)
+            .await
+            .unwrap();
+    }
+    let mut client = s.client().await.unwrap();
+    // Version 1 was merged inside the server (no fold); version 2 waits for one.
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
+             UPDATE grad_datasets SET ready_version=1 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    let folds = "SELECT count(*) FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'";
+    assert!(request_fold(s, &mut client, &id).await);
+    assert!(
+        request_fold(s, &mut client, &id).await,
+        "a fold is already queued"
+    );
+    assert_eq!(
+        client.query_one(folds, &[]).await.unwrap().get::<_, i64>(0),
+        1
+    );
+
+    let worker = |name: &str| json!({"worker_id":name,"worker_key":"key","lease_seconds":60});
+    let first = s.claim_fold(&worker("first")).await.unwrap().unwrap();
+    let job = first["id"].as_str().unwrap().to_owned();
+    let spec = &first["dataset_job"];
+    assert_eq!(
+        (spec["mode"].as_str(), spec["version"].as_i64()),
+        (Some("minor"), Some(2))
+    );
+    assert_eq!(
+        spec["parts"].as_array().unwrap().len(),
+        2,
+        "every part since the start"
+    );
+    assert_eq!(
+        (spec["base"].clone(), spec["delta"].clone()),
+        (json!([]), json!([]))
+    );
+    // The lease expires and another worker takes attempt 2: attempt 1 is stale.
+    client
+        .execute(
+            "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+            &[&job],
+        )
+        .await
+        .unwrap();
+    let second = s.claim_fold(&worker("second")).await.unwrap().unwrap();
+    assert_eq!(
+        (second["id"].as_str(), second["attempt"].as_i64()),
+        (Some(job.as_str()), Some(2))
+    );
+    let lease =
+        |name: &str, attempt: i64| json!({"worker_id":name,"worker_key":"key","attempt":attempt});
+    assert_eq!(s.fold_lease(&job, &lease("second", 2)).await.unwrap(), "a");
+    assert!(matches!(
+        s.fold_lease(&job, &lease("first", 1)).await,
+        Err(StoreError::Conflict)
+    ));
+    let inputs = s.fold_inputs(&job, 2, "key").await.unwrap();
+    assert_eq!(
+        (inputs["version"].as_i64(), inputs["base"].clone()),
+        (Some(2), json!([]))
+    );
+
+    let bytes = b"fold output".to_vec();
+    let sha = crate::blobs::hash(&bytes);
+    let key = crate::queue::job_blob("a", &job, 2, &sha);
+    s.objects().unwrap().put(&key, bytes).await.unwrap();
+    let done = |name: &str, attempt: i64| {
+        let mut req = lease(name, attempt);
+        req["status"] = json!("completed");
+        req["fold"] = json!({"kind":"delta","bucket_bits":0,"rewritten":[],"rows":2,"records":1,
+            "files":[{"upload_id":sha,"bucket":0,"ordinal":0,"rows":2,"records":1,
+                "min_ts":null,"max_ts":null}]});
+        req
+    };
+    assert!(matches!(
+        s.fold_complete(&job, &done("first", 1)).await,
+        Err(StoreError::Conflict)
+    ));
+    for _ in 0..2 {
+        // A retried completion answers as the first one did.
+        let result = s.fold_complete(&job, &done("second", 2)).await.unwrap();
+        assert_eq!(
+            (result["kind"].as_str(), result["status"].as_str()),
+            (Some("dataset"), Some("completed"))
+        );
+    }
+    let plan = s.folded_plan("a", &id, 2).await.unwrap().unwrap();
+    assert_eq!(plan["record_count"], 1);
+    assert_eq!(
+        plan["deltas"],
+        json!([{"bucket":0,"key":key,"rows":2,"bytes":11}])
+    );
+    let dataset = s.dataset("a", "folded").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            dataset["ready_version"].as_i64(),
+            dataset["record_count"].as_i64()
+        ),
+        (Some(2), Some(1))
+    );
+    let count = "SELECT count(*) FROM grad_dataset_folds";
+    assert_eq!(
+        client.query_one(count, &[]).await.unwrap().get::<_, i64>(0),
+        1
+    );
+    assert!(
+        !request_fold(s, &mut client, &id).await,
+        "nothing left to fold"
+    );
+
+    // A fold of a version that became ready meanwhile changes nothing.
+    s.append_records("a", "folded", &[json!({"id":"two","prompt":"x"})], None)
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=3;
+             UPDATE grad_datasets SET ready_version=2 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, &id).await);
+    let third = s.claim_fold(&worker("third")).await.unwrap().unwrap();
+    let job = third["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        third["dataset_job"]["delta"][0]["key"], key,
+        "it folds onto the delta"
+    );
+    assert_eq!(third["dataset_job"]["parts"].as_array().unwrap().len(), 1);
+    client
+        .execute("UPDATE grad_dataset_versions SET state='ready',record_count=2,ready_at=now() WHERE version=3", &[])
+        .await
+        .unwrap();
+    let mut req = lease("third", 1);
+    req["status"] = json!("completed");
+    req["fold"] =
+        json!({"kind":"delta","bucket_bits":0,"rewritten":[],"rows":0,"records":0,"files":[]});
+    let result = s.fold_complete(&job, &req).await.unwrap();
+    assert_eq!(result["status"], "completed");
+    assert_eq!(
+        client.query_one(count, &[]).await.unwrap().get::<_, i64>(0),
+        1
+    );
+    assert!(s.folded_plan("a", &id, 3).await.unwrap().is_none());
+    drop(client);
+    db.cleanup().await;
+}

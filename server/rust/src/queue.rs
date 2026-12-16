@@ -90,7 +90,7 @@ async fn claim(
     )
     .map_err(|_| Problem::invalid("Invalid worker kinds."))?;
     let withdrawing = kinds.is_empty();
-    let mut allowed: Vec<_> = kinds.into_iter().filter(|k| w.kinds.contains(k)).collect();
+    let mut allowed: Vec<_> = kinds.into_iter().filter(|k| w.allows(k)).collect();
     if !withdrawing && allowed.is_empty() {
         return Err(Problem::new(
             StatusCode::FORBIDDEN,
@@ -120,6 +120,7 @@ async fn claim(
             "train" => s.store.claim_training(&claim).await?,
             "eval" => evals::claim_worker(&s, &body).await?,
             "import" => datasets::claim_import(&s, &body).await?,
+            "dataset" => s.store.claim_fold(&body).await?,
             _ => None,
         };
         if let Some(ref mut job) = job {
@@ -134,6 +135,9 @@ async fn claim(
                     "train" => s.store.interrupt_training_claim(id, &outcome).await?,
                     "trainer" => {
                         s.store.trainer_complete(id, &outcome).await?;
+                    }
+                    "dataset" => {
+                        s.store.fold_complete(id, &outcome).await?;
                     }
                     _ => (),
                 }
@@ -156,6 +160,14 @@ async fn prepare_job(s: &AppState, job: &mut Value, kind: &str) -> Result<()> {
         if loggers.as_array().is_some_and(|a| !a.is_empty()) {
             job["loggers"] = loggers;
         }
+    }
+    if kind == "dataset" {
+        let spec = &mut job["dataset_job"];
+        for field in ["base", "delta", "parts"] {
+            datasets::sign_links(s, spec[field].as_array_mut().ok_or_else(Problem::internal)?)
+                .await?;
+        }
+        return Ok(());
     }
     for field in ["resume", "base"] {
         if let Some(path) = job[field]
@@ -203,7 +215,20 @@ async fn dataset(
     Path(id): Path<String>,
     Query(q): Query<Attempt>,
 ) -> Result<Json<Value>> {
-    w.require(job_kind(&id)?)?;
+    let kind = job_kind(&id)?;
+    w.require(kind)?;
+    if kind == "dataset" {
+        // A long major fold signs its base again.
+        let mut plan = s.store.fold_inputs(&id, q.attempt, &w.key).await?;
+        for field in ["base", "deltas"] {
+            datasets::sign_links(
+                &s,
+                plan[field].as_array_mut().ok_or_else(Problem::internal)?,
+            )
+            .await?;
+        }
+        return Ok(Json(plan));
+    }
     let (ws, dataset, version, labels) = s.store.pinned_input(&id, q.attempt, &w.key).await?;
     Ok(Json(
         datasets::dataset_plan(&s, &ws, &dataset, version as u64, labels.as_deref()).await?,
@@ -280,6 +305,7 @@ async fn upload(
     let ws = match (job_kind(&id)?, req["kind"].as_str()) {
         ("trainer", Some("checkpoint" | "artifact")) => s.store.trainer_lease(&id, &req).await?,
         ("import", Some("records" | "artifact")) => s.store.import_lease(&id, &req).await?,
+        ("dataset", Some("records")) => s.store.fold_lease(&id, &req).await?,
         ("train", Some("checkpoint" | "artifact")) => {
             s.store.training_lease(&id, &req).await?.workspace_id
         }
@@ -351,6 +377,7 @@ async fn complete(
     match job_kind(&id)? {
         "trainer" => return Ok(Json(s.store.trainer_complete(&id, &req).await?)),
         "import" => return Ok(Json(s.store.import_complete(&id, &req).await?)),
+        "dataset" => return Ok(Json(s.store.fold_complete(&id, &req).await?)),
         "eval" => {
             return Ok(Json(
                 evals::complete_worker(&s.store, &w.key, &id, &req).await?,
