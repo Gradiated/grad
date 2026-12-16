@@ -22,7 +22,7 @@ The API binds to loopback and prefers port 18787. Use `--port` to pin it. Grad w
 
 Data lives under `$XDG_DATA_HOME/gradiated/local/native` (default `~/.local/share/gradiated/local/native`). Valkey persists an append-only log and syncs it every second. A crash can lose recent stream updates. PostgreSQL retains the completed operations. Set `GRAD_DATABASE_URL` to use a dedicated existing PostgreSQL database or `REDIS_URL` to use an existing Valkey instance. Grad applies migrations to the selected database. Keep the local files together with their database when backing up.
 
-Filesystem transfers use random, time-limited links. PostgreSQL stores a digest of each token and the operation it authorizes. Replicas sharing a database and object volume can serve the same links across restarts and integration key rotations. Expired links are rejected immediately and removed by background maintenance. S3 deployments use S3 presigning instead.
+Filesystem transfers use time-limited, signed links. The link identifies the object and permitted operation. Treat the entire URL as sensitive. Each API process keeps its private signing key in memory and registers its public verification key in PostgreSQL on first use and after 24 hours of use. Replicas sharing a database and object volume can verify links across restarts. Registration removes expired public keys after the last possible seven-day link has expired. S3 deployments use S3 presigning instead.
 
 **Upgrading filesystem deployments** — Drain active uploads and downloads before switching all API replicas together. Earlier releases used process-local tickets or the integration key for uploads. Links from the two versions are incompatible. Request fresh links and retry interrupted transfers after upgrading.
 
