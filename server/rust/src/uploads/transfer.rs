@@ -33,7 +33,12 @@ struct Signer {
 struct CachedSigner {
     signer: Arc<Signer>,
     grace_end: Instant,
-    failed_at: Option<Instant>,
+    failure: Option<LookupFailure>,
+}
+
+struct LookupFailure {
+    at: Instant,
+    ordinary_timeout: bool,
 }
 
 impl CachedSigner {
@@ -65,7 +70,7 @@ impl Signers {
         let mut current = self.cache.lock().await;
         let cache = current.as_mut().expect("test signer must be initialized");
         cache.grace_end = Instant::now();
-        cache.failed_at = None;
+        cache.failure = None;
     }
 
     #[cfg(test)]
@@ -102,6 +107,21 @@ impl Signers {
     }
 
     #[cfg(test)]
+    pub(super) async fn check_ordinary_timeout(&self, store: &Store) {
+        self.simulate_idle().await;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let ordinary = self.refresh(
+            store,
+            OffsetDateTime::now_utc().unix_timestamp(),
+            false,
+            deadline,
+        );
+        let (expired, fold) = tokio::join!(biased; ordinary, self.prepare_fold(store));
+        assert!(expired.is_err());
+        fold.expect("a queued fold must retain its own verification budget");
+    }
+
+    #[cfg(test)]
     pub(super) async fn check_queued_deadline(&self, store: &Store) {
         let before = self.cache.lock().await.as_ref().unwrap().grace_end;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
@@ -118,7 +138,7 @@ impl Signers {
         let current = self.cache.lock().await;
         let cache = current.as_ref().unwrap();
         assert_eq!(cache.grace_end, before);
-        assert!(cache.failed_at.is_some());
+        assert!(cache.failure.is_some());
     }
 
     pub(super) async fn prepare_fold(&self, store: &Store) -> Result<FoldSigner> {
@@ -187,7 +207,13 @@ impl Signers {
         {
             let current = self.cache.lock().await;
             if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
-                if cache.failed_at.is_some_and(|t| t >= requested) {
+                // An ordinary caller can enter verification with only a fraction
+                // of its deadline left. A queued fold still has its own budget.
+                if cache
+                    .failure
+                    .as_ref()
+                    .is_some_and(|f| f.at >= requested && !(force && f.ordinary_timeout))
+                {
                     if force || cache.remaining().is_zero() {
                         return Err(Problem::unavailable());
                     }
@@ -195,8 +221,11 @@ impl Signers {
                 }
                 let verified_while_waiting = cache.grace_end >= requested + RECHECK * 2;
                 let remaining = cache.remaining();
-                let backing_off =
-                    !remaining.is_zero() && cache.failed_at.is_some_and(|t| t.elapsed() < RETRY);
+                let backing_off = !remaining.is_zero()
+                    && cache
+                        .failure
+                        .as_ref()
+                        .is_some_and(|f| f.at.elapsed() < RETRY);
                 if verified_while_waiting || (!force && (remaining > RECHECK || backing_off)) {
                     return Ok(cache.signer.clone());
                 }
@@ -209,7 +238,7 @@ impl Signers {
             let store = store.clone();
             let mut task = tokio::spawn(async move {
                 let _guard = guard;
-                signers.verify(&store, now, deadline).await
+                signers.verify(&store, now, deadline, false).await
             });
             let result = match tokio::time::timeout_at(wait_until, &mut task).await {
                 Ok(result) => result,
@@ -227,7 +256,7 @@ impl Signers {
                 Err(_) => self.ordinary_fallback(now).await,
             };
         }
-        self.verify(store, now, deadline).await
+        self.verify(store, now, deadline, force).await
     }
 
     // Called with the refresh gate held. A fold never receives an unchecked key.
@@ -236,6 +265,7 @@ impl Signers {
         store: &Store,
         now: i64,
         deadline: tokio::time::Instant,
+        force: bool,
     ) -> Result<Arc<Signer>> {
         let mut current = self.cache.lock().await;
         if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
@@ -257,12 +287,15 @@ impl Signers {
                                     == Some(signer.payload_key.as_slice())
                         }) {
                             cache.grace_end = Instant::now() + RECHECK * 2;
-                            cache.failed_at = None;
+                            cache.failure = None;
                             return Ok(signer.clone());
                         }
                     }
                     Err(_) | Ok(Err(_)) => {
-                        cache.failed_at = Some(Instant::now());
+                        cache.failure = Some(LookupFailure {
+                            at: Instant::now(),
+                            ordinary_timeout: !force && result.is_err(),
+                        });
                         return Err(Problem::unavailable());
                     }
                 }
@@ -292,7 +325,7 @@ impl Signers {
         *self.cache.lock().await = Some(CachedSigner {
             signer: signer.clone(),
             grace_end: Instant::now() + RECHECK * 2,
-            failed_at: None,
+            failure: None,
         });
         Ok(signer)
     }
@@ -319,7 +352,10 @@ impl Signers {
         grant: &impl Serialize,
         seconds: u64,
     ) -> Result<(String, OffsetDateTime)> {
-        if now >= signer.rotate_at || !(1..=MAX_TTL).contains(&seconds) {
+        if !(1..=MAX_TTL).contains(&seconds) {
+            return Err(Problem::internal());
+        }
+        if now >= signer.rotate_at {
             return Err(Problem::unavailable());
         }
         let until = now + seconds as i64;
