@@ -28,8 +28,7 @@ fn benchmark_metadata(name: &str) -> Option<Value> {
     )
 }
 
-/// Activate the last benchmark covered by this publication, including a push
-/// that incorporated pending imports before their worker finished.
+/// Activate the last benchmark covered by this publication.
 pub(crate) async fn publish_benchmark(
     tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
     ds: &str,
@@ -140,37 +139,42 @@ impl Store {
                 id
             }
         };
-        // A provider waiting for publication becomes eligible after 15 minutes.
-        // Recheck under the dataset lock so a concurrent commit cannot change its pin.
+        // Read a consistent pin without waiting on the dataset row while holding
+        // the queue lock. Completion checks it again under the dataset lock.
+        let mut pin: Option<i32> = None;
         if !replay {
             if let Some(row) = tx.query_opt(
-                "SELECT j.workspace_id,j.payload,d.version>greatest(d.ready_version,coalesce((SELECT max(v.version)
+                "SELECT j.workspace_id,j.payload,d.version, greatest(d.ready_version,coalesce((SELECT max(v.version)
                  FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0)),
-                 j.created_at<=now()-interval '15 minutes'
+                 greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
+                     WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
+                     <=now()-interval '15 minutes'
                  FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
-                 WHERE j.id=$1 AND j.payload->'source'->>'kind'='provider' FOR UPDATE OF d", &[&id]).await? {
-                if row.try_get::<_,bool>(2)? {
-                    if row.try_get::<_,bool>(3)? {
+                 WHERE j.id=$1 AND j.payload->'source'->>'kind'='provider'", &[&id]).await? {
+                let head: i32 = row.try_get(2)?;
+                if head > row.try_get::<_,i32>(3)? {
+                    if row.try_get::<_,bool>(4)? {
                         let error = "Dataset version still pending after 15 minutes. Check the dataset fold worker and retry the sync.";
                         tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                             worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&error]).await?;
                         crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
-                            &json!({"status":"failed","error":error}), "failed", self.policy.max_attempts).await?;
+                            &json!({"status":"abandoned","error_code":"source_dataset_busy","error":error}), "failed", self.policy.max_attempts).await?;
                     }
                     tx.commit().await?;
                     return Ok(None);
                 }
+                pin = Some(head);
             }
         }
         // Pin the readable version per attempt, including retries. Keep it
         // outside the public source descriptor and any continuation job.
         let row=tx.query_one("UPDATE grad_jobs j SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
               payload=CASE WHEN NOT $5 AND payload->'source'->>'kind'='provider' THEN payload||jsonb_build_object(
-                'source_version',(SELECT version FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id))
+                'source_version',$6::int)
                 ELSE payload END,
               lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
              WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload",
-             &[&worker,&key,&lease,&id,&replay]).await?;
+             &[&worker,&key,&lease,&id,&replay,&pin]).await?;
         tx.commit().await?;
         let id: &str = row.try_get(0)?;
         let ws: &str = row.try_get(1)?;
@@ -332,6 +336,16 @@ impl Store {
                             "Could not queue a fold of {ds} ({e}). Maintenance retries it."
                         ),
                     }
+                } else if let Some(metadata) = payload["source"]["benchmark"]
+                    .as_str()
+                    .and_then(benchmark_metadata)
+                {
+                    // There is no new version for a fold to publish.
+                    tx.execute(
+                        "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
+                        &[&ds, &metadata],
+                    )
+                    .await?;
                 }
                 payload["imported_count"] = json!(count);
                 payload["dataset_version"] = json!((!parts.is_empty()).then_some(version));

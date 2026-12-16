@@ -87,6 +87,19 @@ class Part:
     max_ts: str | None = None
 
 
+def validate_part(part: Part) -> None:
+    """Read every column before uploading, including pages outside the footer."""
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(part.path, page_checksum_verification=True) as file:
+        rows = 0
+        for batch in file.iter_batches(batch_size=1024, use_threads=False):
+            batch.validate(full=True)
+            rows += batch.num_rows
+        if rows != part.records:
+            raise ValueError("Parquet row count differs from the import part")
+
+
 def _iso(micros: int | None) -> str | None:
     if micros is None:
         return None

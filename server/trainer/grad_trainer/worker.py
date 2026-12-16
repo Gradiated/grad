@@ -54,7 +54,7 @@ from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailable
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
 from .recipes import V0_RECIPES, RecipeRunner, get_recipe_runner
-from .parts import Part, PartWriter
+from .parts import Part, PartWriter, validate_part
 from .records import MergedDataset
 from .sources import redact
 from .runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks
@@ -1775,6 +1775,7 @@ class TrainerWorker:
             )
 
         def upload_part(part: Part) -> None:
+            validate_part(part)
             upload_id = self._until_answered(
                 "records upload", lambda: self._upload(state, "records", part.path, part.upload_sha256, part.size)
             )

@@ -165,6 +165,7 @@ async fn chunk(
     tx: &Transaction<'_>,
     input: &mut FoldInput,
     from: (i32, i32, i64),
+    published: i32,
     max_rows: i64,
     max_parts: usize,
 ) -> Result<()> {
@@ -173,12 +174,15 @@ async fn chunk(
     let row = tx
         .query_one(
             &format!(
-                "WITH v AS (SELECT version,sum(coalesce(rows,0)) AS r,count(*) AS n FROM grad_dataset_parts
-                   WHERE {WINDOW} GROUP BY version),
-                 c AS (SELECT version,sum(r) OVER w<=$6::int8 AND sum(n) OVER w<=$7::int8 AS fits FROM v
+                "WITH v AS (SELECT version,sum(coalesce(rows,0)) AS r,count(*) AS n,
+                   bool_or(job_id IS NOT NULL AND version>$8::int4) AS publish
+                   FROM grad_dataset_parts WHERE {WINDOW} GROUP BY version),
+                 c AS (SELECT version,publish,sum(r) OVER w<=$6::int8 AND sum(n) OVER w<=$7::int8 AS fits FROM v
                    WINDOW w AS (ORDER BY version))
-                 SELECT CASE WHEN coalesce(bool_and(fits),true) THEN $2::int4
-                   ELSE coalesce(max(version) FILTER (WHERE fits),min(version)) END FROM c"
+                 -- Publish each pending import separately so it gets a readable version.
+                 SELECT least(min(version) FILTER (WHERE publish),
+                   CASE WHEN coalesce(bool_and(fits),true) THEN $2::int4
+                   ELSE coalesce(max(version) FILTER (WHERE fits),min(version)) END) FROM c"
             ),
             &[
                 &input.dataset_id,
@@ -188,6 +192,7 @@ async fn chunk(
                 &from.2,
                 &max_rows,
                 &(max_parts as i64),
+                &published,
             ],
         )
         .await?;
@@ -475,7 +480,7 @@ impl Store {
             mode: String::new(),
             bucket_bits: 0,
         };
-        chunk(tx, &mut input, from, max_rows, SETTINGS.max_parts).await?;
+        chunk(tx, &mut input, from, ready, max_rows, SETTINGS.max_parts).await?;
         Ok(Window::Input(Box::new(input)))
     }
 
@@ -678,8 +683,12 @@ impl Store {
                        AND j.attempt<j.max_attempts))
                      AND (j.payload->>'retry_at' IS NULL OR (j.payload->>'retry_at')::timestamptz<=now())
                      AND (j.kind<>'import' OR j.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
-                         OR j.created_at <= now() - interval '15 minutes' OR NOT EXISTS (
-                         SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.version>greatest(d.ready_version,
+                         OR NOT EXISTS (
+                         SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id'
+                         AND greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
+                             WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
+                             > now()-interval '15 minutes'
+                         AND d.version>greatest(d.ready_version,
                              coalesce((SELECT max(v.version) FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0))))
                      -- Only workspaces with room, as candidate.sql decides.
                      AND (SELECT count(*) FROM grad_jobs a WHERE a.kind=j.kind AND a.workspace_id=j.workspace_id

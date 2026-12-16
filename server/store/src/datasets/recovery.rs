@@ -223,6 +223,11 @@ impl Store {
         };
         let version: i32 = row.try_get("version")?;
         if version > row.try_get::<_, i32>("ready_version")? {
+            // The head may have changed since fold_pending released its transaction.
+            // A reset can remove the last JSONL input. Leave its worker job alone.
+            if !self.fold_blocked(&tx, id).await? {
+                return Ok(());
+            }
             let records = self
                 .load_parts(&tx, row.try_get("workspace_id")?, id, version)
                 .await?;

@@ -905,6 +905,38 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
             .get::<_, i64>(0),
         1
     );
+    client
+        .execute(
+            "UPDATE grad_jobs SET finished_at=now()-interval '2 hours' WHERE id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    let timeout = s.import_record("a", id, false).await.unwrap().unwrap();
+    assert_eq!(timeout["status"], "failed");
+    assert!(timeout["error"].as_str().unwrap().contains("timed out"));
+    assert!(timeout["dataset_version"].is_null());
+    client
+        .execute("UPDATE grad_jobs SET finished_at=now() WHERE id=$1", &[&id])
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE grad_dataset_versions SET state='superseded' WHERE version=2",
+            &[],
+        )
+        .await
+        .unwrap();
+    let superseded = s.import_record("a", id, false).await.unwrap().unwrap();
+    assert_eq!(superseded["status"], "failed");
+    assert!(superseded["dataset_version"].is_null());
+    client
+        .execute(
+            "UPDATE grad_dataset_versions SET state='pending' WHERE version=2",
+            &[],
+        )
+        .await
+        .unwrap();
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();
@@ -922,7 +954,71 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         .unwrap()
         .unwrap();
     assert_eq!(plan["record_count"], 3);
+    let mut empty = payload.clone();
+    empty["source"]["benchmark"] = json!("mmlu");
+    let empty_job = s.queue_import("a", &empty, None).await.unwrap();
+    s.claim_import(&request).await.unwrap().unwrap();
+    let result = s
+        .import_complete(empty_job["id"].as_str().unwrap(), &request)
+        .await
+        .unwrap();
+    assert_eq!(result["import"]["status"], "completed");
+    assert_eq!(
+        s.dataset("a", "big").await.unwrap().unwrap()["metadata"]["benchmark"]["name"],
+        "mmlu"
+    );
     drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn overlapping_imports_each_publish_a_readable_version() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "overlap", &json!({})).await.unwrap();
+    let mut ids = Vec::new();
+    let mut rows = Vec::new();
+    for n in 1..=2 {
+        let payload = json!({"dataset":"overlap","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+        let job = s.queue_import("a", &payload, None).await.unwrap();
+        let id = job["id"].as_str().unwrap();
+        ids.push(id.to_owned());
+        let mut req = json!({"worker_key":"key","worker_id":"importer","attempt":1});
+        s.claim_import(&req).await.unwrap().unwrap();
+        rows.push(json!({"id":n.to_string(),"prompt":"test"}));
+        let bytes = segments::encode(&rows[n - 1..], false).unwrap();
+        let sha = blobs::hash(&bytes);
+        s.objects()
+            .unwrap()
+            .put(&crate::queue::job_blob("a", id, 1, &sha), bytes)
+            .await
+            .unwrap();
+        let part = json!({"worker_key":"key","worker_id":"importer","attempt":1,"seq":0,"sha256":sha,"upload_id":sha,"count":1,"records":1});
+        s.import_part(id, &part).await.unwrap();
+        req["status"] = json!("completed");
+        s.import_complete(id, &req).await.unwrap();
+    }
+    for n in 1..=2 {
+        assert_eq!(
+            fold_as_worker(s, &rows[..n], n).await["status"],
+            "completed"
+        );
+        let job = s
+            .import_record("a", &ids[n - 1], false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job["status"], "completed");
+        assert_eq!(job["dataset_version"], n);
+        assert!(s
+            .folded_plan("a", ds["id"].as_str().unwrap(), n as _)
+            .await
+            .unwrap()
+            .is_some());
+    }
     db.cleanup().await;
 }
 
@@ -974,7 +1070,7 @@ async fn an_import_never_sends_legacy_parts_to_api_recovery() {
 }
 
 #[tokio::test]
-async fn a_push_after_an_import_supersedes_its_pending_version() {
+async fn a_push_cannot_merge_a_pending_import_in_the_api() {
     let Some(db) = Database::new().await else {
         return;
     };
@@ -994,29 +1090,16 @@ async fn a_push_after_an_import_supersedes_its_pending_version() {
          UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
          UPDATE grad_datasets SET version=1,ready_version=0,record_count=2 WHERE name='mixed';"
     ).await.unwrap();
-    let pushed = s
-        .append_records("a", "mixed", &[json!({"id":"third","prompt":"x"})], None)
-        .await
-        .unwrap();
-    assert_eq!(
-        (
-            pushed["version"].as_i64(),
-            pushed["ready_version"].as_i64(),
-            pushed["record_count"].as_i64()
-        ),
-        (Some(2), Some(2), Some(3))
-    );
+    assert!(matches!(
+        s.append_records("a", "mixed", &[json!({"id":"third","prompt":"x"})], None)
+            .await,
+        Err(StoreError::Conflict)
+    ));
     let versions = s
         .versions("a", "mixed", &RunQuery::default())
         .await
         .unwrap();
-    assert_eq!(
-        (
-            versions["data"][0]["state"].as_str(),
-            versions["data"][1]["state"].as_str()
-        ),
-        (Some("ready"), Some("superseded"))
-    );
+    assert_eq!(versions["data"][0]["state"], "pending");
     drop(client);
     db.cleanup().await;
 }
@@ -1265,6 +1348,24 @@ async fn a_source_sync_waits_for_its_dataset_to_fold() {
         .await
         .unwrap();
     assert!(s.claim_import(&req).await.unwrap().is_none());
+    assert_eq!(
+        client
+            .query_one("SELECT status FROM grad_jobs WHERE kind='import'", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "queued"
+    );
+    client.execute("UPDATE grad_dataset_versions SET created_at=now()-interval '16 minutes' WHERE state='pending'", &[]).await.unwrap();
+    assert!(s.claim_import(&req).await.unwrap().is_none());
+    assert_eq!(
+        client
+            .query_one("SELECT consecutive_failures FROM grad_sources", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0),
+        0
+    );
     let failed = client
         .query_one(
             "SELECT status,last_error FROM grad_jobs WHERE kind='import'",
@@ -1282,7 +1383,18 @@ async fn a_source_sync_waits_for_its_dataset_to_fold() {
         )
         .await
         .unwrap();
-    let job = s.claim_import(&req).await.unwrap().unwrap();
+    // A long push holds the row lock until it commits. Claims use the last
+    // committed pin, and completion fences a concurrent version change.
+    client
+        .batch_execute("BEGIN; SELECT id FROM grad_datasets FOR UPDATE")
+        .await
+        .unwrap();
+    let job = tokio::time::timeout(std::time::Duration::from_secs(2), s.claim_import(&req))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    client.batch_execute("ROLLBACK").await.unwrap();
     let id = job["id"].as_str().unwrap();
     assert_eq!(
         s.source_worker_spec("a", id).await.unwrap()["dataset_version"],

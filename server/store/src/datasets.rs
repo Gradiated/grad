@@ -145,6 +145,9 @@ impl Store {
             .await?;
         let mut replayed = false;
         if previous.is_empty() {
+            if current != row.try_get::<_, i32>(1)? {
+                return Err(StoreError::Conflict);
+            }
             for (i, r) in data.iter_mut().enumerate() {
                 if !r.is_object() {
                     return Err(StoreError::InvalidRecord);
@@ -183,13 +186,6 @@ impl Store {
             tx.execute("UPDATE grad_datasets SET version=$2,ready_version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&id,&version,&total]).await?;
             tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
                 SELECT id,version,'ready',record_count,now(),now() FROM grad_datasets WHERE id=$1",&[&id]).await?;
-            let ready: i32 = row.try_get(1)?;
-            if ready < current {
-                crate::imports::publish_benchmark(tx, id, ready, current).await?;
-            }
-            // The merge above read every part, pending versions' too: they need no fold.
-            tx.execute("UPDATE grad_dataset_versions SET state='superseded' WHERE dataset_id=$1 AND version<$2 AND state='pending'",
-                &[&id,&version]).await?;
             self.objects()?.put(&key, bytes).await?;
         } else if let Some(hit) = previous.iter().find(|r| {
             idempotency_key.is_some()
