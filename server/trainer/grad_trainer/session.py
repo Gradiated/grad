@@ -477,7 +477,7 @@ class Session:
 
     def validate_sample_prompts(
         self, request: dict[str, Any], prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]],
-        *, check_capacity: bool = True, merged_ops: bool = False,
+        *, check_capacity: bool = True, allow_chat_growth: bool = True,
     ) -> int:
         """Validate one op and return the context needed to start generation.
 
@@ -524,7 +524,7 @@ class Session:
             if check_capacity and required <= e.max_len:
                 # Honor a single chat request's longest prompt. An optional
                 # resize must not invalidate other ops or raw token budgets.
-                allow_growth = not merged_ops and all("messages" in p for p in wire)
+                allow_growth = allow_chat_growth and all("messages" in p for p in wire)
                 sample_limit = _effective_sample_max_len(e, required, preferred if allow_growth else 0)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
@@ -555,7 +555,7 @@ class Session:
         weights: str,
         seed: int | None,
         seeds: list[int | None] | None = None,
-        merged_ops: bool = False,
+        allow_chat_growth: bool = True,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
         media_resolver: MediaResolver | None = None,
         on_chunk: StreamCallback = None,
@@ -569,7 +569,7 @@ class Session:
             if pre_prompts is None
             else pre_prompts
         )
-        minimum = self.validate_sample_prompts(request, prompts, merged_ops=merged_ops)
+        minimum = self.validate_sample_prompts(request, prompts, allow_chat_growth=allow_chat_growth)
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
         temperature = float(request.get("temperature", 1.0))
@@ -711,6 +711,7 @@ class Session:
         abort: Callable[[], bool] | None = None,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
         on_chunk: StreamCallback = None,
+        allow_chat_growth: bool = True,
     ) -> list[Outcome]:
         """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` (or hot-swapped
         ``weights`` on a ``mode="sample"`` trainer) that share a generation config (streaming ops
@@ -740,6 +741,9 @@ class Session:
                 sampled_tokens=sampled_tokens,
             )
 
+        # Splitting a seeded batch for HF must not turn a single operation
+        # into the owner of the cache while its siblings are still waiting.
+        allow_chat_growth = allow_chat_growth and len(requests) == 1
         any_seeded = any(r.get("seed") is not None for r in requests)
         uses_shared_rng = getattr(self.engine, "_uses_shared_rng", lambda: False)()
         if len(requests) > 1 and any_seeded and uses_shared_rng:
@@ -760,6 +764,7 @@ class Session:
                         abort=abort,
                         weights=resolved_weights,
                         seed=int(r["seed"]),
+                        allow_chat_growth=allow_chat_growth,
                         pre_prompts=slices[idx],
                         on_chunk=None,
                     )
@@ -777,7 +782,7 @@ class Session:
                     abort=abort,
                     weights=resolved_weights,
                     seed=secrets.randbelow(2**31),
-                    merged_ops=len(unseeded_reqs) > 1,
+                    allow_chat_growth=allow_chat_growth,
                     pre_prompts=unseeded_pre,
                     on_chunk=None,
                 )
@@ -800,7 +805,7 @@ class Session:
             weights=resolved_weights,
             seed=None,
             seeds=per_prompt_seeds,
-            merged_ops=len(requests) > 1,
+            allow_chat_growth=allow_chat_growth,
             pre_prompts=pre_prompts,
             on_chunk=on_chunk if len(requests) == 1 else None,
         )
@@ -1411,6 +1416,9 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     weights=weights,
                     abort=state.stop.is_set,
                     pre_prompts=valid_prompts,
+                    # Different generation settings can keep runnable siblings
+                    # out of this batch. Preserve their worker as well.
+                    allow_chat_growth=not any(op is not batch[0] and op.minimum <= limit for op in pending),
                     on_chunk=chunk_sender.send if chunk_sender is not None else None,
                 )
                 batch_ms = _elapsed_ms(started, device)

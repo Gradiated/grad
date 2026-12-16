@@ -459,6 +459,9 @@ class WorkerSchedulerTests(TorchCase):
             {"id": "short", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 20}}], "max_tokens": 2}},
             {"id": "stalled", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 150}}], "max_tokens": 2}},
             {"id": "second", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 40}}], "max_tokens": 2}},
+            {"id": "chat", "snapshot_seq": 1, "request": {
+                "prompts": [{"messages": [], "size": 126}, {"messages": [], "size": 20}], "max_tokens": 4,
+            }},
             {"id": "other", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 9, "int32")}], "max_tokens": 3}},
         ]
         results: dict[str, str] = {}
@@ -493,6 +496,8 @@ class WorkerSchedulerTests(TorchCase):
         def prompt(session: Session, wire: Any, **kwargs: Any) -> Any:
             if "continue" in wire:
                 return [5] * wire["continue"]["size"], False, ()
+            if "size" in wire:
+                return [5] * wire["size"], False, ()
             return render(session, wire, **kwargs)
 
         def score_first(session: Session, snapshot_seq: int, requests: Any, **kwargs: Any) -> Any:
@@ -526,8 +531,12 @@ class WorkerSchedulerTests(TorchCase):
             HFSampler, "sample_many", generate
         ):
             serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
-        self.assertEqual(events, ["score", "profile", "generate 2", "generate 1", "growth"])
-        self.assertEqual(results, {"score": "done", "stalled": "failed", "short": "done", "second": "done", "other": "done"})
+        # The chat could use extra space but must not trigger growth
+        # while the incompatible short raw request is still waiting.
+        self.assertEqual(events, ["score", "profile", "generate 2", "generate 2", "generate 1", "growth"])
+        self.assertEqual(results, {
+            "score": "done", "stalled": "failed", "short": "done", "second": "done", "chat": "done", "other": "done",
+        })
 
     def test_background_result_post_error_surfaces_promptly_without_burning_remaining_ops(self) -> None:
         """A fatal error in the background result poster (e.g. non-413 ServerError) must surface

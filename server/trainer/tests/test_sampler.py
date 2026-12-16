@@ -93,7 +93,7 @@ while True:
             if mode == "grow_short":
                 send_msg(sock, {"ok": True, "max_model_len": 1100})
                 continue
-        solo_sizes = {"solo_short": 512, "solo_medium": 1400, "solo_shrink": 1100}
+        solo_sizes = {"solo_short": 512, "solo_medium": 1400, "solo_shrink": 1100, "solo_1000": 1000}
         if mode in solo_sizes and not warm:
             send_msg(sock, {"ok": True, "max_model_len": solo_sizes[mode]})
             continue
@@ -2105,6 +2105,20 @@ class SampleOnlyLazyTorchTests(TorchCase):
             self.assertEqual(outcomes[0].sampled_tokens, 200)
             self.assertTrue(eng._sampler._vllm_only)
 
+    def test_multi_chat_rejects_smaller_solo_cache(self) -> None:
+        with self._shared_session() as (eng, session, prompt, long_prompt, _):
+            requests = [{"prompts": [{"messages": []}, {"messages": []}], "max_tokens": 100, "stop": []}]
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_1000"}):
+                outcomes = session.sample_batch(
+                    0, requests, weights="current",
+                    pre_prompts=[(long_prompt[:950], False, ()), (prompt, False, ())],
+                )
+            # 1000 would fit the minimum of 951 but is worse than 1024.
+            self.assertEqual(eng._sampler._solo_probe_limit, 1000)
+            self.assertFalse(eng._sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 1024)
+            self.assertEqual(outcomes[0].sampled_tokens, 174)
+
     def test_merged_chat_clamps_without_disrupting_raw_sibling(self) -> None:
         with self._shared_session() as (eng, session, prompt, long_prompt, _):
             worker = eng._sampler._proc
@@ -2118,6 +2132,23 @@ class SampleOnlyLazyTorchTests(TorchCase):
                     pre_prompts=[(long_prompt[:950], False, ()), (prompt, False, ())],
                 )
             self.assertEqual([outcome.sampled_tokens for outcome in outcomes], [74, 100])
+            self.assertIs(eng._sampler._proc, worker)
+
+    def test_seeded_split_preserves_the_original_batch_growth_policy(self) -> None:
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            requests = [
+                {"prompts": [{"messages": []}], "max_tokens": 100, "stop": [], "seed": 3},
+                {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []},
+            ]
+            worker = eng._sampler._proc
+            # Force the sequential path to exercise both the seeded request
+            # and the remaining unseeded request against the same budget.
+            with mock.patch.object(eng, "_uses_shared_rng", return_value=True):
+                outcomes = session.sample_batch(
+                    0, requests, weights="current",
+                    pre_prompts=[(long_prompt[:950], False, ()), (long_prompt[:980], False, ())],
+                )
+            self.assertEqual([outcome.sampled_tokens for outcome in outcomes], [74, 44])
             self.assertIs(eng._sampler._proc, worker)
 
     def test_strict_budgets_use_the_restarted_worker_profile(self) -> None:
