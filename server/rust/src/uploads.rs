@@ -388,8 +388,13 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
         .execute("DELETE FROM grad_local_transfer_signers", &[])
         .await
         .unwrap();
-    signers.prepare_fold(store).await.unwrap();
-    let (new_token, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    // An ordinary request joining a rotation must use the replacement key.
+    let (fold, issued) = tokio::join!(biased;
+        signers.prepare_fold(store),
+        signers.sign(store, "GET", &key, ttl)
+    );
+    fold.unwrap();
+    let (new_token, _) = issued.unwrap();
     assert!(signers.open::<String>(store, "GET", &token).await.is_err());
     assert_eq!(
         signers

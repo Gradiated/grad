@@ -76,24 +76,32 @@ impl Signers {
     pub(super) async fn simulate_idle(&self) {
         let mut current = self.cache.lock().await;
         let cache = current.as_mut().expect("test signer must be initialized");
-        cache.verified = Instant::now().checked_sub(RECHECK * 3);
+        cache.verified = None;
         cache.fallback = None;
     }
 
     #[cfg(test)]
     pub(super) async fn check_grace_deadline(&self, store: &Store) {
-        let before = Instant::now().checked_sub(Duration::from_secs(56)).unwrap();
-        self.cache.lock().await.as_mut().unwrap().verified = Some(before);
         let _gate = self.refresh_gate.lock().await;
-        let upload = self.sign(store, "PUT", &"warm", 900);
-        tokio::time::timeout(Duration::from_secs(3), upload)
-            .await
-            .expect("ordinary signing must leave room for grace")
-            .unwrap();
-        assert_eq!(
-            self.cache.lock().await.as_ref().unwrap().verified,
-            Some(before)
-        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        assert!(self.refresh(store, now, true, deadline).await.is_err());
+        for age in [35, 56] {
+            // Some monotonic clocks start at boot.
+            let Some(before) = Instant::now().checked_sub(Duration::from_secs(age)) else {
+                continue;
+            };
+            self.cache.lock().await.as_mut().unwrap().verified = Some(before);
+            let upload = self.sign(store, "PUT", &"warm", 900);
+            tokio::time::timeout(Duration::from_secs(3), upload)
+                .await
+                .expect("ordinary signing must leave room for grace")
+                .unwrap();
+            assert_eq!(
+                self.cache.lock().await.as_ref().unwrap().verified,
+                Some(before)
+            );
+        }
     }
 
     #[cfg(test)]
@@ -103,13 +111,12 @@ impl Signers {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let first = self.refresh(store, now, true, deadline);
         let folds = futures_util::future::join_all((0..8).map(|_| self.prepare_fold(store)));
-        let upload =
-            tokio::time::timeout(Duration::from_millis(50), self.current(store, now, false));
+        let upload = self.current(store, now, false);
         let burst = async { tokio::join!(biased; first, folds, upload) };
         let (result, queued, issued) = tokio::time::timeout(Duration::from_secs(1), burst)
             .await
             .expect("queued callers must share the first deadline");
-        assert!(result.is_ok() && issued.expect("fresh upload must bypass refresh").is_ok());
+        assert!(result.is_ok() && issued.is_ok());
         assert!(queued.iter().all(Result::is_ok));
         let current = self.cache.lock().await;
         let cache = current.as_ref().unwrap();
@@ -138,28 +145,22 @@ impl Signers {
         // Concurrent fold preparations share the lookup that completed while
         // they waited. A later fold still checks before issuing long links.
         let requested = Instant::now();
-        let mut lookup_deadline = deadline;
-        if !force {
-            let current = self.cache.lock().await;
-            if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
-                if cache.share_fallback(requested, force) {
-                    return cache.during_outage();
-                }
-                if let Some(verified) = cache.verified {
-                    let age = verified.elapsed();
-                    if age < RECHECK {
-                        return Ok(cache.signer.clone());
-                    }
-                    // Share one wait budget across the gate and lookup. Keep
-                    // half of any remaining grace for ordinary fallback.
-                    if let Some(left) = (RECHECK * 2).checked_sub(age) {
-                        lookup_deadline = deadline.min(tokio::time::Instant::now() + left / 2);
-                    }
-                }
-            }
-        }
+        // A warm ordinary caller briefly joins any verification already in
+        // progress. Never shorten a fold or cold start to the fallback budget.
+        let warm = !force
+            && self.cache.lock().await.as_ref().is_some_and(|c| {
+                now < c.signer.rotate_at && c.verified.is_some_and(|t| t.elapsed() < RECHECK * 2)
+            });
+        let lookup_deadline = if warm {
+            deadline.min(tokio::time::Instant::now() + RETRY)
+        } else {
+            deadline
+        };
         let Ok(_gate) = tokio::time::timeout_at(lookup_deadline, self.refresh_gate.lock()).await
         else {
+            if force {
+                return Err(Problem::unavailable());
+            }
             let current = self.cache.lock().await;
             return current
                 .as_ref()
@@ -169,7 +170,10 @@ impl Signers {
         };
         let mut current = self.cache.lock().await;
         if let Some(cache) = current.as_ref().filter(|c| now < c.signer.rotate_at) {
-            if cache.verified.is_some_and(|t| t >= requested) {
+            if cache
+                .verified
+                .is_some_and(|t| t >= requested || (!force && t.elapsed() < RECHECK))
+            {
                 return Ok(cache.signer.clone());
             }
             if cache.share_fallback(requested, force) {
