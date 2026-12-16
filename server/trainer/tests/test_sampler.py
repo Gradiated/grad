@@ -97,7 +97,7 @@ while True:
         if mode in solo_sizes and not warm:
             send_msg(sock, {"ok": True, "max_model_len": solo_sizes[mode]})
             continue
-        if mode == "solo_oom_shrink" and warm and msg["max_model_len"] > 900:
+        if mode in ("solo_oom_shrink", "warm_shrink") and warm and msg["max_model_len"] > 900:
             send_msg(sock, {"ok": False, "code": "kv_capacity", "retry_max_model_len": 900})
             break
         if mode == "fail_init" or (mode == "warm_oom" and warm) or (mode.startswith("solo_oom") and not warm):
@@ -2084,6 +2084,56 @@ class SampleOnlyLazyTorchTests(TorchCase):
             with self.assertRaises(RecipeDataError):
                 eng.sample([long_prompt[:1050]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             self.assertIs(sampler._proc, worker)
+
+    def test_continuation_grows_solo_cache_only_when_no_token_fits(self) -> None:
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            worker = sampler._proc
+
+            def resume(*lengths: int) -> list[int]:
+                results = session._sample(
+                    {"prompts": [{"continue": {}} for _ in lengths], "max_tokens": 2},
+                    weights="current", abort=None, seed=3,
+                    pre_prompts=[([long_prompt[0]] * length, False, ()) for length in lengths],
+                )
+                return [sampled for _, _, sampled in results]
+
+            self.assertEqual(resume(1500), [0])  # growth is still throttled
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            self.assertEqual(resume(1399, eng.max_len), [1, 0])
+            self.assertIs(sampler._proc, worker)
+            self.assertEqual(resume(1500, eng.max_len), [2, 0])
+            self.assertEqual(eng.sample_max_len(), 2048)
+
+    def test_failed_growth_and_restart_back_off_independently(self) -> None:
+        from grad_trainer.errors import RecipeConfigError
+
+        with self._shared_session() as (eng, _, prompt, long_prompt, _):
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init"}):
+                with self.assertRaises(RecipeConfigError):
+                    eng.sample_max_len(1502)
+            sampler._init_error_until = 0.0
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            self.assertEqual(sampler._solo_context.target, 2048)
+
+    def test_shared_growth_fallback_keeps_minimum_until_recovery(self) -> None:
+        with self._shared_session() as (eng, _, _, long_prompt, _):
+            sampler = eng._sampler
+            sampler.close()
+            sampler._shared_context = replace(sampler._shared_context, target=2048)
+            # Both launch sizes get a KV hint below the 1024-token minimum.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_shrink"}):
+                eng.sample([long_prompt[:1000]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertTrue(sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 2048)
 
     def test_solo_growth_preserves_working_size_across_scoring(self) -> None:
         from grad_trainer.errors import RecipeDataError

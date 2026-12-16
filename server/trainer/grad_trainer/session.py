@@ -474,6 +474,18 @@ class Session:
                     required = max(required, len(tokens) + asked)
             if required <= e.max_len:
                 sample_limit = _effective_sample_max_len(e, required, preferred)
+                if sample_limit < preferred:
+                    # An optional continuation must not prevent a raw prompt
+                    # from fitting. Once mandatory budgets are planned, grow
+                    # for the first missing continuation token, never just to
+                    # extend output that already has room to start.
+                    first_token = min(
+                        (len(tokens) + 1 for p, (tokens, _, _) in zip(wire, prompts)
+                         if "continue" in p and sample_limit <= len(tokens) < e.max_len),
+                        default=None,
+                    )
+                    if first_token is not None:
+                        sample_limit = _effective_sample_max_len(e, max(required, first_token), preferred)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
             if sample_limit < e.max_len

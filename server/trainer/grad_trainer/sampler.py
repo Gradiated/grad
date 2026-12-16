@@ -1305,6 +1305,7 @@ class VLLMSampler:
         allow_retry = not bool(os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip())
         requested = (profile.launch_size() if allow_retry else None) or self._plan.max_model_len(self.engine)
         previous = profile.last
+        minimum = previous if self._solo_plan is not None and not recovering else None
         if allow_retry and previous is not None and requested > previous:
             # Never settle for less than the working size on a growth attempt.
             # A worker can report a smaller cache either directly or via KV retry.
@@ -1312,9 +1313,15 @@ class VLLMSampler:
                 self._launch_worker(requested, allow_retry=True, minimum=previous)
             except Exception as exc:
                 logs.log("warn", f"Cannot grow vLLM context ({exc}). Retrying at {previous}.", sampler="vllm")
-                self._launch_worker(previous, allow_retry=True)
+                # Even if the fallback also fails, retry the working size
+                # first when the shorter startup backoff expires.
+                deferred = profile.measured(previous, requested)
+                if self._vllm_only:
+                    self._solo_context = deferred
+                else:
+                    self._shared_context = deferred
+                self._launch_worker(previous, allow_retry=True, minimum=minimum or 1)
         else:
-            minimum = previous if self._solo_plan is not None and not recovering else None
             self._launch_worker(requested, allow_retry=allow_retry, minimum=minimum or 1)
         assert self._max_model_len is not None
         if self._vllm_only:
@@ -1512,7 +1519,10 @@ class VLLMSampler:
                 self._cleanup_worker(graceful=True)
                 self._solo_plan = self._plan
                 self._use_plan(warm_plan)
-                self._solo_context = previous_solo
+                # Roll back a rejected measurement, retaining a growth
+                # cooldown if startup itself failed at both sizes.
+                if self._solo_probe_limit is not None:
+                    self._solo_context = previous_solo
                 self._vllm_only = False
                 self._warm_retry_after = 0.0
                 self._solo_retry_after = time.monotonic() + _INIT_BACKOFF_S
