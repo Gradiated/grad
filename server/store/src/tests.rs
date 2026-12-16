@@ -93,9 +93,7 @@ async fn migrations_are_serialized_and_repeatable() {
     let mut ran = a.unwrap();
     ran.extend(b.unwrap());
     assert_eq!(ran, pending);
-    let initial = s.local_transfer_key().await.unwrap();
     assert!(s.migrate().await.unwrap().is_empty());
-    assert!(initial == s.local_transfer_key().await.unwrap());
     s.ready().await.unwrap();
     s.client().await.unwrap().batch_execute(
         "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
@@ -3280,5 +3278,70 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
         "version 2 folds next"
     );
     drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn local_links_are_scoped_shared_and_expire() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let grants: Vec<_> = (0..256).map(|i| json!(format!("part/{i}"))).collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let links = s
+        .issue_local_transfers("GET", &grants, now + 604800)
+        .await
+        .unwrap();
+    let replica = s.clone();
+    assert_eq!(links.len(), 256);
+    for i in [0, 255] {
+        assert_eq!(
+            replica
+                .local_transfer("GET", &links[i])
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&grants[i])
+        );
+        assert!(replica
+            .local_transfer("PUT", &links[i])
+            .await
+            .unwrap()
+            .is_none());
+    }
+    let client = s.client().await.unwrap();
+    let digest: String = client
+        .query_one(
+            "SELECT digest FROM grad_local_transfers WHERE grant_data=$1",
+            &[&grants[0]],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!digest.contains(&links[0]));
+    assert!(s.local_transfer("GET", &digest).await.unwrap().is_none());
+    let expired = s
+        .issue_local_transfers("GET", &grants[..1], now - 60)
+        .await
+        .unwrap();
+    assert!(s
+        .local_transfer("GET", &expired[0])
+        .await
+        .unwrap()
+        .is_none());
+    s.maintain_jobs().await.unwrap();
+    assert_eq!(
+        client
+            .query_one("SELECT count(*) FROM grad_local_transfers", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0),
+        256
+    );
     db.cleanup().await;
 }

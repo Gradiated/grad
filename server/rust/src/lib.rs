@@ -167,20 +167,7 @@ async fn serve_until(
     let grace = config.drain;
     let origins = std::env::var("GRAD_CORS_ORIGINS").unwrap_or_default();
     let billing = Arc::new(billing::Billing::start(store.clone())?);
-    let local_key = match store.objects()? {
-        grad_store::Objects::Local(_) => {
-            Some(zeroize::Zeroizing::new(store.local_transfer_key().await?))
-        }
-        grad_store::Objects::S3(_) => None,
-    };
-    let (app, internal) = router(
-        store.clone(),
-        config,
-        &origins,
-        billing.clone(),
-        local_key.as_deref(),
-    )?;
-    drop(local_key);
+    let (app, internal) = router(store.clone(), config, &origins, billing.clone())?;
     let (app, metrics) = metrics::attach(app, store, billing, health)?;
     // Keep the worker API online until the embedded trainer has checkpointed
     // and returned its lease. The listener then finishes its normal drain.
@@ -209,7 +196,6 @@ fn router(
     config: Config,
     origins: &str,
     billing: Arc<billing::Billing>,
-    local_key: Option<&[u8; 32]>,
 ) -> Result<Listeners, ServerError> {
     let catalog = grad_core::Catalog::configured(
         config.include_dev,
@@ -232,7 +218,7 @@ fn router(
         catalog: Arc::new(catalog),
         downloads: tickets::Tickets::new(),
         public_url: config.public_url.map(Into::into),
-        uploads: uploads::Uploads::new(config.storage_dir, local_key),
+        uploads: uploads::Uploads::new(config.storage_dir),
         ui: Arc::new(ui::Ui::load(config.ui_enabled, config.ui_dir.as_deref())?),
     };
     let api = Router::new()

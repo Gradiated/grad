@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::PathBuf, sync::Arc};
+use std::{io::Read, path::PathBuf};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 
@@ -26,8 +26,6 @@ const MAX_INFLATED: u64 = 256 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Uploads {
     directory: PathBuf,
-    // Stateless local download grants use a dedicated key, separate from PUT grants.
-    transfer_keys: Option<Arc<transfer::TransferKeys>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,15 +47,10 @@ fn validate_hash(sha: &str) -> Result<()> {
 }
 
 impl Uploads {
-    pub fn new(root: PathBuf, local_key: Option<&[u8; 32]>) -> Self {
+    pub fn new(root: PathBuf) -> Self {
         Self {
             directory: root.join("uploads"),
-            transfer_keys: local_key.map(|key| Arc::new(transfer::keys(key))),
         }
-    }
-
-    fn transfer_keys(&self) -> Result<&transfer::TransferKeys> {
-        self.transfer_keys.as_deref().ok_or_else(transfer::invalid)
     }
 
     fn location(&self, workspace: &str, sha: &str) -> Result<PathBuf> {
@@ -203,7 +196,14 @@ async fn issue(
         sha: sha256.to_owned(),
         size,
     };
-    let (token, expires_at) = transfer::issue(&state.uploads.transfer_keys()?.upload, &grant)?;
+    let until = time::OffsetDateTime::now_utc() + time::Duration::minutes(15);
+    let expires_at = crate::tickets::timestamp(until)?;
+    let token = state
+        .store
+        .issue_local_transfers("PUT", &[json!(grant)], until.unix_timestamp())
+        .await?
+        .pop()
+        .ok_or_else(Problem::internal)?;
     Ok(
         json!({"method":"PUT","upload_id":sha256,"url":format!("{origin}/uploads/{token}"),"headers":{},"expires_at":expires_at}),
     )
@@ -248,9 +248,16 @@ pub(super) async fn receive(
     mut body: Body,
 ) -> Result<StatusCode> {
     if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
-        return Err(transfer::invalid());
+        return Err(invalid());
     }
-    let ticket = transfer::open(&state.uploads.transfer_keys()?.upload, &token)?;
+    let ticket: Ticket = serde_json::from_value(
+        state
+            .store
+            .local_transfer("PUT", &token)
+            .await?
+            .ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
     let directory = &state.uploads.directory;
     tokio::fs::create_dir_all(directory)
         .await
@@ -305,36 +312,43 @@ pub(crate) async fn receive_get(
 ) -> Result<Body> {
     let objects = state.store.objects()?;
     if !matches!(objects, grad_store::Objects::Local(_)) {
-        return Err(transfer::invalid());
+        return Err(invalid());
     }
-    let key: String = transfer::decrypt(&state.uploads.transfer_keys()?.download, &token)?;
+    let key: String = serde_json::from_value(
+        state
+            .store
+            .local_transfer("GET", &token)
+            .await?
+            .ok_or_else(invalid)?,
+    )
+    .map_err(|_| invalid())?;
     Ok(Body::from_stream(objects.stream(&key).await?))
 }
 pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
     if let Some(url) = state.store.objects()?.signed_get(key).await? {
         return Ok(url);
     }
-    local_read_url(state, key, 900)
+    local_read_urls(state, &[json!(key)], 900)
+        .await?
+        .pop()
+        .ok_or_else(Problem::internal)
 }
 
-/// Local grants last as long as S3 links without retaining per-file state.
-pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
-    if let Some(url) = state.store.objects()?.signed_get_for(key, seconds).await? {
-        return Ok(url);
-    }
-    local_read_url(state, key, seconds)
-}
-
-fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
-    let (token, _) = transfer::seal(
-        &state.uploads.transfer_keys()?.download,
-        &key,
-        time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds),
-    )?;
-    Ok(format!(
-        "{}/objects/{token}",
-        state.public_url.as_deref().unwrap_or_default()
-    ))
+pub(crate) async fn local_read_urls(
+    state: &AppState,
+    keys: &[Value],
+    seconds: u64,
+) -> Result<Vec<String>> {
+    let until = time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds);
+    let origin = state.public_url.as_deref().unwrap_or_default();
+    let tokens = state
+        .store
+        .issue_local_transfers("GET", keys, until.unix_timestamp())
+        .await?;
+    Ok(tokens
+        .into_iter()
+        .map(|token| format!("{origin}/objects/{token}"))
+        .collect())
 }
 
 pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String> {
@@ -344,134 +358,11 @@ pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String
     get_url(state, key).await
 }
 
-// Replicas sharing a local volume use separate upload and download keys
-// independent of the integration credential lifecycle.
-mod transfer {
-    use super::*;
-    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use time::OffsetDateTime;
-
-    pub(super) fn invalid() -> Problem {
-        Problem::new(
-            StatusCode::FORBIDDEN,
-            "invalid_ticket",
-            "Invalid transfer ticket",
-            "Request a new transfer ticket.",
-        )
-    }
-    fn cipher(key: &[u8; 32]) -> Aes256Gcm {
-        derive(key, b"grad-upload-ticket-v1:")
-    }
-    fn derive(key: &[u8; 32], domain: &[u8]) -> Aes256Gcm {
-        let digest = Sha256::new()
-            .chain_update(domain)
-            .chain_update(key)
-            .finalize();
-        Aes256Gcm::new(&digest)
-    }
-    pub(super) fn issue(cipher: &Aes256Gcm, ticket: &Ticket) -> Result<(String, String)> {
-        let until = OffsetDateTime::now_utc() + time::Duration::minutes(15);
-        seal(cipher, ticket, until)
-    }
-    pub(super) struct TransferKeys {
-        pub(super) upload: Aes256Gcm,
-        pub(super) download: Aes256Gcm,
-    }
-
-    pub(super) fn keys(key: &[u8; 32]) -> TransferKeys {
-        TransferKeys {
-            upload: cipher(key),
-            download: download_key(key),
-        }
-    }
-
-    fn download_key(key: &[u8; 32]) -> Aes256Gcm {
-        derive(key, b"grad-download-ticket-v1:")
-    }
-    pub(super) fn seal(
-        cipher: &Aes256Gcm,
-        ticket: &impl Serialize,
-        until: OffsetDateTime,
-    ) -> Result<(String, String)> {
-        let payload = serde_json::to_vec(&(until.unix_timestamp(), ticket))
-            .map_err(|_| Problem::internal())?;
-        let mut nonce = [0u8; 12];
-        getrandom::fill(&mut nonce).map_err(|_| Problem::internal())?;
-        let sealed = cipher
-            .encrypt(Nonce::from_slice(&nonce), payload.as_slice())
-            .map_err(|_| Problem::internal())?;
-        let token = URL_SAFE_NO_PAD.encode([nonce.as_slice(), &sealed].concat());
-        Ok((token, crate::tickets::timestamp(until)?))
-    }
-    pub(super) fn open(cipher: &Aes256Gcm, token: &str) -> Result<Ticket> {
-        decrypt(cipher, token)
-    }
-    pub(super) fn decrypt<T: serde::de::DeserializeOwned>(
-        cipher: &Aes256Gcm,
-        token: &str,
-    ) -> Result<T> {
-        if token.len() > 4096 {
-            return Err(invalid());
-        }
-        let sealed = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
-        let (nonce, payload) = sealed.split_at_checked(12).ok_or_else(invalid)?;
-        let bytes = cipher
-            .decrypt(Nonce::from_slice(nonce), payload)
-            .map_err(|_| invalid())?;
-        let (expiry, ticket): (i64, T) = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        if expiry <= OffsetDateTime::now_utc().unix_timestamp() {
-            return Err(invalid());
-        }
-        Ok(ticket)
-    }
-    #[test]
-    fn local_fold_grants_are_stateless_and_expire() {
-        let key = download_key(&[7; 32]);
-        let now = OffsetDateTime::now_utc();
-        let until = now + std::time::Duration::from_secs(crate::datasets::FOLD_INPUT_SECONDS);
-        let (first, _) = seal(&key, &"first", until).unwrap();
-        for i in 0..8192 {
-            seal(&key, &i.to_string(), until).unwrap();
-        }
-        assert_eq!(
-            decrypt::<String>(&download_key(&[7; 32]), &first).unwrap(),
-            "first"
-        );
-        assert!(decrypt::<String>(&cipher(&[7; 32]), &first).is_err());
-        assert!(decrypt::<String>(&download_key(&[8; 32]), &first).is_err());
-        let (expired, _) = seal(&key, &"old", now).unwrap();
-        assert!(decrypt::<String>(&key, &expired).is_err());
-    }
-    #[test]
-    fn replicas_share_transfer_keys_only_with_the_same_database_key() {
-        let first = keys(&[7; 32]);
-        let until = OffsetDateTime::now_utc() + time::Duration::days(7);
-        let (token, _) = seal(&first.download, &"part", until).unwrap();
-        let restarted = keys(&[7; 32]);
-        assert_eq!(
-            decrypt::<String>(&restarted.download, &token).unwrap(),
-            "part"
-        );
-        assert!(decrypt::<String>(&keys(&[8; 32]).download, &token).is_err());
-        let ticket = Ticket {
-            key: "test".into(),
-            sha: "a".repeat(64),
-            size: 1,
-        };
-        let (put, _) = issue(&first.upload, &ticket).unwrap();
-        assert_eq!(open(&restarted.upload, &put).unwrap().key, "test");
-    }
-    #[test]
-    fn cross_replica_upload_tickets() {
-        let grant = Ticket {
-            key: "ws/test/part".into(),
-            size: 55,
-            sha: "a".repeat(64),
-        };
-        let (token, _) = issue(&cipher(&[7; 32]), &grant).unwrap();
-        assert_eq!(open(&cipher(&[7; 32]), &token).unwrap().key, grant.key);
-        assert!(open(&cipher(&[8; 32]), &token).is_err());
-        assert!(open(&cipher(&[7; 32]), &token[1..]).is_err());
-    }
+fn invalid() -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "invalid_ticket",
+        "Invalid transfer ticket",
+        "Request a new transfer ticket.",
+    )
 }

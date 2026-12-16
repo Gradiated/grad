@@ -1,3 +1,4 @@
+mod transfers;
 mod upload;
 pub use upload::SignedUpload;
 
@@ -51,19 +52,6 @@ impl S3Clients {
     }
 }
 impl Store {
-    pub async fn local_transfer_key(&self) -> Result<[u8; 32], StoreError> {
-        self.client()
-            .await?
-            .query_one(
-                "SELECT material FROM grad_local_transfer_key WHERE singleton",
-                &[],
-            )
-            .await?
-            .try_get::<_, &[u8]>(0)?
-            .try_into()
-            .map_err(|_| StoreError::Configuration)
-    }
-
     pub fn objects(&self) -> Result<&Objects, StoreError> {
         self.objects.as_ref().ok_or(StoreError::Storage)
     }

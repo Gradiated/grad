@@ -20,27 +20,24 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::with_origins("")
+        Self::with_origins("", "postgres://127.0.0.1:1/grad?sslmode=disable")
     }
 
-    fn with_origins(origins: &str) -> Self {
+    fn with_origins(origins: &str, url: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let ui = tmp.path().join("ui");
         fs::create_dir_all(ui.join("assets")).unwrap();
         fs::write(ui.join("index.html"), "<main>Grad</main>").unwrap();
         fs::write(ui.join("assets/entry.js"), "// demo").unwrap();
         fs::write(ui.join("private"), "never served").unwrap();
-        let mut config = Config::new(
-            "postgres://127.0.0.1:1/grad?sslmode=disable".into(),
-            &hex::encode(Sha256::digest("fixture-key")),
-        )
-        .unwrap()
-        .with_storage_dir(tmp.path().to_owned());
+        let mut config = Config::new(url.into(), &hex::encode(Sha256::digest("fixture-key")))
+            .unwrap()
+            .with_storage_dir(tmp.path().to_owned());
         let store = Store::connect_lazy(&config.database_url)
             .unwrap()
             .with_blob_dir(tmp.path());
         config.ui_dir = Some(ui);
-        let (app, _) = router(store, config, origins, Default::default(), Some(&[7; 32])).unwrap();
+        let (app, _) = router(store, config, origins, Default::default()).unwrap();
         Self { app, tmp }
     }
 
@@ -223,7 +220,64 @@ async fn browser_fallback_preserves_asset_headers_and_never_masks_api_errors() {
 
 #[tokio::test]
 async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest() {
-    let fixture = Fixture::with_origins("https://console.example");
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let admin = Store::connect(&url).await.unwrap();
+    let schema = format!("grad_uploads_{}", uuid::Uuid::new_v4().simple());
+    let client = admin.client().await.unwrap();
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let outcome = tokio::spawn(exercise_upload(url, schema.clone())).await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    outcome.unwrap();
+}
+
+async fn exercise_upload(url: String, schema: String) {
+    let store = Store::connect(&url).await.unwrap();
+    let current: String = store
+        .client()
+        .await
+        .unwrap()
+        .query_one("SELECT current_schema()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(current, schema);
+    store.migrate().await.unwrap();
+    let fixture = Fixture::with_origins("https://console.example", &url);
+    // Issue a read grant with a separate pool, then redeem through the router.
+    let store = store.with_blob_dir(fixture.tmp.path());
+    store
+        .objects()
+        .unwrap()
+        .put("parts/test", b"data".to_vec())
+        .await
+        .unwrap();
+    let expires = time::OffsetDateTime::now_utc().unix_timestamp() + 900;
+    let tokens = store
+        .issue_local_transfers("GET", &[json!("parts/test")], expires)
+        .await
+        .unwrap();
+    let response = fixture
+        .send(
+            Request::get(format!("/objects/{}", tokens[0]))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 32).await.unwrap().as_ref(),
+        b"data"
+    );
     let contents = "{}\n";
     let sha = hex::encode(Sha256::digest(contents));
     let req = json!({"filename":"demo.jsonl","purpose":"dataset_import","size_bytes":contents.len(),"sha256":sha});
@@ -264,7 +318,7 @@ async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest()
         fixture.send(put(url, contents)).await.status(),
         StatusCode::OK
     );
-    let uploads = uploads::Uploads::new(fixture.tmp.path().to_owned(), Some(&[7; 32]));
+    let uploads = uploads::Uploads::new(fixture.tmp.path().to_owned());
     assert_eq!(
         uploads.read("local", &sha, None).await.unwrap(),
         vec![json!({})]
@@ -306,7 +360,6 @@ async fn release_assets_are_served_without_a_ui_directory() {
         config,
         "",
         Default::default(),
-        None,
     )
     .unwrap();
     let dist = std::path::Path::new(dist);
