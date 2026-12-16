@@ -29,30 +29,64 @@ struct Signer {
     rotate_at: i64,
 }
 
-type CachedSigner = (Arc<Signer>, Instant);
+struct CachedSigner {
+    signer: Arc<Signer>,
+    verified: Instant,
+    next_check: Instant,
+}
 
 #[derive(Default, Clone)]
 pub(super) struct Signers(Arc<Mutex<Option<CachedSigner>>>);
 
 impl Signers {
-    async fn current(&self, store: &Store, now: i64) -> Result<Arc<Signer>> {
+    pub(super) async fn prepare_fold(&self, store: &Store) -> Result<()> {
+        self.current(store, OffsetDateTime::now_utc().unix_timestamp(), true)
+            .await?;
+        Ok(())
+    }
+
+    async fn current(&self, store: &Store, now: i64, force: bool) -> Result<Arc<Signer>> {
+        tokio::time::timeout(Duration::from_secs(5), self.refresh(store, now, force))
+            .await
+            .map_err(|_| Problem::unavailable())?
+    }
+
+    async fn refresh(&self, store: &Store, now: i64, force: bool) -> Result<Arc<Signer>> {
         let mut current = self.0.lock().await;
-        if let Some((signer, checked)) = current.as_mut().filter(|(s, _)| now < s.rotate_at) {
-            if checked.elapsed() < RECHECK {
+        if let Some(cache) = current.as_mut().filter(|c| now < c.signer.rotate_at) {
+            let signer = &cache.signer;
+            if !force && Instant::now() < cache.next_check {
                 return Ok(signer.clone());
             }
-            let registration = store
-                .transfer_signer(signer.key.public_key().as_ref())
-                .await?;
-            if registration.is_some_and(|r| {
-                r.expires_at >= signer.rotate_at + MAX_TTL as i64
-                    && r.payload_key.as_deref() == Some(signer.payload_key.as_slice())
-            }) {
-                *checked = Instant::now();
-                return Ok(signer.clone());
+            let lookup = store.transfer_signer(signer.key.public_key().as_ref());
+            match tokio::time::timeout(Duration::from_secs(1), lookup).await {
+                Ok(Ok(registration)) => {
+                    // A missing or changed row must not survive a failed rotation.
+                    if registration.is_some_and(|row| {
+                        let key = row.payload_key.map(Zeroizing::new);
+                        row.expires_at >= signer.rotate_at + MAX_TTL as i64
+                            && key.as_ref().map(|k| k.as_slice())
+                                == Some(signer.payload_key.as_slice())
+                    }) {
+                        cache.verified = Instant::now();
+                        cache.next_check = cache.verified + RECHECK;
+                        return Ok(signer.clone());
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    // A failed lookup is not a revocation. Limit stale use to
+                    // one extra check interval, and keep retrying during it.
+                    let deadline = cache.verified + RECHECK * 2;
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(Problem::unavailable());
+                    }
+                    cache.next_check = deadline.min(now + Duration::from_secs(2));
+                    return Ok(signer.clone());
+                }
             }
         }
-        // Never re-enable a revoked signer. Mint a new key after a restore.
+        *current = None;
         let bytes = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .map_err(|_| Problem::internal())?;
         let key = Ed25519KeyPair::from_pkcs8(bytes.as_ref()).map_err(|_| Problem::internal())?;
@@ -71,7 +105,12 @@ impl Signers {
             payload_key,
             rotate_at,
         });
-        *current = Some((signer.clone(), Instant::now()));
+        let verified = Instant::now();
+        *current = Some(CachedSigner {
+            signer: signer.clone(),
+            verified,
+            next_check: verified + RECHECK,
+        });
         Ok(signer)
     }
 
@@ -87,9 +126,7 @@ impl Signers {
         }
         let now = OffsetDateTime::now_utc().unix_timestamp();
         let until = now + seconds as i64;
-        let signer = tokio::time::timeout(Duration::from_secs(5), self.current(store, now))
-            .await
-            .map_err(|_| Problem::unavailable())??;
+        let signer = self.current(store, now, false).await?;
         let plain = serde_json::to_vec(&(method, until, grant)).map_err(|_| Problem::internal())?;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|_| Problem::internal())?;
@@ -108,7 +145,9 @@ impl Signers {
             .concat(),
         );
         if token.len() > MAX_TOKEN {
-            return Err(Problem::internal());
+            return Err(Problem::invalid(
+                "The object key is too long for a local transfer link.",
+            ));
         }
         Ok((
             token,
@@ -116,46 +155,51 @@ impl Signers {
         ))
     }
 
-    #[cfg(test)]
-    pub(super) async fn force_recheck(&self) {
-        self.0.lock().await.as_mut().unwrap().1 = Instant::now() - RECHECK;
-    }
-}
-
-pub(super) async fn open<T: DeserializeOwned>(
-    store: &Store,
-    method: &str,
-    token: &str,
-) -> Result<T> {
-    if token.len() > MAX_TOKEN {
-        return Err(invalid());
-    }
-    let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
-    let (public, rest) = bytes.split_at_checked(32).ok_or_else(invalid)?;
-    let (sig, payload) = rest.split_at_checked(64).ok_or_else(invalid)?;
-    signature::UnparsedPublicKey::new(&signature::ED25519, public)
-        .verify(payload, sig)
-        .map_err(|_| invalid())?;
-    let signer = store.transfer_signer(public).await?.ok_or_else(invalid)?;
-    // The registration, never the caller, selects the legacy payload format.
-    let decrypted;
-    let plain = if let Some(key) = signer.payload_key {
-        let (nonce, ciphertext) = payload.split_at_checked(12).ok_or_else(invalid)?;
-        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| invalid())?;
-        decrypted = cipher
-            .decrypt(Nonce::from_slice(nonce), ciphertext)
+    pub(super) async fn open<T: DeserializeOwned>(
+        &self,
+        store: &Store,
+        method: &str,
+        token: &str,
+    ) -> Result<T> {
+        if token.len() > MAX_TOKEN {
+            return Err(invalid());
+        }
+        let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
+        let (public, rest) = bytes.split_at_checked(32).ok_or_else(invalid)?;
+        let (sig, payload) = rest.split_at_checked(64).ok_or_else(invalid)?;
+        signature::UnparsedPublicKey::new(&signature::ED25519, public)
+            .verify(payload, sig)
             .map_err(|_| invalid())?;
-        decrypted.as_slice()
-    } else {
-        payload
-    };
-    let (action, until, grant): (&str, i64, T) =
-        serde_json::from_slice(plain).map_err(|_| invalid())?;
-    if action != method
-        || until <= OffsetDateTime::now_utc().unix_timestamp()
-        || until > signer.expires_at
-    {
-        return Err(invalid());
+        let Some(signer) = store.transfer_signer(public).await? else {
+            let mut cache = self.0.lock().await;
+            if cache
+                .as_ref()
+                .is_some_and(|c| c.signer.key.public_key().as_ref() == public)
+            {
+                *cache = None;
+            }
+            return Err(invalid());
+        };
+        // The registration, never the caller, selects the legacy payload format.
+        let decrypted;
+        let plain = if let Some(key) = signer.payload_key.map(Zeroizing::new) {
+            let (nonce, ciphertext) = payload.split_at_checked(12).ok_or_else(invalid)?;
+            let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| invalid())?;
+            decrypted = cipher
+                .decrypt(Nonce::from_slice(nonce), ciphertext)
+                .map_err(|_| invalid())?;
+            decrypted.as_slice()
+        } else {
+            payload
+        };
+        let (action, until, grant): (&str, i64, T) =
+            serde_json::from_slice(plain).map_err(|_| invalid())?;
+        if action != method
+            || until <= OffsetDateTime::now_utc().unix_timestamp()
+            || until > signer.expires_at
+        {
+            return Err(invalid());
+        }
+        Ok(grant)
     }
-    Ok(grant)
 }
