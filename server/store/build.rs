@@ -37,32 +37,28 @@ fn main() {
         // Online migrations contain one retryable statement. Validate the
         // identifier here because interrupted builds may need DROP INDEX.
         let sql = fs::read_to_string(dir.join(name)).expect("read migration SQL");
-        let words = sql
+        let concurrent_index = sql
             .lines()
-            .filter(|line| !line.trim_start().starts_with("--"))
-            .flat_map(str::split_whitespace)
-            .collect::<Vec<_>>();
-        let concurrent_index = if words.iter().any(|w| w.eq_ignore_ascii_case("CONCURRENTLY")) {
-            let prefix = ["CREATE", "INDEX", "CONCURRENTLY", "IF", "NOT", "EXISTS"];
+            .next()
+            .and_then(|line| line.strip_prefix("-- online-index: "))
+            .map(|pair| {
+                pair.split_once(' ')
+                    .expect("online-index requires an index and a table")
+            });
+        if sql.to_ascii_uppercase().contains("CONCURRENTLY") {
             assert!(
-                words.len() > prefix.len() + 2
-                    && words[prefix.len() + 1].eq_ignore_ascii_case("ON")
-                    && prefix
-                        .iter()
-                        .zip(&words)
-                        .all(|(a, b)| a.eq_ignore_ascii_case(b)),
-                "expected CREATE INDEX CONCURRENTLY IF NOT EXISTS in {name}"
+                concurrent_index.is_some(),
+                "missing -- online-index: header in {name}"
             );
-            Some((words[prefix.len()], words[prefix.len() + 2]))
-        } else {
-            None
-        };
+        }
         if let Some((index, table)) = concurrent_index {
             assert!(
-                index
-                    .bytes()
-                    .chain(table.bytes())
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                !index.is_empty()
+                    && !table.is_empty()
+                    && index
+                        .bytes()
+                        .chain(table.bytes())
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
                     && sql.matches(';').count() == 1,
                 "invalid concurrent index migration {name}"
             );

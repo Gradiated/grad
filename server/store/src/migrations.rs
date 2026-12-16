@@ -50,18 +50,17 @@ impl Store {
         // A blocking SELECT would hold a snapshot while waiting for the
         // migrator, which must itself wait for old snapshots during CREATE
         // INDEX CONCURRENTLY. Release the snapshot between attempts.
-        while !client
-            .query_one("SELECT pg_try_advisory_lock($1)", &[&MIGRATION_LOCK_KEY])
-            .await?
-            .try_get::<_, bool>(0)?
-        {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        // v0.5.0 only knows the schema through 0034. Release its lock
+        // before any concurrent build while retaining our own lock.
+        for key in [MIGRATION_LOCK_KEY, LEGACY_LOCK] {
+            while !client
+                .query_one("SELECT pg_try_advisory_lock($1)", &[&key])
+                .await?
+                .try_get::<_, bool>(0)?
+            {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
-        // v0.5.0 only knows the schema through 0034. Coordinate those
-        // changes with it, then let it start while online indexes build.
-        client
-            .query_one("SELECT pg_advisory_lock($1)", &[&LEGACY_LOCK])
-            .await?;
         client.batch_execute(
             "SET lock_timeout = 5000;
              CREATE TABLE IF NOT EXISTS grad_schema_migrations (
@@ -81,7 +80,13 @@ impl Store {
             }
             for attempt in 1..=12 {
                 match apply_one(&mut client, migration).await {
-                    Ok(()) => break,
+                    Ok(true) => break,
+                    Ok(false) => {
+                        return Err(StoreError::Migration {
+                            name: migration.name,
+                            code: "index_name_conflict".into(),
+                        })
+                    }
                     Err(e) if attempt < 12 && e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) => {
                         tokio::time::sleep(Duration::from_millis((250u64 << attempt).min(10_000)))
                             .await;
@@ -109,7 +114,8 @@ async fn versions(client: &PgClient) -> Result<HashSet<String>, Error> {
         .collect()
 }
 
-async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<(), Error> {
+/// Returns false when a conflicting name prevented the expected index build.
+async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<bool, Error> {
     // A concurrent index build cannot run inside a transaction. The session
     // advisory lock still serializes migrations. A cancelled build can leave
     // an invalid index, and a crash before recording success can leave a valid one.
@@ -136,6 +142,19 @@ async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<(), E
         }
         client.batch_execute(migration.sql).await?;
         client.batch_execute("SET lock_timeout = 5000").await?;
+        // IF NOT EXISTS also skips a name occupied by another table's index.
+        // Never mark the migration applied unless our own index is valid.
+        if client
+            .query_opt(
+                "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+             WHERE i.indrelid=to_regclass($1) AND c.relname=$2 AND i.indisvalid",
+                &[&table, &name],
+            )
+            .await?
+            .is_none()
+        {
+            return Ok(false);
+        }
     }
     let tx = client.transaction().await?;
     if index.is_none() {
@@ -146,5 +165,6 @@ async fn apply_one(client: &mut PgClient, migration: &Migration) -> Result<(), E
         &[&migration.version, &migration.name],
     )
     .await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(true)
 }
