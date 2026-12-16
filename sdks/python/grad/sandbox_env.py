@@ -35,6 +35,7 @@ from .compaction import ContextCompactor
 from .environments import Action, Environment, Observation, tool_schema
 from .mcp import MCPTool
 from .policies import TurnRequest, TurnResult, info_of
+from .recipes import _reasoning_effort
 from .records import Task, Trajectory
 from .rubrics import Rubric, Scorer, combine
 from .sandboxes.base import ExecResult, Sandbox, SandboxError, SandboxProvider, SandboxSpec
@@ -531,12 +532,31 @@ class _PolicyProxy:
                     return
 
                 clean_path = self.path.split("?", 1)[0].rstrip("/")
-                if clean_path in ("/v1/chat/completions", "/chat/completions"):
-                    self._handle_openai(body)
-                elif clean_path in ("/v1/messages", "/messages"):
+                messages_api = clean_path in ("/v1/messages", "/messages")
+                if not messages_api and clean_path not in ("/v1/chat/completions", "/chat/completions"):
+                    self._send(404, {"error": {"message": f"Unknown path {self.path}"}})
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, {"error": {"message": "Expected a JSON object"}})
+                    return
+                # Match the native trainer endpoints. The rollout effort is a default.
+                output = body.get("output_config")
+                effort = output.get("effort") if messages_api and isinstance(output, dict) else None
+                if effort is None:
+                    effort = body.get("reasoning_effort")
+                if effort in ("high", "max"):
+                    effort = "xhigh"
+                elif effort in ("none", "minimal"):
+                    effort = "low"
+                try:
+                    body["reasoning_effort"] = _reasoning_effort(effort) or reasoning_effort
+                except ValueError:
+                    self._send(400, {"error": {"message": "Invalid reasoning effort", "type": "invalid_request_error"}})
+                    return
+                if messages_api:
                     self._handle_anthropic(body)
                 else:
-                    self._send(404, {"error": {"message": f"Unknown path {self.path}"}})
+                    self._handle_openai(body)
 
             def _handle_openai(self, body: dict[str, Any]) -> None:
                 messages = [dict(m) for m in (body.get("messages") or []) if isinstance(m, Mapping)]
@@ -550,7 +570,7 @@ class _PolicyProxy:
                     temperature=float(raw_temp) if raw_temp is not None else proxy_self.temperature,
                     top_p=float(raw_top_p) if raw_top_p is not None else proxy_self.top_p,
                     metadata=proxy_self.metadata,
-                    reasoning_effort=reasoning_effort,
+                    reasoning_effort=body["reasoning_effort"],
                 )
                 try:
                     res = proxy_self._record_turn(messages, req.tools, req)
@@ -608,7 +628,7 @@ class _PolicyProxy:
                     temperature=float(raw_temp) if raw_temp is not None else proxy_self.temperature,
                     top_p=float(raw_top_p) if raw_top_p is not None else proxy_self.top_p,
                     metadata=proxy_self.metadata,
-                    reasoning_effort=reasoning_effort,
+                    reasoning_effort=body["reasoning_effort"],
                 )
                 try:
                     res = proxy_self._record_turn(messages, None, req)
@@ -798,8 +818,6 @@ class HarnessEnvironment(SandboxEnvironment):
         metadata: Mapping[str, str] | None = None,
     ) -> Trajectory:
         """Execute one full external-harness rollout for ``task`` against ``policy``."""
-        from .recipes import _reasoning_effort
-
         reasoning_effort = _reasoning_effort(reasoning_effort)
         rid = rollout_id or f"ro_{uuid.uuid4().hex[:16]}"
         effective_timeout = self.agent_timeout_s if timeout_s is None else float(timeout_s)

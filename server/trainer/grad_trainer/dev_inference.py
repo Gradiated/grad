@@ -222,6 +222,8 @@ class ModelStore:
         logs.log("info", "loaded artifact", artifact=ref, format=fmt, base_model=base)
         return LoadedModel(
             model.eval(), tokenizer, template_revision=template_revision,
+            thinking=manifest.get("thinking", "auto"),
+            preserve_thinking=manifest.get("preserve_thinking", False),
             reasoning_effort=manifest.get("reasoning_effort"),
         )
 
