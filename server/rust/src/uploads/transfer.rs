@@ -91,9 +91,13 @@ impl Signers {
             }) {
                 return Ok(signer.clone());
             }
-            let lookup = store.transfer_signer(signer.key.public_key().as_ref());
-            match tokio::time::timeout(Duration::from_secs(2), lookup).await {
-                Ok(Ok(registration)) => {
+            // current() bounds queueing and execution together. Cancellation
+            // while waiting for capacity must not mark the signer as failed.
+            match store
+                .transfer_signer(signer.key.public_key().as_ref())
+                .await
+            {
+                Ok(registration) => {
                     // A missing or changed row must not survive a failed rotation.
                     if registration.is_some_and(|row| {
                         let key = row.payload_key.map(Zeroizing::new);
@@ -107,7 +111,7 @@ impl Signers {
                         return Ok(signer.clone());
                     }
                 }
-                Ok(Err(_)) | Err(_) => {
+                Err(_) => {
                     // A failed lookup is not a revocation. Limit stale use to
                     // one extra check interval, and keep retrying during it.
                     let failed = Instant::now();
