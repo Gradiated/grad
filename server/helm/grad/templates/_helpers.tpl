@@ -118,6 +118,9 @@ capabilities:
 
 {{/* Fails the render on values that cannot work (values.schema.json checks keys and types). */}}
 {{- define "grad.validate" -}}
+{{- if and .Values.migrations.activeDeadlineSeconds (not .Values.migrations.enabled) -}}
+{{- fail "migrations.activeDeadlineSeconds requires migrations.enabled=true" -}}
+{{- end -}}
 {{- if and .Values.migrations.databaseSecretName (not .Values.migrations.enabled) -}}
 {{- fail "migrations.databaseSecretName requires migrations.enabled=true. With the hook disabled the API migrates at boot using its own database URL." -}}
 {{- end -}}

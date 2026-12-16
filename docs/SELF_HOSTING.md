@@ -358,8 +358,16 @@ steps before the first install and before each upgrade:
 With Argo CD, ensure the migration Secret and its `database-url` key exist
 before PreSync. An ExternalSecret first applied in the following Sync
 phase arrives too late. A missing Secret or key can leave the hook Pod in
-`CreateContainerConfigError`. The chart sets no Job deadline, so PreSync
-can block indefinitely without an external timeout.
+`CreateContainerConfigError`. The Job has no deadline by default.
+
+With `migrations.enabled=true`, set `migrations.activeDeadlineSeconds` to a
+positive integer to bound the entire Job, including startup, database
+locks and retries. This works with either database Secret. Rehearse the
+longest upgrade on a disposable database before choosing a limit. Leave
+time for Pod termination and failure reporting before the Helm or Argo CD
+timeout. An expired deadline can interrupt a running migration. On
+`DeadlineExceeded`, check the Secret mapping, database state and migration
+history before retrying. A deadline does not roll back applied changes.
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
 

@@ -173,6 +173,9 @@ migrations:
   # Optional existing Secret in this namespace with a database-url key for
   # the migration hook only. Empty uses the API Secret as before.
   databaseSecretName: ""
+  # Optional positive Job deadline in seconds, including startup and retries.
+  # Omit for no deadline. Allow enough time for the longest migration.
+  # activeDeadlineSeconds: 900
   backoffLimit: 3
   resources:
     requests:

@@ -64,6 +64,25 @@ rm -rf "$TLS"
 kubectl -n "$NS" apply -f "$ROOT/tests/helm/fixtures.yaml"
 kubectl -n "$NS" rollout status deploy/postgres deploy/seaweedfs deploy/valkey --timeout 180s
 
+step "migration deadline with a missing Secret or key"
+kubectl -n "$NS" create secret generic missing-key
+for fixture in missing-secret missing-key; do
+  helm template "$fixture" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" \
+    --set "migrations.databaseSecretName=$fixture,migrations.activeDeadlineSeconds=45" \
+    --show-only templates/migrations-job.yaml | kubectl -n "$NS" create -f -
+done
+for fixture in missing-secret missing-key; do
+  job="$fixture-grad-migrate"
+  kubectl -n "$NS" wait --for=create pod -l "job-name=$job" --timeout=15s
+  kubectl -n "$NS" wait --for=jsonpath='{.status.containerStatuses[0].state.waiting.reason}'=CreateContainerConfigError \
+    pod -l "job-name=$job" --timeout=20s
+done
+for fixture in missing-secret missing-key; do
+  job="$fixture-grad-migrate"
+  kubectl -n "$NS" wait --for=condition=Failed "job/$job" --timeout=120s
+  test "$(kubectl -n "$NS" get "job/$job" -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}')" = DeadlineExceeded
+done
+
 step "helm install"
 helm install "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --wait --timeout 6m
 SECRET="$RELEASE-grad"
@@ -136,7 +155,7 @@ TRAFFIC=(kubectl -n "$NS" exec -i deploy/"$RELEASE-grad-worker-import" -c grad-t
 TRAFFIC_PID=$!
 sleep 5
 helm upgrade "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" \
-  --set api.env.MAX_ATTEMPTS=5 --wait --timeout 6m
+  --set api.env.MAX_ATTEMPTS=5,migrations.activeDeadlineSeconds=300 --wait --timeout 6m
 sleep 15  # the last old pod drains (5 s) and closes after --wait returns
 "${TRAFFIC[@]}" touch /tmp/traffic-stop
 wait "$TRAFFIC_PID" || { echo "FAIL: requests failed during the rolling upgrade: $(cat "${TMPDIR:-/tmp}/grad-traffic.out")" >&2; exit 1; }
