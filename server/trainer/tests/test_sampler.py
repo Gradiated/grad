@@ -74,9 +74,13 @@ while True:
     if cmd == "abort":
         continue
     if cmd == "init":
-        if mode == "fail_init":
+        warm = msg["gpu_memory_utilization"] < 0.9
+        if mode == "fail_init" or (mode == "warm_oom" and warm):
             send_msg(sock, {"ok": False, "error": "injected init failure"})
             break
+        if mode == "warm_short" and warm:
+            send_msg(sock, {"ok": True, "max_model_len": 2})
+            continue
         send_msg(sock, {"ok": True})
     elif cmd == "sample":
         req_seq = msg.get("req_seq", 0)
@@ -1915,6 +1919,55 @@ class SampleOnlyLazyTorchTests(TorchCase):
                 eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
                 self.assertIs(eng._sampler._proc, worker)
                 self.assertIs(eng.model, resident)
+                eng.close()
+
+    def test_strict_replan_retries_original_worker_on_oom_or_lost_context(self) -> None:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import SampleItem, _GiB
+
+        resolved = resolve_model(QWEN_ID)
+        real_load = tc.load_causal_lm
+
+        def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        for failure in ("warm_oom", "warm_short"):
+            root = self.tmpdir()
+            log = root / "worker.jsonl"
+            env = {"GRAD_SAMPLER": "vllm", "FAKE_VLLM_MODE": failure, "FAKE_VLLM_LOG": str(log)}
+            with self.subTest(failure=failure), mock.patch.dict(os.environ, env), mock.patch(
+                "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
+            ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+                "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+            ), mock.patch.object(tc, "load_causal_lm", new=load_cpu):
+                eng = LoraEngine.load(
+                    QWEN_ID, ADAPTER, device=torch.device("cuda", 0), seed=3, resolved=resolved, sample_only=True
+                )
+                self.addCleanup(eng.close)
+                eng._sampler._worker_script = _write_fake_worker(root)
+                limit = eng.sample_max_len()
+                prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+                eng.ensure_torch_model()
+                self.assertIsNotNone(eng.model)
+                self.assertEqual(eng.sample_max_len(), limit)
+                eng.device = torch.device("cpu")
+                items = [
+                    SampleItem(prompt, 1, 0, 1.0, 1.0, [], [], 1, prompt_logprobs=True),
+                    SampleItem(prompt, 1, 2, 1.0, 1.0, [], [], 2),
+                ]
+                scores, generated = eng.sample_many(items)
+                self.assertEqual(len(scores[0]["prompt_logprobs"]), len(prompt))
+                self.assertTrue(generated[0]["tokens"])
+                self.assertIsNone(eng.model)
+                self.assertEqual(eng.sample_max_len(), limit)
+                self.assertTrue(eng._sampler._vllm_only)
+                cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
+                self.assertEqual([m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"], [0.9, 0.75, 0.9])
+                self.assertEqual(sum(m["cmd"] == "sample" for m in cmds), 1)
                 eng.close()
 
     def test_strict_worker_restarts_after_scoring_without_rewinding_rng(self) -> None:

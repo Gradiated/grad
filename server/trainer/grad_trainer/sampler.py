@@ -958,12 +958,9 @@ class VLLMSampler:
         shm_dir: Path = Path("/dev/shm"),
     ) -> None:
         self.engine = engine
-        self.python_bin = python_bin
-        self.memory_mode = memory_mode
-        self.gpu_memory_utilization = gpu_memory_utilization
-        self.total_vram = total_vram
-        self._base_bytes = base_bytes
-        self._kv_per_tok = kv_per_tok
+        self._use_plan(_VLLMPlan(python_bin, memory_mode, gpu_memory_utilization, total_vram, base_bytes, kv_per_tok))
+        self._solo_plan: tuple[_VLLMPlan, int] | None = None
+        self._warm_failed = False
         self._max_model_len: int | None = None
         self._known_max_model_len: int | None = None
         self._init_error: Exception | None = None
@@ -990,6 +987,15 @@ class VLLMSampler:
         self._initial_lora: tuple[int, int, Path] | None = None  # (initial_version, lora_id, path)
         self._static_adapter_lora: tuple[int, Path] | None = None  # (lora_id, initial_adapter_dir) when model is None
         self._finalizer: weakref.finalize | None = None
+
+    def _use_plan(self, plan: _VLLMPlan) -> None:
+        self._plan = plan
+        self.python_bin = plan.python_bin
+        self.memory_mode = plan.memory_mode
+        self.gpu_memory_utilization = plan.gpu_memory_utilization
+        self.total_vram = plan.total_vram
+        self._base_bytes = plan.base_bytes
+        self._kv_per_tok = plan.kv_per_tok
 
     @property
     def max_model_len(self) -> int:
@@ -1385,9 +1391,29 @@ class VLLMSampler:
             return True
         if self.strict and self._init_error is not None and time.monotonic() < self._init_error_until:
             raise RecipeConfigError(f"vLLM sampler initialization failed: {self._init_error}") from self._init_error
+        if (self._vllm_only or self._solo_plan is not None) and self.engine._sampler is not self:
+            raise RuntimeError("Cannot restart a replaced vLLM sampler.")
+        if self._solo_plan is not None:
+            # The memory estimate alone cannot guarantee that the smaller KV cache
+            # supports the context already advertised to this session. Try it before
+            # any generation RPC, while the original plan can still serve this batch.
+            plan, limit = self._solo_plan
+            profiled = self._known_max_model_len
+            try:
+                self._start_worker()
+                if self.max_model_len >= limit:
+                    return True
+                reason = f"profiled context {self.max_model_len} below {limit}"
+            except Exception as exc:
+                reason = str(exc)
+            self._cleanup_worker(graceful=True)
+            logs.log("warn", f"Cannot keep PyTorch beside vLLM ({reason}). Restarting vLLM alone.", sampler="vllm")
+            self._use_plan(plan)
+            self._solo_plan = None
+            self._known_max_model_len = profiled
+            self._vllm_only = True
+            self._warm_failed = True
         if self._vllm_only:
-            if self.engine._sampler is not self:
-                raise RuntimeError("Cannot restart a replaced vLLM sampler.")
             self.engine.release_torch_model()
             self.engine.sample_batch_tokens = self._vllm_batch_tokens
         try:
@@ -1937,11 +1963,17 @@ def make_sampler(engine: LoraEngine, *, strict_fallback: Sampler | None = None) 
         raise RecipeConfigError(f"GRAD_SAMPLER must be 'auto', 'vllm', or 'hf', not {mode!r}.")
     if mode == "hf":
         return HFSampler(engine)
+    solo = strict_fallback if (
+        mode == "vllm" and isinstance(strict_fallback, VLLMSampler)
+        and strict_fallback.strict and strict_fallback._vllm_only
+    ) else None
+    if solo is not None and solo._warm_failed:
+        return solo
     plan, reason = _plan_vllm(engine)
     if plan is None:
         if mode == "vllm":
-            if isinstance(strict_fallback, VLLMSampler) and strict_fallback.strict and strict_fallback._vllm_only:
-                return strict_fallback
+            if solo is not None:
+                return solo
             raise RecipeConfigError(f"GRAD_SAMPLER=vllm requested, but vLLM sampler is unavailable: {reason}.")
         if engine.device.type == "cuda":
             logs.log(
@@ -1951,7 +1983,7 @@ def make_sampler(engine: LoraEngine, *, strict_fallback: Sampler | None = None) 
                 reason=reason,
             )
         return HFSampler(engine)
-    return VLLMSampler(
+    sampler = VLLMSampler(
         engine,
         python_bin=plan.python_bin,
         memory_mode=plan.memory_mode,
@@ -1961,3 +1993,8 @@ def make_sampler(engine: LoraEngine, *, strict_fallback: Sampler | None = None) 
         kv_per_tok=plan.kv_per_tok,
         strict=(mode == "vllm"),
     )
+    if solo is not None:
+        sampler._solo_plan = (solo._plan, solo.max_model_len)
+        sampler._known_max_model_len = solo._known_max_model_len
+        sampler._worker_script = solo._worker_script
+    return sampler
