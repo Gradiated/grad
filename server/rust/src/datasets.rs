@@ -26,6 +26,7 @@ pub(crate) fn start_recovery(store: Store) -> tokio_util::task::AbortOnDropHandl
             if let Err(e) = store.recover_pending_datasets().await {
                 eprintln!("Could not finish pending dataset folds ({e}). Retrying in 30 seconds.");
             }
+            crate::evals::recover_scores(&store).await;
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     }))
@@ -146,7 +147,7 @@ pub(super) async fn records(
     }
     let dataset = state
         .store
-        .dataset_records(ws, &name, q.version)
+        .preview_records(ws, &name, q.version)
         .await?
         .ok_or_else(|| missing(&name))?;
     let mut records = dataset.records;
@@ -179,6 +180,19 @@ pub(super) struct Push {
     metadata: Map<String, Value>,
 }
 
+fn push_response(dataset: Value, replayed: bool) -> (StatusCode, HeaderMap, Json<Value>) {
+    let status = if dataset["version"] != dataset["ready_version"] {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    (
+        status,
+        replay_headers(replayed),
+        crate::console::Resource::Dataset.json(dataset),
+    )
+}
+
 pub(super) async fn push(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
@@ -186,7 +200,7 @@ pub(super) async fn push(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
     raw: axum::body::Bytes,
-) -> Result<(HeaderMap, Json<Value>)> {
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("datasets:write")?;
     check_slug(&name)?;
     let key = idempotency(&headers)?;
@@ -204,10 +218,7 @@ pub(super) async fn push(
     });
     if let Some((key, digest)) = key.zip(digest.as_deref()) {
         if let Some(dataset) = state.store.replay_push(ws, &name, key, digest).await? {
-            return Ok((
-                replay_headers(true),
-                crate::console::Resource::Dataset.json(dataset),
-            ));
+            return Ok(push_response(dataset, true));
         }
     }
     let Json(body) = Json::<Push>::from_bytes(&raw)
@@ -234,10 +245,7 @@ pub(super) async fn push(
             (key, digest.as_deref()),
         )
         .await?;
-    Ok((
-        replay_headers(replayed),
-        crate::console::Resource::Dataset.json(dataset),
-    ))
+    Ok(push_response(dataset, replayed))
 }
 
 async fn validate(mut records: Vec<Value>) -> Result<Vec<Value>> {
@@ -349,7 +357,7 @@ pub(super) async fn import(
         serde_json::to_vec(&(ws, &target["id"], sha)).unwrap(),
     ));
     let id = format!("imp_{}", &digest[..24]);
-    if let Some(existing) = state.store.import(ws, &id).await? {
+    if let Some(existing) = state.store.import_record(ws, &id, false).await? {
         return Ok((StatusCode::ACCEPTED, Json(existing)));
     }
     let scores: BTreeSet<_> = records
@@ -374,7 +382,12 @@ pub(super) async fn import(
         "dataset_version":dataset["version"],"error":null,"created_at":now,"updated_at":now,
     });
     state.store.save_import(ws, &job).await?;
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    let public = state
+        .store
+        .import_record(ws, &id, false)
+        .await?
+        .ok_or_else(Problem::internal)?;
+    Ok((StatusCode::ACCEPTED, Json(public)))
 }
 
 #[derive(Deserialize)]
@@ -483,7 +496,14 @@ async fn register_part(
         return Err(Problem::invalid("Expected part metadata."));
     }
     body["worker_key"] = json!(w.key);
-    Ok(Json(s.store.import_part(&id, &body).await?))
+    Ok(Json(s.store.import_part(&id, &body).await.map_err(
+        |err| match err {
+            StoreError::InvalidRecord => {
+                Problem::invalid("Invalid dataset part metadata or Parquet file.")
+            }
+            other => Problem::from(other),
+        },
+    )?))
 }
 pub(crate) async fn claim_import(s: &AppState, req: &Value) -> Result<Option<Value>> {
     let Some(mut job) = s.store.claim_import(req).await? else {

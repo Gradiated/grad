@@ -202,8 +202,6 @@ impl Store {
         let tx = client.transaction().await?;
         guard.lock(&tx, id).await?;
         if let Some(report) = report {
-            tx.execute("UPDATE grad_eval_outputs o SET score=s.score FROM jsonb_to_recordset($2) AS s(id text,score float8)
-                WHERE o.eval_id=$1 AND o.id=s.id",&[&id,&report["scores"]]).await?;
             let mut scored_version = None;
             if let Some(patches) = report["patches"].as_array().filter(|v| !v.is_empty()) {
                 let row=tx.query_one("SELECT workspace_id,dataset_id FROM grad_evals JOIN grad_jobs USING(id) WHERE id=$1",&[&id]).await?;
@@ -212,6 +210,8 @@ impl Store {
                     .await?;
                 scored_version = dataset["version"].as_i64().map(|n| n as i32);
             }
+            tx.execute("UPDATE grad_eval_outputs o SET score=s.score FROM jsonb_to_recordset($2) AS s(id text,score float8)
+                WHERE o.eval_id=$1 AND o.id=s.id",&[&id,&report["scores"]]).await?;
             tx.execute("UPDATE grad_evals SET summary=$2,gate=NULLIF($3,'null'::jsonb),
                 total_cost_usd=$4,scored_dataset_version=CASE WHEN mode='score' THEN COALESCE($5,dataset_version) END WHERE id=$1",
                 &[&id,&report["summary"],&report["gate"],&report["total_cost_usd"].as_f64().unwrap_or(0.),&scored_version]).await?;

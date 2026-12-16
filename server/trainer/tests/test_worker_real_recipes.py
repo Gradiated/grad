@@ -11,7 +11,7 @@ import json
 import unittest
 import urllib.parse
 
-from fixtures.live_server import LiveServer, http, http_json
+from fixtures.live_server import LiveServer, http, http_json, wait_for_import
 from fixtures.tiny_models import QWEN_ID, ensure_tiny_models, torch_available
 
 from grad_trainer.bundles import extract_bundle
@@ -54,7 +54,7 @@ class RealRecipeEndToEndTest(unittest.TestCase):
             {"source": {"kind": "upload", "upload_id": ticket["upload_id"]}},
         )
         self.assertIsNotNone(self.worker.run_once(), "worker found no import job")
-        return http_json(self.url(f"/v1/imports/{job['id']}"))
+        return wait_for_import(self.url(f"/v1/imports/{job['id']}"))
 
     def test_import_then_sft_produces_a_peft_loadable_artifact(self) -> None:
         try:
@@ -83,6 +83,8 @@ class RealRecipeEndToEndTest(unittest.TestCase):
         self.assertEqual(imported["dropped_count"], 1)
         self.assertEqual(len(imported["drop_reasons"]), 1)
         self.assertIn("invalid JSON", imported["drop_reasons"][0])
+
+        self.assertEqual(imported["dataset_version"], 1)
 
         run = http_json(
             self.url("/v1/runs"),

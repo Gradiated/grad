@@ -49,6 +49,20 @@ pub(crate) const SETTINGS: FoldSettings = FoldSettings {
     max_chunk_rows: 128_000_000,
 };
 
+/// A version is indivisible. Reject oversized imports before advancing the head.
+/// The default byte budget is the documented 128M-row scratch estimate.
+pub(crate) fn import_fits(parts: usize, rows: i64, bytes: i64) -> bool {
+    parts <= SETTINGS.max_parts && rows <= SETTINGS.max_chunk_rows && bytes <= input_budget()
+}
+
+fn input_budget() -> i64 {
+    std::env::var("GRAD_DATASET_FOLD_MAX_INPUT_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(57_600_000_000)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct FoldFile {
     bucket: i32,
@@ -129,6 +143,9 @@ fn fold_plan(input: &FoldInput, s: &FoldSettings) -> (&'static str, i32) {
         .as_ref()
         .map_or(0, |b| b.bucket_bits)
         .max(split_bits(base_rows + delta_rows));
+    if input.version == input.ready_version && input.delta.is_some() && input.parts.is_empty() {
+        return ("major", bits);
+    }
     match &input.base {
         None if delta_rows > s.base_min_rows => ("major", bits),
         None => ("minor", 0),
@@ -165,20 +182,32 @@ async fn chunk(
     tx: &Transaction<'_>,
     input: &mut FoldInput,
     from: (i32, i32, i64),
+    published: i32,
     max_rows: i64,
     max_parts: usize,
 ) -> Result<()> {
     const WINDOW: &str = "dataset_id=$1 AND version<=$2 AND key IS NOT NULL
         AND (version,coalesce(batch,2147483647),id)>=($3::int4,$4::int4,$5::int8)";
+    let remaining = input_budget().saturating_sub(
+        input
+            .delta
+            .iter()
+            .flat_map(|d| &d.files)
+            .map(|f| f.bytes)
+            .sum::<i64>(),
+    );
     let row = tx
         .query_one(
             &format!(
-                "WITH v AS (SELECT version,sum(coalesce(rows,0)) AS r,count(*) AS n FROM grad_dataset_parts
-                   WHERE {WINDOW} GROUP BY version),
-                 c AS (SELECT version,sum(r) OVER w<=$6::int8 AND sum(n) OVER w<=$7::int8 AS fits FROM v
+                "WITH v AS (SELECT version,sum(coalesce(rows,0)) AS r,count(*) AS n,sum(coalesce(bytes,0)) AS b,
+                   bool_or((job_id IS NOT NULL OR push_sha256 IS NOT NULL) AND version>$8::int4) AS publish
+                   FROM grad_dataset_parts WHERE {WINDOW} GROUP BY version),
+                 c AS (SELECT version,publish,sum(r) OVER w<=$6::int8 AND sum(n) OVER w<=$7::int8 AND sum(b) OVER w<=$9::int8 AS fits FROM v
                    WINDOW w AS (ORDER BY version))
-                 SELECT CASE WHEN coalesce(bool_and(fits),true) THEN $2::int4
-                   ELSE coalesce(max(version) FILTER (WHERE fits),min(version)) END FROM c"
+                 -- Publish each pending import or append separately so it gets a readable version.
+                 SELECT least(min(version) FILTER (WHERE publish),
+                   CASE WHEN coalesce(bool_and(fits),true) THEN $2::int4
+                   ELSE coalesce(max(version) FILTER (WHERE fits),min(version)) END) FROM c"
             ),
             &[
                 &input.dataset_id,
@@ -188,6 +217,8 @@ async fn chunk(
                 &from.2,
                 &max_rows,
                 &(max_parts as i64),
+                &published,
+                &remaining,
             ],
         )
         .await?;
@@ -219,6 +250,14 @@ async fn chunk(
             })
         })
         .collect::<Result<_>>()?;
+    // A previous fold can expand a small input into a wider delta after
+    // admission. Compact it alone and resume the pending version afterwards.
+    // An already committed version (or expanded delta) must be able to
+    // progress by itself even after an operator lowers the admission limit.
+    if input.delta.is_some() && input.parts.iter().map(|p| p.bytes).sum::<i64>() > remaining {
+        input.parts.clear();
+        input.version = input.ready_version;
+    }
     Ok(())
 }
 
@@ -301,18 +340,25 @@ async fn load_fold(tx: &Transaction<'_>, id: Option<String>) -> Result<Option<Fo
 
 /// A pending version below a ready one is covered by it (an inline merge read
 /// its parts too), so it never folds: supersede it.
-async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Result<()> {
+pub(super) async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Result<()> {
     // The published ready version counts too: its row is ready, whatever it said.
+    // Persist terminal failures with the version change. Both upload dedupe
+    // and the public endpoint must agree that a fresh attempt is possible.
     tx.execute(
-        "UPDATE grad_dataset_versions v SET
-           state=CASE WHEN v.version=d.ready_version THEN 'ready' ELSE 'superseded' END,
-           ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
-         FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
-           AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
-             WHERE dataset_id=$1 AND state='ready'))",
+        "WITH changed AS (
+           UPDATE grad_dataset_versions v SET
+             state=CASE WHEN v.version=d.ready_version THEN 'ready' ELSE 'superseded' END,
+             ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
+           FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
+             AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
+               WHERE dataset_id=$1 AND state='ready')) RETURNING v.version,v.state)
+         UPDATE grad_jobs j SET status='failed',updated_at=now(),
+            last_error='Import version superseded before publication. Check the latest dataset version.'
+         FROM changed c JOIN grad_dataset_parts p ON p.dataset_id=$1 AND p.version=c.version
+         WHERE c.state='superseded' AND j.id=p.job_id AND j.kind='import' AND j.status='completed'
+           AND j.payload->>'dataset_id'=$1 AND j.payload->>'dataset_version'=c.version::text",
         &[&dataset],
-    )
-    .await?;
+    ).await?;
     Ok(())
 }
 
@@ -412,7 +458,7 @@ impl Store {
                    SELECT (payload#>>'{result,version}')::int,payload#>>'{result,base_fold}',payload#>>'{result,delta_fold}'
                    FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
                      AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL) c
-                 ORDER BY version DESC LIMIT 1",
+                 ORDER BY version DESC,delta_fold NULLS FIRST LIMIT 1",
                 &[&dataset],
             )
             .await?;
@@ -475,7 +521,7 @@ impl Store {
             mode: String::new(),
             bucket_bits: 0,
         };
-        chunk(tx, &mut input, from, max_rows, SETTINGS.max_parts).await?;
+        chunk(tx, &mut input, from, ready, max_rows, SETTINGS.max_parts).await?;
         Ok(Window::Input(Box::new(input)))
     }
 
@@ -677,6 +723,16 @@ impl Store {
                      AND (j.status='queued' OR (j.status='running' AND j.lease_expires_at<=now()
                        AND j.attempt<j.max_attempts))
                      AND (j.payload->>'retry_at' IS NULL OR (j.payload->>'retry_at')::timestamptz<=now())
+                     AND (j.kind<>'import' OR j.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
+                         OR NOT EXISTS (
+                         SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id'
+                         AND (greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
+                             WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
+                             > now()-(CASE WHEN j.payload ? 'continuation' THEN interval '24 hours' ELSE interval '15 minutes' END) OR EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
+                     AND f.payload->>'dataset_id'=d.id AND ((f.status='queued' AND f.created_at>now()-interval '15 minutes')
+                     OR (f.status='running' AND f.lease_expires_at>now()))))
+                         AND d.version>greatest(d.ready_version,
+                             coalesce((SELECT max(v.version) FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0))))
                      -- Only workspaces with room, as candidate.sql decides.
                      AND (SELECT count(*) FROM grad_jobs a WHERE a.kind=j.kind AND a.workspace_id=j.workspace_id
                        AND a.status='running' AND a.lease_expires_at>now())<$1::int),
@@ -1121,7 +1177,12 @@ async fn commit_fold(
         )
         .await?
         .try_get(0)?;
-    if !target.try_get::<_, bool>(1)? || caught_up {
+    let compacting = input.version == input.ready_version
+        && input.parts.is_empty()
+        && input.delta.is_some()
+        && kind == "base"
+        && input.version <= published;
+    if !compacting && (!target.try_get::<_, bool>(1)? || caught_up) {
         return Ok(false);
     }
     let pending = target.try_get::<_, bool>(0)? && input.version > published;
@@ -1215,17 +1276,14 @@ async fn commit_fold(
         &[&input.dataset_id, &input.version, &records, &base, &delta],
     )
     .await?;
-    tx.execute(
-        "UPDATE grad_dataset_versions SET state='superseded' WHERE dataset_id=$1 AND version<$2 AND state='pending'",
-        &[&input.dataset_id, &input.version],
-    )
-    .await?;
+    crate::imports::publish_benchmark(tx, &input.dataset_id, published, input.version).await?;
     tx.execute(
         "UPDATE grad_datasets SET ready_version=greatest(ready_version,$2),
-           record_count=CASE WHEN version=$2 THEN $3 ELSE record_count END WHERE id=$1",
+           record_count=$3 WHERE id=$1",
         &[&input.dataset_id, &input.version, &records],
     )
     .await?;
+    supersede_covered(tx, &input.dataset_id).await?;
     Ok(true)
 }
 

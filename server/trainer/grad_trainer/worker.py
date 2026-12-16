@@ -54,7 +54,7 @@ from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailable
 from .gpu import ALLOC_CONF, release_gpu_memory
 from .loggers import Loggers
 from .recipes import V0_RECIPES, RecipeRunner, get_recipe_runner
-from .parts import Part, PartWriter
+from .parts import Part, PartWriter, validate_part
 from .records import MergedDataset
 from .sources import redact
 from .runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks
@@ -282,6 +282,7 @@ class ProtocolClient:
         *,
         data: bytes | BinaryIO | None = None,
         headers: dict[str, str] | None = None,
+        timeout_s: float | None = None,
     ) -> Any:
         full = self.resolve(url)
         same_origin = self._same_origin(full)
@@ -303,7 +304,7 @@ class ProtocolClient:
                 destination = full.replace("http://seaweedfs:8333/", f"http://127.0.0.1:{int(port)}/", 1)
             req = urllib.request.Request(destination, data=data, headers=hdrs, method=method)
             try:
-                return self._opener.open(req, timeout=self.timeout_s)
+                return self._opener.open(req, timeout=timeout_s or self.timeout_s)
             except urllib.error.HTTPError as exc:
                 body = exc.read() if same_origin else b""
                 # A token file rotated between the read and the request: one retry
@@ -319,7 +320,7 @@ class ProtocolClient:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def post_json(
-        self, path: str, payload: dict[str, Any], *, attempts: int = 1
+        self, path: str, payload: dict[str, Any], *, attempts: int = 1, timeout_s: float | None = None
     ) -> dict[str, Any]:
         """POST JSON; retries connection errors (also a response cut off after the
         server committed), 429 and 5xx up to ``attempts`` times."""
@@ -331,6 +332,7 @@ class ProtocolClient:
                     "POST",
                     path,
                     data=body,
+                    timeout_s=timeout_s,
                     headers={"Content-Type": "application/json"},
                 ) as resp:
                     try:
@@ -1226,6 +1228,7 @@ class TrainerWorker:
         *,
         attempts: int = 3,
         force: bool = False,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         # Once a reclaimed attempt was handed back, only that hand-back may still post.
         if state.lease_lost or (state.handed_back and not force):
@@ -1235,6 +1238,7 @@ class TrainerWorker:
                 f"/v1/trainer-jobs/{state.job_id}/{suffix}",
                 {**self._ref(state), **payload},
                 attempts=attempts,
+                **({"timeout_s": timeout_s} if timeout_s is not None else {}),
             )
         except WorkerAuthError:
             raise
@@ -1775,6 +1779,7 @@ class TrainerWorker:
             )
 
         def upload_part(part: Part) -> None:
+            validate_part(part)
             upload_id = self._until_answered(
                 "records upload", lambda: self._upload(state, "records", part.path, part.upload_sha256, part.size)
             )
@@ -1793,6 +1798,8 @@ class TrainerWorker:
                     "min_ts": part.min_ts,
                     "max_ts": part.max_ts,
                 },
+                # Slot wait (30s), validation (60s plus size), and transport margin.
+                timeout_s=120 + part.size / 524288,
                 attempts=5,
             )
 

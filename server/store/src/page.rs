@@ -58,6 +58,7 @@ pub(crate) fn search(q: Option<&str>) -> Result<Option<&str>, StoreError> {
 pub(crate) enum Filter<'a> {
     Any,
     Status,
+    Eval,
     Import,
     Provider(Option<&'a str>),
     Name(Option<&'a str>),
@@ -71,7 +72,7 @@ impl Store {
     }
 
     pub async fn evals(&self, workspace: &str, query: &RunQuery) -> Result<Value, StoreError> {
-        self.page(workspace, query, include_str!("eval.sql"), Filter::Status)
+        self.page(workspace, query, include_str!("eval.sql"), Filter::Eval)
             .await
     }
 
@@ -100,6 +101,10 @@ impl Store {
         let mut args: Vec<&(dyn deadpool_postgres::tokio_postgres::types::ToSql + Sync)> =
             vec![&workspace, &q, &at, &id, &fetch];
         let predicate = match &filter {
+            Filter::Eval if !query.status.is_empty() => {
+                args.push(&query.status);
+                "AND publication.status = ANY($6::text[])"
+            }
             Filter::Status | Filter::Import if !query.status.is_empty() => {
                 args.push(&query.status);
                 "AND j.status = ANY($6::text[])"

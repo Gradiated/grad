@@ -161,7 +161,13 @@ impl Store {
         public["sync_request"] = json!({"disposition":disposition,"retry_after_seconds":retry});
         Ok(public)
     }
-    pub async fn source_records(&self, ws: &str, job: &str, version: u64) -> Result<Vec<Value>> {
+    pub async fn source_records(
+        &self,
+        ws: &str,
+        job: &str,
+        version: u64,
+        ids: Option<&std::collections::BTreeSet<&str>>,
+    ) -> Result<Vec<Value>> {
         let source = self.source_worker_spec(ws, job).await?;
         let dataset = text(&source, "dataset_id")?;
         if version
@@ -171,9 +177,83 @@ impl Store {
         {
             return Err(StoreError::Conflict);
         }
+        if let Some(ids) = ids {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            if let Some(plan) = self.folded_plan(ws, dataset, version).await? {
+                let bits = plan["bucket_bits"]
+                    .as_u64()
+                    .ok_or(StoreError::InvalidRecord)?;
+                let wanted = ids
+                    .iter()
+                    .map(|id| crate::segments::bucket_for_id(id, bits))
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut rows = Vec::new();
+                let mut left = 32 * 1024 * 1024;
+                for group in ["base", "deltas"] {
+                    for f in plan[group].as_array().ok_or(StoreError::InvalidRecord)? {
+                        if !f["bucket"].as_u64().is_some_and(|b| wanted.contains(&b)) {
+                            continue;
+                        }
+                        let (batch, remaining) = crate::segments::matching_records(
+                            self.objects()?,
+                            text(f, "key")?,
+                            ids,
+                            false,
+                            left,
+                        )
+                        .await?;
+                        left = remaining;
+                        rows.extend(batch);
+                    }
+                }
+                return Ok(crate::segments::merge_for_source(rows));
+            }
+        }
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        let rows = self.load_parts(&tx, ws, dataset, version as i32).await?;
+        // A ready inline append has no exact-version manifest. Filter each
+        // raw part before retaining rows, preserving sequence within the part.
+        if let Some(ids) = ids {
+            let parts = tx
+                .query(
+                    "SELECT key,format,resets FROM grad_dataset_parts
+                WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+                    &[&dataset, &(version as i32)],
+                )
+                .await?;
+            let start = parts
+                .iter()
+                .rposition(|r| r.get::<_, bool>(2))
+                .unwrap_or_default();
+            let active = &parts[start..];
+            if active.iter().all(|r| r.get::<_, &str>(1) == "parquet") {
+                tx.commit().await?;
+                drop(client);
+                let mut rows = Vec::new();
+                let mut left = 32 * 1024 * 1024;
+                for part in active {
+                    if let Some(key) = part.try_get::<_, Option<&str>>(0)? {
+                        let (batch, remaining) = crate::segments::matching_records(
+                            self.objects()?,
+                            key,
+                            ids,
+                            true,
+                            left,
+                        )
+                        .await?;
+                        rows.extend(batch);
+                        left = remaining;
+                    }
+                }
+                return Ok(crate::segments::merge_for_source(rows));
+            }
+        }
+        Self::check_read_size(&tx, dataset, version as i32).await?;
+        let rows = self
+            .read_parts_for_version(&tx, ws, dataset, version as i32, Some(32 * 1024 * 1024))
+            .await?;
         tx.commit().await?;
         Ok(crate::segments::merge_for_source(rows))
     }
@@ -229,9 +309,15 @@ pub(crate) async fn finish_sync(
              next_sync_at=CASE WHEN consecutive_failures>0 THEN $4::text::timestamptz ELSE next_sync_at END,
              consecutive_failures=0,updated_at=now() WHERE id=$1",&[&id,&watermark,&traces,&schedule]).await?;
         if summary["sync"]["has_more"] == true && summary["sync"]["capped_rows"] == 0 {
-            enqueue(tx, ws, id, source.clone(), max_attempts).await?;
+            let next = enqueue(tx, ws, id, source.clone(), max_attempts).await?;
+            tx.execute("UPDATE grad_jobs SET payload=payload||'{\"continuation\":true}'::jsonb WHERE id=$1",&[&next]).await?;
             return Ok(());
         }
+    } else if req["error_code"] == "dataset_input" && row.try_get::<_, bool>(0)? {
+        tx.execute("UPDATE grad_sources SET last_error=$2,last_error_at=now(),updated_at=now() WHERE id=$1",
+            &[&id,&req["error"].as_str()]).await?;
+        // A requested full sync may replace the legacy input. Fall through
+        // to the normal pending_full enqueue without penalizing the source.
     } else if req["status"] == "abandoned" && req["error_code"] == "source_dataset_busy" {
         // Exhausting retries due to competing writes must not pause a healthy source.
         tx.execute(
@@ -240,7 +326,8 @@ pub(crate) async fn finish_sync(
             &[&id, &(source["full"] == true)],
         )
         .await?;
-        return Ok(());
+        // Preserve a full sync explicitly requested during this attempt.
+        // The common tail enqueues it once, without retrying this attempt.
     } else {
         let failures = row.try_get::<_, i32>(2)? + 1;
         let paused = failures >= 10;

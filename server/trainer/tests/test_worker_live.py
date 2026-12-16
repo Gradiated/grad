@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from fixtures.live_server import LiveServer, http as _http
+from fixtures.live_server import LiveServer, http as _http, wait_for_import
 from fixtures.stub_runners import StubRunner
 
 from grad_trainer.worker import FileToken, TrainerWorker, WorkerAuthError
@@ -178,8 +178,9 @@ class LiveWorkerTest(unittest.TestCase):
             )
             self.assertIsNotNone(worker.run_once())
 
-            _, body, _ = _http(f"{base}/v1/imports/{import_id}")
-            self.assertEqual(json.loads(body)["status"], "completed")
+            imported = wait_for_import(f"{base}/v1/imports/{import_id}")
+            self.assertEqual(imported["status"], "completed", imported)
+            self.assertEqual(imported["dataset_version"], 1)
 
             _, pushed_body, _ = _http(f"{base}/v1/datasets/pushed/records")
             _, imported_body, _ = _http(f"{base}/v1/datasets/imported/records")

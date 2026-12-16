@@ -32,20 +32,89 @@ pub async fn decode(bytes: Vec<u8>) -> Result<Vec<Value>> {
 /// Folded files are already in the worker's traversal order. Only raw
 /// ingest segments need reordering by their original arrival sequence.
 pub async fn decode_fold_segment(bytes: Vec<u8>) -> Result<Vec<Value>> {
-    tokio::task::spawn_blocking(move || decode_rows(bytes, false))
+    tokio::task::spawn_blocking(move || decode_rows(bytes, false, &mut None))
         .await
         .map_err(bad)?
 }
 
 pub fn parquet_rows(bytes: Vec<u8>) -> Result<Vec<Value>> {
-    decode_rows(bytes, true)
+    decode_rows(bytes, true, &mut None)
 }
 
-fn decode_rows(bytes: Vec<u8>, arrival_order: bool) -> Result<Vec<Value>> {
+pub(crate) async fn preview_rows(bytes: Vec<u8>, remaining: usize) -> Result<(Vec<Value>, usize)> {
+    tokio::task::spawn_blocking(move || {
+        let mut budget = Some(remaining);
+        let rows = decode_rows(bytes, true, &mut budget)?;
+        Ok((rows, budget.unwrap_or_default()))
+    })
+    .await
+    .map_err(bad)?
+}
+
+fn decode_rows(
+    bytes: Vec<u8>,
+    arrival_order: bool,
+    budget: &mut Option<usize>,
+) -> Result<Vec<Value>> {
     let file = SerializedFileReader::new(bytes::Bytes::from(bytes)).map_err(bad)?;
+    decode_file(&file, arrival_order, budget, None)
+}
+
+pub(crate) fn bucket_for_id(id: &str, bits: u64) -> u64 {
+    if bits == 0 {
+        return 0;
+    }
+    let hash = Md5::digest(id.as_bytes());
+    u64::from_be_bytes(hash[..8].try_into().expect("MD5 prefix")) >> (64 - bits)
+}
+
+pub(crate) async fn matching_records(
+    objects: &crate::Objects,
+    key: &str,
+    ids: &std::collections::BTreeSet<&str>,
+    arrival_order: bool,
+    remaining: usize,
+) -> Result<(Vec<Value>, usize)> {
+    use futures_util::TryStreamExt;
+    use tokio::io::AsyncWriteExt;
+    let stream = objects.stream(key).await?;
+    tokio::pin!(stream);
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+    while let Some(chunk) = stream.try_next().await.map_err(|_| StoreError::Storage)? {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    let file = file.into_std().await;
+    let wanted = ids.iter().map(|id| id.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let file = SerializedFileReader::new(file).map_err(bad)?;
+        let mut budget = Some(remaining);
+        let rows = decode_file(&file, arrival_order, &mut budget, Some(&wanted))?;
+        Ok((rows, budget.unwrap_or_default()))
+    })
+    .await
+    .map_err(bad)?
+}
+
+fn decode_file(
+    file: &dyn FileReader,
+    arrival_order: bool,
+    budget: &mut Option<usize>,
+    wanted: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<Value>> {
     let mut rows = Vec::new();
     for row in file.get_row_iter(None).map_err(bad)? {
         let row = row.map_err(bad)?.to_json_value();
+        if wanted.is_some_and(|ids| !row["id"].as_str().is_some_and(|id| ids.contains(id))) {
+            continue;
+        }
+        // Dictionary-encoded payloads can expand far beyond the file size.
+        // Charge every occurrence before retaining its parsed JSON tree.
+        if let Some(left) = budget {
+            *left = left
+                .checked_sub(serde_json::to_vec(&row).map_err(bad)?.len())
+                .ok_or(StoreError::PreviewTooLarge)?;
+        }
         if row.get("id_hash").is_none() || row.get("payload").is_none() {
             rows.push((rows.len() as i64, row));
             continue;
@@ -231,7 +300,7 @@ pub(crate) fn merge_for_source(rows: Vec<Value>) -> Vec<Value> {
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
+pub(crate) fn columns(records: &[Value], export: bool) -> Result<RecordBatch> {
     let mut ids = StringBuilder::new();
     let mut hashes = Vec::new();
     let mut ts = Vec::new();

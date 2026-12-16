@@ -6807,8 +6807,7 @@ components:
         - sha256
         - count
         - records
-      description: "A dataset part the worker uploaded with a presigned PUT: grad-server checks the object and stages it,
-        without reading the records."
+      description: "A dataset part the worker uploaded with a presigned PUT: grad-server verifies the checksum and decodes Parquet in small batches before staging the part."
     PostTrainerEvalOutputsResponse:
       type: object
       properties:
@@ -12784,6 +12783,12 @@ paths:
       responses:
         "200":
           description: Updated dataset.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Dataset"
+        "202":
+          description: The push is saved. Wait for ready_version to reach version before reading the new records.
           content:
             application/json:
               schema:

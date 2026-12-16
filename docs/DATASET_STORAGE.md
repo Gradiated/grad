@@ -147,7 +147,9 @@ corruption.
 
 - `grad_dataset_parts` stays the table of ingest parts, so staging, idempotent pushes and a
   source's settled parts are unchanged. It gains `format` (`parquet`, or `jsonl` until
-  converted), `rows`, `updates`, `min_ts`, `max_ts` and `score_names`.
+  converted), `rows`, `updates`, `min_ts`, `max_ts` and `score_names`. Registration sets
+  `import_validated` after checking the checksum and decoding the part in batches. A worker
+  must restage unverified parts from an older server before publishing a new version.
 - `grad_dataset_folds` (`id`, `dataset_id`, `kind` base|delta, `version`, `bucket_bits`,
   `rows`, `records`, `bytes`) and `grad_dataset_fold_files` (`fold_id`, `bucket`, `ordinal`,
   `key`, `rows`, `records`, `bytes`, `min_ts`, `max_ts`). A base fold reuses the file rows of
@@ -194,16 +196,28 @@ plan's presigned URL (403), so the next attempt gets fresh URLs. A split dataset
 rows or more) folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit within
 the interval of its last fold leaves the fold to maintenance, so a constantly syncing large
 dataset rewrites its delta at most every two minutes, never per sync. The
-maintenance loop queues folds for any pending version a commit missed. `datasets.push`
-releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_WAIT_SECONDS`
-(30) for its fold, polling one indexed row. Push-then-read therefore behaves as before for
-small batches, and a large batch returns its version as pending. A push whose fold is deferred
-(throttled or backing off) returns at once, and a GET never queues a fold.
+maintenance loop queues folds for any pending version a commit missed.
+
+**Concurrent writes.** A push merges inline only when the ready history fits the preview
+limits. Larger histories and pending imports use a separate worker-published version. At 32 outstanding versions new
+pushes receive a retryable `dataset_busy` response. A score writeback releases its evaluator
+lease immediately and reports completion once the scored version is readable.
+
+**Compatibility and previews.** Before claiming an incremental import into a legacy dataset,
+the server converts one JSONL part per poll, up to 32 MiB compressed and uncompressed per
+part. Larger parts require a replacement import. Record previews, filters, rendering and
+exports still merge raw parts. These APIs return `dataset_preview_too_large` (422) above
+100,000 input rows or 32 MiB of stored or decoded input since the last reset. Provider
+lookups on a folded version scan matching buckets one file at a time, retaining only
+requested IDs within the decoded byte limit. Queries by ID without an exact folded
+version scan active Parquet parts with the same retention limit. An empty lookup checks the version pin only.
 
 **Bounded disk.** A fold downloads the delta and the new parts (at most the delta cap), then a
 major fold takes the base one input bucket at a time: download it, write the new bucket files,
 upload each as it's written, and delete both. A worker's disk holds the delta plus one bucket's
-input and output, never the whole base.
+input and output, never the whole base. If a new delta leaves too little room for the
+next version, the worker first compacts the delta into a temporary base checkpoint.
+Existing published versions retain their original file references.
 
 **Freshness limit.** One fold runs per dataset at a time, so versions committed during a major
 fold become ready only after it, plus one minor fold. At 1B rows a major fold rewrites up to 64
@@ -258,8 +272,12 @@ parts. The cut is at whole versions, and always at least one.
   fold's worker holds its change inputs on disk, about 450 bytes a row of Parquet, so about 58 GB
   at the cap. The base streams one input bucket at a time. Past the cap, a backlog on a bigger
   base folds in 128M chunks, each rewriting the base.
-- A single version bigger than the limits still folds whole, and its worker needs the disk for
-  it.
+- A version folds whole. Before advancing the dataset head, the server rejects an import
+  above 10,000 parts, 128M rows, or `GRAD_DATASET_FOLD_MAX_INPUT_BYTES` (57.6 GB by default).
+  The limit applies per incoming version. A worker compacts an expanded delta separately
+  before taking the next version. An existing delta or previously accepted version can
+  exceed a subsequently lowered limit and still runs alone. Reserve disk for the largest
+  outstanding input, the base bucket and temporary files.
 - Past 64 buckets, a fold partitions into 64 groups, and each bucket's merge opens its group's
   files. Measured at 1,024 buckets (200k rows of 2 KB): 55 s, against 48 s with one group per
   bucket. That's per-bucket overhead, not data read: the hash filter is pushed into the scan.

@@ -157,6 +157,28 @@ impl Store {
         Ok((accepted, generated))
     }
 
+    /// Reclaim a bounded number of client submissions whose final aggregate
+    /// did not commit. The job guard still fences cancellation and other finishers.
+    pub async fn due_score_finalizations(&self) -> Result<Vec<(String, String)>> {
+        let rows = self
+            .client()
+            .await?
+            .query(
+                "WITH due AS (
+            SELECT id FROM grad_jobs WHERE kind='eval' AND status='awaiting_scores'
+              AND payload ? 'finalize_scores' AND updated_at<now()-interval '30 seconds'
+              AND coalesce((payload->>'score_retry_at')::timestamptz,updated_at)<=now()
+            ORDER BY updated_at LIMIT 4 FOR UPDATE SKIP LOCKED)
+            UPDATE grad_jobs j SET payload=j.payload||jsonb_build_object('score_retry_at',now()+interval '30 seconds') FROM due WHERE j.id=due.id
+            RETURNING j.workspace_id,j.id",
+                &[],
+            )
+            .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+            .collect()
+    }
+
     pub async fn set_eval_scores(
         &self,
         workspace: &str,
@@ -179,8 +201,12 @@ impl Store {
         let pending=tx.query_one("SELECT count(*) FROM grad_eval_outputs o JOIN grad_evals e ON o.eval_id=e.id
             WHERE e.id=$1 AND o.error IS NULL AND NOT(o.scores ?& ARRAY(SELECT jsonb_array_elements_text(e.local_scorers)))",
             &[&id]).await?.try_get(0)?;
-        tx.execute("UPDATE grad_jobs SET updated_at=now() WHERE id=$1", &[&id])
-            .await?;
+        tx.execute(
+            "UPDATE grad_jobs SET updated_at=now(),payload=CASE WHEN $2
+            THEN payload||jsonb_build_object('finalize_scores',true) ELSE payload END WHERE id=$1",
+            &[&id, &(pending == 0)],
+        )
+        .await?;
         tx.commit().await?;
         Ok((accepted, pending))
     }

@@ -133,6 +133,187 @@ impl Objects {
         }
         Path::parse(key).map_err(|_| StoreError::InvalidRecord)
     }
+    /// The upload checksum covers bytes, not whether DuckDB can read them.
+    /// Never hold a PostgreSQL connection while downloading or decoding.
+    pub(crate) async fn validate_upload(
+        &self,
+        key: &str,
+        digest: &str,
+        rows: i64,
+        size: u64,
+    ) -> Result<(), StoreError> {
+        use std::time::Duration;
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+        let permit = tokio::time::timeout(Duration::from_secs(30), SLOTS.acquire())
+            .await
+            .map_err(|_| StoreError::Unavailable)?
+            .map_err(|_| StoreError::Unavailable)?;
+        tokio::time::timeout(Duration::from_secs(60 + size / 524_288), async {
+            self.check_import_part(key, size, rows).await?;
+            self.decode_upload(key, digest, rows, permit).await
+        })
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+    }
+
+    async fn decode_upload(
+        &self,
+        key: &str,
+        digest: &str,
+        rows: i64,
+        permit: tokio::sync::SemaphorePermit<'static>,
+    ) -> Result<(), StoreError> {
+        use futures_util::TryStreamExt;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use sha2::{Digest, Sha256};
+        use tokio::io::AsyncWriteExt;
+        let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+        let mut hash = Sha256::new();
+        let stream = self.stream(key).await?;
+        tokio::pin!(stream);
+        while let Some(bytes) = stream.try_next().await.map_err(err)? {
+            hash.update(&bytes);
+            file.write_all(&bytes).await?;
+        }
+        file.flush().await?;
+        if hex::encode(hash.finalize()) != digest {
+            return Err(StoreError::InvalidRecord);
+        }
+        let file = file.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let builder = ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(|_| StoreError::InvalidRecord)?;
+            let expected = crate::segments::columns(&[], false)?.schema();
+            let schema = builder.schema();
+            for field in expected.fields() {
+                let actual = schema
+                    .field_with_name(field.name())
+                    .map_err(|_| StoreError::InvalidRecord)?;
+                if !field.data_type().equals_datatype(actual.data_type()) {
+                    return Err(StoreError::InvalidRecord);
+                }
+            }
+            let reader = builder
+                .with_batch_size(256)
+                .build()
+                .map_err(|_| StoreError::InvalidRecord)?;
+            let mut seen = 0i64;
+            for batch in reader {
+                let batch = batch.map_err(|_| StoreError::InvalidRecord)?;
+                for name in ["id", "id_hash", "seq", "kind"] {
+                    if batch
+                        .column_by_name(name)
+                        .is_none_or(|c| c.null_count() != 0)
+                    {
+                        return Err(StoreError::InvalidRecord);
+                    }
+                }
+                let kinds = batch
+                    .column_by_name("kind")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+                    .ok_or(StoreError::InvalidRecord)?;
+                if kinds
+                    .iter()
+                    .any(|k| !matches!(k, Some("record" | "update")))
+                {
+                    return Err(StoreError::InvalidRecord);
+                }
+                let seq = batch
+                    .column_by_name("seq")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::Int64Array>())
+                    .ok_or(StoreError::InvalidRecord)?;
+                if seq.values().iter().any(|v| !(0..rows).contains(v)) {
+                    return Err(StoreError::InvalidRecord);
+                }
+                for name in ["score_filter", "expected_output", "payload"] {
+                    let values = batch
+                        .column_by_name(name)
+                        .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+                        .ok_or(StoreError::InvalidRecord)?;
+                    for value in values.iter().flatten() {
+                        if name == "payload" && !value.trim_start().starts_with('{') {
+                            return Err(StoreError::InvalidRecord);
+                        }
+                        serde_json::from_str::<serde::de::IgnoredAny>(value)
+                            .map_err(|_| StoreError::InvalidRecord)?;
+                    }
+                }
+                let metadata = batch
+                    .column_by_name("metadata")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::MapArray>())
+                    .ok_or(StoreError::InvalidRecord)?;
+                let values = metadata
+                    .values()
+                    .as_any()
+                    .downcast_ref::<arrow_array::StringArray>()
+                    .ok_or(StoreError::InvalidRecord)?;
+                for value in values.iter() {
+                    serde_json::from_str::<serde::de::IgnoredAny>(
+                        value.ok_or(StoreError::InvalidRecord)?,
+                    )
+                    .map_err(|_| StoreError::InvalidRecord)?;
+                }
+                seen += batch.num_rows() as i64;
+            }
+            if seen != rows {
+                return Err(StoreError::InvalidRecord);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| StoreError::Storage)?
+    }
+
+    /// Validate the worker's Parquet envelope before staging, without reading data pages.
+    pub(crate) async fn check_import_part(
+        &self,
+        key: &str,
+        size: u64,
+        rows: i64,
+    ) -> Result<(), StoreError> {
+        use parquet::file::metadata::ParquetMetaDataReader;
+        let client = self.client()?;
+        let path = Self::path(key)?;
+        let start = size.saturating_sub(64 * 1024);
+        let tail = client.get_range(&path, start..size).await.map_err(err)?;
+        if tail.len() < 12 || !tail.ends_with(b"PAR1") {
+            return Err(StoreError::InvalidRecord);
+        }
+        let end = tail.len() - 8;
+        let len = u32::from_le_bytes(tail[end..end + 4].try_into().unwrap()) as u64;
+        // Never allocate an unbounded range based on a worker-supplied length.
+        if len > 8 * 1024 * 1024 || len + 12 > size {
+            return Err(StoreError::InvalidRecord);
+        }
+        let header = if start == 0 {
+            tail.slice(..4)
+        } else {
+            client.get_range(&path, 0..4).await.map_err(err)?
+        };
+        if header.as_ref() != b"PAR1" {
+            return Err(StoreError::InvalidRecord);
+        }
+        let footer = if len <= end as u64 {
+            tail.slice(end - len as usize..end)
+        } else {
+            client
+                .get_range(&path, size - 8 - len..size - 8)
+                .await
+                .map_err(err)?
+        };
+        let metadata = ParquetMetaDataReader::decode_metadata(&footer)
+            .map_err(|_| StoreError::InvalidRecord)?;
+        let schema = metadata.file_metadata().schema_descr();
+        if metadata.file_metadata().num_rows() != rows
+            || !["id", "id_hash", "payload"]
+                .iter()
+                .all(|name| schema.columns().iter().any(|c| c.path().string() == *name))
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        Ok(())
+    }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
         Ok(self
             .client()?

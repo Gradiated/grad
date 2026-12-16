@@ -73,6 +73,10 @@ pub enum StoreError {
     SourceDatasetChanged,
     #[error("the source no longer owns this sync")]
     SourceRemoved,
+    #[error("dataset publication is pending")]
+    DatasetBusy,
+    #[error("dataset exceeds preview limits")]
+    PreviewTooLarge,
     #[error("the operation conflicts with current state")]
     Conflict,
     #[error("idempotency key already used with a different request")]

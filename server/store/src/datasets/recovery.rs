@@ -223,6 +223,11 @@ impl Store {
         };
         let version: i32 = row.try_get("version")?;
         if version > row.try_get::<_, i32>("ready_version")? {
+            // The head may have changed since fold_pending released its transaction.
+            // A reset can remove the last JSONL input. Leave its worker job alone.
+            if !self.fold_blocked(&tx, id).await? {
+                return Ok(());
+            }
             let records = self
                 .load_parts(&tx, row.try_get("workspace_id")?, id, version)
                 .await?;
@@ -245,12 +250,7 @@ impl Store {
             )
             .await?;
         }
-        tx.execute(
-            "UPDATE grad_dataset_versions SET state='superseded'
-             WHERE dataset_id=$1 AND version<$2 AND state='pending'",
-            &[&id, &version],
-        )
-        .await?;
+        super::folds::supersede_covered(&tx, id).await?;
         if let Some(job) = fold {
             tx.execute(
                 "UPDATE grad_jobs SET status='completed',finished_at=now(),updated_at=now(),
