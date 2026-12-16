@@ -120,7 +120,17 @@ async fn stalled_transfer_burst_leaves_two_pool_slots_for_other_requests() {
         result=timeout(Duration::from_millis(800),probe)=>result.ok(),
     };
     lock.rollback().await.unwrap();
+    // Dropping the burst cancels its waiters. Let already started queries
+    // finish before removing their schema.
+    let drained = timeout(
+        Duration::from_secs(5),
+        s.signer_slots
+            .clone()
+            .acquire_many_owned((capacity - 2) as u32),
+    )
+    .await;
     db.cleanup().await;
+    assert!(matches!(drained, Ok(Ok(_))));
     assert_eq!(outcome, Some((0, 0)));
 }
 

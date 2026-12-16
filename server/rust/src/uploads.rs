@@ -398,6 +398,21 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
             .unwrap(),
         key
     );
+    // Two batches fill all eight signer slots. The cold check queues
+    // behind them for longer than the old two-second lookup timeout.
+    signers.simulate_idle().await;
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let queued = futures_util::future::join_all((0..16).map(|_| store.transfer_signer(&[1; 32])));
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        lock.rollback().await.unwrap();
+    };
+    let (_, check, ()) = tokio::join!(biased; queued, signers.prepare_fold(store), release);
+    check.expect("waiting for a permit must not count as a failed signer check");
+
     // A stalled lookup must not make every queued fold wait for its own
     // timeout or stop unrelated uploads from using the verified signer.
     let lock = client.transaction().await.unwrap();

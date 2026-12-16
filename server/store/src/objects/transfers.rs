@@ -68,14 +68,17 @@ impl Store {
             .await
             .map_err(|_| StoreError::Unavailable)?;
         let mut client = self.client().await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         let key = public_key.to_vec();
         let task = tokio::spawn(async move {
             let _permit = permit;
             let mut reusable = false;
-            let result =
-                tokio::time::timeout_at(deadline, execute(&mut client, &key, op, &mut reusable))
-                    .await;
+            // Start the transport watchdog after scheduling. Leave room for
+            // transaction setup and rollback around the 1.2s statement limit.
+            let result = tokio::time::timeout(
+                Duration::from_secs(3),
+                execute(&mut client, &key, op, &mut reusable),
+            )
+            .await;
             if !reusable {
                 // Transport timeout or incomplete transaction cleanup.
                 drop(Client::take(client));
@@ -84,8 +87,12 @@ impl Store {
         });
         match task.await {
             Ok(result) => result,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            Err(_) => Err(StoreError::Unavailable),
+            Err(e) => {
+                if e.is_panic() {
+                    eprintln!("Local transfer signer task panicked");
+                }
+                Err(StoreError::Unavailable)
+            }
         }
     }
 
