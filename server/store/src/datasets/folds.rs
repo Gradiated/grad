@@ -377,7 +377,8 @@ impl Store {
         // A version committed without a state row becomes pending, so a fold can make it ready.
         tx.execute(
             "INSERT INTO grad_dataset_versions(dataset_id,version,created_at)
-             SELECT $1,v,now() FROM generate_series(1,$2::int) v ON CONFLICT DO NOTHING",
+             SELECT $1,v,now() FROM generate_series(coalesce((SELECT max(version) FROM grad_dataset_versions
+               WHERE dataset_id=$1),0)+1,$2::int) v ON CONFLICT DO NOTHING",
             &[&dataset, &head],
         )
         .await?;
@@ -753,6 +754,21 @@ impl Store {
             .try_get(0)?)
     }
 
+    /// Hands back a fold the server couldn't prepare (its inputs couldn't be
+    /// signed) without spending an attempt: the worker never saw it.
+    pub async fn fold_unclaim(&self, id: &str, req: &Value) -> Result<()> {
+        self.client()
+            .await?
+            .execute(
+                "UPDATE grad_jobs SET status='queued',attempt=attempt-1,worker_id=NULL,worker_key=NULL,
+                   lease_expires_at=NULL,updated_at=now()
+                 WHERE id=$1 AND kind='dataset' AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4",
+                &[&id, &small(req, "attempt")?, &text(req, "worker_id")?, &text(req, "worker_key")?],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Extends the lease of a fold the worker still holds.
     pub async fn fold_heartbeat(&self, id: &str, req: &Value) -> Result<Value> {
         let row = self
@@ -1089,6 +1105,13 @@ async fn commit_fold(
         return Ok(false);
     };
     let published: i32 = dataset.try_get(0)?;
+    // A version an older writer committed without a state row gets one: a
+    // fold that ends there must still commit, not be retried for ever.
+    tx.execute(
+        "INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,$2,now()) ON CONFLICT DO NOTHING",
+        &[&input.dataset_id, &input.version],
+    )
+    .await?;
     let Some(target) = tx
         .query_opt(
             "SELECT state='pending',base_fold IS NULL AND delta_fold IS NULL FROM grad_dataset_versions

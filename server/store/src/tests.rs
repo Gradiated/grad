@@ -3041,6 +3041,23 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
         .unwrap();
     assert!(request_fold(s, &mut client, &id).await);
     let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let first = s.claim_fold(&worker).await.unwrap().unwrap();
+    // A claim the server couldn't prepare goes back without spending an attempt.
+    let unclaim = json!({"worker_id":"w","worker_key":"key","attempt":1});
+    s.fold_unclaim(first["id"].as_str().unwrap(), &unclaim)
+        .await
+        .unwrap();
+    let row = client
+        .query_one(
+            "SELECT status,attempt FROM grad_jobs WHERE id=$1",
+            &[&first["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, String>(0), row.get::<_, i32>(1)),
+        ("queued".into(), 0)
+    );
     let claim = s.claim_fold(&worker).await.unwrap().unwrap();
     let job = claim["id"].as_str().unwrap().to_owned();
     // A plan in a shape this server can't read still lets the worker hand it back.
