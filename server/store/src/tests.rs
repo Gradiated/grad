@@ -2420,6 +2420,12 @@ async fn bounded_auth_query_releases_only_slot() {
         .unwrap()
         .unwrap();
     assert_eq!(setting.get::<_, &str>(0), "2500ms");
+    let idle = store
+        .auth_query_opt::<i32, 0>("SHOW idle_in_transaction_session_timeout".into(), [])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(idle.get::<_, &str>(0), "3s");
     let stalled = store.auth_query_opt::<i32, 0>("SELECT pg_sleep(4)".into(), []);
     assert!(matches!(stalled.await, Err(StoreError::Unavailable)));
     assert_eq!(probe().await.unwrap().unwrap().get::<_, i32>(0), pid);
@@ -2461,6 +2467,18 @@ async fn bounded_auth_query_releases_only_slot() {
         .unwrap()
         .unwrap();
     assert_eq!(row.get::<_, i32>(0), pid);
+
+    // Force the transport deadline before the database statement deadline.
+    let expired = store
+        .auth_query_with_deadline::<i32, 0>(
+            "SELECT pg_sleep(0.5)".into(),
+            [],
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+    assert!(matches!(expired, Err(StoreError::Unavailable)));
+    assert_eq!(store.pool.status().size, 0);
+    assert_ne!(probe().await.unwrap().unwrap().get::<_, i32>(0), pid);
 }
 
 #[test]

@@ -180,27 +180,43 @@ impl Store {
     where
         T: tokio_postgres::types::ToSql + Sync + Send + 'static,
     {
-        let mut client = self.client().await?;
+        self.auth_query_with_deadline(sql, params, std::time::Duration::from_secs(3))
+            .await
+    }
+
+    async fn auth_query_with_deadline<T, const N: usize>(
+        &self,
+        sql: String,
+        params: [T; N],
+        deadline: std::time::Duration,
+    ) -> Result<Option<tokio_postgres::Row>, StoreError>
+    where
+        T: tokio_postgres::types::ToSql + Sync + Send + 'static,
+    {
+        let client = self.client().await?;
         tokio::spawn(async move {
             let mut reusable = false;
             let lookup = async {
-                let tx = client.transaction().await?;
-                let result = async {
-                    tx.batch_execute("SET LOCAL statement_timeout = '2500ms'")
-                        .await?;
-                    let args = params
-                        .each_ref()
-                        .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync));
-                    tx.query_opt(&sql, &args).await
-                }
-                .await;
-                // Both lookups are read-only. Roll back even on SQL errors so
-                // the next checkout never inherits an aborted transaction.
-                tx.rollback().await?;
-                reusable = true;
-                result
+                // Install both limits in the BEGIN round trip. If the socket
+                // disappears before ROLLBACK, PostgreSQL releases idle locks.
+                client
+                    .batch_execute(
+                        "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '3s';
+                     SET LOCAL statement_timeout = '2500ms'",
+                    )
+                    .await?;
+                let args = params
+                    .each_ref()
+                    .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync));
+                let result = client.query_opt(&sql, &args).await;
+                // Preserve query errors even if cleanup also fails.
+                let cleanup = client.batch_execute("ROLLBACK").await;
+                reusable = cleanup.is_ok();
+                let row = result?;
+                cleanup?;
+                Ok::<_, tokio_postgres::Error>(row)
             };
-            let result = tokio::time::timeout(std::time::Duration::from_secs(3), lookup).await;
+            let result = tokio::time::timeout(deadline, lookup).await;
             if !reusable {
                 drop(Client::take(client));
             }

@@ -161,7 +161,7 @@ impl Cloud {
             _ => {
                 let digest = Sha256::digest(raw.secret.as_bytes()).to_vec();
                 (self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,scopes,actor,NULL::text FROM {}.grad_lookup_key_v1($1::bytea)
-                    WHERE expires_at IS NULL OR expires_at>now() LIMIT 1",self.schema),[digest]).await?,false)
+                    WHERE expires_at IS NULL OR expires_at>statement_timestamp() LIMIT 1",self.schema),[digest]).await?,false)
             }
         };
         let row = row.ok_or_else(unauthorized)?;
