@@ -183,12 +183,8 @@ async fn prepare_job(s: &AppState, job: &mut Value, kind: &str) -> Result<()> {
     if kind == "dataset" {
         let spec = &mut job["dataset_job"];
         for field in ["base", "delta", "parts"] {
-            datasets::sign_links_for(
-                s,
-                spec[field].as_array_mut().ok_or_else(Problem::internal)?,
-                datasets::FOLD_INPUT_SECONDS,
-            )
-            .await?;
+            datasets::sign_fold_links(s, spec[field].as_array_mut().ok_or_else(Problem::internal)?)
+                .await?;
         }
         return Ok(());
     }
@@ -245,10 +241,9 @@ async fn dataset(
         // A long major fold signs its base again.
         let mut plan = s.store.fold_inputs(&id, q.attempt, &w.key).await?;
         for field in ["base", "deltas"] {
-            datasets::sign_links_for(
+            datasets::sign_fold_links(
                 &s,
                 plan[field].as_array_mut().ok_or_else(Problem::internal)?,
-                datasets::FOLD_INPUT_SECONDS,
             )
             .await?;
         }
