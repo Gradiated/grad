@@ -135,9 +135,9 @@ impl Cloud {
                 if !direct && !mcp {
                     return Err(unauthorized());
                 }
-                let row=self.db.auth_query_opt(&format!("SELECT workspace_id::text,role,status,NULL::text[],'user:'||user_id::text,workspace_name FROM {}.grad_lookup_member_v1($1::text::uuid,$2::text::uuid)
+                let row=self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,NULL::text[],'user:'||user_id::text,workspace_name FROM {}.grad_lookup_member_v1($1::text::uuid,$2::text::uuid)
                     WHERE organization_id=$3::text::uuid AND user_id=$1::text::uuid AND workspace_id=$2::text::uuid LIMIT 1",self.schema),
-                    &[&user.to_string(),&ws.to_string(),&org.to_string()]).await?;
+                    [user.to_string(),ws.to_string(),org.to_string()]).await?;
                 (row, mcp)
             }
             TokenKind::Refresh => return Err(unauthorized()),
@@ -160,8 +160,8 @@ impl Cloud {
             }
             _ => {
                 let digest = Sha256::digest(raw.secret.as_bytes()).to_vec();
-                (self.db.auth_query_opt(&format!("SELECT workspace_id::text,role,status,scopes,actor,NULL::text FROM {}.grad_lookup_key_v1($1::bytea)
-                    WHERE expires_at IS NULL OR expires_at>now() LIMIT 1",self.schema),&[&digest]).await?,false)
+                (self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,scopes,actor,NULL::text FROM {}.grad_lookup_key_v1($1::bytea)
+                    WHERE expires_at IS NULL OR expires_at>now() LIMIT 1",self.schema),[digest]).await?,false)
             }
         };
         let row = row.ok_or_else(unauthorized)?;

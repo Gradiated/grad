@@ -121,7 +121,7 @@ pub struct WorkspaceKey {
 
 impl Store {
     pub fn connect_lazy(url: &str) -> Result<Self, StoreError> {
-        Self::from_pool(connection::pool(url, 10, None)?)
+        Self::from_pool(connection::pool(url, 10)?)
     }
 
     /// Dedicated Cloud lookup pool. Never use this for jobs or transfers.
@@ -129,8 +129,7 @@ impl Store {
         if !(1..=10).contains(&max_size) {
             return Err(StoreError::Configuration);
         }
-        // Bound backend work even if the request or the socket disappears.
-        Self::from_pool(connection::pool(url, max_size, Some(2500))?)
+        Self::from_pool(connection::pool(url, max_size)?)
     }
 
     fn from_pool(pool: Pool) -> Result<Self, StoreError> {
@@ -170,35 +169,56 @@ impl Store {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
     }
 
-    /// Bound a Cloud auth lookup after checkout. Dropping a query future
-    /// alone leaves the driver executing it on the pooled connection.
-    pub async fn auth_query_opt(
+    /// Checkout before spawning so cancelled waiters never enqueue background work.
+    /// Once started, the task owns the slot through transaction cleanup even if
+    /// the HTTP request is cancelled.
+    pub async fn auth_query_opt<T, const N: usize>(
         &self,
-        sql: &str,
-        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
-    ) -> Result<Option<tokio_postgres::Row>, StoreError> {
-        struct Lookup(Option<Client>);
-        impl Drop for Lookup {
-            fn drop(&mut self) {
-                // Timeout or caller cancellation: detach the connection and
-                // abort its driver instead of returning a busy socket.
-                if let Some(client) = self.0.take() {
-                    drop(Client::take(client));
+        sql: String,
+        params: [T; N],
+    ) -> Result<Option<tokio_postgres::Row>, StoreError>
+    where
+        T: tokio_postgres::types::ToSql + Sync + Send + 'static,
+    {
+        let mut client = self.client().await?;
+        tokio::spawn(async move {
+            let mut reusable = false;
+            let lookup = async {
+                let tx = client.transaction().await?;
+                let result = async {
+                    tx.batch_execute("SET LOCAL statement_timeout = '2500ms'")
+                        .await?;
+                    let args = params
+                        .each_ref()
+                        .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync));
+                    tx.query_opt(&sql, &args).await
+                }
+                .await;
+                // Both lookups are read-only. Roll back even on SQL errors so
+                // the next checkout never inherits an aborted transaction.
+                tx.rollback().await?;
+                reusable = true;
+                result
+            };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(3), lookup).await;
+            if !reusable {
+                drop(Client::take(client));
+            }
+            match result {
+                Ok(Ok(row)) => Ok(row),
+                Ok(Err(err)) => {
+                    let code = err.code().map_or("transport", |code| code.code());
+                    eprintln!("Cloud auth lookup failed ({code})");
+                    Err(StoreError::Unavailable)
+                }
+                Err(_) => {
+                    eprintln!("Cloud auth lookup deadline exceeded");
+                    Err(StoreError::Unavailable)
                 }
             }
-        }
-
-        let mut lookup = Lookup(Some(self.client().await?));
-        let client = lookup.0.as_ref().expect("checked out auth client");
-        let row = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            client.query_opt(sql, params),
-        )
+        })
         .await
         .map_err(|_| StoreError::Unavailable)?
-        .map_err(|_| StoreError::Unavailable)?;
-        drop(lookup.0.take());
-        Ok(row)
     }
 
     /// Readiness follows durable storage. A Valkey outage degrades live

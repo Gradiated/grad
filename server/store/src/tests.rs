@@ -2412,41 +2412,55 @@ async fn bounded_auth_query_releases_only_slot() {
         return;
     };
     let store = Store::connect_auth_lazy(&url, 1).unwrap();
-    let probe = || store.auth_query_opt("SELECT 1", &[]);
+    let probe = || store.auth_query_opt::<i32, 0>("SELECT pg_backend_pid()".into(), []);
+    let pid: i32 = probe().await.unwrap().unwrap().get(0);
     let setting = store
-        .auth_query_opt("SHOW statement_timeout", &[])
+        .auth_query_opt::<i32, 0>("SHOW statement_timeout".into(), [])
         .await
         .unwrap()
         .unwrap();
     assert_eq!(setting.get::<_, &str>(0), "2500ms");
-    // Disable the backend deadline on this connection to exercise the
-    // independent client-side transport timeout on the first attempt.
-    store
-        .client()
-        .await
-        .unwrap()
-        .batch_execute("SET statement_timeout = 0")
+    let stalled = store.auth_query_opt::<i32, 0>("SELECT pg_sleep(4)".into(), []);
+    assert!(matches!(stalled.await, Err(StoreError::Unavailable)));
+    assert_eq!(probe().await.unwrap().unwrap().get::<_, i32>(0), pid);
+
+    // Block a lookup on a transaction lock until the caller has disconnected.
+    let mut observer = Store::connect_lazy(&url).unwrap().client().await.unwrap();
+    let tx = observer.transaction().await.unwrap();
+    tx.query_one("SELECT pg_advisory_xact_lock($1, 0)", &[&pid])
         .await
         .unwrap();
-    for cancel in [false, true] {
-        let stalled = store.auth_query_opt("SELECT pg_sleep(30)", &[]);
-        if cancel {
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(100), stalled)
-                    .await
-                    .is_err()
-            );
-        } else {
-            assert!(matches!(stalled.await, Err(StoreError::Unavailable)));
-        }
-        assert_eq!(store.pool.status().size, 0);
-        let row = tokio::time::timeout(std::time::Duration::from_secs(2), probe())
+    let db = store.clone();
+    let caller = tokio::spawn(async move {
+        db.auth_query_opt("SELECT pg_advisory_xact_lock($1, 0)".into(), [pid])
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !tx
+            .query_one(
+                "SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))",
+                &[&pid],
+            )
             .await
             .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.get::<_, i32>(0), 1);
-    }
+            .get::<_, bool>(0)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(store.pool.status().size, 1);
+    assert_eq!(store.pool.status().available, 0);
+    tx.rollback().await.unwrap();
+    let row = tokio::time::timeout(std::time::Duration::from_secs(2), probe())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), pid);
 }
 
 #[test]

@@ -13,23 +13,12 @@ use url::Url;
 
 use crate::StoreError;
 
-pub(crate) fn pool(
-    url: &str,
-    max_size: usize,
-    statement_timeout_ms: Option<u32>,
-) -> Result<Pool, StoreError> {
+pub(crate) fn pool(url: &str, max_size: usize) -> Result<Pool, StoreError> {
     let ca = std::env::var("PGSSLROOTCERT")
         .ok()
         .filter(|v| !v.trim().is_empty());
     let default_mode = std::env::var("PGSSLMODE").ok();
-    let (mut config, tls) = settings(url, ca, default_mode.as_deref())?;
-    if let Some(ms) = statement_timeout_ms {
-        let options = format!(
-            "{} -cstatement_timeout={ms}",
-            config.get_options().unwrap_or_default()
-        );
-        config.options(options.trim_start());
-    }
+    let (config, tls) = settings(url, ca, default_mode.as_deref())?;
     let timeout = Some(Duration::from_secs(10));
     Pool::builder(Manager::new(config, tls))
         .runtime(Runtime::Tokio1)
