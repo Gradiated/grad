@@ -2420,9 +2420,9 @@ async fn folds_catch_up_inline_versions_in_bounded_chunks() {
         s.fold_complete(job, &done).await.unwrap()["status"],
         "completed"
     );
-    // Version 1 keeps its state and count, and gains the files to build on.
+    // Version 1 keeps its state, count and read plan; its job records the files.
     let v1 = client
-        .query_one(&format!("SELECT state,record_count,base_fold IS NOT NULL FROM grad_dataset_versions WHERE dataset_id='{id}' AND version=1"), &[])
+        .query_one(&format!("SELECT state,record_count,base_fold IS NULL FROM grad_dataset_versions WHERE dataset_id='{id}' AND version=1"), &[])
         .await
         .unwrap();
     assert_eq!(
@@ -2433,10 +2433,15 @@ async fn folds_catch_up_inline_versions_in_bounded_chunks() {
         ),
         ("ready".into(), Some(1), true)
     );
+    assert!(s.folded_plan("a", &id, 1).await.unwrap().is_none());
     let next = s.claim_fold(&worker).await.unwrap().unwrap();
     assert_eq!(
         next["dataset_job"]["version"], 2,
         "the next chunk builds on version 1"
+    );
+    assert_eq!(
+        next["dataset_job"]["input_bucket_bits"],
+        spec["bucket_bits"]
     );
     drop(client);
     db.cleanup().await;

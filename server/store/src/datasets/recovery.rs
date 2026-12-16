@@ -11,10 +11,18 @@ impl Store {
             .client()
             .await?
             .query(
-                "SELECT v.dataset_id FROM grad_dataset_versions v WHERE v.state='pending'
+                "SELECT v.dataset_id FROM grad_dataset_versions v JOIN grad_datasets d ON d.id=v.dataset_id
+                 WHERE v.state='pending'
                    AND NOT EXISTS (SELECT 1 FROM grad_jobs j WHERE j.kind='dataset'
                      AND j.status IN ('queued','running') AND j.payload->>'op'='fold'
                      AND j.payload->>'dataset_id'=v.dataset_id)
+                   -- A view whose latest filter didn't complete has nothing to fold,
+                   -- and must not fill the batch others need (v0.4.2's unfolded).
+                   AND (NOT (d.metadata ? 'view') OR NOT EXISTS (
+                     SELECT 1 FROM (SELECT j.status FROM grad_jobs j WHERE j.kind='dataset'
+                       AND j.payload->>'op'='filter' AND j.payload->>'dataset_id'=v.dataset_id
+                       ORDER BY j.created_at DESC,j.id COLLATE \"C\" DESC LIMIT 1) f
+                     WHERE f.status<>'completed'))
                  GROUP BY v.dataset_id ORDER BY min(v.created_at) LIMIT 100",
                 &[],
             )
