@@ -52,6 +52,18 @@ fn main() {
             );
         }
         if let Some((index, table)) = concurrent_index {
+            let statement = sql
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("--"))
+                .flat_map(str::split_whitespace)
+                .take(9)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert_eq!(
+                statement,
+                format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {index} ON {table}"),
+                "online-index header and statement must agree in {name}"
+            );
             assert!(
                 !index.is_empty()
                     && !table.is_empty()
