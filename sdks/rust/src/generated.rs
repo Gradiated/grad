@@ -1062,6 +1062,8 @@ pub struct EvalEnvConfig {
     pub name: String,
     /// Maximum agent turns per rollout.
     pub max_turns: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
@@ -2275,6 +2277,15 @@ pub struct PostEvalScoresResponse {
     pub pending_local_scores: i64,
 }
 
+string_enum! {
+    /// Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`; template default when omitted).
+    ReasoningEffort {
+        Low => "low",
+        Medium => "medium",
+        Xhigh => "xhigh",
+    }
+}
+
 /// Generated from the OpenAPI schema `RecipeEval`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2346,6 +2357,8 @@ pub struct RecipeSpec {
     /// Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Default per_example (LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reduction: Option<RecipeSpecReduction>,
@@ -2462,7 +2475,7 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reasoning_effort", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
 }
 
 string_enum! {
@@ -2567,6 +2580,8 @@ pub struct RenderDatasetRequest {
     pub thinking: Option<RenderDatasetRequestThinking>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
 }
@@ -2688,6 +2703,8 @@ pub struct ResolvedRunConfig {
     pub thinking: ResolvedRunConfigThinking,
     /// Whether earlier assistant turns keep their reasoning in the prompt.
     pub preserve_thinking: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// How the loss averages: per example, then across the batch, or per token.
     pub reduction: ResolvedRunConfigReduction,
     /// Which checkpoint becomes the artifact: the best by the held-out metric, or the last.

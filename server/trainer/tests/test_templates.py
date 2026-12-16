@@ -528,6 +528,97 @@ class RenderParityFixtureTests(unittest.TestCase):
             )
         )
 
+    def test_qwen38_reasoning_effort(self) -> None:
+        from grad_trainer.templates import render_continuation
+
+        prompt = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "2+2?"}]
+        default_text = render_chat(prompt, add_generation_prompt=True, template_revision="qwen3.8@1").text
+        xhigh_text = render_chat(
+            prompt, add_generation_prompt=True, reasoning_effort="xhigh", template_revision="qwen3.8@1"
+        ).text
+        self.assertEqual(default_text, xhigh_text)
+        self.assertIn("Reasoning effort is set to xhigh.", xhigh_text)
+
+        low_text = render_chat(
+            prompt, add_generation_prompt=True, reasoning_effort="low", template_revision="qwen3.8@1"
+        ).text
+        self.assertIn("Reasoning effort is set to low.", low_text)
+        self.assertNotIn("xhigh", low_text)
+
+        med_text = render_chat(
+            prompt, add_generation_prompt=True, reasoning_effort="medium", template_revision="qwen3.8@1"
+        ).text
+        self.assertNotIn("Reasoning effort is set to", med_text)
+        self.assertTrue(med_text.startswith("<|im_start|>system\nBe brief.<|im_end|>\n"))
+
+        off_text = render_chat(
+            prompt,
+            add_generation_prompt=True,
+            thinking="off",
+            enable_thinking=False,
+            reasoning_effort="low",
+            template_revision="qwen3.8@1",
+        ).text
+        self.assertNotIn("Reasoning effort is set to", off_text)
+
+        # Older templates ignore valid reasoning_effort values without error.
+        q35_default = render_chat(prompt, add_generation_prompt=True, template_revision="qwen3.5@1").text
+        q35_low = render_chat(
+            prompt, add_generation_prompt=True, reasoning_effort="low", template_revision="qwen3.5@1"
+        ).text
+        self.assertEqual(q35_default, q35_low)
+
+        with self.assertRaisesRegex(RecipeConfigError, "reasoning_effort='high'"):
+            render_chat(prompt, add_generation_prompt=True, reasoning_effort="high", template_revision="qwen3.8@1")
+
+        # Multi-turn continuation preserves reasoning_effort='low' without resetting history.
+        class _CharTok:
+            _SPECIALS = ("<|im_start|>", "<|im_end|>", "<think>", "</think>")
+
+            def __init__(self) -> None:
+                self._s2i: dict[str, int] = {s: i for i, s in enumerate(self._SPECIALS)}
+                self._i2s: dict[int, str] = {i: s for s, i in self._s2i.items()}
+
+            def _tok(self, text: str) -> list[int]:
+                out: list[int] = []
+                i = 0
+                while i < len(text):
+                    matched = next((s for s in self._SPECIALS if text.startswith(s, i)), None)
+                    piece = matched if matched is not None else text[i]
+                    if piece not in self._s2i:
+                        idx = len(self._s2i)
+                        self._s2i[piece] = idx
+                        self._i2s[idx] = piece
+                    out.append(self._s2i[piece])
+                    i += len(piece)
+                return out
+
+            def __call__(self, text: str, add_special_tokens: bool = False) -> dict[str, list[int]]:
+                return {"input_ids": self._tok(text)}
+
+            def decode(self, ids: list[int], **_: object) -> str:
+                return "".join(self._i2s[i] for i in ids)
+
+        tok = _CharTok()
+        turn1 = low_text + "quick\n</think>\n\n4<|im_end|>"
+        prefix = tok(turn1)["input_ids"]
+        msgs = [
+            *prompt,
+            {"role": "assistant", "content": "4", "reasoning_content": "quick"},
+            {"role": "user", "content": "3+3?"},
+        ]
+        cont_ids, did_reset = render_continuation(
+            tok,
+            prefix,
+            msgs,
+            template_revision="qwen3.8@1",
+            thinking="on",
+            reasoning_effort="low",
+        )
+        self.assertFalse(did_reset)
+        self.assertEqual(cont_ids[: len(prefix)], prefix)
+        self.assertIn("Reasoning effort is set to low.", tok.decode(cont_ids))
+
 
 if __name__ == "__main__":
     unittest.main()

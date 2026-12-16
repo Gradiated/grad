@@ -65,6 +65,9 @@ fn chat_render_and_preference_pairs() {
     assert_eq!(prepare("render", &t, &mut chat).unwrap(), 0);
     assert_eq!(chat["data"][0]["train_on"], "last");
     assert_eq!(chat["data"][0]["thinking"], "auto");
+    chat["data"][0]["reasoning_effort"] = json!("high");
+    assert!(prepare("render", &t, &mut chat).is_err());
+    chat["data"][0]["reasoning_effort"] = json!("low");
     assert!(prepare("forward", &t, &mut chat).unwrap() > 1024);
     assert_eq!(chat["weights"], "current");
     assert!(prepare(

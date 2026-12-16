@@ -1070,6 +1070,8 @@ components:
           minimum: 1
           maximum: 256
           description: Maximum agent turns per rollout.
+        reasoning_effort:
+          $ref: "#/components/schemas/ReasoningEffort"
         fingerprint:
           type: string
           minLength: 1
@@ -1531,12 +1533,22 @@ components:
         preserve_thinking:
           type: boolean
           default: false
+        reasoning_effort:
+          $ref: "#/components/schemas/ReasoningEffort"
         limit:
           type: integer
           minimum: 1
           maximum: 20
           default: 3
       additionalProperties: false
+    ReasoningEffort:
+      type: string
+      enum:
+        - low
+        - medium
+        - xhigh
+      description: "Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`;
+        template default when omitted)."
     UploadTicket:
       type: object
       properties:
@@ -2398,6 +2410,8 @@ components:
         preserve_thinking:
           type: boolean
           description: Whether earlier assistant turns keep their reasoning in the prompt.
+        reasoning_effort:
+          $ref: "#/components/schemas/ReasoningEffort"
         reduction:
           type: string
           enum:
@@ -2897,6 +2911,8 @@ components:
         preserve_thinking:
           type: boolean
           description: Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).
+        reasoning_effort:
+          $ref: "#/components/schemas/ReasoningEffort"
         reduction:
           type: string
           enum:
@@ -10084,6 +10100,8 @@ components:
                 - on
                 - off
               default: auto
+            reasoning_effort:
+              $ref: "#/components/schemas/ReasoningEffort"
           required:
             - messages
           additionalProperties: false
@@ -10610,6 +10628,8 @@ components:
                 - on
                 - off
               default: auto
+            reasoning_effort:
+              $ref: "#/components/schemas/ReasoningEffort"
           required:
             - messages
           additionalProperties: false
@@ -10649,6 +10669,8 @@ components:
           default: false
           description: Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on
             templates that drop it.
+        reasoning_effort:
+          $ref: "#/components/schemas/ReasoningEffort"
       required:
         - tokens
         - messages
@@ -10741,6 +10763,8 @@ components:
                   - on
                   - off
                 default: auto
+              reasoning_effort:
+                $ref: "#/components/schemas/ReasoningEffort"
             required:
               - messages
             additionalProperties: false
@@ -11442,6 +11466,8 @@ components:
           type: boolean
           default: false
           description: Default preserve_thinking flag applied to multi-turn continuations authenticated with this token.
+        reasoning_effort:
+          $ref: "#/components/schemas/ReasoningEffort"
       additionalProperties: false
     TrainerSessionsResponse:
       type: object

@@ -125,6 +125,7 @@ def serve(bundle: Path, port: int):
             manifest.get("template_revision") or resolved.template_revision,
             thinking=manifest.get("thinking") or "auto",
             preserve_thinking=manifest.get("preserve_thinking", False),
+            reasoning_effort=manifest.get("reasoning_effort"),
             context_tokens=tc.text_max_len(model.config),
         )
 

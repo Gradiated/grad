@@ -13,6 +13,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - `grad local reset` keeps PostgreSQL binaries. Detached startup shows download progress.
 - On Apple silicon, `grad train --local --plan` previews Metal memory for local files without installing PyTorch.
 - Piped `grad docs list` output contains only the table.
+- Choose Qwen3.8 reasoning effort with `reasoning_effort` or the CLI flag `--reasoning-effort`. The default remains `xhigh`. Thanks to @andyzzhao ([#168](https://github.com/Gradiated/grad/pull/168)).
 
 ## [0.5.0] - 2026-12-15
 

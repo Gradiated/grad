@@ -215,6 +215,7 @@ pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
                 model: a.model.clone(),
                 train_on: a.train_on.as_deref().map(Into::into),
                 thinking: a.thinking.as_deref().map(Into::into),
+                reasoning_effort: a.reasoning_effort.as_deref().map(Into::into),
                 preserve_thinking: a.preserve_thinking.then_some(true),
                 limit: Some(a.limit),
             },

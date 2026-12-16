@@ -82,6 +82,10 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     set("batch_size", a.batch_size.map(|x| json!(x)));
     set("train_on", a.train_on.clone().map(Value::String));
     set("thinking", a.thinking.clone().map(Value::String));
+    set(
+        "reasoning_effort",
+        a.reasoning_effort.clone().map(Value::String),
+    );
     set("beta", positive(a.beta, "--beta")?.map(|x| json!(x)));
     set(
         "max_quality_drop",
@@ -2357,6 +2361,7 @@ mod tests {
             lr: Some("0.001".into()),
             adapter_rank: Some(16),
             thinking: Some("off".into()),
+            reasoning_effort: Some("low".into()),
             split: Some("random".into()),
             eval_fraction: Some(0.2),
             set: vec!["warmup=0.1".into()],
@@ -2365,6 +2370,7 @@ mod tests {
         };
         let req = build_request(&a).unwrap();
         let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["recipe"]["reasoning_effort"], "low");
         assert_eq!(v["recipe"]["models"], json!(["a", "b"]));
         assert_eq!(v["recipe"]["lr"], json!(0.001));
         assert_eq!(v["recipe"]["adapter"], json!({"kind": "lora", "rank": 16}));

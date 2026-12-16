@@ -359,3 +359,24 @@ fn label_recipes_reject_incompatible_settings() {
         assert!(!err.is_unsupported());
     }
 }
+
+#[test]
+fn effort_reaches_training_and_preview_without_changing_defaults() {
+    let row = json!({"messages":[{"role":"user","content":"Hi."},
+        {"role":"assistant","reasoning_content":"Think.","content":"Hello."}]});
+    let mut recipe = json!({"kind":"sft","model":"qwen/qwen3.8-27b","thinking":"on"});
+    let default = grad_core::preview_options(&row, &recipe).unwrap();
+    let rows = [row.clone(), row.clone()];
+    let config =
+        |r: &Value| plan(&request(r.clone()), &rows, 1).unwrap()["resolved_config"].clone();
+    assert!(config(&recipe).get("reasoning_effort").is_none());
+    for effort in ["low", "medium", "xhigh"] {
+        recipe["reasoning_effort"] = json!(effort);
+        assert_eq!(config(&recipe)["reasoning_effort"], effort);
+        let preview = grad_core::preview_options(&row, &recipe).unwrap();
+        assert_eq!(preview == default, effort == "xhigh");
+    }
+    recipe["reasoning_effort"] = json!("high");
+    assert!(grad_core::preview_options(&row, &recipe).is_err());
+    assert!(plan(&request(recipe), &rows, 1).is_err());
+}

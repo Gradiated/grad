@@ -42,6 +42,9 @@ impl History {
             .map(|(i, _)| i);
         self.head = matched.or((explicit && !self.rows.is_empty()).then_some(0));
         let mut prompt = json!({"messages":turn.messages,"thinking":turn.thinking});
+        if let Some(effort) = &turn.reasoning_effort {
+            prompt["reasoning_effort"] = json!(effort);
+        }
         if !turn.tools.is_null() {
             prompt["tools"] = turn.tools.clone();
         }

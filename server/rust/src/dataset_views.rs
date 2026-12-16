@@ -126,7 +126,7 @@ pub(super) async fn render(
     if opts.keys().any(|k| {
         !matches!(
             k.as_str(),
-            "model" | "train_on" | "thinking" | "preserve_thinking"
+            "model" | "train_on" | "thinking" | "preserve_thinking" | "reasoning_effort"
         )
     }) {
         return Err(Problem::invalid("Unknown rendering option."));

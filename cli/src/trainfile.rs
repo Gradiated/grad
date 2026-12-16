@@ -445,7 +445,7 @@ pub fn export(run: &Run) -> CliResult<String> {
             // An encoder trains in full: the only adapter it has, and not one a recipe names.
             "adapter" if resolved["adapter"]["kind"] == "encoder_full" => Value::Null,
             // LLM-only chat/loss settings do not apply to embedding runs.
-            "train_on" | "thinking" | "preserve_thinking" | "reduction"
+            "train_on" | "thinking" | "preserve_thinking" | "reasoning_effort" | "reduction"
                 if rc.recipe_kind.as_str() == "embedding" =>
             {
                 Value::Null

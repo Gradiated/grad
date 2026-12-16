@@ -146,13 +146,20 @@ async fn mint(
     let body = body.map(|v| v.0).unwrap_or_else(|| json!({}));
     fields(
         &body,
-        &["snapshot_seq", "ttl_s", "thinking", "preserve_thinking"],
+        &[
+            "snapshot_seq",
+            "ttl_s",
+            "thinking",
+            "preserve_thinking",
+            "reasoning_effort",
+        ],
     )?;
     let snapshot = body
         .get("snapshot_seq")
         .map(|_| number(&body, "snapshot_seq", 1, i32::MAX, None))
         .transpose()?;
     let ttl = number(&body, "ttl_s", 60, 86400, Some(3600))?;
+    let effort = reasoning_effort(&body)?;
     let thinking = body["thinking"].as_str().unwrap_or("auto");
     if !matches!(thinking, "auto" | "on" | "off") {
         return Err(Problem::invalid("Invalid thinking setting."));
@@ -174,6 +181,7 @@ async fn mint(
         trainer: id.clone(),
         snapshot,
         thinking: thinking.into(),
+        reasoning_effort: effort.map(str::to_owned),
         preserve: body["preserve_thinking"] == true,
     };
     state
@@ -244,6 +252,7 @@ async fn authorize(
             trainer: path.id.clone(),
             snapshot: path.seq,
             thinking: "auto".into(),
+            reasoning_effort: None,
             preserve: false,
         }
     };

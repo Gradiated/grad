@@ -617,7 +617,8 @@ type CreateTrainerEndpointTokenRequest struct {
 	// Thinking Default thinking mode applied to OpenAI/Anthropic requests authenticated with this token.
 	Thinking *CreateTrainerEndpointTokenRequestThinking `json:"thinking,omitempty"`
 	// PreserveThinking Default preserve_thinking flag applied to multi-turn continuations authenticated with this token.
-	PreserveThinking *bool `json:"preserve_thinking,omitempty"`
+	PreserveThinking *bool            `json:"preserve_thinking,omitempty"`
+	ReasoningEffort  *ReasoningEffort `json:"reasoning_effort,omitempty"`
 }
 
 // CreateTrainerEndpointTokenRequestThinking Default thinking mode applied to OpenAI/Anthropic requests authenticated with this token.
@@ -885,11 +886,12 @@ type Datum struct {
 	Advantages       *Tensor `json:"advantages,omitempty"`
 	RefLogprobs      *Tensor `json:"ref_logprobs,omitempty"`
 	// Media Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`.
-	Media    []MediaItem      `json:"media,omitzero"`
-	Messages []ChatMessage    `json:"messages,omitzero"`
-	Tools    []map[string]any `json:"tools,omitzero"`
-	TrainOn  *DatumTrainOn    `json:"train_on,omitempty"`
-	Thinking *DatumThinking   `json:"thinking,omitempty"`
+	Media           []MediaItem      `json:"media,omitzero"`
+	Messages        []ChatMessage    `json:"messages,omitzero"`
+	Tools           []map[string]any `json:"tools,omitzero"`
+	TrainOn         *DatumTrainOn    `json:"train_on,omitempty"`
+	Thinking        *DatumThinking   `json:"thinking,omitempty"`
+	ReasoningEffort *ReasoningEffort `json:"reasoning_effort,omitempty"`
 }
 
 // DatumThinking is an enumeration of allowed values.
@@ -1585,7 +1587,8 @@ type EvalEnvConfig struct {
 	// Name Display name of the client environment (`module:attr`).
 	Name string `json:"name"`
 	// MaxTurns Maximum agent turns per rollout.
-	MaxTurns int `json:"max_turns"`
+	MaxTurns        int              `json:"max_turns"`
+	ReasoningEffort *ReasoningEffort `json:"reasoning_effort,omitempty"`
 	// Fingerprint Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
 	Fingerprint *string `json:"fingerprint,omitempty"`
 }
@@ -3564,6 +3567,16 @@ type PushDatasetRequest struct {
 	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
+// ReasoningEffort Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`; template default when omitted).
+type ReasoningEffort string
+
+// Values of ReasoningEffort.
+const (
+	ReasoningEffortLow    ReasoningEffort = "low"
+	ReasoningEffortMedium ReasoningEffort = "medium"
+	ReasoningEffortXhigh  ReasoningEffort = "xhigh"
+)
+
 // RecipeEval is generated from the OpenAPI schema.
 type RecipeEval struct {
 	Dataset string `json:"dataset"`
@@ -3611,7 +3624,8 @@ type RecipeSpec struct {
 	// Thinking Thinking mode for chat rendering (default 'auto'; LLM recipes only).
 	Thinking *RecipeSpecThinking `json:"thinking,omitempty"`
 	// PreserveThinking Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).
-	PreserveThinking *bool `json:"preserve_thinking,omitempty"`
+	PreserveThinking *bool            `json:"preserve_thinking,omitempty"`
+	ReasoningEffort  *ReasoningEffort `json:"reasoning_effort,omitempty"`
 	// Reduction Default per_example (LLM recipes only).
 	Reduction         *RecipeSpecReduction `json:"reduction,omitempty"`
 	Select            *RecipeSpecSelect    `json:"select,omitempty"`
@@ -3784,6 +3798,7 @@ type RenderDatasetRequest struct {
 	TrainOn          *RenderDatasetRequestTrainOn  `json:"train_on,omitempty"`
 	Thinking         *RenderDatasetRequestThinking `json:"thinking,omitempty"`
 	PreserveThinking *bool                         `json:"preserve_thinking,omitempty"`
+	ReasoningEffort  *ReasoningEffort              `json:"reasoning_effort,omitempty"`
 	Limit            *int                          `json:"limit,omitempty"`
 }
 
@@ -3894,7 +3909,8 @@ type ResolvedRunConfig struct {
 	// Thinking Thinking mode the records are rendered with.
 	Thinking ResolvedRunConfigThinking `json:"thinking"`
 	// PreserveThinking Whether earlier assistant turns keep their reasoning in the prompt.
-	PreserveThinking bool `json:"preserve_thinking"`
+	PreserveThinking bool             `json:"preserve_thinking"`
+	ReasoningEffort  *ReasoningEffort `json:"reasoning_effort,omitempty"`
 	// Reduction How the loss averages: per example, then across the batch, or per token.
 	Reduction ResolvedRunConfigReduction `json:"reduction"`
 	// Select Which checkpoint becomes the artifact: the best by the held-out metric, or the last.
@@ -4813,7 +4829,8 @@ type SampleContinuation struct {
 	Tools    []map[string]any            `json:"tools,omitzero"`
 	Thinking *SampleContinuationThinking `json:"thinking,omitempty"`
 	// PreserveThinking Keep earlier turns' reasoning in the render, so a new user turn doesn't rewrite history (no reset) on templates that drop it.
-	PreserveThinking *bool `json:"preserve_thinking,omitempty"`
+	PreserveThinking *bool            `json:"preserve_thinking,omitempty"`
+	ReasoningEffort  *ReasoningEffort `json:"reasoning_effort,omitempty"`
 }
 
 // SampleContinuationThinking is an enumeration of allowed values.
@@ -4828,12 +4845,13 @@ const (
 
 // SamplePrompt is a union of object shapes; set the fields of exactly one variant.
 type SamplePrompt struct {
-	Tokens   *Tensor               `json:"tokens,omitempty"`
-	Media    []MediaItem           `json:"media,omitzero"`
-	Messages []ChatMessage         `json:"messages,omitzero"`
-	Tools    []map[string]any      `json:"tools,omitzero"`
-	Thinking *SamplePromptThinking `json:"thinking,omitempty"`
-	Continue *SampleContinuation   `json:"continue,omitempty"`
+	Tokens          *Tensor               `json:"tokens,omitempty"`
+	Media           []MediaItem           `json:"media,omitzero"`
+	Messages        []ChatMessage         `json:"messages,omitzero"`
+	Tools           []map[string]any      `json:"tools,omitzero"`
+	Thinking        *SamplePromptThinking `json:"thinking,omitempty"`
+	ReasoningEffort *ReasoningEffort      `json:"reasoning_effort,omitempty"`
+	Continue        *SampleContinuation   `json:"continue,omitempty"`
 }
 
 // SamplePromptThinking is an enumeration of allowed values.
@@ -5758,8 +5776,9 @@ type TrainerRenderRequestDataItem struct {
 	Messages []ChatMessage    `json:"messages"`
 	Tools    []map[string]any `json:"tools,omitzero"`
 	// TrainOn Which assistant turns get weight 1 (the rest of the chat is context), as in recipes.
-	TrainOn  *TrainerRenderRequestDataItemTrainOn  `json:"train_on,omitempty"`
-	Thinking *TrainerRenderRequestDataItemThinking `json:"thinking,omitempty"`
+	TrainOn         *TrainerRenderRequestDataItemTrainOn  `json:"train_on,omitempty"`
+	Thinking        *TrainerRenderRequestDataItemThinking `json:"thinking,omitempty"`
+	ReasoningEffort *ReasoningEffort                      `json:"reasoning_effort,omitempty"`
 }
 
 // TrainerRenderRequestDataItemThinking is an enumeration of allowed values.

@@ -81,6 +81,7 @@ class TorchTask:
             "train_on": self.spec.train_on,
             "thinking": self.spec.thinking,
             "preserve_thinking": self.spec.preserve_thinking,
+            "reasoning_effort": self.spec.reasoning_effort,
             "template_revision": self._template,
         }
         options.update(kwargs)
@@ -149,7 +150,7 @@ class TorchTask:
         tc.save_state_dict(snapshot["optimizer"], snapshot["rng"], state_dir)
 
     def base_manifest(self, resolved: ResolvedModel) -> dict[str, Any]:
-        return {
+        manifest: dict[str, Any] = {
             **describe_model(resolved),
             "template_revision": self.template_revision(resolved),
             "thinking": self.spec.thinking,
@@ -158,3 +159,6 @@ class TorchTask:
             "versions": tc.library_versions(),
             "deployable": True,
         }
+        if self.spec.reasoning_effort is not None:
+            manifest["reasoning_effort"] = self.spec.reasoning_effort
+        return manifest

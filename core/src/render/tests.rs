@@ -16,7 +16,7 @@ fn golden() -> Value {
 fn spans(case: &Value, messages: &[Value], revision: &str) -> Result<Vec<Value>> {
     let opts = &case["options"];
     let recipe: Recipe = serde_json::from_value(json!({"kind":"sft","train_on":opts["train_on"],
-        "thinking":opts["thinking"],"preserve_thinking":opts["preserve_thinking"]}))
+        "thinking":opts["thinking"],"reasoning_effort":opts["reasoning_effort"],"preserve_thinking":opts["preserve_thinking"]}))
     .unwrap();
     let model = json!({"template_revision":revision,"chars_per_token":4});
     Ok(Renderer::new(&recipe, &model)?

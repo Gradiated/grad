@@ -212,6 +212,7 @@ class TokenizerRenderer:
         train_on: str = "last",
         thinking: str = "auto",
         preserve_thinking: bool = False,
+        reasoning_effort: str | None = None,
         record_id: str = "datum",
         media_resolver: MediaResolver | None = None,
     ) -> tuple[Datum, bool]:
@@ -222,6 +223,7 @@ class TokenizerRenderer:
             train_on=train_on,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
             template_revision=self.template_revision,
             media_resolver=media_resolver,
         )
@@ -245,6 +247,7 @@ class TokenizerRenderer:
                     tools=d.get("tools"),
                     train_on=d.get("train_on", "last"),
                     thinking=d.get("thinking", "auto"),
+                    reasoning_effort=d.get("reasoning_effort"),
                     record_id=f"data[{i}]",
                     media_resolver=media_resolver,
                 )
@@ -285,6 +288,7 @@ class TokenizerRenderer:
                     tools=c.get("tools"),
                     thinking=c.get("thinking", "auto"),
                     preserve_thinking=bool(c.get("preserve_thinking", False)),
+                    reasoning_effort=c.get("reasoning_effort"),
                     processor=self.processor,
                     media_resolver=media_resolver,
                 )
@@ -292,6 +296,7 @@ class TokenizerRenderer:
             [{**m, "train": False} if isinstance(m, dict) else m for m in p["messages"]],
             tools=p.get("tools"),
             thinking=p.get("thinking", "auto"),
+            reasoning_effort=p.get("reasoning_effort"),
             add_generation_prompt=True,
             enable_thinking=p.get("thinking", "auto") != "off",
             template_revision=self.template_revision,
@@ -315,6 +320,7 @@ class TokenizerRenderer:
                 tools=d.get("tools"),
                 train_on=d.get("train_on", "last"),
                 thinking=d.get("thinking", "auto"),
+                reasoning_effort=d.get("reasoning_effort"),
                 record_id=f"data[{i}]",
                 media_resolver=media_resolver,
             )

@@ -272,7 +272,7 @@ impl Catalog {
         } else {
             teacher.memory
         };
-        let config = json!({
+        let mut config = json!({
             "rule_version": "auto@2",
             "dataset": req.dataset,
             "dataset_version": dataset_version,
@@ -301,6 +301,9 @@ impl Catalog {
             "base_artifact": null,
             "recipe_params": params,
         });
+        if let Some(effort) = &recipe.reasoning_effort {
+            config["reasoning_effort"] = json!(effort);
+        }
         Ok(json!({
             "resolved_config": config,
             "dataset_version": dataset_version,

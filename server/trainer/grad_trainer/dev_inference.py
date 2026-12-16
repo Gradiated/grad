@@ -109,6 +109,7 @@ class LoadedModel:
     thinking: str = "auto"
     preserve_thinking: bool = False
     context_tokens: int | None = None
+    reasoning_effort: str | None = None
 
 
 def _extra_allowed_models() -> tuple[str, ...]:
@@ -208,7 +209,7 @@ class ModelStore:
             if _sha256_file(bundle) != artifact.get("sha256"):
                 raise InferenceRequestError(502, "artifact_corrupt", f"Artifact '{ref}' failed its sha256 check.")
             files = Path(tmp) / "files"
-            extract_bundle(bundle, files)
+            manifest = extract_bundle(bundle, files)
             model, tokenizer, template_revision = _load_base(base)
             if fmt == "peft_lora":
                 from peft import PeftModel
@@ -219,7 +220,12 @@ class ModelStore:
 
                 model = AutoModelForCausalLM.from_pretrained(str(files), trust_remote_code=False)
         logs.log("info", "loaded artifact", artifact=ref, format=fmt, base_model=base)
-        return LoadedModel(model.eval(), tokenizer, template_revision=template_revision)
+        return LoadedModel(
+            model.eval(), tokenizer, template_revision=manifest.get("template_revision") or template_revision,
+            thinking=manifest.get("thinking") or "auto",
+            preserve_thinking=bool(manifest.get("preserve_thinking")),
+            reasoning_effort=manifest.get("reasoning_effort"),
+        )
 
 
 # --- generation ------------------------------------------------------------------
@@ -233,6 +239,7 @@ def generate(
     max_tokens: int,
     temperature: float,
     seed: int = 0,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, int, int, str]:
     """(text, prompt tokens, completion tokens, finish reason) for one chat completion."""
     import torch
@@ -247,6 +254,7 @@ def generate(
         thinking=loaded.thinking,
         enable_thinking=loaded.thinking != "off",
         preserve_thinking=loaded.preserve_thinking,
+        reasoning_effort=loaded.reasoning_effort if reasoning_effort is None else reasoning_effort,
     )
     tok = loaded.tokenizer
     ids = tok.encode(rendered.text, add_special_tokens=False)
@@ -307,6 +315,11 @@ class Service:
                 requested = self.max_tokens
             if not isinstance(requested, int) or isinstance(requested, bool) or requested <= 0:
                 raise InferenceRequestError(400, "invalid_request", "'max_tokens' must be a positive integer.")
+            effort = body.get("reasoning_effort")
+            if effort in ("high", "max"):
+                effort = "xhigh"
+            elif effort in ("none", "minimal"):
+                effort = "low"
             temperature = body.get("temperature")
             tools = body.get("tools") if isinstance(body.get("tools"), list) else None
             try:
@@ -316,6 +329,7 @@ class Service:
                         loaded,
                         messages,
                         tools=tools,
+                        reasoning_effort=effort,
                         max_tokens=requested if self.local else min(requested, self.max_tokens),
                         temperature=float(temperature) if isinstance(temperature, (int, float)) else 0.0,
                         seed=int(body["seed"]) if isinstance(body.get("seed"), int) else 0,

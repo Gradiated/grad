@@ -28,6 +28,7 @@ fn defaults(body: &mut Value, items: Value) {
 }
 
 fn datum(data: &mut Value, loss: Option<&str>, max: usize) -> Result<usize> {
+    reasoning_effort(data)?;
     let Some(chat) = data.get_mut("messages") else {
         let n = tensor(&data["tokens"], "int32")?;
         if n > max {

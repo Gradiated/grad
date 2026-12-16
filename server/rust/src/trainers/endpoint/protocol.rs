@@ -55,6 +55,7 @@ pub(super) struct Turn {
     pub policy: Value,
     pub request: Value,
     pub thinking: String,
+    pub reasoning_effort: Option<String>,
     pub preserve: bool,
     pub answers: Vec<Value>,
     model: Value,
@@ -63,6 +64,21 @@ pub(super) struct Turn {
     emitted: Vec<String>,
     deferred: Vec<bool>,
     starts_in_think: bool,
+}
+
+// Normalize compatibility API spellings only. Grad-native requests stay strict.
+fn endpoint_effort(protocol: Protocol, body: &Value) -> Result<Option<&str>> {
+    let value = match protocol {
+        Protocol::Messages if !body["output_config"]["effort"].is_null() => {
+            &body["output_config"]["effort"]
+        }
+        _ => &body["reasoning_effort"],
+    };
+    match value.as_str() {
+        Some("high" | "max") => Ok(Some("xhigh")),
+        Some("none" | "minimal") => Ok(Some("low")),
+        _ => super::super::parse_effort(value),
+    }
 }
 
 impl Turn {
@@ -155,6 +171,9 @@ impl Turn {
             policy,
             request,
             thinking: thinking.into(),
+            reasoning_effort: endpoint_effort(protocol, body)?
+                .or(grant.reasoning_effort.as_deref())
+                .map(str::to_owned),
             preserve: body["preserve_thinking"]
                 .as_bool()
                 .unwrap_or(grant.preserve),
