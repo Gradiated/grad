@@ -326,17 +326,18 @@ Before the first install or upgrade with a separate migration login:
    as altering a table or creating an index.
 4. Preserve the API's `SELECT` on migration history and the operations it
    uses on each application table (`SELECT`, `INSERT`, `UPDATE`, `DELETE`)
-   and sequence (`USAGE`). Check the creating role's default privileges and
-   any per-object grants for future migrations. Rehearse startup, uploads
-   and transfers before retiring prior access. Uploads and transfers lock
-   `grad_local_transfer_signers` and signer cleanup requires `DELETE` on it.
-   Startup alone does not exercise those permissions.
+   and sequence (`USAGE`). For future objects, configure the creating role's
+   default privileges or include per-object grants in each migration. For
+   example, the API needs `SELECT` on `grad_local_transfer_signers` for
+   lookup and `DELETE` and `INSERT` to retire expired signers and register
+   new ones. Rehearse startup, uploads and transfers before retiring prior
+   access. Startup alone does not exercise those permissions.
 
 With Argo CD, ensure the migration Secret and its `database-url` key exist
-before PreSync. An ExternalSecret first applied in the following Sync phase arrives
-too late. A missing Secret or key can leave the hook Pod waiting with
-`CreateContainerConfigError` until the deployment times out or the dependency
-becomes available.
+before PreSync. An ExternalSecret first applied in the following Sync
+phase arrives too late. A missing Secret or key can leave the hook Pod in
+`CreateContainerConfigError`. Without a sync timeout or Job deadline,
+PreSync can block indefinitely.
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
 
