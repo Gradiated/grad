@@ -292,17 +292,22 @@ create temporary tables:
 SELECT has_database_privilege(current_user, current_database(), 'TEMP');
 ```
 
-Fresh installs need this privilege for migration 0026. On upgrades, check
-the existing Grad schema's migration history:
+Fresh installs need this privilege for migration 0026. Skip the history
+query on an empty database. On an upgrade, use the existing owner's or
+API's connection to the intended Grad schema to check migration history.
+First run `SELECT to_regclass('grad_schema_migrations');`. If it returns
+`NULL` on an existing installation, stop and verify the database, schema
+and access before proceeding. Once the history table is visible and
+readable, run:
 
 ```sql
 SELECT EXISTS (SELECT 1 FROM grad_schema_migrations WHERE version = '0026');
 ```
 
-If 0026 is already recorded, it will not run again. Otherwise, if the
-privilege check returned false, have the database owner grant `TEMP` to
-the migration login on the Grad database before proceeding. No change to
-`PUBLIC` is needed.
+If 0026 is already recorded, it will not run again. For a fresh install or
+a pending 0026, if the privilege check returned false, have the database
+owner grant `TEMP` to the migration login on the Grad database before
+proceeding. No change to `PUBLIC` is needed.
 
 ## Production Kubernetes (Helm)
 
@@ -319,30 +324,32 @@ before the install or upgrade hook runs. This setting requires
 `migrations.enabled=true` and changes only the Job's Secret reference.
 The chart does not create roles or grant privileges.
 
-Check [migration permissions](#migration-permissions) using the Job's
-connection, or the API's connection when `migrations.enabled=false`.
+For a shared login, check [migration permissions](#migration-permissions)
+using the API connection. For a separate migration login, complete these
+steps before the first install and before each upgrade:
 
-Before the first install or upgrade with a separate migration login:
-
-1. Point both URLs at the same database with the configured CA. Set the same
-   explicit `search_path` for both roles, with the intended Grad schema first.
-   The default `"$user", public` can resolve differently by login. Check
-   `current_schema()` under both connections. On an existing install, verify
-   that `to_regclass('grad_schema_migrations')::oid` returns the same non-null
-   OID for both. Grad uses unqualified table names.
-2. Ensure both roles have schema `USAGE` and the migration role has `CREATE`
-   on that schema. Check `TEMP` using the separate login as described above.
+1. Point both URLs at the same database with the configured CA. Ensure
+   the intended Grad schema exists. Give both roles schema `USAGE` and
+   the migration role `CREATE` on that schema.
+2. Set the same explicit `search_path` for both roles with the Grad schema
+   first. The default `"$user", public` can resolve differently by login.
+   Check `current_schema()` under both connections. On an existing install,
+   verify that `to_regclass('grad_schema_migrations')::oid` returns the same
+   non-null OID for both. Grad uses unqualified table names. Check
+   [migration permissions](#migration-permissions) using the new login for
+   `TEMP` and the existing owner or API login for upgrade history.
 3. Before switching an existing installation, arrange ownership
    of existing Grad objects, including the migration history table. Transfer
    those objects to the migration role or ensure it inherits the owning role's
    rights. Table grants alone cannot authorize ownership changes or DDL such
    as altering a table or creating an index.
-4. Preserve the API's `SELECT` on migration history and the operations it
-   uses on each application table (`SELECT`, `INSERT`, `UPDATE`, `DELETE`)
-   and sequence (`USAGE`). Before upgrading, configure default privileges
-   for the role that creates objects in the Grad schema. Grad embeds its
-   migrations in the server binary. If you manage grants per object, apply
-   them separately after migration and before the API uses new objects.
+4. Configure the object creator's default privileges in the Grad schema
+   **before the install or upgrade hook runs**. Helm and Argo CD can start
+   the API immediately after the hook succeeds. There is no pause for
+   manual grants. The API needs `SELECT` on `grad_schema_migrations` at
+   startup, runtime access to application tables (`SELECT`, `INSERT`,
+   `UPDATE`, `DELETE` as needed) and `USAGE` on the sequences it uses.
+   Verify existing objects separately, since defaults affect only new ones.
    For example, the API needs `SELECT` on `grad_local_transfer_signers` for
    lookup and `DELETE` and `INSERT` to retire expired signers and register
    new ones. Rehearse startup, uploads and transfers before retiring prior
