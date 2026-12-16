@@ -583,6 +583,9 @@ pub(crate) async fn sign_links(s: &AppState, links: &mut [Value]) -> Result<()> 
 pub(crate) const FOLD_INPUT_SECONDS: u64 = 7 * 24 * 3600;
 
 pub(crate) async fn sign_fold_links(s: &AppState, links: &mut [Value]) -> Result<()> {
+    if !links.is_empty() {
+        crate::uploads::prepare_fold_links(s).await?;
+    }
     for link in links {
         let key = link
             .as_object_mut()

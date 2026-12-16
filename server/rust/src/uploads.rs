@@ -251,7 +251,11 @@ pub(super) async fn receive(
     if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
         return Err(invalid());
     }
-    let ticket: Ticket = transfer::open(&state.store, "PUT", &token).await?;
+    let ticket: Ticket = state
+        .uploads
+        .signers
+        .open(&state.store, "PUT", &token)
+        .await?;
     let directory = &state.uploads.directory;
     tokio::fs::create_dir_all(directory)
         .await
@@ -308,7 +312,11 @@ pub(crate) async fn receive_get(
     if !matches!(objects, grad_store::Objects::Local(_)) {
         return Err(invalid());
     }
-    let key: String = transfer::open(&state.store, "GET", &token).await?;
+    let key: String = state
+        .uploads
+        .signers
+        .open(&state.store, "GET", &token)
+        .await?;
     Ok(Body::from_stream(objects.stream(&key).await?))
 }
 pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
@@ -316,6 +324,14 @@ pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
         return Ok(url);
     }
     local_read_url(state, key, 900).await
+}
+
+/// Check once per input list, not once per object.
+pub(crate) async fn prepare_fold_links(state: &AppState) -> Result<()> {
+    if matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
+        state.uploads.signers.prepare_fold(&state.store).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
@@ -363,22 +379,47 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
         .unwrap()
         .get(0);
     assert_eq!(count, 1);
-    assert!(transfer::open::<String>(store, "PUT", &token)
-        .await
-        .is_err());
-    assert!(transfer::open::<String>(store, "GET", &token[1..])
+    assert!(signers.open::<String>(store, "PUT", &token).await.is_err());
+    assert!(signers
+        .open::<String>(store, "GET", &token[1..])
         .await
         .is_err());
     client
         .execute("DELETE FROM grad_local_transfer_signers", &[])
         .await
         .unwrap();
-    signers.force_recheck().await;
+    signers.prepare_fold(store).await.unwrap();
     let (new_token, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
-    assert!(transfer::open::<String>(store, "GET", &token)
+    assert!(signers.open::<String>(store, "GET", &token).await.is_err());
+    assert_eq!(
+        signers
+            .open::<String>(store, "GET", &new_token)
+            .await
+            .unwrap(),
+        key
+    );
+    // A real failed lookup should not rotate or strand the current key.
+    client
+        .batch_execute("ALTER TABLE grad_local_transfer_signers RENAME TO unavailable_signers")
         .await
-        .is_err());
-    new_token
+        .unwrap();
+    signers.prepare_fold(store).await.unwrap();
+    let (during, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    client
+        .batch_execute("ALTER TABLE unavailable_signers RENAME TO grad_local_transfer_signers")
+        .await
+        .unwrap();
+    assert_eq!(
+        signers.open::<String>(store, "GET", &during).await.unwrap(),
+        key
+    );
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    assert!(signers.open::<String>(store, "GET", &during).await.is_err());
+    // Observing a local revocation invalidates the cache immediately.
+    signers.sign(store, "GET", &key, 900).await.unwrap().0
 }
 
 pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String> {
