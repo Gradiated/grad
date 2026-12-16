@@ -112,6 +112,35 @@ async fn migrations_are_serialized_and_repeatable() {
 }
 
 #[tokio::test]
+async fn online_index_name_collision_does_not_mark_migration_applied() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let client = s.client().await.unwrap();
+    client
+        .batch_execute(
+            "DROP INDEX grad_jobs_dataset_fold_history_idx;
+         DELETE FROM grad_schema_migrations WHERE version='0035';
+         CREATE INDEX grad_jobs_dataset_fold_history_idx ON grad_datasets(id);",
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(s.migrate().await, Err(StoreError::Migration {code, ..}) if code == "index_name_conflict")
+    );
+    assert_eq!(s.pending_migrations().await.unwrap(), ["0035"]);
+    client
+        .batch_execute("DROP INDEX grad_jobs_dataset_fold_history_idx")
+        .await
+        .unwrap();
+    assert_eq!(s.migrate().await.unwrap(), ["0035"]);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn dataset_pinning_and_worker_fencing() {
     let Some(db) = Database::new().await else {
         return;

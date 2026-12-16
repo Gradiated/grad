@@ -123,6 +123,23 @@ async fn exercise(url: String, key: String, valid: bool) {
         let error = response(post("integrations").json(&spec), 503).await;
         assert_eq!(error["code"], "secrets_unavailable");
         response(get("datasets"), 200).await;
+        let content = b"{}";
+        let ticket = response(
+            post("uploads").json(&json!({
+                "purpose":"dataset_import","filename":"local.jsonl",
+                "sha256":hex::encode(Sha256::digest(content)),"size_bytes":content.len()
+            })),
+            201,
+        )
+        .await;
+        client
+            .put(format!("{base}{}", ticket["url"].as_str().unwrap()))
+            .body(content.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
         child.kill().await.unwrap();
         return;
     }
