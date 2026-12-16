@@ -22,6 +22,10 @@ The API binds to loopback and prefers port 18787. Use `--port` to pin it. Grad w
 
 Data lives under `$XDG_DATA_HOME/gradiated/local/native` (default `~/.local/share/gradiated/local/native`). Valkey persists an append-only log and syncs it every second. A crash can lose recent stream updates. PostgreSQL retains the completed operations. Set `GRAD_DATABASE_URL` to use a dedicated existing PostgreSQL database or `REDIS_URL` to use an existing Valkey instance. Grad applies migrations to the selected database. Keep the local files together with their database when backing up.
 
+New filesystem transfers use encrypted, signed links. Treat the entire URL as sensitive. Each API process keeps its private signing key in memory. PostgreSQL stores the public verification key and a separate payload encryption key so replicas can read links after restarts. Protect database backups accordingly. Each process rotates its keys daily and checks registration every 30 seconds during use and before signing each fold input list. Concurrent requests share a registration check. After a lookup error, the API can keep signing for up to 60 seconds from the last successful check. Requests share a two-second retry delay within that window. Once it ends, the next request retries immediately. A confirmed missing or changed registration requires a new key. Redeeming a link still requires PostgreSQL. After a restore, request fresh links if earlier ones fail. S3 deployments use S3 presigning instead.
+
+**Upgrading filesystem deployments** — Drain active uploads and downloads before switching all API replicas together. Older replicas cannot read encrypted links. The new server can still verify unexpired signed plaintext links from preview builds with a registered public key. Earlier process-local and integration-key tickets require fresh links. Retry interrupted transfers after upgrading.
+
 **Upgrading from Compose.** Stop the previous stack using the previous CLI. Preserve the volumes and export any data you want to move. The native server starts with separate storage and does not import Docker volumes. When Grad detects old Compose state it saves the previous local profile as `local-compose` (with a numeric suffix if needed). `grad local reset --yes` deletes local native data. It leaves Compose volumes alone.
 
 ## Container deployments
@@ -76,6 +80,8 @@ Public multi-arch container images are published on Docker Hub (no login require
 | [`docker.io/gradiated/grad-trainer`](https://hub.docker.com/r/gradiated/grad-trainer) (CUDA) | `linux/amd64` | `X.Y.Z-gpu`, `latest-gpu` |
 
 Mirror container images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
+
+For dataset imports, keep at least one Python worker polling with `import` enabled. The v0.4.2 and v0.5.0 workers also request `dataset` jobs and advertise `dataset_provider_snapshots`. Upgrade older or custom workers to support both before rolling out the API. Without a compatible worker, Parquet versions stay pending. Monitor `grad_dataset_unfolded_age_seconds` and check that `ready_version` catches up to the imported version. The API does not merge a Parquet backlog on timeout because that can exhaust its memory.
 
 When upgrading to eval workers that send `retry_after_seconds`, upgrade **all API replicas first**. Older replicas can ignore a rate limit delay on completion or claim the job early. Keep the existing eval worker image pinned until the API rollout finishes, then roll the workers. Reverse this order for a rollback.
 

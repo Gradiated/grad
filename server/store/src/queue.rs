@@ -453,8 +453,10 @@ impl Store {
 impl Store {
     /// Avoid provisioning the local ML environment just to browse the dashboard.
     pub async fn needs_worker(&self) -> Result<bool, StoreError> {
-        Ok(self.client().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import')
-            AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now())))",&[]).await?.get(0))
+        Ok(self.client().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
+            AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
+            AND (kind<>'dataset' OR (payload->>'op'='fold' AND (payload->>'retry_at' IS NULL
+              OR (payload->>'retry_at')::timestamptz<=now()) AND (status='queued' OR attempt<max_attempts))))",&[]).await?.get(0))
     }
 }
 

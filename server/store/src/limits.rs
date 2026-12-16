@@ -33,7 +33,8 @@ impl Default for QueueLimits {
 
 impl QueueLimits {
     pub(crate) fn running(self) -> Value {
-        json!({"train":self.train,"import":self.import,"eval":self.eval,"trainer":self.trainer})
+        json!({"train":self.train,"import":self.import,"eval":self.eval,"trainer":self.trainer,
+            "dataset":self.import})
     }
 }
 
@@ -43,6 +44,9 @@ pub(crate) enum Pool<'a> {
     Import,
     Eval,
     Trainer(&'a crate::WorkerCapabilities),
+    /// Dataset folds run on the import workers, with a per-workspace cap of
+    /// the same size as imports' (counted separately).
+    Dataset,
 }
 
 impl Store {
@@ -109,6 +113,7 @@ impl Store {
             Pool::LocalTrain => ("train", self.limits.train, None),
             Pool::Import => ("import", self.limits.import, None),
             Pool::Eval => ("eval", self.limits.eval, None),
+            Pool::Dataset => ("dataset", self.limits.import, None),
         };
         let recipes = worker.and_then(|w| w.recipes.as_deref());
         let models = worker.and_then(|w| w.models.as_deref());

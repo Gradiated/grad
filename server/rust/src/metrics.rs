@@ -432,6 +432,11 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
         );
     }
     let _ = writeln!(out, "grad_usage_flush_lag_seconds {}", sample.data.lag);
+    let _ = writeln!(
+        out,
+        "# TYPE grad_dataset_unfolded_age_seconds gauge\ngrad_dataset_unfolded_age_seconds {}",
+        sample.data.unfolded_age
+    );
     out
 }
 
@@ -580,6 +585,7 @@ mod tests {
                     failures: 2,
                     lag: 12.,
                 }],
+                unfolded_age: 42.,
                 ..Snapshot::default()
             },
         };
@@ -591,5 +597,6 @@ mod tests {
         assert!(text.contains(r#"grad_worker_gpu_utilization_ratio{kind="train"} 0.4"#));
         assert!(text.contains("grad_sources_paused{provider=\"test\"} 1"));
         assert!(text.contains("grad_source_sync_lag_seconds{provider=\"test\"} 12"));
+        assert!(text.contains("grad_dataset_unfolded_age_seconds 42"));
     }
 }
