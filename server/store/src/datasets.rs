@@ -6,27 +6,6 @@ use crate::{new_id, text, RunQuery, Store, StoreError};
 use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
 
-/// Only the delta and the ordered suffix since the latest checkpoint or reset
-/// occupy the worker's change-input directory. The base streams separately.
-pub(crate) async fn pending_input_bytes(tx: &Transaction<'_>, id: &str) -> Result<i64, StoreError> {
-    Ok(tx.query_one("WITH last_fold AS (
-        SELECT version,delta_fold FROM (
-            SELECT version,delta_fold FROM grad_dataset_versions WHERE dataset_id=$1
-                AND state IN ('ready','superseded') AND (base_fold IS NOT NULL OR delta_fold IS NOT NULL)
-            UNION ALL
-            SELECT (payload#>>'{result,version}')::int,payload#>>'{result,delta_fold}'
-            FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold' AND status='completed'
-                AND payload->>'dataset_id'=$1 AND payload#>>'{result,version}' IS NOT NULL
-        ) f ORDER BY version DESC,delta_fold NULLS FIRST LIMIT 1),
-        parts AS (SELECT version,coalesce(batch,2147483647) AS batch,id,bytes,resets FROM grad_dataset_parts
-            WHERE dataset_id=$1 AND version>coalesce((SELECT version FROM last_fold),0)),
-        reset AS (SELECT version,batch,id FROM parts WHERE resets ORDER BY version DESC,batch DESC,id DESC LIMIT 1)
-        SELECT (CASE WHEN EXISTS(SELECT FROM reset) THEN 0 ELSE
-          coalesce((SELECT bytes FROM grad_dataset_folds WHERE id=(SELECT delta_fold FROM last_fold)),0) END
-          + coalesce(sum(bytes),0))::bigint FROM parts p LEFT JOIN reset r ON true
-          WHERE r.id IS NULL OR (p.version,p.batch,p.id)>=(r.version,r.batch,r.id)",&[&id]).await?.try_get(0)?)
-}
-
 pub struct DatasetRecords {
     pub id: String,
     pub name: String,
@@ -169,17 +148,9 @@ impl Store {
         let mut replayed = false;
         if previous.is_empty() {
             let ready = row.try_get::<_, i32>(1)?;
-            let pending = current != ready;
             // Each accepted write can pin its own version. Bound the outstanding
             // queue rather than silently skipping versions promised to callers.
             if current.saturating_sub(ready) >= 32 && push {
-                return Err(StoreError::DatasetBusy);
-            }
-            // Never fold through a placeholder view or legacy recovery. A Parquet
-            // import can accept another version while its worker is busy.
-            if pending
-                && ((ready == 0 && row.try_get::<_, bool>(2)?) || self.fold_blocked(tx, id).await?)
-            {
                 return Err(StoreError::DatasetBusy);
             }
             for (i, r) in data.iter_mut().enumerate() {
@@ -190,11 +161,28 @@ impl Store {
                     r["id"] = json!(format!("rec_{}", &hash(format!("{fingerprint}:{i}"))[..16]));
                 }
             }
-            let history = if pending {
+            let history = if current != ready {
                 None
             } else {
-                Some(self.load_parts(tx, workspace, id, current).await?)
+                let read = async {
+                    Self::check_read_size(tx, id, current).await?;
+                    self.read_parts_for_version(tx, workspace, id, current, Some(32 * 1024 * 1024))
+                        .await
+                }
+                .await;
+                match read {
+                    Ok(rows) => Some(rows),
+                    Err(StoreError::PreviewTooLarge) => None,
+                    Err(err) => return Err(err),
+                }
             };
+            // Never fold through a placeholder view or legacy recovery. A Parquet
+            // import can accept another version while its worker is busy.
+            if history.is_none()
+                && ((ready == 0 && row.try_get::<_, bool>(2)?) || self.fold_blocked(tx, id).await?)
+            {
+                return Err(StoreError::DatasetBusy);
+            }
             let version = current.checked_add(1).ok_or(StoreError::Conflict)?;
             let n = data.len() as i64;
             let updates = data
@@ -221,16 +209,8 @@ impl Store {
                     hash(&bytes)
                 ),
             };
-            if pending
-                && !import_fits(
-                    1,
-                    n,
-                    pending_input_bytes(tx, id)
-                        .await?
-                        .saturating_add(bytes.len() as i64),
-                )
-            {
-                return Err(StoreError::DatasetBusy);
+            if !import_fits(1, n, bytes.len() as i64) {
+                return Err(StoreError::InvalidRecord);
             }
             tx.execute("INSERT INTO grad_dataset_parts (dataset_id,version,key,count,rows,sha256,push_sha256,bytes,idempotency_key,format,updates,created_at,request_hash)
                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'parquet',$10,now(),$11)",

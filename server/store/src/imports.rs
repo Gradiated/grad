@@ -204,14 +204,12 @@ impl Store {
             }
         };
         // Avoid downloading a whole source just to reject a legacy append.
-        // A full provider sync starts with a reset and needs no prior parts.
         if !replay {
             if let Some(row) = tx.query_opt(
                 "SELECT j.workspace_id,j.payload,p.id,p.key,p.sha256,j.attempt FROM grad_jobs j JOIN grad_datasets d
                    ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
                  JOIN grad_dataset_parts p ON p.dataset_id=d.id AND p.format='jsonl'
                  WHERE j.id=$1 AND NOT (j.payload ? 'artifact')
-                   AND NOT (coalesce(j.payload->'source'->>'kind','')='provider' AND coalesce(j.payload->'source'->>'full','false')='true')
                      AND p.key IS NOT NULL AND p.version<=d.version
                      AND NOT EXISTS (SELECT FROM grad_dataset_parts r WHERE r.dataset_id=d.id AND r.resets
                        AND r.version<=d.version AND (r.version,coalesce(r.batch,2147483647),r.id)>
@@ -279,15 +277,15 @@ impl Store {
                  FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0)),
                  greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
                      WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
-                     <=now()-interval '15 minutes' AND NOT (j.payload ? 'continuation') AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
-                     AND f.payload->>'dataset_id'=d.id AND (f.status='queued'
+                     <=now()-(CASE WHEN j.payload ? 'continuation' THEN interval '24 hours' ELSE interval '15 minutes' END) AND NOT EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
+                     AND f.payload->>'dataset_id'=d.id AND ((f.status='queued' AND f.created_at>now()-interval '15 minutes')
                      OR (f.status='running' AND f.lease_expires_at>now())))
                  FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
                  WHERE j.id=$1 AND j.payload->'source'->>'kind'='provider'", &[&id]).await? {
                 let head: i32 = row.try_get(2)?;
                 if head > row.try_get::<_,i32>(3)? {
                     if row.try_get::<_,bool>(4)? {
-                        let error = "Dataset version still pending after 15 minutes. Check the dataset fold worker and retry the sync.";
+                        let error = "Dataset version still pending after the sync wait limit. Check the dataset fold worker and retry the sync.";
                         tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                             worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&error]).await?;
                         crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
@@ -471,12 +469,8 @@ impl Store {
                     bytes = bytes.saturating_add(part.try_get(1)?);
                     rows = rows.saturating_add(part.try_get(5)?);
                 }
-                // Account for the previous delta and all still-unfolded parts.
-                // A reset discards both, so needs only its own inputs.
-                if !parts.is_empty() && !parts.iter().any(|r| r.get::<_, bool>(2)) {
-                    bytes =
-                        bytes.saturating_add(crate::datasets::pending_input_bytes(&tx, &ds).await?);
-                }
+                // Each pending version is published in its own fold. A backlog
+                // cannot make an otherwise valid version too large.
                 if !crate::datasets::import_fits(parts.len(), rows, bytes) {
                     status = "failed";
                     error=Some("Import exceeds the worker fold input limit. Split it into smaller imports or increase the worker disk budget.");

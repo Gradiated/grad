@@ -1143,6 +1143,32 @@ async fn an_import_never_sends_legacy_parts_to_api_recovery() {
 }
 
 #[tokio::test]
+async fn large_ready_history_is_not_loaded_for_a_push() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "wide", &json!({})).await.unwrap();
+    s.append_records("a", "wide", &[json!({"id":"first","prompt":"one"})], None)
+        .await
+        .unwrap();
+    s.client()
+        .await
+        .unwrap()
+        .batch_execute("UPDATE grad_dataset_parts SET key='never-read',rows=100001")
+        .await
+        .unwrap();
+    let result = s
+        .append_records("a", "wide", &[json!({"id":"second","prompt":"two"})], None)
+        .await
+        .unwrap();
+    assert_eq!(result["version"], 2);
+    assert_eq!(result["ready_version"], 1);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn a_push_cannot_merge_a_pending_import_in_the_api() {
     let Some(db) = Database::new().await else {
         return;
@@ -1434,9 +1460,9 @@ async fn expanded_delta_compacts_before_leasing_the_next_version() {
     client.batch_execute("INSERT INTO grad_datasets(id,workspace_id,name,version,ready_version,record_count,created_at,updated_at)
         VALUES('ds_a','a','wide',2,1,1,now(),now());
         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
-        VALUES('delta','ds_a','delta',1,0,1,1,57599999999,now());
+        VALUES('delta','ds_a','delta',1,0,1,1,57600000001,now());
         INSERT INTO grad_dataset_fold_files(fold_id,bucket,ordinal,key,rows,records,bytes)
-        VALUES('delta',0,0,'delta.parquet',1,1,57599999999);
+        VALUES('delta',0,0,'delta.parquet',1,1,57600000001);
         INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at,delta_fold)
         VALUES('ds_a',1,'ready',1,now(),now(),'delta');
         INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES('ds_a',2,now());
@@ -1499,11 +1525,8 @@ async fn provider_queries_only_retain_requested_records() {
         .await
         .unwrap();
     let client = s.client().await.unwrap();
-    client.batch_execute("UPDATE grad_datasets SET ready_version=0; UPDATE grad_dataset_versions SET state='pending',ready_at=NULL").await.unwrap();
-    s.recover_pending_datasets().await.unwrap();
-    fold_as_worker(s, &rows, 2).await;
     client
-        .batch_execute("UPDATE grad_dataset_parts SET key='never-read'")
+        .batch_execute("UPDATE grad_dataset_parts SET bytes=40000000")
         .await
         .unwrap();
     s.sync_source("a", source["id"].as_str().unwrap(), json!({}))
@@ -1521,6 +1544,18 @@ async fn provider_queries_only_retain_requested_records() {
         .unwrap()
         .is_empty());
     let keys = ["second"].into_iter().collect();
+    assert_eq!(
+        s.source_records("a", id, 1, Some(&keys)).await.unwrap(),
+        vec![rows[1].clone()]
+    );
+    // Same pin after compaction. Now the raw inputs must not be read.
+    client.batch_execute("UPDATE grad_datasets SET ready_version=0; UPDATE grad_dataset_versions SET state='pending',ready_at=NULL").await.unwrap();
+    s.recover_pending_datasets().await.unwrap();
+    fold_as_worker(s, &rows, 2).await;
+    client
+        .batch_execute("UPDATE grad_dataset_parts SET key='never-read'")
+        .await
+        .unwrap();
     assert_eq!(
         s.source_records("a", id, 1, Some(&keys)).await.unwrap(),
         vec![rows[1].clone()]
@@ -1573,13 +1608,23 @@ async fn rejected_incremental_sync_preserves_pending_full_sync() {
         .unwrap();
     let req = json!({"worker_id":"test","worker_key":"test"});
     assert!(s.claim_import(&req).await.unwrap().is_none());
-    let next = s.claim_import(&req).await.unwrap().unwrap();
+    let next = client.query_one("SELECT id FROM grad_jobs WHERE kind='import' AND status='queued' AND payload#>>'{source,full}'='true'", &[]).await.unwrap();
+    // A provider rescan is still a merge. It must not bypass the same bad
+    // JSONL input that failed the previous incremental attempt.
+    assert!(s.claim_import(&req).await.unwrap().is_none());
     assert_eq!(
-        s.source_worker_spec("a", next["id"].as_str().unwrap())
+        client
+            .query_one(
+                "SELECT status FROM grad_jobs WHERE id=$1",
+                &[&next.get::<_, String>(0)]
+            )
             .await
-            .unwrap()["full"],
-        true
+            .unwrap()
+            .get::<_, String>(0),
+        "failed"
     );
+    drop(client);
+    db.cleanup().await;
 }
 
 #[tokio::test]
@@ -1645,6 +1690,18 @@ async fn a_source_sync_waits_for_its_dataset_to_fold() {
         .batch_execute("DELETE FROM grad_jobs WHERE id='slow-fold'")
         .await
         .unwrap();
+    client.batch_execute("UPDATE grad_jobs SET payload=payload||'{\"continuation\":true}'::jsonb WHERE kind='import'").await.unwrap();
+    assert!(s.claim_import(&req).await.unwrap().is_none());
+    assert_eq!(
+        client
+            .query_one("SELECT status FROM grad_jobs WHERE kind='import'", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+        "queued"
+    );
+    client.batch_execute("UPDATE grad_jobs SET created_at=now()-interval '25 hours' WHERE kind='import';
+        UPDATE grad_dataset_versions SET created_at=now()-interval '25 hours' WHERE state='pending'").await.unwrap();
     assert!(s.claim_import(&req).await.unwrap().is_none());
     assert_eq!(
         client
@@ -2707,6 +2764,17 @@ async fn final_scores_survive_a_crash_before_aggregation() {
     assert_eq!(
         s.due_score_finalizations().await.unwrap(),
         vec![("a".to_owned(), "eval".to_owned())]
+    );
+    assert!(
+        client
+            .query_one(
+                "SELECT updated_at<now()-interval '30 seconds' FROM grad_jobs WHERE id='eval'",
+                &[]
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0),
+        "retries must not extend the expiry clock"
     );
     assert!(s.due_score_finalizations().await.unwrap().is_empty());
     drop(client);
@@ -3927,6 +3995,9 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
                     .await
                     .unwrap();
             }
+        }
+        if name == "alone" {
+            client.execute("UPDATE grad_dataset_parts SET bytes=60000000000 WHERE dataset_id=$1 AND version=1",&[&id]).await.unwrap();
         }
         let tx = client.transaction().await.unwrap();
         let input = s.fold_input(&tx, &id).await.unwrap().unwrap();

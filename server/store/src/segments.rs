@@ -72,6 +72,7 @@ pub(crate) async fn matching_records(
     objects: &crate::Objects,
     key: &str,
     ids: &std::collections::BTreeSet<&str>,
+    arrival_order: bool,
     remaining: usize,
 ) -> Result<(Vec<Value>, usize)> {
     use futures_util::TryStreamExt;
@@ -88,7 +89,7 @@ pub(crate) async fn matching_records(
     tokio::task::spawn_blocking(move || {
         let file = SerializedFileReader::new(file).map_err(bad)?;
         let mut budget = Some(remaining);
-        let rows = decode_file(&file, false, &mut budget, Some(&wanted))?;
+        let rows = decode_file(&file, arrival_order, &mut budget, Some(&wanted))?;
         Ok((rows, budget.unwrap_or_default()))
     })
     .await

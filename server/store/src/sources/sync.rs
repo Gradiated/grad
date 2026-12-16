@@ -200,6 +200,7 @@ impl Store {
                             self.objects()?,
                             text(f, "key")?,
                             ids,
+                            false,
                             left,
                         )
                         .await?;
@@ -212,6 +213,43 @@ impl Store {
         }
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
+        // A ready inline append has no exact-version manifest. Filter each
+        // raw part before retaining rows, preserving sequence within the part.
+        if let Some(ids) = ids {
+            let parts = tx
+                .query(
+                    "SELECT key,format,resets FROM grad_dataset_parts
+                WHERE dataset_id=$1 AND version<=$2 ORDER BY version,batch,id",
+                    &[&dataset, &(version as i32)],
+                )
+                .await?;
+            let start = parts
+                .iter()
+                .rposition(|r| r.get::<_, bool>(2))
+                .unwrap_or_default();
+            let active = &parts[start..];
+            if active.iter().all(|r| r.get::<_, &str>(1) == "parquet") {
+                tx.commit().await?;
+                drop(client);
+                let mut rows = Vec::new();
+                let mut left = 32 * 1024 * 1024;
+                for part in active {
+                    if let Some(key) = part.try_get::<_, Option<&str>>(0)? {
+                        let (batch, remaining) = crate::segments::matching_records(
+                            self.objects()?,
+                            key,
+                            ids,
+                            true,
+                            left,
+                        )
+                        .await?;
+                        rows.extend(batch);
+                        left = remaining;
+                    }
+                }
+                return Ok(crate::segments::merge_for_source(rows));
+            }
+        }
         Self::check_read_size(&tx, dataset, version as i32).await?;
         let rows = self
             .read_parts_for_version(&tx, ws, dataset, version as i32, Some(32 * 1024 * 1024))

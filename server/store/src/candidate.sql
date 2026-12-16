@@ -21,8 +21,8 @@ WHERE j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
       SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id'
       AND (greatest(j.created_at,coalesce((SELECT min(v.created_at) FROM grad_dataset_versions v
           WHERE v.dataset_id=d.id AND v.state='pending' AND v.version>d.ready_version),d.updated_at))
-          > now()-interval '15 minutes' OR j.payload ? 'continuation' OR EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
-                     AND f.payload->>'dataset_id'=d.id AND (f.status='queued'
+          > now()-(CASE WHEN j.payload ? 'continuation' THEN interval '24 hours' ELSE interval '15 minutes' END) OR EXISTS (SELECT FROM grad_jobs f WHERE f.kind='dataset' AND f.payload->>'op'='fold'
+                     AND f.payload->>'dataset_id'=d.id AND ((f.status='queued' AND f.created_at>now()-interval '15 minutes')
                      OR (f.status='running' AND f.lease_expires_at>now()))))
       AND d.version>greatest(d.ready_version,
           coalesce((SELECT max(v.version) FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0))))

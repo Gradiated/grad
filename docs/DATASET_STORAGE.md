@@ -198,8 +198,8 @@ the interval of its last fold leaves the fold to maintenance, so a constantly sy
 dataset rewrites its delta at most every two minutes, never per sync. The
 maintenance loop queues folds for any pending version a commit missed.
 
-**Concurrent writes.** A push to a ready dataset still merges inline. While a worker is
-publishing an import, a push stages a separate version. At 32 outstanding versions new
+**Concurrent writes.** A push merges inline only when the ready history fits the preview
+limits. Larger histories and pending imports use a separate worker-published version. At 32 outstanding versions new
 pushes receive a retryable `dataset_busy` response. A score writeback releases its evaluator
 lease immediately and reports completion once the scored version is readable.
 
@@ -209,7 +209,8 @@ part. Larger parts require a replacement import. Record previews, filters, rende
 exports still merge raw parts. These APIs return `dataset_preview_too_large` (422) above
 100,000 input rows or 32 MiB of stored or decoded input since the last reset. Provider
 lookups on a folded version scan matching buckets one file at a time, retaining only
-requested IDs within the decoded byte limit. An empty lookup checks the version pin only.
+requested IDs within the decoded byte limit. Queries by ID without an exact folded
+version scan active Parquet parts with the same retention limit. An empty lookup checks the version pin only.
 
 **Bounded disk.** A fold downloads the delta and the new parts (at most the delta cap), then a
 major fold takes the base one input bucket at a time: download it, write the new bucket files,
@@ -273,7 +274,10 @@ parts. The cut is at whole versions, and always at least one.
   base folds in 128M chunks, each rewriting the base.
 - A version folds whole. Before advancing the dataset head, the server rejects an import
   above 10,000 parts, 128M rows, or `GRAD_DATASET_FOLD_MAX_INPUT_BYTES` (57.6 GB by default).
-  Leave additional worker disk space for the base bucket and temporary files.
+  The limit applies per incoming version. A worker compacts an expanded delta separately
+  before taking the next version. An existing delta or previously accepted version can
+  exceed a subsequently lowered limit and still runs alone. Reserve disk for the largest
+  outstanding input, the base bucket and temporary files.
 - Past 64 buckets, a fold partitions into 64 groups, and each bucket's merge opens its group's
   files. Measured at 1,024 buckets (200k rows of 2 KB): 55 s, against 48 s with one group per
   bucket. That's per-bucket overhead, not data read: the hash filter is pushed into the scan.

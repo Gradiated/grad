@@ -167,8 +167,9 @@ impl Store {
                 "WITH due AS (
             SELECT id FROM grad_jobs WHERE kind='eval' AND status='awaiting_scores'
               AND payload ? 'finalize_scores' AND updated_at<now()-interval '30 seconds'
+              AND coalesce((payload->>'score_retry_at')::timestamptz,updated_at)<=now()
             ORDER BY updated_at LIMIT 4 FOR UPDATE SKIP LOCKED)
-            UPDATE grad_jobs j SET updated_at=now() FROM due WHERE j.id=due.id
+            UPDATE grad_jobs j SET payload=j.payload||jsonb_build_object('score_retry_at',now()+interval '30 seconds') FROM due WHERE j.id=due.id
             RETURNING j.workspace_id,j.id",
                 &[],
             )

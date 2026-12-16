@@ -209,6 +209,16 @@ impl Objects {
                         return Err(StoreError::InvalidRecord);
                     }
                 }
+                let kinds = batch
+                    .column_by_name("kind")
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+                    .ok_or(StoreError::InvalidRecord)?;
+                if kinds
+                    .iter()
+                    .any(|k| !matches!(k, Some("record" | "update")))
+                {
+                    return Err(StoreError::InvalidRecord);
+                }
                 let seq = batch
                     .column_by_name("seq")
                     .and_then(|c| c.as_any().downcast_ref::<arrow_array::Int64Array>())
