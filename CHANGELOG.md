@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Nix users can run the CLI with `nix run github:Gradiated/grad` or install it with `nix profile install github:Gradiated/grad`.
+
 - Helm users can set a deadline for the migration Job.
 
 - Helm migrations can use a separate PostgreSQL Secret from the API.
