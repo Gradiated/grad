@@ -11,7 +11,11 @@ use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{io::Read, path::PathBuf};
+use std::{
+    io::Read,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
 
@@ -29,7 +33,7 @@ pub(super) struct Uploads {
     directory: PathBuf,
     tickets: Tickets<Ticket>,
     // Stateless local download grants use a dedicated key, separate from PUT grants.
-    read_cipher: std::sync::Arc<aes_gcm::Aes256Gcm>,
+    read_cipher: Arc<OnceLock<Result<aes_gcm::Aes256Gcm>>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -51,12 +55,21 @@ fn validate_hash(sha: &str) -> Result<()> {
 }
 
 impl Uploads {
-    pub fn new(directory: PathBuf) -> Result<Self> {
-        Ok(Self {
+    pub fn new(directory: PathBuf) -> Self {
+        Self {
             directory,
             tickets: Tickets::new(),
-            read_cipher: std::sync::Arc::new(transfer::read_cipher()?),
-        })
+            read_cipher: Default::default(),
+        }
+    }
+
+    // Only local reads need this key. An invalid optional key must not
+    // prevent startup or disable S3-backed installations.
+    fn read_cipher(&self) -> Result<&aes_gcm::Aes256Gcm> {
+        self.read_cipher
+            .get_or_init(transfer::read_cipher)
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     fn location(&self, workspace: &str, sha: &str) -> Result<PathBuf> {
@@ -309,7 +322,7 @@ pub(crate) async fn receive_get(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> Result<Body> {
-    let key: String = transfer::decrypt(&state.uploads.read_cipher, &token)?;
+    let key: String = transfer::decrypt(state.uploads.read_cipher()?, &token)?;
     Ok(Body::from_stream(
         state.store.objects()?.stream(&key).await?,
     ))
@@ -331,7 +344,7 @@ pub(crate) async fn fold_url(state: &AppState, key: &str, seconds: u64) -> Resul
 
 fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
     let (token, _) = transfer::seal(
-        &state.uploads.read_cipher,
+        state.uploads.read_cipher()?,
         &key,
         time::OffsetDateTime::now_utc() + std::time::Duration::from_secs(seconds),
     )?;

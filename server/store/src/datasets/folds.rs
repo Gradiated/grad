@@ -1175,6 +1175,7 @@ async fn commit_fold(
             Some(_) => integer(result, "rows")?,
         }
     };
+    let bytes = all.iter().map(|f| f.bytes).sum::<i64>();
     let fold = new_id("fld");
     tx.execute(
         "INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,job_id,created_at)
@@ -1187,7 +1188,7 @@ async fn commit_fold(
             &bits,
             &rows,
             &records,
-            &all.iter().map(|f| f.bytes).sum::<i64>(),
+            &bytes,
             &job,
         ],
     )
@@ -1223,10 +1224,16 @@ async fn commit_fold(
     if !pending {
         // Made ready (or superseded, or covered by a ready version) inline: the
         // version keeps its read plan; the next fold finds these files on this job.
+        // A later fold retires the checkpoint but the load report still
+        // needs this job's measurements. Keep no storage keys in the stats.
+        let summary = json!({
+            "result": {"version":input.version,"base_fold":base,"delta_fold":delta},
+            "fold_stats": {"kind":kind,"version":input.version,"bucket_bits":bits,
+                "rows":rows,"records":records,"bytes":bytes,"files":all.len()}
+        });
         tx.execute(
-            "UPDATE grad_jobs SET payload=payload||jsonb_build_object('result',
-               jsonb_build_object('version',$2::int,'base_fold',$3::text,'delta_fold',$4::text)) WHERE id=$1",
-            &[&job, &input.version, &base, &delta],
+            "UPDATE grad_jobs SET payload=payload||$2::jsonb WHERE id=$1",
+            &[&job, &summary],
         )
         .await?;
         return Ok(true);

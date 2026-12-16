@@ -2714,6 +2714,17 @@ async fn folds_catch_up_inline_versions_in_bounded_chunks() {
         .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].get::<_, i32>(0), 2);
+    let retired: Value = client
+        .query_one("SELECT payload FROM grad_jobs WHERE id=$1", &[&job])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(retired.get("result").is_none());
+    assert_eq!(
+        retired["fold_stats"],
+        json!({"kind":"base","version":1,"bucket_bits":spec["bucket_bits"],
+        "rows":0,"records":1,"bytes":0,"files":0})
+    );
     drop(client);
     db.cleanup().await;
 }
