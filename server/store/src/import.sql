@@ -6,11 +6,18 @@ SELECT jsonb_build_object(
     'dropped_count',coalesce(j.payload->'dropped_count','0'),
     'detected_scores',coalesce(j.payload->'detected_scores','[]'),
     'drop_reasons',coalesce(j.payload->'drop_reasons','[]'),
-    'dataset_version',j.payload->'dataset_version', 'error',j.last_error,
+    'dataset_version',CASE WHEN j.status='completed' THEN j.payload->'dataset_version' END, 'error',j.last_error,
     'created_at',j.created_at, 'updated_at',j.updated_at
 ) || CASE WHEN jsonb_typeof(j.payload->'sync')='object' THEN
       jsonb_build_object('sync',(j.payload->'sync') - 'checkpoint') ELSE '{}'::jsonb END
 FROM (
-    SELECT id,workspace_id,payload->>'dataset' AS name,status,payload,attempt,last_error,created_at,updated_at
-    FROM grad_jobs WHERE kind='import' AND NOT (payload ? 'artifact')
+    -- The worker lease ends when it commits parts. Clients wait for publication
+    -- before consuming the version, including when filtering imports by status.
+    SELECT i.id,i.workspace_id,i.payload->>'dataset' AS name,
+           CASE WHEN i.status='completed' AND (i.payload->>'dataset_version')::int>d.ready_version
+                THEN 'running' ELSE i.status END AS status,
+           i.payload,i.attempt,i.last_error,i.created_at,i.updated_at
+    FROM grad_jobs i LEFT JOIN grad_datasets d
+      ON d.id=i.payload->>'dataset_id' AND d.workspace_id=i.workspace_id
+    WHERE i.kind='import' AND NOT (i.payload ? 'artifact')
 ) j WHERE true

@@ -101,6 +101,55 @@ impl Objects {
         }
         Path::parse(key).map_err(|_| StoreError::InvalidRecord)
     }
+    /// Validate the worker's Parquet envelope before staging, without reading data pages.
+    pub(crate) async fn check_import_part(
+        &self,
+        key: &str,
+        size: u64,
+        rows: i64,
+    ) -> Result<(), StoreError> {
+        use parquet::file::metadata::ParquetMetaDataReader;
+        let client = self.client()?;
+        let path = Self::path(key)?;
+        let start = size.saturating_sub(64 * 1024);
+        let tail = client.get_range(&path, start..size).await.map_err(err)?;
+        if tail.len() < 12 || !tail.ends_with(b"PAR1") {
+            return Err(StoreError::InvalidRecord);
+        }
+        let end = tail.len() - 8;
+        let len = u32::from_le_bytes(tail[end..end + 4].try_into().unwrap()) as u64;
+        // Never allocate an unbounded range based on a worker-supplied length.
+        if len > 8 * 1024 * 1024 || len + 12 > size {
+            return Err(StoreError::InvalidRecord);
+        }
+        let header = if start == 0 {
+            tail.slice(..4)
+        } else {
+            client.get_range(&path, 0..4).await.map_err(err)?
+        };
+        if header.as_ref() != b"PAR1" {
+            return Err(StoreError::InvalidRecord);
+        }
+        let footer = if len <= end as u64 {
+            tail.slice(end - len as usize..end)
+        } else {
+            client
+                .get_range(&path, size - 8 - len..size - 8)
+                .await
+                .map_err(err)?
+        };
+        let metadata = ParquetMetaDataReader::decode_metadata(&footer)
+            .map_err(|_| StoreError::InvalidRecord)?;
+        let schema = metadata.file_metadata().schema_descr();
+        if metadata.file_metadata().num_rows() != rows
+            || !["id", "id_hash", "payload"]
+                .iter()
+                .all(|name| schema.columns().iter().any(|c| c.path().string() == *name))
+        {
+            return Err(StoreError::InvalidRecord);
+        }
+        Ok(())
+    }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
         Ok(self
             .client()?

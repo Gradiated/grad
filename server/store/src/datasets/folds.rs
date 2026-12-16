@@ -567,56 +567,6 @@ impl Store {
         Ok(true)
     }
 
-    /// The dataset for a reader of its latest version. A small dataset (no
-    /// base yet: its folds take seconds) waits up to `wait` for a fold already
-    /// queued or running, so a read right after an import sees it. A large one
-    /// serves its last ready version at once. A read never queues a fold.
-    pub async fn settled_dataset(
-        &self,
-        ws: &str,
-        reference: &str,
-        wait: std::time::Duration,
-    ) -> Result<Option<Value>> {
-        let Some(dataset) = self.dataset(ws, reference).await? else {
-            return Ok(None);
-        };
-        let head = dataset["version"].as_i64().unwrap_or_default();
-        if dataset["ready_version"].as_i64() >= Some(head) {
-            return Ok(Some(dataset));
-        }
-        let id = text(&dataset, "id")?.to_owned();
-        let waits: bool = self
-            .client()
-            .await?
-            .query_one(
-                "SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind='dataset' AND payload->>'op'='fold'
-                   AND status IN ('queued','running') AND payload->>'dataset_id'=$1)
-                 AND NOT EXISTS(SELECT 1 FROM grad_dataset_versions v JOIN grad_datasets d ON d.id=v.dataset_id
-                   WHERE d.id=$1 AND v.version=d.ready_version AND v.base_fold IS NOT NULL)",
-                &[&id],
-            )
-            .await?
-            .try_get(0)?;
-        let deadline = tokio::time::Instant::now() + wait;
-        while waits && tokio::time::Instant::now() < deadline {
-            let ready: i32 = self
-                .client()
-                .await?
-                .query_one(
-                    "SELECT ready_version FROM grad_datasets WHERE id=$1",
-                    &[&id],
-                )
-                .await?
-                .try_get(0)?;
-            if i64::from(ready) >= head {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        // Read it again either way: a fold may have finished since the first read.
-        self.dataset(ws, &id).await
-    }
-
     /// Leases a fold to a dataset worker with its input as storage keys; the
     /// API signs them. A fold with nothing left to fold completes unclaimed.
     pub async fn claim_fold(&self, req: &Value) -> Result<Option<Value>> {
@@ -727,6 +677,10 @@ impl Store {
                      AND (j.status='queued' OR (j.status='running' AND j.lease_expires_at<=now()
                        AND j.attempt<j.max_attempts))
                      AND (j.payload->>'retry_at' IS NULL OR (j.payload->>'retry_at')::timestamptz<=now())
+                     AND (j.kind<>'import' OR j.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
+                         OR j.created_at <= now() - interval '15 minutes' OR NOT EXISTS (
+                         SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.version>greatest(d.ready_version,
+                             coalesce((SELECT max(v.version) FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0))))
                      -- Only workspaces with room, as candidate.sql decides.
                      AND (SELECT count(*) FROM grad_jobs a WHERE a.kind=j.kind AND a.workspace_id=j.workspace_id
                        AND a.status='running' AND a.lease_expires_at>now())<$1::int),
@@ -1270,9 +1224,10 @@ async fn commit_fold(
         &[&input.dataset_id, &input.version],
     )
     .await?;
+    crate::imports::publish_benchmark(tx, &input.dataset_id, published, input.version).await?;
     tx.execute(
         "UPDATE grad_datasets SET ready_version=greatest(ready_version,$2),
-           record_count=CASE WHEN version=$2 THEN $3 ELSE record_count END WHERE id=$1",
+           record_count=$3 WHERE id=$1",
         &[&input.dataset_id, &input.version, &records],
     )
     .await?;

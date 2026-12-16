@@ -112,23 +112,10 @@ pub(super) async fn get(
     Ok(crate::console::Resource::Dataset.json(
         state
             .store
-            .settled_dataset(ws, &name, read_wait())
+            .dataset(ws, &name)
             .await?
             .ok_or_else(|| missing(&name))?,
     ))
-}
-
-/// How long a read of a small dataset's latest version waits for its fold.
-fn read_wait() -> std::time::Duration {
-    static WAIT: std::sync::LazyLock<std::time::Duration> = std::sync::LazyLock::new(|| {
-        let seconds = std::env::var("GRAD_DATASET_READ_WAIT_SECONDS")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|s| (0. ..=60.).contains(s))
-            .unwrap_or(10.);
-        std::time::Duration::from_secs_f64(seconds)
-    });
-    *WAIT
 }
 
 #[derive(Deserialize)]
@@ -496,7 +483,14 @@ async fn register_part(
         return Err(Problem::invalid("Expected part metadata."));
     }
     body["worker_key"] = json!(w.key);
-    Ok(Json(s.store.import_part(&id, &body).await?))
+    Ok(Json(s.store.import_part(&id, &body).await.map_err(
+        |err| match err {
+            StoreError::InvalidRecord => {
+                Problem::invalid("Invalid dataset part metadata or Parquet file.")
+            }
+            other => Problem::from(other),
+        },
+    )?))
 }
 pub(crate) async fn claim_import(s: &AppState, req: &Value) -> Result<Option<Value>> {
     let Some(mut job) = s.store.claim_import(req).await? else {

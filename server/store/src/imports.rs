@@ -28,6 +28,35 @@ fn benchmark_metadata(name: &str) -> Option<Value> {
     )
 }
 
+/// Activate the last benchmark covered by this publication, including a push
+/// that incorporated pending imports before their worker finished.
+pub(crate) async fn publish_benchmark(
+    tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
+    ds: &str,
+    previous: i32,
+    version: i32,
+) -> Result<()> {
+    let row = tx
+        .query_opt(
+            "SELECT j.payload->'source'->>'benchmark' FROM grad_dataset_parts p
+        JOIN grad_jobs j ON j.id=p.job_id WHERE p.dataset_id=$1 AND p.version>$2 AND p.version<=$3
+        AND j.kind='import' AND j.payload->'source'->>'benchmark' IS NOT NULL
+        ORDER BY p.version DESC LIMIT 1",
+            &[&ds, &previous, &version],
+        )
+        .await?;
+    if let Some(row) = row {
+        if let Some(metadata) = benchmark_metadata(row.try_get(0)?) {
+            tx.execute(
+                "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
+                &[&ds, &metadata],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 fn integer(v: &Value, key: &str) -> Result<i32> {
     v[key]
         .as_u64()
@@ -111,11 +140,33 @@ impl Store {
                 id
             }
         };
+        // A provider waiting for publication becomes eligible after 15 minutes.
+        // Recheck under the dataset lock so a concurrent commit cannot change its pin.
+        if !replay {
+            if let Some(row) = tx.query_opt(
+                "SELECT j.workspace_id,j.payload,d.version>greatest(d.ready_version,coalesce((SELECT max(v.version)
+                 FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0)),
+                 j.created_at<=now()-interval '15 minutes'
+                 FROM grad_jobs j JOIN grad_datasets d ON d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id
+                 WHERE j.id=$1 AND j.payload->'source'->>'kind'='provider' FOR UPDATE OF d", &[&id]).await? {
+                if row.try_get::<_,bool>(2)? {
+                    if row.try_get::<_,bool>(3)? {
+                        let error = "Dataset version still pending after 15 minutes. Check the dataset fold worker and retry the sync.";
+                        tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                            worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&error]).await?;
+                        crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
+                            &json!({"status":"failed","error":error}), "failed", self.policy.max_attempts).await?;
+                    }
+                    tx.commit().await?;
+                    return Ok(None);
+                }
+            }
+        }
         // Pin the readable version per attempt, including retries. Keep it
         // outside the public source descriptor and any continuation job.
         let row=tx.query_one("UPDATE grad_jobs j SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
               payload=CASE WHEN NOT $5 AND payload->'source'->>'kind'='provider' THEN payload||jsonb_build_object(
-                'source_version',(SELECT ready_version FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id))
+                'source_version',(SELECT version FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.workspace_id=j.workspace_id))
                 ELSE payload END,
               lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
              WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload",
@@ -165,6 +216,9 @@ impl Store {
         if size < 8 || count > rows || updates < 0 || updates > rows || scores.len() > 1000 {
             return Err(StoreError::InvalidRecord);
         }
+        self.objects()?
+            .check_import_part(&key, size as u64, rows)
+            .await?;
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let job = lock(&tx, id, req).await?;
@@ -187,6 +241,7 @@ impl Store {
         let artifact = payload.get("artifact").is_some();
         let attempt = integer(req, "attempt")?;
         let mut status = text(req, "status")?;
+        let mut error = req["error"].as_str();
         match status {
             "completed" if artifact => {
                 let sha = digest(req, "upload_id")?;
@@ -216,9 +271,9 @@ impl Store {
                 .await?;
                 payload["artifact"]["artifact_id"] = json!(release);
             }
-            "completed" => {
+            "completed" => 'dataset: {
                 let ds = text(&payload, "dataset_id")?.to_owned();
-                let row=tx.query_one("SELECT version,record_count FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR UPDATE",&[&ds,&ws]).await?;
+                let row=tx.query_one("SELECT version FROM grad_datasets WHERE id=$1 AND workspace_id=$2 FOR UPDATE",&[&ds,&ws]).await?;
                 let mut version: i32 = row.try_get(0)?;
                 if payload["source"]["kind"] == "provider" {
                     // Hold both locks through publication and watermark advancement,
@@ -236,27 +291,39 @@ impl Store {
                 let parts=tx.query("SELECT batch,key,resets,count,score_names FROM grad_dataset_parts WHERE job_id=$1 AND attempt=$2 AND version IS NULL ORDER BY batch",&[&id,&attempt]).await?;
                 let mut count = 0i64;
                 let mut scores = std::collections::BTreeSet::<String>::new();
-                let mut reset = false;
+
                 for (i, p) in parts.iter().enumerate() {
                     if p.try_get::<_, i32>(0)? != i as i32 {
                         return Err(StoreError::InvalidRecord);
                     }
                     if p.try_get::<_, bool>(2)? {
                         count = 0;
-                        reset = true;
                     }
                     count += p.try_get::<_, i64>(3)?;
                     scores.extend(p.try_get::<_, Vec<String>>(4)?);
                 }
                 if !parts.is_empty() {
-                    // The version is pending until a worker folds it; its count
-                    // is the parts' (approximate while ids repeat) until then.
-                    let existing: i64 = row.try_get(1)?;
-                    let total = if reset { count } else { existing + count };
+                    // Keep the published count until a worker has resolved duplicate IDs.
                     version += 1;
-                    tx.execute("UPDATE grad_dataset_parts SET version=$3 WHERE job_id=$1 AND attempt=$2 AND version IS NULL",&[&id,&attempt,&version]).await?;
-                    tx.execute("UPDATE grad_datasets SET version=$2,record_count=$3,updated_at=now() WHERE id=$1",&[&ds,&version,&total]).await?;
-                    tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,$2,now())",&[&ds,&version]).await?;
+                    let stage = tx.transaction().await?;
+                    stage.execute("UPDATE grad_dataset_parts SET version=$3 WHERE job_id=$1 AND attempt=$2 AND version IS NULL",&[&id,&attempt,&version]).await?;
+                    stage
+                        .execute(
+                            "UPDATE grad_datasets SET version=$2,updated_at=now() WHERE id=$1",
+                            &[&ds, &version],
+                        )
+                        .await?;
+                    stage.execute("INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,$2,now())",&[&ds,&version]).await?;
+                    // Never send an import to legacy API-side recovery. A reset
+                    // or a checkpoint covering all JSONL parts is still safe.
+                    if stage.query_opt("SELECT 1 FROM grad_dataset_parts WHERE dataset_id=$1 AND version IS NOT NULL AND format='jsonl' AND key IS NOT NULL LIMIT 1", &[&ds]).await?.is_some()
+                        && self.fold_blocked(&stage,&ds).await? {
+                        stage.rollback().await?;
+                        status = "failed";
+                        error = Some("Cannot append to legacy JSONL data. Reimport into a new dataset or replace the dataset with a full import.");
+                        break 'dataset;
+                    }
+                    stage.commit().await?;
                     // A failure (another replica's fold) rolls back to its savepoint, not the import.
                     let fold = tx.transaction().await?;
                     match self.request_fold(&fold, &ds, false).await {
@@ -265,16 +332,6 @@ impl Store {
                             "Could not queue a fold of {ds} ({e}). Maintenance retries it."
                         ),
                     }
-                }
-                if let Some(metadata) = payload["source"]["benchmark"]
-                    .as_str()
-                    .and_then(benchmark_metadata)
-                {
-                    tx.execute(
-                        "UPDATE grad_datasets SET metadata=metadata||$2::jsonb WHERE id=$1",
-                        &[&ds, &metadata],
-                    )
-                    .await?;
                 }
                 payload["imported_count"] = json!(count);
                 payload["dataset_version"] = json!((!parts.is_empty()).then_some(version));
@@ -301,9 +358,24 @@ impl Store {
         }
         tx.execute("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
              updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1",
-             &[&id,&status,&payload,&req["error"].as_str()]).await?;
-        crate::sources::finish_sync(&tx, ws, id, &payload, req, status, self.policy.max_attempts)
-            .await?;
+             &[&id,&status,&payload,&error]).await?;
+        let failure;
+        let outcome = if status == "failed" && req["status"] == "completed" {
+            failure = json!({"status":"failed","error":error});
+            &failure
+        } else {
+            req
+        };
+        crate::sources::finish_sync(
+            &tx,
+            ws,
+            id,
+            &payload,
+            outcome,
+            status,
+            self.policy.max_attempts,
+        )
+        .await?;
         tx.commit().await?;
         drop(client);
         let public = self.import_record(ws, id, artifact).await?;

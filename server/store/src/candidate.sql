@@ -15,8 +15,10 @@ WHERE j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
       OR (j.payload->>'eval_retry_at')::timestamptz<=now())
   AND (NOT $5 OR j.payload->>'executor'='local')
   -- A provider sync pins the dataset's head: it waits for a pending version's fold.
-  AND (j.kind<>'import' OR j.payload->'source'->>'kind' IS DISTINCT FROM 'provider' OR NOT EXISTS (
-      SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.version>d.ready_version))
+  AND (j.kind<>'import' OR j.payload->'source'->>'kind' IS DISTINCT FROM 'provider'
+      OR j.created_at <= now() - interval '15 minutes' OR NOT EXISTS (
+      SELECT FROM grad_datasets d WHERE d.id=j.payload->>'dataset_id' AND d.version>greatest(d.ready_version,
+          coalesce((SELECT max(v.version) FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0))))
   -- Workers run only dataset folds; the recovery loop retires legacy filters and exports.
   -- A fold the server couldn't prepare waits until its retry_at.
   AND (j.kind<>'dataset' OR (j.payload->>'op'='fold' AND (j.payload->>'retry_at' IS NULL

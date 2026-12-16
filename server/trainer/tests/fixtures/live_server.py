@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -36,6 +37,18 @@ def http(
 
 def http_json(url: str, method: str = "GET", payload: Any = None) -> Any:
     return json.loads(http(url, method, payload)[1])
+
+
+def wait_for_import(url: str) -> dict:
+    """Poll the public import just as a client would, including worker publication."""
+    deadline = time.monotonic() + 30
+    while True:
+        job = http_json(url)
+        if job["status"] in ("completed", "failed"):
+            return job
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Import {job['id']} still {job['status']} after 30s")
+        time.sleep(0.1)
 
 
 class LiveServer:

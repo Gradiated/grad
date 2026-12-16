@@ -845,7 +845,7 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         json!({"id":"two","prompt":"b"}),
     ];
     s.append_records("a", "big", &existing, None).await.unwrap();
-    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+    let payload = json!({"dataset":"big","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","benchmark":"gsm8k","repo":"example/data"}});
     let job = s.queue_import("a", &payload, None).await.unwrap();
     let id = job["id"].as_str().unwrap();
     let mut request = json!({"worker_key":"key","worker_id":"importer","lease_seconds":120});
@@ -881,7 +881,8 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
     }
     request["status"] = json!("completed");
     let result = s.import_complete(id, &request).await.unwrap();
-    assert_eq!(result["import"]["dataset_version"], 2);
+    assert_eq!(result["import"]["status"], "running");
+    assert!(result["import"]["dataset_version"].is_null());
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();
     assert_eq!(
         (
@@ -890,6 +891,8 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         ),
         (Some(2), Some(1))
     );
+    assert_eq!(dataset["record_count"], 2);
+    assert!(dataset["metadata"]["benchmark"].is_null());
     let versions = s.versions("a", "big", &RunQuery::default()).await.unwrap();
     assert_eq!(versions["data"][0]["state"], "pending");
     let client = s.client().await.unwrap();
@@ -902,16 +905,6 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
             .get::<_, i64>(0),
         1
     );
-    // A small dataset's read waits (bounded) for that fold, then serves the last ready version.
-    let started = std::time::Instant::now();
-    let read = s
-        .settled_dataset("a", "big", std::time::Duration::from_millis(300))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(started.elapsed() >= std::time::Duration::from_millis(250));
-    assert_eq!(read["ready_version"], 1);
-
     let merged = [existing[0].clone(), rows[0].clone(), rows[1].clone()];
     assert_eq!(fold_as_worker(s, &merged, 3).await["status"], "completed");
     let dataset = s.dataset("a", "big").await.unwrap().unwrap();
@@ -922,12 +915,60 @@ async fn import_completion_leaves_a_pending_version_for_a_worker_fold() {
         ),
         (Some(2), Some(3))
     );
+    assert_eq!(dataset["metadata"]["benchmark"]["name"], "gsm8k");
     let plan = s
         .folded_plan("a", ds["id"].as_str().unwrap(), 2)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(plan["record_count"], 3);
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_import_never_sends_legacy_parts_to_api_recovery() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "legacy", &json!({})).await.unwrap();
+    let client = s.client().await.unwrap();
+    client.batch_execute("UPDATE grad_datasets SET version=1,ready_version=1,record_count=1 WHERE name='legacy';
+        INSERT INTO grad_dataset_versions(dataset_id,version,state,created_at,ready_at) SELECT id,1,'ready',now(),now() FROM grad_datasets;
+        INSERT INTO grad_dataset_parts(dataset_id,version,key,count,created_at,format)
+        SELECT id,1,'legacy.jsonl.gz',1,now(),'jsonl' FROM grad_datasets;").await.unwrap();
+    for reset in [false, true] {
+        let payload = json!({"dataset":"legacy","dataset_id":ds["id"],"connector":"auto","source":{"kind":"hf","repo":"example/data"}});
+        let job = s.queue_import("a", &payload, None).await.unwrap();
+        let id = job["id"].as_str().unwrap();
+        let mut req = json!({"worker_key":"key","worker_id":"importer","attempt":1});
+        s.claim_import(&req).await.unwrap().unwrap();
+        let bytes = segments::encode(&[json!({"id":"a","prompt":"x"})], false).unwrap();
+        let sha = blobs::hash(&bytes);
+        s.objects()
+            .unwrap()
+            .put(&crate::queue::job_blob("a", id, 1, &sha), bytes)
+            .await
+            .unwrap();
+        let part = json!({"worker_key":"key","worker_id":"importer","attempt":1,"seq":0,"sha256":sha,"upload_id":sha,"count":1,"records":1,"resets":reset});
+        s.import_part(id, &part).await.unwrap();
+        req["status"] = json!("completed");
+        let done = s.import_complete(id, &req).await.unwrap();
+        if reset {
+            assert_eq!(done["import"]["status"], "running");
+            assert!(s.fold_first().await.unwrap());
+        } else {
+            assert_eq!(done["import"]["status"], "failed");
+            assert!(done["import"]["error"].as_str().unwrap().contains("JSONL"));
+            assert_eq!(
+                s.dataset("a", "legacy").await.unwrap().unwrap()["version"],
+                1
+            );
+            assert!(!s.fold_first().await.unwrap());
+        }
+    }
     drop(client);
     db.cleanup().await;
 }
@@ -1020,6 +1061,23 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
         Err(StoreError::Conflict)
     ));
     part["worker_key"] = request["worker_key"].clone();
+    let mut invalid = part.clone();
+    let truncated = b"PAR1invalid footer".to_vec();
+    let bad_sha = blobs::hash(&truncated);
+    let bad_key = crate::queue::job_blob("a", id, 1, &bad_sha);
+    s.objects().unwrap().put(&bad_key, truncated).await.unwrap();
+    invalid["upload_id"] = json!(bad_sha);
+    invalid["sha256"] = json!(bad_sha);
+    assert!(matches!(
+        s.import_part(id, &invalid).await,
+        Err(StoreError::InvalidRecord)
+    ));
+    invalid = part.clone();
+    invalid["records"] = json!(2);
+    assert!(matches!(
+        s.import_part(id, &invalid).await,
+        Err(StoreError::InvalidRecord)
+    ));
     assert_eq!(s.import_part(id, &part).await.unwrap()["staged"], true);
     assert_eq!(s.import_part(id, &part).await.unwrap()["staged"], false);
     assert_eq!(
@@ -1028,7 +1086,8 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
     );
     request["status"] = json!("completed");
     let result = s.import_complete(id, &request).await.unwrap();
-    assert_eq!(result["import"]["dataset_version"], 1);
+    assert_eq!(result["import"]["status"], "running");
+    assert!(result["import"]["dataset_version"].is_null());
     assert!(
         s.dataset_records("a", "remote", Some(1))
             .await
@@ -1037,6 +1096,9 @@ async fn import_worker_can_only_publish_parts_from_its_own_lease() {
         "pending"
     );
     assert_eq!(fold_as_worker(s, &rows, 1).await["status"], "completed");
+    let published = s.import_record("a", id, false).await.unwrap().unwrap();
+    assert_eq!(published["status"], "completed");
+    assert_eq!(published["dataset_version"], 1);
     assert_eq!(
         s.dataset_records("a", "remote", Some(1))
             .await
@@ -1195,6 +1257,24 @@ async fn a_source_sync_waits_for_its_dataset_to_fold() {
         s.claim_import(&req).await.unwrap().is_none(),
         "it would pin a version behind the head"
     );
+    client
+        .execute(
+            "UPDATE grad_jobs SET created_at=now()-interval '16 minutes' WHERE kind='import'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(s.claim_import(&req).await.unwrap().is_none());
+    let failed = client
+        .query_one(
+            "SELECT status,last_error FROM grad_jobs WHERE kind='import'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.get::<_, String>(0), "failed");
+    assert!(failed.get::<_, String>(1).contains("pending"));
+    s.sync_source("a", source_id, json!({})).await.unwrap();
     client
         .execute(
             "UPDATE grad_datasets SET ready_version=2 WHERE name='traces'",
@@ -3196,6 +3276,11 @@ async fn folds_take_turns_with_imports_and_survive_a_deleted_dataset() {
         .await
         .unwrap();
     assert!(!s.fold_first().await.unwrap(), "the import is older");
+    client.execute("UPDATE grad_jobs SET created_at=now()-interval '1 minute',payload=jsonb_set(payload,'{source,kind}',to_jsonb('provider'::text)) WHERE kind='import'", &[]).await.unwrap();
+    assert!(
+        s.fold_first().await.unwrap(),
+        "the older sync waits for this fold"
+    );
     // A dataset deleted while its fold runs: the completion closes as a no-op.
     let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
     let claim = s.claim_fold(&worker).await.unwrap().unwrap();
