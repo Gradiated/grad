@@ -881,8 +881,8 @@ class LoraEngine:
     def sample_max_len(self) -> int:
         """Effective maximum total tokens (prompt + max_tokens) for sampling.
 
-        In strict vLLM mode, reuse the profiled KV-cache limit across worker restarts
-        so validation alone never evicts PyTorch after scoring. In auto mode, items
+        In strict vLLM mode, profile the first generation request and reuse its
+        KV-cache limit across worker restarts. In auto mode, items
         over vLLM's limit route to HFSampler so the full ``self.max_len`` remains available."""
         sampler = getattr(self, "_sampler", None)
         if sampler is not None and bool(getattr(sampler, "strict", False)):

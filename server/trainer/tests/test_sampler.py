@@ -78,8 +78,8 @@ while True:
         if mode == "fail_init" or (mode == "warm_oom" and warm):
             send_msg(sock, {"ok": False, "error": "injected init failure"})
             break
-        if mode == "warm_short" and warm:
-            send_msg(sock, {"ok": True, "max_model_len": 2})
+        if mode in ("warm_short", "warm_first") and warm:
+            send_msg(sock, {"ok": True, "max_model_len": 2 if mode == "warm_short" else 1024})
             continue
         send_msg(sock, {"ok": True})
     elif cmd == "sample":
@@ -1912,6 +1912,18 @@ class SampleOnlyLazyTorchTests(TorchCase):
                 eng.device = torch.device("cpu")
                 eng._sampler._worker_script = _write_fake_worker(self.tmpdir())
                 prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+                if mode == "vllm":
+                    from grad_trainer.session import Session
+
+                    session = Session(eng)
+                    req = {"prompts": [{"tokens": prompt}], "max_tokens": 0, "prompt_logprobs": True}
+                    with mock.patch.object(eng._sampler, "ensure_ready", side_effect=AssertionError("unexpected worker")):
+                        result = session._sample(req, weights="current", abort=None, seed=3, pre_prompts=[(prompt, False, ())])
+                    self.assertTrue(result[0][0]["prompt_logprobs"])
+                    self.assertIsNone(eng._sampler._proc)
+                    with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_first"}):
+                        self.assertEqual(eng.sample_max_len(), 1024)
+                    self.assertFalse(eng._sampler._vllm_only)
                 eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
                 worker = eng._sampler._proc
                 self.assertIsNotNone(worker)

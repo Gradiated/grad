@@ -457,7 +457,9 @@ class Session:
         e.check_tokens([tokens for tokens, _, _ in prompts], "prompts", check_max_len=False)
         if all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts)):
             return
-        sample_limit = _effective_sample_max_len(e)
+        # Zero-token prompt scoring runs solely in PyTorch. Validating it must
+        # not start vLLM or evict the model that will score the request.
+        sample_limit = e.max_len if asked == 0 else _effective_sample_max_len(e)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
             if sample_limit < e.max_len
@@ -510,7 +512,7 @@ class Session:
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
         all_full_continue = all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts))
-        sample_limit = e.max_len if all_full_continue else _effective_sample_max_len(e)
+        sample_limit = e.max_len if asked == 0 or all_full_continue else _effective_sample_max_len(e)
         budgets = [
             min(asked, sample_limit - len(tokens)) if ("continue" in p or "messages" in p) else asked
             for p, (tokens, _, _) in zip(wire, prompts)

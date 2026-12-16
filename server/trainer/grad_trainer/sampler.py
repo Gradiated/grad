@@ -959,7 +959,7 @@ class VLLMSampler:
     ) -> None:
         self.engine = engine
         self._use_plan(_VLLMPlan(python_bin, memory_mode, gpu_memory_utilization, total_vram, base_bytes, kv_per_tok))
-        self._solo_plan: tuple[_VLLMPlan, int] | None = None
+        self._solo_plan: _VLLMPlan | None = None
         self._warm_failed = False
         self._max_model_len: int | None = None
         self._known_max_model_len: int | None = None
@@ -1347,6 +1347,7 @@ class VLLMSampler:
                         and init_reply.get("code") == "kv_capacity"
                         and isinstance(retry_len, int)
                         and 0 < retry_len < max_model_len
+                        and (self._solo_plan is None or retry_len >= (self._known_max_model_len or 0))
                     ):
                         logs.log(
                             "info",
@@ -1397,20 +1398,23 @@ class VLLMSampler:
             # The memory estimate alone cannot guarantee that the smaller KV cache
             # supports the context already advertised to this session. Try it before
             # any generation RPC, while the original plan can still serve this batch.
-            plan, limit = self._solo_plan
-            profiled = self._known_max_model_len
+            # A forward may be the first op. In that case there is no profiled
+            # limit to preserve, so accept the worker's actual capacity.
+            limit = self._known_max_model_len
+            if self.engine.device.type == "cuda" and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
             try:
                 self._start_worker()
-                if self.max_model_len >= limit:
+                if limit is None or self.max_model_len >= limit:
                     return True
                 reason = f"profiled context {self.max_model_len} below {limit}"
             except Exception as exc:
                 reason = str(exc)
             self._cleanup_worker(graceful=True)
             logs.log("warn", f"Cannot keep PyTorch beside vLLM ({reason}). Restarting vLLM alone.", sampler="vllm")
-            self._use_plan(plan)
+            self._use_plan(self._solo_plan)
             self._solo_plan = None
-            self._known_max_model_len = profiled
+            self._known_max_model_len = limit
             self._vllm_only = True
             self._warm_failed = True
         if self._vllm_only:
@@ -1994,7 +1998,7 @@ def make_sampler(engine: LoraEngine, *, strict_fallback: Sampler | None = None) 
         strict=(mode == "vllm"),
     )
     if solo is not None:
-        sampler._solo_plan = (solo._plan, solo.max_model_len)
+        sampler._solo_plan = solo._plan
         sampler._known_max_model_len = solo._known_max_model_len
         sampler._worker_script = solo._worker_script
     return sampler
