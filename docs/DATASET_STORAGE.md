@@ -194,11 +194,18 @@ plan's presigned URL (403), so the next attempt gets fresh URLs. A split dataset
 rows or more) folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120): a commit within
 the interval of its last fold leaves the fold to maintenance, so a constantly syncing large
 dataset rewrites its delta at most every two minutes, never per sync. The
-maintenance loop queues folds for any pending version a commit missed. `datasets.push`
-releases its request's large-body slot and then waits up to `GRAD_DATASET_PUSH_WAIT_SECONDS`
-(30) for its fold, polling one indexed row. Push-then-read therefore behaves as before for
-small batches, and a large batch returns its version as pending. A push whose fold is deferred
-(throttled or backing off) returns at once, and a GET never queues a fold.
+maintenance loop queues folds for any pending version a commit missed.
+
+**Concurrent writes.** A push to a ready dataset still merges inline. While a worker is
+publishing an import, a push stages a separate version. At 32 outstanding versions new
+pushes receive a retryable `dataset_busy` response. A score writeback releases its evaluator
+lease immediately and reports completion once the scored version is readable.
+
+**Compatibility and previews.** Before claiming an incremental import into a legacy dataset,
+the server converts one JSONL part per poll, up to 32 MiB compressed and uncompressed per
+part. Larger parts require a replacement import. The HTTP records endpoint still merges
+raw parts. Until it can page through folded files, it returns `dataset_preview_too_large`
+(422) above 100,000 input rows or 32 MiB of stored parts since the last reset.
 
 **Bounded disk.** A fold downloads the delta and the new parts (at most the delta cap), then a
 major fold takes the base one input bucket at a time: download it, write the new bucket files,
