@@ -85,8 +85,23 @@ async fn cancelled_signer_lookup_releases_pool_capacity_while_locked() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    s.pool.resize(1);
-    s.health().await.unwrap();
+    // Keep all but one permit checked out. Resizing a partially populated
+    // deadpool does not remove permits for connections it has yet to open.
+    let capacity = s.pool.status().max_size;
+    let mut reserved = Vec::new();
+    for _ in 1..capacity {
+        reserved.push(s.client().await.unwrap());
+    }
+    let pid = || async {
+        s.client()
+            .await
+            .unwrap()
+            .query_one("SELECT pg_backend_pid()", &[])
+            .await
+            .unwrap()
+            .get::<_, i32>(0)
+    };
+    let before = pid().await;
     let mut admin = db.admin.client().await.unwrap();
     let lock = admin.transaction().await.unwrap();
     lock.batch_execute(&format!(
@@ -95,15 +110,32 @@ async fn cancelled_signer_lookup_releases_pool_capacity_while_locked() {
     ))
     .await
     .unwrap();
-    let lookup = timeout(Duration::from_millis(250), s.transfer_signer(&[1; 32])).await;
-    assert!(lookup.is_err());
-    assert_eq!(s.pool.status().size, 0);
-    timeout(Duration::from_secs(2), s.health())
-        .await
+    let mut cancelled = 0;
+    for _ in 0..10 {
+        if timeout(Duration::from_millis(40), s.transfer_signer(&[1; 32]))
+            .await
+            .is_err()
+        {
+            cancelled += 1;
+        }
+    }
+    let size = s.pool.status().size;
+    let healthy = timeout(Duration::from_secs(2), s.health()).await;
+    lock.rollback().await.unwrap();
+    let after = pid().await;
+    let error = s
+        .register_transfer_signer(&[1; 31], 2000000000, &[2; 32])
+        .await;
+    let after_error = pid().await;
+    db.cleanup().await;
+    assert_eq!(cancelled, 10);
+    assert_eq!(size, capacity);
+    healthy
         .expect("unrelated query queued behind cancelled lookup")
         .unwrap();
-    lock.rollback().await.unwrap();
-    db.cleanup().await;
+    assert_eq!(before, after);
+    assert!(error.is_err());
+    assert_eq!(before, after_error);
 }
 
 #[tokio::test]

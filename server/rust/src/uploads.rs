@@ -419,8 +419,11 @@ pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> Stri
     // A cold signer cannot use the grace period. A failed lookup must
     // leave the very next caller free to recheck after recovery.
     signers.simulate_idle().await;
-    assert!(signers.prepare_fold(store).await.is_err());
+    let cold = futures_util::future::join_all((0..20).map(|_| signers.prepare_fold(store)));
+    let cold_result = tokio::time::timeout(std::time::Duration::from_secs(4), cold).await;
     lock.rollback().await.unwrap();
+    let errors = cold_result.expect("cold requests must share one failed check");
+    assert!(errors.iter().all(Result::is_err));
     signers.prepare_fold(store).await.unwrap();
     let during = result.expect("folds must share the failed lookup and its backoff");
     assert_eq!(
