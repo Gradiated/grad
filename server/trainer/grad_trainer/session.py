@@ -1416,9 +1416,11 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     weights=weights,
                     abort=state.stop.is_set,
                     pre_prompts=valid_prompts,
-                    # Different generation settings can keep runnable siblings
-                    # out of this batch. Preserve their worker as well.
-                    allow_chat_growth=not any(op is not batch[0] and op.minimum <= limit for op in pending),
+                    # Protect other runnable generations, even with different
+                    # settings. Scoring and full continuations need no vLLM cache.
+                    allow_chat_growth=len(batch) == 1 and not any(
+                        op is not batch[0] and 0 < op.minimum <= limit for op in pending
+                    ),
                     on_chunk=chunk_sender.send if chunk_sender is not None else None,
                 )
                 batch_ms = _elapsed_ms(started, device)

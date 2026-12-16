@@ -463,6 +463,14 @@ class WorkerSchedulerTests(TorchCase):
                 "prompts": [{"messages": [], "size": 126}, {"messages": [], "size": 20}], "max_tokens": 4,
             }},
             {"id": "other", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 9, "int32")}], "max_tokens": 3}},
+            {"id": "last_chat", "snapshot_seq": 1, "request": {
+                "prompts": [{"messages": [], "size": 126}], "max_tokens": 6,
+            }},
+            {"id": "full", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 256}}], "max_tokens": 2}},
+            {"id": "last_score", "snapshot_seq": 1, "request": {
+                "prompts": [{"tokens": encode([5] * 8, "int32")}], "max_tokens": 0, "prompt_logprobs": True,
+                "temperature": 0.5,
+            }},
         ]
         results: dict[str, str] = {}
         events: list[str] = []
@@ -513,12 +521,14 @@ class WorkerSchedulerTests(TorchCase):
             return True
 
         def capacity(sampler: Any, required: int, preferred: int) -> None:
-            if max(required, preferred) > 128:
+            if preferred == 132:
+                sampler.max_model_len = 132
+            elif max(required, preferred) > sampler.max_model_len:
                 events.append("growth")
                 raise RuntimeError("restart failed")
 
         def generate(sampler: Any, items: Any, **kwargs: Any) -> Any:
-            events.append(f"generate {len(items)}")
+            events.append(f"generate {[item.max_tokens for item in items]}")
             return sample(sampler, items, **kwargs)
 
         with mock.patch.object(Session, "prompt", prompt), mock.patch.object(
@@ -533,9 +543,14 @@ class WorkerSchedulerTests(TorchCase):
             serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
         # The chat could use extra space but must not trigger growth
         # while the incompatible short raw request is still waiting.
-        self.assertEqual(events, ["score", "profile", "generate 2", "generate 2", "generate 1", "growth"])
+        # Only the last chat can grow. Neither the full continuation nor
+        # the remaining scoring request needs the generation worker.
+        self.assertEqual(events, [
+            "score", "profile", "generate [2, 2]", "generate [2, 4]", "generate [3]", "generate [6]", "score", "growth",
+        ])
         self.assertEqual(results, {
             "score": "done", "stalled": "failed", "short": "done", "second": "done", "chat": "done", "other": "done",
+            "last_chat": "done", "full": "done", "last_score": "done",
         })
 
     def test_background_result_post_error_surfaces_promptly_without_burning_remaining_ops(self) -> None:
