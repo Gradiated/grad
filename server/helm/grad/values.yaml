@@ -18,7 +18,7 @@ secrets:
   create: true
   # With create: false, the name of a Secret you manage (kubectl, External
   # Secrets, sealed-secrets). Include database-url and the keys your deployment needs.
-  #   database-url          Postgres URL (API, migrations Job)
+  #   database-url          Postgres URL (API and migrations Job unless migrations.databaseSecretName is set)
   #   admin-api-key-hash    sha256 hex of the bootstrap admin key (AUTH_MODE=api_key)
   #   trainer-api-key       workers.auth=static: one worker key for every pool (the API hashes it)
   #   trainer-keys-json     workers.auth=static: per-pool keys scoped by kind: [{"label","sha256","kinds"}]
@@ -170,6 +170,9 @@ serviceAccount:
 # enabled=false makes every API replica migrate at boot (under an advisory lock).
 migrations:
   enabled: true
+  # Optional existing Secret in this namespace with a database-url key for
+  # the migration hook only. Empty uses the API Secret as before.
+  databaseSecretName: ""
   backoffLimit: 3
   resources:
     requests:

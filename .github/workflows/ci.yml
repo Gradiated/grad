@@ -535,6 +535,18 @@ jobs:
             echo "ok: refuses $why: ${out##*error calling fail: }"
           }
           base=(--set storage.s3Bucket=artifacts --set secrets.databaseUrl="$db")
+          # A dedicated migration Secret must change only the hook's database reference.
+          migration_case=(--set storage.s3Bucket=artifacts,secrets.create=false,secrets.existingSecret=runtime-db,database.caBundle.configMap.name=postgres-ca)
+          helm template grad "$chart" "${migration_case[@]}" > "$RUNNER_TEMP/shared-db.yaml"
+          helm template grad "$chart" "${migration_case[@]}" --set migrations.databaseSecretName=migration-db > "$RUNNER_TEMP/split-db.yaml"
+          [[ $(grep -c 'migration-db' "$RUNNER_TEMP/split-db.yaml") == 1 ]]
+          sed 's/migration-db/runtime-db/' "$RUNNER_TEMP/split-db.yaml" | diff -u "$RUNNER_TEMP/shared-db.yaml" -
+          helm template grad "$chart" "${migration_case[@]}" --set migrations.databaseSecretName=migration-db \
+            --show-only templates/migrations-job.yaml > "$RUNNER_TEMP/migration-job.yaml"
+          grep -A4 'name: DATABASE_URL$' "$RUNNER_TEMP/migration-job.yaml" | grep -Fq 'name: "migration-db"'
+          refuses "a migration Secret without the hook" "${migration_case[@]}" --set migrations.enabled=false,migrations.databaseSecretName=migration-db
+          refuses "an invalid migration Secret name" "${migration_case[@]}" --set migrations.databaseSecretName=bad_name
+          [[ $out == *migrations*databaseSecretName* ]] || exit 1
           refuses "multiple replicas without Valkey" "${base[@]}" --set api.replicaCount=2
           refuses "an API HPA without Valkey" "${base[@]}" --set api.autoscaling.enabled=true
           helm template grad "$chart" "${base[@]}" --set api.replicaCount=2 --set secrets.redisUrl=redis://valkey:6379 >/dev/null

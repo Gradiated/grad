@@ -167,7 +167,7 @@ the compatibility, template and drain checks on rollback.
 | `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. Helm enables this for multiple API replicas. With a URL configured, startup always checks connectivity. When required, Grad starts retries for up to 75 seconds. A hard 77-second deadline covers connection, subscription and PING, including any attempt still in flight. |
 | `REDIS_CA_FILE` | none | PEM CA bundle for TLS connections using `rediss://`. |
 | `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
-| `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). |
+| `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). In either mode, check [migration permissions](#migration-permissions) before installing or upgrading. |
 | `S3_BUCKET` | required | Object storage bucket for datasets, checkpoints, and artifacts (uses AWS default credential chain). |
 | `S3_REGION`, `S3_ENDPOINT` | AWS default, AWS S3 | Region and custom endpoint for SeaweedFS, MinIO, R2, etc. (enables path-style addressing). |
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | Client-reachable S3 endpoint used when signing browser/SDK upload and download URLs. |
@@ -282,6 +282,33 @@ grad-server worker --kinds eval
 | `GRAD_WORKER_ID` | hostname | Worker identifier shown in leases and logs. |
 | `GRAD_LEASE_SECONDS` / `GRAD_POLL_INTERVAL_S` | `180` / `1` | Lease duration and idle poll interval. |
 
+## Migration permissions
+
+Before installing or upgrading, use the login that runs `grad-server migrate`
+or the API login for migrations at startup. Check database-level access to
+create temporary tables:
+
+```sql
+SELECT has_database_privilege(current_user, current_database(), 'TEMP');
+```
+
+Fresh installs need this privilege for migration 0026. Skip the history
+query on an empty database. On an upgrade, use the existing owner's or
+API's connection to the intended Grad schema to check migration history.
+First run `SELECT to_regclass('grad_schema_migrations');`. If it returns
+`NULL` on an existing installation, stop and verify the database, schema
+and access before proceeding. Once the history table is visible and
+readable, run:
+
+```sql
+SELECT EXISTS (SELECT 1 FROM grad_schema_migrations WHERE version = '0026');
+```
+
+If 0026 is already recorded, it will not run again. For a fresh install or
+a pending 0026, if the privilege check returned false, have the database
+owner grant `TEMP` to the migration login on the Grad database before
+proceeding. No change to `PUBLIC` is needed.
+
 ## Production Kubernetes (Helm)
 
 The Helm chart (`server/helm/grad`) deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
@@ -289,6 +316,50 @@ The Helm chart (`server/helm/grad`) deploys API replicas, a `pre-install`/`pre-u
 Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave 1, after the API replicas are healthy. For other deployment tools, upgrade all APIs before workers that use new request fields.
 
 ### 1. Create the Secret
+
+By default the migration Job reads the API's `database-url`. To separate
+schema changes from runtime access, set `migrations.databaseSecretName` to
+an existing Secret in the release namespace. Provision its `database-url`
+before the install or upgrade hook runs. This setting requires
+`migrations.enabled=true` and changes only the Job's Secret reference.
+The chart does not create roles or grant privileges.
+
+For a shared login, check [migration permissions](#migration-permissions)
+using the API connection. For a separate migration login, complete these
+steps before the first install and before each upgrade:
+
+1. Point both URLs at the same database with the configured CA. Ensure
+   the intended Grad schema exists. Give both roles schema `USAGE` and
+   the migration role `CREATE` on that schema.
+2. Set the same explicit `search_path` for both roles with the Grad schema
+   first. The default `"$user", public` can resolve differently by login.
+   Check `current_schema()` under both connections. On an existing install,
+   verify that `to_regclass('grad_schema_migrations')::oid` returns the same
+   non-null OID for both. Grad uses unqualified table names. Check
+   [migration permissions](#migration-permissions) using the new login for
+   `TEMP` and the existing owner or API login for upgrade history.
+3. Before switching an existing installation, arrange ownership
+   of existing Grad objects, including the migration history table. Transfer
+   those objects to the migration role or ensure it inherits the owning role's
+   rights. Table grants alone cannot authorize ownership changes or DDL such
+   as altering a table or creating an index.
+4. Configure the object creator's default privileges in the Grad schema
+   **before the install or upgrade hook runs**. Helm and Argo CD can start
+   the API immediately after the hook succeeds. There is no pause for
+   manual grants. The API needs `SELECT` on `grad_schema_migrations` at
+   startup, runtime access to application tables (`SELECT`, `INSERT`,
+   `UPDATE`, `DELETE` as needed) and `USAGE` on the sequences it uses.
+   Verify existing objects separately, since defaults affect only new ones.
+   For example, the API needs `SELECT` on `grad_local_transfer_signers` for
+   lookup and `DELETE` and `INSERT` to retire expired signers and register
+   new ones. Rehearse startup, uploads and transfers before retiring prior
+   access. Startup alone does not exercise those permissions.
+
+With Argo CD, ensure the migration Secret and its `database-url` key exist
+before PreSync. An ExternalSecret first applied in the following Sync
+phase arrives too late. A missing Secret or key can leave the hook Pod in
+`CreateContainerConfigError`. The chart sets no Job deadline, so PreSync
+can block indefinitely without an external timeout.
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
 
@@ -302,7 +373,7 @@ kubectl -n grad create secret generic grad \
 
 | Secret key | Used by | Purpose |
 | --- | --- | --- |
-| `database-url` | API, migrations | PostgreSQL 17 connection string (required) |
+| `database-url` | API and migrations unless `migrations.databaseSecretName` overrides the Job | PostgreSQL 17 connection string (required) |
 | `admin-api-key-hash` | API | SHA-256 hex of bootstrap admin key (`AUTH_MODE=api_key`) |
 | `secrets-key` | API | Base64 32-byte `GRAD_SECRETS_KEY` |
 | `redis-url` | API | Shared Valkey/Redis URL, required for multiple replicas unless supplied through `redis.url` or `redis.existingSecret` |
