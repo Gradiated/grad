@@ -90,10 +90,16 @@ impl Cloud {
                 &get("GRAD_CLOUD_AUTH_DATABASE_URL")
                     .ok_or(ServerError::Configuration("Missing cloud auth database"))?,
                 get("GRAD_CLOUD_AUTH_POOL_SIZE")
-                    .map(|s| s.parse::<usize>())
-                    .transpose()
-                    .map_err(|_| ServerError::Configuration("Invalid cloud auth pool size"))?
-                    .unwrap_or(10),
+                    .filter(|s| !s.trim().is_empty())
+                    .as_deref()
+                    .unwrap_or("10")
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=10).contains(n))
+                    .ok_or(ServerError::Configuration(
+                        "GRAD_CLOUD_AUTH_POOL_SIZE must be an integer from 1 to 10",
+                    ))?,
             )?,
             verifier: Verifier::new(keys, Expected::new(issuer, audience)),
             clients: get("GRAD_CLOUD_USER_CLIENTS")
@@ -274,6 +280,8 @@ mod tests {
         for size in [
             None,
             Some("1"),
+            Some(" 5 "),
+            Some(" "),
             Some("10"),
             Some("0"),
             Some("11"),
@@ -286,7 +294,13 @@ mod tests {
                 "GRAD_CLOUD_AUTH_POOL_SIZE" => size.map(str::to_owned),
                 _ => None,
             });
-            assert_eq!(config.is_ok(), matches!(size, None | Some("1" | "10")));
+            if matches!(size, Some("0" | "11" | "bad")) {
+                assert!(
+                    matches!(config, Err(ServerError::Configuration(message)) if message.contains("GRAD_CLOUD_AUTH_POOL_SIZE"))
+                );
+            } else {
+                assert!(config.is_ok());
+            }
         }
     }
 

@@ -8,7 +8,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | --- | --- | --- |
 | `AUTH_MODE=cloud` | auth | Validates API keys via a Cloud key lookup and `grada_` access tokens via JWKS and a membership lookup. Disables `/v1/keys`. |
 | `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Postgres URL for the product database. The `grad_auth_reader` role needs schema usage and `EXECUTE` on the two lookup functions below. Verified by `PGSSLROOTCERT` like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
-| `GRAD_CLOUD_AUTH_POOL_SIZE` | Optional | Maximum product auth connections per API process (1–10, default 10). Budget for all replicas, including surge and draining pods, against the shared role limit. This leaves the main database pool unchanged. |
+| `GRAD_CLOUD_AUTH_POOL_SIZE` | Optional | Maximum product auth connections per API process (1–10, default 10 when unset or blank). Set this in Helm with `api.env.GRAD_CLOUD_AUTH_POOL_SIZE: "1"`. Budget for all replicas, including surge and draining pods, against the shared role limit. This leaves the main database pool unchanged. |
 | `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. |
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
