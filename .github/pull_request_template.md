@@ -1,3 +1,5 @@
+<!-- We welcome ideas via GitHub issues and prefer an issue over a PR as it's easier to review. If there's an existing issue, please link it below. -->
+
 ## What and why
 
 <!-- What this changes, and the problem it solves. Link the issue if there is one. -->
