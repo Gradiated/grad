@@ -75,11 +75,15 @@ while True:
         continue
     if cmd == "init":
         warm = msg["gpu_memory_utilization"] < 0.9
+        if mode == "solo_oom_warm_short" and warm:
+            send_msg(sock, {"ok": True, "max_model_len": 900})
+            continue
         if mode == "warm_large_oom" and warm and msg["max_model_len"] > 900:
             send_msg(sock, {"ok": False, "error": "larger warm cache unavailable"})
             break
-        if mode in ("solo_short", "solo_medium") and not warm:
-            send_msg(sock, {"ok": True, "max_model_len": 512 if mode == "solo_short" else 1400})
+        solo_sizes = {"solo_short": 512, "solo_medium": 1400, "solo_shrink": 1100}
+        if mode in solo_sizes and not warm:
+            send_msg(sock, {"ok": True, "max_model_len": solo_sizes[mode]})
             continue
         if mode == "solo_oom_shrink" and warm and msg["max_model_len"] > 900:
             send_msg(sock, {"ok": False, "code": "kv_capacity", "retry_max_model_len": 900})
@@ -2041,8 +2045,25 @@ class SampleOnlyLazyTorchTests(TorchCase):
                 with self.assertRaises(RecipeDataError):
                     session.validate_sample_prompts(req, [(long_prompt, False, ())])
             self.assertEqual(sampler._solo_probe_limit, 1400)
-            # A request within the measured budget need not wait for expiry.
-            eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            # A smaller request can probe once early. If the cache shrinks
+            # again, decreasing budgets cannot trigger repeated model swaps.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_shrink"}):
+                with self.assertRaises(RecipeDataError):
+                    eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(sampler._solo_probe_limit, 1100)
+            worker = sampler._proc
+            with self.assertRaises(RecipeDataError):
+                eng.sample([long_prompt[:1050]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertIs(sampler._proc, worker)
+
+            # An accepted 1400-token worker can later grow to the full 2048.
+            sampler._solo_retry_after = 0.0
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            self.assertEqual(eng.sample_max_len(1502), 1400)
+            sampler._solo_retry_after = 0.0
+            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             self.assertEqual(eng.sample_max_len(), 2048)
             eng.device = torch.device("cuda", 0)
             eng.ensure_torch_model()
@@ -2082,6 +2103,20 @@ class SampleOnlyLazyTorchTests(TorchCase):
             sampler.ensure_ready()
             self.assertEqual(eng.sample_max_len(), 1024)
 
+            # A short shared restart followed by a failed solo attempt must
+            # preserve the previously working target for the next recovery.
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom_warm_short"}):
+                with self.assertRaises(RecipeConfigError):
+                    sampler.ensure_ready()
+            self.assertEqual(sampler._warm_known_max_model_len, 1024)
+            eng.ensure_torch_model()  # scoring makes the shared plan the next startup
+            self.assertIs(eng._sampler, sampler)
+            sampler._init_error_until = sampler._solo_retry_after = 0.0
+            sampler.ensure_ready()
+            self.assertFalse(sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 1024)
+
             # When neither worker started, repeated queries must not report
             # stale limits or launch another worker until backoff expires.
             log = self.tmpdir() / "failures.jsonl"
@@ -2094,7 +2129,7 @@ class SampleOnlyLazyTorchTests(TorchCase):
                     eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
             self.assertEqual([m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"], [0.9, 0.75])
-            self.assertFalse(sampler._warm_failed)
+            self.assertEqual(sampler._warm_retry_after, 0.0)
             self.assertGreater(sampler._init_error_until, time.monotonic())
             sampler._init_error_until = sampler._solo_retry_after = 0.0
             # PyTorch is still loaded. Shared startup can now fit a smaller
@@ -2109,6 +2144,9 @@ class SampleOnlyLazyTorchTests(TorchCase):
                 sampler.ensure_ready()
             self.assertEqual(eng.sample_max_len(), 900)
             self.assertIsNotNone(eng.model)
+            sampler.close()
+            sampler.ensure_ready()
+            self.assertEqual(eng.sample_max_len(), 1024)
             sampler._solo_retry_after = 0.0
             eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
             self.assertEqual(eng.sample_max_len(), 2048)
@@ -2129,6 +2167,19 @@ class SampleOnlyLazyTorchTests(TorchCase):
                         session.validate_sample_prompts(req, [(long_prompt, False, ())])
                 self.assertIsNone(eng.model)
                 sampler._init_error_until = sampler._solo_retry_after = 0.0
+
+            # If scoring is the next operation after both startup attempts
+            # fail, reloading torch must preserve the solo fallback.
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init"}):
+                with self.assertRaises(RecipeConfigError):
+                    sampler.ensure_ready()
+            self.assertIsNone(eng.model)
+            eng.ensure_torch_model()
+            self.assertIs(eng._sampler, sampler)
+            self.assertIsNotNone(sampler._solo_plan)
+            sampler._init_error_until = sampler._solo_retry_after = 0.0
+            sampler.ensure_ready()
 
             fail_both()
             # With PyTorch absent we try solo first. If it still fails, a
