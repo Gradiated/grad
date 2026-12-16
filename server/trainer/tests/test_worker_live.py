@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from fixtures.live_server import LiveServer, http as _http
+from fixtures.live_server import LiveServer, http as _http, http_json
 from fixtures.stub_runners import StubRunner
 
 from grad_trainer.worker import FileToken, TrainerWorker, WorkerAuthError
@@ -181,10 +181,9 @@ class LiveWorkerTest(unittest.TestCase):
             _, body, _ = _http(f"{base}/v1/imports/{import_id}")
             self.assertEqual(json.loads(body)["status"], "completed")
 
-            # Import completion commits the parts. A second job publishes the version.
-            fold = worker.run_once()
-            self.assertIsNotNone(fold, "worker found no fold job")
-            self.assertEqual((fold["kind"], fold["status"]), ("dataset", "completed"), fold)
+            # The live stack runs its own fold worker. Wait for the published version.
+            dataset = http_json(f"{base}/v1/datasets/imported")
+            self.assertEqual(dataset["ready_version"], 1, dataset)
 
             _, pushed_body, _ = _http(f"{base}/v1/datasets/pushed/records")
             _, imported_body, _ = _http(f"{base}/v1/datasets/imported/records")

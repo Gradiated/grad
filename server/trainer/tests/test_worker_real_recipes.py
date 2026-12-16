@@ -84,10 +84,9 @@ class RealRecipeEndToEndTest(unittest.TestCase):
         self.assertEqual(len(imported["drop_reasons"]), 1)
         self.assertIn("invalid JSON", imported["drop_reasons"][0])
 
-        # Import completion commits the parts. A second job publishes the version.
-        fold = self.worker.run_once()
-        self.assertIsNotNone(fold, "worker found no fold job")
-        self.assertEqual((fold["kind"], fold["status"]), ("dataset", "completed"), fold)
+        # The live stack runs its own fold worker. Wait for the published version.
+        dataset = http_json(self.url("/v1/datasets/math"))
+        self.assertEqual(dataset["ready_version"], 1, dataset)
 
         run = http_json(
             self.url("/v1/runs"),
