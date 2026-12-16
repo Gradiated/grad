@@ -1393,7 +1393,12 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 strict = getattr(sampler, "strict", False)
                 cap = getattr(sampler, "context_cap", engine.max_len) if strict else engine.max_len
                 limit = _dispatch_limit(sampler, cap) if strict else cap
-                batch = _next_sample_batch(pending, limit, engine.max_len)
+                # A switch to solo vLLM releases PyTorch. Finish queued
+                # prompt scoring while its weights are still resident.
+                scores = []
+                if sample_only and strict and engine.model is not None:
+                    scores = [op for op in pending if op.minimum == 0 and op.request.get("prompt_logprobs")]
+                batch = _next_sample_batch(scores or pending, limit, engine.max_len)
                 need = batch[0].minimum
                 if strict and need and (need > limit or not getattr(sampler, "worker_ready", True)):
                     # Profile once at dispatch. A cold start may shrink the
@@ -1410,6 +1415,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 snap_seq, weights = batch[0].key[:2]
                 if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
                     chunk_sender = _ChunkSender(chunk_pool, _post_chunks, str(valid_ops[0]["id"]))
+                in_batch = set(batch)
                 outcomes = session.sample_batch(
                     snap_seq,
                     valid_reqs,
@@ -1418,9 +1424,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     pre_prompts=valid_prompts,
                     # Protect other runnable generations, even with different
                     # settings. Scoring and full continuations need no vLLM cache.
-                    allow_chat_growth=len(batch) == 1 and not any(
-                        op is not batch[0] and 0 < op.minimum <= limit for op in pending
-                    ),
+                    allow_chat_growth=not any(op not in in_batch and 0 < op.minimum <= limit for op in pending),
                     on_chunk=chunk_sender.send if chunk_sender is not None else None,
                 )
                 batch_ms = _elapsed_ms(started, device)

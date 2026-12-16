@@ -467,6 +467,9 @@ class WorkerSchedulerTests(TorchCase):
                 "prompts": [{"messages": [], "size": 126}], "max_tokens": 6,
             }},
             {"id": "full", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 256}}], "max_tokens": 2}},
+            {"id": "full_score", "snapshot_seq": 1, "request": {
+                "prompts": [{"continue": {"size": 256}}], "max_tokens": 2, "prompt_logprobs": True,
+            }},
             {"id": "last_score", "snapshot_seq": 1, "request": {
                 "prompts": [{"tokens": encode([5] * 8, "int32")}], "max_tokens": 0, "prompt_logprobs": True,
                 "temperature": 0.5,
@@ -474,20 +477,12 @@ class WorkerSchedulerTests(TorchCase):
         ]
         results: dict[str, str] = {}
         events: list[str] = []
-        snapshot_ready = False
 
         def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
-            nonlocal snapshot_ready
             if suffix == "ready":
                 return {}
-            if suffix == "states":
-                return {"checkpoint_id": "ckpt", "step": payload["step"]}
             if suffix == "ops/next":
-                op = {"seq": 1, "type": "snapshot", "request": {}} if not payload["after_seq"] else None
-                return {"op": op, "close": op is None and not ops, "samples": len(ops) if snapshot_ready else 0, "snapshots": [1]}
-            if suffix == "ops/1/result":
-                snapshot_ready = True
-                return {"accepted": True}
+                return {"op": None, "close": not ops, "samples": len(ops), "snapshots": [1]}
             if suffix == "samples/claim":
                 claimed = list(ops)
                 ops.clear()
@@ -509,8 +504,8 @@ class WorkerSchedulerTests(TorchCase):
             return render(session, wire, **kwargs)
 
         def score_first(session: Session, snapshot_seq: int, requests: Any, **kwargs: Any) -> Any:
-            if requests[0]["max_tokens"] == 0:
-                events.append("score")
+            if requests[0].get("prompt_logprobs"):
+                events.append("score" if requests[0]["max_tokens"] == 0 else "full_score")
             return dispatch(session, snapshot_seq, requests, **kwargs)
 
         def ready(sampler: Any) -> bool:
@@ -540,17 +535,19 @@ class WorkerSchedulerTests(TorchCase):
         ), mock.patch.object(HFSampler, "ensure_capacity", capacity, create=True), mock.patch.object(
             HFSampler, "sample_many", generate
         ):
-            serve(_FakeTrainerWorker(handle), self._job(), _FakeState(), self.tmpdir())
-        # The chat could use extra space but must not trigger growth
-        # while the incompatible short raw request is still waiting.
-        # Only the last chat can grow. Neither the full continuation nor
-        # the remaining scoring request needs the generation worker.
+            job = self._job()
+            job["trainer"]["mode"] = "sample"
+            serve(_FakeTrainerWorker(handle), job, _FakeState(), self.tmpdir())
+        # Drain all scores while PyTorch is resident. The raw request
+        # protects the cache for the first chat. The last chat can grow
+        # even though a full continuation is still queued.
         self.assertEqual(events, [
-            "score", "profile", "generate [2, 2]", "generate [2, 4]", "generate [3]", "generate [6]", "score", "growth",
+            "score", "full_score", "score", "profile", "generate [2, 2]", "generate [2, 4]",
+            "generate [3]", "generate [6]", "growth",
         ])
         self.assertEqual(results, {
             "score": "done", "stalled": "failed", "short": "done", "second": "done", "chat": "done", "other": "done",
-            "last_chat": "done", "full": "done", "last_score": "done",
+            "last_chat": "done", "full": "done", "full_score": "done", "last_score": "done",
         })
 
     def test_background_result_post_error_surfaces_promptly_without_burning_remaining_ops(self) -> None:
