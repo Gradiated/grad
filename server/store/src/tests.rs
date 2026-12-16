@@ -1327,6 +1327,7 @@ async fn recovery_queues_folds_for_pending_versions_without_reading_parts() {
         .await
         .unwrap();
     s.create_dataset("a", "spent", &json!({})).await.unwrap();
+    s.create_dataset("a", "obsolete", &json!({})).await.unwrap();
     // An older writer queued its fold an hour ago, and no worker claimed it.
     client.batch_execute(
         "UPDATE grad_datasets SET version=1 WHERE name='legacy';
@@ -1338,7 +1339,10 @@ async fn recovery_queues_folds_for_pending_versions_without_reading_parts() {
              now()-interval '1 hour',now()-interval '1 hour' FROM grad_datasets WHERE name='legacy';
          INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,worker_id,worker_key,lease_expires_at,created_at,updated_at)
            SELECT 'spent',workspace_id,'dataset','running',3,3,jsonb_build_object('dataset_id',id,'op','fold'),'w','k',
-             now()-interval '1 second',now(),now() FROM grad_datasets WHERE name='spent';"
+             now()-interval '1 second',now(),now() FROM grad_datasets WHERE name='spent';
+         INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,payload,created_at,updated_at)
+           SELECT 'obsolete-fold',workspace_id,'dataset','queued',3,jsonb_build_object('dataset_id',id,'op','fold'),
+             now()-interval '1 hour',now()-interval '1 hour' FROM grad_datasets WHERE name='obsolete';"
     ).await.unwrap();
     let (a, b) = tokio::join!(s.recover_pending_datasets(), s.recover_pending_datasets());
     a.unwrap();
@@ -1394,6 +1398,11 @@ async fn recovery_queues_folds_for_pending_versions_without_reading_parts() {
         spent.get::<_, String>(0),
         "failed",
         "its last lease expired"
+    );
+    assert_eq!(
+        folds("obsolete").await,
+        ["completed"],
+        "nothing was left to fold"
     );
     drop(client);
     db.cleanup().await;
@@ -2784,6 +2793,70 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
         assert_eq!(input.parts.len(), parts, "{name}: the chunk's parts only");
         tx.rollback().await.unwrap();
     }
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s.create_dataset("a", "deltas", &json!({})).await.unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    s.append_records("a", "deltas", &[json!({"id":"one","prompt":"a"})], None)
+        .await
+        .unwrap();
+    let mut client = s.client().await.unwrap();
+    client
+        .batch_execute(&format!(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
+             UPDATE grad_datasets SET ready_version=0 WHERE id='{id}'"
+        ))
+        .await
+        .unwrap();
+    assert!(request_fold(s, &mut client, &id).await);
+    let worker = json!({"worker_id":"w","worker_key":"key","lease_seconds":60});
+    let claim = s.claim_fold(&worker).await.unwrap().unwrap();
+    let job = claim["id"].as_str().unwrap().to_owned();
+    // A plan in a shape this server can't read still lets the worker hand it back.
+    client
+        .execute(
+            "UPDATE grad_jobs SET payload=payload||'{\"fold\":{\"created_at\":\"2026-01-01T00:00:00Z\"}}' WHERE id=$1",
+            &[&job],
+        )
+        .await
+        .unwrap();
+    let abandon = json!({"worker_id":"w","worker_key":"key","attempt":1,"status":"abandoned"});
+    assert_eq!(
+        s.fold_complete(&job, &abandon).await.unwrap()["status"],
+        "queued"
+    );
+    let again = s.claim_fold(&worker).await.unwrap().unwrap();
+    assert_eq!(
+        (again["id"].as_str(), again["attempt"].as_i64()),
+        (Some(job.as_str()), Some(2))
+    );
+    // Two delta files for one bucket: the read plan allows one.
+    let mut files = Vec::new();
+    for (ordinal, text) in ["first", "second"].into_iter().enumerate() {
+        let bytes = text.as_bytes().to_vec();
+        let sha = crate::blobs::hash(&bytes);
+        s.objects()
+            .unwrap()
+            .put(&crate::queue::job_blob("a", &job, 2, &sha), bytes)
+            .await
+            .unwrap();
+        files.push(json!({"upload_id":sha,"bucket":0,"ordinal":ordinal,"rows":1,"records":1,"min_ts":null,"max_ts":null}));
+    }
+    let done = json!({"worker_id":"w","worker_key":"key","attempt":2,"status":"completed",
+        "fold":{"kind":"delta","bucket_bits":0,"records":2,"files":files}});
+    assert_eq!(
+        s.fold_complete(&job, &done).await.unwrap()["status"],
+        "failed"
+    );
     drop(client);
     db.cleanup().await;
 }
