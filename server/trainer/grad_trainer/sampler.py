@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Protocol, Sequence
 
@@ -1305,7 +1305,10 @@ class VLLMSampler:
         allow_retry = not bool(os.environ.get("GRAD_VLLM_MAX_MODEL_LEN", "").strip())
         requested = (profile.launch_size() if allow_retry else None) or self._plan.max_model_len(self.engine)
         previous = profile.last
-        minimum = previous if self._solo_plan is not None and not recovering else None
+        minimum = 1
+        if self._solo_plan is not None and previous is not None and not recovering:
+            # An explicit context override can lower the previous shared limit.
+            minimum = min(previous, requested)
         if allow_retry and previous is not None and requested > previous:
             # Never settle for less than the working size on a growth attempt.
             # A worker can report a smaller cache either directly or via KV retry.
@@ -1320,17 +1323,19 @@ class VLLMSampler:
                     self._solo_context = deferred
                 else:
                     self._shared_context = deferred
-                self._launch_worker(previous, allow_retry=True, minimum=minimum or 1)
+                self._launch_worker(previous, allow_retry=True, minimum=minimum)
         else:
-            self._launch_worker(requested, allow_retry=allow_retry, minimum=minimum or 1)
+            self._launch_worker(requested, allow_retry=allow_retry, minimum=minimum)
         assert self._max_model_len is not None
+        # Only strict solo mode retries an unproven initial estimate. Every
+        # placement backs off when a previously working cache shrinks.
+        if previous is None and not (self.strict and self._vllm_only):
+            requested = self._max_model_len
+        measured = profile.measured(self._max_model_len, requested)
         if self._vllm_only:
-            target = requested if self.strict else self._max_model_len
-            self._solo_context = profile.measured(self._max_model_len, target)
+            self._solo_context = measured
         else:
-            # The first shared estimate has never been proven to fit alongside PyTorch.
-            target = requested if previous is not None else self._max_model_len
-            self._shared_context = profile.measured(self._max_model_len, target)
+            self._shared_context = measured
 
     def _launch_worker(self, max_model_len: int, *, allow_retry: bool, minimum: int = 1) -> None:
         sample_only = bool(getattr(self.engine, "sample_only", False))
@@ -1519,10 +1524,13 @@ class VLLMSampler:
                 self._cleanup_worker(graceful=True)
                 self._solo_plan = self._plan
                 self._use_plan(warm_plan)
-                # Roll back a rejected measurement, retaining a growth
-                # cooldown if startup itself failed at both sizes.
+                # A rejected probe cannot lower the last usable size, but
+                # its growth cooldown still applies to an early retry.
                 if self._solo_probe_limit is not None:
-                    self._solo_context = previous_solo
+                    if previous_solo.last is None:
+                        self._solo_context = previous_solo
+                    elif self._solo_probe_limit < previous_solo.last:
+                        self._solo_context = replace(self._solo_context, last=previous_solo.last)
                 self._vllm_only = False
                 self._warm_retry_after = 0.0
                 self._solo_retry_after = time.monotonic() + _INIT_BACKOFF_S

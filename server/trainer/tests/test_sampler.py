@@ -2135,6 +2135,33 @@ class SampleOnlyLazyTorchTests(TorchCase):
             self.assertTrue(sampler._vllm_only)
             self.assertEqual(eng.sample_max_len(), 2048)
 
+    def test_rejected_solo_growth_keeps_cooldown_for_early_retry(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        with self._shared_session() as (eng, session, _, long_prompt, req):
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            sampler = self._score_and_replan(eng)
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "grow_oom"}):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertEqual(sampler._solo_probe_limit, 1400)
+            # The next request fits the fallback. It must not probe 2048 again.
+            eng.sample([long_prompt[:1300]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            self.assertEqual(sampler._solo_context.target, 2048)
+
+    def test_shared_restart_respects_lower_explicit_context_limit(self) -> None:
+        with self._shared_session() as (eng, _, _, _, _):
+            sampler = eng._sampler
+            sampler.close()
+            with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "900"}):
+                sampler.ensure_ready()
+                self.assertEqual(eng.sample_max_len(), 900)
+                self.assertFalse(sampler._vllm_only)
+                self.assertIsNotNone(eng.model)
+
     def test_solo_growth_preserves_working_size_across_scoring(self) -> None:
         from grad_trainer.errors import RecipeDataError
 
@@ -2499,6 +2526,15 @@ class SampleOnlyLazyTorchTests(TorchCase):
             self.addCleanup(eng.close)
             out = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0, top_p=1.0, seed=7)
             self.assertTrue(out[0][0]["tokens"])
+            # Auto mode should restart directly at a recently reduced cache.
+            self.assertEqual(worker.max_model_len, 2048)
+            worker.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                worker.ensure_ready()
+            self.assertEqual(worker.max_model_len, 1400)
+            worker.close()
+            worker.ensure_ready()
+            self.assertEqual(worker.max_model_len, 1400)
             self.assertEqual(mock_load.call_count, 0)
             proc = worker._proc
             self.assertIsNotNone(proc)
