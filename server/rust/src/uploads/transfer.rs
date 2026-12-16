@@ -49,9 +49,9 @@ impl CachedSigner {
             if last.at >= requested && (!force || last.forced || last.database_error) {
                 return true;
             }
-            // Only a store error backs off subsequent folds. Permit contention
-            // can clear immediately, and a cold signer must be able to recover.
-            (!force || last.database_error)
+            // A new fold must recheck even immediately after a failed lookup.
+            // Only ordinary transfers can reuse the short retry window.
+            !force
                 && last.at.elapsed() < RETRY
                 && self.verified.is_some_and(|t| t.elapsed() < RECHECK * 2)
         })

@@ -582,23 +582,29 @@ pub(crate) async fn sign_links(s: &AppState, links: &mut [Value]) -> Result<()> 
 /// a large chunk's changes one file after another.
 pub(crate) const FOLD_INPUT_SECONDS: u64 = 7 * 24 * 3600;
 
-pub(crate) async fn sign_fold_links(s: &AppState, links: &mut [Value]) -> Result<()> {
-    if !links.is_empty() {
-        crate::uploads::prepare_fold_links(s).await?;
-    }
-    for link in links {
-        let key = link
-            .as_object_mut()
-            .and_then(|l| l.remove("key"))
-            .ok_or_else(Problem::internal)?;
-        link["url"] = json!(
-            crate::uploads::fold_url(
-                s,
-                key.as_str().ok_or_else(Problem::internal)?,
-                FOLD_INPUT_SECONDS
-            )
-            .await?
-        );
+pub(crate) async fn sign_fold_links(s: &AppState, plan: &mut Value, fields: &[&str]) -> Result<()> {
+    // Check once per response, even when a claim includes several input lists.
+    let mut prepared = false;
+    for &field in fields {
+        let links = plan[field].as_array_mut().ok_or_else(Problem::internal)?;
+        if !prepared && !links.is_empty() {
+            crate::uploads::prepare_fold_links(s).await?;
+            prepared = true;
+        }
+        for link in links {
+            let key = link
+                .as_object_mut()
+                .and_then(|l| l.remove("key"))
+                .ok_or_else(Problem::internal)?;
+            link["url"] = json!(
+                crate::uploads::fold_url(
+                    s,
+                    key.as_str().ok_or_else(Problem::internal)?,
+                    FOLD_INPUT_SECONDS
+                )
+                .await?
+            );
+        }
     }
     Ok(())
 }

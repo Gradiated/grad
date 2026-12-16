@@ -181,12 +181,8 @@ async fn prepare_job(s: &AppState, job: &mut Value, kind: &str) -> Result<()> {
         }
     }
     if kind == "dataset" {
-        let spec = &mut job["dataset_job"];
-        for field in ["base", "delta", "parts"] {
-            datasets::sign_fold_links(s, spec[field].as_array_mut().ok_or_else(Problem::internal)?)
-                .await?;
-        }
-        return Ok(());
+        return datasets::sign_fold_links(s, &mut job["dataset_job"], &["base", "delta", "parts"])
+            .await;
     }
     for field in ["resume", "base"] {
         if let Some(path) = job[field]
@@ -240,13 +236,7 @@ async fn dataset(
     if kind == "dataset" {
         // A long major fold signs its base again.
         let mut plan = s.store.fold_inputs(&id, q.attempt, &w.key).await?;
-        for field in ["base", "deltas"] {
-            datasets::sign_fold_links(
-                &s,
-                plan[field].as_array_mut().ok_or_else(Problem::internal)?,
-            )
-            .await?;
-        }
+        datasets::sign_fold_links(&s, &mut plan, &["base", "deltas"]).await?;
         return Ok(Json(plan));
     }
     let (ws, dataset, version, labels) = s.store.pinned_input(&id, q.attempt, &w.key).await?;
