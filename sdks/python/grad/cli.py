@@ -317,6 +317,7 @@ def proxy_parser() -> argparse.ArgumentParser:
     p.add_argument("--snapshot", type=int, help="Existing snapshot seq (default: sample on trainer's live lane)")
     p.add_argument("--ttl-s", type=int, default=3600, help="Scoped endpoint token TTL in seconds (default: 3600)")
     p.add_argument("--thinking", choices=("auto", "on", "off"), default="auto", help="Default thinking mode (default: auto)")
+    p.add_argument("--reasoning-effort", choices=("low", "medium", "xhigh"), help="Default reasoning effort")
     p.add_argument("--preserve-thinking", action="store_true", help="Preserve prior-turn thinking on continue prompts")
     p.add_argument("--json", action="store_true", help="Print endpoint metadata as one JSON object")
     return p
@@ -338,6 +339,7 @@ def proxy_cmd(argv: Sequence[str]) -> int:
         ttl_s=args.ttl_s,
         thinking=args.thinking,
         preserve_thinking=args.preserve_thinking,
+        reasoning_effort=args.reasoning_effort,
     )
     if args.json:
         print(

@@ -36,6 +36,7 @@ pub struct Recipe {
     pub warmup: Option<f64>,
     pub train_on: Option<String>,
     pub thinking: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub preserve_thinking: Option<bool>,
     pub reduction: Option<String>,
     pub select: Option<String>,
@@ -261,6 +262,11 @@ impl Request {
             r.thinking.as_deref(),
             &["auto", "on", "off"],
         )?;
+        choice(
+            "recipe.reasoning_effort",
+            r.reasoning_effort.as_deref(),
+            &["low", "medium", "xhigh"],
+        )?;
         if r.batch_size.is_some_and(|n| !(1..=4096).contains(&n)) {
             return Err(invalid("recipe.batch_size must be between 1 and 4096"));
         }
@@ -297,6 +303,7 @@ impl Request {
         if kind == "embedding"
             && (r.train_on.is_some()
                 || r.thinking.is_some()
+                || r.reasoning_effort.is_some()
                 || r.preserve_thinking.is_some()
                 || r.reduction.is_some()
                 || r.adapter.is_some())

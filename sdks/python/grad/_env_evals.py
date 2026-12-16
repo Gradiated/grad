@@ -30,7 +30,7 @@ from ._errors import GradError
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX
 from ._rollouts import run_rollouts, tasks_of
 from .policies import check_policies, label_of
-from .recipes import _thinking
+from .recipes import _reasoning_effort, _thinking
 from .records import Task, Trajectory
 from .rubrics import Rubric
 
@@ -236,6 +236,7 @@ def create_env_eval(
     seed: int | None = None,
     thinking: Any = None,
     preserve_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
     idempotency_key: str | None = None,
 ) -> Eval:
     """``client.evals.create(env=...)``: dry-run the environment, then create (or, with the same
@@ -246,6 +247,7 @@ def create_env_eval(
     try:
         _check_run_params(max_turns, max_concurrency, timeout_s)
         thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
+        effort = _reasoning_effort(reasoning_effort)
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
         if baseline is not None and baseline_eval is not None:
@@ -300,6 +302,7 @@ def create_env_eval(
             seed=seed,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=effort,
         )
         return ev
     except BaseException:
@@ -321,12 +324,14 @@ def resume_env_eval(
     seed: int | None = None,
     thinking: Any = None,
     preserve_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
 ) -> Eval:
     """Attach an environment and policies to an existing agent eval so ``.wait()`` runs any missing cells."""
     policies, owned = _policies(models)
     try:
         _check_run_params(max_turns, max_concurrency, timeout_s)
         thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
+        effort = _reasoning_effort(reasoning_effort)
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
         ev = client.evals.get(eval_id)
@@ -348,6 +353,7 @@ def resume_env_eval(
             seed=seed,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=effort,
         )
         return ev
     except BaseException:
@@ -393,6 +399,7 @@ class _EnvEvalRun:
         seed: int | None,
         thinking: str | None = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.client = client
         self.env = env
@@ -405,6 +412,7 @@ class _EnvEvalRun:
         self.seed = seed
         self.thinking = thinking
         self.preserve_thinking = preserve_thinking
+        self.reasoning_effort = reasoning_effort
 
     def done_cells(self, eval_id: str) -> set[tuple[str, int, int]]:
         from ._models import CursorTrail
@@ -501,6 +509,7 @@ class _EnvEvalRun:
                 seed=self.seed,
                 thinking=self.thinking,
                 preserve_thinking=self.preserve_thinking,
+                reasoning_effort=self.reasoning_effort,
                 metadata={"eval_id": ev.id, **({"workspace_id": ev.workspace_id} if ev.workspace_id else {})},
             )
             with contextlib.closing(rollouts):

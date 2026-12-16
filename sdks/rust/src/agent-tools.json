@@ -1245,6 +1245,15 @@
                 "type": "boolean",
                 "description": "Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only)."
               },
+              "reasoning_effort": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "xhigh"
+                ],
+                "description": "Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`; template default when omitted)."
+              },
               "reduction": {
                 "type": "string",
                 "enum": [
@@ -2288,6 +2297,15 @@
               "preserve_thinking": {
                 "type": "boolean",
                 "description": "Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only)."
+              },
+              "reasoning_effort": {
+                "type": "string",
+                "enum": [
+                  "low",
+                  "medium",
+                  "xhigh"
+                ],
+                "description": "Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`; template default when omitted)."
               },
               "reduction": {
                 "type": "string",

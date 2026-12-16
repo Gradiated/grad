@@ -1194,6 +1194,9 @@ pub struct RenderArgs {
     /// Thinking mode
     #[arg(long, value_parser = ["auto", "on", "off"])]
     pub thinking: Option<String>,
+    /// Reasoning effort for supported chat templates (Qwen3.8 defaults to xhigh)
+    #[arg(long, value_parser = ["low", "medium", "xhigh"])]
+    pub reasoning_effort: Option<String>,
     /// Keep reasoning/thinking blocks in rendered assistant turns
     #[arg(long)]
     pub preserve_thinking: bool,
@@ -1244,6 +1247,9 @@ pub struct RunSpecArgs {
     /// Thinking mode for the chat template
     #[arg(long, value_parser = ["auto", "on", "off"])]
     pub thinking: Option<String>,
+    /// Reasoning effort for supported chat templates (Qwen3.8 defaults to xhigh)
+    #[arg(long, value_parser = ["low", "medium", "xhigh"])]
+    pub reasoning_effort: Option<String>,
     /// DPO beta
     #[arg(long)]
     pub beta: Option<f64>,

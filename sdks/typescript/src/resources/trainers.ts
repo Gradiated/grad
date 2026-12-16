@@ -117,6 +117,7 @@ export interface MessagesDatum {
   tools?: readonly Record<string, unknown>[] | undefined;
   trainOn?: "last" | "all_assistant" | undefined;
   thinking?: "auto" | "on" | "off" | undefined;
+  reasoningEffort?: "low" | "medium" | "xhigh" | undefined;
 }
 
 export type DatumInput = TokenDatum | MessagesDatum;
@@ -134,6 +135,7 @@ export interface ContinuePrompt {
     tools?: readonly Record<string, unknown>[] | undefined;
     thinking?: "auto" | "on" | "off" | undefined;
     preserveThinking?: boolean | undefined;
+    reasoningEffort?: "low" | "medium" | "xhigh" | undefined;
   };
 }
 
@@ -182,7 +184,7 @@ const encodeMessages = (given: Partial<MessagesDatum>, allowed: readonly string[
 };
 
 const encodeDatum = (d: DatumInput, i: number) => {
-  if (isMessages(d)) return encodeMessages(d, ["messages", "tools", "trainOn", "thinking"]);
+  if (isMessages(d)) return encodeMessages(d, ["messages", "tools", "trainOn", "thinking", "reasoningEffort"]);
   if (!d || d.tokens === undefined) throw new GradUsageError(`data[${i}] needs tokens or messages.`, "invalid_datum");
   return {
     tokens: int32Tensor(d.tokens, `data[${i}].tokens`),
@@ -206,7 +208,7 @@ const encodePrompt = (p: PromptInput, i: number) => {
   const prompt = p as { tokens: TokenArray; media?: readonly MediaItem[] | undefined } | Omit<MessagesDatum, "trainOn"> | ContinuePrompt;
   if ("continue" in prompt) {
     const { tokens, ...rest } = prompt.continue;
-    const turns = encodeMessages(rest, ["messages", "tools", "thinking", "preserveThinking"]);
+    const turns = encodeMessages(rest, ["messages", "tools", "thinking", "preserveThinking", "reasoningEffort"]);
     return { continue: { tokens: int32Tensor(tokens, `prompts[${i}].continue.tokens`), ...turns } };
   }
   if ("tokens" in prompt) {
@@ -215,7 +217,7 @@ const encodePrompt = (p: PromptInput, i: number) => {
       ...(prompt.media !== undefined && prompt.media.length > 0 ? { media: [...prompt.media] } : {}),
     };
   }
-  return encodeMessages(prompt, ["messages", "tools", "thinking"]);
+  return encodeMessages(prompt, ["messages", "tools", "thinking", "reasoningEffort"]);
 };
 
 const promptMediaList = (prompts: readonly PromptInput[] | TokenArray): MediaItem[][] => {
@@ -815,7 +817,7 @@ export class Trainer {
 
   /** Mints a scoped server-side OpenAI + Anthropic sampling endpoint bound to this trainer (or snapshot). */
   async endpoint(options: TrainerEndpointOptions = {}): Promise<TrainerEndpoint> {
-    const { snapshot, ttlS, thinking, preserveThinking, ...request } = options;
+    const { snapshot, ttlS, thinking, preserveThinking, reasoningEffort, ...request } = options;
     let snapshotSeq: number | undefined;
     if (snapshot instanceof Snapshot) {
       snapshotSeq = await snapshot.posted;
@@ -831,6 +833,7 @@ export class Trainer {
         ...(ttlS !== undefined ? { ttlS } : {}),
         ...(thinking !== undefined ? { thinking } : {}),
         ...(preserveThinking !== undefined ? { preserveThinking } : {}),
+        ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       },
       request,
     );
@@ -950,7 +953,7 @@ export class Trainer {
   render(data: readonly MessagesDatum[]): OpFuture<RenderOutput> {
     return this.#submit(
       "render",
-      () => ({ data: data.map((d) => encodeMessages(d, ["messages", "tools", "trainOn", "thinking"])) }),
+      () => ({ data: data.map((d) => encodeMessages(d, ["messages", "tools", "trainOn", "thinking", "reasoningEffort"])) }),
       (r): RenderOutput => ({
         data: (r as RenderOutputWire).data.map((d) => ({
           tokens: ints(d.tokens),
@@ -1454,6 +1457,7 @@ export interface TrainerEndpointOptions extends RequestOptions {
   ttlS?: number | undefined;
   thinking?: "auto" | "on" | "off" | undefined;
   preserveThinking?: boolean | undefined;
+  reasoningEffort?: "low" | "medium" | "xhigh" | undefined;
 }
 
 export interface DecodedSessionSegment {

@@ -401,7 +401,18 @@ impl<'a> Renderer<'a> {
         }
         let mut blocks = Vec::new();
         if version >= 38 && thinking_on {
-            blocks.push(QWEN38_REASONING.to_owned());
+            match self.recipe.reasoning_effort.as_deref() {
+                Some("low") => blocks.push(
+                    concat!(
+                        "Reasoning effort is set to low. Keep your thinking brief and focused, ",
+                        "moving directly to the conclusion without unnecessary elaboration."
+                    )
+                    .to_owned(),
+                ),
+                // The pinned template adds no instruction at medium effort.
+                Some("medium") => {}
+                _ => blocks.push(QWEN38_REASONING.to_owned()),
+            }
         }
         if !tools.is_empty() && modern {
             blocks.push(tools_intro(tools, true));

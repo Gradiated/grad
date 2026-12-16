@@ -22,6 +22,16 @@ use crate::{
     AppState,
 };
 
+fn reasoning_effort(body: &Value) -> Result<Option<&str>> {
+    match &body["reasoning_effort"] {
+        Value::Null => Ok(None),
+        Value::String(s) if matches!(s.as_str(), "low" | "medium" | "xhigh") => Ok(Some(s)),
+        _ => Err(Problem::invalid(
+            "Expected low, medium, or xhigh for reasoning_effort.",
+        )),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     endpoint: endpoint::Sessions,

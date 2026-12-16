@@ -346,24 +346,24 @@ class EnvEvalClient(unittest.TestCase):
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
         server = FakeEnvEvalServer(datasets={"calc": records})
         client, _ = wire_env_eval_client(server)
-        seen: list[tuple[str | None, bool | None]] = []
+        seen: list[tuple[str | None, bool | None, str | None]] = []
 
         class RecordingPolicy(CalcPolicy):
             def turn(self, request: TurnRequest) -> TurnResult:
-                seen.append((request.thinking, request.preserve_thinking))
+                seen.append((request.thinking, request.preserve_thinking, request.reasoning_effort))
                 return super().turn(request)
 
         p = RecordingPolicy()
         p.label = "m1"
-        ev = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, thinking="off", preserve_thinking=False).wait()
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, thinking="off", preserve_thinking=False, reasoning_effort="low").wait()
         self.assertEqual(ev.status, "completed")
-        self.assertTrue(seen and all(x == ("off", False) for x in seen))
+        self.assertTrue(seen and all(x == ("off", False, "low") for x in seen))
 
         # Resume forwards thinking/preserve_thinking too, and invalid values or non-env evals raise.
         ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1)
         seen.clear()
-        client.evals.resume(ev2.id, env=calc_env(), models=[p], thinking=True, preserve_thinking=True).wait()
-        self.assertTrue(seen and all(x == ("on", True) for x in seen))
+        client.evals.resume(ev2.id, env=calc_env(), models=[p], thinking=True, preserve_thinking=True, reasoning_effort="medium").wait()
+        self.assertTrue(seen and all(x == ("on", True, "medium") for x in seen))
         with self.assertRaises(ValueError):
             client.evals.create(env=calc_env(), dataset="calc", models=[p], preserve_thinking="bad")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):

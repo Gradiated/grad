@@ -55,6 +55,7 @@ pub(super) struct Turn {
     pub policy: Value,
     pub request: Value,
     pub thinking: String,
+    pub reasoning_effort: Option<String>,
     pub preserve: bool,
     pub answers: Vec<Value>,
     model: Value,
@@ -155,6 +156,9 @@ impl Turn {
             policy,
             request,
             thinking: thinking.into(),
+            reasoning_effort: reasoning_effort(body)?
+                .or(grant.reasoning_effort.as_deref())
+                .map(str::to_owned),
             preserve: body["preserve_thinking"]
                 .as_bool()
                 .unwrap_or(grant.preserve),

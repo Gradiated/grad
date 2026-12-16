@@ -507,7 +507,10 @@ async fn session_fencing(url: &str, id: &str) {
 
 async fn endpoint(api: &Api, session: &grad::TrainerSession<'_>, worker: &str, peer: &str) {
     let link = session
-        .endpoint(&grad::EndpointOptions::default())
+        .endpoint(&grad::EndpointOptions {
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        })
         .await
         .unwrap();
     let model_list: Value = api
@@ -546,6 +549,10 @@ async fn endpoint(api: &Api, session: &grad::TrainerSession<'_>, worker: &str, p
             )
             .await;
         assert_eq!(next["op"]["type"], "sample");
+        assert_eq!(
+            next["op"]["request"]["prompts"][0]["reasoning_effort"],
+            if seq == 4 { "medium" } else { "low" }
+        );
         if seq == 3 {
             // A concurrent turn on the same explicit conversation on a
             // different replica must not queue behind this sample.
@@ -579,9 +586,11 @@ async fn endpoint(api: &Api, session: &grad::TrainerSession<'_>, worker: &str, p
                 .post(format!("{}/chat/completions", link.openai_base_url))
                 .bearer_auth(&link.api_key)
         };
-        let request = chat
-            .header("x-grad-session", "sdk-test")
-            .json(&json!({"messages":[prompt],"stream":stream,"max_tokens":12}));
+        let mut body = json!({"messages":[prompt],"stream":stream,"max_tokens":12});
+        if stream {
+            body["reasoning_effort"] = json!("medium");
+        }
+        let request = chat.header("x-grad-session", "sdk-test").json(&body);
         let client = async {
             let response = request.send().await.unwrap();
             assert_eq!(response.status(), 200);

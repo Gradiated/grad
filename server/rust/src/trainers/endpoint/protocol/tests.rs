@@ -6,6 +6,7 @@ fn turn(protocol: Protocol, body: Value) -> Result<Turn> {
         trainer: "trainer".into(),
         snapshot: Some(1),
         thinking: "auto".into(),
+        reasoning_effort: None,
         preserve: false,
     };
     Turn::new(
@@ -196,4 +197,19 @@ fn fallback_parses_truncated_generations_without_exposing_markup() {
     let msg = answer::normalize(&t, &raw("thought<channel|>\n2 < 3"));
     assert_eq!(msg["content"], "2 < 3");
     assert_eq!(msg["reasoning_content"], "thought");
+}
+
+#[test]
+fn effort_survives_continuation_for_both_protocols() {
+    for protocol in [Protocol::Chat, Protocol::Messages] {
+        let mut body = json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}],"reasoning_effort":"low"});
+        let t = turn(protocol, body.clone()).unwrap();
+        let mut history =
+            History::from_rows(vec![json!({"messages": &t.messages[..2], "tools":t.tools,
+            "finish_reason":"done","segments":[{"tokens":[1,2]}]})]);
+        let request = history.prepare(&t, true);
+        assert_eq!(request["prompts"][0]["continue"]["reasoning_effort"], "low");
+        body["reasoning_effort"] = json!("invalid");
+        assert!(turn(protocol, body).is_err());
+    }
 }

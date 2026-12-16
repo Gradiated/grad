@@ -6,6 +6,7 @@ pub struct Grant {
     pub trainer: String,
     pub snapshot: Option<i32>,
     pub thinking: String,
+    pub reasoning_effort: Option<String>,
     pub preserve: bool,
 }
 
@@ -80,9 +81,9 @@ impl Drop for Conversation {
 
 impl Store {
     pub async fn issue_endpoint_grant(&self, digest: &[u8], grant: &Grant, ttl: i32) -> Result<()> {
-        let n=self.client().await?.execute("INSERT INTO grad_endpoint_grants(token_hash,trainer_id,snapshot_seq,thinking,preserve_thinking,expires_at)
-            SELECT $1,id,$7,$4,$5,now()+$6::int*interval '1 second' FROM grad_jobs WHERE id=$2 AND workspace_id=$3 AND kind='trainer'",
-            &[&digest,&grant.trainer,&grant.ws,&grant.thinking,&grant.preserve,&ttl,&grant.snapshot]).await?;
+        let n=self.client().await?.execute("INSERT INTO grad_endpoint_grants(token_hash,trainer_id,snapshot_seq,thinking,preserve_thinking,reasoning_effort,expires_at)
+            SELECT $1,id,$7,$4,$5,$8,now()+$6::int*interval '1 second' FROM grad_jobs WHERE id=$2 AND workspace_id=$3 AND kind='trainer'",
+            &[&digest,&grant.trainer,&grant.ws,&grant.thinking,&grant.preserve,&ttl,&grant.snapshot,&grant.reasoning_effort]).await?;
         if n != 1 {
             return Err(StoreError::NotFound);
         }
@@ -94,7 +95,7 @@ impl Store {
             .client()
             .await?
             .query_opt(
-                "SELECT j.workspace_id,g.trainer_id,g.snapshot_seq,g.thinking,g.preserve_thinking
+                "SELECT j.workspace_id,g.trainer_id,g.snapshot_seq,g.thinking,g.preserve_thinking,g.reasoning_effort
             FROM grad_endpoint_grants g JOIN grad_jobs j ON j.id=g.trainer_id
             WHERE token_hash=$1 AND expires_at>now()",
                 &[&digest],
@@ -107,6 +108,7 @@ impl Store {
                 snapshot: r.try_get(2)?,
                 thinking: r.try_get(3)?,
                 preserve: r.try_get(4)?,
+                reasoning_effort: r.try_get(5)?,
             })
         })
         .transpose()
