@@ -2674,7 +2674,7 @@ async fn local_folds_sign_a_bounded_number_of_inputs_and_need_their_uploads() {
             claim["dataset_job"]["version"].as_i64(),
             claim["dataset_job"]["parts"].as_array().unwrap().len()
         ),
-        (Some(512), 512)
+        (Some(256), 256)
     );
     // A completion naming a file the worker never uploaded fails the attempt.
     let missing = "0".repeat(64);
@@ -2873,6 +2873,47 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
     assert_eq!(
         s.fold_complete(&job, &done).await.unwrap()["status"],
         "failed"
+    );
+    drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_published_version_is_never_folded_again() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let ds = s
+        .create_dataset("a", "published", &json!({}))
+        .await
+        .unwrap();
+    let id = ds["id"].as_str().unwrap().to_owned();
+    s.append_records("a", "published", &[json!({"id":"one","prompt":"a"})], None)
+        .await
+        .unwrap();
+    // The dataset publishes version 1, but its row says pending.
+    let mut client = s.client().await.unwrap();
+    client
+        .execute(
+            "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert!(!request_fold(s, &mut client, &id).await, "nothing to fold");
+    let state = client
+        .query_one(
+            "SELECT state FROM grad_dataset_versions WHERE dataset_id=$1",
+            &[&id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state.get::<_, String>(0),
+        "ready",
+        "the published version's row is reconciled"
     );
     drop(client);
     db.cleanup().await;

@@ -20,7 +20,7 @@ const MAX_BITS: i32 = 12;
 const FOLD_FILE_ROWS: i64 = 256_000;
 const FOLD_ATTEMPTS: i32 = 3;
 /// The most inputs (base, delta and part files) a fold signs on local storage.
-const LOCAL_INPUTS: usize = 512;
+const LOCAL_INPUTS: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FoldSettings {
@@ -303,9 +303,14 @@ async fn load_fold(tx: &Transaction<'_>, id: Option<String>) -> Result<Option<Fo
 /// A pending version below a ready one is covered by it (an inline merge read
 /// its parts too), so it never folds: supersede it.
 async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Result<()> {
+    // The published ready version counts too: its row is ready, whatever it said.
     tx.execute(
-        "UPDATE grad_dataset_versions SET state='superseded' WHERE dataset_id=$1 AND state='pending'
-           AND version<(SELECT max(version) FROM grad_dataset_versions WHERE dataset_id=$1 AND state='ready')",
+        "UPDATE grad_dataset_versions v SET
+           state=CASE WHEN v.version=d.ready_version THEN 'ready' ELSE 'superseded' END,
+           ready_at=CASE WHEN v.version=d.ready_version THEN coalesce(v.ready_at,now()) ELSE v.ready_at END
+         FROM grad_datasets d WHERE d.id=$1 AND v.dataset_id=$1 AND v.state='pending'
+           AND v.version<=greatest(d.ready_version,(SELECT coalesce(max(version),0) FROM grad_dataset_versions
+             WHERE dataset_id=$1 AND state='ready'))",
         &[&dataset],
     )
     .await?;
@@ -385,7 +390,8 @@ impl Store {
         supersede_covered(tx, dataset).await?;
         let ready: i32 = tx
             .query_one(
-                "SELECT coalesce(max(version),0) FROM grad_dataset_versions WHERE dataset_id=$1 AND state='ready'",
+                "SELECT greatest((SELECT ready_version FROM grad_datasets WHERE id=$1),
+                   coalesce(max(version),0)) FROM grad_dataset_versions WHERE dataset_id=$1 AND state='ready'",
                 &[&dataset],
             )
             .await?
@@ -511,8 +517,8 @@ impl Store {
         supersede_covered(tx, dataset).await?;
         let Some(row) = tx
             .query_opt(
-                "SELECT d.workspace_id,d.version>coalesce((SELECT max(version) FROM grad_dataset_versions v
-                   WHERE v.dataset_id=d.id AND v.state='ready'),0),d.metadata ? 'view'
+                "SELECT d.workspace_id,d.version>greatest(d.ready_version,coalesce((SELECT max(version)
+                   FROM grad_dataset_versions v WHERE v.dataset_id=d.id AND v.state='ready'),0)),d.metadata ? 'view'
                  FROM grad_datasets d WHERE d.id=$1",
                 &[&dataset],
             )
@@ -735,7 +741,10 @@ impl Store {
                     &small(req, "attempt")?,
                     &text(req, "worker_id")?,
                     &text(req, "worker_key")?,
-                    &req.get("lease_seconds").map(|_| small(req, "lease_seconds")).transpose()?,
+                    // The claim's bounds: never a lease that outlives a dead worker by a day.
+                    &req.get("lease_seconds")
+                        .map(|_| small(req, "lease_seconds").map(|n| n.clamp(10, 3600)))
+                        .transpose()?,
                 ],
             )
             .await?
