@@ -171,6 +171,35 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             {"role": "assistant", "content": "Done"},
         ])
 
+    def test_sharegpt_nullable_content_without_from_column(self) -> None:
+        for prompt_role in ("user", "human"):
+            turns = [
+                {"role": prompt_role, "content": None, "value": "Question"},
+                {"role": "assistant", "content": None, "value": "Answer"},
+            ]
+            messages = normalize_traces([{"conversations": turns}])[0]["messages"]
+            self.assertEqual(messages, [
+                {"role": "user", "content": "Question"},
+                {"role": "assistant", "content": "Answer"},
+            ])
+
+    def test_padded_tool_output(self) -> None:
+        for column in ("conversations", "messages"):
+            turns = [
+                {"from": None, "role": "tool", "content": None, "value": "Result"},
+                {"from": None, "role": "assistant", "content": "Done", "value": None},
+            ]
+            messages = normalize_traces([{column: turns}])[0]["messages"]
+            self.assertEqual(messages[0], {"role": "tool", "content": "Result"})
+
+    def test_native_alias_with_empty_content_keeps_it(self) -> None:
+        row = {"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "model", "content": "", "value": "metadata"},
+        ]}
+        messages = normalize_traces([row], source="openai_chat")[0]["messages"]
+        self.assertEqual(messages[1], {"role": "assistant", "content": ""})
+
     def test_native_content_wins_over_extensions_in_mixed_turns(self) -> None:
         for column in ("messages", "conversations"):
             turns = [
