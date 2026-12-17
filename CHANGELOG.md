@@ -7,13 +7,20 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- `min_score: 0` now excludes missing and negative scores. Use `grad sources sync SOURCE_ID --full --wait` for traces the provider still returns. To refilter stored raw traces too, back up Grad edits first. Replay can overwrite edited scores and expected outputs. Check `grad sources get SOURCE_ID` for follow-up jobs and caps. Wait for syncs and the cooldown to finish before running `grad sources sync SOURCE_ID --replay --wait`.
 - Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
+- Go SDK: concurrent downloads to one JSONL or single-file Parquet path now stage each download independently.
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
 - ShareGPT imports keep message text when exports mix `from` and `role`, or `value` and `content`.
 - Defer TypeScript pagination requests until iteration begins.
+- Keep the Go SDK run event cursor at the latest delivered event when a stream replays older events.
 - `grad deploy` now honors `--thinking on` and `--thinking off` in curl, Python and interactive chat. With `auto`, the serving template chooses the mode.
+- Python SDK: large dataset pushes stage one chunk at a time and replay staged chunks for older servers.
 - Python SDK: keep reading filtered run metrics across empty pages when `after_step` excludes all points on a page.
+- Close dataset record iterators when a TypeScript push fails.
 - Idle GPU workers compile Qwen3.5+ training kernels before they claim a job. A Qwen3.5+ job on a worker that finished it no longer waits about 2 min for them at its first step. While kernels compile, the run status says "Compiling GPU kernels" instead of "Preparing the first training step". Set `GRAD_KERNEL_PREWARM=0` to turn it off.
+- Enforce Go SDK wait deadlines during outstanding polling requests.
+- TypeScript SDK: accept byte-valid Unicode artifact paths and clean up failed archive staging.
 
 ## [0.5.1] - 2026-12-17
 

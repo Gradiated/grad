@@ -5,9 +5,10 @@ name: Images
 #   docker.io/gradiated/grad-trainer        CPU, linux/amd64 + linux/arm64
 #   docker.io/gradiated/grad-trainer:*-rocm AMD ROCm, linux/amd64
 #   docker.io/gradiated/grad-trainer:*-gpu  CUDA, linux/amd64
-# and the same tags under ghcr.io/gradiated/. Docker Hub uses the repository secrets
-# DOCKERHUB_USERNAME (the org name, for an organization access token) and DOCKERHUB_TOKEN;
-# release.yml passes them with `secrets: inherit`. A push to main also syncs each Docker Hub
+# and the same tags under ghcr.io/gradiated/. Docker Hub uses the secrets DOCKERHUB_USERNAME
+# (the org name, for an organization access token) and DOCKERHUB_TOKEN. They live in two
+# environments, not in the repository, so workflows on other branches can't read them:
+# `images` (main only) and `release` (v* tags only). A push to main also syncs each Docker Hub
 # repository overview from deploy/dockerhub/<image>.md.
 # A push to main tags `main` and `sha-<7>` (GPU: `main-gpu`, `sha-<7>-gpu`). The GPU image is
 # large, so main rebuilds it only when server/trainer/ or this workflow changed, or on a manual
@@ -56,12 +57,7 @@ on:
       environment:
         description: Deployment environment for the publish jobs (release, for a tag)
         type: string
-        default: ""
-    secrets:
-      DOCKERHUB_USERNAME:
-        required: true
-      DOCKERHUB_TOKEN:
-        required: true
+        default: images
 
 permissions: {}
 
@@ -176,7 +172,8 @@ jobs:
     # With Depot, the build runs on Depot's builders and this runner only sends the context.
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.image == 'grad-server' && 120 || startsWith(matrix.suffix, '-') && 90 || 60 }}
-    environment: ${{ inputs.environment }}
+    # Holds the Docker Hub credentials. Empty for pushes and manual runs, which are main only.
+    environment: ${{ inputs.environment || 'images' }}
     permissions:
       contents: read
       # Depot authenticates with GitHub OIDC.
@@ -304,6 +301,7 @@ jobs:
     needs: build
     if: ${{ !cancelled() && !inputs.cache_release && inputs.version == '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
+    environment: images
     timeout-minutes: 5
     permissions:
       contents: read

@@ -14,7 +14,8 @@ from grad_trainer.providers.base import Page, SourceSpec, iso
 from grad_trainer.providers.filters import sampled
 from grad_trainer.providers.langfuse import LangfuseProvider
 from grad_trainer.providers.langfuse_manifest import LangfuseManifestProvider
-from grad_trainer.providers.merge_sync import MergeSync, PROBE
+from grad_trainer.providers.merge_sync import MergeSync, POLICY, PROBE
+from grad_trainer.providers.raw import content_hash
 from grad_trainer.segments import record_to_row, passes_score_filter
 
 NOW = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
@@ -199,6 +200,42 @@ class MergeSyncTests(unittest.TestCase):
         # The same content again is covered by the stored revision probe.
         assert dataset.sync(self.path, Provider([{**trace("a"), "output": "z"}]), **repair).records == 0
 
+
+    def test_zero_minimum_remaps_legacy_unfiltered_rows_once(self) -> None:
+        dataset = Dataset()
+        traces = [trace("unscored"), trace("zero")]
+        scores = [score("zero", 0)]
+        filters = {"min_score": 0}
+        # Previously a minimum of zero was hashed but omitted from the stored rule.
+        dataset.sync(self.path, Provider(traces, scores))
+        for record in dataset.records.values():
+            record["metadata"][POLICY] = content_hash({"filters": filters, "sample_rate": 1.0})
+            assert passes_score_filter(record_to_row(record, 0))
+
+        provider = Provider(traces, scores, filters=filters)
+        assert dataset.sync(self.path, provider, full=True).records == 2
+        for record in dataset.records.values():
+            assert passes_score_filter(record_to_row(record, 0)) == bool(record.get("scores"))
+        assert dataset.sync(self.path, provider, full=True).records == 0
+
+    def test_zero_minimum_full_sync_keeps_grad_feedback(self) -> None:
+        dataset = Dataset()
+        traces = [trace("edited")]
+        scores = [score("edited", -0.5), score("edited", "original", score_id="fix", kind="CORRECTION")]
+        filters = {"min_score": 0}
+        dataset.sync(self.path, Provider(traces, scores))
+        ident = Provider().record_id("edited", project="production")
+        prior = dataset.records[ident]
+        prior["metadata"][POLICY] = content_hash({"filters": filters, "sample_rate": 1.0})
+        prior["scores"]["review"] = 0.5
+        prior["expected_output"] = "Grad correction"
+
+        provider = Provider(traces, scores, filters=filters)
+        assert dataset.sync(self.path, provider, full=True).updated_rows == 1
+        updated = dataset.records[ident]
+        assert updated["scores"]["review"] == 0.5
+        assert updated["expected_output"] == "Grad correction"
+        assert passes_score_filter(record_to_row(updated, 0))
 
     def test_score_filter_and_cap_backlog_and_replay(self) -> None:
         dataset = Dataset()
