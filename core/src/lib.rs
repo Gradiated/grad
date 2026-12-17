@@ -211,7 +211,7 @@ impl Catalog {
             (_, None | Some("auto@2")) => false,
             (kind, Some(rule)) => {
                 return Err(invalid(format!(
-                    "Unsupported saved {} rule '{rule}'",
+                    "Unsupported saved {} rule '{rule}'. Use the original Grad version and recipe to reproduce this plan.",
                     kind.to_ascii_uppercase()
                 )))
             }

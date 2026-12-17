@@ -151,7 +151,9 @@ checkpointing, chunked cross-entropy, varlen packing, `micro_batch_tokens` by mo
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). Peak is torch's reserved memory; the
 catalog's `min_gpu_memory_gb` adds headroom, and `runs.plan` refuses a run that needs more
 than one 80 GB GPU. Tokens/s is the median SFT step rate; `core/data/catalog.json`
-holds the same numbers for `estimated_duration_s`.
+holds the same numbers for `estimated_duration_s`. The planner uses these batch-128 rates
+for smaller SFT batches too. More optimizer steps per token can make those runs take
+longer than estimated.
 
 | Base | Peak reserved | `min_gpu_memory_gb` | SFT tokens/s | Load to first step |
 | --- | --- | --- | --- | --- |

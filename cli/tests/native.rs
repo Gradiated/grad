@@ -342,7 +342,8 @@ fn direct_resume_uses_the_saved_rule_and_still_checks_the_config_and_data() {
         json!({"name":"tiny","dataset":"local","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
     let rows = [row];
     let saved = grad_core::plan_with_rule(&request, &rows, 1, Some("auto@2")).unwrap();
-    fs::write(home.path().join("plan.json"), saved.to_string()).unwrap();
+    let plan_path = home.path().join("plan.json");
+    fs::write(&plan_path, saved.to_string()).unwrap();
     fs::write(
         home.path().join("records.sha256"),
         hex::encode(Sha256::digest(serde_json::to_vec(&rows).unwrap())),
@@ -377,9 +378,20 @@ fn direct_resume_uses_the_saved_rule_and_still_checks_the_config_and_data() {
     assert!(same.contains("no complete checkpoint"), "{same}");
     let mismatch = "Resume requires the original training configuration and records";
     assert!(resume(&["--epochs", "2"]).contains(mismatch));
+
+    let mut unsupported = saved.clone();
+    unsupported["resolved_config"]["rule_version"] = json!("auto@1");
+    fs::write(&plan_path, unsupported.to_string()).unwrap();
+    let error = resume(&[]);
+    assert!(
+        error.contains("auto@1") && error.contains("original Grad version"),
+        "{error}"
+    );
+    fs::write(&plan_path, saved.to_string()).unwrap();
+
     fs::write(dataset, r#"{"prompt":"Hi","completion":"Changed"}"#).unwrap();
     assert!(resume(&[]).contains(mismatch));
-    fs::write(home.path().join("plan.json"), "{}").unwrap();
+    fs::write(plan_path, "{}").unwrap();
     assert!(resume(&[]).contains("Missing rule_version"));
 }
 
