@@ -84,11 +84,15 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 		}
 	}
 	for {
-		if context.Cause(ctx) == errPollTimeout || (!deadline.IsZero() && !c.now().Before(deadline)) {
+		if context.Cause(ctx) == errPollTimeout || (ctx.Err() == nil && !deadline.IsZero() && !c.now().Before(deadline)) {
 			return timeout()
 		}
 		status, done, err := step(ctx)
-		if context.Cause(ctx) == errPollTimeout {
+		// A completed response wins if a callback outlasted the timer.
+		if context.Cause(ctx) == errPollTimeout && (err != nil || !done) {
+			if status != "" {
+				last = status
+			}
 			return timeout()
 		}
 		if err != nil {
