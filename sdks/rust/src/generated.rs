@@ -2340,6 +2340,7 @@ pub struct RecipeSpec {
     pub lr: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lr_scale: Option<f64>,
+    /// Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2673,7 +2674,7 @@ pub struct RenderedDatum {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRunConfig {
-    /// The version of the rules that resolved the `auto` defaults (`auto@2`); a config keeps resolving the same way.
+    /// Version of the automatic defaults. SFT with automatic batch sizing uses `auto@3`. Other configurations use `auto@2`.
     pub rule_version: String,
     pub dataset: String,
     /// The pinned dataset version.
@@ -2687,7 +2688,7 @@ pub struct ResolvedRunConfig {
     pub adapter: ResolvedRunConfigAdapter,
     /// The resolved learning rate.
     pub lr: f64,
-    /// Where `lr` came from: the calibrated rule (`auto@2: calibrated for ... at batch 128, sqrt batch scaling`) or the value you passed.
+    /// Where `lr` came from: the versioned calibration rule with square-root batch scaling or the value you passed.
     pub lr_source: String,
     /// Training examples per optimizer step.
     pub batch_size: i64,

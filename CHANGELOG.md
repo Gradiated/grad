@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
+
 ## [0.5.1] - 2026-12-17
 
 - `grad deploy` chat renews short-lived OAuth inference tokens automatically. Run `grad login` again to grant inference access if you signed in with an older CLI.

@@ -40,6 +40,67 @@ fn split_groups_stay_together_and_snapshot_version_survives() {
 }
 
 #[test]
+fn sft_auto_batch_targets_steps_after_the_split_without_adding_epochs() {
+    let records: Vec<_> = (0..1000)
+        .map(|i| json!({"id":format!("42-{i}"), "prompt":"Q", "completion":"A"}))
+        .collect();
+    let resolve = |recipe| plan(&request(recipe), &records, 1).unwrap();
+    let auto = resolve(json!({"kind":"sft"}));
+    let config = &auto["resolved_config"];
+    assert_eq!(config["split"]["train_records"], 900);
+    assert_eq!(config["rule_version"], "auto@3");
+    assert_eq!(config["batch_size"], 8);
+    assert_eq!(config["epochs"], 1);
+    assert_eq!(auto["estimated_steps"], 113);
+    assert!(!auto["warnings"].to_string().contains("below the 100 steps"));
+
+    let large = resolve(json!({"kind":"sft","batch_size":128}));
+    assert_eq!(large["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(large["estimated_steps"], 8);
+    assert!(large["warnings"]
+        .to_string()
+        .contains("below the 100 steps"));
+    assert_eq!(large["estimated_tokens"], auto["estimated_tokens"]);
+    assert_eq!(large["estimated_cost_usd"], auto["estimated_cost_usd"]);
+    let explicit = resolve(json!({"kind":"sft","batch_size":8}));
+    assert_eq!(config["lr"], explicit["resolved_config"]["lr"]);
+
+    let twice = resolve(json!({"kind":"sft","epochs":2,"lr":0.001}));
+    assert_eq!(twice["resolved_config"]["batch_size"], 16);
+    assert_eq!(twice["resolved_config"]["lr"], 0.001);
+    assert_eq!(twice["estimated_steps"], 114);
+}
+
+#[test]
+fn sft_auto_batch_respects_the_floor_and_counts_partial_batches() {
+    for (n, batch, steps) in [
+        (792, 8, 99),
+        (793, 8, 100),
+        (1584, 8, 198),
+        (1585, 16, 100),
+        (12673, 128, 100),
+    ] {
+        let mut req = request(json!({"kind":"sft"}));
+        req["split"] = json!({"eval_fraction":0.0});
+        let p = plan(&req, &vec![record(); n], 1).unwrap();
+        assert_eq!(p["resolved_config"]["batch_size"], batch);
+        assert_eq!(p["estimated_steps"], steps);
+        assert_eq!(
+            p["warnings"].to_string().contains("below the 100 steps"),
+            steps < 100
+        );
+    }
+}
+
+#[test]
+fn preference_training_keeps_its_existing_auto_batch() {
+    let records = vec![json!({"prompt":"Q","chosen":"yes","rejected":"no"}); 1000];
+    let p = plan(&request(json!({"kind":"dpo"})), &records, 1).unwrap();
+    assert_eq!(p["resolved_config"]["batch_size"], 128);
+    assert_eq!(p["resolved_config"]["rule_version"], "auto@2");
+}
+
+#[test]
 fn preview_mask_matches_the_plan_and_explicit_turn_overrides() {
     let row = json!({"messages":[
         {"role":"system","content":"Be brief."},

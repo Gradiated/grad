@@ -273,7 +273,7 @@ impl Catalog {
             teacher.memory
         };
         let mut config = json!({
-            "rule_version": "auto@2",
+            "rule_version": schedule.rule_version,
             "dataset": req.dataset,
             "dataset_version": dataset_version,
             "name": req.name,

@@ -1,7 +1,10 @@
 use crate::{invalid, records::Counts, request::Recipe, Result};
 use serde_json::Value;
 
+const RECOMMENDED_STEPS: usize = 100;
+
 pub struct Schedule {
+    pub rule_version: &'static str,
     pub batch: usize,
     pub lr: f64,
     pub lr_source: String,
@@ -35,11 +38,21 @@ impl Schedule {
         let kind = r.kind.as_str();
         let items = counts.items;
         let epochs = r.epochs.unwrap_or(1);
-        let batch = r.batch_size.unwrap_or(match kind {
-            "embedding" => 128,
-            "grpo" => (items / 4).clamp(4, 32),
-            _ => (items / 4).clamp(8, 128),
-        });
+        let (batch, rule_version) = match (r.batch_size, kind) {
+            (Some(batch), _) => (batch, "auto@2"),
+            (None, "sft") => {
+                // Count the partial batch at the end of each epoch, just as the trainer does.
+                let batch = (8..=128)
+                    .rev()
+                    .step_by(8)
+                    .find(|&size| items.div_ceil(size) * epochs >= RECOMMENDED_STEPS)
+                    .unwrap_or(8);
+                (batch, "auto@3")
+            }
+            (None, "embedding") => (128, "auto@2"),
+            (None, "grpo") => ((items / 4).clamp(4, 32), "auto@2"),
+            _ => ((items / 4).clamp(8, 128), "auto@2"),
+        };
         let scale = r.lr_scale.unwrap_or(1.);
         let (lr, mut lr_source) = if let Some(rate) = r.lr.as_ref().and_then(Value::as_f64) {
             (rate * scale, "explicit".to_owned())
@@ -51,7 +64,7 @@ impl Schedule {
             let name = model["id"].as_str().unwrap();
             (
                 format!("{rate:.2e}").parse().unwrap(),
-                format!("auto@2: calibrated for {name} at batch 128, sqrt batch scaling"),
+                format!("{rule_version}: calibrated for {name} at batch 128, sqrt batch scaling"),
             )
         };
         if !lr.is_finite() || lr <= 0. {
@@ -86,8 +99,8 @@ impl Schedule {
         }
         let raw_steps = if fixed { 1 } else { per_epoch * epochs };
         let steps = r.max_steps.unwrap_or(raw_steps).min(raw_steps);
-        if !fixed && steps < 100 && r.max_steps.is_none() {
-            let reach = items * epochs / 100;
+        if !fixed && steps < RECOMMENDED_STEPS && r.max_steps.is_none() {
+            let reach = items * epochs / RECOMMENDED_STEPS;
             let advice = if reach >= if embedding { 16 } else { 1 } && reach < batch {
                 format!("use batch_size={reach} (or add epochs or data)")
             } else if embedding {
@@ -101,7 +114,7 @@ impl Schedule {
             } else {
                 format!(" ({steps} over {epochs} epochs)")
             };
-            warnings.push(format!("{items} training example{} at batch {batch} is {per_epoch} step{} per epoch{total}, below the 100 steps we recommend; {advice}.",suffix(items),suffix(per_epoch)));
+            warnings.push(format!("{items} training example{} at batch {batch} is {per_epoch} step{} per epoch{total}, below the {RECOMMENDED_STEPS} steps we recommend; {advice}.",suffix(items),suffix(per_epoch)));
         }
         if counts.truncated > 0 {
             let truncated = counts.truncated;
@@ -156,6 +169,7 @@ impl Schedule {
             + checkpoints * profile["checkpoint_s"].as_f64().unwrap())
         .ceil() as usize;
         Ok(Self {
+            rule_version,
             batch,
             lr,
             lr_source,

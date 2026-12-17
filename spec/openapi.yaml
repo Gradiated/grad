@@ -2285,7 +2285,7 @@ components:
       properties:
         rule_version:
           type: string
-          description: The version of the rules that resolved the `auto` defaults (`auto@2`); a config keeps resolving the same way.
+          description: Version of the automatic defaults. SFT with automatic batch sizing uses `auto@3`. Other configurations use `auto@2`.
         dataset:
           type: string
           minLength: 1
@@ -2374,7 +2374,7 @@ components:
           description: The resolved learning rate.
         lr_source:
           type: string
-          description: "Where `lr` came from: the calibrated rule (`auto@2: calibrated for ... at batch 128, sqrt batch scaling`)
+          description: "Where `lr` came from: the versioned calibration rule with square-root batch scaling
             or the value you passed."
         batch_size:
           type: integer
@@ -2878,6 +2878,7 @@ components:
           type: integer
           minimum: 1
           maximum: 4096
+          description: Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does.
         epochs:
           type: integer
           minimum: 1

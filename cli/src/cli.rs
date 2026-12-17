@@ -1235,7 +1235,7 @@ pub struct RunSpecArgs {
     /// Passes over the training split
     #[arg(long)]
     pub epochs: Option<u32>,
-    /// Examples per optimizer step
+    /// Examples per optimizer step. SFT defaults to 8–128, targeting at least 100 steps across the requested epochs
     #[arg(long)]
     pub batch_size: Option<u32>,
     /// LoRA rank
