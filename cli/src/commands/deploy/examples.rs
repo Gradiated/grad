@@ -233,6 +233,13 @@ pub(super) struct ChatOptions {
 
 fn legacy_template(base_model: &str) -> Option<String> {
     let base = base_model.trim().to_ascii_lowercase();
+    if let Some(revision) = grad_core::models(true)
+        .into_iter()
+        .find(|m| m["id"] == base)
+        .and_then(|m| m["template_revision"].as_str().map(str::to_owned))
+    {
+        return Some(revision);
+    }
     // Retired bases remain loadable by the trainer (models.py LEGACY_MODELS).
     match base.as_str() {
         "qwen/qwen3-0.6b" | "qwen/qwen3-1.7b" | "qwen/qwen3-4b" | "qwen/qwen3-8b"
@@ -242,10 +249,7 @@ fn legacy_template(base_model: &str) -> Option<String> {
         "google/gemma-4-12b-it" | "google/gemma-4-26b-a4b-it" | "google/gemma-4-31b-it" => {
             Some("gemma4@1".into())
         }
-        _ => grad_core::models(true)
-            .into_iter()
-            .find(|m| m["id"] == base)
-            .and_then(|m| m["template_revision"].as_str().map(str::to_owned)),
+        _ => None,
     }
 }
 

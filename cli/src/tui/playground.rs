@@ -1909,7 +1909,14 @@ struct ParsedSseChunk {
 }
 
 fn generation_error(value: &Value) -> Option<String> {
-    if !value["error"].is_null() || value["object"] == "error" {
+    let has_error = match &value["error"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    };
+    if has_error || value["object"] == "error" {
         return Some(clean_error_text(&value.to_string()));
     }
     match value["choices"][0]["finish_reason"].as_str() {
@@ -1959,6 +1966,61 @@ fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
         out.completion_tokens = usage.get("completion_tokens").and_then(Value::as_u64);
     }
     Some(out)
+}
+
+// Bound one unfinished event, not the length of the conversation or reply.
+const MAX_CHAT_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct ChatStreamDecoder {
+    line: Vec<u8>,
+    event: String,
+    after_cr: bool,
+}
+
+impl ChatStreamDecoder {
+    fn push(&mut self, byte: u8) -> Result<Option<ParsedSseChunk>, &'static str> {
+        let after_cr = self.after_cr;
+        self.after_cr = byte == b'\r';
+        if after_cr && byte == b'\n' {
+            return Ok(None);
+        }
+        if !matches!(byte, b'\r' | b'\n') {
+            if self.line.len() + self.event.len() >= MAX_CHAT_EVENT_BYTES {
+                return Err("Chat stream event exceeded 4 MiB.");
+            }
+            self.line.push(byte);
+            return Ok(None);
+        }
+        let result = self.finish_line();
+        self.line.clear();
+        Ok(result)
+    }
+
+    fn finish_line(&mut self) -> Option<ParsedSseChunk> {
+        if self.line.is_empty() {
+            let chunk = parse_sse_data(&self.event);
+            self.event.clear();
+            return chunk;
+        }
+        let line = String::from_utf8_lossy(&self.line);
+        let data = line.strip_prefix("data:")?;
+        let data = data.strip_prefix(' ').unwrap_or(data);
+        // Some providers omit blank separators or keep the socket open after [DONE].
+        if data.trim() == "[DONE]" {
+            let mut chunk = parse_sse_data(&self.event).unwrap_or_default();
+            chunk.done = true;
+            return Some(chunk);
+        }
+        if self.event.is_empty() {
+            if let Some(chunk) = parse_sse_data(data) {
+                return Some(chunk);
+            }
+        }
+        self.event.push_str(data);
+        self.event.push('\n');
+        None
+    }
 }
 
 type ChatLogin = std::sync::Arc<crate::oauth::InferenceSession>;
@@ -2098,9 +2160,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         .to_ascii_lowercase();
 
     if content_type.contains("text/event-stream") {
-        // Buffer raw bytes until newline boundaries so multi-byte UTF-8 characters split
-        // across TCP chunks never corrupt into U+FFFD replacement characters.
-        let mut buf: Vec<u8> = Vec::new();
+        let mut decoder = ChatStreamDecoder::default();
         let mut prompt_tokens = None;
         let mut completion_tokens = None;
         let mut finished = false;
@@ -2108,22 +2168,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
 
         // A finish_reason completes the choice. Keep reading for usage or an
         // error until [DONE] or clean EOF, whichever comes first.
-        let mut event = String::new();
-        let mut handle_line = |line_bytes: &[u8]| {
-            let line = String::from_utf8_lossy(line_bytes);
-            let line = line.trim_end_matches(['\r', '\n']);
-            if !line.is_empty() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    event.push_str(data.strip_prefix(' ').unwrap_or(data));
-                    event.push('\n');
-                }
-                return false;
-            }
-            let parsed = parse_sse_data(&event);
-            event.clear();
-            let Some(chunk) = parsed else {
-                return false;
-            };
+        let mut handle_chunk = |chunk: ParsedSseChunk| {
             prompt_tokens = chunk.prompt_tokens.or(prompt_tokens);
             completion_tokens = chunk.completion_tokens.or(completion_tokens);
             if !chunk.content.is_empty() || !chunk.reasoning.is_empty() {
@@ -2142,23 +2187,8 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         };
 
         'stream: loop {
-            match resp.chunk().await {
-                Ok(Some(bytes)) => {
-                    buf.extend_from_slice(&bytes);
-                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=pos).collect();
-                        if handle_line(&line) {
-                            break 'stream;
-                        }
-                    }
-                }
-                Ok(None) => {
-                    if !buf.is_empty() {
-                        handle_line(&buf);
-                    }
-                    handle_line(&[]);
-                    break;
-                }
+            let bytes = match resp.chunk().await {
+                Ok(bytes) => bytes,
                 Err(err) => {
                     let _ = tx.send(StreamEvent::Failed {
                         id: gen_id,
@@ -2166,6 +2196,27 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                     });
                     return;
                 }
+            };
+            // At clean EOF flush an unterminated line and any pending multiline event.
+            for &byte in bytes.as_deref().unwrap_or(b"\n\n") {
+                match decoder.push(byte) {
+                    Ok(Some(chunk)) => {
+                        if handle_chunk(chunk) {
+                            break 'stream;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = tx.send(StreamEvent::Failed {
+                            id: gen_id,
+                            error: error.into(),
+                        });
+                        return;
+                    }
+                }
+            }
+            if bytes.is_none() {
+                break;
             }
         }
         if let Some(error) = stream_error {
@@ -2744,6 +2795,63 @@ mod tests {
         .await;
         server.await.unwrap();
         rx
+    }
+
+    #[test]
+    fn chat_decoder_dispatches_before_eof_and_bounds_pending_bytes() {
+        let mut decoder = ChatStreamDecoder::default();
+        for byte in b"data: [DONE]" {
+            assert!(decoder.push(*byte).unwrap().is_none());
+        }
+        assert!(decoder.push(b'\n').unwrap().unwrap().done);
+
+        let mut decoder = ChatStreamDecoder {
+            event: "x".repeat(MAX_CHAT_EVENT_BYTES - 1),
+            ..Default::default()
+        };
+        assert!(decoder.push(b'a').unwrap().is_none());
+        assert!(decoder.push(b'b').is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_error_placeholders_do_not_fail_valid_replies() {
+        for placeholder in [Value::Null, json!(false), json!("  "), json!({}), json!([])] {
+            let response = json!({
+                "choices": [{"message":{"content":"ok"},"finish_reason":"stop"}],
+                "error": placeholder
+            });
+            let mut rx = chat_events("application/json", response.to_string()).await;
+            assert!(
+                matches!(rx.try_recv(), Ok(StreamEvent::Delta {content, ..}) if content == "ok")
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(StreamEvent::Done { .. })),
+                "{placeholder}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_accepts_unseparated_data_lines_and_mixed_line_endings() {
+        let delta = r#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#;
+        for sep in ["\n", "\r", "\r\n", "\n\r: heartbeat\n"] {
+            let mut rx = chat_events(
+                "text/event-stream",
+                format!("{delta}{sep}data: [DONE]{sep}"),
+            )
+            .await;
+            assert!(
+                matches!(rx.try_recv(), Ok(StreamEvent::Delta {content, ..}) if content == "Hi"),
+                "{sep:?}"
+            );
+            assert!(matches!(rx.try_recv(), Ok(StreamEvent::Done { .. })));
+        }
+        let mut rx = chat_events(
+            "text/event-stream",
+            "data: {\"object\":\"error\"}\ndata: [DONE]\n".into(),
+        )
+        .await;
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Failed { .. })));
     }
 
     #[tokio::test]
