@@ -69,8 +69,8 @@ type DownloadOptions struct {
 // Download exports a version of the dataset server-side and writes it to
 // path: one file, or for a Parquet export of several files, a directory of
 // part-NNNNN.parquet files. It returns path. Each file is published separately.
-// If the process is killed, a .grad-export-*.part file may remain beside the
-// destination. Remove abandoned partial files only after downloads have stopped.
+// If the process is killed, a private .grad-export-*.part directory may remain by the
+// destination. Remove abandoned staging directories only after downloads have stopped.
 func (s *DatasetsService) Download(ctx context.Context, name, path string, o DownloadOptions) (string, error) {
 	format := o.Format
 	if format == "" {
@@ -143,12 +143,19 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 		if err := os.MkdirAll(path, 0o755); err != nil {
 			return fmt.Errorf("grad: %w", err)
 		}
+		// Keep the directory literal for both publishing and cleanup. Join
+		// would simplify symlink/.. and Glob would interpret pattern characters.
+		dir := path
+		driveRelative := dir == filepath.VolumeName(dir) && strings.HasSuffix(dir, ":")
+		if len(dir) > 0 && !os.IsPathSeparator(dir[len(dir)-1]) && !driveRelative {
+			dir += string(os.PathSeparator)
+		}
 		for i := 0; i < count; i++ {
 			u, err := urlOf(ctx, i)
 			if err != nil {
 				return err
 			}
-			target := filepath.Join(path, fmt.Sprintf("part-%05d.parquet", i))
+			target := dir + fmt.Sprintf("part-%05d.parquet", i)
 			if err := stageExportFile(target, func(out io.Writer) error {
 				return s.fetchInto(ctx, u, out, false)
 			}); err != nil {
@@ -156,11 +163,13 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 			}
 		}
 		// Parts left by an earlier, bigger download.
-		old, _ := filepath.Glob(filepath.Join(path, "part-*.parquet"))
-		for _, p := range old {
+		old, _ := os.ReadDir(path)
+		for _, entry := range old {
 			var n int
-			if _, err := fmt.Sscanf(filepath.Base(p), "part-%05d.parquet", &n); err == nil && n >= count {
-				_ = os.Remove(p)
+			name := entry.Name()
+			if _, err := fmt.Sscanf(name, "part-%d.parquet", &n); err == nil && n >= count &&
+				!entry.IsDir() && name == fmt.Sprintf("part-%05d.parquet", n) {
+				_ = os.Remove(dir + name)
 			}
 		}
 		return nil
@@ -189,9 +198,14 @@ func stageExportFile(path string, write func(io.Writer) error) error {
 			return fmt.Errorf("grad: %w", err)
 		}
 	}
-	// Keep the normal export permissions and the caller's umask. Never sweep
-	// other partial files: they may belong to a concurrent download.
-	tmp := dir + ".grad-export-" + rand.Text() + ".part"
+	// Hide partial data while retaining the caller's umask on the finished
+	// file. Only clean up this download's own staging directory.
+	stage := dir + ".grad-export-" + rand.Text() + ".part"
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		return fmt.Errorf("grad: %w", err)
+	}
+	defer os.Remove(stage)
+	tmp := stage + string(os.PathSeparator) + "data"
 	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return fmt.Errorf("grad: %w", err)

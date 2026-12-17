@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -178,6 +179,27 @@ func TestDownloadWritesTheExportsFiles(t *testing.T) {
 		}
 	}
 
+	t.Run("literal directory through symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves .. lexically")
+		}
+		sub := filepath.Join(dir, "team", "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(sub, link); err != nil {
+			t.Fatal(err)
+		}
+		dest := link + "/../export[1]"
+		if _, err := c.Datasets.Download(ctx, "logs", dest, grad.DownloadOptions{Format: grad.DownloadParquet}); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "team", "export[1]", "part-00000.parquet")); err != nil || string(b) != "PAR1-zero" {
+			t.Fatalf("misplaced part: %q, %v", b, err)
+		}
+	})
+
 	// A failed export is an error; a bad format never reaches the server.
 	failed := files("jsonl")
 	failed["status"], failed["error"] = "failed", "boom"
@@ -295,7 +317,13 @@ func TestConcurrentDownloadsStageTheirFilesIndependently(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("first download did not reach its second part")
 	}
-	_, err := c.Datasets.Download(ctx, "second", path, grad.DownloadOptions{})
+	stages, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(stages) != 1 || !stages[0].IsDir() {
+		t.Errorf("expected a private staging directory: %v, %v", stages, err)
+	} else if info, err := stages[0].Info(); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
+		t.Errorf("incomplete export is exposed: %v, %v", info, err)
+	}
+	_, err = c.Datasets.Download(ctx, "second", path, grad.DownloadOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
