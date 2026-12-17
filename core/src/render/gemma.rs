@@ -128,32 +128,26 @@ fn tool(tool: &Value) -> String {
     out
 }
 
-fn content(message: &Value, small: bool, media_only: bool) -> (String, Option<usize>) {
+fn content(message: &Value, small: bool, media_only: bool) -> String {
     if let Some(plain) = message["content"].as_str() {
-        return (
-            if media_only {
-                String::new()
-            } else {
-                plain.trim().to_owned()
-            },
-            None,
-        );
+        return if media_only {
+            String::new()
+        } else {
+            plain.trim().to_owned()
+        };
     }
     let mut body = String::new();
-    let mut media_end = None;
     for part in array(&message["content"]) {
         match part["type"].as_str() {
             Some("text") if !media_only => {
                 body.push_str(part["text"].as_str().unwrap_or_default().trim());
-                continue;
             }
             Some("image_url") => body.push_str("<|image|>"),
             Some("input_audio") if small => body.push_str("<|audio|>"),
             _ => continue,
         }
-        media_end = Some(body.len());
     }
-    (body, media_end)
+    body
 }
 
 fn function(call: &Value) -> &Value {
@@ -196,24 +190,8 @@ impl Renderer<'_> {
         small: bool,
     ) -> Result<Tokens> {
         let mut tokens = self.tokens(preview);
-        let mut multimodal = false;
-        let mut emit = |s: &str, train: bool, mut end: Option<usize>| {
-            multimodal |= end.is_some();
-            // Once real media is present, the trainer also checks special token
-            // IDs in the discarded tail, even when they came from literal text.
-            if multimodal && tokens.train_limit.is_some() {
-                let images = ["<|image>", "<|image|>", "<image|>"];
-                let audio = ["<|audio>", "<|audio|>", "<audio|>"];
-                for marker in images.iter().chain(audio.iter().filter(|_| small)) {
-                    if let Some(start) = s.rfind(marker) {
-                        end = end.max(Some(start + marker.len()));
-                    }
-                }
-            }
-            let before = tokens.trained;
-            self.emit_piece(&mut tokens, s, train, end);
-            tokens.trained > before
-        };
+        let mut emit =
+            |s: &str, train: bool, parts: &[Value]| self.emit_piece(&mut tokens, s, train, parts);
         let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
         let preserve = self.recipe.preserve_thinking.unwrap_or(false);
         let all = self.recipe.train_on.as_deref() == Some("all_assistant")
@@ -252,7 +230,7 @@ impl Renderer<'_> {
                 reasoning_on |= reason;
             }
         }
-        emit("<bos>", false, None);
+        emit("<bos>", false, &[]);
         if first_system || reasoning_on || !tools.is_empty() {
             let mut prefix = String::from("<|turn>system\n");
             if reasoning_on {
@@ -263,7 +241,7 @@ impl Renderer<'_> {
             }
             prefix.extend(tools.iter().map(tool));
             prefix.push_str("<turn|>\n");
-            emit(&prefix, false, None);
+            emit(&prefix, false, &[]);
         }
         let mut previous_model = false;
         let mut turn_has_content = false;
@@ -277,13 +255,13 @@ impl Renderer<'_> {
             };
             let train = trained(i);
             if !model {
-                emit("<|turn>user\n", false, None);
+                emit("<|turn>user\n", false, &[]);
             } else if !previous_model {
                 turn_has_content = false;
-                emit("<|turn>model\n", false, None);
+                emit("<|turn>model\n", false, &[]);
             }
             let calls = if model { array(&m["tool_calls"]) } else { &[] };
-            let (body, media_end) = if model {
+            let body = if model {
                 let source = text(m);
                 let (thought, answer) = reasoning(m, &source);
                 let thought = thought.trim();
@@ -292,31 +270,28 @@ impl Renderer<'_> {
                     emit(
                         &format!("<|channel>thought\n{thought}\n<channel|>"),
                         train,
-                        None,
+                        &[],
                     );
                 } else if thought.is_empty()
                     && Some(i) == final_trained
                     && !small
                     && !previous_model
                 {
-                    emit("<|channel>thought\n<channel|>", false, None);
+                    emit("<|channel>thought\n<channel|>", false, &[]);
                 }
-                (
-                    answer
-                        .split("<channel|>")
-                        .map(|s| s.split("<|channel>").next().unwrap())
-                        .collect::<String>()
-                        .trim()
-                        .to_owned(),
-                    None,
-                )
+                answer
+                    .split("<channel|>")
+                    .map(|s| s.split("<|channel>").next().unwrap())
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
             } else {
                 content(m, small, false)
             };
             let mut following = messages[i + 1..].iter().peekable();
             let mut answered = false;
             if !calls.is_empty() {
-                emit(&calls_text(calls)?, train, None);
+                emit(&calls_text(calls)?, train, &[]);
             }
             while let Some(response) = following.next_if(|r| r["role"] == "tool") {
                 if calls.is_empty() {
@@ -329,25 +304,25 @@ impl Renderer<'_> {
                     .and_then(|call| function(call)["name"].as_str())
                     .or_else(|| response["name"].as_str())
                     .unwrap_or("unknown");
-                emit("<|tool_response>", train, None);
+                emit("<|tool_response>", train, &[]);
                 let value = quote(&text(response).replace(crate::media::IMAGE, ""));
-                let (media, _) = content(response, small, true);
+                let media = content(response, small, true);
                 let piece = format!("response:{name}{{value:{value}}}<tool_response|>{media}");
-                emit(&piece, false, (!media.is_empty()).then_some(piece.len()));
+                emit(&piece, false, array(&response["content"]));
                 answered = true;
             }
             turn_has_content |= !body.is_empty() || !calls.is_empty();
-            emit(&body, train, media_end);
+            emit(&body, train, array(&m["content"]));
             let next = following.next();
             if !calls.is_empty() && !answered {
-                emit("<|tool_response>", train, None);
+                emit("<|tool_response>", train, &[]);
             } else if !(model && next.is_some_and(|m| m["role"] == "assistant")
                 || answered && body.is_empty() && next.is_none())
             {
                 // Adjacent assistant messages share a single end-of-turn token.
-                let trained_stop = emit("<turn|>", train, None);
-                empty_answer |= trained_stop && !turn_has_content;
-                emit("\n", false, None);
+                empty_answer |= train && !turn_has_content;
+                emit("<turn|>", train, &[]);
+                emit("\n", false, &[]);
             }
             previous_model = model;
         }

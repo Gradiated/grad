@@ -270,11 +270,15 @@ fn sft_estimates_lost_media_separately_from_trailing_text() {
     req["split"] = json!({"eval_fraction":0.0});
     let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
     let long = json!({"type":"text","text":"x ".repeat(3000)});
-    let literal = json!({"type":"text","text":"<|audio|><|image_pad|>"});
+    let literal = json!({"type":"text","text":"<|vision_start|>"});
+    let padding = json!({"type":"text","text":"<|audio|><|image_pad|>"});
     let audio = json!({"type":"text","text":"<|audio|>"});
     for (template, parts, steps) in [
         ("qwen3.5@1", json!([long, image]), 1),
-        ("qwen3.5@1", json!([image, long, literal]), 2),
+        ("qwen3.5@1", json!([image, long, literal]), 1),
+        ("qwen3.5@1", json!([image, long, padding]), 1),
+        ("qwen3.5@1", json!([long, padding]), 2),
+        ("qwen3.5@1", json!([image, long, audio]), 2),
         ("qwen3.5@1", json!([long, literal]), 2),
         ("gemma4-e@1", json!([long, audio]), 2),
         ("gemma4-e@1", json!([image, long]), 2),
@@ -287,6 +291,70 @@ fn sft_estimates_lost_media_separately_from_trailing_text() {
             .plan(&req, &[record(), row], 1)
             .unwrap();
         assert_eq!(p["estimated_steps"], steps, "{template}");
+    }
+}
+
+#[test]
+fn qwen_checks_vision_markers_in_later_rendered_segments() {
+    let mut req = request(
+        json!({"kind":"sft","model":"test/vision","train_on":"all_assistant","batch_size":1}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let catalog = vision_catalog("qwen3.5@1");
+    for tail in [
+        json!({"role":"tool","content":"<|vision_start|>"}),
+        json!({"role":"assistant","content":"<|vision_end|>"}),
+        json!({"role":"assistant","reasoning_content":"<|vision_start|>","content":"B"}),
+    ] {
+        let row = json!({"messages":[
+            {"role":"user","content":"Q"},{"role":"assistant","content":"A"},
+            {"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}},
+                {"type":"text","text":"x ".repeat(3000)}
+            ]},tail
+        ]});
+        let p = catalog.plan(&req, &[record(), row], 1).unwrap();
+        assert_eq!(p["estimated_steps"], 1, "{tail}");
+    }
+}
+
+#[test]
+fn sft_expands_only_structured_media() {
+    let mut req = request(json!({"kind":"sft","model":"test/vision","batch_size":1}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    for (template, parts, images) in [
+        (
+            "qwen3.5@1",
+            json!([{"type":"text","text":"<|image_pad|>".repeat(3)}]),
+            0,
+        ),
+        (
+            "gemma4-e@1",
+            json!([{"type":"text","text":"<|image|>".repeat(3)}]),
+            0,
+        ),
+        (
+            "gemma4-e@1",
+            json!([image, {"type":"text","text":"<|audio|><|audio|>"}]),
+            1,
+        ),
+    ] {
+        let row = json!({"messages":[{"role":"user","content":parts},{"role":"assistant","content":"A"}]});
+        let catalog = vision_catalog(template);
+        let rows = [record(), row];
+        let p = catalog.plan(&req, &rows, 1).unwrap();
+        assert_eq!(p["estimated_steps"], 2, "{template}");
+        let legacy = catalog
+            .plan_with_rule(&req, &rows, 1, Some("auto@2"))
+            .unwrap();
+        assert!(legacy["estimated_tokens"].as_u64().unwrap() > 1024);
+        let preview = catalog.preview_options(&rows[1], &req["recipe"]).unwrap();
+        let tokens = preview["estimated_tokens"].as_u64().unwrap();
+        assert!(
+            (images * 512..images * 512 + 64).contains(&tokens),
+            "{template}: {tokens}"
+        );
     }
 }
 
@@ -304,6 +372,41 @@ fn gemma_warns_only_for_an_empty_rendered_turn_with_a_trained_stop() {
                 .contains("empty assistant answers"),
             warn,
             "{a:?} {b:?}"
+        );
+    }
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let row = json!({"messages":[{"role":"user","content":[image,image]},
+        {"role":"assistant","content":""}]});
+    let warnings = catalog.plan(&req, &[row], 1).unwrap()["warnings"].to_string();
+    assert!(warnings.contains("empty assistant answers"));
+    assert!(warnings.contains("All eligible training rows are uncertain"));
+}
+
+#[test]
+fn sft_warns_when_an_earlier_trained_thought_is_stripped_and_only_the_stop_remains() {
+    let row = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","reasoning_content":"thinking","content":""},
+        {"role":"user","content":"Q2"},{"role":"assistant","content":"B"}]});
+    for (template, preserve, warn) in [
+        ("qwen3@3", false, true),
+        ("qwen3.5@1", false, true),
+        ("qwen3.5@1", true, false),
+        ("qwen3.8@1", false, false),
+        ("gemma4-e@1", false, true),
+    ] {
+        let req = request(
+            json!({"kind":"sft","model":"test/vision","train_on":"all_assistant",
+            "preserve_thinking":preserve}),
+        );
+        let p = vision_catalog(template)
+            .plan(&req, std::slice::from_ref(&row), 1)
+            .unwrap();
+        assert_eq!(
+            p["warnings"]
+                .to_string()
+                .contains("empty assistant answers"),
+            warn,
+            "{template}"
         );
     }
 }

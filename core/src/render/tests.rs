@@ -40,7 +40,8 @@ fn qwen_media_must_fit_through_the_closing_vision_token() {
     let model = json!({"template_revision":"qwen3.5@1", "chars_per_token":4});
     let mut renderer = Renderer::new(&recipe, &model).unwrap();
     let user = json!({"role":"user","content":[{"type":"image_url"},{"type":"text","text":"trailing text"}]});
-    let end = renderer.piece(&format!("<|im_start|>user\n{}", crate::media::IMAGE));
+    // One opening vision token, 512 image tokens and the closing vision token.
+    let end = renderer.piece("<|im_start|>user\n") + 514;
     for (limit, cut) in [(end - 1, true), (end, false)] {
         renderer.train_limit = Some(limit);
         let tokens = renderer.chat(std::slice::from_ref(&user), &[]).unwrap();

@@ -34,26 +34,18 @@ pub fn text_tokens(text: &str, cpt: f64) -> usize {
 }
 
 pub fn text(m: &Value) -> String {
-    text_with_media(m).0
-}
-
-// Track the last actual image while rendering. A literal marker in user text
-// must not make the trainer's text-only path look like a lost media block.
-fn text_with_media(m: &Value) -> (String, Option<usize>) {
     if let Some(plain) = m["content"].as_str() {
-        return (plain.to_owned(), None);
+        return plain.to_owned();
     }
     let mut body = String::new();
-    let mut media_end = None;
     for part in array(&m["content"]) {
         if part["type"] == "image_url" {
             body.push_str(crate::media::IMAGE);
-            media_end = Some(body.len());
         } else if let Some(s) = part["text"].as_str() {
             body.push_str(s);
         }
     }
-    (body, media_end)
+    body
 }
 
 fn reasoning<'a>(message: &'a Value, content: &'a str) -> (&'a str, &'a str) {
@@ -184,6 +176,7 @@ pub struct Tokens {
     pub total: usize,
     pub trained: usize,
     pub has_loss: bool,
+    pub(super) has_media: bool,
     pub media_cut: bool,
     pub empty_answer: bool,
     pub(super) train_limit: Option<usize>,
@@ -249,11 +242,7 @@ impl<'a> Renderer<'a> {
             )
             .unwrap()
         });
-        let marks = SPECIAL.find_iter(s).count();
-        marks
-            + 511 * (s.matches("<|image_pad|>").count() + s.matches("<|image|>").count())
-            + 255 * s.matches("<|audio|>").count()
-            + text_tokens(&SPECIAL.replace_all(s, ""), self.cpt)
+        SPECIAL.find_iter(s).count() + text_tokens(&SPECIAL.replace_all(s, ""), self.cpt)
     }
 
     // Qwen3 adds these as individual tokens. Count the intervening text
@@ -275,12 +264,50 @@ impl<'a> Renderer<'a> {
         n + text_tokens(&text[start..], self.cpt)
     }
 
-    fn emit_piece(&self, tokens: &mut Tokens, text: &str, train: bool, media_end: Option<usize>) {
-        let n = self.piece(text);
-        // Text after the final media block can still be safely truncated.
-        if let (Some(limit), Some(end)) = (tokens.train_limit, media_end) {
-            tokens.media_cut |=
-                tokens.total + n > limit && tokens.total + self.piece(&text[..end]) > limit;
+    fn emit_piece(&self, tokens: &mut Tokens, text: &str, train: bool, parts: &[Value]) {
+        // piece() already counts one token per marker. Only real media expands
+        // in SFT. Retain the old text-based estimate for saved auto@2 plans.
+        let extra = if self.recipe.sft_v3 {
+            parts
+                .iter()
+                .map(|part| match part["type"].as_str() {
+                    Some("image_url") => 511,
+                    Some("input_audio") => 255,
+                    _ => 0,
+                })
+                .sum::<usize>()
+        } else {
+            511 * (text.matches("<|image_pad|>").count() + text.matches("<|image|>").count())
+                + 255 * text.matches("<|audio|>").count()
+        };
+        let n = self.piece(text) + extra;
+        tokens.has_media |= extra > 0;
+        // tokenize_multimodal checks every media token ID in the discarded
+        // tail, including literal markers after the last actual media part.
+        if let Some(limit) = tokens
+            .train_limit
+            .filter(|&limit| tokens.has_media && tokens.total + n > limit)
+        {
+            let markers: &[&str] = match self.template {
+                Template::Qwen(_) => &["<|vision_start|>", "<|image_pad|>", "<|vision_end|>"],
+                Template::Gemma { small: true } => &[
+                    "<|image>",
+                    "<|image|>",
+                    "<image|>",
+                    "<|audio>",
+                    "<|audio|>",
+                    "<audio|>",
+                ],
+                Template::Gemma { small: false } => &["<|image>", "<|image|>", "<image|>"],
+                Template::Encoder => &[],
+            };
+            if let Some(end) = markers
+                .iter()
+                .filter_map(|m| text.rfind(m).map(|pos| pos + m.len()))
+                .max()
+            {
+                tokens.media_cut |= tokens.total + self.piece(&text[..end]) + extra > limit;
+            }
         }
         tokens.emit(text, n, train);
     }
@@ -309,7 +336,7 @@ impl<'a> Renderer<'a> {
         let mut last_query = None;
         let mut contents = Vec::with_capacity(messages.len());
         for (i, m) in messages.iter().enumerate() {
-            let (s, media_end) = text_with_media(m);
+            let s = text(m);
             if version >= 38 && !thinking_on && m["role"] == "assistant" && train_turn(i, m) {
                 thinking_on = !reasoning(m, &s).0.trim().is_empty();
             }
@@ -319,7 +346,7 @@ impl<'a> Renderer<'a> {
                     last_query = Some(i);
                 }
             }
-            contents.push((s, media_end));
+            contents.push(s);
         }
         if modern && last_query.is_none() {
             return Err(invalid("Record has no user message"));
@@ -329,28 +356,22 @@ impl<'a> Renderer<'a> {
         let system = messages
             .first()
             .filter(|m| m["role"] == "system")
-            .map(|_| contents[0].0.as_str());
+            .map(|_| contents[0].as_str());
         self.qwen_prefix(&mut tokens, version, system, tools, thinking_on);
         for (i, m) in messages.iter().enumerate() {
             let role = m["role"].as_str().unwrap_or_default();
             if m["train"] == true && role != "assistant" {
                 return Err(invalid("Only assistant turns can be trained"));
             }
-            let (content, media_end) = &contents[i];
+            let content = &contents[i];
             let message = if modern { content.trim() } else { content };
-            let media_end = media_end.map(|end| end - (content.len() - content.trim_start().len()));
             match role {
                 "system" if i == 0 => {}
                 "system" if modern => return Err(invalid("A system message must come first")),
                 "user" | "system" => {
                     let piece = format!("<|im_start|>{role}\n{message}<|im_end|>\n");
                     if modern {
-                        self.emit_piece(
-                            &mut tokens,
-                            &piece,
-                            false,
-                            media_end.map(|end| "<|im_start|>user\n".len() + end),
-                        );
+                        self.emit_piece(&mut tokens, &piece, false, array(&m["content"]));
                     } else {
                         tokens.emit(&piece, 5 + self.qwen3_text(message), false);
                     }
@@ -369,12 +390,7 @@ impl<'a> Renderer<'a> {
                     }
                     let piece = format!("\n<tool_response>\n{message}\n</tool_response>");
                     if modern {
-                        self.emit_piece(
-                            &mut tokens,
-                            &piece,
-                            false,
-                            media_end.map(|end| "\n<tool_response>\n".len() + end),
-                        );
+                        self.emit_piece(&mut tokens, &piece, false, array(&m["content"]));
                     } else {
                         tokens.emit(&piece, 5 + self.qwen3_text(message), false);
                     }
@@ -403,34 +419,39 @@ impl<'a> Renderer<'a> {
                         )));
                     }
                     let calls = array(&m["tool_calls"]);
-                    tokens.empty_answer |=
-                        train && !has_reason && answer.trim().is_empty() && calls.is_empty();
+                    let show = if modern {
+                        i > last_query || preserve || version >= 38
+                    } else {
+                        (i > last_query && (i + 1 == messages.len() || !reason.is_empty()))
+                            || (preserve && has_reason)
+                    };
+                    tokens.empty_answer |= train
+                        && !(show && has_reason)
+                        && answer.trim().is_empty()
+                        && calls.is_empty();
                     if modern {
                         tokens.emit(
                             "<|im_start|>assistant\n",
                             self.piece("<|im_start|>assistant\n"),
                             false,
                         );
-                        if i > last_query || preserve || version >= 38 {
+                        if show {
                             if train && has_reason {
                                 tokens.emit("<think>\n", 1, false);
                                 let piece = format!("{}\n</think>\n\n", reason.trim());
-                                tokens.emit(&piece, self.piece(&piece), true);
+                                self.emit_piece(&mut tokens, &piece, true, &[]);
                             } else {
                                 let piece = format!("<think>\n{}\n</think>\n\n", reason.trim());
-                                tokens.emit(&piece, self.piece(&piece), false);
+                                self.emit_piece(&mut tokens, &piece, false, &[]);
                             }
                         }
                         let mut body = answer.trim().to_owned();
                         emit_calls(&mut body, calls, version)?;
                         body.push_str("<|im_end|>");
-                        tokens.emit(&body, self.piece(&body), train);
+                        self.emit_piece(&mut tokens, &body, train, &[]);
                         tokens.emit("\n", 0, false);
                     } else {
                         tokens.emit("<|im_start|>assistant\n", 3, false);
-                        let show = (i > last_query
-                            && (i + 1 == messages.len() || !reason.is_empty()))
-                            || (preserve && has_reason);
                         if show {
                             tokens.emit(
                                 &format!("<think>\n{reason}\n</think>\n\n"),
@@ -498,12 +519,11 @@ impl<'a> Renderer<'a> {
         if !blocks.is_empty() || (first_is_system && version < 38) {
             let body = blocks.join("\n\n");
             let piece = format!("<|im_start|>system\n{body}<|im_end|>\n");
-            let n = if modern {
-                self.piece(&piece)
+            if modern {
+                self.emit_piece(tokens, &piece, false, &[]);
             } else {
-                5 + self.qwen3_text(&body)
-            };
-            tokens.emit(&piece, n, false);
+                tokens.emit(&piece, 5 + self.qwen3_text(&body), false);
+            }
         }
     }
 }
