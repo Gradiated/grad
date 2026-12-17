@@ -27,15 +27,12 @@ const aborted = (signal: AbortSignal): APIUserAbortError =>
 export async function* pages<T>(
   fetchPage: (cursor: string | undefined) => Promise<Page<T>>,
   signal?: AbortSignal,
-  first?: Promise<Page<T>>,
 ): AsyncGenerator<Page<T>, void, undefined> {
   const seen = new Set<string>();
   let cursor: string | undefined;
-  let pending = first;
   while (true) {
     if (signal?.aborted) throw aborted(signal);
-    const page = await (pending ?? fetchPage(cursor));
-    pending = undefined;
+    const page = await fetchPage(cursor);
     yield page;
     const next = page.nextCursor;
     if (!next || page.data.length === 0) return;
@@ -88,7 +85,7 @@ export class Paginator<T> implements PromiseLike<Page<T>>, AsyncIterable<T> {
 
   /** Every page, in order (stops on a repeated cursor with PaginationLoopError). */
   pages(): AsyncGenerator<Page<T>, void, undefined> {
-    return pages(this.fetchPage, this.signal, this.signal?.aborted ? undefined : this.firstPage());
+    return pages((cursor) => cursor === undefined ? this.firstPage() : this.fetchPage(cursor), this.signal);
   }
 
   async *[Symbol.asyncIterator](): AsyncIterator<T> {
