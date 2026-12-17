@@ -12,6 +12,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
 - Go SDK: concurrent downloads to one JSONL or single-file Parquet path now stage each download independently.
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
+- ShareGPT imports keep message text when exports mix `from` and `role`, or `value` and `content`.
 - Defer TypeScript pagination requests until iteration begins.
 - Keep the Go SDK run event cursor at the latest delivered event when a stream replays older events.
 - `grad deploy` now honors `--thinking on` and `--thinking off` in curl, Python and interactive chat. With `auto`, the serving template chooses the mode.
