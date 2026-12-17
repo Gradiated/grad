@@ -1314,7 +1314,7 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertTrue(any("Compiling GPU kernels for the first step" in m for m in logs), logs)
         self.assertFalse(any("Preparing the first training step" in m for m in logs), logs)
 
-    def _first_step_logs_with_a_prewarm_elsewhere(self, counts: list[int]) -> list[str]:
+    def _first_step_logs_with_a_prewarm_elsewhere(self, counts: list[int | None]) -> list[str]:
         entries = iter(counts)
         srv = self.server(jobs=[train_job()])
         with (
@@ -1340,7 +1340,8 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertFalse(any("Compiling GPU kernels" in m for m in logs), logs)
 
     def test_first_step_counts_its_own_compiles_again_once_that_prewarm_ends(self) -> None:
-        logs = self._first_step_logs_with_a_prewarm_elsewhere([5, 50, *range(60, 1000)])
+        # The cache is unreadable at the first tick after: the old baseline stands until it reads.
+        logs = self._first_step_logs_with_a_prewarm_elsewhere([5, None, 50, *range(60, 1000)])  # type: ignore[list-item]
         self.assertTrue(any("ompiling GPU kernels for the first step" in m for m in logs), logs)
 
     def test_kernel_prewarm_keeps_running_through_a_train_jobs_load(self) -> None:

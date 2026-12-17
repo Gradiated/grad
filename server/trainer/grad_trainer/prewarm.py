@@ -240,17 +240,19 @@ def _exclusive(path: Path) -> Any:
 
 def _child_path(cwd: str | None = None) -> list[str]:
     """The worker's ``sys.path`` in its own order, for the child's dependencies, without what
-    ``-I`` keeps out: the launch location Python prepends (the script's directory or ``""``,
-    unless the worker itself ran with ``-I``/``-P``) and the current directory. The entry point
+    ``-I`` keeps out: the script's directory Python prepends (unless the worker itself ran with
+    ``-I``/``-P``) and the current directory; entries a launcher inserted stay. The entry point
     pins ``grad_trainer`` to this file's tree separately, so its order does not change."""
     entries = [p for p in sys.path if isinstance(p, str) and p]
-    if not sys.flags.safe_path and sys.path and sys.path[0] in entries[:1]:
-        entries = entries[1:]
+    launch: set[str] = set()
+    script = sys.argv[0] if sys.argv else ""
+    if not sys.flags.safe_path and script and script not in ("-c", "-m"):
+        launch.add(os.path.realpath(os.path.dirname(script) or "."))
     try:
-        here = os.path.realpath(cwd or os.getcwd())
+        launch.add(os.path.realpath(cwd or os.getcwd()))
     except OSError:  # the launch directory was deleted
-        return entries
-    return [p for p in entries if os.path.realpath(p) != here]
+        pass
+    return [p for p in entries if os.path.realpath(p) not in launch]
 
 
 def _warm_into(cache_dir: Path, marker: Path, target: str) -> int:
