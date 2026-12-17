@@ -278,7 +278,9 @@ class PlacementTests(TempDirCase):
             direct._run(output)
         plan = json.loads(output.getvalue())
         self.assertEqual(plan["device"], {"id": "mps", "name": "Apple Metal", "memory_gib": 15.9})
-        self.assertIn("macOS", plan["warnings"][-1])
+        self.assertTrue(any("macOS" in warning for warning in plan["warnings"]))
+        self.assertIsNone(plan["peak_training_memory_gib"])
+        self.assertTrue(any("may exceed" in warning for warning in plan["warnings"]))
 
     def test_metal_preview_only_falls_back_to_cpu_for_auto(self):
         with patch.object(placement, "_metal_working_set", return_value=None):
@@ -291,6 +293,22 @@ class PlacementTests(TempDirCase):
             self.assertEqual(placement.preview_metal("auto").id, "cpu")
             with self.assertRaisesRegex(RuntimeError, "missing framework"):
                 placement.preview_metal("mps")
+
+    def test_plan_distinguishes_catalog_minimum_from_peak_memory(self):
+        metal = placement.Device("mps", "Apple Metal", 25.9)
+        for batch in (2, 8):
+            plan = direct.plan(
+                {"warnings": [], "min_gpu_memory_gb": 12, "resolved_config": {"batch_size": batch}}, metal
+            )
+            self.assertEqual(plan["min_gpu_memory_gb"], 12)
+            self.assertIn("Peak training memory is unknown", plan["warnings"][-1])
+            self.assertIn("independent of batch size", plan["warnings"][-1])
+            self.assertIsNone(plan["peak_training_memory_gib"])
+
+    def test_plan_without_a_catalog_minimum_still_warns_about_peak_memory(self):
+        plan = direct.plan({"warnings": [], "min_gpu_memory_gb": None}, placement.Device("cuda:0", "GPU", 24))
+        self.assertIn("may exceed the scheduling budget", plan["warnings"][-1])
+        self.assertNotIn("catalog minimum", plan["warnings"][-1])
 
     def test_plan_warns_when_selected_gpu_is_too_small(self):
         gpu = placement.Device("cuda:1", "fixture GPU", 12)

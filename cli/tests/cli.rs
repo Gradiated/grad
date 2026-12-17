@@ -1064,7 +1064,8 @@ if req["action"] in ("train", "device") and req["device"] != "auto":
 if req["action"] == "train":
     assert req["plan"] and req["resolved"]["resolved_config"]["recipe_kind"] == "sft"
     print(json.dumps({
-        "resolved_config": {"name": "demo", "model": "tiny", "lr": 0.001, "batch_size": 1,
+        "resolved_config": {"name": "demo", "model": "tiny", "lr": 0.001, "batch_size": 1, "recipe_kind": "sft",
+                            "max_seq_len": 2048, "micro_batch_tokens": 16384,
                             "split": {"train_records": 5, "eval_records": 1}},
         "estimated_steps": 5, "min_gpu_memory_gb": 16,
         "device": {"id": req["device"], "name": "Example GPU", "memory_gib": 24}
@@ -1190,7 +1191,14 @@ fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_launch(
     for text in [
         "cuda:1 · Example GPU",
         "24.0 GiB scheduling budget",
-        "16 GiB",
+        "model minimum",
+        "16 GiB (catalog)",
+        "peak training memory",
+        "unknown",
+        "micro-batch tokens",
+        "16384",
+        "max sequence length",
+        "2048",
     ] {
         assert!(r.stdout.contains(text), "{}", r.stdout);
     }
