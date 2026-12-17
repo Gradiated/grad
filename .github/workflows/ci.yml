@@ -439,11 +439,31 @@ jobs:
     name: Compose deployment and Helm on kind (smoke tests)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # Depot OIDC (fork PRs use Depot's public-PR access, without the cache)
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # Makes Depot the default Docker builder, so the smoke test's
+      # `docker compose up --build` compiles on Depot with its shared cache and
+      # loads the images back for Compose and kind. Without DEPOT_PROJECT_ID the
+      # images build locally as before.
+      - name: Set up Depot CLI
+        if: vars.DEPOT_PROJECT_ID != ''
+        uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
+
+      - name: Build images on Depot
+        if: vars.DEPOT_PROJECT_ID != ''
+        env:
+          DEPOT_PROJECT_ID: ${{ vars.DEPOT_PROJECT_ID }}
+        run: |
+          depot configure-docker
+          echo "DEPOT_PROJECT_ID=$DEPOT_PROJECT_ID" >> "$GITHUB_ENV"
+          docker buildx ls
 
       - name: Install toolchain via mise
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
