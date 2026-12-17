@@ -85,13 +85,20 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
     for item in conversations:
         if not isinstance(item, dict):
             continue
-        if "role" in item:
-            content = item.get("content", item.get("value"))
-            out.append(message({**item, "content": content}, "user"))
+        # Tabular exports may include both schemas with nulls in the unused columns.
+        if item.get("role") is not None:
+            raw_role = str(item["role"])
+            primary, fallback = "content", "value"
         elif "from" in item or "value" in item:
-            raw_role = str(item.get("from", "user")).strip().lower()
-            role = _SHAREGPT_ROLES.get(raw_role, raw_role or "user")
-            out.append(message({**item, "role": role, "content": item.get("value", item.get("content", ""))}, role))
+            raw_role = str(item.get("from") or "user").strip().lower()
+            primary, fallback = "value", "content"
+        else:
+            continue
+        role = _SHAREGPT_ROLES.get(raw_role.strip().lower(), raw_role or "user")
+        content = item.get(primary)
+        if content is None:
+            content = item.get(fallback)
+        out.append(message({**item, "role": role, "content": content}, role))
     return out
 
 

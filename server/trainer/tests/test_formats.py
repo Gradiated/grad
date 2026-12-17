@@ -130,6 +130,25 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             ],
         )
 
+    def test_nullable_sharegpt_columns_preserve_roles_and_content(self) -> None:
+        row = {
+            "conversations": [
+                {"from": "human", "role": None, "value": None, "content": "Question"},
+                {"from": None, "role": "gpt", "value": "Answer", "content": None},
+                {"from": "human", "role": None, "value": "Next", "content": None},
+                {"from": None, "role": "assistant", "value": "unused", "content": ""},
+            ],
+        }
+        self.assertEqual(
+            normalize_traces([row])[0]["messages"],
+            [
+                {"role": "user", "content": "Question"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "user", "content": "Next"},
+                {"role": "assistant", "content": ""},
+            ],
+        )
+
     def test_openinference_and_otlp_list_attributes(self) -> None:
         openinference = {
             "span_id": "s",
