@@ -72,8 +72,8 @@ _STOP_WAIT_S = 5.0
 #: worker's own import path otherwise (user site-packages, PYTHONPATH), so it sees the same
 #: torch, triton and fla-core the worker trains with (see ``_child_path``).
 _ENTRY_POINT = (
-    "import json, sys; sys.path[:0] = json.loads(sys.argv.pop(1)); "
-    "from grad_trainer.prewarm import main; sys.exit(main())"
+    "import json, sys; root, path = sys.argv.pop(1), json.loads(sys.argv.pop(1)); "
+    "sys.path[:0] = [root, *path]; import grad_trainer.prewarm as p; sys.path.remove(root); sys.exit(p.main())"
 )
 #: The warm-up downloads nothing and talks to no server, so it gets no credentials.
 _SECRET_ENV = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "ACCESS_KEY", "CREDENTIAL")
@@ -115,15 +115,19 @@ def warming(cache_dir: Path | None) -> bool:
     if cache_dir is None:
         return False
     try:
-        for path in cache_dir.glob("grad-prewarm-*.lock"):
+        paths = list(cache_dir.glob("grad-prewarm-*.lock"))
+    except OSError:
+        return False
+    for path in paths:
+        try:
             with path.open("rb") as handle:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
                     return True
                 fcntl.flock(handle, fcntl.LOCK_UN)
-    except OSError:  # no cache yet, or a filesystem without flock
-        return False
+        except OSError:  # removed since the glob, unreadable, or a filesystem without flock
+            continue
     return False
 
 
@@ -234,11 +238,19 @@ def _exclusive(path: Path) -> Any:
         yield
 
 
-def _child_path(package_root: str, cwd: str | None = None) -> list[str]:
-    """``sys.path`` for the child: this package's tree, then the worker's own entries except the
-    launch directory (``""`` or the current directory), which ``-I`` keeps out."""
-    here = os.path.realpath(cwd or os.getcwd())
-    return [package_root, *(p for p in sys.path if p and os.path.realpath(p) != here)]
+def _child_path(cwd: str | None = None) -> list[str]:
+    """The worker's ``sys.path`` in its own order, for the child's dependencies, without what
+    ``-I`` keeps out: the launch location Python prepends (the script's directory or ``""``,
+    unless the worker itself ran with ``-I``/``-P``) and the current directory. The entry point
+    pins ``grad_trainer`` to this file's tree separately, so its order does not change."""
+    entries = [p for p in sys.path if isinstance(p, str) and p]
+    if not sys.flags.safe_path and sys.path and sys.path[0] in entries[:1]:
+        entries = entries[1:]
+    try:
+        here = os.path.realpath(cwd or os.getcwd())
+    except OSError:  # the launch directory was deleted
+        return entries
+    return [p for p in entries if os.path.realpath(p) != here]
 
 
 def _warm_into(cache_dir: Path, marker: Path, target: str) -> int:
@@ -292,7 +304,7 @@ class Prewarm:
         process = subprocess.Popen(
             [
                 sys.executable,
-                *("-I", "-B", "-c", _ENTRY_POINT, json.dumps(_child_path(package_root))),
+                *("-I", "-B", "-c", _ENTRY_POINT, package_root, json.dumps(_child_path())),
                 gpu_name,
                 *([device] if device else []),
             ],

@@ -468,7 +468,7 @@ class _JobState:
     setup_notice_at: float | None = None
     setup_notice_count: int = 0
     triton_cache_cold: bool = False
-    triton_shared_writes: bool = False  # a prewarm wrote to the cache during the first step
+    triton_shared_writes: bool = False  # a prewarm was writing to the cache at the last tick
     # Triton cache entries when the first step started: more later means it is compiling kernels.
     triton_entries: int | None = None
     setup_progress: "_SetupProgress | None" = None
@@ -879,11 +879,17 @@ class TrainerWorker:
         # Outside self._lock, like _phase: new cache entries since the first step began mean
         # Triton is compiling, even when the cache held other kernels already.
         baseline = state.triton_entries
-        # A prewarm writing to a shared cache (another worker's on the node) grows it too: once
-        # one is seen, growth since the baseline is no longer this job's alone.
-        if baseline is not None and not state.triton_shared_writes:
-            state.triton_shared_writes = prewarm.warming(prewarm.triton_cache_dir())
-        entries = _triton_entries() if baseline is not None and not state.triton_shared_writes else None
+        # A prewarm writing to a shared cache (another worker's on the node) grows it too: while
+        # one is seen, growth is not this job's alone, so count again from when it ends.
+        entries: int | None = None
+        if baseline is not None:
+            if prewarm.warming(prewarm.triton_cache_dir()):
+                state.triton_shared_writes = True
+            elif state.triton_shared_writes:
+                state.triton_shared_writes = False
+                state.triton_entries = baseline = _triton_entries()
+            else:
+                entries = _triton_entries()
         message: str | None = None
         phase: str | None = None
         seq = 0

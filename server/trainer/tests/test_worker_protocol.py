@@ -1314,18 +1314,18 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertTrue(any("Compiling GPU kernels for the first step" in m for m in logs), logs)
         self.assertFalse(any("Preparing the first training step" in m for m in logs), logs)
 
-    def test_first_step_does_not_claim_compiling_while_a_prewarm_writes_the_cache(self) -> None:
-        counts = iter(range(5, 1000))
+    def _first_step_logs_with_a_prewarm_elsewhere(self, counts: list[int]) -> list[str]:
+        entries = iter(counts)
         srv = self.server(jobs=[train_job()])
         with (
             mock.patch.object(worker_module, "_triton_installed", return_value=True),
-            mock.patch.object(worker_module, "_triton_entries", side_effect=lambda: next(counts)),
-            # Another worker's prewarm writes for a moment, then finishes: what it wrote still is not ours.
+            mock.patch.object(worker_module, "_triton_entries", side_effect=lambda: next(entries)),
+            # Another worker's prewarm writes for a moment, then finishes.
             mock.patch.object(worker_module.prewarm, "warming", side_effect=[True] + [False] * 1000),
         ):
             worker = self.worker(
                 srv,
-                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.3),
+                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.6),
                 gpu={"name": "NVIDIA H200", "memory_gb": 140.0},
                 heartbeat_interval_s=60.0,
                 setup_notice_s=0.05,
@@ -1333,8 +1333,15 @@ class WorkerProtocolTests(unittest.TestCase):
             )
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(worker.run_once()["status"], "completed")
-        logs = [e["message"] for e in srv.bodies("events") if e.get("type") == "log"]
+        return [e["message"] for e in srv.bodies("events") if e.get("type") == "log"]
+
+    def test_first_step_does_not_claim_another_workers_prewarm_writes(self) -> None:
+        logs = self._first_step_logs_with_a_prewarm_elsewhere([5] + [50] * 1000)  # it wrote 45
         self.assertFalse(any("Compiling GPU kernels" in m for m in logs), logs)
+
+    def test_first_step_counts_its_own_compiles_again_once_that_prewarm_ends(self) -> None:
+        logs = self._first_step_logs_with_a_prewarm_elsewhere([5, 50, *range(60, 1000)])
+        self.assertTrue(any("ompiling GPU kernels for the first step" in m for m in logs), logs)
 
     def test_kernel_prewarm_keeps_running_through_a_train_jobs_load(self) -> None:
         srv = self.server(jobs=[train_job()])

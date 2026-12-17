@@ -96,10 +96,9 @@ class PrewarmTests(unittest.TestCase):
             package_root = str(Path(prewarm.__file__).resolve().parents[1])
             cmd = spawn.call_args.args[0]
             self.assertEqual(cmd[1:5], ["-I", "-B", "-c", prewarm._ENTRY_POINT])
-            self.assertEqual(cmd[6:], ["NVIDIA H100", "cuda:1"])
-            child_path = json.loads(cmd[5])
-            self.assertEqual(child_path[0], package_root)
-            self.assertEqual(child_path[1:], prewarm._child_path(package_root)[1:])
+            self.assertEqual(cmd[5], package_root)
+            self.assertEqual(json.loads(cmd[6]), prewarm._child_path())
+            self.assertEqual(cmd[7:], ["NVIDIA H100", "cuda:1"])
             self.assertEqual(spawn.call_args.kwargs["env"], {**self.env, "GRAD_PREWARM_PARENT_PID": str(os.getpid())})
             started = time.monotonic()
             self.assertTrue(running.stop())
@@ -111,10 +110,20 @@ class PrewarmTests(unittest.TestCase):
         with mock.patch.object(prewarm, "needed", return_value=False):
             self.assertIsNone(prewarm.Prewarm.start("NVIDIA H100", self.env))
 
-    def test_child_path_keeps_the_workers_imports_but_not_the_launch_directory(self) -> None:
+    def test_child_path_keeps_the_workers_imports_in_order_but_not_its_launch_location(self) -> None:
         launch = str(self.cache.parent)
-        with mock.patch.object(sys, "path", ["", launch, "/site", "/user-site"]):
-            self.assertEqual(prewarm._child_path("/pkg", cwd=launch), ["/pkg", "/site", "/user-site"])
+        flags = mock.Mock(safe_path=False)
+        with mock.patch.object(sys, "flags", flags):
+            with mock.patch.object(sys, "path", ["", launch, "/pythonpath", Path("/odd"), "/site"]):
+                self.assertEqual(prewarm._child_path(cwd=launch), ["/pythonpath", "/site"])
+            # python /srv/app/run.py: the script's directory leads sys.path
+            with mock.patch.object(sys, "path", ["/srv/app", "/user-site", "/site"]):
+                self.assertEqual(prewarm._child_path(cwd=launch), ["/user-site", "/site"])
+                with mock.patch.object(prewarm.os, "getcwd", side_effect=FileNotFoundError()):
+                    self.assertEqual(prewarm._child_path(), ["/user-site", "/site"])
+            flags.safe_path = True  # -I or -P: nothing was prepended
+            with mock.patch.object(sys, "path", ["/trainer", "/site"]):
+                self.assertEqual(prewarm._child_path(cwd=launch), ["/trainer", "/site"])
 
     def test_a_cache_without_flock_warms_without_the_lock(self) -> None:
         self.cache.mkdir()
