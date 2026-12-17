@@ -111,6 +111,48 @@ class ConnectorTests(unittest.TestCase):
 
 
 class ConnectorEdgeCaseTests(unittest.TestCase):
+    def test_from_extension_must_match_speaker(self) -> None:
+        for sender in ("inference-worker", "human", 42, {"id": 7}):
+            turns = [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": None, "from": sender, "value": "generation timed out"},
+            ]
+            for source, row in (
+                ("openai_chat", {"messages": turns}),
+                ("auto", {"schema": "grad.trajectory/1", "messages": turns}),
+                ("auto", {"messages": turns}),
+            ):
+                with self.subTest(source=source, sender=sender):
+                    self.assertEqual(normalize_traces([row], source=source)[0]["messages"][1]["content"], "")
+
+    def test_content_only_aliases_do_not_enable_later_metadata(self) -> None:
+        row = {"messages": [
+            {"role": "human", "content": "Question", "value": None},
+            {"role": "gpt", "content": "Answer", "value": None},
+            {"role": "user", "content": "Another", "value": None},
+            {"role": "assistant", "content": None, "value": "internal-label"},
+        ]}
+        self.assertEqual(normalize_traces([row])[0]["messages"][-1]["content"], "")
+
+    def test_openai_connector_accepts_uniform_sharegpt_values(self) -> None:
+        row = {"conversations": [
+            {"role": "user", "content": None, "value": "Question"},
+            {"role": "assistant", "content": None, "value": "Answer"},
+        ]}
+        messages = normalize_traces([row], source="openai_chat")[0]["messages"]
+        self.assertEqual([msg["content"] for msg in messages], ["Question", "Answer"])
+
+    def test_confirmed_value_prompt_preserves_non_assistant_turns(self) -> None:
+        row = {"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "user", "content": None, "value": "Question"},
+            {"role": "system", "content": None, "value": "Use metric units"},
+            {"role": "function", "content": None, "value": "Result"},
+        ]}
+        messages = normalize_traces([row])[0]["messages"]
+        self.assertEqual([m["content"] for m in messages[-2:]], ["Use metric units", "Result"])
+
     def test_native_speaker_names_can_switch_text_columns(self) -> None:
         row = {"messages": [
             {"role": "user", "content": None, "value": "Question"},

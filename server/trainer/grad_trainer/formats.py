@@ -91,12 +91,16 @@ def _use_value(
     """Resolve missing or blank content on a turn with an explicit role."""
     if item.get("tool_calls") or item.get("value") is None or not _blank(item.get("content")):
         return False
-    if "content" not in item:
+    # Sender labels and arbitrary extension objects are not speaker aliases.
+    sender = item.get("from")
+    speaker = isinstance(sender, str) and _SHAREGPT_ROLES.get(sender.strip().lower()) == role
+    if not _blank(sender) and not speaker and not alias:
+        return False
+    if "content" not in item or speaker:
         return True
-    speaker = not _blank(item.get("from"))
     if layout == "openai_chat":
-        return (alias or speaker) and item["content"] is None
-    if alias or speaker:
+        return alias and item["content"] is None
+    if alias:
         return True
     if item.get("function_call") or item.get("refusal"):
         return False
@@ -108,7 +112,7 @@ def _use_value(
         return False
     if uniform:
         return True
-    inferred = prompt != "native" and role in {"user", "assistant", "tool"}
+    inferred = prompt == "value" or (prompt == "alias" and role in {"user", "assistant", "tool"})
     return item["content"] is None and (inferred or (layout == "conversations" and role != "tool"))
 
 
@@ -125,6 +129,7 @@ def normalize_sharegpt_messages(
         for t in conversations
     ) and any(str(t.get("role") or "").strip().lower() in {"user", "human"} for t in conversations)
     prompt: _Prompt = "native"
+    alias_used_value = False
     out: list[dict[str, Any]] = []
     for item in conversations:
         if not isinstance(item, dict):
@@ -134,23 +139,39 @@ def normalize_sharegpt_messages(
         role = _SHAREGPT_ROLES.get(raw.lower(), raw)
         alias = raw.lower() in _SHAREGPT_ROLES and raw.lower() != role
         content, value = item.get("content"), item.get("value")
-        # A ShareGPT exchange may switch text columns within a tabular
-        # export. A native prompt without the value column resets the hint.
+        # Carry evidence across a padded prompt only if the previous
+        # exchange actually supplied text through an alias and value.
         if role == "user":
-            if explicit and (alias or (prompt == "alias" and "value" in item)):
+            if explicit and alias:
                 prompt = "alias"
             elif explicit and content is None and not _blank(value):
                 prompt = "value"
+            elif explicit and alias_used_value and "value" in item:
+                prompt = "alias"
             else:
                 prompt = "native"
+            alias_used_value = False
         turn = {**item, "role": role}
         if not explicit:
             if not _blank(value) or content is None:
                 turn["content"] = value
         elif _use_value(item, layout, role, alias, uniform=uniform, prompt=prompt):
             turn["content"] = value
+            if alias and not _blank(value):
+                alias_used_value = True
         out.append(message(turn, role))
     return out
+
+
+def normalize_conversations(turns: list[dict[str, Any]], *, openai_chat: bool) -> list[dict[str, Any]]:
+    # A plain role/value table can be labeled OpenAI chat. If it also has
+    # populated speaker fields, validate each speaker separately instead.
+    value_only = any(t.get("role") == "user" for t in turns) and all(
+        _blank(t.get("from")) and t.get("content") is None and not _blank(t.get("value"))
+        for t in turns
+    )
+    layout: _ChatLayout = "openai_chat" if openai_chat and not value_only else "conversations"
+    return normalize_sharegpt_messages(turns, layout=layout)
 
 
 def normalize_messages_column(messages: Any, *, openai_chat: bool = False) -> list[dict[str, Any]]:
@@ -171,9 +192,7 @@ def detect_standard_layout(
     if row.get("schema") == "grad.trajectory/1" or any(row.get(k) is not None for k in _PRIMARY_NATIVE_FIELDS):
         return None
     if is_sharegpt_conversations(row.get("conversations")):
-        msgs = normalize_sharegpt_messages(
-            row["conversations"], layout="openai_chat" if openai_chat else "conversations"
-        )
+        msgs = normalize_conversations(row["conversations"], openai_chat=openai_chat)
         consumed = {"conversations"}
         sys_val = row.get("system")
         if isinstance(sys_val, str) and sys_val.strip():
