@@ -83,6 +83,41 @@ class SyncPaginationTests(unittest.TestCase):
             list(client.runs.metrics("run_x"))
         self.assertEqual(len(sender.sent), 4)
 
+    def test_filtered_metrics_follow_empty_pages(self) -> None:
+        empty = {**METRICS_PAGE, "data": []}
+        first = {**METRICS_PAGE, "data": [{**METRICS_PAGE["data"][0], "step": 101}]}
+        last = {**METRICS_PAGE, "data": [{**METRICS_PAGE["data"][0], "step": 102}]}
+        pages = [with_cursor(empty, "c1"), with_cursor(empty, "c2"), with_cursor(first, "c3"), with_cursor(empty, "c4"), last]
+        client, sender, _ = make_client({"GET /v1/runs/run_x/metrics": [json_reply(p) for p in pages]})
+
+        self.assertEqual([m.step for m in client.runs.metrics("run_x", after_step=100)], [101, 102])
+        self.assertEqual([s.query.get("cursor") for s in sender.sent], [None, ["c1"], ["c2"], ["c3"], ["c4"]])
+        self.assertTrue(all(s.query["after_step"] == ["100"] for s in sender.sent))
+
+    def test_filtered_metrics_without_matches_stop_at_the_last_page(self) -> None:
+        empty = {**METRICS_PAGE, "data": []}
+        client, sender, _ = make_client(
+            {"GET /v1/runs/run_x/metrics": [json_reply(with_cursor(empty, "c1")), json_reply(empty)]}
+        )
+
+        self.assertEqual(list(client.runs.metrics("run_x", after_step=100)), [])
+        self.assertEqual(len(sender.sent), 2)
+
+    def test_filtered_metrics_detect_repeated_cursors_on_empty_pages(self) -> None:
+        empty = {**METRICS_PAGE, "data": [], "next_cursor": "same"}
+        client, sender, _ = make_client({"GET /v1/runs/run_x/metrics": json_reply(empty)})
+
+        with self.assertRaises(PaginationLoopError):
+            list(client.runs.metrics("run_x", after_step=0))
+        self.assertEqual(len(sender.sent), 2)
+
+    def test_unfiltered_metrics_still_stop_on_an_empty_page(self) -> None:
+        empty = {**METRICS_PAGE, "data": [], "next_cursor": "more"}
+        client, sender, _ = make_client({"GET /v1/runs/run_x/metrics": json_reply(empty)})
+
+        self.assertEqual(list(client.runs.metrics("run_x")), [])
+        self.assertEqual(len(sender.sent), 1)
+
     def test_collect_all_helpers_raise_instead_of_buffering_forever(self) -> None:
         run_id = "run_x"
         client, sender, _ = make_client({f"GET /v1/runs/{run_id}/checkpoints": json_reply(looping(CKPTS_PAGE))})
