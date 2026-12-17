@@ -1096,7 +1096,7 @@ fn draw_header(f: &mut Frame, r1: Rect, r2: Rect, m: &Model) {
             Span::styled("ready", dim()),
             Span::styled(format!("  ·  temp {:.1}", m.temperature), dim()),
         ];
-        if !m.cfg.auth_is_api_key && m.cfg.auth_token.is_none() {
+        if m.cfg.auth_is_api_key && m.cfg.auth_token.is_none() {
             spans = vec![
                 Span::styled("▲", fg(WARN)),
                 Span::raw(" "),
@@ -1183,15 +1183,10 @@ fn draw_welcome(f: &mut Frame, area: Rect, m: &Model) {
     )]));
 
     if !m.cfg.auth_is_api_key {
-        lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::styled("  ! ", fg(WARN).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                "Signed in with OAuth login — if inference asks for an API key, run ",
-                fg(WARN),
-            ),
-            Span::styled("/key grad_...", bold()),
-        ]));
+        lines.push(Line::from(Span::styled(
+            "  Signed in with grad login",
+            dim(),
+        )));
     }
 
     lines.push(Line::default());
@@ -1919,7 +1914,10 @@ fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
     Some(out)
 }
 
+type ChatLogin = std::sync::Arc<crate::oauth::InferenceSession>;
+
 struct ChatRequest {
+    oauth: Option<ChatLogin>,
     http: reqwest::Client,
     endpoint: String,
     auth_token: Option<String>,
@@ -1934,6 +1932,7 @@ struct ChatRequest {
 
 async fn run_chat_request(req_cfg: ChatRequest) {
     let ChatRequest {
+        oauth,
         http,
         endpoint,
         auth_token,
@@ -1945,6 +1944,32 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         gen_id,
         tx,
     } = req_cfg;
+    let auth_token = if let Some(login) = oauth.clone() {
+        match login.token().await {
+            Ok(token) => Some(token),
+            Err(err) => {
+                let error = match err.code.as_str() {
+                    "inference_login_required"
+                    | "invalid_grant"
+                    | "invalid_target"
+                    | "invalid_scope" => {
+                        "Run grad login again to authorize inference, or use /key."
+                    }
+                    "inference_retry_later" | "invalid_inference_response" => {
+                        "Wait ten seconds and use /retry."
+                    }
+                    _ => "Could not renew inference access. Check connectivity and use /retry.",
+                };
+                let _ = tx.send(StreamEvent::Failed {
+                    id: gen_id,
+                    error: error.into(),
+                });
+                return;
+            }
+        }
+    } else {
+        auth_token
+    };
     let send_once = |stream: bool| {
         let mut req = http
             .post(&endpoint)
@@ -1991,7 +2016,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         } else {
             let _ = tx.send(StreamEvent::Failed {
                 id: gen_id,
-                error: format_http_error(400, &body),
+                error: format_http_error(400, &body, oauth.is_some()),
             });
             return;
         }
@@ -1999,10 +2024,15 @@ async fn run_chat_request(req_cfg: ChatRequest) {
 
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
+        if matches!(status, 401 | 403) {
+            if let (Some(login), Some(token)) = (&oauth, &auth_token) {
+                login.invalidate(token).await;
+            }
+        }
         let body = resp.text().await.unwrap_or_default();
         let _ = tx.send(StreamEvent::Failed {
             id: gen_id,
-            error: format_http_error(status, &body),
+            error: format_http_error(status, &body, oauth.is_some()),
         });
         return;
     }
@@ -2145,7 +2175,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
     }
 }
 
-fn format_http_error(status: u16, body: &str) -> String {
+fn format_http_error(status: u16, body: &str, oauth: bool) -> String {
     let cleaned = clean_error_text(body);
     let detail = if cleaned.trim().is_empty() {
         format!("HTTP {status}")
@@ -2153,6 +2183,7 @@ fn format_http_error(status: u16, body: &str) -> String {
         format!("HTTP {status}: {}", cleaned.trim())
     };
     match status {
+        401 | 403 if oauth => format!("{detail}\nHint: Use /retry to renew access. If denied again, check workspace permissions or run grad login."),
         401 | 403 => format!(
             "{detail}\nHint: Inference requires a Gradiated API key (`grad_...`). Run `/key <your-key>` here, or press Esc to see curl/Python instructions."
         ),
@@ -2213,7 +2244,7 @@ impl Drop for BracketedPasteGuard {
 
 /// Launch the interactive deploy playground on the alternate screen.
 /// Returns cleanly once the user presses `Esc` / `Ctrl-C` / `/exit`, restoring the terminal.
-pub async fn run(cfg: PlaygroundConfig) -> CliResult<()> {
+pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<()> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(90))
@@ -2307,6 +2338,7 @@ pub async fn run(cfg: PlaygroundConfig) -> CliResult<()> {
                                 let handle = tokio::spawn(run_chat_request(ChatRequest {
                                     http: http.clone(),
                                     endpoint: model.cfg.endpoint.clone(),
+                                    oauth: if model.cfg.auth_is_api_key { None } else { oauth.clone() },
                                     auth_token: model.cfg.auth_token.clone(),
                                     model: model.cfg.call_as.clone(),
                                     messages: payload_messages,

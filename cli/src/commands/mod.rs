@@ -62,6 +62,16 @@ impl Ctx {
 
     /// Build an API client from flags, env and the config file without refreshing OAuth tokens.
     pub fn client_sync(&self) -> CliResult<Client> {
+        Ok(self.client_with_login()?.0)
+    }
+
+    fn client_with_login(
+        &self,
+    ) -> CliResult<(
+        Client,
+        Option<std::sync::Arc<crate::oauth::LoginSessionBinding>>,
+    )> {
+        let mut login = None;
         let mut b = Client::builder();
         if let Some(u) = &self.global.base_url {
             b = b.base_url(u);
@@ -77,6 +87,7 @@ impl Ctx {
             if let Some((token, binding)) = self.login_session()? {
                 let global = self.global.clone();
                 let binding = std::sync::Arc::new(binding);
+                login = Some(binding.clone());
                 b = b.cli_login_token(token).cli_login_token_refresher(
                     move |force, current_token| {
                         let g = global.clone();
@@ -97,7 +108,17 @@ impl Ctx {
         {
             b = b.retry_base_delay(std::time::Duration::from_millis(ms));
         }
-        b.build().map_err(CliError::from)
+        let client = b.build().map_err(CliError::from)?;
+        if login
+            .as_ref()
+            .is_some_and(|binding| binding.base_url != client.resolved_config().base_url)
+        {
+            return Err(CliError::general(
+                "login_changed",
+                "Login changed while building the client. Retry the command.",
+            ));
+        }
+        Ok((client, login))
     }
 
     /// The access token of the selected profile's `grad login` session, when
@@ -138,6 +159,7 @@ impl Ctx {
             .map(|token| {
                 let binding = crate::oauth::LoginSessionBinding::from_profile(
                     resolved.base_url,
+                    resolved.profile,
                     profile,
                     &token,
                 );

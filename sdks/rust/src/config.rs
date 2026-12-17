@@ -78,6 +78,7 @@ impl Profile {
         self.oauth_resource = None;
         self.oauth_scope = None;
         self.extra.remove("oauth_session_id");
+        self.extra.remove("oauth_inference_session_id");
     }
 
     /// True if this profile holds an OAuth access or refresh token.

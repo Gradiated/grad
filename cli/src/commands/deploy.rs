@@ -271,7 +271,8 @@ fn deploy_error(
 
 pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     let out = &ctx.out;
-    let c = ctx.client().await?;
+    crate::oauth::ensure_fresh_token(ctx).await?;
+    let (c, login) = ctx.client_with_login()?;
     let me = c.whoami().await?;
     if !matches!(me.deployment_mode, DeploymentMode::Cloud) {
         return Err(CliError::new(
@@ -320,7 +321,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     let model = a.model.clone().unwrap_or_else(|| artifact.name.clone());
     // A `grad login` session deploys through grad-server (its token is for grad only);
     // an API key calls the Cloud API's routes directly.
-    let via_login = ctx.global.api_key.is_none() && ctx.login_token()?.is_some();
+    let via_login = login.is_some();
     let deployments = || {
         if via_login {
             c.deployments_via_grad_server()
@@ -504,22 +505,32 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         status,
         tui::enabled(out.json, ctx.global.is_non_interactive()) && !is_ci_env(),
     ) {
-        let (auth_token, auth_is_api_key) = if via_login {
+        let oauth = login
+            .filter(|binding| binding.request_inference)
+            .map(|binding| {
+                std::sync::Arc::new(crate::oauth::InferenceSession::new(
+                    ctx.global.clone(),
+                    binding,
+                ))
+            });
+        let auth_token = if via_login && oauth.is_none() {
+            // Existing profiles cannot acquire an unapproved OAuth resource.
+            // Keep the old credential path only until their next device login.
             match deployments().playground_credential().await {
-                Ok(pg) if !pg.secret.trim().is_empty() => (Some(pg.secret), true),
-                _ => (ctx.login_token().ok().flatten(), false),
+                Ok(pg) => Some(pg.secret),
+                Err(_) => {
+                    out.warn("Could not obtain a legacy playground credential. Run grad login to grant inference access or use /key.");
+                    None
+                }
             }
+        } else if via_login {
+            // The SDK stores the training bearer in its resolved API key field.
+            None
         } else {
-            match c
-                .resolved_config()
-                .api_key
-                .clone()
-                .filter(|k| !k.trim().is_empty())
-            {
-                Some(key) => (Some(key), true),
-                None => (None, false),
-            }
-        };
+            c.resolved_config().api_key.clone()
+        }
+        .filter(|key| !key.trim().is_empty());
+        let auth_is_api_key = oauth.is_none();
         let pg_cfg = PlaygroundConfig {
             served: served.clone(),
             call_as: call_as.to_string(),
@@ -534,7 +545,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             curl: curl.clone(),
             python: python.clone(),
         };
-        if let Err(err) = tui::playground::run(pg_cfg).await {
+        if let Err(err) = tui::playground::run(pg_cfg, oauth).await {
             out.warn(format!(
                 "interactive playground closed early: {}",
                 err.message
