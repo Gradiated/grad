@@ -2,22 +2,15 @@
 
 The [grad](https://github.com/Gradiated/grad) API server and web UI. grad turns your production traces into small models that do one job well: import traces and datasets, plan and run fine-tuning recipes (SFT, DPO, routers, reward models, embeddings, distillation), evaluate them and download the trained adapters. The server queues the work; [`gradiated/grad-trainer`](https://hub.docker.com/r/gradiated/grad-trainer) workers run it.
 
-- Source: https://github.com/Gradiated/grad (`server/api`, `server/ui`)
+- Source: https://github.com/Gradiated/grad (`server/rust`, `server/ui`)
 - Docs: https://gradiated.com/docs/training/ and the [self-hosting guide](https://github.com/Gradiated/grad/blob/main/docs/SELF_HOSTING.md)
 - License: MIT
 
 ## Usage
 
-**Locally**, the `grad` CLI starts Postgres, this server on `127.0.0.1:18787` and a CPU trainer with Docker Compose, generates the keys and saves them in a `local` profile:
+For a local installation, use the Grad release and run `grad local`. This starts native processes without pulling any container images.
 
-```bash
-cargo install --locked --git https://github.com/Gradiated/grad grad-cli
-grad local up                  # one mprocs pane per service (-d: background); --image-tag TAG for another build
-export GRADIATED_PROFILE=local
-grad models list
-```
-
-**Compose**: `grad local up` writes the compose file it uses to `$XDG_DATA_HOME/gradiated/local/docker-compose.yml`; [`server/docker-compose.yml`](https://github.com/Gradiated/grad/blob/main/server/docker-compose.yml) builds the same stack from a checkout.
+For a container deployment, see the [Compose configuration](https://github.com/Gradiated/grad/blob/main/server/docker-compose.yml) and the [setup instructions](https://github.com/Gradiated/grad/blob/main/docs/SELF_HOSTING.md#container-deployments).
 
 **Kubernetes**: the Helm chart in [`server/helm/grad`](https://github.com/Gradiated/grad/tree/main/server/helm/grad) runs a migrations Job, two API replicas and GPU and CPU worker pools against your own Postgres and S3 bucket:
 

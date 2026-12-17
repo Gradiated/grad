@@ -7,7 +7,7 @@ import { createRoot, type Root } from "react-dom/client";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const dir = path.join(import.meta.dirname, "fixtures");
-/** Wire JSON captured from the harness (tests/harness/stack.ts, reference worker). */
+/** Wire JSON captured from the harness (grad-test-stack, reference worker). */
 export const fixture = <T = Record<string, unknown>,>(name: string): T => JSON.parse(readFileSync(path.join(dir, name), "utf8")) as T;
 export const fixtureText = (name: string): string => readFileSync(path.join(dir, name), "utf8");
 

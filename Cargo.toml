@@ -4,4 +4,9 @@ members = [
   "auth/rust",
   "sdks/rust",
   "cli",
+  "core",
+  "server/store",
+  "server/rust",
+  "server/trainer",
+  "tests/harness",
 ]

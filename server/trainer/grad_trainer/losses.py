@@ -82,6 +82,11 @@ is its sum over the micro-batch's masked tokens (the engine divides by the call'
 the micro-batch's max."""
 
 
+def _stat(value: Any) -> Any:
+    """Accumulate diagnostics on the training device. Metal and some XPUs lack FP64."""
+    return value.float() if value.device.type in ("mps", "xpu") else value.double()
+
+
 def _field(datums: Sequence[Datum], name: str, loss: str) -> list[np.ndarray]:
     out = []
     for i, d in enumerate(datums):
@@ -170,19 +175,19 @@ class _PolicyGradient(CrossEntropy):
         ``kl_sample_train_v2`` (half the mean square), ``sample_train_max_diff``, ``entropy``
         (mean token-level Shannon entropy ``-sum(p * log p)`` of the current policy over trained
         tokens), and the ratio's mean and max."""
-        slp = values["slp"].double()
-        lp64 = lp.double()
-        d = slp - lp64
-        r64 = r.double()
+        slp = _stat(values["slp"])
+        train_lp = _stat(lp)
+        d = slp - train_lp
+        ratio = _stat(r)
         empty = d.numel() == 0
-        ent_sum = entropy.double().sum() if entropy is not None else (-lp64).sum()
+        ent_sum = _stat(entropy).sum() if entropy is not None else (-train_lp).sum()
         return {
             "kl_sample_train": ("mean", d.sum()),
             "kl_sample_train_v2": ("mean", 0.5 * (d * d).sum()),
             "sample_train_max_diff": ("max", d.new_zeros(()) if empty else d.abs().max()),
             "entropy": ("mean", ent_sum),
-            "ratio_mean": ("mean", r64.sum()),
-            "ratio_max": ("max", r64.new_zeros(()) if empty else r64.max()),
+            "ratio_mean": ("mean", ratio.sum()),
+            "ratio_max": ("max", ratio.new_zeros(()) if empty else ratio.max()),
         }
 
     def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
@@ -230,7 +235,7 @@ class PPO(_PolicyGradient):
     def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         r = self.ratio(lp, values)
-        clipped = self._is_clipped(r, values["adv"]).double()
+        clipped = _stat(self._is_clipped(r, values["adv"]))
         return {**self._base_stats(lp, values, r, entropy=entropy), "clip_fraction": ("mean", clipped.sum())}
 
 
@@ -273,7 +278,7 @@ class GRPOKL(PPO):
 
     def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         base = super().stats(logprobs, values, entropy=entropy)
-        k3 = self._k3(logprobs.detach(), values["ref_lp"]).double()
+        k3 = _stat(self._k3(logprobs.detach(), values["ref_lp"]))
         return {**base, "kl_ref": ("mean", k3.sum())}
 
 
@@ -305,7 +310,7 @@ class CISPO(_PolicyGradient):
     def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         r = self.ratio(lp, values)
-        clipped = self._is_clipped(r).double()
+        clipped = _stat(self._is_clipped(r))
         return {**self._base_stats(lp, values, r, entropy=entropy), "clip_fraction": ("mean", clipped.sum())}
 
 
@@ -374,7 +379,7 @@ class StableReinforce(_PolicyGradient):
     def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         r = self.ratio(lp, values)
-        clipped = self._is_clipped(r, values["adv"]).double()
+        clipped = _stat(self._is_clipped(r, values["adv"]))
         return {**self._base_stats(lp, values, r, entropy=entropy), "clip_fraction": ("mean", clipped.sum())}
 
 
@@ -474,13 +479,13 @@ class SimPO(_SequenceLoss):
         n = int(avg_c.shape[0])
         if n == 0:
             return {}
-        rc = self.beta * avg_c.double()
-        rr = self.beta * avg_r.double()
+        rc = self.beta * _stat(avg_c)
+        rr = self.beta * _stat(avg_r)
         return {
             "chosen_reward_mean": ("count_mean", (float(rc.sum()), n)),
             "rejected_reward_mean": ("count_mean", (float(rr.sum()), n)),
             "margin_mean": ("count_mean", (float((rc - rr).sum()), n)),
-            "preference_accuracy": ("count_mean", (float((avg_c > avg_r).double().sum()), n)),
+            "preference_accuracy": ("count_mean", (float(_stat(avg_c > avg_r).sum()), n)),
         }
 
 
@@ -528,14 +533,14 @@ class ORPO(_SequenceLoss):
         n = int(avg_c.shape[0])
         if n == 0:
             return {}
-        sft = -avg_c.double()
-        log_or = (_log_odds(avg_c) - _log_odds(avg_r)).double()
+        sft = -_stat(avg_c)
+        log_or = _stat(_log_odds(avg_c) - _log_odds(avg_r))
         or_loss = -F.logsigmoid(log_or)
         return {
             "sft_loss_mean": ("count_mean", (float(sft.sum()), n)),
             "or_loss_mean": ("count_mean", (float(or_loss.sum()), n)),
             "margin_mean": ("count_mean", (float(log_or.sum()), n)),
-            "preference_accuracy": ("count_mean", (float((avg_c > avg_r).double().sum()), n)),
+            "preference_accuracy": ("count_mean", (float(_stat(avg_c > avg_r).sum()), n)),
         }
 
 
@@ -600,7 +605,7 @@ class KTO(_SequenceLoss):
     def accumulate_context(self, state: dict[str, float], logprobs: Any, values: dict[str, Any], segment: Any) -> None:
         lp = logprobs.detach()
         _, seq_lr = _segment_sums(values["w"] * (lp - values["ref_lp"]), segment)
-        state["log_ratio_sum"] += float(seq_lr.double().sum())
+        state["log_ratio_sum"] += float(_stat(seq_lr).sum())
         state["count"] += float(seq_lr.shape[0])
 
     def finalize_context(self, state: dict[str, float]) -> dict[str, float]:
@@ -631,18 +636,18 @@ class KTO(_SequenceLoss):
             return {}
         _, adv_sum = _segment_sums(values["adv"], segment)
         is_desirable = adv_sum > 0
-        z_ref = float(context["z_ref"]) if context is not None and "z_ref" in context else float(torch.clamp(seq_lr.double().mean(), min=0.0))
-        diff = (lp.double() - values["ref_lp"].double()).abs()
+        z_ref = float(context["z_ref"]) if context is not None and "z_ref" in context else float(torch.clamp(_stat(seq_lr).mean(), min=0.0))
+        diff = (_stat(lp) - _stat(values["ref_lp"])).abs()
         out: Stats = {
             "kl_ref": ("scalar", z_ref),
             "ref_diff_max": ("max", diff.max()),
         }
         n_des = int(is_desirable.sum())
         if n_des > 0:
-            out["chosen_reward_mean"] = ("count_mean", (float((self.beta * seq_lr[is_desirable].double()).sum()), n_des))
+            out["chosen_reward_mean"] = ("count_mean", (float((self.beta * _stat(seq_lr[is_desirable])).sum()), n_des))
         n_undes = int((~is_desirable).sum())
         if n_undes > 0:
-            out["rejected_reward_mean"] = ("count_mean", (float((self.beta * seq_lr[~is_desirable].double()).sum()), n_undes))
+            out["rejected_reward_mean"] = ("count_mean", (float((self.beta * _stat(seq_lr[~is_desirable])).sum()), n_undes))
         return out
 
 
@@ -675,8 +680,8 @@ class NPO(_SequenceLoss):
         return (-(2.0 / self.beta) * F.logsigmoid(-self.beta * seq_lr)).sum()
 
     def stats(self, logprobs: Any, values: dict[str, Any], *, segment: Any = None, context: dict[str, Any] | None = None) -> Stats:
-        lp = logprobs.detach().double()
-        ref = values["ref_lp"].double()
+        lp = _stat(logprobs.detach())
+        ref = _stat(values["ref_lp"])
         d = lp - ref
         empty = d.numel() == 0
         return {
@@ -725,11 +730,11 @@ class KLAnchor(CrossEntropy):
     def stats(self, logprobs: Any, values: dict[str, Any], *, entropy: Any = None) -> Stats:
         lp = logprobs.detach()
         ref = values["ref_lp"]
-        kl = self._kl(lp, ref).double()
-        d = (lp.double() - ref.double()).abs()
+        kl = _stat(self._kl(lp, ref))
+        d = (_stat(lp) - _stat(ref)).abs()
         empty = d.numel() == 0
         return {
-            "sft_loss_mean": ("mean", (-lp.double()).sum()),
+            "sft_loss_mean": ("mean", (-_stat(lp)).sum()),
             "kl_ref": ("mean", kl.sum()),
             "ref_diff_max": ("max", d.new_zeros(()) if empty else d.max()),
         }

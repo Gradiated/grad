@@ -8,16 +8,9 @@ The [grad](https://github.com/Gradiated/grad) training worker. It pulls jobs fro
 
 ## Usage
 
-**Locally**, the `grad` CLI starts Postgres, the server and this worker with Docker Compose:
+For a local installation, use the Grad release and run `grad local`. This starts native processes without pulling any container images.
 
-```bash
-cargo install --locked --git https://github.com/Gradiated/grad grad-cli
-grad local up                  # CPU trainer; the CUDA trainer is the grad-trainer-gpu pane in mprocs
-```
-
-Every local stack registers tiny test models that train in seconds (try-it-out only). The image also runs `grad-dev-inference`, a pane you start in mprocs: a CPU OpenAI-compatible endpoint that serves the tiny test models, adapters trained on them and a deterministic test judge to the local stack's evals.
-
-**Compose**: `grad local up` writes the compose file it uses to `$XDG_DATA_HOME/gradiated/local/docker-compose.yml`; [`server/docker-compose.yml`](https://github.com/Gradiated/grad/blob/main/server/docker-compose.yml) builds the same stack from a checkout.
+For a container deployment, see the [Compose configuration](https://github.com/Gradiated/grad/blob/main/server/docker-compose.yml) and the [setup instructions](https://github.com/Gradiated/grad/blob/main/docs/SELF_HOSTING.md#container-deployments).
 
 **Kubernetes**: the Helm chart in [`server/helm/grad`](https://github.com/Gradiated/grad/tree/main/server/helm/grad) runs a GPU `train` pool (the `-gpu` image) and a CPU `import` pool (the plain image), with optional KEDA scale-to-zero.
 

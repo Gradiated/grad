@@ -20,7 +20,7 @@ from typing import Any
 from fixtures.live_server import LiveServer, http as _http
 from fixtures.tiny_models import QWEN_ID, ensure_tiny_models, torch_available
 
-from grad_trainer.worker import TrainerWorker
+from grad_trainer.worker import ProtocolClient, TrainerWorker
 
 CHATS = [
     [
@@ -51,6 +51,7 @@ class TrainerLiveTest(unittest.TestCase):
     def worker(self, name: str) -> TrainerWorker:
         worker = TrainerWorker(
             server_url=self.base,
+            api_key=self.server.trainer_key,
             worker_id=name,
             workdir=self.server.dir / name,
             kinds=["trainer"],
@@ -67,6 +68,12 @@ class TrainerLiveTest(unittest.TestCase):
         thread.start()
         self.workers.append(thread)
         return worker
+
+    def close(self, trainer: str) -> None:
+        call(self.base, f"/v1/trainers/{trainer}/close", {"abort": True})
+        self.status(trainer, "closed")
+        self.workers[-1].join(timeout=10)
+        self.assertFalse(self.workers[-1].is_alive(), "worker did not exit after closing the trainer")
 
     def op(self, trainer: str, kind: str, body: dict[str, Any]) -> dict[str, Any]:
         self.seq += 1
@@ -200,7 +207,7 @@ class TrainerLiveTest(unittest.TestCase):
         self.worker("w3")
         again = self.wait(resumed["id"], self.op(resumed["id"], "forward", {"data": [probe]}))
         self.assertEqual(again["status"], "done", again)
-        call(self.base, f"/v1/trainers/{resumed['id']}/close", {"abort": True})
+        self.close(resumed["id"])
 
     def test_a_drain_mid_op_requeues_it_and_loses_nothing(self) -> None:
         status, trainer = call(self.base, "/v1/trainers", {"model": QWEN_ID, "max_cost_usd": 1, "adapter": {"rank": 4, "alpha": 8}})
@@ -229,7 +236,7 @@ class TrainerLiveTest(unittest.TestCase):
         self.assertEqual([len(r["samples"]) for r in samples], [32] * 8)
         _, t = call(self.base, f"/v1/trainers/{tid}")
         self.assertEqual(t["usage"]["tokens"], done["usage"]["tokens"])  # billed once
-        call(self.base, f"/v1/trainers/{tid}/close", {"abort": True})
+        self.close(tid)
 
     def test_killing_the_worker_mid_op_fails_the_trainer_loudly(self) -> None:
         import os
@@ -243,11 +250,18 @@ class TrainerLiveTest(unittest.TestCase):
             {"model": QWEN_ID, "max_cost_usd": 1, "adapter": {"rank": 4, "alpha": 8}, "autosave_every": 1},
         )
         tid = trainer["id"]
-        script = (
-            "import sys; from grad_trainer.worker import TrainerWorker; "
-            f"TrainerWorker(server_url={self.base!r}, worker_id='k1', workdir=sys.argv[1], kinds=['trainer'], gpu=None, lease_seconds=30).run_once()"
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "grad_trainer.worker"],
+            env={
+                **os.environ,
+                **self.server.worker_env,
+                "GRAD_WORKER_ID": "k1",
+                "GRAD_WORKDIR": str(self.server.dir / "k1"),
+                "GRAD_WORKER_KINDS": "trainer",
+                "GRAD_WORKER_GPU": "none",
+                "GRAD_LEASE_SECONDS": "30",
+            },
         )
-        proc = subprocess.Popen([sys.executable, "-c", script, str(self.server.dir / "k1")], env=dict(os.environ))
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
         data = [{"messages": chat} for chat in CHATS]
         self.wait(tid, self.op(tid, "forward_backward", {"data": data, "loss": {"type": "cross_entropy"}}))
@@ -266,15 +280,8 @@ class TrainerLiveTest(unittest.TestCase):
             time.sleep(0.1)
         os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=30)
-        # The lease runs out (30 s + a third); a claim poll reaps it.
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline:
-            call(self.base, "/v1/trainer-jobs/claim", {"worker_id": "poll", "kinds": ["import"]})
-            _, t = call(self.base, f"/v1/trainers/{tid}")
-            if t["status"] == "failed":
-                break
-            time.sleep(2)
-        self.assertEqual(t["status"], "failed", t)
+        # Expiry must fail the trainer even if no replacement worker polls.
+        t = self.status(tid, "failed", timeout=120)
         self.assertIn(t["last_checkpoint"], t["error"])
         _, ops = call(self.base, f"/v1/trainers/{tid}/ops")
         by_seq = {o["seq"]: o for o in ops["data"]}
@@ -283,8 +290,10 @@ class TrainerLiveTest(unittest.TestCase):
             self.assertEqual(by_seq[s]["error"]["code"], "trainer_lost", by_seq[s])
         self.assertEqual(by_seq[5]["error"]["checkpoint_id"], t["last_checkpoint"])
         self.assertEqual(by_seq[5]["error"]["step"], 1)
+        self.assertEqual(by_seq[5]["error"]["last_applied_seq"], 2)
         # Nothing replays: no attempt 2 of a lost trainer.
-        _, claim = call(self.base, "/v1/trainer-jobs/claim", {"worker_id": "poll", "kinds": ["trainer"]})
+        poll = ProtocolClient(self.base, self.server.trainer_key)
+        claim = poll.post_json("/v1/trainer-jobs/claim", {"worker_id": "poll", "kinds": ["trainer"]})
         self.assertIsNone(claim["job"])
 
     def test_snapshots_sample_lane_drain_and_utilization(self) -> None:
@@ -383,4 +392,4 @@ class TrainerLiveTest(unittest.TestCase):
         self.assertGreaterEqual(util["train_s"], 0.0)
         self.assertGreater(util["sample_s"], 0.0)
         self.assertGreater(util["ready_s"], 0.0)
-        call(self.base, f"/v1/trainers/{tid}/close", {"abort": True})
+        self.close(tid)

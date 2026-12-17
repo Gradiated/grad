@@ -674,9 +674,12 @@ class Datasets(_Resource):
         train_on: str | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
         limit: int | None = None,
     ) -> RenderPreview:
         """Preview chat-template rendering and which tokens are trained (``print()`` it)."""
+        from .recipes import _reasoning_effort
+
         body: dict[str, Any] = {}
         if model is not None:
             body["model"] = model_ref(model)
@@ -686,6 +689,8 @@ class Datasets(_Resource):
             body["thinking"] = _thinking(thinking)
         if preserve_thinking is not None:
             body["preserve_thinking"] = preserve_thinking
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = _reasoning_effort(reasoning_effort)
         if limit is not None:
             body["limit"] = limit
         return RenderPreview.from_api(self._wire.render_dataset(h.dataset_name(dataset), body), self._client)
@@ -1670,6 +1675,7 @@ class Evals(_Resource):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> Eval:
         """Queue an eval; chain ``.wait()`` (which also runs local ``Scorer`` functions).
 
@@ -1699,12 +1705,13 @@ class Evals(_Resource):
                 self._client, env=env, models=models, dataset=dataset, tasks=tasks, name=name, baseline=baseline, baseline_eval=baseline_eval,
                 gate=gate, samples=samples, temperature=temperature, max_tokens=max_tokens, max_turns=max_turns, limit=limit,
                 dataset_version=dataset_version, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed,
-                thinking=thinking, preserve_thinking=preserve_thinking, idempotency_key=idempotency_key,
+                thinking=thinking, preserve_thinking=preserve_thinking, reasoning_effort=reasoning_effort,
+                idempotency_key=idempotency_key,
             )
         if tasks is not None:
             raise ValueError("tasks= is for agent evals (env=); a single-turn eval runs on dataset=.")
-        if thinking is not None or preserve_thinking is not None:
-            raise ValueError("thinking= and preserve_thinking= are for agent evals (env=).")
+        if thinking is not None or preserve_thinking is not None or reasoning_effort is not None:
+            raise ValueError("thinking=, preserve_thinking= and reasoning_effort= are for agent evals (env=).")
         body, local = h.eval_body(**_eval_kwargs(locals()))
         if gate is not None:
             if baseline is None and baseline_eval is None:
@@ -1740,6 +1747,7 @@ class Evals(_Resource):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> Eval:
         """Resume an agent eval by id; ``.wait()`` runs only the cells it has no output for."""
         from ._env_evals import resume_env_eval
@@ -1756,6 +1764,7 @@ class Evals(_Resource):
             seed=seed,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
         )
 
     def list(

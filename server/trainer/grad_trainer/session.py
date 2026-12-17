@@ -35,6 +35,7 @@ from .engine import STATE_DIR, AdamW, LoraEngine, OpAborted, SnapshotReleased
 from .errors import RecipeConfigError, RecipeDataError
 from .losses import Datum, from_wire
 from .multimodal import (
+    MAX_MEDIA_BYTES_PER_OP,
     MediaCache,
     MediaItem,
     MediaResolver,
@@ -146,10 +147,7 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
         raise exc
     oom = is_out_of_memory(exc)
     release_gpu_memory()
-    if getattr(device, "type", None) == "cuda":
-        import torch
-
-        torch.cuda.synchronize(device)  # raises on a broken context: the trainer fails
+    _sync(device)  # raises on a broken context: the trainer fails
     if not oom:
         from .worker import _log_traceback
 
@@ -159,10 +157,10 @@ def failed_op(op_type: str, exc: Exception, device: Any) -> dict[str, Any]:
 
 
 def _sync(device: Any) -> None:
-    if getattr(device, "type", None) == "cuda":
+    if getattr(device, "type", None) in ("cuda", "xpu", "mps"):
         import torch
 
-        torch.cuda.synchronize(device)
+        torch.accelerator.synchronize(device)
 
 
 def _elapsed_ms(started: float, device: Any) -> int:
@@ -215,6 +213,7 @@ class TokenizerRenderer:
         train_on: str = "last",
         thinking: str = "auto",
         preserve_thinking: bool = False,
+        reasoning_effort: str | None = None,
         record_id: str = "datum",
         media_resolver: MediaResolver | None = None,
     ) -> tuple[Datum, bool]:
@@ -225,6 +224,7 @@ class TokenizerRenderer:
             train_on=train_on,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
             template_revision=self.template_revision,
             media_resolver=media_resolver,
         )
@@ -248,6 +248,7 @@ class TokenizerRenderer:
                     tools=d.get("tools"),
                     train_on=d.get("train_on", "last"),
                     thinking=d.get("thinking", "auto"),
+                    reasoning_effort=d.get("reasoning_effort"),
                     record_id=f"data[{i}]",
                     media_resolver=media_resolver,
                 )
@@ -288,6 +289,7 @@ class TokenizerRenderer:
                     tools=c.get("tools"),
                     thinking=c.get("thinking", "auto"),
                     preserve_thinking=bool(c.get("preserve_thinking", False)),
+                    reasoning_effort=c.get("reasoning_effort"),
                     processor=self.processor,
                     media_resolver=media_resolver,
                 )
@@ -295,6 +297,7 @@ class TokenizerRenderer:
             [{**m, "train": False} if isinstance(m, dict) else m for m in p["messages"]],
             tools=p.get("tools"),
             thinking=p.get("thinking", "auto"),
+            reasoning_effort=p.get("reasoning_effort"),
             add_generation_prompt=True,
             enable_thinking=p.get("thinking", "auto") != "off",
             template_revision=self.template_revision,
@@ -318,6 +321,7 @@ class TokenizerRenderer:
                 tools=d.get("tools"),
                 train_on=d.get("train_on", "last"),
                 thinking=d.get("thinking", "auto"),
+                reasoning_effort=d.get("reasoning_effort"),
                 record_id=f"data[{i}]",
                 media_resolver=media_resolver,
             )
@@ -350,11 +354,11 @@ class TokenizerRenderer:
         return None
 
 
-def _effective_sample_max_len(engine: LoraEngine) -> int:
+def _effective_sample_max_len(engine: LoraEngine, required_tokens: int = 0, preferred_tokens: int = 0) -> int:
     """Maximum total tokens (prompt + max_tokens) accepted for sampling on ``engine``."""
     fn = getattr(engine, "sample_max_len", None)
     if callable(fn):
-        return int(fn())
+        return int(fn(required_tokens, preferred_tokens))
     sampler = getattr(engine, "_sampler", None)
     if sampler is not None and bool(getattr(sampler, "strict", False)):
         ensure = getattr(sampler, "ensure_ready", None)
@@ -364,6 +368,50 @@ def _effective_sample_max_len(engine: LoraEngine) -> int:
         if isinstance(vllm_max, int) and vllm_max > 0:
             return min(int(engine.max_len), vllm_max)
     return int(engine.max_len)
+
+
+@dataclass(eq=False)
+class _QueuedSample:
+    op: dict[str, Any]
+    request: dict[str, Any]
+    prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]]
+    key: tuple[Any, ...]
+    minimum: int
+
+
+def _next_sample_batch(pending: list[_QueuedSample], limit: int, trainer_limit: int) -> list[_QueuedSample]:
+    """Select compatible ops against the live cache, preserving order among runnable ops."""
+    first = next((op for op in pending if op.minimum <= limit), None)
+    if first is None:
+        # Only requests needing more space remain. Let the smallest one
+        # try growth, then reconsider every remaining op at the new size.
+        return [min(pending, key=lambda op: op.minimum)]
+    batch: list[_QueuedSample] = []
+    remaining = MAX_MEDIA_BYTES_PER_OP
+    for op in pending:
+        if op.key != first.key or op.minimum > limit:
+            continue
+        # A full continuation requesting prompt logprobs needs a separate
+        # PyTorch scoring pass. Keep a loader failure local to that op.
+        if op.request.get("prompt_logprobs") and any(
+            "continue" in wire and limit <= len(tokens) <= trainer_limit
+            for wire, (tokens, _, _) in zip(op.request["prompts"], op.prompts)
+        ):
+            if op is first:
+                return [op]
+            continue
+        # Individual requests were checked at claim time. The merged call
+        # also has to fit the decoded media budget.
+        size = sum(len(item.raw_bytes) for _, _, media in op.prompts for item in media)
+        if op is first or size <= remaining:
+            batch.append(op)
+            remaining -= size
+    return batch
+
+
+def _dispatch_limit(sampler: Any, cap: int) -> int:
+    measured = getattr(sampler, "max_model_len", None)
+    return min(cap, measured) if isinstance(measured, int) and measured > 0 else cap
 
 
 class Session:
@@ -434,10 +482,14 @@ class Session:
         )
 
     def validate_sample_prompts(
-        self, request: dict[str, Any], prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]]
-    ) -> None:
-        """Validate one sample request's rendered prompts and generation parameters before batching,
-        so a single bad prompt/op never poisons healthy sibling ops in a sample batch."""
+        self, request: dict[str, Any], prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]],
+        *, check_capacity: bool = True, allow_chat_growth: bool = True,
+    ) -> int:
+        """Validate one op and return the context needed to start generation.
+
+        At claim time check the trainer limit only. Worker placement and cache
+        profiling belong to dispatch, after earlier scoring ops have run.
+        """
         e = self.engine
         wire = request["prompts"]
         if len(prompts) != len(wire):
@@ -458,9 +510,28 @@ class Session:
         )
         check_op_media_bytes((media for _, _, media in prompts), where="sample")
         e.check_tokens([tokens for tokens, _, _ in prompts], "prompts", check_max_len=False)
-        if all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts)):
-            return
-        sample_limit = _effective_sample_max_len(e)
+        # A continuation with no space may finish with context_full. Don't
+        # restart a working sampler for it while validating other requests.
+        if all("continue" in p for p in wire):
+            first = min((len(tokens) + 1 for tokens, _, _ in prompts), default=0)
+            return first if asked and first <= e.max_len else 0
+        # Zero-token prompt scoring runs solely in PyTorch.
+        sample_limit = e.max_len
+        required = preferred = 0
+        if asked > 0:
+            for p, (tokens, _, _) in zip(wire, prompts):
+                if "continue" in p:
+                    continue
+                if "messages" in p:
+                    required = max(required, len(tokens) + 1)
+                    preferred = max(preferred, min(len(tokens) + asked, e.max_len))
+                else:
+                    required = max(required, len(tokens) + asked)
+            if check_capacity and required <= e.max_len:
+                # Honor a single chat request's longest prompt. An optional
+                # resize must not invalidate other ops or raw token budgets.
+                allow_growth = allow_chat_growth and all("messages" in p for p in wire)
+                sample_limit = _effective_sample_max_len(e, required, preferred if allow_growth else 0)
         limit_desc = (
             f"the active sampler's context limit is {sample_limit} (trainer max_seq_len is {e.max_len})"
             if sample_limit < e.max_len
@@ -480,6 +551,8 @@ class Session:
                     f"prompts[{i}] has {len(tokens)} tokens; with max_tokens {asked} that is over {limit_desc}."
                 )
 
+        return required
+
     def _sample(
         self,
         request: dict[str, Any],
@@ -488,6 +561,7 @@ class Session:
         weights: str,
         seed: int | None,
         seeds: list[int | None] | None = None,
+        allow_chat_growth: bool = True,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
         media_resolver: MediaResolver | None = None,
         on_chunk: StreamCallback = None,
@@ -501,7 +575,7 @@ class Session:
             if pre_prompts is None
             else pre_prompts
         )
-        self.validate_sample_prompts(request, prompts)
+        minimum = self.validate_sample_prompts(request, prompts, allow_chat_growth=allow_chat_growth)
         n = int(request.get("num_samples", 1))
         asked = int(request["max_tokens"])
         temperature = float(request.get("temperature", 1.0))
@@ -512,8 +586,15 @@ class Session:
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
         stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
-        all_full_continue = all("continue" in p and len(tokens) >= e.max_len for p, (tokens, _, _) in zip(wire, prompts))
-        sample_limit = e.max_len if all_full_continue else _effective_sample_max_len(e)
+        # Only grow for continuations at dispatch, when no prompt can
+        # already generate. A mixed request uses the mandatory prompts' limit.
+        sample_limit = e.max_len
+        if asked > 0:
+            if all("continue" in p for p in wire):
+                if minimum:
+                    sample_limit = _effective_sample_max_len(e, minimum)
+            else:
+                sample_limit = _effective_sample_max_len(e)
         budgets = [
             min(asked, sample_limit - len(tokens)) if ("continue" in p or "messages" in p) else asked
             for p, (tokens, _, _) in zip(wire, prompts)
@@ -636,6 +717,7 @@ class Session:
         abort: Callable[[], bool] | None = None,
         pre_prompts: list[tuple[list[int], bool, tuple[MediaItem, ...]]] | None = None,
         on_chunk: StreamCallback = None,
+        allow_chat_growth: bool = True,
     ) -> list[Outcome]:
         """One ``generate`` for sample-lane ops of snapshot ``snapshot_seq`` (or hot-swapped
         ``weights`` on a ``mode="sample"`` trainer) that share a generation config (streaming ops
@@ -665,6 +747,9 @@ class Session:
                 sampled_tokens=sampled_tokens,
             )
 
+        # Splitting a seeded batch for HF must not turn a single operation
+        # into the owner of the cache while its siblings are still waiting.
+        allow_chat_growth = allow_chat_growth and len(requests) == 1
         any_seeded = any(r.get("seed") is not None for r in requests)
         uses_shared_rng = getattr(self.engine, "_uses_shared_rng", lambda: False)()
         if len(requests) > 1 and any_seeded and uses_shared_rng:
@@ -685,6 +770,7 @@ class Session:
                         abort=abort,
                         weights=resolved_weights,
                         seed=int(r["seed"]),
+                        allow_chat_growth=allow_chat_growth,
                         pre_prompts=slices[idx],
                         on_chunk=None,
                     )
@@ -702,6 +788,7 @@ class Session:
                     abort=abort,
                     weights=resolved_weights,
                     seed=secrets.randbelow(2**31),
+                    allow_chat_growth=allow_chat_growth,
                     pre_prompts=unseeded_pre,
                     on_chunk=None,
                 )
@@ -724,6 +811,7 @@ class Session:
             weights=resolved_weights,
             seed=None,
             seeds=per_prompt_seeds,
+            allow_chat_growth=allow_chat_growth,
             pre_prompts=pre_prompts,
             on_chunk=on_chunk if len(requests) == 1 else None,
         )
@@ -1026,8 +1114,6 @@ def _fetch_url_bytes(client: Any, url: str, max_bytes: int) -> bytes:
 
 def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[str, Any]:
     """Runs a claimed trainer job until it closes, parks or fails; returns the worker's outcome."""
-    import torch
-
     from .backends import torch_common as tc
     from .bundles import bundle_directory
     spec = job["trainer"]
@@ -1269,16 +1355,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
 
         # Download, render, and validate each op's prompts individually so one bad continue,
         # oversized chat, or out-of-vocab prompt fails only that op without poisoning siblings.
-        grouped: dict[
-            Any,
-            tuple[
-                int,
-                str,
-                list[dict[str, Any]],
-                list[dict[str, Any]],
-                list[tuple[list[int], bool, tuple[MediaItem, ...]]],
-            ],
-        ] = {}
+        pending: list[_QueuedSample] = []
         for idx, sop in enumerate(sample_ops):
             op_id = str(sop["id"])
             try:
@@ -1286,7 +1363,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 _prepare_hotswap(sop)
                 resolver = _resolver_for(sop)
                 rendered_prompts = [session.prompt(p, media_resolver=resolver) for p in req["prompts"]]
-                session.validate_sample_prompts(req, rendered_prompts)
+                minimum = session.validate_sample_prompts(req, rendered_prompts, check_capacity=False)
                 snap_seq = int(sop.get("snapshot_seq") or 0)
                 weights = f"snapshot:{snap_seq}" if snap_seq > 0 else str(req.get("weights") or "current")
                 sampler = getattr(engine, "_sampler", None)
@@ -1302,7 +1379,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     for p, (tokens, _, _) in zip(req["prompts"], rendered_prompts)
                 )
                 isolate = bool(req.get("stream", False)) or needs_hf_overflow
-                gkey: Any = (snap_seq, weights, _generation_key(req), idx if isolate else None)
+                key = (snap_seq, weights, _generation_key(req), idx if isolate else None, minimum == 0)
+                pending.append(_QueuedSample(sop, req, rendered_prompts, key, minimum))
             except Exception as exc:
                 submit_result(
                     post_sample,
@@ -1310,27 +1388,49 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
                 )
                 continue
-            if gkey not in grouped:
-                grouped[gkey] = (snap_seq, weights, [], [], [])
-            _, _, g_ops, g_reqs, g_prompts = grouped[gkey]
-            g_ops.append(sop)
-            g_reqs.append(req)
-            g_prompts.extend(rendered_prompts)
 
-        groups_list = list(grouped.values())
-        for g_pos, (snap_seq, weights, valid_ops, valid_reqs, valid_prompts) in enumerate(groups_list):
+        while pending:
             _sync(device)
             started = time.monotonic()
             chunk_sender: _ChunkSender | None = None
-            if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
-                chunk_sender = _ChunkSender(chunk_pool, _post_chunks, str(valid_ops[0]["id"]))
+            batch = pending[:1]
             try:
+                sampler = getattr(engine, "_sampler", None)
+                strict = getattr(sampler, "strict", False)
+                cap = getattr(sampler, "context_cap", engine.max_len) if strict else engine.max_len
+                limit = _dispatch_limit(sampler, cap) if strict else cap
+                # A switch to solo vLLM releases PyTorch. Finish queued
+                # prompt scoring while its weights are still resident.
+                scores = []
+                if sample_only and strict and engine.model is not None:
+                    scores = [op for op in pending if op.minimum == 0 and op.request.get("prompt_logprobs")]
+                batch = _next_sample_batch(scores or pending, limit, engine.max_len)
+                need = batch[0].minimum
+                if strict and need and (need > limit or not getattr(sampler, "worker_ready", True)):
+                    # Profile once at dispatch. A cold start may shrink the
+                    # cache, or growth may make more queued ops runnable.
+                    if need > limit:
+                        limit = _effective_sample_max_len(engine, need)
+                    else:
+                        sampler.ensure_ready()
+                        limit = _dispatch_limit(sampler, cap)
+                    batch = _next_sample_batch(pending, limit, engine.max_len)
+                valid_ops = [item.op for item in batch]
+                valid_reqs = [item.request for item in batch]
+                valid_prompts = [prompt for item in batch for prompt in item.prompts]
+                snap_seq, weights = batch[0].key[:2]
+                if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
+                    chunk_sender = _ChunkSender(chunk_pool, _post_chunks, str(valid_ops[0]["id"]))
+                in_batch = set(batch)
                 outcomes = session.sample_batch(
                     snap_seq,
                     valid_reqs,
                     weights=weights,
                     abort=state.stop.is_set,
                     pre_prompts=valid_prompts,
+                    # Protect other runnable generations, even with different
+                    # settings. Scoring and full continuations need no vLLM cache.
+                    allow_chat_growth=not any(op not in in_batch and 0 < op.minimum <= limit for op in pending),
                     on_chunk=chunk_sender.send if chunk_sender is not None else None,
                 )
                 batch_ms = _elapsed_ms(started, device)
@@ -1339,9 +1439,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     chunk_sender.flush()
                 fetcher.close()
                 settle()
-                for _, _, rem_ops, _, _ in groups_list[g_pos:]:
-                    for sop in rem_ops:
-                        post_sample(str(sop["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
+                for item in pending:
+                    post_sample(str(item.op["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
                 fetcher = _Fetcher(take, state.stop)
                 return True
             except Exception as exc:
@@ -1349,6 +1448,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     chunk_sender.flush()
                 batch_ms = _elapsed_ms(started, device)
                 err = failed_op("sample", exc, device)
+                valid_ops = [item.op for item in batch]
                 k = len(valid_ops)
                 for i, sop in enumerate(valid_ops):
                     share = batch_ms // k + (1 if i < batch_ms % k else 0)
@@ -1375,6 +1475,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                             "compute_ms": share,
                         },
                     )
+            completed = set(batch)
+            pending = [item for item in pending if item not in completed]
         worker._phase(state, "waiting")
         idle_since = time.monotonic()
         return False
@@ -1507,5 +1609,4 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         adapter_cache.close()
         engine.close()
         del ref
-        if device.type == "cuda":
-            torch.cuda.synchronize()
+        _sync(device)

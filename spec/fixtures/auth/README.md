@@ -1,6 +1,6 @@
 # Auth test vectors
 
-Every Gradiated auth library passes these. The libraries are `@gradiated/auth` (auth/typescript), `gradiated-auth` (auth/rust), and the Python and Go SDK clients for anything they parse. The services that import them are the product API, MCP, gateway, proxy and grad-server.
+Every Gradiated auth library passes these. The libraries are `gradiated-auth` (auth/rust), and the Python and Go SDK clients for anything they parse. The services that import them are the product API, MCP, gateway, proxy and grad-server.
 
 They implement the token standard in [`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) (Gradiated/gradiated), §3 and §4.
 

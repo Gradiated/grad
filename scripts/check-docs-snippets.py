@@ -5,9 +5,9 @@
     python3 scripts/check-docs-snippets.py --docs DOCS --cloud      # torch-worker blocks (uploads, adapters)
     python3 scripts/check-docs-snippets.py --docs DOCS --list       # show blocks, run nothing
     python3 scripts/check-docs-snippets.py --docs DOCS --offline    # skip the Hugging Face blocks
-    python3 scripts/check-docs-snippets.py --docs DOCS --local --only evaluations  # on `grad local up` with its grad-dev-inference pane
+    python3 scripts/check-docs-snippets.py --docs DOCS --local --only evaluations  # on `grad local up` with a configured dev inference endpoint
 
-It starts tests/harness/stack.ts (reference worker; with --cloud the fake Cloud API and
+It starts grad-test-stack (reference worker; with --cloud the fake Cloud API and
 the torch worker, since reference artifacts aren't real adapters), extracts every ```python
 and ```bash block from the v0 pages, and runs each one in a scratch directory with
 GRADIATED_BASE_URL/GRADIATED_API_KEY pointing at the stack. Placeholders are filled from
@@ -17,9 +17,9 @@ imports run online (with a small `limit` injected) unless --offline. Blocks that
 downloaded artifact with torch run in --cloud mode under GRAD_TRAINER_PYTHON. Stdlib + the
 Python SDK only (PYTHONPATH=sdks/python is set for the blocks; the SDK needs httpx).
 
---local runs every block (with and without --cloud) against a running `grad local up` (with its grad-dev-inference pane)
+--local runs every block (with and without --cloud) against a running `grad local up` (with a configured dev inference endpoint)
 stack instead (the 'local' profile, or --base-url/--api-key): its CPU torch trainer trains the
-seeds, and its grad-dev-inference answers the evals, so every catalog model becomes a dev model
+seeds, and the configured dev inference endpoint answers the evals, so every catalog model becomes a dev model
 (the 8B-and-smaller Qwens test/tiny-qwen3, the larger ones test/tiny-qwen3-teacher) and every
 judge test/tiny-judge. Blocks that need the harness's fixtures (the fake Cloud API, the fake
 Langfuse, its tiny LoRA for uploads) are skipped.
@@ -62,7 +62,8 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-API_DIR = REPO / "server" / "api"
+TARGET = REPO / os.environ.get("CARGO_TARGET_DIR", "target")
+STACK = REPO / os.environ.get("GRAD_TEST_STACK", TARGET / "debug" / "grad-test-stack")
 sys.path.insert(0, str(REPO / "sdks" / "python"))
 
 # Pages describing Wave 2 features: not run.
@@ -91,7 +92,7 @@ SKIP = [
     ("", "from sentence_transformers import", "needs sentence-transformers"),
     ("", "vllm serve", "needs a GPU and vLLM"),
     ("", "sglang.launch_server", "needs a GPU and SGLang"),
-    ("", "grad local up", "starts Docker Compose (the harness is already a local stack)"),
+    ("", "grad local up", "starts a native server (the harness is already a local stack)"),
     ("self-hosting.mdx", "pg_dump", "backs up a real database and bucket"),
     ("", "helm upgrade", "needs a Kubernetes cluster"),
     ("", "kubectl ", "needs a Kubernetes cluster"),
@@ -282,13 +283,13 @@ def blocks(docs: Path) -> list[dict]:
 
 
 class Stack:
-    """tests/harness/stack.ts, stopped by closing its stdin."""
+    """grad-test-stack, stopped by closing its stdin."""
 
     def __init__(self, cloud: bool, worker: str, log: Path, online: bool = True) -> None:
-        args = [str(API_DIR / "node_modules" / ".bin" / "tsx"), "../../tests/harness/stack.ts", "--worker", worker]
+        args = [str(STACK), "--worker", worker]
         args += (["--cloud"] if cloud else []) + (["--online"] if online else [])
         self.log = open(log, "wb")
-        self.proc = subprocess.Popen(args, cwd=API_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
+        self.proc = subprocess.Popen(args, cwd=REPO, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log)
         buf, deadline = b"", time.monotonic() + 300
         while b"\n" not in buf:
             if self.proc.poll() is not None or time.monotonic() > deadline:
@@ -973,7 +974,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--docs", required=True, type=Path, help="product/website/src/docs/training in the docs repo (with --compile, also one .md file)")
     ap.add_argument("--cloud", action="store_true", help="run the blocks that need the torch worker (fake Cloud API)")
-    ap.add_argument("--local", action="store_true", help="run every block on `grad local up` with its grad-dev-inference pane (the 'local' profile)")
+    ap.add_argument("--local", action="store_true", help="run every block on `grad local up` with a configured dev inference endpoint (the 'local' profile)")
     ap.add_argument("--base-url", help="use a running stack instead of starting one (with --api-key)")
     ap.add_argument("--api-key", default="")
     ap.add_argument("--grad-bin", default=shutil.which("grad") or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "debug" / "grad"))

@@ -116,6 +116,14 @@ class OpenAIPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no tokens"):
             grad.with_advantages([[groups[0][0], groups[0][1]]], skip_zero_var=None)
 
+    def test_reasoning_effort_is_opt_in(self) -> None:
+        for enabled, override, expected in [(False, None, None), (True, None, "low"), (True, "high", "high")]:
+            transport, seen = endpoint([completion({"role": "assistant", "content": "ok"})])
+            extra = {"reasoning_effort": override} if override else {}
+            with policies.OpenAI("m", base_url="http://x/v1", forward_reasoning_effort=enabled, extra_body=extra, transport=transport) as p:
+                p.turn(TurnRequest(messages=[], reasoning_effort="low"))
+            self.assertEqual(json.loads(seen[0].content).get("reasoning_effort"), expected)
+
     def test_extra_body_merged_without_overwriting_core_fields(self) -> None:
         transport, seen = endpoint([completion({"role": "assistant", "content": "ok"})])
         p = policies.OpenAI(

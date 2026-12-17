@@ -82,7 +82,7 @@ describe.skipIf(skipReference !== undefined)("live: cloud auth with the referenc
 
     // Evals go through the gateway's eval lane and are billed there (the
     // reference worker's bundles are not servable, so the base model here;
-    // artifacts as eval-only Versions are covered in server/api/test/cloud-evals.test.ts).
+    // artifacts as eval-only Versions are covered in the server integration suite).
     const ev = await grad.evals
       .create({ name: "cloud-flow-eval", models: ["test/tiny-qwen3"], dataset, rubric: new Rubric([new Scorer("nonempty", { fn: validators.nonEmpty() })]), limit: 2 })
       .wait({ timeoutMs: 120_000 });

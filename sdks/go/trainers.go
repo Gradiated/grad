@@ -123,6 +123,8 @@ type Datum struct {
 	TrainOn string
 	// Thinking is "auto" (the default), "on" or "off".
 	Thinking string
+	// ReasoningEffort is "low", "medium" or "xhigh" (empty uses the template default).
+	ReasoningEffort string
 }
 
 // DatumFromSample is the datum that trains a sample exactly as it was generated:
@@ -148,12 +150,13 @@ func DatumFromSampleGroup(group SampleGroup, s Sample) Datum {
 // Prompt is what Sample continues: token ids (with optional Media), a chat (rendered with its
 // generation header) or the Continue of a multi-turn rollout.
 type Prompt struct {
-	Tokens   []int32
-	Media    []MediaItem
-	Messages []Message
-	Tools    []map[string]any
-	Thinking string
-	Continue *Continuation
+	Tokens          []int32
+	Media           []MediaItem
+	Messages        []Message
+	Tools           []map[string]any
+	Thinking        string
+	ReasoningEffort string
+	Continue        *Continuation
 }
 
 // Continuation is the next turn of a multi-turn rollout: the trajectory's Tokens so far (ending
@@ -166,6 +169,7 @@ type Continuation struct {
 	Tools            []map[string]any
 	Thinking         string
 	PreserveThinking bool
+	ReasoningEffort  string
 }
 
 func (d Datum) wire(i int) (generated.Datum, error) {
@@ -179,6 +183,9 @@ func (d Datum) wire(i int) (generated.Datum, error) {
 		}
 		if d.Thinking != "" {
 			w.Thinking = ptr(generated.DatumThinking(d.Thinking))
+		}
+		if d.ReasoningEffort != "" {
+			w.ReasoningEffort = ptr(generated.ReasoningEffort(d.ReasoningEffort))
 		}
 		return w, nil
 	}
@@ -930,11 +937,17 @@ func sampleRequest(prompts []Prompt, o SampleOptions) (*generated.SnapshotSample
 			if c.PreserveThinking {
 				w.PreserveThinking = ptr(true)
 			}
+			if c.ReasoningEffort != "" {
+				w.ReasoningEffort = ptr(generated.ReasoningEffort(c.ReasoningEffort))
+			}
 			req.Prompts = append(req.Prompts, generated.SamplePrompt{Continue: w})
 		case len(p.Messages) > 0:
 			w := generated.SamplePrompt{Messages: p.Messages, Tools: p.Tools}
 			if p.Thinking != "" {
 				w.Thinking = ptr(generated.SamplePromptThinking(p.Thinking))
+			}
+			if p.ReasoningEffort != "" {
+				w.ReasoningEffort = ptr(generated.ReasoningEffort(p.ReasoningEffort))
 			}
 			req.Prompts = append(req.Prompts, w)
 		case p.Tokens != nil:
@@ -1105,6 +1118,8 @@ type EndpointOptions struct {
 	Thinking string
 	// PreserveThinking enables preserving prior-turn thinking on multi-turn continuations.
 	PreserveThinking *bool
+	// ReasoningEffort sets the default reasoning effort ("low", "medium", or "xhigh").
+	ReasoningEffort string
 }
 
 // DecodedSessionSegment is one contiguous token segment captured on the trainer endpoint.
@@ -1221,6 +1236,10 @@ func (t *Trainer) Endpoint(ctx context.Context, opts ...EndpointOptions) (*Train
 		}
 		if o.PreserveThinking != nil {
 			req.PreserveThinking = o.PreserveThinking
+		}
+		if o.ReasoningEffort != "" {
+			v := generated.ReasoningEffort(o.ReasoningEffort)
+			req.ReasoningEffort = &v
 		}
 	}
 	resp, err := api.CreateTrainerEndpointToken(ctx, t.ID, req)
@@ -1430,6 +1449,9 @@ func (t *Trainer) Render(ctx context.Context, chats []Datum) *OpFuture[TrainerRe
 			}
 			if d.Thinking != "" {
 				item.Thinking = ptr(generated.TrainerRenderRequestDataItemThinking(d.Thinking))
+			}
+			if d.ReasoningEffort != "" {
+				item.ReasoningEffort = ptr(generated.ReasoningEffort(d.ReasoningEffort))
 			}
 			req.Data = append(req.Data, item)
 		}

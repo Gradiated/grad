@@ -1,0 +1,543 @@
+//! Local equivalent of a short-lived, checksum-bound PUT URL. A ticket grants
+//! write access only to the exact bytes requested by the authenticated caller.
+mod transfer;
+use axum::{
+    body::Body,
+    extract::{Path, State},
+    http::StatusCode,
+    Extension, Json,
+};
+use flate2::read::MultiGzDecoder;
+use http_body_util::BodyExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{io::Read, path::PathBuf};
+use tempfile::NamedTempFile;
+use tokio::io::AsyncWriteExt;
+
+use crate::{
+    error::{Problem, Result},
+    AppState, Principal,
+};
+
+const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_INFLATED: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone)]
+pub(super) struct Uploads {
+    directory: PathBuf,
+    signers: transfer::Signers,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Ticket {
+    key: String,
+    sha: String,
+    size: u64,
+}
+
+fn validate_hash(sha: &str) -> Result<()> {
+    if sha.len() != 64
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(Problem::invalid("Expected a lowercase SHA-256 digest."));
+    }
+    Ok(())
+}
+
+impl Uploads {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            directory: root.join("uploads"),
+            signers: Default::default(),
+        }
+    }
+
+    fn location(&self, workspace: &str, sha: &str) -> Result<PathBuf> {
+        validate_hash(sha)?;
+        Ok(self
+            .directory
+            .join(grad_store::workspace_key(workspace))
+            .join(sha))
+    }
+
+    pub async fn read(
+        &self,
+        workspace: &str,
+        sha: &str,
+        format: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let path = self.location(workspace, sha)?;
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|_| Problem::missing("upload", "upload_not_found", sha))?;
+        let format = format.unwrap_or("auto").to_owned();
+        let sha = sha.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if bytes.len() as u64 > MAX_BYTES || hex::encode(Sha256::digest(&bytes)) != sha {
+                return Err(Problem::invalid(
+                    "Staged content does not match the ticket.",
+                ));
+            }
+            decode(bytes, &format)
+        })
+        .await
+        .map_err(|_| Problem::internal())?
+    }
+}
+
+fn decode(mut bytes: Vec<u8>, format: &str) -> Result<Vec<Value>> {
+    if format == "parquet" || (format == "auto" && bytes.starts_with(b"PAR1")) {
+        return grad_store::parquet_rows(bytes)
+            .map_err(|_| Problem::invalid("Invalid Parquet input."));
+    }
+    if !matches!(format, "auto" | "json" | "jsonl" | "jsonl.gz") {
+        return Err(Problem::unsupported(
+            "Use a JSON array, JSONL or gzipped JSONL file.",
+        ));
+    }
+    if format == "jsonl.gz" || (format == "auto" && bytes.starts_with(&[0x1f, 0x8b])) {
+        let mut plain = Vec::new();
+        MultiGzDecoder::new(bytes.as_slice())
+            .take(MAX_INFLATED + 1)
+            .read_to_end(&mut plain)
+            .map_err(|_| Problem::invalid("Invalid gzip file."))?;
+        if plain.len() as u64 > MAX_INFLATED {
+            return Err(Problem::invalid("Uncompressed input exceeds 256 MiB."));
+        }
+        bytes = plain;
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Problem::invalid("Expected UTF-8 input."))?
+        .trim_start_matches('\u{feff}');
+    if format == "json" || (format == "auto" && text.trim_start().starts_with('[')) {
+        return serde_json::from_str(text)
+            .map_err(|_| Problem::invalid("Expected a JSON array of records."));
+    }
+    let mut records = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        records.push(
+            serde_json::from_str(line)
+                .map_err(|_| Problem::invalid(format!("Line {}: invalid JSON", i + 1)))?,
+        );
+        if records.len() > 200_000 {
+            return Err(Problem::invalid("Use at most 200,000 records per upload."));
+        }
+    }
+    Ok(records)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Upload {
+    purpose: String,
+    filename: String,
+    size_bytes: u64,
+    sha256: String,
+}
+
+pub(super) async fn ticket(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Json(body): Json<Upload>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let ws = user.require(match body.purpose.as_str() {
+        "dataset_import" => "datasets:write",
+        "artifact_import" => "artifacts:write",
+        "environment_bundle" if body.size_bytes <= 64 * 1024 * 1024 => "runs:write",
+        _ => return Err(Problem::invalid("Invalid upload purpose or size.")),
+    })?;
+    if !(1..=255).contains(&body.filename.chars().count())
+        || !(1..=5_368_709_120).contains(&body.size_bytes)
+    {
+        return Err(Problem::invalid(
+            "Expected a filename and a non-empty upload of at most 5 GiB.",
+        ));
+    }
+    let key = staging(ws, &body.sha256)?;
+    let ticket = issue(&state, &key, &body.sha256, body.size_bytes, true).await?;
+    Ok((StatusCode::CREATED, Json(ticket)))
+}
+
+pub(crate) fn staging(ws: &str, sha: &str) -> Result<String> {
+    validate_hash(sha)?;
+    Ok(format!("uploads/{}/{sha}", grad_store::workspace_key(ws)))
+}
+
+async fn issue(
+    state: &AppState,
+    key: &str,
+    sha256: &str,
+    size: u64,
+    for_client: bool,
+) -> Result<Value> {
+    validate_hash(sha256)?;
+    if let Some(upload) = state
+        .store
+        .objects()?
+        .signed_put(key, sha256, size, for_client)
+        .await?
+    {
+        return Ok(
+            json!({"method":"PUT","upload_id":sha256,"url":upload.url,"headers":upload.headers,
+                         "expires_at":crate::tickets::timestamp(upload.expires_at)?}),
+        );
+    }
+    let origin = if for_client {
+        ""
+    } else {
+        state.public_url.as_deref().unwrap_or_default()
+    };
+    let grant = Ticket {
+        key: key.to_owned(),
+        sha: sha256.to_owned(),
+        size,
+    };
+    let (token, until) = state
+        .uploads
+        .signers
+        .sign(&state.store, "PUT", &grant, 900)
+        .await?;
+    let expires_at = crate::tickets::timestamp(until)?;
+    Ok(
+        json!({"method":"PUT","upload_id":sha256,"url":format!("{origin}/uploads/{token}"),"headers":{},"expires_at":expires_at}),
+    )
+}
+
+pub(crate) async fn put_url(state: &AppState, key: &str, sha256: &str, size: u64) -> Result<Value> {
+    issue(state, key, sha256, size, false).await
+}
+
+pub(crate) async fn staged(state: &AppState, ws: &str, sha: &str, limit: u64) -> Result<Vec<u8>> {
+    let objects = state.store.objects()?;
+    let key = staging(ws, sha)?;
+    if objects.head(&key).await? > limit {
+        return Err(Problem::invalid("Staged upload too large."));
+    }
+    let bytes = objects.get(&key).await?;
+    if bytes.len() as u64 > limit || hex::encode(Sha256::digest(&bytes)) != sha {
+        return Err(Problem::invalid("Staged digest did not match."));
+    }
+    Ok(bytes)
+}
+
+pub(crate) async fn read_records(
+    state: &AppState,
+    ws: &str,
+    sha: &str,
+    format: Option<&str>,
+) -> Result<Vec<Value>> {
+    if !matches!(state.store.objects()?, grad_store::Objects::S3(_)) {
+        return state.uploads.read(ws, sha, format).await;
+    }
+    let bytes = staged(state, ws, sha, MAX_BYTES).await?;
+    let format = format.unwrap_or("auto").to_owned();
+    tokio::task::spawn_blocking(move || decode(bytes, &format))
+        .await
+        .map_err(|_| Problem::internal())?
+}
+
+pub(super) async fn receive(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    mut body: Body,
+) -> Result<StatusCode> {
+    if !matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
+        return Err(invalid());
+    }
+    let ticket: Ticket = state
+        .uploads
+        .signers
+        .open(&state.store, "PUT", &token)
+        .await?;
+    let directory = &state.uploads.directory;
+    tokio::fs::create_dir_all(directory)
+        .await
+        .map_err(|_| Problem::internal())?;
+    let (temp, temp_path) = NamedTempFile::new_in(directory)
+        .map_err(|_| Problem::internal())?
+        .into_parts();
+    let mut file = tokio::fs::File::from_std(temp);
+    let mut remaining = ticket.size;
+    let mut hash = Sha256::new();
+    while let Some(frame) = body.frame().await {
+        let Ok(chunk) = frame
+            .map_err(|_| Problem::invalid("Incomplete upload."))?
+            .into_data()
+        else {
+            continue;
+        };
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .ok_or_else(|| Problem::invalid("Upload exceeds the ticket's size."))?;
+        hash.update(&chunk);
+        file.write_all(&chunk)
+            .await
+            .map_err(|_| Problem::internal())?;
+    }
+    if remaining != 0 || hex::encode(hash.finalize()) != ticket.sha {
+        return Err(Problem::invalid(
+            "Upload does not match the ticket's size and digest.",
+        ));
+    }
+    file.flush().await.map_err(|_| Problem::internal())?;
+    drop(file);
+    if let Some(key) = ticket.key.strip_prefix("uploads/") {
+        let path = directory.join(key);
+        tokio::fs::create_dir_all(path.parent().ok_or_else(Problem::internal)?)
+            .await
+            .map_err(|_| Problem::internal())?;
+        temp_path.persist(path).map_err(|_| Problem::internal())?;
+    } else {
+        state
+            .store
+            .objects()?
+            .put_file_verified(&ticket.key, &temp_path, ticket.size, &ticket.sha)
+            .await?;
+    }
+    Ok(StatusCode::OK)
+}
+
+pub(crate) async fn receive_get(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Body> {
+    let objects = state.store.objects()?;
+    if !matches!(objects, grad_store::Objects::Local(_)) {
+        return Err(invalid());
+    }
+    let key: String = state
+        .uploads
+        .signers
+        .open(&state.store, "GET", &token)
+        .await?;
+    Ok(Body::from_stream(objects.stream(&key).await?))
+}
+pub(crate) async fn get_url(state: &AppState, key: &str) -> Result<String> {
+    if let Some(url) = state.store.objects()?.signed_get(key).await? {
+        return Ok(url);
+    }
+    local_read_url(state, key, 900).await
+}
+
+pub(crate) struct FoldLinks(Option<transfer::FoldSigner>);
+
+pub(crate) async fn prepare_fold_links(state: &AppState) -> Result<FoldLinks> {
+    let signer = if matches!(state.store.objects()?, grad_store::Objects::Local(_)) {
+        Some(state.uploads.signers.prepare_fold(&state.store).await?)
+    } else {
+        None
+    };
+    Ok(FoldLinks(signer))
+}
+
+impl FoldLinks {
+    pub(crate) async fn url(&self, state: &AppState, key: &str, seconds: u64) -> Result<String> {
+        if let Some(signer) = &self.0 {
+            let token = signer.token(key, seconds)?;
+            let origin = state.public_url.as_deref().unwrap_or_default();
+            return Ok(format!("{origin}/objects/{token}"));
+        }
+        state
+            .store
+            .objects()?
+            .signed_get_for(key, seconds)
+            .await?
+            .ok_or_else(Problem::internal)
+    }
+}
+
+async fn local_read_url(state: &AppState, key: &str, seconds: u64) -> Result<String> {
+    let (token, _) = state
+        .uploads
+        .signers
+        .sign(&state.store, "GET", &key, seconds)
+        .await?;
+    let origin = state.public_url.as_deref().unwrap_or_default();
+    Ok(format!("{origin}/objects/{token}"))
+}
+
+#[cfg(test)]
+pub(super) async fn test_read_link(store: &grad_store::Store, key: &str) -> String {
+    let signers = transfer::Signers::default();
+    signers.check_short_registration(store).await;
+    use base64::Engine;
+    let ttl = crate::datasets::FOLD_INPUT_SECONDS;
+    let (token, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&token)
+        .unwrap();
+    assert!(!raw.windows(key.len()).any(|part| part == key.as_bytes()));
+    assert!(signers.sign(store, "GET", &key, ttl + 1).await.is_err());
+    assert!(signers
+        .sign(store, "GET", &"x".repeat(8192), ttl)
+        .await
+        .is_err());
+    for i in 1..8192 {
+        signers
+            .sign(store, "GET", &format!("parts/{i}"), ttl)
+            .await
+            .unwrap();
+    }
+    let mut client = store.client().await.unwrap();
+    let count: i64 = client
+        .query_one("SELECT count(*) FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    assert!(signers.open::<String>(store, "PUT", &token).await.is_err());
+    assert!(signers
+        .open::<String>(store, "GET", &token[1..])
+        .await
+        .is_err());
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    // An ordinary request joining a rotation must use the replacement key.
+    // Allow the lookup but hold registration beyond the 100ms warm wait.
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN SHARE MODE")
+        .await
+        .unwrap();
+    let ordinary = async {
+        let issued = signers.sign(store, "GET", &key, ttl);
+        tokio::pin!(issued);
+        assert!(futures_util::poll!(&mut issued).is_pending());
+        signers.wait_for_revocation().await;
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            lock.rollback().await.unwrap();
+        };
+        let (result, ()) = tokio::join!(issued, release);
+        result
+    };
+    let (fold, issued) = tokio::join!(biased; signers.prepare_fold(store), ordinary);
+    fold.unwrap();
+    let (new_token, _) = issued.unwrap();
+    assert!(signers.open::<String>(store, "GET", &token).await.is_err());
+    assert_eq!(
+        signers
+            .open::<String>(store, "GET", &new_token)
+            .await
+            .unwrap(),
+        key
+    );
+    signers.check_grace_deadline(store).await;
+    signers.prepare_fold(store).await.unwrap();
+    // Fill all eight slots for over two seconds. Exercise both a cold
+    // check and a warm fold whose registration disappeared on failover.
+    for failover in [false, true] {
+        let lock = client.transaction().await.unwrap();
+        lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        if failover {
+            lock.execute("DELETE FROM grad_local_transfer_signers", &[])
+                .await
+                .unwrap();
+        }
+        // In the cold case the permit queue alone outlasts the store's
+        // three-second transaction watchdog.
+        let (requests, hold_ms) = if failover { (16, 2350) } else { (32, 3800) };
+        let queued =
+            futures_util::future::join_all((0..requests).map(|_| store.transfer_signer(&[1; 32])));
+        let release = async {
+            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+            lock.commit().await.unwrap();
+        };
+        let checks = async {
+            signers.check_queued_deadline(store).await;
+            if failover {
+                signers.prepare_fold(store).await.unwrap();
+            } else {
+                signers.check_ordinary_timeout(store).await;
+            }
+        };
+        let (_, (), ()) = tokio::join!(biased; queued, checks, release);
+    }
+    let (rotated, _) = signers.sign(store, "GET", &key, ttl).await.unwrap();
+    assert_eq!(
+        signers
+            .open::<String>(store, "GET", &rotated)
+            .await
+            .unwrap(),
+        key
+    );
+
+    // A stalled lookup must not make every queued fold wait for its own
+    // timeout or stop unrelated uploads from using the verified signer.
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    lock.execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    let burst = async {
+        let folds = futures_util::future::join_all((0..8).map(|_| signers.prepare_fold(store)));
+        let upload = signers.sign(store, "PUT", &key, 900);
+        let (results, issued) = tokio::join!(biased; folds, upload);
+        assert!(results.iter().all(Result::is_err));
+        issued.unwrap();
+        signers.sign(store, "GET", &key, ttl).await.unwrap().0
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(4), burst).await;
+    let during = result.expect("overlapping folds must share the failed lookup");
+    lock.commit().await.unwrap();
+    // A separate fold must detect the deletion inside the ordinary retry window.
+    let prepared = signers.prepare_fold(store).await.unwrap();
+    let after = prepared.token(key, ttl).unwrap();
+    assert_eq!(
+        signers.open::<String>(store, "GET", &after).await.unwrap(),
+        key
+    );
+    assert!(signers.open::<String>(store, "GET", &during).await.is_err());
+    let lock = client.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_local_transfer_signers IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    // A cold signer cannot use the grace period. A failed lookup must
+    // leave the very next caller free to recheck after recovery.
+    signers.simulate_idle().await;
+    let cold = futures_util::future::join_all((0..20).map(|_| signers.prepare_fold(store)));
+    let cold_result = tokio::time::timeout(std::time::Duration::from_secs(4), cold).await;
+    lock.rollback().await.unwrap();
+    let errors = cold_result.expect("cold requests must share one failed check");
+    assert!(errors.iter().all(Result::is_err));
+    signers.prepare_fold(store).await.unwrap();
+    assert_eq!(
+        signers.open::<String>(store, "GET", &after).await.unwrap(),
+        key
+    );
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    assert!(signers.open::<String>(store, "GET", &after).await.is_err());
+    // Observing a local revocation invalidates the cache immediately.
+    signers.sign(store, "GET", &key, 900).await.unwrap().0
+}
+
+pub(crate) async fn public_get_url(state: &AppState, key: &str) -> Result<String> {
+    if let Some(url) = state.store.objects()?.public_get(key, 3600).await? {
+        return Ok(url);
+    }
+    get_url(state, key).await
+}
+
+fn invalid() -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "invalid_ticket",
+        "Invalid transfer ticket",
+        "Request a new transfer ticket.",
+    )
+}
