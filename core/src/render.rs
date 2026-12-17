@@ -178,6 +178,8 @@ pub struct Renderer<'a> {
 pub struct Tokens {
     pub total: usize,
     pub trained: usize,
+    pub has_loss: bool,
+    pub media_cut: bool,
     pub(super) train_limit: Option<usize>,
     pub assistants: usize,
     pub reasoning: bool,
@@ -190,6 +192,7 @@ impl Tokens {
             segments.push(json!({"text":text,"estimated_tokens":n,"train":train}));
         }
         if train {
+            self.has_loss |= n > 0;
             // Training right-truncates the sequence, including its loss mask.
             // Keep the full length for reporting and the surviving loss tokens for SFT.
             self.trained += self
@@ -245,6 +248,40 @@ impl<'a> Renderer<'a> {
             + 511 * (s.matches("<|image_pad|>").count() + s.matches("<|image|>").count())
             + 255 * s.matches("<|audio|>").count()
             + text_tokens(&SPECIAL.replace_all(s, ""), self.cpt)
+    }
+
+    // Qwen3 adds these as individual tokens. Count the intervening text
+    // separately so tagged prompts do not use up the estimated context.
+    fn qwen3_text(&self, text: &str) -> usize {
+        if !self.recipe.sft_v3 || !text.contains('<') {
+            return text_tokens(text, self.cpt);
+        }
+        static MARK: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"<\|(?:endoftext|im_start|im_end|vision_pad|fim_pad)\|>|</?(?:think|tool_call|tool_response)>").unwrap()
+        });
+        let mut start = 0;
+        let mut n = 0;
+        for marker in MARK.find_iter(text) {
+            let between = &text[start..marker.start()];
+            n += text_tokens(between, self.cpt).max(usize::from(!between.is_empty())) + 1;
+            start = marker.end();
+        }
+        n + text_tokens(&text[start..], self.cpt)
+    }
+
+    fn emit_piece(&self, tokens: &mut Tokens, text: &str, train: bool) {
+        let n = self.piece(text);
+        // The trainer skips the entire example if *any* media tokens are lost.
+        // Text after the final media block can still be safely truncated.
+        if let Some(limit) = tokens.train_limit.filter(|&limit| tokens.total + n > limit) {
+            for marker in ["<|image_pad|>", "<|image|>", "<|audio|>"] {
+                if let Some(start) = text.rfind(marker) {
+                    tokens.media_cut |=
+                        tokens.total + self.piece(&text[..start + marker.len()]) > limit;
+                }
+            }
+        }
+        tokens.emit(text, n, train);
     }
 
     pub fn chat(&self, messages: &[Value], tools: &[Value]) -> Result<Tokens> {
@@ -305,15 +342,11 @@ impl<'a> Renderer<'a> {
                 "system" if modern => return Err(invalid("A system message must come first")),
                 "user" | "system" => {
                     let piece = format!("<|im_start|>{role}\n{message}<|im_end|>\n");
-                    tokens.emit(
-                        &piece,
-                        if modern {
-                            self.piece(&piece)
-                        } else {
-                            5 + text_tokens(message, self.cpt)
-                        },
-                        false,
-                    );
+                    if modern {
+                        self.emit_piece(&mut tokens, &piece, false);
+                    } else {
+                        tokens.emit(&piece, 5 + self.qwen3_text(message), false);
+                    }
                 }
                 "tool" => {
                     if (i == 0 && !modern) || (i > 0 && messages[i - 1]["role"] != "tool") {
@@ -328,15 +361,11 @@ impl<'a> Renderer<'a> {
                         );
                     }
                     let piece = format!("\n<tool_response>\n{message}\n</tool_response>");
-                    tokens.emit(
-                        &piece,
-                        if modern {
-                            self.piece(&piece)
-                        } else {
-                            5 + text_tokens(message, self.cpt)
-                        },
-                        false,
-                    );
+                    if modern {
+                        self.emit_piece(&mut tokens, &piece, false);
+                    } else {
+                        tokens.emit(&piece, 5 + self.qwen3_text(message), false);
+                    }
                     if messages
                         .get(i + 1)
                         .is_none_or(|next| next["role"] != "tool")

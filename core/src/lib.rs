@@ -128,9 +128,11 @@ pub fn preview(record: &Value, model: &str) -> Result<Value> {
 }
 
 impl Catalog {
-    /// Render with the same template, thinking settings and loss mask as run planning.
+    /// Show the full template and loss mask before the trainer applies its context limit.
     pub fn preview_options(&self, record: &Value, recipe: &Value) -> Result<Value> {
-        let req = Request::parse(&json!({"recipe":recipe,"dataset":"preview","name":"preview"}))?;
+        let mut req =
+            Request::parse(&json!({"recipe":recipe,"dataset":"preview","name":"preview"}))?;
+        req.recipe.sft_v3 = req.recipe.kind == "sft";
         let model = self.model_for(&req)?;
         media::validate(record, &req.recipe, model)?;
         let recipe = &req.recipe;

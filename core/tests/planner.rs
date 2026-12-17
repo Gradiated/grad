@@ -152,7 +152,8 @@ fn sft_counts_only_loss_tokens_inside_the_context_window() {
     let clean = plan(&req, &rows, 1).unwrap();
     rows.resize(1600, json!({"prompt":long,"completion":"A"}));
     let p = plan(&req, &rows, 1).unwrap();
-    assert_eq!(p["usable_records"], 900);
+    // Estimates inform sizing, but cannot prove a record is unusable.
+    assert_eq!(p["usable_records"], 1600);
     assert_eq!(p["resolved_config"]["batch_size"], 8);
     assert_eq!(p["estimated_steps"], 113);
     assert_eq!(p["estimated_tokens"], clean["estimated_tokens"]);
@@ -163,15 +164,88 @@ fn sft_counts_only_loss_tokens_inside_the_context_window() {
 
     let system = json!({"messages":[{"role":"system","content":long},
         {"role":"user","content":"Q"},{"role":"assistant","content":"A"}]});
-    assert!(plan(&req, &[system], 1).is_err());
+    let p = plan(&req, &[system], 1).unwrap();
+    assert!(p["warnings"]
+        .to_string()
+        .contains("All eligible training rows are uncertain"));
     let multi = json!({"messages":[{"role":"user","content":"Q"},
         {"role":"assistant","content":"A"},{"role":"user","content":long},
         {"role":"assistant","content":"B"}]});
-    assert!(plan(&req, std::slice::from_ref(&multi), 1).is_err());
+    let p = plan(&req, std::slice::from_ref(&multi), 1).unwrap();
+    assert_eq!(p["trained_token_fraction"], 0.);
     req["recipe"]["train_on"] = json!("all_assistant");
     let kept = plan(&req, &[multi], 1).unwrap();
     assert_eq!(kept["estimated_tokens"], 2048);
     assert_eq!(kept["trained_token_fraction"], 0.001);
+}
+
+#[test]
+fn sft_estimates_cannot_veto_trainable_prompts() {
+    for prompt in [
+        "<think>\n</think>\n".repeat(200),
+        "<|fim_pad|>".repeat(300),
+        "a".repeat(4000),
+    ] {
+        let rows = vec![json!({"prompt":prompt, "completion":"A"}); 17];
+        for batch in [None, Some(16)] {
+            let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+            req["split"] = json!({"eval_fraction":0.0});
+            if let Some(size) = batch {
+                req["recipe"]["batch_size"] = json!(size);
+            }
+            let p = plan(&req, &rows, 1).unwrap();
+            assert_eq!(p["usable_records"], 17);
+            assert_eq!(p["estimated_steps"], if batch.is_some() { 2 } else { 3 });
+            assert!(p["estimated_tokens"].as_u64().unwrap() > 0);
+        }
+    }
+}
+
+#[test]
+fn sft_distinguishes_empty_answers_from_missing_loss() {
+    let req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+    let p = plan(&req, &[json!({"prompt":"Q","completion":""})], 1).unwrap();
+    assert_eq!(p["usable_records"], 1);
+    assert!(p["warnings"]
+        .to_string()
+        .contains("empty assistant answers"));
+    let long = "x ".repeat(3000);
+    for row in [
+        json!({"prompt":long}),
+        json!({"messages":[{"role":"user","content":long},{"role":"assistant","content":"A","train":false}]}),
+    ] {
+        let err = plan(&req, &[row], 1).unwrap_err().to_string();
+        assert!(err.contains("no trained assistant tokens"));
+        assert!(!err.contains("truncation"));
+    }
+}
+
+#[test]
+fn sft_estimates_lost_media_separately_from_trailing_text() {
+    let catalog = grad_core::Catalog::configured(
+        true,
+        Some(
+            r#"[{
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007},
+        "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+        "modalities":["text","image"],"template_revision":"qwen3.5@1"
+    }]"#,
+        ),
+    )
+    .unwrap();
+    let mut req = request(
+        json!({"kind":"sft","model":"test/vision","train_on":"all_assistant","batch_size":1}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let long = json!({"type":"text","text":"x ".repeat(3000)});
+    for (parts, steps) in [(json!([long, image]), 1), (json!([image, long]), 2)] {
+        let row = json!({"messages":[{"role":"user","content":"Q"},
+            {"role":"assistant","content":"A"},{"role":"user","content":parts},
+            {"role":"assistant","content":"B"}]});
+        let p = catalog.plan(&req, &[record(), row], 1).unwrap();
+        assert_eq!(p["estimated_steps"], steps);
+    }
 }
 
 #[test]

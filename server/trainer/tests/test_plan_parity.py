@@ -90,6 +90,10 @@ CASES = [
     case("sft-truncated", {"kind": "sft"}, CHAT[:16] + [
         {"id": f"long{i}", "prompt": "x " * 3000, "completion": "Out of context"} for i in range(24)
     ]),
+    case("sft-special-tokens", {"kind": "sft", "batch_size": 1}, [
+        {"id": "thought", "prompt": "<think>\n</think>\n" * 200, "completion": "A"},
+        {"id": "padding", "prompt": "<|fim_pad|>" * 300, "completion": "B"},
+    ]),
     case("sft-reasoning-only", {"kind": "sft"}, [
         {"id": f"reason{i}", "messages": [
             {"role": "user", "content": "What is two plus two?"},

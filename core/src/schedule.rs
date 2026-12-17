@@ -124,6 +124,8 @@ impl Schedule {
                     "{truncated} training records have a question prompt over {limit} tokens and will be skipped (raise recipe.max_seq_len, up to {}).",
                     model["max_context_tokens"]
                 )
+            } else if r.sft_v3 {
+                format!("{truncated} training records are estimated to exceed {limit} tokens. The trainer truncates them if needed.")
             } else {
                 format!("{truncated} training records exceed {limit} tokens and will be truncated.")
             });

@@ -187,7 +187,7 @@ impl Renderer<'_> {
         small: bool,
     ) -> Result<Tokens> {
         let mut tokens = self.tokens(preview);
-        let mut emit = |s: &str, train: bool| tokens.emit(s, self.piece(s), train);
+        let mut emit = |s: &str, train: bool| self.emit_piece(&mut tokens, s, train);
         let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
         let preserve = self.recipe.preserve_thinking.unwrap_or(false);
         let all = self.recipe.train_on.as_deref() == Some("all_assistant")
