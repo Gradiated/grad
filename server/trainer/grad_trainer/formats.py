@@ -98,7 +98,8 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
         if not _blank(item.get("role")):
             raw_role = str(item["role"]).strip()
             explained = "content" in item and any(item.get(k) for k in ("tool_calls", "function_call", "refusal"))
-            use_value = _blank(content) and not explained
+            # A number here is a score or label, not a reply.
+            use_value = _blank(content) and isinstance(value, str) and not explained
         else:
             raw_role = "user" if _blank(item.get("from")) else str(item["from"]).strip().lower()
             use_value = True

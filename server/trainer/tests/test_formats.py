@@ -153,6 +153,16 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                         {"role": "assistant", "content": "Done"},
                     ])
 
+    def test_numeric_value_beside_empty_content_is_not_a_reply(self) -> None:
+        row = {"messages": [
+            {"role": "user", "content": "Hi", "value": 1},
+            {"role": "assistant", "content": "", "value": 0.8},
+            {"role": "assistant", "content": None, "value": 0.2},
+        ]}
+        for source in ("auto", "openai_chat"):
+            messages = normalize_traces([row], source=source)[0]["messages"]
+            self.assertEqual([m["content"] for m in messages], ["Hi", "", ""])
+
     def test_native_content_is_not_replaced_by_a_value_extension(self) -> None:
         calls = [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
         row = {"messages": [
