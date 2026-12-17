@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
 - TypeScript SDK: a browser dataset push with an `idempotencyKey` no longer fails at its second batch.
 
 ## [0.5.2] - 2026-12-17
