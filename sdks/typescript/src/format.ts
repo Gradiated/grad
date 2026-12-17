@@ -66,9 +66,7 @@ export const formatPlan = (plan: PlanRunResponse): string => {
       `Breakdown   train ~${usd(b.trainUsd)} · teacher ~${usd(b.teacherUsd)} · evals ~${usd(b.evalUsd)} (held-out evals during training aren't billed)`,
     );
   }
-  const gpu = plan.minGpuMemoryGb;
-  // "on one GPU" only for a base with a GPU requirement (the CPU dev models have none).
-  lines.push(`Duration    ~${duration(plan.estimatedDurationS)}${gpu != null ? ` on one GPU · needs ${num(gpu)} GB of GPU memory` : ""}`);
+  lines.push(`Duration    ~${duration(plan.estimatedDurationS)}`);
   const t = plan.teacher;
   if (t) {
     lines.push(

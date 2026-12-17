@@ -1,7 +1,6 @@
 """The server planner's resolved configs reach the trainer and change what it does.
 
-``tests/fixtures/wire/resolved-configs.json`` is written by the server's planner test
-(server/api/test/recipe-params.test.ts) for requests that set every documented recipe
+``tests/fixtures/wire/resolved-configs.json`` contains plans for requests that set every documented recipe
 parameter. Each test here feeds one of them to the real recipe and checks the effect.
 """
 

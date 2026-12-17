@@ -1,5 +1,5 @@
 {
-  "description": "Shared by server/api/test/training-targets.test.ts and server/trainer/tests/test_training_targets.py: the conversation each record trains on (SFT; [] = unusable, no prompt). expected_output is used as the assistant answer only when no assistant turn exists yet; existing assistant turns are never overwritten and never turned into synthetic DPO pairs.",
+  "description": "Shared by core/src/render/tests.rs and server/trainer/tests/test_training_targets.py: the conversation each record trains on (SFT; [] = unusable, no prompt). expected_output is used as the assistant answer only when no assistant turn exists yet; existing assistant turns are never overwritten and never turned into synthetic DPO pairs.",
   "cases": [
     {
       "name": "prompt + completion",

@@ -5,7 +5,7 @@
 
 It starts its own ``gradp6-load-pg-<pid>`` Postgres (so it can read table sizes) and, in turn:
 
-1. ``tests/harness/stack.ts --worker torch``: a warm trainer on ``test/tiny-qwen3`` (CPU). It times
+1. ``grad-test-stack --worker torch``: a warm trainer on ``test/tiny-qwen3`` (CPU). It times
    ``--ops`` serial no-op ``optim_step`` ops (the control path: enqueue, the worker's long-poll wake,
    result, the client's long-poll wake) and the same number pipelined, and reports p50/p99 of
    queue latency (``started_at - created_at``), run time, client wake (receipt - ``finished_at``)

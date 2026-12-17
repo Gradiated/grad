@@ -150,6 +150,7 @@ export interface CommonRecipeOptions {
   trainOn?: "last" | "all_assistant";
   thinking?: "auto" | "on" | "off";
   preserveThinking?: boolean;
+  reasoningEffort?: "low" | "medium" | "xhigh";
   reduction?: "per_example" | "per_token";
   select?: "best" | "last";
   checkpointTtlDays?: number;
@@ -205,7 +206,7 @@ export const loggers = {
 
 const COMMON_KEYS = [
   "model", "adapter", "lr", "lrScale", "optimizer", "batchSize", "epochs", "schedule", "warmup", "trainOn", "thinking",
-  "preserveThinking", "reduction", "select", "checkpointTtlDays", "evalEvery", "evals", "loggers",
+  "preserveThinking", "reasoningEffort", "reduction", "select", "checkpointTtlDays", "evalEvery", "evals", "loggers",
 ] as const;
 
 /** A recipe ready to submit; build one with `recipes.*`. */

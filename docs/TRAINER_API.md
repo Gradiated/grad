@@ -100,7 +100,7 @@ Send either **chat datums** (rendered on the worker with the base model's pinned
 
 ```text
 Datum = {tokens: Tensor(int32)[T], weights?, coefficients?, sampling_logprobs?, advantages?: Tensor(float32)[T], media?: MediaItem[]}
-      | {messages, tools?, train_on: "last" | "all_assistant" = "last", thinking: "auto" | "on" | "off" = "auto"}
+      | {messages, tools?, train_on: "last" | "all_assistant" = "last", thinking: "auto" | "on" | "off" = "auto", reasoning_effort?: "low" | "medium" | "xhigh"}
 ```
 
 - Every per-token array has length `T`, where index `i` aligns with predicting `tokens[i]` from `tokens[:i]` (index `0` must have weight/coefficient `0` and reports logprob `0`).
@@ -112,9 +112,24 @@ On vision bases (`qwen/qwen3.5-*`, `qwen/qwen3.8-27b`, `qwen/qwen3.6-35b-a3b`, `
 
 To avoid resending media bytes on every turn of a multi-turn session, upload once via `POST /v1/media` (returns a content-addressed `med_...` ID) and reference it with `image_url.url = "grad://media/med_..."`, `input_audio.media_id = "med_..."`, or `MediaItem.media_id = "med_..."`. Remote `http(s)://` and `file://` URLs are rejected (`422 invalid_media_uri`).
 
+### Qwen3.8 reasoning effort
+
+With thinking enabled, set `reasoning_effort="low"` to ask Qwen3.8 for brief reasoning.
+The template adds no effort instruction at `medium` and uses `xhigh` when omitted.
+This setting changes the prompt. Use `max_tokens` to cap generation length.
+Other templates ignore valid effort levels.
+
+Use the same effort for dataset previews, training and sampling. Pass `--reasoning-effort low`
+with `grad datasets render` or `grad train`, or set `reasoning_effort` on a recipe, chat datum,
+sample prompt or endpoint token. A request to either trainer endpoint can override
+the token default. Chat accepts `reasoning_effort` and Messages also accepts
+`output_config.effort`. These compatibility endpoints map `high` and `max` to `xhigh`,
+and `minimal` and `none` to `low`. Use `thinking="off"` to disable thinking.
+Keep the effort consistent across turns to preserve the token prefix.
+
 ### Multi-turn `continue` prompts
 
-For multi-turn rollouts, pass `{continue: {tokens, messages, tools?, thinking?, preserve_thinking?}}` where `tokens` is the trajectory so far (ending on the model's end-of-turn token) and `messages` appends the new `tool`/`user` turns:
+For multi-turn rollouts, pass `{continue: {tokens, messages, tools?, thinking?, preserve_thinking?, reasoning_effort?}}` where `tokens` is the trajectory so far (ending on the model's end-of-turn token) and `messages` appends the new `tool`/`user` turns:
 
 - When the rendered template extends `tokens` byte-for-byte, the worker appends only the new turn tokens - preserving exact sampled token boundaries without re-tokenization.
 - When the chat template rewrites history (for example, stripping prior `<think>` blocks unless `preserve_thinking: true` is set, or Gemma 4 reordering tool content), the worker renders fresh and returns `reset: true`, signaling your loop to start a new training segment.

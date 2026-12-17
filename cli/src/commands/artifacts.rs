@@ -50,9 +50,43 @@ fn print_artifact(out: &Out, a: &Artifact) {
 }
 
 pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
+    if let ArtifactsCmd::Export {
+        reference,
+        format,
+        output,
+        quant,
+        push_to,
+    } = action
+    {
+        let temp;
+        let mut bundle = std::path::PathBuf::from(&reference);
+        if !bundle.is_file() {
+            if reference.ends_with(".grad.tar.gz") || bundle.components().count() > 1 {
+                return Err(CliError::usage("Local bundle not found"));
+            }
+            temp = tempfile::tempdir()?;
+            bundle = temp.path().join("artifact.grad.tar.gz");
+            let opts = DownloadOptions {
+                extract_to: None,
+                archive_to: Some(bundle.clone()),
+                overwrite: false,
+                limits: Default::default(),
+            };
+            ctx.client()
+                .await?
+                .artifacts()
+                .download(&reference, &opts)
+                .await?;
+        }
+        return crate::direct::run(
+            ctx,
+            serde_json::json!({"action":"export","bundle":bundle,"format":format,"output":output,"quant":quant,"push_to":push_to}),
+        ).await;
+    }
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {
+        ArtifactsCmd::Export { .. } => unreachable!(),
         ArtifactsCmd::View { reference, open } => {
             crate::commands::ui::view_artifact(ctx, &c, &reference, &open).await
         }

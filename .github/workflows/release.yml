@@ -104,8 +104,6 @@ jobs:
           - { os: macos-15, target: aarch64-apple-darwin }
     env:
       TARGET: ${{ matrix.target }}
-      # `grad local up` in a release binary pulls the images tagged with its version.
-      GRAD_IMAGE_TAG: ${{ needs.prepare.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,7 +113,7 @@ jobs:
       - name: Install toolchain via mise
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
-          install_args: rust
+          install_args: rust node pnpm
           # No shared cache in jobs that hold publish credentials.
           cache: false
 
@@ -130,14 +128,19 @@ jobs:
       - name: Build
         run: |
           rustup target add "$TARGET"
-          cargo build --release --locked --bin grad --target "$TARGET"
+          pnpm -C server/ui install --frozen-lockfile
+          pnpm -C server/ui exec vite build
+          GRAD_UI_ASSETS="$PWD/server/ui/dist" cargo build --release --locked --bin grad --bin grad-server --target "$TARGET"
 
       - name: Package
         run: |
           dir="grad-$TARGET"
           mkdir "$dir"
-          cp "target/$TARGET/release/grad" LICENSE README.md "$dir/"
+          cp "target/$TARGET/release/grad" "target/$TARGET/release/grad-server" LICENSE README.md "$dir/"
+          scripts/build-valkey "$dir"
           "$dir/grad" --version
+          "$dir/grad-server" --help
+          GRAD_BIN="$PWD/$dir/grad" tests/native/smoke.sh
           tar czf "$dir.tar.gz" "$dir"
           shasum -a 256 "$dir.tar.gz" > "$dir.tar.gz.sha256"
 
@@ -216,7 +219,7 @@ jobs:
           npm publish --tag "$DIST_TAG"
 
   crates:
-    name: Publish grad-sdk and grad-cli to crates.io
+    name: Publish Grad crates to crates.io
     needs: [prepare, python-build, cli-build]
     runs-on: ubuntu-latest
     environment:
@@ -248,16 +251,60 @@ jobs:
         continue-on-error: ${{ env.BOOTSTRAP_TOKEN != '' }}
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # The CLI depends on the exact grad-sdk version, so grad-sdk goes first. cargo waits for
-      # each crate to reach the index before returning. --allow-dirty is for the copied LICENSE.
+      # The CLI depends on the other three crates at this exact version.
+      # --allow-dirty is for the copied LICENSE.
       - name: Publish
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || env.BOOTSTRAP_TOKEN }}
         run: |
           cp LICENSE sdks/rust/
           cp LICENSE cli/
-          cargo publish --locked --allow-dirty -p grad-sdk
-          cargo publish --locked --allow-dirty -p grad-cli
+          cp LICENSE core/
+          cp LICENSE server/trainer/
+          # A new crate needs its first publish before Trusted Publishing can
+          # take over. On bootstrap or retry, verify any existing archive.
+          version="${GITHUB_REF_NAME#v}"
+          index="$RUNNER_TEMP/crate-index"
+          # Only temporary lookup errors (exit 75) can be retried after a failed upload.
+          published_checksum() {
+            local status
+            status=$(curl -sS --retry 3 --max-time 15 --retry-max-time 30 -H 'Cache-Control: no-cache' \
+              -o "$index" -w '%{http_code}' "https://index.crates.io/gr/ad/$1") || return 75
+            case "$status" in
+              404) return 0 ;;
+              408|429|5??) echo "Index lookup for $1 failed (HTTP $status)" >&2; return 75 ;;
+              200) jq -r --arg version "$version" '
+                select(.vers == $version) |
+                if .yanked then error("crate version was yanked") else .cksum end
+              ' "$index" ;;
+              *) echo "Index lookup for $1 failed (HTTP $status)" >&2; return 1 ;;
+            esac
+          }
+
+          for crate in grad-sdk grad-core grad-runtime grad-cli; do
+            checksum=$(published_checksum "$crate")
+            if [[ -z "$checksum" ]]; then
+              if cargo publish --locked --allow-dirty -p "$crate"; then
+                continue
+              fi
+              # Allow time for a concurrent upload to reach the sparse index.
+              for delay in 2 4 8 16 32; do
+                sleep "$delay"
+                if checksum=$(published_checksum "$crate"); then
+                  if [[ -n "$checksum" ]]; then break; fi
+                elif [[ $? -ne 75 ]]; then
+                  exit 1
+                fi
+              done
+              if [[ -z "$checksum" ]]; then
+                echo "Publish failed and $crate $version could not be confirmed in the crates.io index." >&2
+                exit 1
+              fi
+            fi
+            cargo package --locked --allow-dirty --no-verify -p "$crate"
+            echo "$checksum  target/package/$crate-$version.crate" | sha256sum --check
+          done
 
   go:
     name: Tag the Go module
@@ -295,8 +342,10 @@ jobs:
   images:
     name: Publish the container images to Docker Hub and GHCR
     needs: [prepare, python-build, cli-build]
+    # id-token: images.yml's build job authenticates to Depot with GitHub OIDC.
     permissions:
       contents: read
+      id-token: write
       packages: write
     uses: ./.github/workflows/images.yml
     with:

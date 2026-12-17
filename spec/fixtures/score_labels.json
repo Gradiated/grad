@@ -1,5 +1,5 @@
 {
-  "description": "Score-question labels: the trainer (server/trainer/grad_trainer/recipes/decision.py encode_answer) and the planner (server/api/src/records.ts validateDecisionAnswer) accept and reject the same answers. index is the trained level, null a rejected label.",
+  "description": "Score-question labels: the trainer (server/trainer/grad_trainer/recipes/decision.py encode_answer) and the planner (core/src/decision.rs) accept and reject the same answers. index is the trained level, null a rejected label.",
   "cases": [
     { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": 3, "index": 2 },
     { "question": { "type": "score", "criteria": ["1", "2", "3", "4", "5"] }, "answer": "5", "index": 4 },

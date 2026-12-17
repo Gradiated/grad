@@ -4,7 +4,7 @@
     GRAD_TRAINER_PYTHON=/path/to/python scripts/load/sources.py \\
         [--rate 300] [--duration 600] [--score-every 10] [--version-interval 300] [--json out.json]
 
-It starts tests/harness/stack.ts (grad-server, a reference trainer worker, SeaweedFS) on its
+It starts grad-test-stack (grad-server, a reference trainer worker, SeaweedFS) on its
 own ``gradr8-load-pg-<pid>`` Postgres, plus a fake Langfuse that generates ``--rate`` traces a
 second for ``--duration`` seconds (about 1 KB of conversation each) and a score for every
 ``--score-every``-th trace that arrives ``--score-delay`` (30-120) s after it. A source syncs it every minute

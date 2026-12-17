@@ -14,14 +14,16 @@ import threading
 import time
 import types
 import unittest
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 from helpers import TorchCase
-from test_engine import RECORDS, engine
+from test_engine import ADAPTER, QWEN_ID, RECORDS, engine
 
 _FAKE_WORKER_CODE = r"""
 import argparse, json, os, select, socket, struct, sys, time
@@ -74,9 +76,39 @@ while True:
     if cmd == "abort":
         continue
     if cmd == "init":
-        if mode == "fail_init":
+        warm = msg["gpu_memory_utilization"] < 0.9
+        if mode == "solo_oom_warm_short" and warm:
+            send_msg(sock, {"ok": True, "max_model_len": 900})
+            continue
+        if mode == "warm_large_oom" and warm and msg["max_model_len"] > 900:
+            send_msg(sock, {"ok": False, "error": "larger warm cache unavailable"})
+            break
+        if not warm and msg["max_model_len"] > 1400:
+            if mode == "grow_oom":
+                send_msg(sock, {"ok": False, "error": "growth unavailable"})
+                break
+            if mode == "grow_kv":
+                send_msg(sock, {"ok": False, "code": "kv_capacity", "retry_max_model_len": 1100})
+                break
+            if mode == "grow_short":
+                send_msg(sock, {"ok": True, "max_model_len": 1100})
+                continue
+        solo_sizes = {"solo_short": 512, "solo_medium": 1400, "solo_shrink": 1100, "solo_1000": 1000}
+        if mode in solo_sizes and not warm:
+            send_msg(sock, {"ok": True, "max_model_len": solo_sizes[mode]})
+            continue
+        if mode in ("solo_oom_shrink", "warm_shrink") and warm and msg["max_model_len"] > 900:
+            send_msg(sock, {"ok": False, "code": "kv_capacity", "retry_max_model_len": 900})
+            break
+        if mode == "fail_init" or (mode == "warm_oom" and warm) or (mode.startswith("solo_oom") and not warm):
             send_msg(sock, {"ok": False, "error": "injected init failure"})
             break
+        if mode == "warm_first" and warm and msg["max_model_len"] > 1024:
+            send_msg(sock, {"ok": False, "code": "kv_capacity", "retry_max_model_len": 1024})
+            break
+        if mode == "warm_short" and warm:
+            send_msg(sock, {"ok": True, "max_model_len": 2})
+            continue
         send_msg(sock, {"ok": True})
     elif cmd == "sample":
         req_seq = msg.get("req_seq", 0)
@@ -1816,6 +1848,896 @@ class VLLMWorkerUnitTests(unittest.TestCase):
                     self.assertIn("trust_remote_code", kw, f"{py_path}:{node.lineno} missing trust_remote_code=False")
                     self.assertIsInstance(kw["trust_remote_code"], ast.Constant)
                     self.assertIs(kw["trust_remote_code"].value, False, f"{py_path}:{node.lineno} must pass trust_remote_code=False")
+
+
+class SampleOnlyLazyTorchTests(TorchCase):
+    """mode='sample' on CUDA skips loading a duplicate in-process PyTorch model when vLLM can serve."""
+
+    def test_select_memory_mode_non_resident_sample_only_fits_27b_on_80g_h100(self) -> None:
+        from grad_trainer.sampler import _GiB, _select_memory_mode
+
+        # With PyTorch resident on an 80 GiB H100, a 27B model (~54 GiB) cannot fit a second vLLM copy.
+        mode_res, _, reason = _select_memory_mode(
+            total_vram=80 * _GiB,
+            free_vram=24 * _GiB,
+            base_bytes=54 * _GiB,
+            kv_per_tok=131_072,
+            avail_host_ram=200 * _GiB,
+            sample_only=True,
+            model_resident=True,
+        )
+        self.assertIsNone(mode_res)
+        self.assertIn("VRAM", reason)
+
+        # Without a resident PyTorch copy, the same 27B model fits comfortably at up to 0.90 util.
+        mode_lazy, util_lazy, reason_lazy = _select_memory_mode(
+            total_vram=80 * _GiB,
+            free_vram=78 * _GiB,
+            base_bytes=54 * _GiB,
+            kv_per_tok=131_072,
+            avail_host_ram=200 * _GiB,
+            sample_only=True,
+            model_resident=False,
+        )
+        self.assertEqual(mode_lazy, "coresident")
+        self.assertEqual(reason_lazy, "")
+        self.assertEqual(util_lazy, 0.9)
+
+    def test_estimate_base_bytes_from_path_reads_index_and_safetensors(self) -> None:
+        from types import SimpleNamespace
+
+        from grad_trainer.sampler import _estimate_base_bytes_from_path
+
+        d = self.tmpdir() / "m1"
+        d.mkdir()
+        (d / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": 1000}}))
+        self.assertEqual(_estimate_base_bytes_from_path(d, SimpleNamespace(dtype="bfloat16")), 1000)
+        self.assertEqual(_estimate_base_bytes_from_path(d, SimpleNamespace(dtype="float32")), 500)
+
+        d2 = self.tmpdir() / "m2"
+        d2.mkdir()
+        (d2 / "part1.safetensors").write_bytes(b"\x00" * 128)
+        (d2 / "part2.safetensors").write_bytes(b"\x00" * 256)
+        self.assertEqual(_estimate_base_bytes_from_path(d2), 384)
+
+    def test_replan_keeps_both_models_when_they_fit(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import _GiB
+
+        resolved = resolve_model(QWEN_ID)
+        real_load = tc.load_causal_lm
+
+        def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        for mode, route in (("auto", "direct"), ("vllm", "tokens"), ("vllm", "messages"), ("vllm", "direct")):
+            with self.subTest(mode=mode, route=route), mock.patch.dict(os.environ, {"GRAD_SAMPLER": mode}), mock.patch(
+                "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
+            ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+                "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+            ), mock.patch.object(tc, "load_causal_lm", new=load_cpu):
+                eng = LoraEngine.load(
+                    QWEN_ID, ADAPTER, device=torch.device("cuda", 0), seed=3, resolved=resolved, sample_only=True
+                )
+                self.addCleanup(eng.close)
+                original = eng._sampler
+                eng.ensure_torch_model()
+                self.assertIsNot(eng._sampler, original)
+                self.assertFalse(eng._sampler._vllm_only)
+                self.assertEqual(eng._sampler.strict, mode == "vllm")
+                resident = eng.model
+                with self.assertRaisesRegex(RuntimeError, "replaced"):
+                    original.ensure_ready()
+                self.assertIs(eng.model, resident)
+                eng.device = torch.device("cpu")
+                eng._sampler._worker_script = _write_fake_worker(self.tmpdir())
+                prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+                if mode == "vllm":
+                    from grad_trainer.session import Session
+
+                    session = Session(eng)
+                    req = {"prompts": [{"tokens": prompt}], "max_tokens": 0, "prompt_logprobs": True}
+                    with mock.patch.object(eng._sampler, "ensure_ready", side_effect=AssertionError("unexpected worker")):
+                        result = session._sample(req, weights="current", abort=None, seed=3, pre_prompts=[(prompt, False, ())])
+                    self.assertTrue(result[0][0]["prompt_logprobs"])
+                    self.assertIsNone(eng._sampler._proc)
+                    with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_first"}):
+                        self.assertEqual(eng.sample_max_len(), 1024)
+                    self.assertFalse(eng._sampler._vllm_only)
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                worker = eng._sampler._proc
+                self.assertIsNotNone(worker)
+                eng.forward([Datum(tokens=np.array(prompt))])
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                self.assertIs(eng._sampler._proc, worker)
+                self.assertIs(eng.model, resident)
+                if mode == "vllm":
+                    # Scoring came first, so only the warm limit has been measured.
+                    # A later request may fit only on the original solo plan.
+                    long_prompt = [prompt[0]] * (1023 if route == "messages" else 1025)
+                    if route == "direct":
+                        samples = eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                        self.assertEqual(len(samples[0][0]["tokens"]), 2)
+                    else:
+                        wire = {"messages": []} if route == "messages" else {"tokens": long_prompt}
+                        result = session._sample(
+                            {"prompts": [wire], "max_tokens": 2},
+                            weights="current", abort=None, seed=3, pre_prompts=[(long_prompt, False, ())],
+                        )
+                        self.assertEqual(result[0][2], 2)
+                    self.assertIsNone(eng.model)
+                    self.assertIsNot(eng._sampler._proc, worker)
+                    self.assertGreaterEqual(eng.sample_max_len(), len(long_prompt) + 2)
+                    # A capacity switch should leave warm scoring available. When
+                    # the next generation is long, skip the known-short warm init.
+                    eng.device = torch.device("cuda", 0)
+                    eng.ensure_torch_model()
+                    eng.device = torch.device("cpu")
+                    self.assertFalse(eng._sampler._vllm_only)
+                    self.assertEqual(eng.sample_max_len(), 1024)
+                    log = self.tmpdir() / "restart.jsonl"
+                    with mock.patch.dict(os.environ, {"FAKE_VLLM_LOG": str(log)}):
+                        if route == "tokens":
+                            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                            self.assertIsNotNone(eng.model)
+                        else:
+                            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                            self.assertIsNone(eng.model)
+                    cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
+                    self.assertEqual(
+                        [m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"],
+                        [0.75 if route == "tokens" else 0.9],
+                    )
+                eng.close()
+
+    @contextmanager
+    def _shared_session(self) -> Iterator[tuple[Any, Any, list[int], list[int], dict[str, Any]]]:
+        """Start a shared worker with a measured 1024-token cache and a 2048-token solo plan."""
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import _GiB
+        from grad_trainer.session import Session
+
+        resolved = resolve_model(QWEN_ID)
+        real_load = tc.load_causal_lm
+
+        def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "vllm"}), mock.patch(
+            "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
+        ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+            "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+        ), mock.patch.object(tc, "load_causal_lm", new=load_cpu):
+            eng = LoraEngine.load(
+                QWEN_ID, ADAPTER, device=torch.device("cuda", 0), seed=3, resolved=resolved, sample_only=True
+            )
+            self.addCleanup(eng.close)
+            eng.ensure_torch_model()
+            eng.device = torch.device("cpu")
+            eng._sampler._worker_script = _write_fake_worker(self.tmpdir())
+            session = Session(eng)
+            prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+            long_prompt = [prompt[0]] * 1500
+            req = {"prompts": [{"tokens": long_prompt}], "max_tokens": 2}
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_first"}):
+                self.assertEqual(eng.sample_max_len(), 1024)
+            yield eng, session, prompt, long_prompt, req
+
+    @staticmethod
+    def _score_and_replan(eng: Any) -> Any:
+        import torch
+
+        eng.device = torch.device("cuda", 0)
+        eng.ensure_torch_model()
+        eng.device = torch.device("cpu")
+        return eng._sampler
+
+    def test_strict_context_probe_preserves_short_requests(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+        from grad_trainer.sampler import _VLLMPlan
+
+        with self._shared_session() as (eng, session, _, long_prompt, req):
+            worker, model = eng._sampler._proc, eng.model
+            # The exact request cannot fit either plan. Do not disturb the worker.
+            with mock.patch.object(_VLLMPlan, "max_model_len", return_value=1400):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertIs(eng._sampler._proc, worker)
+            self.assertIs(eng.model, model)
+            sampler = eng._sampler
+            # A small profile suppresses repeated swaps, but expires independently
+            # of the launch size so a later request can regain the full context.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_short"}):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertEqual(sampler._solo_probe_limit, 512)
+            self.assertIsNone(sampler._solo_context.last)
+            worker = sampler._proc
+            with self.assertRaises(RecipeDataError):
+                session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertIs(sampler._proc, worker)
+
+            sampler._solo_retry_after = 0.0
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertEqual(sampler._solo_probe_limit, 1400)
+            # A smaller request can probe once early. If the cache shrinks
+            # again, decreasing budgets cannot trigger repeated model swaps.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_shrink"}):
+                with self.assertRaises(RecipeDataError):
+                    eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(sampler._solo_probe_limit, 1100)
+            worker = sampler._proc
+            with self.assertRaises(RecipeDataError):
+                eng.sample([long_prompt[:1050]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertIs(sampler._proc, worker)
+            # The failed early retry consumed its one opportunity. A later
+            # shared startup failure should use the normal solo launch plan.
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_oom"}):
+                sampler.ensure_ready()
+            self.assertTrue(sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 2048)
+
+    def test_single_multi_chat_request_uses_largest_preferred_budget(self) -> None:
+        with self._shared_session() as (eng, session, prompt, long_prompt, _):
+            chat = {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []}
+            prompts = [(long_prompt[:950], False, ()), (prompt, False, ())]
+            # The same two prompts can be two independent operations or one.
+            merged = session.sample_batch(0, [chat, chat], weights="current", pre_prompts=prompts)
+            self.assertEqual([outcome.sampled_tokens for outcome in merged], [74, 100])
+            self.assertFalse(eng._sampler._vllm_only)
+            single = {**chat, "prompts": chat["prompts"] * 2}
+            outcomes = session.sample_batch(0, [single], weights="current", pre_prompts=prompts)
+            self.assertEqual(outcomes[0].sampled_tokens, 200)
+            self.assertTrue(eng._sampler._vllm_only)
+
+    def test_multi_chat_rejects_smaller_solo_cache(self) -> None:
+        with self._shared_session() as (eng, session, prompt, long_prompt, _):
+            requests = [{"prompts": [{"messages": []}, {"messages": []}], "max_tokens": 100, "stop": []}]
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_1000"}):
+                outcomes = session.sample_batch(
+                    0, requests, weights="current",
+                    pre_prompts=[(long_prompt[:950], False, ()), (prompt, False, ())],
+                )
+            # 1000 would fit the minimum of 951 but is worse than 1024.
+            self.assertEqual(eng._sampler._solo_probe_limit, 1000)
+            self.assertFalse(eng._sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 1024)
+            self.assertEqual(outcomes[0].sampled_tokens, 174)
+
+    def test_merged_chat_clamps_without_disrupting_raw_sibling(self) -> None:
+        with self._shared_session() as (eng, session, prompt, long_prompt, _):
+            worker = eng._sampler._proc
+            requests = [
+                {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []},
+                {"prompts": [{"tokens": prompt}], "max_tokens": 100, "stop": []},
+            ]
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom_shrink"}):
+                outcomes = session.sample_batch(
+                    0, requests, weights="current", abort=None,
+                    pre_prompts=[(long_prompt[:950], False, ()), (prompt, False, ())],
+                )
+            self.assertEqual([outcome.sampled_tokens for outcome in outcomes], [74, 100])
+            self.assertIs(eng._sampler._proc, worker)
+
+    def test_seeded_split_preserves_the_original_batch_growth_policy(self) -> None:
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            requests = [
+                {"prompts": [{"messages": []}], "max_tokens": 100, "stop": [], "seed": 3},
+                {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []},
+            ]
+            worker = eng._sampler._proc
+            # Force the sequential path to exercise both the seeded request
+            # and the remaining unseeded request against the same budget.
+            with mock.patch.object(eng, "_uses_shared_rng", return_value=True):
+                outcomes = session.sample_batch(
+                    0, requests, weights="current",
+                    pre_prompts=[(long_prompt[:950], False, ()), (long_prompt[:980], False, ())],
+                )
+            self.assertEqual([outcome.sampled_tokens for outcome in outcomes], [74, 44])
+            self.assertIs(eng._sampler._proc, worker)
+
+    def test_strict_budgets_use_the_restarted_worker_profile(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            sampler = eng._sampler
+            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 2048)
+            sampler._proc.kill()
+            sampler._proc.wait(timeout=5)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                result = session._sample(
+                    {"prompts": [{"messages": []}], "max_tokens": 100, "stop": []},
+                    weights="current", abort=None, seed=3, pre_prompts=[(long_prompt[:1380], False, ())],
+                )
+            self.assertEqual(result[0][2], 20)
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_shrink"}):
+                with self.assertRaisesRegex(RecipeDataError, "1100"):
+                    session.validate_sample_prompts(
+                        {"prompts": [{"tokens": long_prompt[:1200]}], "max_tokens": 2},
+                        [(long_prompt[:1200], False, ())],
+                    )
+            self.assertEqual(eng.sample_max_len(), 1100)
+
+    def test_continuation_grows_solo_cache_only_when_no_token_fits(self) -> None:
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            worker = sampler._proc
+
+            def resume(*lengths: int) -> list[int]:
+                results = session._sample(
+                    {"prompts": [{"continue": {}} for _ in lengths], "max_tokens": 2},
+                    weights="current", abort=None, seed=3,
+                    pre_prompts=[([long_prompt[0]] * length, False, ()) for length in lengths],
+                )
+                return [sampled for _, _, sampled in results]
+
+            self.assertEqual(resume(1500), [0])  # growth is still throttled
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            self.assertEqual(resume(1399, eng.max_len), [1, 0])
+            self.assertIs(sampler._proc, worker)
+            self.assertEqual(resume(1500, eng.max_len), [2, 0])
+            self.assertEqual(eng.sample_max_len(), 2048)
+
+    def test_optional_continuation_does_not_restart_a_worker_needed_by_other_prompts(self) -> None:
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            worker = sampler._proc
+            continuation = {"continue": {}}
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init"}):
+                session.validate_sample_prompts(
+                    {"prompts": [continuation], "max_tokens": 2}, [(long_prompt, False, ())]
+                )
+                for short in ({"tokens": long_prompt[:1300]}, {"messages": []}, continuation):
+                    results = session._sample(
+                        {"prompts": [short, continuation], "max_tokens": 2},
+                        weights="current", abort=None, seed=3,
+                        pre_prompts=[(long_prompt[:1300], False, ()), (long_prompt, False, ())],
+                    )
+                    self.assertEqual([sampled for _, _, sampled in results], [2, 0])
+                    self.assertEqual(results[1][0]["samples"][0]["finish_reason"], "context_full")
+            self.assertIs(sampler._proc, worker)
+
+    def test_hard_capped_continuation_never_starts_a_worker(self) -> None:
+        with self._shared_session() as (eng, session, _, long_prompt, _):
+            sampler = eng._sampler
+            sampler.close()
+            with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "1024", "FAKE_VLLM_MODE": "fail_init"}):
+                result = session._sample(
+                    {"prompts": [{"continue": {}}], "max_tokens": 2},
+                    weights="current", abort=None, seed=3, pre_prompts=[(long_prompt, False, ())],
+                )
+            self.assertEqual(result[0][0]["samples"][0]["finish_reason"], "context_full")
+            self.assertIsNone(sampler._proc)
+            self.assertIsNotNone(eng.model)
+
+    def test_failed_first_early_probe_does_not_commit_a_profile(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        with self._shared_session() as (eng, session, _, long_prompt, req):
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom"}):
+                with self.assertRaises(RecipeDataError):
+                    eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertIsNone(sampler._solo_context.last)
+            self.assertEqual(eng.sample_max_len(), 1024)
+
+    def test_failed_growth_and_restart_back_off_independently(self) -> None:
+        from grad_trainer.errors import RecipeConfigError
+
+        with self._shared_session() as (eng, _, prompt, long_prompt, _):
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init"}):
+                with self.assertRaises(RecipeConfigError):
+                    eng.sample_max_len(1502)
+            sampler._init_error_until = 0.0
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            self.assertEqual(sampler._solo_context.target, 2048)
+
+    def test_shared_growth_fallback_keeps_minimum_until_recovery(self) -> None:
+        with self._shared_session() as (eng, _, _, long_prompt, _):
+            sampler = eng._sampler
+            sampler.close()
+            sampler._shared_context = replace(sampler._shared_context, target=2048)
+            # Both launch sizes get a KV hint below the 1024-token minimum.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_shrink"}):
+                eng.sample([long_prompt[:1000]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertTrue(sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 2048)
+
+    def test_rejected_solo_growth_keeps_cooldown_for_early_retry(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        with self._shared_session() as (eng, session, _, long_prompt, req):
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            sampler = self._score_and_replan(eng)
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "grow_oom"}):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            self.assertEqual(sampler._solo_probe_limit, 1400)
+            # The next request fits the fallback. It must not probe 2048 again.
+            eng.sample([long_prompt[:1300]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            self.assertEqual(sampler._solo_context.target, 2048)
+
+    def test_shared_restart_respects_lower_explicit_context_limit(self) -> None:
+        with self._shared_session() as (eng, _, _, _, _):
+            sampler = eng._sampler
+            sampler.close()
+            with mock.patch.dict(os.environ, {"GRAD_VLLM_MAX_MODEL_LEN": "900"}):
+                sampler.ensure_ready()
+                self.assertEqual(eng.sample_max_len(), 900)
+                self.assertFalse(sampler._vllm_only)
+                self.assertIsNotNone(eng.model)
+
+    def test_solo_growth_preserves_working_size_across_scoring(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        with self._shared_session() as (eng, session, prompt, long_prompt, req):
+            # A successful early retry must remain usable across scoring.
+            sampler = eng._sampler
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                with self.assertRaises(RecipeDataError):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+            # A larger launch now fails outright. The early retry can use
+            # the measured size directly without a second growth attempt.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "grow_oom"}):
+                eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertFalse(sampler._early_probe_used)
+            self.assertEqual(sampler._solo_retry_after, 0.0)
+            sampler = self._score_and_replan(eng)
+            eng.sample([long_prompt[:1200]], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            self.assertEqual(eng.sample_max_len(1502), 1400)
+
+            # A preference alone never restarts a working solo cache. A real
+            # growth attempt must retry 1400 before accepting anything smaller.
+            for failure in ("grow_oom", "grow_kv", "grow_short"):
+                with self.subTest(failure=failure), mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": failure}):
+                    sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+                    worker = sampler._proc
+                    self.assertEqual(eng.sample_max_len(500, 2048), 1400)
+                    self.assertIs(sampler._proc, worker)
+                    self.assertEqual(eng.sample_max_len(1502), 1400)
+                    self.assertIsNot(sampler._proc, worker)
+                    self.assertEqual(sampler._solo_context.target, 2048)
+                    self.assertGreater(sampler._solo_context.retry_after, time.monotonic() + 250)
+                    worker = sampler._proc
+                    self.assertEqual(eng.sample_max_len(1502), 1400)
+                    self.assertIs(sampler._proc, worker)
+
+            # Growth backoff must not prevent fallback to the working solo size.
+            sampler = self._score_and_replan(eng)
+            self.assertEqual(sampler._solo_context.last, 1400)
+            self.assertEqual(sampler._solo_context.target, 2048)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_oom"}):
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertTrue(sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 1400)
+            sampler._warm_retry_after = 0.0
+            sampler._solo_context = replace(sampler._solo_context, retry_after=0.0)
+            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 2048)
+
+    def test_shared_cache_recovery_keeps_last_size_and_growth_target(self) -> None:
+        from grad_trainer.errors import RecipeConfigError, RecipeDataError
+
+        with self._shared_session() as (eng, session, prompt, long_prompt, req):
+            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            sampler = self._score_and_replan(eng)
+            sampler.ensure_ready()
+            worker = sampler._proc
+            self.assertEqual(sampler._solo_context.last, 2048)
+            for failure in ("solo_oom", "solo_short", "solo_oom_shrink"):
+                sampler._solo_retry_after = 0.0  # expire the previous probe's backoff
+                with self.subTest(failure=failure), mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": failure}):
+                    with self.assertRaises(RecipeDataError):
+                        session.validate_sample_prompts(req, [(long_prompt, False, ())])
+                    self.assertIsNot(eng._sampler._proc, worker)
+                    worker = eng._sampler._proc
+                    self.assertIsNotNone(eng.model)
+                    limit = 900 if failure == "solo_oom_shrink" else 1024
+                    self.assertEqual(eng.sample_max_len(), limit)
+                    self.assertIsNone(sampler._init_error)
+                    self.assertEqual(sampler._solo_context.last, 2048)
+                    self.assertGreater(sampler._solo_retry_after, time.monotonic())
+                    # Batch validation and execution may ask for the same budget twice.
+                    with self.assertRaises(RecipeDataError):
+                        session.validate_sample_prompts(req, [(long_prompt, False, ())])
+                    chat = {"prompts": [{"messages": []}], "max_tokens": 2}
+                    rendered = [([prompt[0]] * (limit - 1), False, ())]
+                    session.validate_sample_prompts(chat, rendered)
+                    result = session._sample(chat, weights="current", abort=None, seed=3, pre_prompts=rendered)
+                    self.assertEqual(result[0][2], 1)
+                    samples = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+                    self.assertEqual(len(samples[0][0]["tokens"]), 2)
+                    self.assertIs(eng._sampler._proc, worker)
+
+            # A larger shared cache can be retried after the cooldown.
+            sampler.close()
+            sampler._shared_context = replace(sampler._shared_context, retry_after=0.0)
+            sampler._solo_retry_after = 0.0
+            sampler.ensure_ready()
+            self.assertEqual(eng.sample_max_len(), 1024)
+
+            # A short shared restart followed by a failed solo attempt must
+            # preserve the previously working target for the next recovery.
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom_warm_short"}):
+                with self.assertRaises(RecipeConfigError):
+                    sampler.ensure_ready()
+            self.assertEqual(sampler._shared_context.target, 1024)
+            eng.ensure_torch_model()  # scoring makes the shared plan the next startup
+            self.assertIs(eng._sampler, sampler)
+            sampler._init_error_until = sampler._solo_retry_after = 0.0
+            sampler.ensure_ready()
+            self.assertFalse(sampler._vllm_only)
+            self.assertEqual(eng.sample_max_len(), 1024)
+
+            # When neither worker started, repeated queries must not report
+            # stale limits or launch another worker until backoff expires.
+            log = self.tmpdir() / "failures.jsonl"
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init", "FAKE_VLLM_LOG": str(log)}):
+                with self.assertRaisesRegex(RecipeConfigError, "Shared vLLM worker recovery failed"):
+                    session.validate_sample_prompts(req, [(long_prompt, False, ())])
+                with self.assertRaisesRegex(RecipeConfigError, "Shared vLLM worker recovery failed"):
+                    eng.sample_max_len()
+                with self.assertRaisesRegex(RecipeConfigError, "Shared vLLM worker recovery failed"):
+                    eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
+            self.assertEqual([m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"], [0.9, 0.75])
+            self.assertEqual(sampler._warm_retry_after, 0.0)
+            self.assertGreater(sampler._init_error_until, time.monotonic())
+            sampler._init_error_until = sampler._solo_retry_after = 0.0
+            # PyTorch is still loaded. Shared startup can now fit a smaller
+            # cache and should keep serving even if solo is still unavailable.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom_shrink"}):
+                self.assertEqual(eng.sample_max_len(len(prompt) + 2), 900)
+                eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertIsNone(sampler._init_error)
+            self.assertIsNotNone(eng.model)
+            sampler.close()
+            sampler._shared_context = replace(sampler._shared_context, retry_after=0.0)
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "warm_large_oom"}):
+                sampler.ensure_ready()
+            self.assertEqual(eng.sample_max_len(), 900)
+            self.assertIsNotNone(eng.model)
+            sampler.close()
+            sampler.ensure_ready()
+            self.assertEqual(eng.sample_max_len(), 900)
+            sampler._solo_retry_after = 0.0
+            eng.sample([long_prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(eng.sample_max_len(), 2048)
+            self.assertIsNone(eng.model)
+
+            # Preserve both the working shared size and the growth target.
+            sampler = self._score_and_replan(eng)
+            self.assertEqual(sampler._shared_context.last, 900)
+            self.assertEqual(sampler._shared_context.target, 1024)
+            sampler.ensure_ready()
+            self.assertEqual(eng.sample_max_len(), 900)
+            sampler.close()
+            sampler._shared_context = replace(sampler._shared_context, retry_after=0.0)
+            sampler.ensure_ready()
+            self.assertEqual(eng.sample_max_len(), 1024)
+
+    def test_failed_torch_reload_keeps_both_startup_plans(self) -> None:
+        from grad_trainer.errors import RecipeConfigError
+
+        with self._shared_session() as (eng, session, prompt, long_prompt, req):
+            sampler = eng._sampler
+
+            # A broken PyTorch reload must not prevent solo generation once
+            # startup can be retried.
+            def fail_both() -> None:
+                with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom"}), mock.patch.object(
+                    eng.runtime.adapter, "load", side_effect=RuntimeError("torch unavailable")
+                ):
+                    with self.assertRaisesRegex(RecipeConfigError, "torch unavailable"):
+                        session.validate_sample_prompts(req, [(long_prompt, False, ())])
+                self.assertIsNone(eng.model)
+                sampler._init_error_until = sampler._solo_retry_after = 0.0
+
+            # If scoring is the next operation after both startup attempts
+            # fail, reloading torch must preserve the solo fallback.
+            sampler.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init"}):
+                with self.assertRaises(RecipeConfigError):
+                    sampler.ensure_ready()
+            self.assertIsNone(eng.model)
+            eng.ensure_torch_model()
+            self.assertIs(eng._sampler, sampler)
+            self.assertEqual(eng.sample_batch_tokens, sampler._vllm_batch_tokens)
+            self.assertIsNotNone(sampler._solo_plan)
+            sampler._init_error_until = sampler._solo_retry_after = 0.0
+            sampler.ensure_ready()
+
+            fail_both()
+            # With PyTorch absent we try solo first. If it still fails, a
+            # recovered torch loader should let this very request run shared.
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_oom"}):
+                samples = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(len(samples[0][0]["tokens"]), 2)
+            self.assertIsNotNone(eng.model)
+            self.assertFalse(sampler._vllm_only)
+            self.assertIsNotNone(sampler._solo_plan)
+            sampler._solo_retry_after = 0.0
+
+            fail_both()
+            with mock.patch.object(eng.runtime.adapter, "load", side_effect=AssertionError("unexpected torch reload")):
+                samples = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            self.assertEqual(len(samples[0][0]["tokens"]), 2)
+            self.assertTrue(sampler._vllm_only)
+
+    def test_strict_replan_retries_original_worker_on_oom_or_lost_context(self) -> None:
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import SampleItem, _GiB
+
+        resolved = resolve_model(QWEN_ID)
+        real_load = tc.load_causal_lm
+
+        def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        for failure in ("warm_oom", "warm_short"):
+            root = self.tmpdir()
+            log = root / "worker.jsonl"
+            env = {"GRAD_SAMPLER": "vllm", "FAKE_VLLM_MODE": failure, "FAKE_VLLM_LOG": str(log)}
+            with self.subTest(failure=failure), mock.patch.dict(os.environ, env), mock.patch(
+                "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
+            ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+                "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+            ), mock.patch.object(tc, "load_causal_lm", new=load_cpu):
+                eng = LoraEngine.load(
+                    QWEN_ID, ADAPTER, device=torch.device("cuda", 0), seed=3, resolved=resolved, sample_only=True
+                )
+                self.addCleanup(eng.close)
+                eng._sampler._worker_script = _write_fake_worker(root)
+                limit = eng.sample_max_len()
+                prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+                eng.ensure_torch_model()
+                self.assertIsNotNone(eng.model)
+                self.assertEqual(eng.sample_max_len(), limit)
+                eng.device = torch.device("cpu")
+                items = [
+                    SampleItem(prompt, 1, 0, 1.0, 1.0, [], [], 1, prompt_logprobs=True),
+                    SampleItem(prompt, 1, 2, 1.0, 1.0, [], [], 2),
+                ]
+                scores, generated = eng.sample_many(items)
+                self.assertEqual(len(scores[0]["prompt_logprobs"]), len(prompt))
+                self.assertTrue(generated[0]["tokens"])
+                self.assertIsNone(eng.model)
+                self.assertEqual(eng.sample_max_len(), limit)
+                self.assertTrue(eng._sampler._vllm_only)
+                cmds = [e["msg"] for e in _read_events(log) if e["event"] == "cmd"]
+                self.assertEqual([m["gpu_memory_utilization"] for m in cmds if m["cmd"] == "init"], [0.9, 0.75, 0.9])
+                self.assertEqual(sum(m["cmd"] == "sample" for m in cmds), 1)
+                eng.close()
+
+    def test_strict_worker_restarts_after_scoring_without_rewinding_rng(self) -> None:
+        import weakref
+        from types import SimpleNamespace
+
+        import numpy as np
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import _GiB
+
+        resolved = resolve_model(QWEN_ID)
+        real_load = tc.load_causal_lm
+
+        def load_cpu(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "vllm"}), mock.patch(
+            "torch.cuda.get_device_properties", return_value=SimpleNamespace(total_memory=80 * _GiB)
+        ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+            "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+        ), mock.patch.object(tc, "load_causal_lm", new=load_cpu):
+            eng = LoraEngine.load(
+                QWEN_ID, ADAPTER, device=torch.device("cuda", 0), seed=3, resolved=resolved, sample_only=True
+            )
+            self.addCleanup(eng.close)
+            eng._sampler._worker_script = _write_fake_worker(self.tmpdir())
+            prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+            eng.take_snapshot(1)
+            eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0)
+            rng = torch.get_rng_state()
+            eng.device = torch.device("cpu")  # no second vLLM plan is possible
+            original_budgets = (eng.micro_batch_tokens, eng.sample_batch_tokens)
+            with mock.patch.object(eng.runtime.adapter, "attach", side_effect=RuntimeError("attach failed")):
+                with self.assertRaisesRegex(RuntimeError, "attach failed"):
+                    eng.ensure_torch_model()
+            self.assertEqual((eng.micro_batch_tokens, eng.sample_batch_tokens), original_budgets)
+            self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+            eng.forward([Datum(tokens=np.array(prompt))], weights="snapshot:1")
+            self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+            ref = weakref.ref(eng.model)
+            self.assertEqual(eng.sample_max_len(), eng._sampler._known_max_model_len)
+            self.assertIsNone(eng._sampler._proc)
+            self.assertIsNotNone(ref())
+            out = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=1, top_p=1.0, weights="snapshot:1")
+            self.assertIsNone(ref())
+            self.assertTrue(out[0][0]["tokens"])
+            self.assertFalse(torch.equal(torch.get_rng_state(), rng))
+            scored = eng.sample([prompt], num_samples=1, max_tokens=1, temperature=0.5, top_p=1.0, prompt_logprobs=True)
+            self.assertEqual(len(scored[0][0]["prompt_logprobs"]), len(prompt))
+
+    def test_sample_only_cuda_skips_torch_load_and_loads_lazily_on_forward(self) -> None:
+        from types import SimpleNamespace
+
+        import numpy as np
+        import torch
+
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+        from grad_trainer.models import resolve_model
+        from grad_trainer.sampler import HFSampler, VLLMSampler, _GiB
+
+        resolved = resolve_model(QWEN_ID)
+        fake_props = SimpleNamespace(total_memory=80 * _GiB)
+
+        def fake_load_causal_lm(res: Any, dev: Any, *, packed: bool = False) -> Any:
+            return real_load(res, torch.device("cpu"), packed=packed)
+
+        real_load = tc.load_causal_lm
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+            "torch.cuda.get_device_properties", return_value=fake_props
+        ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+            "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+        ), mock.patch("grad_trainer.sampler._available_host_ram_bytes", return_value=200 * _GiB), mock.patch(
+            "grad_trainer.backends.torch_common.load_causal_lm", side_effect=fake_load_causal_lm
+        ) as mock_load:
+            eng = LoraEngine.load(
+                QWEN_ID,
+                ADAPTER,
+                device=torch.device("cuda", 0),
+                seed=3,
+                resolved=resolved,
+                sample_only=True,
+            )
+            # Duplicate PyTorch weights were NOT loaded on GPU.
+            self.assertEqual(mock_load.call_count, 0)
+            self.assertIsNone(eng.model)
+            self.assertIsNone(eng.lm)
+            self.assertIsInstance(eng._sampler, VLLMSampler)
+            assert isinstance(eng._sampler, VLLMSampler)
+            self.assertEqual(eng._sampler.memory_mode, "coresident")
+            self.assertEqual(eng._sampler.gpu_memory_utilization, 0.9)
+
+            # Metadata, token validation, stop ids, snapshots, and adapter resolution work without PyTorch.
+            prompt = eng.prompt_tokens([{"role": "user", "content": "Hi"}])
+            eng.check_tokens([prompt], "prompts")
+            self.assertTrue(eng.stop_ids())
+            eng.take_snapshot(1)
+            self.assertIsNone(eng._sampler._resolve_lora("current"))
+            self.assertIsNone(eng._sampler._resolve_lora("base"))
+            self.assertIsNone(eng._sampler._resolve_lora("snapshot:1"))
+
+            ext_dir = self.tmpdir() / "ext_adapter"
+            ext_dir.mkdir()
+            eng.register_external_adapter("artifact:demo", ext_dir)
+            ext_spec = eng._sampler._resolve_lora("artifact:demo")
+            self.assertIsNotNone(ext_spec)
+            assert ext_spec is not None
+            self.assertEqual(ext_spec["path"], str(ext_dir))
+
+            # Run the subprocess protocol before switching to a real CPU forward.
+            worker = eng._sampler
+            worker._worker_script = _write_fake_worker(self.tmpdir())
+            self.addCleanup(eng.close)
+            out = eng.sample([prompt], num_samples=1, max_tokens=2, temperature=0, top_p=1.0, seed=7)
+            self.assertTrue(out[0][0]["tokens"])
+            # Auto mode should restart directly at a recently reduced cache.
+            self.assertEqual(worker.max_model_len, 2048)
+            worker.close()
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "solo_medium"}):
+                worker.ensure_ready()
+            self.assertEqual(worker.max_model_len, 1400)
+            worker.close()
+            worker.ensure_ready()
+            self.assertEqual(worker.max_model_len, 1400)
+            self.assertEqual(mock_load.call_count, 0)
+            proc = worker._proc
+            self.assertIsNotNone(proc)
+            eng.device = torch.device("cpu")
+            lps, _ = eng.forward([Datum(tokens=np.array(prompt))], weights="snapshot:1")
+            self.assertEqual(mock_load.call_count, 1)
+            self.assertIsNotNone(proc.poll())
+            self.assertEqual(eng.sample_batch_tokens, worker._hf_sample_batch_tokens)
+            self.assertIsNotNone(eng.model)
+            self.assertEqual(len(lps[0]), len(prompt))
+            self.assertIsInstance(eng._sampler, HFSampler)
+            eng.close()
+
+        # Starting sample_only from an adapter directory resolves directly without loading PyTorch.
+        trained_eng = engine()
+        art_dir = self.tmpdir() / "init_art"
+        trained_eng.export_peft(art_dir)
+        with mock.patch.dict(os.environ, {"GRAD_SAMPLER": "auto"}), mock.patch(
+            "torch.cuda.get_device_properties", return_value=fake_props
+        ), mock.patch("grad_trainer.sampler._vllm_importable", return_value=True), mock.patch(
+            "grad_trainer.sampler._cuda_memory_bytes", return_value=(80 * _GiB, 78 * _GiB)
+        ), mock.patch("grad_trainer.sampler._available_host_ram_bytes", return_value=200 * _GiB), mock.patch(
+            "grad_trainer.backends.torch_common.load_causal_lm", side_effect=fake_load_causal_lm
+        ) as mock_load:
+            adapted = LoraEngine.load(
+                QWEN_ID,
+                ADAPTER,
+                device=torch.device("cuda", 0),
+                seed=3,
+                adapter_dir=art_dir,
+                resolved=resolved,
+                sample_only=True,
+            )
+            self.assertEqual(mock_load.call_count, 0)
+            self.assertIsNone(adapted.model)
+            assert isinstance(adapted._sampler, VLLMSampler)
+            adapted.take_snapshot(2)
+            cur = adapted._sampler._resolve_lora("current")
+            ini = adapted._sampler._resolve_lora("initial")
+            snp = adapted._sampler._resolve_lora("snapshot:2")
+            self.assertIsNotNone(cur)
+            assert cur is not None and ini is not None and snp is not None
+            self.assertEqual(cur["path"], str(art_dir))
+            self.assertEqual(cur["id"], ini["id"])
+            self.assertEqual(cur["id"], snp["id"])
+            self.assertIsNone(adapted._sampler._resolve_lora("base"))
+            # An init failure should fall back once and preserve the starting
+            # adapter and its snapshots, even after the subprocess exits.
+            adapted._sampler._worker_script = _write_fake_worker(self.tmpdir())
+            self.addCleanup(adapted.close)
+            adapted.device = torch.device("cpu")
+            with mock.patch.dict(os.environ, {"FAKE_VLLM_MODE": "fail_init"}):
+                result = adapted.sample(
+                    [prompt], num_samples=1, max_tokens=2, temperature=0, top_p=1.0, weights="snapshot:2"
+                )
+            self.assertTrue(result[0][0]["tokens"])
+            self.assertTrue(adapted.params)
+            self.assertEqual(set(adapted.snapshots[2]), set(adapted.params))
+            self.assertEqual(mock_load.call_count, 1)
+            self.assertIsInstance(adapted._sampler._fallback, HFSampler)
+            adapted.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

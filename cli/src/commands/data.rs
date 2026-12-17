@@ -1,6 +1,9 @@
 //! `grad models`, `grad datasets`, `grad import`, `grad imports`, `grad render`.
 
 mod csv;
+mod local;
+
+pub(crate) use local::read_records;
 
 use grad_sdk::{
     recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,
@@ -24,6 +27,40 @@ use crate::tui::inline::{
     kv_lines, progress_bar, progress_fraction, sanitize_inline_text, spinner_enabled, Paint,
     Spinner,
 };
+
+/// `grad datasets push`, also used by `grad train` to push a local file first.
+pub(crate) async fn push_file(
+    out: &Out,
+    c: &Client,
+    name: &str,
+    file: &std::path::Path,
+    batch_size: usize,
+) -> CliResult<grad_sdk::Dataset> {
+    let opts = PushOptions {
+        batch_records: batch_size,
+        ..Default::default()
+    };
+    let json_mode = out.json;
+    let d = c
+        .datasets()
+        .push_file(name, file, &opts, |p| {
+            if !json_mode {
+                eprintln!(
+                    "  pushed {} records ({} batches)",
+                    thousands(p.records_sent as i64),
+                    p.batches_sent
+                );
+            }
+        })
+        .await?;
+    out.line(format!(
+        "✓ Dataset {}: {} records (version {})",
+        d.name,
+        thousands(d.record_count),
+        d.version
+    ));
+    Ok(d)
+}
 
 /// `resolved>=0.8` -> ("resolved", ">=0.8"); the server validates the condition.
 fn score_condition(spec: &str) -> CliResult<(String, Value)> {
@@ -212,6 +249,7 @@ pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
                 model: a.model.clone(),
                 train_on: a.train_on.as_deref().map(Into::into),
                 thinking: a.thinking.as_deref().map(Into::into),
+                reasoning_effort: a.reasoning_effort.as_deref().map(Into::into),
                 preserve_thinking: a.preserve_thinking.then_some(true),
                 limit: Some(a.limit),
             },
@@ -366,7 +404,21 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             )?;
             out.done(&res)
         }
-        DatasetsCmd::Get { name } => {
+        DatasetsCmd::Inspect { input } if local::is_path(&input) => {
+            local::inspect(out, input.as_ref())
+        }
+        DatasetsCmd::Validate {
+            file,
+            recipe,
+            model,
+        } => local::validate(out, &file, recipe.as_deref(), model.as_deref()),
+        DatasetsCmd::Preview {
+            file,
+            recipe,
+            model,
+            limit,
+        } => local::preview(out, &file, &recipe, model.as_deref(), limit as usize),
+        DatasetsCmd::Get { name } | DatasetsCmd::Inspect { input: name } => {
             let c = ctx.client().await?;
             let d = c.datasets().get(&name).await?;
             print_dataset(out, &d);
@@ -433,33 +485,11 @@ pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
             file,
             batch_size,
         } => {
-            let c = ctx.client().await?;
             if batch_size == 0 || batch_size > 50_000 {
                 return Err(CliError::usage("--batch-size must be between 1 and 50000"));
             }
-            let opts = PushOptions {
-                batch_records: batch_size,
-                ..Default::default()
-            };
-            let json_mode = out.json;
-            let d = c
-                .datasets()
-                .push_file(&name, &file, &opts, |p| {
-                    if !json_mode {
-                        eprintln!(
-                            "  pushed {} records ({} batches)",
-                            thousands(p.records_sent as i64),
-                            p.batches_sent
-                        );
-                    }
-                })
-                .await?;
-            out.line(format!(
-                "✓ Dataset {}: {} records (version {})",
-                d.name,
-                thousands(d.record_count),
-                d.version
-            ));
+            let c = ctx.client().await?;
+            let d = push_file(out, &c, &name, &file, batch_size).await?;
             out.done(&d)
         }
         DatasetsCmd::Records {

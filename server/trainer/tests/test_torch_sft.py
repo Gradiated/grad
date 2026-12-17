@@ -255,7 +255,10 @@ class SFTTests(TorchCase):
         ):
             with self.subTest(label):
                 cfg = {**CONFIG, "thinking": thinking, "reduction": reduction, "split": {"eval_fraction": 0.0}}
+                if thinking == "on":
+                    cfg["reasoning_effort"] = "low"
                 task = SFTTask(parse_train_spec("sft", cfg), recs, [], self.tmpdir())
+                self.assertEqual(task.manifest().get("reasoning_effort"), cfg.get("reasoning_effort"))
                 im_end_ids = task.tokenizer.encode("<|im_end|>", add_special_tokens=False)
                 self.assertEqual(len(im_end_ids), 1)
                 im_end = im_end_ids[0]

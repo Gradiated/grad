@@ -434,6 +434,7 @@ pub fn env_eval_args(ctx: &Ctx, a: &EvalRunArgs) -> CliResult<Vec<String>> {
     flag("dataset", a.dataset.clone());
     flag("dataset-version", a.dataset_version.map(|v| v.to_string()));
     flag("inference-url", a.inference_url.clone());
+    flag("reasoning-effort", a.reasoning_effort.clone());
     flag("inference-key-env", a.inference_key_env.clone());
     flag("name", a.name.clone());
     flag("baseline", a.baseline.clone());

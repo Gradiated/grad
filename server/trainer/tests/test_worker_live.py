@@ -1,4 +1,4 @@
-"""Live protocol test: TrainerWorker against a real server/api process."""
+"""Live protocol test: TrainerWorker against a real grad-server process."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-from fixtures.live_server import LiveServer, http as _http
+from fixtures.live_server import LiveServer, http as _http, wait_for_import
 from fixtures.stub_runners import StubRunner
 
 from grad_trainer.worker import FileToken, TrainerWorker, WorkerAuthError
@@ -48,9 +48,14 @@ class LiveWorkerTest(unittest.TestCase):
             self.assertEqual(status, 202)
             run_id = json.loads(body)["id"]
 
+            with self.assertRaises(WorkerAuthError) as rejected:
+                TrainerWorker(server_url=base, workdir=tmp_dir / "unauthenticated").claim()
+            self.assertEqual(rejected.exception.status, 401)
+
             runner = StubRunner(steps=3, checkpoint_at=2)
             worker = TrainerWorker(
                 server_url=base,
+                api_key=server.trainer_key,
                 worker_id="live-worker",
                 workdir=tmp_dir / "work",
                 recipe_runner_factory=lambda _kind: runner,
@@ -166,14 +171,16 @@ class LiveWorkerTest(unittest.TestCase):
 
             worker = TrainerWorker(
                 server_url=base,
+                api_key=server.trainer_key,
                 worker_id="import-worker",
                 workdir=tmp_dir / "work-import",
                 kinds=["import"],
             )
             self.assertIsNotNone(worker.run_once())
 
-            _, body, _ = _http(f"{base}/v1/imports/{import_id}")
-            self.assertEqual(json.loads(body)["status"], "completed")
+            imported = wait_for_import(f"{base}/v1/imports/{import_id}")
+            self.assertEqual(imported["status"], "completed", imported)
+            self.assertEqual(imported["dataset_version"], 1)
 
             _, pushed_body, _ = _http(f"{base}/v1/datasets/pushed/records")
             _, imported_body, _ = _http(f"{base}/v1/datasets/imported/records")
@@ -208,7 +215,7 @@ class LiveLeaseTokenTest(unittest.TestCase):
     port, a worker trains with it from GRAD_WORKER_TOKEN_FILE, revoking it locks the worker out."""
 
     def test_mint_train_revoke(self) -> None:
-        server = LiveServer(self, "--auth", "api_key")
+        server = LiveServer(self, auth="api_key")
         base, internal = server.base, server.info["internal_url"]
         admin = {"Authorization": f"Bearer {server.info['api_key']}"}
         orchestrator = {"Authorization": f"Bearer {server.info['orchestrator_key']}"}
