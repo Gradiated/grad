@@ -146,7 +146,7 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 		// Keep the directory literal for both publishing and cleanup. Join
 		// would simplify symlink/.. and Glob would interpret pattern characters.
 		dir := path
-		driveRelative := dir == filepath.VolumeName(dir) && strings.HasSuffix(dir, ":")
+		driveRelative := len(dir) == 2 && dir == filepath.VolumeName(dir) && dir[1] == ':'
 		if len(dir) > 0 && !os.IsPathSeparator(dir[len(dir)-1]) && !driveRelative {
 			dir += string(os.PathSeparator)
 		}
