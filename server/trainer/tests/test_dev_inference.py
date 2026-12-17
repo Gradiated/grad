@@ -1,4 +1,4 @@
-"""grad-dev-inference: the CPU OpenAI-compatible service of ``grad local up`` (its grad-dev-inference pane) (torch)."""
+"""grad-dev-inference: the CPU OpenAI-compatible development service (torch)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ KEY = "grad_local_test_key"
 
 
 def judge_prompt(response: str, reference: str | None) -> list[dict[str, Any]]:
-    """The layout of grad's judge prompt (server/api/src/services/evals/scoring.ts buildJudgeMessages)."""
+    """The layout of grad's judge prompt (server/rust/src/evals/scoring.rs)."""
     content = "\n\n".join(
         [
             "Criteria:\nIs it right?",
@@ -53,9 +53,9 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 400)
 
     def test_matches_the_judge_prompt_the_eval_worker_sends(self) -> None:
-        scoring = (REPO / "server" / "api" / "src" / "services" / "evals" / "scoring.ts").read_text()
-        for line in ("`Response:\\n${", "`Reference answer:\\n${input.reference ?? \"(none)\"}`", '.join("\\n\\n")'):
-            self.assertIn(line, scoring)
+        prompts = json.loads((REPO / "tests" / "fixtures" / "wire" / "judge-prompts.json").read_text())
+        for case in prompts:
+            self.assertEqual(dev_inference.judge_score(case["messages"]), case["score"])
 
 
 class FakeGradServer:
@@ -169,6 +169,25 @@ class ServiceTests(TorchCase):
         self.assertLessEqual(out["usage"]["prompt_tokens"], dev_inference.CONTEXT_TOKENS - 8)
         self.assertLessEqual(out["usage"]["completion_tokens"], 8)
 
+    def test_local_generation_uses_the_exported_effort(self) -> None:
+        from unittest.mock import Mock
+
+        model = Mock(device="cpu")
+        model.generate.side_effect = lambda **kwargs: kwargs["input_ids"]
+        tokenizer = Mock(eos_token_id=1, pad_token_id=0)
+        tokenizer.encode.return_value = [1]
+        loaded = dev_inference.LoadedModel(model, tokenizer, template_revision="qwen3.8@1", reasoning_effort="low")
+        dev_inference.generate(loaded, [{"role": "user", "content": "Hi"}], tools=None, max_tokens=4, temperature=0)
+        self.assertIn("Reasoning effort is set to low", tokenizer.encode.call_args.args[0])
+        store = Mock()
+        store.get.return_value = loaded
+        service = dev_inference.Service(store)
+        body = {"model": "m", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4}
+        service.chat({**body, "reasoning_effort": "medium"}, None)
+        self.assertNotIn("Reasoning effort is set to low", tokenizer.encode.call_args.args[0])
+        service.chat(body, None)
+        self.assertIn("Reasoning effort is set to low", tokenizer.encode.call_args.args[0])
+
     def test_serves_tools_conversations(self) -> None:
         tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
         status, out = self.chat(QWEN_ID, tools=tools, max_tokens=4)
@@ -260,7 +279,7 @@ class ServiceTests(TorchCase):
             self.assertEqual(art_status, 200, art_out)
             self.assertEqual(art_out["model"], "small-sft@1")
 
-    def test_dev_models_context_length_parity_with_dev_models_yml_and_cache_rebuild(self) -> None:
+    def test_dev_models_context_length_parity_with_catalog_and_cache_rebuild(self) -> None:
         import os
         import shutil
         import tempfile
@@ -268,10 +287,9 @@ class ServiceTests(TorchCase):
 
         from grad_trainer import dev_models
 
-        compose = (REPO / "cli" / "assets" / "dev-models.yml").read_text()
-        start = compose.index("[{")
-        extras = json.loads(compose[start : compose.index("}]", start) + 2].replace("\n", " "))
-        by_id = {entry["id"]: entry for entry in extras}
+        models = json.loads((REPO / "core" / "data" / "catalog.json").read_text())
+        by_id = {model["id"]: model for model in models if model["dev"]}
+        self.assertEqual(set(by_id), set(dev_models.DEV_MODELS))
         self.assertIn("rl", by_id[dev_models.QWEN_ID]["calibrated_lrs"])
         self.assertIn("decision", by_id[dev_models.QWEN_ID]["calibrated_lrs"])
 

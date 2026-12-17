@@ -394,6 +394,8 @@ class RLLiveTests(_LiveCase):
                             limit=2,
                             samples=1,
                             max_tokens=8,
+                            # Unseeded tiny-model output can contain NUL, which PostgreSQL JSONB rejects.
+                            seed=42,
                             max_concurrency=2,
                         ).wait(timeout=180)
                     finally:

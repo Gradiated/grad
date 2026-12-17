@@ -10,13 +10,29 @@ from pathlib import Path
 from typing import Any
 
 from grad_trainer import segments
-from grad_trainer.parts import Part, PartWriter, record_error
+from grad_trainer.parts import Part, PartWriter, record_error, validate_part
 from grad_trainer.records import RESET_RECORD
 
 MSG = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
 
 
 class PartWriterTests(unittest.TestCase):
+    def test_worker_validates_data_pages_before_upload(self) -> None:
+        import pyarrow.parquet as pq
+
+        writer = self.writer()
+        writer.write([{"id": "test", "messages": MSG}])
+        writer.close()
+        part, blob = self.parts[0]
+        part.path.write_bytes(blob)
+        validate_part(part)
+        # Keep the header and footer intact while destroying a page header.
+        offset = pq.read_metadata(part.path).row_group(0).column(0).data_page_offset
+        part.path.write_bytes(blob[:offset] + bytes(8) + blob[offset + 8:])
+        self.assertEqual(pq.read_metadata(part.path).num_rows, 1)
+        with self.assertRaises((OSError, ValueError)):
+            validate_part(part)
+
     def test_timestamps_and_a_reset_only_part(self) -> None:
         w = self.writer()
         w.write([{"id": "a", "messages": MSG, "timestamp": "2025-01-02T03:04:05Z"}, {"id": "b", "messages": MSG, "timestamp": "2024-06-01"}])

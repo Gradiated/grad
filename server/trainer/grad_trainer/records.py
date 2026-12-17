@@ -35,7 +35,7 @@ SCORE_FILTER = "score_filter"
 # A full source sync starts with this record: everything before it is dropped on read.
 RESET_RECORD: dict[str, Any] = {"id": "grad:reset", "metadata": {DATASET_RESET: True}}
 
-# DatasetRecord fields kept verbatim from native rows (server/api/src/contracts/datasets.ts).
+# DatasetRecord fields kept verbatim from native rows (spec/openapi.yaml).
 NATIVE_FIELDS = (
     "id", "session_id", "group_id", "messages", "tools", "prompt", "completion", "chosen",
     "rejected", "query", "positive", "negatives", "state", "questions", "expected_output",

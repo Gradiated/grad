@@ -509,6 +509,29 @@ class HarnessEnvironmentTests(unittest.TestCase):
                 self.assertEqual(traj.text, f"solved-{fmt}")
             self.assertTrue(all(sb.closed for sb in provider.created))
 
+    def test_policy_proxy_matches_native_effort_precedence(self) -> None:
+        from grad.sandbox_env import _PolicyProxy
+
+        policy = _ScriptedPolicy([{"role": "assistant", "content": "ok"}])
+        with _PolicyProxy(policy, reasoning_effort="medium") as proxy:
+            for path, options, expected in [
+                ("chat/completions", {}, "medium"),
+                ("chat/completions", {"reasoning_effort": "high"}, "xhigh"),
+                ("messages", {"reasoning_effort": "minimal"}, "low"),
+                ("messages", {"output_config": {"effort": "max"}, "reasoning_effort": "low"}, "xhigh"),
+            ]:
+                request = urllib.request.Request(
+                    f"{proxy.base_url}/v1/{path}",
+                    data=json.dumps({"messages": [{"role": "user", "content": "hi"}], **options}).encode(),
+                )
+                with urllib.request.urlopen(request, timeout=5.0) as response:
+                    self.assertEqual(response.status, 200)
+                self.assertEqual(policy.requests[-1].reasoning_effort, expected)
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(f"{proxy.base_url}/v1/messages", data=b'{"output_config":{"effort":42}}', timeout=5.0)
+            self.assertEqual(error.exception.code, 400)
+            self.assertEqual(len(policy.requests), 4)
+
     def test_captures_exact_tokens_from_snapshot_proxy(self) -> None:
         from test_trainer_endpoint import FakeEndpointSnapshot
 

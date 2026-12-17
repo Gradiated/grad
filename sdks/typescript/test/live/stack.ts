@@ -1,7 +1,7 @@
 /**
- * Starts tests/harness/stack.ts (the shared live stack) for the live tests.
- * They skip cleanly when server/api/node_modules is missing (run
- * `pnpm -C server/api install --frozen-lockfile`) or GRAD_SKIP_LIVE=1.
+ * Starts grad-test-stack (the shared live stack) for the live tests.
+ * They skip cleanly when the binary is missing (run
+ * `cargo build --bin grad-test-stack --bin grad-server`) or GRAD_SKIP_LIVE=1.
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -10,9 +10,10 @@ import path from "node:path";
 
 import { repoRoot } from "../helpers.js";
 
-const apiDir = path.join(repoRoot, "server", "api");
-const tsx = path.join(apiDir, "node_modules", ".bin", "tsx");
-const harness = path.join(repoRoot, "tests", "harness", "stack.ts");
+const harness = path.resolve(
+  repoRoot,
+  process.env.GRAD_TEST_STACK ?? path.join(process.env.CARGO_TARGET_DIR ?? "target", "debug", "grad-test-stack"),
+);
 
 export interface StackInfo {
   base_url: string;
@@ -43,8 +44,7 @@ export const torchPython = (): string | undefined => {
 /** Why live tests cannot run here, or undefined. */
 export const liveSkipReason = (worker = "none"): string | undefined => {
   if (process.env.GRAD_SKIP_LIVE === "1") return "GRAD_SKIP_LIVE=1";
-  if (!existsSync(tsx)) return `${tsx} missing (run \`pnpm -C server/api install --frozen-lockfile\`)`;
-  if (!existsSync(harness)) return `${harness} missing`;
+  if (!process.env.GRAD_TEST_STACK && !existsSync(harness)) return `${harness} not built`;
   if (worker === "torch" && !torchPython()) return "GRAD_TRAINER_PYTHON (a Python with torch, transformers and peft) is not set";
   return undefined;
 };
@@ -65,8 +65,8 @@ export class Stack {
   }
 
   static async start(options: { cloud?: boolean; worker?: "none" | "reference" | "torch"; timeoutMs?: number } = {}): Promise<Stack> {
-    const args = [harness, "--worker", options.worker ?? "none", "--auth", "api_key", ...(options.cloud ? ["--cloud"] : [])];
-    const child = spawn(tsx, args, { cwd: apiDir, stdio: ["pipe", "pipe", "pipe"], env: process.env });
+    const args = ["--worker", options.worker ?? "none", "--auth", "api_key", ...(options.cloud ? ["--cloud"] : [])];
+    const child = spawn(harness, args, { cwd: repoRoot, stdio: ["pipe", "pipe", "pipe"], env: process.env });
     let stdout = "";
     let stderr = "";
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -86,6 +86,10 @@ export class Stack {
             reject(error);
           }
         }
+      });
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
       });
       child.once("exit", (code) => {
         clearTimeout(timer);

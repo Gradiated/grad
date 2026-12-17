@@ -1,5 +1,5 @@
 //! `grad doctor`: fast diagnostics for config, credentials, server reachability,
-//! Docker/local stack, host resources (disk, /dev/shm, GPU) and Python SDK parity.
+//! local runtime, host resources (disk, /dev/shm, GPU) and Python SDK parity.
 
 use grad_sdk::config::{self, ConfigFile, Profile, Source, DEFAULT_BASE_URL};
 use grad_sdk::{Client, Error as SdkError};
@@ -130,7 +130,7 @@ fn check_config(
             return Check::fail(
                 "config",
                 e.to_string(),
-                "Fix the config file (`grad config path`) or run `grad login`.",
+                "Check the selected profile and configuration with `grad config path`.",
             );
         }
     };
@@ -260,7 +260,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
         Err(e) if e.code() == "cloud_training_unavailable" => Check::warn(
             "server",
             format!("{} does not serve training yet", cfg.base_url),
-            "Run `grad local up && export GRADIATED_PROFILE=local` for a local stack.",
+            "Run `grad local up -d && export GRADIATED_PROFILE=local` for a local stack.",
         ),
         Err(e) => Check::fail(
             "server",
@@ -268,7 +268,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
                 "ready in {} ms{}, but /v1/base-models failed: {}",
                 ms, ver, e
             ),
-            "Check server logs (`grad local logs grad-server`).",
+            "Check server logs (`grad local logs`).",
         ),
     }
 }
@@ -287,89 +287,22 @@ async fn run_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
     Some((out.status.success(), text))
 }
 
-async fn check_docker(targeting_local: bool) -> Check {
-    let docker = std::env::var("GRAD_DOCKER")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "docker".into());
-
-    let Some((ok, server_ver)) =
-        run_cmd(&docker, &["info", "--format", "{{.ServerVersion}}"]).await
-    else {
-        return Check::warn(
-            "docker",
-            format!("'{}' not found", docker),
-            "Install Docker with Compose v2 to run `grad local up` (optional for remote servers).",
-        );
-    };
-    if !ok || server_ver.is_empty() {
-        return Check::warn(
-            "docker",
-            "Docker daemon is not reachable",
-            "Start the Docker daemon to use `grad local up` (optional for remote servers).",
-        );
-    }
-
-    let compose_ver =
-        match run_cmd(&docker, &["compose", "version", "--short"]).await {
-            Some((true, v)) if !v.is_empty() => v,
-            _ => {
-                return Check::warn(
-                "docker",
-                format!("Docker {} reachable, but `docker compose` v2 is missing", server_ver),
-                "Install the Docker Compose v2 plugin (https://docs.docker.com/compose/install/).",
-            );
-            }
-        };
-
-    let running = match run_cmd(
-        &docker,
-        &[
-            "ps",
-            "--filter",
-            "label=com.docker.compose.project=grad-local",
-            "--format",
-            "{{.Names}}",
-        ],
-    )
-    .await
-    {
-        Some((true, out)) => out.lines().filter(|l| !l.trim().is_empty()).count(),
-        _ => 0,
-    };
-
-    if running > 0 {
-        Check::pass(
-            "docker",
+fn check_local() -> Check {
+    match crate::local::running() {
+        Ok(Some(server)) => Check::pass(
+            "local",
             format!(
-                "Docker {} · Compose {} · {} grad-local container{} running",
-                server_ver,
-                compose_ver,
-                running,
-                if running == 1 { "" } else { "s" }
+                "Running at {} on {} (PID {})",
+                server.url(),
+                server.device,
+                server.pid
             ),
-        )
-    } else if targeting_local {
-        Check::warn(
-            "docker",
-            format!(
-                "Docker {} · Compose {} · local stack stopped",
-                server_ver, compose_ver
-            ),
-            "Run `grad local up` to start the local stack.",
-        )
-    } else {
-        Check::pass(
-            "docker",
-            format!(
-                "Docker {} · Compose {} · local stack stopped (optional)",
-                server_ver, compose_ver
-            ),
-        )
+        ),
+        Ok(None) => Check::pass("local", "Local server stopped"),
+        Err(e) => Check::warn("local", e.message, "Run `grad local status` for details."),
     }
 }
 
-/// Parse `df -Pk <path>` output into `(total_kib, avail_kib)`.
 fn parse_df_kib(output: &str) -> Option<(u64, u64)> {
     let line = output.lines().nth(1)?;
     let cols: Vec<&str> = line.split_whitespace().collect();
@@ -403,6 +336,7 @@ fn evaluate_host(
     disk_avail_kib: Option<u64>,
     shm_total_kib: Option<u64>,
     gpus: &[String],
+    nvidia: bool,
 ) -> Check {
     let mut parts = Vec::new();
     let mut hints = Vec::new();
@@ -427,10 +361,8 @@ fn evaluate_host(
     if let Some(kib) = shm_total_kib {
         let gib = kib as f64 / (1024.0 * 1024.0);
         parts.push(format!("/dev/shm {:.1} GiB", gib));
-        if !gpus.is_empty() && gib < MIN_GPU_SHM_GIB {
-            hints.push(
-                "Colocated VLLMSampler needs >= 2 GiB /dev/shm; set `GRAD_TRAINER_SHM_SIZE=2g` (or `--shm-size=2g`).".into(),
-            );
+        if nvidia && gib < MIN_GPU_SHM_GIB {
+            hints.push("For a colocated VLLMSampler, increase /dev/shm to at least 2 GiB.".into());
         }
     }
 
@@ -468,7 +400,7 @@ async fn check_host() -> Check {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "nvidia-smi".into());
-    let gpus = run_cmd(
+    let mut gpus = run_cmd(
         &nvidia_bin,
         &["--query-gpu=name,memory.total", "--format=csv,noheader"],
     )
@@ -477,7 +409,14 @@ async fn check_host() -> Check {
     .map(|(_, out)| parse_nvidia_smi(&out))
     .unwrap_or_default();
 
-    evaluate_host(disk, shm, &gpus)
+    let nvidia = !gpus.is_empty();
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        gpus.push("Apple Silicon (Metal)".into());
+    }
+    if std::path::Path::new("/dev/kfd").exists() {
+        gpus.push("AMD /dev/kfd detected (ROCm)".into());
+    }
+    evaluate_host(disk, shm, &gpus, nvidia)
 }
 
 fn evaluate_python_sdk(found_version: Option<&str>, cli_version: &str) -> Check {
@@ -513,18 +452,10 @@ async fn check_python_sdk() -> Check {
 pub async fn doctor(ctx: &Ctx) -> CliResult {
     let refresh_res = oauth::ensure_fresh_token(ctx).await;
     let client_res = build_doctor_client(ctx);
-    let targeting_local = client_res
-        .as_ref()
-        .is_ok_and(|c| grad_sdk::config::is_loopback(&c.resolved_config().base_url));
-
     let cfg_check = check_config(&client_res, &refresh_res);
-    let (srv_check, docker_check, host_check, py_check) = tokio::join!(
-        check_server(&client_res),
-        check_docker(targeting_local),
-        check_host(),
-        check_python_sdk(),
-    );
-    let checks = vec![cfg_check, srv_check, docker_check, host_check, py_check];
+    let (srv_check, host_check, py_check) =
+        tokio::join!(check_server(&client_res), check_host(), check_python_sdk(),);
+    let checks = vec![cfg_check, srv_check, check_local(), host_check, py_check];
 
     let pass = checks.iter().filter(|c| c.status == Status::Pass).count();
     let warn = checks.iter().filter(|c| c.status == Status::Warn).count();
@@ -594,7 +525,7 @@ mod tests {
 
     #[test]
     fn host_warns_on_small_shm_with_gpu_and_low_disk() {
-        let ok = evaluate_host(Some(20 * 1024 * 1024), Some(64 * 1024), &[]);
+        let ok = evaluate_host(Some(20 * 1024 * 1024), Some(64 * 1024), &[], false);
         assert_eq!(ok.status, Status::Pass);
         assert!(ok.detail.contains("CPU-only mode"));
 
@@ -602,15 +533,16 @@ mod tests {
             Some(20 * 1024 * 1024),
             Some(512 * 1024),
             &["NVIDIA L4 (23034 MiB)".into()],
+            true,
         );
         assert_eq!(small_shm.status, Status::Warn);
         assert!(small_shm
             .hint
             .as_deref()
             .unwrap()
-            .contains("GRAD_TRAINER_SHM_SIZE=2g"));
+            .contains("/dev/shm to at least 2 GiB"));
 
-        let low_disk = evaluate_host(Some(2 * 1024 * 1024), Some(4 * 1024 * 1024), &[]);
+        let low_disk = evaluate_host(Some(2 * 1024 * 1024), Some(4 * 1024 * 1024), &[], false);
         assert_eq!(low_disk.status, Status::Warn);
         assert!(low_disk
             .hint

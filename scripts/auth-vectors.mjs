@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Writes spec/fixtures/auth/: the test vectors every Gradiated auth library
- * (auth/typescript, auth/rust, the Python and Go SDK clients) must pass.
+ * (auth/rust, the Python and Go SDK clients) must pass.
  * The format and the rules are in spec/fixtures/auth/README.md; the token
  * standard is docs/AUTH_TOKENS.md in Gradiated/gradiated.
  *
