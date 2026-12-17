@@ -540,6 +540,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             format: artifact.format.to_string(),
             base_model: artifact.base_model.clone(),
             endpoint: endpoint.clone(),
+            chat_template_kwargs: examples::chat_template_kwargs(&artifact),
             auth_token,
             auth_is_api_key,
             curl: curl.clone(),
@@ -745,6 +746,60 @@ fn version_json(v: &ModelVersion) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_snippets_follow_explicit_thinking_modes() {
+        for (manifest, expected) in [
+            (json!({}), None),
+            (json!({"thinking": "auto"}), None),
+            (json!({"thinking": "on"}), Some(true)),
+            (json!({"thinking": "off"}), Some(false)),
+            (
+                json!({"thinking": "off", "reasoning_effort": "low", "preserve_thinking": true}),
+                Some(false),
+            ),
+        ] {
+            let artifact: Artifact = serde_json::from_value(json!({
+                "format": "peft_lora",
+                "manifest": manifest,
+            }))
+            .unwrap();
+            let (curl, python) =
+                examples::call_snippets("https://api.gradiated.com", "acme/chat", &artifact);
+            let data = curl
+                .split_once("-d '")
+                .unwrap()
+                .1
+                .strip_suffix('\'')
+                .unwrap();
+            let body: Value = serde_json::from_str(data).unwrap();
+            if let Some(enabled) = expected {
+                assert_eq!(
+                    body["chat_template_kwargs"],
+                    json!({"enable_thinking": enabled})
+                );
+                assert!(python.contains("\n    extra_body={\n"));
+                assert!(python.contains(r#""chat_template_kwargs": {"#));
+                let flag = if enabled { "True" } else { "False" };
+                assert!(python.contains(&format!(r#""enable_thinking": {flag}"#)));
+            } else {
+                assert!(body.get("chat_template_kwargs").is_none());
+                assert!(!python.contains("extra_body"));
+            }
+        }
+    }
+
+    #[test]
+    fn chat_snippets_escape_python_strings() {
+        let artifact: Artifact = serde_json::from_value(json!({
+            "format": "peft_lora",
+        }))
+        .unwrap();
+        let (_, python) =
+            examples::call_snippets(r#"https://example.com/a"b"#, r"acme/a\b", &artifact);
+        assert!(python.contains(r#"base_url="https://example.com/a\"b/v1""#));
+        assert!(python.contains(r#"model="acme/a\\b""#));
+    }
 
     #[test]
     fn deploy_summary_matches_demo_layout() {

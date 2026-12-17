@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- `grad deploy` now honors `--thinking on` and `--thinking off` in curl, Python and interactive chat. With `auto`, the serving template chooses the mode.
+
 ## [0.5.1] - 2026-12-17
 
 - `grad deploy` chat renews short-lived OAuth inference tokens automatically. Run `grad login` again to grant inference access if you signed in with an older CLI.
