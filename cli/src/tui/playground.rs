@@ -270,6 +270,7 @@ pub struct Toast {
 
 #[derive(Debug, Clone)]
 pub struct ActiveStream {
+    stopping: bool,
     pub id: u64,
     pub started_at: Instant,
     pub first_token_at: Option<Instant>,
@@ -345,6 +346,10 @@ impl Model {
         self.active.is_some()
     }
 
+    fn is_stopping(&self) -> bool {
+        self.active.as_ref().is_some_and(|stream| stream.stopping)
+    }
+
     pub fn short_model_name(&self) -> &str {
         self.cfg
             .served
@@ -393,6 +398,7 @@ impl Model {
         let id = self.next_gen_id;
         self.next_gen_id = self.next_gen_id.wrapping_add(1);
         self.active = Some(ActiveStream {
+            stopping: false,
             id,
             started_at: now,
             first_token_at: None,
@@ -690,7 +696,8 @@ impl Model {
 
         match key.code {
             KeyCode::Esc => {
-                if self.is_streaming() {
+                if let Some(stream) = &mut self.active {
+                    stream.stopping = true;
                     return Action::StopGeneration;
                 }
                 return Action::Exit;
@@ -1637,7 +1644,9 @@ fn composer_height(text: &str, inner_width: u16) -> u16 {
 }
 
 fn draw_composer(f: &mut Frame, area: Rect, m: &Model) {
-    let title = if let Some(toast) = &m.toast {
+    let title = if m.is_stopping() {
+        Line::styled(" Finishing reply… ", bold())
+    } else if let Some(toast) = &m.toast {
         Line::from(vec![
             Span::styled(" Message ", bold()),
             Span::styled("─ ", dim()),
@@ -1672,7 +1681,9 @@ fn draw_composer(f: &mut Frame, area: Rect, m: &Model) {
     }
 
     if m.input.is_empty() {
-        let placeholder = if m.is_streaming() {
+        let placeholder = if m.is_stopping() {
+            "New input will be queued"
+        } else if m.is_streaming() {
             "Generating… press Esc to stop"
         } else if m.messages.is_empty() {
             "Ask your model anything, or press 1-3 for a starter prompt…"
@@ -1717,7 +1728,12 @@ fn draw_composer(f: &mut Frame, area: Rect, m: &Model) {
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, m: &Model, wide: bool) {
-    let left = if m.is_streaming() {
+    let left = if m.is_stopping() {
+        Line::from(vec![
+            Span::styled("Ctrl-C", bold()),
+            Span::styled(" exit", dim()),
+        ])
+    } else if m.is_streaming() {
         Line::from(vec![
             Span::styled("Esc", bold()),
             Span::styled(" stop  ", dim()),
@@ -2642,7 +2658,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
     let mut dirty = false;
     let mut deferred_input = VecDeque::new();
     loop {
-        let stopping = model.is_streaming() && stop_request.is_none();
+        let stopping = model.is_stopping();
         tokio::select! {
             _ = ticker.tick() => {
                 let had_toast = model.toast.is_some();
@@ -2661,6 +2677,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                             }
                             Action::Exit => break,
                             Action::StopGeneration => {
+                                dirty = true;
                                 if let Some(stop) = stop_request.take() {
                                     let _ = stop.send(());
                                 }
@@ -3050,6 +3067,11 @@ mod tests {
         let id = m.start_turn("hi".into(), t0);
         m.append_delta(id, "partial answer", "", t0);
         assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::StopGeneration);
+        for width in [32, 80] {
+            let screen = render_to_string(&m, width, 24);
+            assert!(screen.contains("Finishing reply"), "{screen}");
+            assert!(!screen.contains("Esc to stop"));
+        }
         m.apply_stream_event(StreamEvent::Done {
             id,
             stopped: true,
