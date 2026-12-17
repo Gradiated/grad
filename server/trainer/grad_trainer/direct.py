@@ -14,7 +14,8 @@ import tempfile
 from uuid import uuid4
 import warnings
 
-from .gpu import ALLOC_CONF
+from .errors import GPUOutOfMemoryError
+from .gpu import ALLOC_CONF, release_gpu_memory
 from .placement import Device, preview_metal, resolve_device
 
 
@@ -93,30 +94,51 @@ def train(args: dict, device: Device, stdout) -> dict:
     records = json.loads(Path(args["records_path"]).read_text())
     bundle = directory / "artifact.grad.tar.gz"
 
-    with tempfile.TemporaryDirectory(dir=directory) as work, (directory / "metrics.jsonl").open("w") as metrics:
+    retried = False
+    while True:
+        retry_tokens: int | None = None
+        with tempfile.TemporaryDirectory(dir=directory) as work, (directory / "metrics.jsonl").open("w") as metrics:
 
-        def log(metric):
-            line = json.dumps(metric)
-            print(line, file=metrics, flush=True)
-            if queued:
-                print(line, file=stdout, flush=True)
+            def log(metric):
+                line = json.dumps(metric)
+                print(line, file=metrics, flush=True)
+                if queued:
+                    print(line, file=stdout, flush=True)
+                else:
+                    print(_step_summary(metric, resolved.get("estimated_steps")), file=sys.stderr, flush=True)
+                return False
+
+            try:
+                output = runner.run(
+                    config, records, budget=Budget(args.get("max_cost_usd"), args.get("price", 0)),
+                    callbacks=RunCallbacks(on_step=log, on_checkpoint=None if queued else local.save),
+                    workdir=Path(work), resume=None if queued else local.resume,
+                )
+            except GPUOutOfMemoryError as exc:
+                if queued or retried or not exc.micro_batch_tokens or exc.micro_batch_tokens < 2048:
+                    if retried:
+                        raise RuntimeError(f"{exc} (already retried with micro_batch_tokens halved)") from exc
+                    raise
+                retry_tokens = exc.micro_batch_tokens // 2
             else:
-                print(_step_summary(metric, resolved.get("estimated_steps")), file=sys.stderr, flush=True)
-            return False
-
-        output = runner.run(
-            config, records, budget=Budget(args.get("max_cost_usd"), args.get("price", 0)),
-            callbacks=RunCallbacks(on_step=log, on_checkpoint=None if queued else local.save),
-            workdir=Path(work), resume=None if queued else local.resume,
+                if queued and output.status == "stopped_budget":
+                    raise SystemExit(42)
+                if output.status != "completed":
+                    raise ValueError(f"Training ended with status {output.status}")
+                info = bundle_run(output, Path(work) / bundle.name, run_id)
+                info.path.rename(bundle)
+                if not queued:
+                    local.finish()
+                break
+        # The failed attempt's model and activations are unreachable once the except block exits.
+        release_gpu_memory()
+        print(
+            f"Out of GPU memory; retrying with micro_batch_tokens={retry_tokens}",
+            file=sys.stderr,
+            flush=True,
         )
-        if queued and output.status == "stopped_budget":
-            raise SystemExit(42)
-        if output.status != "completed":
-            raise ValueError(f"Training ended with status {output.status}")
-        info = bundle_run(output, Path(work) / bundle.name, run_id)
-        info.path.rename(bundle)
-        if not queued:
-            local.finish()
+        config = {**config, "micro_batch_tokens": retry_tokens}
+        retried = True
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
     if fmt := args.get("export"):
         from .exporter import export

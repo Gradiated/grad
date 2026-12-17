@@ -107,3 +107,33 @@ class ExecutionTests(TempDirCase):
                 resolved={"resolved_config": self.config, "warnings": []},
             )
         self.assertFalse((self.root / ".grad").exists())
+
+    def test_direct_training_retries_once_with_halved_micro_batch_on_oom(self) -> None:
+        args = {"action": "train", "resolved": {"resolved_config": self.config, "warnings": []}, "plan": False}
+        runner = StubRunner(checkpoint_at=None, oom_runs=1)
+        with patch("grad_trainer.direct.release_gpu_memory") as release:
+            self.invoke(runner, **args)
+        release.assert_called_once_with()
+        self.assertEqual(len(runner.calls), 2)
+        self.assertIsNone(runner.calls[0]["config"].get("micro_batch_tokens"))
+        self.assertEqual(runner.calls[1]["config"]["micro_batch_tokens"], 8192)
+        result = json.loads(self.output.getvalue())
+        self.assertTrue((self.root / result["artifact"]).is_file())
+
+    def test_direct_training_fails_after_second_oom_and_does_not_retry_below_floor_or_queued(self) -> None:
+        args = {"action": "train", "resolved": {"resolved_config": self.config, "warnings": []}, "plan": False}
+        runner = StubRunner(checkpoint_at=None, oom_runs=2)
+        with self.assertRaisesRegex(SystemExit, "already retried with micro_batch_tokens halved"):
+            self.invoke(runner, **args)
+        self.assertEqual(len(runner.calls), 2)
+
+        low_config = {**self.config, "micro_batch_tokens": 1024}
+        low_runner = StubRunner(checkpoint_at=None, oom_runs=1)
+        with self.assertRaisesRegex(SystemExit, "micro_batch_tokens=1024"):
+            self.invoke(low_runner, action="train", resolved={"resolved_config": low_config, "warnings": []}, plan=False)
+        self.assertEqual(len(low_runner.calls), 1)
+
+        queued_runner = StubRunner(checkpoint_at=None, oom_runs=1)
+        with self.assertRaisesRegex(SystemExit, "micro_batch_tokens=16384"):
+            self.invoke(queued_runner, action="execute", config=self.config, directory=str(self.root), run_id="run_q")
+        self.assertEqual(len(queued_runner.calls), 1)
