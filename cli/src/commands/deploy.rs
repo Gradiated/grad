@@ -885,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_manifest_uses_catalog_or_explicit_preservation() {
+    fn legacy_manifest_uses_catalog_or_trainer_fallback() {
         use crate::tui::playground::ReasoningReplay::{Always, Never};
         let artifact: Artifact = serde_json::from_value(json!({
             "format": "peft_lora", "base_model": "Qwen/Qwen3.8-27B",
@@ -905,26 +905,20 @@ mod tests {
             assert_eq!(examples::chat_options(&retired).replay_reasoning, Never);
         }
 
-        let retired: Artifact = serde_json::from_value(json!({
-            "format":"peft_lora", "base_model":"Qwen/Qwen3-8B",
-            "manifest":{"preserve_thinking":true}
-        }))
-        .unwrap();
-        let options = examples::chat_options(&retired);
-        assert_eq!(
-            options.replay_reasoning,
-            crate::tui::playground::ReasoningReplay::WithAnswer
-        );
-        assert!(options.kwargs.is_none());
-
-        let legacy: Artifact = serde_json::from_value(json!({
-            "format": "peft_lora", "base_model": "custom/legacy",
-            "manifest": {"preserve_thinking":true}
-        }))
-        .unwrap();
-        let options = examples::chat_options(&legacy);
-        assert_eq!(options.replay_reasoning, Always);
-        assert_eq!(options.kwargs, Some(json!({"preserve_thinking":true})));
+        for base in ["Qwen/Qwen3-8B", "custom/legacy"] {
+            let artifact: Artifact = serde_json::from_value(json!({
+                "format": "peft_lora", "base_model": base,
+                "manifest": {"preserve_thinking":true}
+            }))
+            .unwrap();
+            let options = examples::chat_options(&artifact);
+            assert_eq!(
+                options.replay_reasoning,
+                crate::tui::playground::ReasoningReplay::WithAnswer,
+                "{base}"
+            );
+            assert!(options.kwargs.is_none(), "{base}");
+        }
     }
 
     #[test]

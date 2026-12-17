@@ -231,26 +231,26 @@ pub(super) struct ChatOptions {
     pub replay_reasoning: ReasoningReplay,
 }
 
-fn legacy_template(base_model: &str) -> Option<String> {
+fn legacy_template(base_model: &str) -> String {
     let base = base_model.trim().to_ascii_lowercase();
     if let Some(revision) = grad_core::models(true)
         .into_iter()
         .find(|m| m["id"] == base)
         .and_then(|m| m["template_revision"].as_str().map(str::to_owned))
     {
-        return Some(revision);
+        return revision;
     }
     // Retired bases remain loadable by the trainer (models.py LEGACY_MODELS).
     match base.as_str() {
-        "qwen/qwen3-0.6b" | "qwen/qwen3-1.7b" | "qwen/qwen3-4b" | "qwen/qwen3-8b"
-        | "qwen/qwen3-14b" | "qwen/qwen3-32b" => Some("qwen3@3".into()),
-        "qwen/qwen3.6-35b-a3b" => Some("qwen3.6@1".into()),
-        "google/gemma-4-e2b-it" | "google/gemma-4-e4b-it" => Some("gemma4-e@1".into()),
+        "qwen/qwen3.6-35b-a3b" => "qwen3.6@1",
+        "google/gemma-4-e2b-it" | "google/gemma-4-e4b-it" => "gemma4-e@1",
         "google/gemma-4-12b-it" | "google/gemma-4-26b-a4b-it" | "google/gemma-4-31b-it" => {
-            Some("gemma4@1".into())
+            "gemma4@1"
         }
-        _ => None,
+        // Match the trainer's causal-LM fallback, including retired Qwen3 bases.
+        _ => "qwen3@3",
     }
+    .into()
 }
 
 pub(super) fn chat_options(artifact: &Artifact) -> ChatOptions {
@@ -266,23 +266,27 @@ pub(super) fn chat_options(artifact: &Artifact) -> ChatOptions {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
-        .or_else(|| legacy_template(&artifact.base_model));
-    let template = revision.as_deref().and_then(|s| s.split('@').next());
+        .unwrap_or_else(|| legacy_template(&artifact.base_model));
+    let template = revision
+        .split_once('@')
+        .map_or(revision.as_str(), |(name, _)| name);
     let preserve = manifest.get("preserve_thinking").and_then(Value::as_bool) == Some(true);
-    if preserve && !matches!(template, Some("qwen3" | "systemone" | "qwen3.5")) {
+    // The trainer can preserve earlier reasoning on these revisions, but their
+    // upstream Jinja templates only render it after the last user message.
+    let strips_history_reasoning = matches!(template, "qwen3" | "systemone" | "qwen3.5");
+    if preserve && !strips_history_reasoning {
         kwargs.insert("preserve_thinking".into(), json!(true));
     }
     // Qwen3.8 keeps prior reasoning by default. Gemma only keeps it on tool calls,
     // which the playground does not send.
     let replay_reasoning = match template {
-        Some("qwen3.8") => ReasoningReplay::Always,
-        Some("gemma4" | "gemma4-e") => ReasoningReplay::Never,
-        // These templates strip earlier reasoning, leaving a blank turn without visible text.
-        Some("qwen3" | "systemone" | "qwen3.5") if preserve => ReasoningReplay::WithAnswer,
+        "qwen3.8" => ReasoningReplay::Always,
+        "gemma4" | "gemma4-e" => ReasoningReplay::Never,
+        _ if preserve && strips_history_reasoning => ReasoningReplay::WithAnswer,
         _ if preserve => ReasoningReplay::Always,
         _ => ReasoningReplay::Never,
     };
-    if template == Some("qwen3.8") && mode != Some("off") {
+    if template == "qwen3.8" && mode != Some("off") {
         if let Some(effort @ ("low" | "medium" | "xhigh")) =
             manifest.get("reasoning_effort").and_then(Value::as_str)
         {
