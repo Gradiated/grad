@@ -1220,6 +1220,12 @@ fn token_payload(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+// A token claim may narrow the requested scope when the OAuth response
+// omits scope. Never use an unverified claim to expand the request.
+pub fn token_scope(token: &str) -> Option<String> {
+    token_payload(token)?["scope"].as_str().map(str::to_owned)
+}
+
 fn is_inference_token(token: &str, resource: &str) -> bool {
     token_payload(token).is_some_and(|claims| {
         (claims["aud"].as_str() == Some(resource)
@@ -1616,11 +1622,6 @@ impl InferenceSession {
                     "Retry inference in a few seconds.",
                 ));
             }
-            if let Some((until, token)) = state.token.as_ref() {
-                if Instant::now() < *until {
-                    return Ok(token.clone());
-                }
-            }
             let result = ensure_fresh_token_for(
                 &self.global,
                 Some(&self.binding),
@@ -1635,9 +1636,7 @@ impl InferenceSession {
                     state.retry_after = None;
                     return Ok(token);
                 }
-                Ok((_, None)) => {
-                    CliError::general("inference_retry_later", "Login profile unavailable.")
-                }
+                Ok((_, None)) => inference_login_required(),
                 Err(err) => err,
             };
             state.failed(&error.code);
@@ -1652,21 +1651,33 @@ impl InferenceSession {
     }
 }
 
-fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime) -> u64 {
-    let now = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let remaining = token_payload(token)
-        .and_then(|claims| claims["exp"].as_u64())
-        .map(|exp| exp.saturating_sub(now));
-    let ttl = expires_in
-        .into_iter()
-        .chain(remaining)
-        .min()
-        .unwrap_or(0)
-        .min(600);
-    ttl - REFRESH_LEEWAY_SECS.min(ttl / 2)
+// Fresh tokens have issuer-relative lifetimes. Prefer the issuer's clock
+// for both endpoints of the interval, and cache against monotonic time.
+// None means no known lifetime (use once), Some(0) means expired.
+fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime) -> Option<u64> {
+    let claims = token_payload(token)?;
+    let seconds = |name: &str| {
+        claims[name]
+            .as_f64()
+            .filter(|v| *v >= 0.0 && v.fract() == 0.0 && *v <= 9_007_199_254_740_991.0)
+            .map(|v| v as u64)
+    };
+    let issued_at = seconds("iat");
+    let remaining = seconds("exp").map(|exp| {
+        let issued = issued_at.unwrap_or_else(|| {
+            now.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
+        exp.saturating_sub(issued)
+    });
+    // If iat is absent and only the local clock contradicts a positive
+    // issuer lifetime, let the gateway decide once without caching it.
+    if issued_at.is_none() && remaining == Some(0) && expires_in.is_some_and(|s| s > 0) {
+        return None;
+    }
+    let ttl = expires_in.into_iter().chain(remaining).min()?.min(600);
+    Some(ttl - REFRESH_LEEWAY_SECS.min(ttl / 2))
 }
 
 type InferenceCache = Option<(Instant, String)>;
@@ -1746,6 +1757,13 @@ async fn ensure_fresh_token_for(
     }
 
     let now = SystemTime::now();
+    // A cached bearer belongs to this login. Recheck the selected profile
+    // before every use so logout and profile replacement take effect at once.
+    if let Some(Some((until, token))) = inference.as_deref() {
+        if Instant::now() < *until {
+            return Ok((RefreshOutcome::StillValid, Some(token.clone())));
+        }
+    }
     let initial_access_token = non_empty(profile.access_token.as_deref()).map(str::to_string);
     if !force && !needs_refresh(&profile, now) {
         if let Some(b) = binding {
@@ -1912,16 +1930,18 @@ async fn ensure_fresh_token_for(
             // Older issuers may ignore the resource parameter. Keep their rotated
             // refresh token, but never send a training token to the chat endpoint.
             let ttl = inference_cache_seconds(&new_access_token, refreshed.expires_in, refresh_now);
-            if !is_inference_token(&new_access_token, &resource) || ttl == 0 {
+            if !is_inference_token(&new_access_token, &resource) || ttl == Some(0) {
                 return Err(CliError::general(
                     "invalid_inference_response",
                     "Issuer returned an unusable inference token.",
                 ));
             }
-            *cache = Some((
-                requested + Duration::from_secs(ttl),
-                new_access_token.clone(),
-            ));
+            *cache = ttl.map(|seconds| {
+                (
+                    requested + Duration::from_secs(seconds),
+                    new_access_token.clone(),
+                )
+            });
         } else {
             b.record_lifetime(refreshed.expires_in, refresh_now);
         }
@@ -2280,6 +2300,12 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(renewed.ends_with(".sig4"));
+        ConfigFile::default().save(&path).unwrap();
+        assert_eq!(
+            login.clone().token().await.unwrap_err().code,
+            "inference_login_required"
+        );
+        assert!(!login.binding.is_disabled());
         login.binding.disable();
         assert_eq!(
             login.token().await.unwrap_err().code,
@@ -2308,13 +2334,30 @@ mod tests {
             "chat"
         ));
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(30);
-        assert_eq!(inference_cache_seconds(&single, None, now), 30);
-        assert_eq!(inference_cache_seconds(&single, Some(600), now), 30);
+        assert_eq!(inference_cache_seconds(&single, None, now), Some(30));
+        assert_eq!(inference_cache_seconds(&single, Some(600), now), Some(30));
         assert_eq!(
-            inference_cache_seconds(&single, Some(600), now + Duration::from_secs(61)),
-            0
+            inference_cache_seconds(&single, None, now + Duration::from_secs(61)),
+            Some(0)
         );
-        assert_eq!(inference_cache_seconds(&single, Some(10), now), 5);
+        assert_eq!(inference_cache_seconds(&single, Some(10), now), Some(5));
+        let jwt = |claims: &str| format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims));
+        let issued = jwt(r#"{"iat":30.0,"exp":150.0}"#);
+        let fast_clock = now + Duration::from_secs(600);
+        assert_eq!(
+            inference_cache_seconds(&single, Some(600), fast_clock),
+            None
+        );
+        assert_eq!(
+            inference_cache_seconds(&issued, Some(600), fast_clock),
+            Some(60)
+        );
+        assert_eq!(
+            inference_cache_seconds(&issued, Some(90), fast_clock),
+            Some(45)
+        );
+        assert_eq!(inference_cache_seconds(&jwt("{}"), None, now), None);
+        assert_eq!(inference_cache_seconds(&jwt("{}"), Some(0), now), Some(0));
     }
 
     #[test]
