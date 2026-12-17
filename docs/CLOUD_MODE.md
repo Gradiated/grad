@@ -50,8 +50,10 @@ that still reads the views.
 
 Before deploying a release without the legacy user verifier, confirm every
 product API replica issues scoped training tokens to the console and CLI.
+Confirm the API and Grad clocks are within one minute of each other.
 Wait at least 12 minutes after the last possible bare user JWT issuance
-for the 10-minute lifetime and up to one minute of clock skew at each end.
+(10-minute lifetime, one minute of verifier leeway and one minute of issuer
+lead). If the issuer was further ahead, extend the wait by the excess.
 On the previous compatible Grad image, omitting `GRAD_CLOUD_LEGACY_USER_JWTS`
 enables bare user JWTs by default. Set it to `false` on that image and verify
 console access and CLI refresh. If either fails, restore the
