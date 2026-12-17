@@ -349,14 +349,19 @@ export const pushRecords = async (
   }
 
   const iterator = source[Symbol.asyncIterator]();
-  return pushFromIterator(core, name, iterator, request, metadata, batchSize, maxBatchBytes).catch(async (error: unknown) => {
-    try {
-      await iterator.return?.();
-    } catch {
-      // Preserve the original push error if cleanup fails.
-    }
+  return pushFromIterator(core, name, iterator, request, metadata, batchSize, maxBatchBytes).catch((error: unknown) => {
+    // Cleanup can depend on the caller handling the rejection (e.g. a tee'd stream).
+    void closeIterator(iterator);
     throw error;
   });
+};
+
+const closeIterator = async (iterator: AsyncIterator<DatasetRecord>): Promise<void> => {
+  try {
+    await iterator.return?.();
+  } catch {
+    // Preserve the original push error if cleanup fails.
+  }
 };
 
 const pushFromIterator = async (

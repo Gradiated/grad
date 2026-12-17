@@ -21,3 +21,26 @@ it("closes the producer when a browser batch fails", async () => {
   await expect(makeGrad(server).grad.datasets.push("example", records(), { batchSize: 1 })).rejects.toThrow(/invalid batch/);
   expect(closed).toHaveBeenCalledOnce();
 });
+
+it("reports the push error even when closing the producer waits for the caller", async () => {
+  const server = new FakeServer().on("POST", route, json({ detail: "invalid batch" }, 400));
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  const closing = vi.fn();
+  async function* records() {
+    try {
+      yield record("a");
+      yield record("b");
+    } finally {
+      closing();
+      await pending;
+      throw new Error("cleanup failed");
+    }
+  }
+  try {
+    await expect(makeGrad(server).grad.datasets.push("example", records(), { batchSize: 1 })).rejects.toThrow(/invalid batch/);
+    expect(closing).toHaveBeenCalledOnce();
+  } finally {
+    release();
+  }
+});
