@@ -142,7 +142,7 @@ async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
-    legacy_version: Option<u64>,
+    legacy: Option<(u64, Option<String>)>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
@@ -151,7 +151,7 @@ async fn resolve(
     check_slug(name)?;
     let dataset = state
         .store
-        .dataset_records(ws, name, legacy_version)
+        .dataset_records(ws, name, legacy.as_ref().map(|(version, _)| *version))
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
     let budget = request["max_cost_usd"].as_f64();
@@ -164,11 +164,18 @@ async fn resolve(
     let labels = Labeling::prepare(state, ws, &request, dataset.version).await?;
     let labelled = labels.is_some();
     let catalog = state.catalog.clone();
+    let replay = legacy.is_some();
+    let saved_rule = legacy.and_then(|(_, rule)| rule);
     let (dataset, plan) = tokio::task::spawn_blocking(move || {
         let plan = if labelled {
             catalog.plan_with_labels(request, &dataset.records, dataset.version)
         } else {
-            catalog.plan(&request, &dataset.records, dataset.version)
+            catalog.plan_with_rule(
+                &request,
+                &dataset.records,
+                dataset.version,
+                saved_rule.as_deref(),
+            )
         };
         (dataset, plan)
     })
@@ -191,7 +198,7 @@ async fn resolve(
         ));
     }
     // Billing estimates are not part of a legacy run's resolved identity.
-    if legacy_version.is_none() {
+    if !replay {
         state.billing.prices().await?.training(&mut plan, budget)?;
         if let Some(labels) = &labels {
             labels.add_cost(&mut plan)?;
@@ -305,16 +312,16 @@ async fn replay(
     // identity, without admitting another job or publishing label artifacts.
     let conflict = || Problem::from(StoreError::IdempotencyReused);
     let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
-    let version = state
+    let versions = state
         .store
-        .legacy_run_version(ws, key, &request)
+        .legacy_run_versions(ws, key, &request)
         .await?
         .ok_or_else(conflict)?;
     let budget = request["max_cost_usd"].as_f64();
     // The pinned fields match. A server outage during verification does not
     // establish a conflict, and the caller must be able to retry the same key.
     let (dataset, plan, labels) =
-        resolve(state, ws, request, Some(version))
+        resolve(state, ws, request, Some(versions))
             .await
             .map_err(|error| {
                 if error.status.is_client_error()

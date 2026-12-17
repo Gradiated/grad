@@ -2340,7 +2340,7 @@ pub struct RecipeSpec {
     pub lr: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lr_scale: Option<f64>,
-    /// Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does.
+    /// Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2674,7 +2674,7 @@ pub struct RenderedDatum {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRunConfig {
-    /// Version of the automatic defaults. SFT with automatic batch sizing uses `auto@3`. Other configurations use `auto@2`.
+    /// Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
     pub rule_version: String,
     pub dataset: String,
     /// The pinned dataset version.

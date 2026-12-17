@@ -447,6 +447,40 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         );
     }
 
+    // This two-row fixture also used batch 8 under auto@2. The version and
+    // calibrated LR source alone change the original native server's hash.
+    let mut old = plan["resolved_config"].clone();
+    assert_eq!(old["rule_version"], "auto@3");
+    old["rule_version"] = json!("auto@2");
+    old["lr_source"] = json!(old["lr_source"]
+        .as_str()
+        .unwrap()
+        .replace("auto@3", "auto@2"));
+    let old_hash = hex::encode(Sha256::digest(
+        json!([dataset["id"], version, old, null]).to_string(),
+    ));
+    db.execute(
+        "UPDATE grad_runs SET resolved_config=$2 WHERE id=$1",
+        &[&id, &old],
+    )
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE grad_jobs SET request_hash=$2 WHERE id=$1",
+        &[&id, &old_hash],
+    )
+    .await
+    .unwrap();
+    let retry = request(path, body).send().await.unwrap();
+    assert_eq!(retry.status(), 202);
+    assert_eq!(retry.headers()["idempotent-replayed"], "true");
+    assert_eq!(retry.json::<Value>().await.unwrap()["id"], id);
+    let changed = body.replace(r#""kind":"#, r#""batch_size":16, "kind":"#);
+    assert_eq!(
+        data(request(path, &changed), 422).await["code"],
+        "idempotency_key_reused"
+    );
+
     // The previous HTTP server used the original request digest and no executor.
     db.execute(
         "UPDATE grad_jobs SET payload='{}',request_hash=$2 WHERE id=$1",

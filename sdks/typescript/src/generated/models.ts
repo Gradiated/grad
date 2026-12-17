@@ -1724,7 +1724,7 @@ export interface RecipeSpec {
   adapter?: AdapterSpec | undefined;
   lr?: "auto" | number | undefined;
   lrScale?: number | undefined;
-  /** Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does. */
+  /** Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does. */
   batchSize?: number | undefined;
   epochs?: number | undefined;
   schedule?: "linear" | "cosine" | "constant" | undefined;
@@ -1857,7 +1857,7 @@ export interface RenderedDatum {
 }
 
 export interface ResolvedRunConfig {
-  /** Version of the automatic defaults. SFT with automatic batch sizing uses `auto@3`. Other configurations use `auto@2`. */
+  /** Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule. */
   ruleVersion: string;
   dataset: string;
   /** The pinned dataset version. */

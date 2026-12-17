@@ -2285,7 +2285,7 @@ components:
       properties:
         rule_version:
           type: string
-          description: Version of the automatic defaults. SFT with automatic batch sizing uses `auto@3`. Other configurations use `auto@2`.
+          description: Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
         dataset:
           type: string
           minLength: 1
@@ -2878,7 +2878,7 @@ components:
           type: integer
           minimum: 1
           maximum: 4096
-          description: Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does.
+          description: Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does.
         epochs:
           type: integer
           minimum: 1

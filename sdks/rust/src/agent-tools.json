@@ -1202,7 +1202,7 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 4096,
-                "description": "Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does."
+                "description": "Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does."
               },
               "epochs": {
                 "type": "integer",
@@ -2256,7 +2256,7 @@
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 4096,
-                "description": "Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does."
+                "description": "Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does."
               },
               "epochs": {
                 "type": "integer",

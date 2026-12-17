@@ -70,6 +70,15 @@ pub fn plan(request: &Value, records: &[Value], dataset_version: u64) -> Result<
     CATALOG.plan(request, records, dataset_version)
 }
 
+pub fn plan_with_rule(
+    request: &Value,
+    records: &[Value],
+    dataset_version: u64,
+    saved_rule: Option<&str>,
+) -> Result<Value> {
+    CATALOG.plan_with_rule(request, records, dataset_version, saved_rule)
+}
+
 pub fn plan_with_labels(request: Value, records: &[Value], dataset_version: u64) -> Result<Value> {
     CATALOG.plan_with_labels(request, records, dataset_version)
 }
@@ -182,7 +191,20 @@ impl Catalog {
     /// Plan a complete version of a dataset. Callers must validate each record against
     /// DatasetRecord before entry. Read and execute the same snapshot used for planning.
     pub fn plan(&self, request: &Value, records: &[Value], dataset_version: u64) -> Result<Value> {
-        let req = Request::parse(request)?;
+        self.plan_with_rule(request, records, dataset_version, None)
+    }
+
+    /// Recompute a saved run from its inputs for resume or idempotent replay.
+    /// Callers must still compare the complete result with the original identity.
+    pub fn plan_with_rule(
+        &self,
+        request: &Value,
+        records: &[Value],
+        dataset_version: u64,
+        saved_rule: Option<&str>,
+    ) -> Result<Value> {
+        let mut req = Request::parse(request)?;
+        req.recipe.sft_v3 = req.recipe.kind == "sft" && saved_rule != Some("auto@2");
         if req.recipe.off_policy() {
             return Err(unsupported(
                 "Off-policy distillation requires an inference endpoint and labeling eval",

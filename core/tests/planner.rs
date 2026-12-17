@@ -55,7 +55,7 @@ fn sft_auto_batch_targets_steps_after_the_split_without_adding_epochs() {
     assert!(!auto["warnings"].to_string().contains("below the 100 steps"));
 
     let large = resolve(json!({"kind":"sft","batch_size":128}));
-    assert_eq!(large["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(large["resolved_config"]["rule_version"], "auto@3");
     assert_eq!(large["estimated_steps"], 8);
     assert!(large["warnings"]
         .to_string()
@@ -73,14 +73,18 @@ fn sft_auto_batch_targets_steps_after_the_split_without_adding_epochs() {
 
 #[test]
 fn sft_auto_batch_respects_the_floor_and_counts_partial_batches() {
-    for (n, batch, steps) in [
-        (792, 8, 99),
-        (793, 8, 100),
-        (1584, 8, 198),
-        (1585, 16, 100),
-        (12673, 128, 100),
+    for (n, epochs, batch, steps) in [
+        (792, 1, 8, 99),
+        (793, 1, 8, 100),
+        (1584, 1, 8, 198),
+        (1585, 1, 16, 100),
+        (12673, 1, 128, 100),
+        (392, 2, 8, 98),
+        (393, 2, 8, 100),
+        (784, 2, 8, 196),
+        (785, 2, 16, 100),
     ] {
-        let mut req = request(json!({"kind":"sft"}));
+        let mut req = request(json!({"kind":"sft","epochs":epochs}));
         req["split"] = json!({"eval_fraction":0.0});
         let p = plan(&req, &vec![record(); n], 1).unwrap();
         assert_eq!(p["resolved_config"]["batch_size"], batch);
@@ -90,6 +94,44 @@ fn sft_auto_batch_respects_the_floor_and_counts_partial_batches() {
             steps < 100
         );
     }
+}
+
+#[test]
+fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
+    let mut req = request(json!({"kind":"sft"}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let mut rows = vec![record(); 900];
+    let clean = plan(&req, &rows, 1).unwrap();
+    rows.resize(1599, json!({"prompt":"Unanswered"}));
+    rows.push(json!({"messages":[
+        {"role":"user","content":"Q"},
+        {"role":"assistant","content":"A","train":false}
+    ]}));
+    let p = plan(&req, &rows, 1).unwrap();
+    assert_eq!(p["usable_records"], 900);
+    assert_eq!(p["resolved_config"]["batch_size"], 8);
+    assert_eq!(p["estimated_steps"], 113);
+    assert_eq!(p["estimated_tokens"], clean["estimated_tokens"]);
+    assert!(p["warnings"].to_string().contains("700 of 1600"));
+    assert!(!p["warnings"].to_string().contains("below the 100 steps"));
+    assert_eq!(
+        p,
+        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@3")).unwrap()
+    );
+
+    let legacy = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(legacy["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(legacy["resolved_config"]["batch_size"], 128);
+    assert_eq!(legacy["estimated_steps"], 13);
+    req["recipe"]["batch_size"] = json!(16);
+    let explicit = plan(&req, &rows, 1).unwrap();
+    assert_eq!(explicit["estimated_steps"], 57);
+    assert!(explicit["warnings"]
+        .to_string()
+        .contains("900 training examples at batch 16"));
+    let resumed = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(resumed["resolved_config"]["batch_size"], 16);
+    assert_eq!(resumed["estimated_steps"], 100);
 }
 
 #[test]
@@ -193,6 +235,8 @@ fn malformed_recipes_are_never_silently_downgraded() {
         json!({"kind":"sft","lr":0}),
         json!({"kind":"sft","epochs":0}),
         json!({"kind":"sft","batch_size":4097}),
+        json!({"kind":"sft","max_steps":10}),
+        json!({"kind":"sft","sft_v3":false}),
         json!({"kind":"sft","optimizer":{"betas":[0.9,1]}}),
         json!({"kind":"sft","checkpoint_ttl_days":0}),
         json!({"kind":"sft","warmup":0.55}),

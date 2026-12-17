@@ -3615,7 +3615,7 @@ type RecipeSpec struct {
 	Adapter *AdapterSpec `json:"adapter,omitempty"`
 	LR      any          `json:"lr,omitempty"`
 	LRScale *float64     `json:"lr_scale,omitempty"`
-	// BatchSize Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps across the requested epochs, or 8 if none does.
+	// BatchSize Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does.
 	BatchSize *int                `json:"batch_size,omitempty"`
 	Epochs    *int                `json:"epochs,omitempty"`
 	Schedule  *RecipeSpecSchedule `json:"schedule,omitempty"`
@@ -3881,7 +3881,7 @@ type RenderedDatum struct {
 
 // ResolvedRunConfig is generated from the OpenAPI schema.
 type ResolvedRunConfig struct {
-	// RuleVersion Version of the automatic defaults. SFT with automatic batch sizing uses `auto@3`. Other configurations use `auto@2`.
+	// RuleVersion Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
 	RuleVersion string `json:"rule_version"`
 	Dataset     string `json:"dataset"`
 	// DatasetVersion The pinned dataset version.

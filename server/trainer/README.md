@@ -146,7 +146,7 @@ CPU runs transformers' PyTorch version, which is correct and slower).
 
 ### GPU memory and throughput
 
-Measured on one H100 80 GB at the SFT defaults (LoRA rank 32, batch 128, gradient
+Measured on one H100 80 GB with SFT (LoRA rank 32, batch 128, gradient
 checkpointing, chunked cross-entropy, varlen packing, `micro_batch_tokens` by model size,
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). Peak is torch's reserved memory; the
 catalog's `min_gpu_memory_gb` adds headroom, and `runs.plan` refuses a run that needs more

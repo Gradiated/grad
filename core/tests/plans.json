@@ -1780,7 +1780,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",

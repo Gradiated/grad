@@ -86,6 +86,7 @@ def case(name: str, recipe: dict, records: list[dict]) -> dict:
 # larger, multi-epoch runs.
 CASES = [
     case("s-sft", {"kind": "sft"}, CHAT[:40]),
+    case("sft-skipped", {"kind": "sft"}, CHAT[:16] + [{"id": f"skip{i}", "prompt": "Unanswered"} for i in range(24)]),
     case("sft-cot-expected", {"kind": "sft", "thinking": "on"}, COT_WITH_EXPECTED),
     case("sft-epochs", {"kind": "sft", "epochs": 3, "batch_size": 16}, CHAT),
     case("s-dpo", {"kind": "dpo"}, PAIRS[:40]),

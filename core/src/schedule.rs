@@ -38,20 +38,20 @@ impl Schedule {
         let kind = r.kind.as_str();
         let items = counts.items;
         let epochs = r.epochs.unwrap_or(1);
-        let (batch, rule_version) = match (r.batch_size, kind) {
-            (Some(batch), _) => (batch, "auto@2"),
-            (None, "sft") => {
+        let rule_version = if r.sft_v3 { "auto@3" } else { "auto@2" };
+        let batch = match (r.batch_size, kind) {
+            (Some(batch), _) => batch,
+            (None, "sft") if r.sft_v3 => {
                 // Count the partial batch at the end of each epoch, just as the trainer does.
-                let batch = (8..=128)
+                (8..=128)
                     .rev()
                     .step_by(8)
                     .find(|&size| items.div_ceil(size) * epochs >= RECOMMENDED_STEPS)
-                    .unwrap_or(8);
-                (batch, "auto@3")
+                    .unwrap_or(8)
             }
-            (None, "embedding") => (128, "auto@2"),
-            (None, "grpo") => ((items / 4).clamp(4, 32), "auto@2"),
-            _ => ((items / 4).clamp(8, 128), "auto@2"),
+            (None, "embedding") => 128,
+            (None, "grpo") => (items / 4).clamp(4, 32),
+            _ => (items / 4).clamp(8, 128),
         };
         let scale = r.lr_scale.unwrap_or(1.);
         let (lr, mut lr_source) = if let Some(rate) = r.lr.as_ref().and_then(Value::as_f64) {

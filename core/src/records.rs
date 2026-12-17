@@ -492,20 +492,18 @@ pub fn measure(
             }
             _ => {
                 let chat = conversation(r);
-                counts.items += usize::from(!eval);
-                if chat.is_empty() {
-                    counts.add(
+                let (tokens, reason) = if chat.is_empty() {
+                    (
                         Tokens {
                             total: 16,
                             trained: 8,
                             ..Tokens::default()
                         },
-                        eval,
-                    );
-                    Some("record has no prompt (a user or system turn before the answer)")
+                        Some("record has no prompt (a user or system turn before the answer)"),
+                    )
                 } else {
-                    counts.add(render.chat(&chat, array(&r["tools"]))?, eval);
-                    match recipe.kind.as_str() {
+                    let tokens = render.chat(&chat, array(&r["tools"]))?;
+                    let reason = match recipe.kind.as_str() {
                         "distill" => {
                             if grpo_prompt(r).iter().any(|m| m["role"] == "user") {
                                 None
@@ -525,15 +523,22 @@ pub fn measure(
                                 Some("record has no user question as its last prompt turn")
                             }
                         }
-                        _ => {
-                            if has_target(&chat) {
-                                None
-                            } else {
-                                Some("record has no assistant answer (an assistant turn, completion or expected_output) to train on")
-                            }
+                        _ if !has_target(&chat) => {
+                            Some("record has no assistant answer (an assistant turn, completion or expected_output) to train on")
                         }
-                    }
+                        _ if recipe.sft_v3 && tokens.trained == 0 => {
+                            Some("record has no trained assistant tokens")
+                        }
+                        _ => None,
+                    };
+                    (tokens, reason)
+                };
+                // auto@2 counted even skipped rows. Preserve its exact schedule for replay.
+                if !recipe.sft_v3 || reason.is_none() {
+                    counts.items += usize::from(!eval);
+                    counts.add(tokens, eval);
                 }
+                reason
             }
         };
         if let Some(reason) = reason {

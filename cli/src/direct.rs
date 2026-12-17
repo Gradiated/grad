@@ -41,8 +41,22 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
         adapter["quantization"] = json!("nf4");
     }
     request["dataset"] = json!("local");
-    args["resolved"] =
-        grad_core::plan(&request, &records, 1).map_err(|e| CliError::usage(e.to_string()))?;
+    let saved: Value = if let Some(previous) = args["resume"].as_str() {
+        let path = Path::new(previous).join("plan.json");
+        let bytes = std::fs::read(&path)
+            .map_err(|e| CliError::usage(format!("Cannot read {} ({e})", path.display())))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| CliError::usage(format!("Invalid {} ({e})", path.display())))?
+    } else {
+        Value::Null
+    };
+    args["resolved"] = grad_core::plan_with_rule(
+        &request,
+        &records,
+        1,
+        saved["resolved_config"]["rule_version"].as_str(),
+    )
+    .map_err(|e| CliError::usage(e.to_string()))?;
     if args["plan"] != true {
         let path = dir.join("records.json");
         let mut writer = BufWriter::new(File::create_new(&path)?);
