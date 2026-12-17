@@ -2023,6 +2023,7 @@ fn parse_sse_data(payload: &str) -> serde_json::Result<ParsedSseChunk> {
 
 // Bound one unfinished event, not the length of the conversation or reply.
 const MAX_CHAT_EVENT_BYTES: usize = 4 * 1024 * 1024;
+const CHAT_HEARTBEATS: &[&str] = &["ping", "keep-alive", "heartbeat"];
 
 #[derive(Default)]
 struct ChatStreamDecoder {
@@ -2070,7 +2071,8 @@ impl ChatStreamDecoder {
             return Err("Incomplete JSON event in chat stream.");
         }
         // OpenAI chat events are JSON objects or [DONE]. Ignore keep-alives.
-        if matches!(data, "" | "ping" | "keep-alive" | "heartbeat")
+        if data.is_empty()
+            || CHAT_HEARTBEATS.contains(&data)
             || (!pending && !data.starts_with('{') && data != "[DONE]")
         {
             return Ok(None);
@@ -2087,7 +2089,13 @@ impl ChatStreamDecoder {
             }
         }
         if let Some(data) = Self::data_field(&self.line, !self.event.is_empty())? {
-            self.event.push_str(data);
+            // Only the unterminated line can still become a heartbeat.
+            if !CHAT_HEARTBEATS
+                .iter()
+                .any(|marker| marker.starts_with(data))
+            {
+                self.event.push_str(data);
+            }
         }
         match parse_sse_data(&self.event) {
             Ok(chunk) => Ok(Some(chunk)),
@@ -3111,6 +3119,12 @@ mod tests {
         };
         assert_eq!(decode(b"data: {\"key\":\"\xe2\x82"), Ok(None));
         assert_eq!(decode(b"data: {\"usage\":\n"), Ok(None));
+        for prefix in ["pi", "keep-al", "heartbea"] {
+            let trailer = format!("data: {{\"usage\":\ndata: {prefix}");
+            assert_eq!(decode(trailer.as_bytes()), Ok(None));
+            assert!(decode(format!("{trailer}\n").as_bytes()).is_err());
+        }
+        assert!(decode(b"data: {\"usage\":\ndata: pings").is_err());
         assert!(decode(b"data: {\"usage\":bad\n").is_err());
         assert!(decode(b"data: {\"key\":\"\xff").is_err());
         assert!(decode(br#"data: {"object":"error"}"#)
