@@ -59,6 +59,7 @@ pub struct PlaygroundConfig {
     pub endpoint: String,
     pub chat_template_kwargs: Option<Value>,
     pub replay_reasoning: ReasoningReplay,
+    pub preserve_whitespace: bool,
     pub auth_token: Option<String>,
     pub auth_is_api_key: bool,
     pub curl: String,
@@ -272,6 +273,7 @@ pub struct ActiveStream {
     pub started_at: Instant,
     pub first_token_at: Option<Instant>,
     pub est_tokens: u64,
+    choice_finished: bool,
 }
 
 /// Pure view state for the playground TUI.
@@ -395,6 +397,7 @@ impl Model {
             started_at: now,
             first_token_at: None,
             est_tokens: 0,
+            choice_finished: false,
         });
         self.follow = true;
         id
@@ -566,11 +569,10 @@ impl Model {
                     // Preserve literal whitespace answers, but don't treat padding
                     // around a reasoning-only response as a visible answer.
                     let has_reasoning = !msg.reasoning.trim().is_empty();
-                    let has_answer = if has_reasoning {
-                        !msg.content.trim().is_empty()
-                    } else {
-                        !msg.content.is_empty()
-                    };
+                    let has_answer = !msg.content.trim().is_empty()
+                        || (self.cfg.preserve_whitespace
+                            && msg.reasoning.is_empty()
+                            && !msg.content.is_empty());
                     let replay_reasoning = has_reasoning
                         && match self.cfg.replay_reasoning {
                             ReasoningReplay::Never => false,
@@ -612,6 +614,11 @@ impl Model {
             } => {
                 self.append_delta(id, &content, &reasoning, Instant::now());
             }
+            StreamEvent::ChoiceFinished { id } => {
+                if let Some(active) = self.active.as_mut().filter(|a| a.id == id) {
+                    active.choice_finished = true;
+                }
+            }
             StreamEvent::Done {
                 id,
                 prompt_tokens,
@@ -625,12 +632,16 @@ impl Model {
     }
 
     fn stop_generation(&mut self, events: &mut UnboundedReceiver<StreamEvent>) {
-        // The producer has stopped. A queued completion takes precedence over Esc.
+        // A queued completion takes precedence over Esc.
         while let Ok(event) = events.try_recv() {
             self.apply_stream_event(event);
         }
-        if let Some(id) = self.active.as_ref().map(|a| a.id) {
-            self.finish_turn(id, None, None, true, Instant::now());
+        if let Some(active) = &self.active {
+            let stopped = !active.choice_finished;
+            self.finish_turn(active.id, None, None, stopped, Instant::now());
+            if !stopped {
+                return;
+            }
             self.set_toast(
                 Tone::Warn,
                 "Stopped · not in history. Esc again to exit and show snippets.",
@@ -1923,6 +1934,9 @@ enum StreamEvent {
         content: String,
         reasoning: String,
     },
+    ChoiceFinished {
+        id: u64,
+    },
     Done {
         id: u64,
         prompt_tokens: Option<u64>,
@@ -2020,7 +2034,11 @@ struct ChatStreamDecoder {
 
 impl ChatStreamDecoder {
     fn has_pending_data(&self) -> bool {
-        !self.line.is_empty() || !self.event.is_empty()
+        !self.event.is_empty()
+            || self
+                .line
+                .strip_prefix(b"data:")
+                .is_some_and(|data| data.trim_ascii_start().starts_with(b"{"))
     }
 
     fn push(&mut self, byte: u8) -> Result<Option<ParsedSseChunk>, &'static str> {
@@ -2268,6 +2286,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         // but bound the wait even if a provider keeps sending heartbeats.
         let mut trailing_deadline = None;
         let mut extended = false;
+        let mut drained_deadline = false;
         let mut handle_chunk = |chunk: ParsedSseChunk| {
             prompt_tokens = chunk.prompt_tokens.or(prompt_tokens);
             completion_tokens = chunk.completion_tokens.or(completion_tokens);
@@ -2282,6 +2301,11 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                 stream_error = Some(error);
                 return true;
             }
+            // Esc during the wait for usage must keep the completed answer.
+            // A trailing failure can still invalidate it before finalization.
+            if chunk.finished && !finished {
+                let _ = tx.send(StreamEvent::ChoiceFinished { id: gen_id });
+            }
             finished |= chunk.finished || chunk.done;
             chunk.done
         };
@@ -2291,11 +2315,18 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                 None => resp.chunk().await,
                 Some(deadline) => tokio::select! {
                     biased;
+                    // Take one ready chunk at the deadline. Continuous heartbeats
+                    // must still yield to the timer on the next iteration.
+                    result = resp.chunk(), if !drained_deadline => {
+                        drained_deadline = tokio::time::Instant::now() >= deadline;
+                        result
+                    },
                     _ = tokio::time::sleep_until(deadline) => {
                         // Allow a split usage or error event to finish once.
                         // A trickle of bytes cannot keep moving the deadline.
                         if !extended && decoder.has_pending_data() {
                             extended = true;
+                            drained_deadline = false;
                             trailing_deadline = Some(deadline + Duration::from_secs(1));
                             continue;
                         }
@@ -2306,7 +2337,6 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                         }
                         break 'stream;
                     },
-                    result = resp.chunk() => result,
                 },
             };
             let bytes = match next {
@@ -2549,7 +2579,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                             Action::StopGeneration => {
                                 if let Some(handle) = active_task.take() {
                                     handle.abort();
-                                    let _ = handle.await;
+                                    let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
                                 }
                                 model.stop_generation(&mut stream_rx);
                                 dirty = true;
@@ -2672,6 +2702,7 @@ mod tests {
             endpoint: "https://api.gradiated.com/v1/chat/completions".into(),
             chat_template_kwargs: None,
             replay_reasoning: ReasoningReplay::Never,
+            preserve_whitespace: false,
             auth_token: Some("grad_test_key".into()),
             auth_is_api_key: true,
             curl: "curl https://api.gradiated.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -d '{\"model\":\"acme/yoda\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'".into(),
@@ -2812,19 +2843,24 @@ mod tests {
     }
 
     #[test]
-    fn completed_whitespace_answer_is_preserved_verbatim() {
-        let mut m = Model::new(sample_config());
-        let now = Instant::now();
-        let id = m.start_turn("send a newline".into(), now);
-        m.append_delta(id, "\n", "", now);
-        m.finish_turn(id, None, None, false, now);
-        assert_eq!(
-            m.api_messages(),
-            vec![
-                json!({"role":"user","content":"send a newline"}),
-                json!({"role":"assistant","content":"\n"}),
-            ]
-        );
+    fn whitespace_answers_follow_the_serving_template() {
+        for (preserve, reasoning, replay) in
+            [(false, "", false), (true, "", true), (true, " \n", false)]
+        {
+            let mut cfg = sample_config();
+            cfg.preserve_whitespace = preserve;
+            let mut m = Model::new(cfg);
+            let now = Instant::now();
+            let id = m.start_turn("send a newline".into(), now);
+            m.append_delta(id, "\n", reasoning, now);
+            m.finish_turn(id, None, None, false, now);
+            let mut expected = Vec::new();
+            if replay {
+                expected.push(json!({"role":"user","content":"send a newline"}));
+                expected.push(json!({"role":"assistant","content":"\n"}));
+            }
+            assert_eq!(m.api_messages(), expected);
+        }
     }
 
     #[test]
@@ -2857,6 +2893,28 @@ mod tests {
             }
             expected.push(json!({"role":"user", "content":"continue"}));
             assert_eq!(model.api_messages(), expected);
+        }
+    }
+
+    #[test]
+    fn escape_during_trailing_usage_keeps_the_answer_unless_an_error_arrived() {
+        for failed in [false, true] {
+            let mut m = Model::new(sample_config());
+            let id = m.start_turn("hi".into(), Instant::now());
+            m.append_delta(id, "hello", "", Instant::now());
+            let (tx, mut rx) = unbounded_channel();
+            tx.send(StreamEvent::ChoiceFinished { id }).unwrap();
+            if failed {
+                tx.send(StreamEvent::Failed {
+                    id,
+                    error: "failed".into(),
+                })
+                .unwrap();
+            }
+            m.stop_generation(&mut rx);
+            assert!(!m.is_streaming());
+            assert!(m.toast.is_none());
+            assert_eq!(m.api_messages().is_empty(), failed);
         }
     }
 
@@ -2969,7 +3027,7 @@ mod tests {
         rx
     }
 
-    async fn split_usage_with_trailer(trailer: &'static [u8]) -> StreamEvent {
+    async fn finished_reply_with_trailer(trailer: &'static [u8]) -> StreamEvent {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -2981,15 +3039,12 @@ mod tests {
                     concat!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
                         "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
-                        "data: {\"usage\":{\"completion_tokens\":",
+                        "data: {\"usage\":{\"completion_tokens\":12}}\n\n",
                     )
                     .as_bytes(),
                 )
                 .await
                 .unwrap();
-            // Start the usage event before the grace period ends and finish it just after.
-            tokio::time::sleep(Duration::from_millis(2200)).await;
-            socket.write_all(b"12}}\n\n").await.unwrap();
             socket.write_all(trailer).await.unwrap();
             // Hold the response open until the client finishes.
             socket.read_to_end(&mut Vec::new()).await.unwrap();
@@ -2998,12 +3053,38 @@ mod tests {
             .await
             .expect("playground waited for the server to disconnect");
         server.await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(StreamEvent::ChoiceFinished { .. })
+        ));
         rx.try_recv().unwrap()
     }
 
+    #[test]
+    fn only_a_pending_json_event_extends_the_deadline() {
+        for line in [": keep-al", "event: ping", "data: ping", "data: "] {
+            let decoder = ChatStreamDecoder {
+                line: line.as_bytes().to_vec(),
+                ..Default::default()
+            };
+            assert!(!decoder.has_pending_data(), "{line}");
+        }
+        let mut decoder = ChatStreamDecoder::default();
+        for &byte in br#"data: {"usage":{"completion_tokens":"# {
+            assert!(decoder.push(byte).unwrap().is_none());
+        }
+        assert!(decoder.has_pending_data());
+        let chunk = b"12}}\n"
+            .iter()
+            .find_map(|&byte| decoder.push(byte).unwrap())
+            .unwrap();
+        assert_eq!(chunk.completion_tokens, Some(12));
+        assert!(!decoder.has_pending_data());
+    }
+
     #[tokio::test]
-    async fn finished_choice_allows_split_usage_then_closes_an_open_connection() {
-        let event = split_usage_with_trailer(br#"data: {"metadata":"#).await;
+    async fn finished_choice_keeps_usage_despite_an_incomplete_trailer() {
+        let event = finished_reply_with_trailer(br#"data: {"metadata":"#).await;
         assert!(matches!(
             event,
             StreamEvent::Done {
@@ -3015,7 +3096,7 @@ mod tests {
 
     #[tokio::test]
     async fn deadline_rejects_malformed_unterminated_trailer() {
-        let event = split_usage_with_trailer(br#"data: {"object":"error","message":}"#).await;
+        let event = finished_reply_with_trailer(br#"data: {"object":"error","message":}"#).await;
         assert!(matches!(event, StreamEvent::Failed { .. }));
     }
 
@@ -3159,6 +3240,10 @@ mod tests {
                 format!("{limit}\ndata: {{\"choices\":[{ending}"),
             )
             .await;
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(StreamEvent::ChoiceFinished { .. })
+            ));
             assert!(
                 matches!(rx.try_recv(), Ok(StreamEvent::Failed { .. })),
                 "{ending:?}"
@@ -3281,7 +3366,11 @@ mod tests {
             assert!(
                 matches!(rx.try_recv(), Ok(StreamEvent::Delta { reasoning, .. }) if reasoning == "partial")
             );
-            match rx.try_recv().unwrap() {
+            let mut terminal = rx.try_recv().unwrap();
+            if matches!(terminal, StreamEvent::ChoiceFinished { .. }) {
+                terminal = rx.try_recv().unwrap();
+            }
+            match terminal {
                 StreamEvent::Done {
                     completion_tokens, ..
                 } if complete => {

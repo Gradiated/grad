@@ -543,6 +543,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             endpoint: endpoint.clone(),
             chat_template_kwargs: options.kwargs,
             replay_reasoning: options.replay_reasoning,
+            preserve_whitespace: options.preserve_whitespace,
             auth_token,
             auth_is_api_key,
             curl: curl.clone(),
@@ -876,9 +877,11 @@ mod tests {
                     .manifest
                     .insert("preserve_thinking".into(), json!(value));
             }
+            let options = examples::chat_options(&artifact);
+            assert_eq!(options.replay_reasoning, expected, "{revision}");
             assert_eq!(
-                examples::chat_options(&artifact).replay_reasoning,
-                expected,
+                options.preserve_whitespace,
+                matches!(revision, "qwen3@3" | "systemone@1"),
                 "{revision}"
             );
         }

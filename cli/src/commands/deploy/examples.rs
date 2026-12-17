@@ -229,6 +229,7 @@ fn router_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, Str
 pub(super) struct ChatOptions {
     pub kwargs: Option<Value>,
     pub replay_reasoning: ReasoningReplay,
+    pub preserve_whitespace: bool,
 }
 
 fn legacy_template(base_model: &str) -> String {
@@ -296,6 +297,8 @@ pub(super) fn chat_options(artifact: &Artifact) -> ChatOptions {
     ChatOptions {
         kwargs: (!kwargs.is_empty()).then_some(Value::Object(kwargs)),
         replay_reasoning,
+        // Plain ChatML inserts the prior answer verbatim. Later Qwen and Gemma trim it.
+        preserve_whitespace: matches!(template, "qwen3" | "systemone"),
     }
 }
 
