@@ -226,11 +226,24 @@ fn router_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, Str
 }
 
 pub(super) fn chat_template_kwargs(artifact: &Artifact) -> Option<Value> {
-    match artifact.manifest.get("thinking")?.as_str()? {
-        "on" => Some(json!({"enable_thinking": true})),
-        "off" => Some(json!({"enable_thinking": false})),
-        _ => None,
+    let manifest = &artifact.manifest;
+    let mode = manifest.get("thinking").and_then(Value::as_str);
+    let mut kwargs = Map::new();
+    if let Some(explicit @ ("on" | "off")) = mode {
+        kwargs.insert("enable_thinking".into(), json!(explicit == "on"));
     }
+    if manifest.get("preserve_thinking").and_then(Value::as_bool) == Some(true) {
+        kwargs.insert("preserve_thinking".into(), json!(true));
+    }
+    let template = manifest.get("template_revision").and_then(Value::as_str);
+    if template == Some("qwen3.8@1") && mode != Some("off") {
+        if let Some(effort @ ("low" | "medium" | "xhigh")) =
+            manifest.get("reasoning_effort").and_then(Value::as_str)
+        {
+            kwargs.insert("reasoning_effort".into(), json!(effort));
+        }
+    }
+    (!kwargs.is_empty()).then_some(Value::Object(kwargs))
 }
 
 pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, String) {

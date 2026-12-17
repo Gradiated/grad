@@ -747,15 +747,29 @@ fn version_json(v: &ModelVersion) -> Value {
 mod tests {
     use super::*;
 
+    fn chat_example_body(curl: &str) -> Value {
+        let data = curl
+            .split_once("-d '")
+            .unwrap()
+            .1
+            .strip_suffix('\'')
+            .unwrap();
+        serde_json::from_str(data).unwrap()
+    }
+
     #[test]
     fn chat_snippets_follow_explicit_thinking_modes() {
         for (manifest, expected) in [
             (json!({}), None),
             (json!({"thinking": "auto"}), None),
+            (
+                json!({"template_revision":"qwen3.8@1", "reasoning_effort":"invalid", "preserve_thinking":"true"}),
+                None,
+            ),
             (json!({"thinking": "on"}), Some(true)),
             (json!({"thinking": "off"}), Some(false)),
             (
-                json!({"thinking": "off", "reasoning_effort": "low", "preserve_thinking": true}),
+                json!({"thinking": "off", "template_revision": "qwen3.8@1", "reasoning_effort": "low"}),
                 Some(false),
             ),
         ] {
@@ -766,13 +780,7 @@ mod tests {
             .unwrap();
             let (curl, python) =
                 examples::call_snippets("https://api.gradiated.com", "acme/chat", &artifact);
-            let data = curl
-                .split_once("-d '")
-                .unwrap()
-                .1
-                .strip_suffix('\'')
-                .unwrap();
-            let body: Value = serde_json::from_str(data).unwrap();
+            let body = chat_example_body(&curl);
             if let Some(enabled) = expected {
                 assert_eq!(
                     body["chat_template_kwargs"],
@@ -786,6 +794,46 @@ mod tests {
                 assert!(body.get("chat_template_kwargs").is_none());
                 assert!(!python.contains("extra_body"));
             }
+        }
+    }
+
+    #[test]
+    fn chat_snippets_apply_reasoning_options_independently() {
+        for (manifest, expected) in [
+            (
+                json!({"template_revision":"qwen3.6@1", "preserve_thinking":true, "reasoning_effort":"low"}),
+                json!({"preserve_thinking":true}),
+            ),
+            (
+                json!({"template_revision":"qwen3.8@1", "thinking":"auto", "reasoning_effort":"low"}),
+                json!({"reasoning_effort":"low"}),
+            ),
+            (
+                json!({"template_revision":"qwen3.8@1", "reasoning_effort":"medium"}),
+                json!({"reasoning_effort":"medium"}),
+            ),
+            (
+                json!({"template_revision":"qwen3.8@1", "thinking":"on", "reasoning_effort":"xhigh", "preserve_thinking":true}),
+                json!({"enable_thinking":true, "reasoning_effort":"xhigh", "preserve_thinking":true}),
+            ),
+        ] {
+            let artifact: Artifact = serde_json::from_value(json!({
+                "format": "peft_lora", "manifest": manifest,
+            }))
+            .unwrap();
+            let (curl, python) =
+                examples::call_snippets("https://api.gradiated.com", "acme/chat", &artifact);
+            let body = chat_example_body(&curl);
+            assert_eq!(body["chat_template_kwargs"], expected);
+            if let Some(effort) = expected.get("reasoning_effort") {
+                assert!(python.contains(&format!(r#""reasoning_effort": {effort}"#)));
+            } else {
+                assert!(!python.contains("reasoning_effort"));
+            }
+            assert_eq!(
+                python.contains(r#""preserve_thinking": True"#),
+                expected.get("preserve_thinking").is_some()
+            );
         }
     }
 

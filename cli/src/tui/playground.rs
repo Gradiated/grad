@@ -544,6 +544,13 @@ impl Model {
         if let Some(sys) = &self.system_prompt {
             out.push(json!({"role": "system", "content": sys}));
         }
+        let preserve = self
+            .cfg
+            .chat_template_kwargs
+            .as_ref()
+            .and_then(|kwargs| kwargs.get("preserve_thinking"))
+            .and_then(Value::as_bool)
+            == Some(true);
         let mut pending_user: Option<&str> = None;
         for msg in &self.messages {
             match msg.role {
@@ -553,7 +560,11 @@ impl Model {
                 Role::Assistant if !msg.streaming && !msg.content.is_empty() => {
                     if let Some(user_text) = pending_user.take() {
                         out.push(json!({"role": "user", "content": user_text}));
-                        out.push(json!({"role": "assistant", "content": msg.content}));
+                        let mut reply = json!({"role": "assistant", "content": msg.content});
+                        if preserve && !msg.reasoning.is_empty() {
+                            reply["reasoning_content"] = json!(msg.reasoning);
+                        }
+                        out.push(reply);
                     }
                 }
                 Role::Assistant if msg.streaming => {
@@ -2554,6 +2565,43 @@ mod tests {
         assert!(done.contains("turns   1"), "{done}");
         assert!(done.contains("params  temp 0.7 · max 512"), "{done}");
         assert!(done.contains("POST /v1/chat/completions"), "{done}");
+    }
+
+    #[test]
+    fn prior_reasoning_is_only_replayed_when_preservation_is_enabled() {
+        for (kwargs, replay) in [
+            (None, false),
+            (Some(json!({"enable_thinking": true})), false),
+            (Some(json!({"preserve_thinking": false})), false),
+            (Some(json!({"preserve_thinking": true})), true),
+        ] {
+            let mut cfg = sample_config();
+            cfg.chat_template_kwargs = kwargs;
+            let mut model = Model::new(cfg);
+            let now = Instant::now();
+            let id = model.start_turn("first".into(), now);
+            model.append_delta(id, "answer", "prior reasoning", now);
+            model.finish_turn(id, None, None, false, now);
+            let id = model.start_turn("second".into(), now);
+            model.append_delta(id, "plain", "", now);
+            model.finish_turn(id, None, None, false, now);
+            model.start_turn("third".into(), now);
+
+            let mut first_reply = json!({"role":"assistant", "content":"answer"});
+            if replay {
+                first_reply["reasoning_content"] = json!("prior reasoning");
+            }
+            assert_eq!(
+                model.api_messages(),
+                vec![
+                    json!({"role":"user", "content":"first"}),
+                    first_reply,
+                    json!({"role":"user", "content":"second"}),
+                    json!({"role":"assistant", "content":"plain"}),
+                    json!({"role":"user", "content":"third"}),
+                ]
+            );
+        }
     }
 
     #[test]
