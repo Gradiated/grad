@@ -516,11 +516,16 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         let auth_token = if via_login && oauth.is_none() {
             // Existing profiles cannot acquire an unapproved OAuth resource.
             // Keep the old credential path only until their next device login.
-            deployments()
-                .playground_credential()
-                .await
-                .ok()
-                .map(|pg| pg.secret)
+            match deployments().playground_credential().await {
+                Ok(pg) => Some(pg.secret),
+                Err(_) => {
+                    out.warn("Could not obtain a legacy playground credential. Run grad login to grant inference access or use /key.");
+                    None
+                }
+            }
+        } else if via_login {
+            // The SDK stores the training bearer in its resolved API key field.
+            None
         } else {
             c.resolved_config().api_key.clone()
         }

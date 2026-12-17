@@ -1955,6 +1955,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                     | "invalid_scope" => {
                         "Run grad login again to authorize inference, or use /key."
                     }
+                    "inference_retry_later" => "Wait ten seconds and use /retry.",
                     _ => "Could not renew inference access. Check connectivity and use /retry.",
                 };
                 let _ = tx.send(StreamEvent::Failed {

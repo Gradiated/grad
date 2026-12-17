@@ -88,10 +88,8 @@ impl Ctx {
                 let global = self.global.clone();
                 let binding = std::sync::Arc::new(binding);
                 login = Some(binding.clone());
-                b = b
-                    .base_url(&binding.base_url)
-                    .cli_login_token(token)
-                    .cli_login_token_refresher(move |force, current_token| {
+                b = b.cli_login_token(token).cli_login_token_refresher(
+                    move |force, current_token| {
                         let g = global.clone();
                         let b = binding.clone();
                         async move {
@@ -99,7 +97,8 @@ impl Ctx {
                                 .await
                                 .map_err(|e| e.message)
                         }
-                    });
+                    },
+                );
             }
         }
         // Test-only knob: shortens retry backoff in the CLI suite.
@@ -109,7 +108,17 @@ impl Ctx {
         {
             b = b.retry_base_delay(std::time::Duration::from_millis(ms));
         }
-        Ok((b.build().map_err(CliError::from)?, login))
+        let client = b.build().map_err(CliError::from)?;
+        if login
+            .as_ref()
+            .is_some_and(|binding| binding.base_url != client.resolved_config().base_url)
+        {
+            return Err(CliError::general(
+                "login_changed",
+                "Login changed while building the client. Retry the command.",
+            ));
+        }
+        Ok((client, login))
     }
 
     /// The access token of the selected profile's `grad login` session, when

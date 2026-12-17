@@ -351,8 +351,8 @@ async fn login_oauth(
         crate::oauth::OAUTH_SESSION_ID_KEY.to_string(),
         serde_json::Value::String(crate::oauth::random_base64url(16)),
     );
-    // The training response may include only training scopes. Remember the
-    // requested inference resource for this login across training rotations.
+    // Persist only explicit approval of the inference scope. A later training
+    // refresh need not echo the original grant.
     profile.extra.remove(crate::oauth::INFERENCE_SESSION_KEY);
     if matches!(flow, OAuthFlow::DeviceCode { .. })
         && has_refresh
@@ -360,6 +360,11 @@ async fn login_oauth(
             .scope
             .split_whitespace()
             .any(|scope| scope == "inference")
+        && outcome
+            .tokens
+            .scope
+            .as_deref()
+            .is_some_and(|granted| granted.split_whitespace().any(|s| s == "inference"))
     {
         profile.extra.insert(
             crate::oauth::INFERENCE_SESSION_KEY.into(),

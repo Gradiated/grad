@@ -1133,6 +1133,14 @@ pub async fn refresh_tokens(
 
     if status == reqwest::StatusCode::BAD_REQUEST {
         if let Ok(err) = serde_json::from_str::<OAuthErrorResponse>(&text) {
+            if matches!(err.error.as_str(), "invalid_target" | "invalid_scope") {
+                return Err(CliError::new(
+                    EXIT_AUTH,
+                    &err.error,
+                    "The issuer denied the requested OAuth resource or scope.",
+                )
+                .hint("Run `grad login` to grant access."));
+            }
             if err.error == "invalid_grant" {
                 return Err(CliError::new(
                     EXIT_AUTH,
@@ -1321,7 +1329,7 @@ impl LoginSessionBinding {
                     .unwrap_or(SystemTime::UNIX_EPOCH)
             });
         Self {
-            base_url: config::normalize_base_url(&base_url),
+            base_url,
             inference_granted: profile_session_id(profile).is_some_and(|id| {
                 profile
                     .extra
@@ -1537,7 +1545,7 @@ pub async fn refresh_login_token(
 pub struct InferenceSession {
     global: crate::cli::Global,
     binding: std::sync::Arc<LoginSessionBinding>,
-    unavailable: std::sync::atomic::AtomicBool,
+    retry_after: std::sync::Mutex<Option<Instant>>,
     cache: tokio::sync::Mutex<InferenceCache>,
 }
 
@@ -1546,7 +1554,7 @@ impl InferenceSession {
         Self {
             global,
             binding,
-            unavailable: false.into(),
+            retry_after: std::sync::Mutex::new(None),
             cache: tokio::sync::Mutex::new(None),
         }
     }
@@ -1563,12 +1571,15 @@ impl InferenceSession {
         tokio::spawn(async move {
             let _guard = guard;
             let _gate = self.binding.refresh_gate.lock().await;
-            if self.binding.is_disabled()
-                || self.unavailable.load(std::sync::atomic::Ordering::Relaxed)
+            if self
+                .retry_after
+                .lock()
+                .unwrap()
+                .is_some_and(|at| Instant::now() < at)
             {
                 return Err(CliError::general(
-                    "inference_login_required",
-                    "Run grad login to authorize inference.",
+                    "inference_retry_later",
+                    "Retry inference in a few seconds.",
                 ));
             }
             let mut cache = self.cache.lock().await;
@@ -1586,8 +1597,9 @@ impl InferenceSession {
             )
             .await?;
             token.ok_or_else(|| {
-                self.unavailable
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                // A wrong-audience response or temporarily missing profile must
+                // not burn a refresh token on every message or disable training.
+                *self.retry_after.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
                 CliError::general(
                     "inference_login_required",
                     "Run grad login to authorize inference.",
@@ -1607,12 +1619,7 @@ fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime
     let remaining = token_payload(token)
         .and_then(|claims| claims["exp"].as_u64())
         .map(|exp| exp.saturating_sub(now));
-    let ttl = expires_in
-        .into_iter()
-        .chain(remaining)
-        .min()
-        .unwrap_or(0)
-        .min(600);
+    let ttl = expires_in.or(remaining).unwrap_or(0).min(600);
     ttl - REFRESH_LEEWAY_SECS.min(ttl / 2)
 }
 
@@ -1764,8 +1771,8 @@ async fn ensure_fresh_token_for(
         return Ok((outcome, current_access_token));
     }
     // Inference can rotate the refresh token without replacing training access.
-    let disk_rotated_usable = force
-        && current_access_token.as_deref() != sent_token.or(initial_access_token.as_deref())
+    let disk_rotated_usable = current_access_token.as_deref()
+        != sent_token.or(initial_access_token.as_deref())
         && current_access_token.is_some()
         && non_empty(profile.expires_at.as_deref())
             .and_then(parse_rfc3339)
@@ -1849,7 +1856,9 @@ async fn ensure_fresh_token_for(
         if !b.matches_token_identity(&new_access_token) {
             // Stop further mid-command refreshes on this client rather than switching
             // identities or repeatedly rotating tokens.
-            b.disable();
+            if inference.is_none() {
+                b.disable();
+            }
             return Ok((RefreshOutcome::NotApplicable, None));
         }
         if let Some(cache) = inference {
@@ -2138,7 +2147,7 @@ mod tests {
         ));
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
-            for n in 0..3 {
+            for n in 0..5 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(socket);
                 let mut size = 0;
@@ -2156,15 +2165,14 @@ mod tests {
                 stream.read_exact(&mut body).await.unwrap();
                 let form: std::collections::HashMap<_, _> =
                     url::form_urlencoded::parse(&body).collect();
-                let resource = if n == 2 {
+                let resource = if n == 4 {
                     base.clone()
                 } else {
                     format!("{base}/inference")
                 };
                 assert_eq!(form["resource"], resource);
                 assert_eq!(form["refresh_token"], format!("rotation{n}"));
-                let payload =
-                    json!({"aud": resource, "scope": if n == 2 {"training"} else {"inference"}});
+                let payload = json!({"aud": resource, "scope": if n == 1 || n == 4 {"training"} else {"inference"}});
                 let token = format!(
                     "grada_h.{}.sig{n}",
                     URL_SAFE_NO_PAD.encode(payload.to_string())
@@ -2195,12 +2203,22 @@ mod tests {
         let rejected = login.clone().token().await.unwrap();
         assert!(rejected.ends_with(".sig0"));
         login.invalidate(&rejected).await;
-        assert!(login.clone().token().await.unwrap().ends_with(".sig1"));
+        // A bad issuer response must not permanently disable chat or training.
+        assert!(login.clone().token().await.is_err());
+        assert!(!login.binding.is_disabled());
+        assert_eq!(
+            login.clone().token().await.unwrap_err().code,
+            "inference_retry_later"
+        );
+        *login.retry_after.lock().unwrap() = None;
+        assert!(login.clone().token().await.unwrap().ends_with(".sig2"));
+        login.cache.lock().await.as_mut().unwrap().0 = Instant::now();
+        assert!(login.clone().token().await.unwrap().ends_with(".sig3"));
         let saved = ConfigFile::load(&path).unwrap();
         let mut expected = profile;
-        expected.refresh_token = Some("rotation2".into());
+        expected.refresh_token = Some("rotation4".into());
         assert_eq!(saved.profiles[DEFAULT_PROFILE], expected);
-        // The original training client must accept the twice-rotated opaque
+        // The original training client must accept the rotated opaque
         // profile, then replace the rejected training token on a forced refresh.
         let renewed = refresh_login_token(
             Default::default(),
@@ -2211,7 +2229,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(renewed.ends_with(".sig2"));
+        assert!(renewed.ends_with(".sig4"));
         server.await.unwrap();
     }
 
