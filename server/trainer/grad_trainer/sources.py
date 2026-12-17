@@ -110,7 +110,9 @@ def _coerce_label(value: Any) -> float | None:
     return None
 
 
-def _map_hf_columns(row: dict[str, Any], columns: dict[str, str], *, repo: str) -> dict[str, Any]:
+def _map_hf_columns(
+    row: dict[str, Any], columns: dict[str, str], *, repo: str, openai_chat: bool = False
+) -> dict[str, Any]:
     raw = {field: _get_nested(row, col, repo=repo) for field, col in columns.items()}
     record: dict[str, Any] = {}
     for field in (
@@ -152,12 +154,16 @@ def _map_hf_columns(row: dict[str, Any], columns: dict[str, str], *, repo: str) 
         else:
             record["completion"] = out
     # Preserve the source layout before the column is renamed to messages.
-    if columns.get("messages", "").split(".")[-1] == "conversations" and is_sharegpt_conversations(record.get("messages")):
+    if (
+        not openai_chat
+        and columns.get("messages", "").split(".")[-1] == "conversations"
+        and is_sharegpt_conversations(record.get("messages"))
+    ):
         record["messages"] = normalize_sharegpt_messages(record["messages"])
     sys_val = raw.get("system")
     if isinstance(sys_val, str) and sys_val.strip():
         if "messages" in record:
-            msgs = normalize_messages_column(record["messages"])
+            msgs = normalize_messages_column(record["messages"], openai_chat=openai_chat)
             if not msgs or msgs[0].get("role") != "system":
                 msgs = [{"role": "system", "content": sys_val}, *msgs]
             record["messages"] = msgs
@@ -487,7 +493,7 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
+def hf_rows(source: dict[str, Any], *, openai_chat: bool = False) -> Iterator[Row]:
     repo = source.get("repo") or source.get("dataset") or source.get("path")
     if not repo:
         raise SourceUnavailableError("Hugging Face source needs 'repo' (for example 'HuggingFaceH4/ultrachat_200k').")
@@ -549,7 +555,7 @@ def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
                 _get_nested(row, col, repo=repo)
             checked = True
         if columns:
-            record = _map_hf_columns(row, columns, repo=repo)
+            record = _map_hf_columns(row, columns, repo=repo, openai_chat=openai_chat)
             mapped_roots = {c.split(".", 1)[0] for c in columns.values()}
         else:
             detected = detect_standard_layout(row)

@@ -111,6 +111,49 @@ class ConnectorTests(unittest.TestCase):
 
 
 class ConnectorEdgeCaseTests(unittest.TestCase):
+    def test_sharegpt_prompt_only_affects_its_own_replies(self) -> None:
+        row = {"messages": [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": None, "value": "internal-label-7"},
+            {"role": "human", "content": "Question", "value": None},
+            {"role": "assistant", "content": None, "value": "Answer"},
+            {"role": "user", "content": None, "value": "Next"},
+            {"role": "assistant", "content": None, "value": "Reply"},
+            {"role": "user", "content": "Another"},
+            {"role": "assistant", "content": None, "value": "metadata"},
+        ]}
+        messages = normalize_traces([row])[0]["messages"]
+        self.assertEqual([msg["content"] for msg in messages], [
+            "Hi", "", "Question", "Answer", "Next", "Reply", "Another", "",
+        ])
+
+    def test_mixed_alias_prompt_with_content_and_null_value(self) -> None:
+        row = {"messages": [
+            {"role": "human", "content": "Question", "value": None},
+            {"role": "assistant", "content": None, "value": "Answer"},
+        ]}
+        self.assertEqual(normalize_traces([row])[0]["messages"][1]["content"], "Answer")
+
+    def test_native_structured_turns_keep_extensions_out_after_value_prompt(self) -> None:
+        turns = [
+            {"role": "user", "content": None, "value": "Hi"},
+            {"role": "assistant", "content": None, "refusal": "no", "value": "metadata"},
+            {"role": "assistant", "from": None, "content": None, "function_call": {"name": "lookup"}, "value": "metadata"},
+            {"role": "assistant", "content": None, "reasoning_content": "notes", "value": "metadata"},
+            {"role": "tool", "content": None, "tool_call_id": "c1", "value": "metadata"},
+        ]
+        for column in ("conversations", "messages"):
+            messages = normalize_traces([{column: turns}])[0]["messages"]
+            self.assertEqual([msg["content"] for msg in messages], ["Hi", "", "", "", ""])
+
+    def test_explicit_openai_chat_recognizes_sharegpt_speakers(self) -> None:
+        row = {"messages": [
+            {"role": "human", "content": None, "value": "Question"},
+            {"role": "gpt", "content": None, "value": "Answer"},
+        ]}
+        messages = normalize_traces([row], source="openai_chat")[0]["messages"]
+        self.assertEqual([msg["content"] for msg in messages], ["Question", "Answer"])
+
     def test_explicit_openai_chat_preserves_nulls_with_padded_columns(self) -> None:
         row = {"messages": [
             {"role": "user", "content": "Hi", "from": None},

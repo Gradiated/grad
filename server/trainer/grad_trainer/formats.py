@@ -81,21 +81,38 @@ def _blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
+_ChatLayout = Literal["conversations", "messages", "openai_chat"]
+
+
+def _use_value(item: dict[str, Any], layout: _ChatLayout, role: str, alias: bool, value_prompt: bool) -> bool:
+    """Resolve missing or blank content on a turn with an explicit role."""
+    if item.get("tool_calls") or item.get("value") is None or not _blank(item.get("content")):
+        return False
+    if "content" not in item:
+        return True
+    if layout == "openai_chat":
+        # Only a non-native speaker with null content signals a mislabeled export.
+        return alias and item["content"] is None
+    if alias or not _blank(item.get("from")):
+        return True
+    if item.get("function_call") or item.get("refusal") or any(
+        isinstance(item.get(key), str) and item[key] for key in ("reasoning", "reasoning_content")
+    ):
+        return False
+    if "from" in item:  # Tabular export with a padded speaker column.
+        return True
+    if item["content"] is not None or item.get("tool_call_id"):
+        return False
+    return value_prompt or (layout == "conversations" and role != "tool")
+
+
 def normalize_sharegpt_messages(
-    conversations: Any, *, layout: Literal["conversations", "messages", "openai_chat"] = "conversations"
+    conversations: Any, *, layout: _ChatLayout = "conversations"
 ) -> list[dict[str, Any]]:
     """Read ShareGPT aliases without treating native message extensions as answers."""
     if not isinstance(conversations, list):
         return coerce_messages(conversations)
-    # A role/value prompt establishes a padded column for subsequent native
-    # speaker names too. A from/value prompt alone can precede native turns.
-    value_column = any(
-        isinstance(turn, dict)
-        and str(turn.get("role") or "").strip().lower() in {"user", "human"}
-        and _blank(turn.get("content"))
-        and not _blank(turn.get("value"))
-        for turn in conversations
-    )
+    value_prompt = False
     out: list[dict[str, Any]] = []
     for item in conversations:
         if not isinstance(item, dict):
@@ -103,23 +120,18 @@ def normalize_sharegpt_messages(
         explicit = str(item.get("role") or "").strip()
         raw = explicit or str(item.get("from") or "").strip().lower() or "user"
         role = _SHAREGPT_ROLES.get(raw.lower(), raw)
+        alias = raw.lower() in _SHAREGPT_ROLES and raw.lower() != role
+        content, value = item.get("content"), item.get("value")
+        # Only the current prompt can disambiguate a reply padded with nulls.
+        # Do not infer a column from an intentionally empty native string.
+        if role == "user":
+            value_prompt = bool(explicit) and (alias or (content is None and not _blank(value)))
         turn = {**item, "role": role}
         if not explicit:
-            if not _blank(item.get("value")) or "content" not in item:
-                turn["content"] = item.get("value")
-        elif not item.get("tool_calls") and _blank(item.get("content")) and item.get("value") is not None:
-            # Missing content differs from an explicitly empty answer. In
-            # OpenAI chat, a present content field always takes precedence.
-            alias = raw.lower() != role and raw.lower() in _SHAREGPT_ROLES
-            padded = "from" in item or alias or (value_column and item.get("content") is None)
-            structured = item.get("function_call") or item.get("refusal") or any(
-                isinstance(item.get(key), str) and item[key] for key in ("reasoning", "reasoning_content")
-            )
-            plain_null = (
-                layout == "conversations" and role != "tool" and not structured and item.get("content") is None
-            )
-            if "content" not in item or (layout != "openai_chat" and (padded or plain_null)):
-                turn["content"] = item["value"]
+            if not _blank(value) or content is None:
+                turn["content"] = value
+        elif _use_value(item, layout, role, alias, value_prompt):
+            turn["content"] = value
         out.append(message(turn, role))
     return out
 
@@ -193,7 +205,9 @@ def parse_grad_trajectories(row: dict[str, Any], *, openai_chat: bool = False) -
         # Provider payloads of an export made with include_raw; other "raw" columns are data.
         record["raw"] = row["raw"]
     if "messages" in record:
-        record["messages"] = normalize_messages_column(record["messages"], openai_chat=openai_chat)
+        record["messages"] = normalize_messages_column(
+            record["messages"], openai_chat=openai_chat or row.get("schema") == "grad.trajectory/1"
+        )
     for key in ("id", "session_id", "group_id"):
         if key in record:
             record[key] = str(record[key])
