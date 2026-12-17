@@ -93,18 +93,18 @@ class TokenSegment:
 
     def add(self, tokens: Sequence[int], turn: int | None = None, logprobs: Sequence[float] | None = None) -> None:
         """Append prompt/environment tokens (``turn=None``) or one sampled turn's tokens."""
-        n = len(tokens)
-        self.tokens.extend(int(t) for t in tokens)
+        token_ids = [int(token) for token in tokens]
+        n = len(token_ids)
         if turn is None:
-            self.weights.extend([0.0] * n)
-            self.sampling_logprobs.extend([0.0] * n)
-            self.turn_ids.extend([-1] * n)
-            return
-        if logprobs is None or len(logprobs) != n:
-            raise ValueError(f"A sampled turn needs one log-prob per token ({n}), got {None if logprobs is None else len(logprobs)}.")
-        self.weights.extend([1.0] * n)
-        self.sampling_logprobs.extend(float(x) for x in logprobs)
-        self.turn_ids.extend([turn] * n)
+            probabilities = [0.0] * n
+        else:
+            if logprobs is None or len(logprobs) != n:
+                raise ValueError(f"A sampled turn needs one log-prob per token ({n}), got {None if logprobs is None else len(logprobs)}.")
+            probabilities = [float(value) for value in logprobs]
+        self.tokens.extend(token_ids)
+        self.weights.extend([0.0 if turn is None else 1.0] * n)
+        self.sampling_logprobs.extend(probabilities)
+        self.turn_ids.extend([-1 if turn is None else turn] * n)
 
 
 #: Trajectory fields set by the rollout runner: they describe one run, not the record, so
