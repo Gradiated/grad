@@ -17,6 +17,8 @@ finished in the cache.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import importlib.metadata
 import json
@@ -65,6 +67,13 @@ VERSION = 1
 
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
 _STOP_WAIT_S = 5.0
+#: Like ``grad local up``'s worker: ``-I`` keeps the launch directory and PYTHONPATH off
+#: ``sys.path``, and the package loads from this file's tree, not whatever ``-m`` would find.
+_ENTRY_POINT = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); from grad_trainer.prewarm import main; sys.exit(main())"
+)
+#: The warm-up downloads nothing and talks to no server, so it gets no credentials.
+_SECRET_ENV = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "ACCESS_KEY", "CREDENTIAL")
 
 
 def triton_cache_dir(env: Mapping[str, str] | None = None) -> Path | None:
@@ -83,13 +92,33 @@ def triton_cache_dir(env: Mapping[str, str] | None = None) -> Path | None:
 
 
 def cache_entries(cache_dir: Path | None) -> int | None:
-    """How many entries Triton's cache holds (one directory per compiled kernel); None if unreadable."""
+    """How many entries Triton's cache holds (one directory per compiled kernel, not counting the
+    prewarm's own files); None if unreadable."""
     if cache_dir is None:
         return None
     try:
-        return sum(1 for _ in cache_dir.iterdir()) if cache_dir.is_dir() else 0
+        return sum(1 for p in cache_dir.iterdir() if not p.name.startswith("grad-prewarm")) if cache_dir.is_dir() else 0
     except OSError:
         return None
+
+
+LOCK_NAME = "grad-prewarm.lock"
+
+
+def warming(cache_dir: Path | None) -> bool:
+    """Whether a prewarm (this worker's or another's on a shared cache) is writing to the cache."""
+    if cache_dir is None:
+        return False
+    try:
+        with (cache_dir / LOCK_NAME).open("rb") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    except OSError:
+        return False
+    return False
 
 
 def marker_name(gpu_name: str, versions: Mapping[str, str | None] | None = None) -> str:
@@ -167,6 +196,34 @@ def main() -> int:
     cache_dir = triton_cache_dir()
     if cache_dir is None:
         return 0
+    raw_ppid = os.environ.get("GRAD_PREWARM_PARENT_PID", "").strip()
+    if not _bind_parent_death_signal(int(raw_ppid) if raw_ppid.isdigit() else None):
+        return 0  # the worker died before this started
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    marker = cache_dir / marker_name(gpu_name)
+    with _exclusive(cache_dir / LOCK_NAME):
+        # Workers sharing a cache (one node's model-cache volume) take turns: the first warms
+        # it, the rest find its marker and exit. A held lock also tells a job's status that
+        # new cache entries may not be its own (see ``warming``).
+        if marker.exists():
+            return 0
+        return _warm_into(cache_dir, marker, target)
+
+
+def _bind_parent_death_signal(parent_pid: int | None) -> bool:
+    from ._vllm_worker import _bind_parent_death_signal as bind
+
+    return bind(parent_pid)
+
+
+@contextlib.contextmanager
+def _exclusive(path: Path) -> Any:
+    with path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _warm_into(cache_dir: Path, marker: Path, target: str) -> int:
     started = time.monotonic()
     import torch
 
@@ -181,8 +238,7 @@ def main() -> int:
     except Exception:
         logs.log("warn", "GPU kernel prewarm failed; the first training step compiles them instead", exc=True)
         return 1
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    (cache_dir / marker_name(gpu_name)).write_text(_now_iso())
+    marker.write_text(_now_iso())
     logs.log(
         "info",
         f"prewarmed GPU kernels in {time.monotonic() - started:.0f} s",
@@ -210,14 +266,22 @@ class Prewarm:
         (see ``needed``)."""
         if not needed(gpu_name, env):
             return None
+        child_env = {
+            k: v for k, v in (os.environ if env is None else env).items() if not any(s in k.upper() for s in _SECRET_ENV)
+        }
+        child_env["GRAD_PREWARM_PARENT_PID"] = str(os.getpid())
+        package_root = str(Path(__file__).resolve().parents[1])
         process = subprocess.Popen(
-            [sys.executable, "-m", "grad_trainer.prewarm", gpu_name, *([device] if device else [])],
-            env=dict(os.environ if env is None else env),
+            [sys.executable, "-I", "-B", "-c", _ENTRY_POINT, package_root, gpu_name, *([device] if device else [])],
+            env=child_env,
             stdin=subprocess.DEVNULL,
             start_new_session=True,  # a terminal's Ctrl-C reaches the worker, which stops it
         )
         logs.log("info", "prewarming GPU kernels in the background while waiting for a job", pid=process.pid)
         return cls(process)
+
+    def alive(self) -> bool:
+        return self.process.poll() is None
 
     def stop(self) -> bool:
         """Stops a warm-up still running (a job needs the GPU, or the worker is exiting); True if

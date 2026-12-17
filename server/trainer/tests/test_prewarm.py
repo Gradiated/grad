@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,18 @@ class PrewarmTests(unittest.TestCase):
         self.cache.mkdir()
         (self.cache / "abc").mkdir()
         self.assertEqual(prewarm.cache_entries(self.cache), 1)
+        (self.cache / prewarm.LOCK_NAME).touch()
+        (self.cache / "grad-prewarm-0123456789abcdef.done").touch()
+        self.assertEqual(prewarm.cache_entries(self.cache), 1)  # the prewarm's own files are not kernels
+        self.assertFalse(prewarm.warming(self.cache))
+        import fcntl
+
+        with (self.cache / prewarm.LOCK_NAME).open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            # flock locks are per open file description: another open of the file sees it held.
+            self.assertTrue(prewarm.warming(self.cache))
+        self.assertFalse(prewarm.warming(self.cache))
+        self.assertFalse(prewarm.warming(None))
         with mock.patch.object(Path, "iterdir", side_effect=PermissionError("denied")):
             self.assertIsNone(prewarm.cache_entries(self.cache))
 
@@ -74,10 +87,14 @@ class PrewarmTests(unittest.TestCase):
             mock.patch.object(prewarm.subprocess, "Popen", side_effect=lambda cmd, **kw: popen(sleeper, **kw)) as spawn,
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
-            running = prewarm.Prewarm.start("NVIDIA H100", self.env, device="cuda:1")
+            env = {**self.env, "GRAD_WORKER_TOKEN": "gradw_x", "TRAINER_API_KEY": "k", "AWS_SECRET_ACCESS_KEY": "s"}
+            running = prewarm.Prewarm.start("NVIDIA H100", env, device="cuda:1")
             assert running is not None
-            self.assertEqual(spawn.call_args.args[0][1:], ["-m", "grad_trainer.prewarm", "NVIDIA H100", "cuda:1"])
-            self.assertEqual(spawn.call_args.kwargs["env"], self.env)
+            package_root = str(Path(prewarm.__file__).resolve().parents[1])
+            self.assertEqual(
+                spawn.call_args.args[0][1:], ["-I", "-B", "-c", prewarm._ENTRY_POINT, package_root, "NVIDIA H100", "cuda:1"]
+            )
+            self.assertEqual(spawn.call_args.kwargs["env"], {**self.env, "GRAD_PREWARM_PARENT_PID": str(os.getpid())})
             started = time.monotonic()
             self.assertTrue(running.stop())
             self.assertFalse(running.stop())  # already gone: a no-op
@@ -124,10 +141,16 @@ class PrewarmTests(unittest.TestCase):
             ):
                 with mock.patch.object(prewarm, "warm", side_effect=RuntimeError("ptxas failed")):
                     self.assertEqual(prewarm.main(), 1)
-                self.assertFalse(self.cache.exists())
+                marker = self.cache / prewarm.marker_name("NVIDIA H100")
+                self.assertFalse(marker.exists())
                 with mock.patch.object(prewarm, "warm") as warm:
                     self.assertEqual(prewarm.main(), 0)
+                    self.assertEqual(prewarm.main(), 0)  # another worker on this cache finished it
                 warm.assert_called_once_with(torch.device("cuda"))
+                with mock.patch.object(prewarm, "_bind_parent_death_signal", return_value=False):
+                    marker.unlink()
+                    self.assertEqual(prewarm.main(), 0)  # the worker is gone already
+                    self.assertFalse(marker.exists())
                 with (
                     mock.patch.object(sys, "argv", [*argv, "cuda:1"]),
                     mock.patch.object(torch.cuda, "set_device") as set_device,
@@ -141,6 +164,23 @@ class PrewarmTests(unittest.TestCase):
         self.assertTrue((self.cache / prewarm.marker_name("NVIDIA H100")).exists())
         self.assertIn("GPU kernel prewarm failed", out.getvalue())
         self.assertIn("prewarmed GPU kernels in", out.getvalue())
+
+
+    @unittest.skipUnless(torch_available(), "torch is not installed")
+    def test_the_real_entry_point_runs_isolated_from_the_launch_directory(self) -> None:
+        launch = self.cache.parent / "launch" / "grad_trainer"
+        launch.mkdir(parents=True)
+        (launch / "__init__.py").write_text("raise SystemExit(7)")  # would shadow the package without -I
+        env = {**os.environ, **self.env, "CUDA_VISIBLE_DEVICES": ""}
+        cwd = os.getcwd()
+        os.chdir(launch.parent)
+        try:
+            with mock.patch.object(prewarm, "needed", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+                running = prewarm.Prewarm.start("NVIDIA H100", env)
+        finally:
+            os.chdir(cwd)
+        assert running is not None
+        self.assertEqual(running.process.wait(120), 0)  # no GPU here: nothing to warm
 
 
 class WarmTests(TorchCase):

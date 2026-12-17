@@ -1314,15 +1314,37 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertTrue(any("Compiling GPU kernels for the first step" in m for m in logs), logs)
         self.assertFalse(any("Preparing the first training step" in m for m in logs), logs)
 
+    def test_first_step_does_not_claim_compiling_while_a_prewarm_writes_the_cache(self) -> None:
+        counts = iter(range(5, 1000))
+        srv = self.server(jobs=[train_job()])
+        with (
+            mock.patch.object(worker_module, "_triton_installed", return_value=True),
+            mock.patch.object(worker_module, "_triton_entries", side_effect=lambda: next(counts)),
+            mock.patch.object(worker_module.prewarm, "warming", return_value=True),  # another worker's
+        ):
+            worker = self.worker(
+                srv,
+                StubRunner(steps=1, checkpoint_at=None, step_sleep=0.3),
+                gpu={"name": "NVIDIA H200", "memory_gb": 140.0},
+                heartbeat_interval_s=60.0,
+                setup_notice_s=0.05,
+                setup_progress_interval_s=0.1,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(worker.run_once()["status"], "completed")
+        logs = [e["message"] for e in srv.bodies("events") if e.get("type") == "log"]
+        self.assertFalse(any("Compiling GPU kernels" in m for m in logs), logs)
+
     def test_kernel_prewarm_keeps_running_through_a_train_jobs_load(self) -> None:
         srv = self.server(jobs=[train_job()])
         prewarm = mock.Mock()
         worker = self.worker(srv, StubRunner(steps=1), gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)
+        worker.prewarm_device = "cuda:0"
         phases: list[str | None] = []
         prewarm.stop.side_effect = lambda: phases.append(worker._current.phase if worker._current else None)
         with mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=prewarm) as start:
             worker._start_prewarm()
-        start.assert_called_once_with("NVIDIA H100", device=None)
+        start.assert_called_once_with("NVIDIA H100", device="cuda:0")
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(phases, ["loading_model"])  # stopped once, as the job left its load for its first step
@@ -1368,6 +1390,7 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_kernel_prewarm_resumes_when_the_worker_is_idle_again(self) -> None:
         worker = self.worker(self.server(), gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True, poll_interval_s=0.01)
+        worker.prewarm_device = "cuda:0"
         finished = mock.Mock()
         finished.stop.return_value = False  # it had exited (done or failed): never restarted
         worker._prewarm = finished
@@ -1378,6 +1401,15 @@ class WorkerProtocolTests(unittest.TestCase):
         worker._prewarm = stopped
         worker._stop_prewarm()
         self.assertTrue(worker._prewarm_resume)
+        stuck = mock.Mock()
+        stuck.stop.return_value = True
+        stuck.alive.return_value = True  # SIGKILL has not landed yet (stuck in the driver)
+        worker._prewarm = stuck
+        worker._stop_prewarm()
+        with mock.patch.object(worker_module.prewarm.Prewarm, "start") as start:
+            worker._start_prewarm()
+        start.assert_not_called()  # never two on one GPU
+        stuck.alive.return_value = False
         polls = iter([None, None])
 
         def poll() -> None:
@@ -1392,8 +1424,9 @@ class WorkerProtocolTests(unittest.TestCase):
             mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=None) as start,
         ):
             self.assertEqual(worker._serve(), 0)
-        start.assert_called_once_with("NVIDIA H100", device=None)  # once, on the first idle poll
+        start.assert_called_once_with("NVIDIA H100", device="cuda:0")  # once, on the first idle poll
         self.assertFalse(worker._prewarm_resume)
+        self.assertIsNone(worker._prewarm_stuck)
 
     def test_kernel_prewarm_needs_a_gpu_and_training_kinds(self) -> None:
         srv = self.server()
@@ -1401,9 +1434,12 @@ class WorkerProtocolTests(unittest.TestCase):
             self.worker(srv, gpu=None, prewarm_kernels=True)._start_prewarm()
             self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0})._start_prewarm()
             self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True, kinds=["import"])._start_prewarm()
+            # A GPU from config with no CUDA device selected: cuda:0 may be another worker's.
+            self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)._start_prewarm()
             start.assert_not_called()
             start.side_effect = OSError("no python")
             worker = self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)
+            worker.prewarm_device = "cuda:0"
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 worker._start_prewarm()
         self.assertIn("GPU kernel prewarm did not start (no python)", out.getvalue())

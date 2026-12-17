@@ -684,6 +684,7 @@ class TrainerWorker:
         self._prewarm: prewarm.Prewarm | None = None
         self._prewarm_lock = threading.Lock()
         self._prewarm_resume = False  # a job stopped it part way: start it again once idle
+        self._prewarm_stuck: prewarm.Prewarm | None = None  # stopped, but had not exited yet
 
     # -- public API ---------------------------------------------------------
 
@@ -877,7 +878,10 @@ class TrainerWorker:
         # Outside self._lock, like _phase: new cache entries since the first step began mean
         # Triton is compiling, even when the cache held other kernels already.
         baseline = state.triton_entries
-        entries = _triton_entries() if baseline is not None else None
+        # A prewarm writing to a shared cache (another worker's on the node) grows it too.
+        entries = (
+            _triton_entries() if baseline is not None and not prewarm.warming(prewarm.triton_cache_dir()) else None
+        )
         message: str | None = None
         phase: str | None = None
         seq = 0
@@ -1235,8 +1239,12 @@ class TrainerWorker:
         if not self.prewarm_kernels or not {"train", "trainer"} & set(self.kinds):
             return
         gpu = self._gpu_info()
-        if gpu is None:
-            return
+        if gpu is None or self.prewarm_device is None:
+            return  # only on the CUDA device configure_device picked for this worker
+        if self._prewarm_stuck is not None:
+            if self._prewarm_stuck.alive():
+                return  # never two on one GPU
+            self._prewarm_stuck = None
         try:
             started = prewarm.Prewarm.start(str(gpu["name"]), device=self.prewarm_device)
         except Exception as exc:  # never keeps the worker from taking jobs
@@ -1252,6 +1260,8 @@ class TrainerWorker:
         # would fail again.
         if running is not None and running.stop():
             self._prewarm_resume = True
+            if running.alive():
+                self._prewarm_stuck = running
 
     def _prewarm_setup_hook(self, step: str, done: bool) -> None:
         """A train job lets the warm-up run through its downloads, and stops it before anything
