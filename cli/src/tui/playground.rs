@@ -22,7 +22,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use ratatui::Frame;
 use serde_json::{json, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use unicode_width::UnicodeWidthChar;
 
@@ -596,6 +596,41 @@ impl Model {
         out
     }
 
+    fn apply_stream_event(&mut self, event: StreamEvent) {
+        match event {
+            StreamEvent::Delta {
+                id,
+                content,
+                reasoning,
+            } => {
+                self.append_delta(id, &content, &reasoning, Instant::now());
+            }
+            StreamEvent::Done {
+                id,
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                self.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
+            }
+            StreamEvent::Failed { id, error } => self.fail_turn(id, error),
+            StreamEvent::StreamingUnsupported => self.supports_streaming = false,
+        }
+    }
+
+    fn stop_generation(&mut self, events: &mut UnboundedReceiver<StreamEvent>) {
+        // The producer has stopped. A queued completion takes precedence over Esc.
+        while let Ok(event) = events.try_recv() {
+            self.apply_stream_event(event);
+        }
+        if let Some(id) = self.active.as_ref().map(|a| a.id) {
+            self.finish_turn(id, None, None, true, Instant::now());
+            self.set_toast(
+                Tone::Warn,
+                "Stopped. This exchange won’t be sent with follow-ups.",
+            );
+        }
+    }
+
     /// Handle one keyboard event and return an action for the driver loop.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
         if key.kind == KeyEventKind::Release {
@@ -621,10 +656,6 @@ impl Model {
         match key.code {
             KeyCode::Esc => {
                 if self.is_streaming() {
-                    self.set_toast(
-                        Tone::Warn,
-                        "Stopped. This exchange won’t be sent with follow-ups.",
-                    );
                     return Action::StopGeneration;
                 }
                 return Action::Exit;
@@ -1336,7 +1367,7 @@ fn build_chat_lines(m: &Model, width: usize) -> Vec<Line<'static>> {
                 if let Some(stats) = &msg.stats {
                     let mut meta = Vec::new();
                     if stats.stopped {
-                        meta.push("stopped · exchange excluded from history".into());
+                        meta.push("stopped · not in history".into());
                     }
                     if let Some(ttft) = stats.ttft_ms {
                         meta.push(format!("{ttft}ms TTFT"));
@@ -1973,10 +2004,15 @@ const MAX_CHAT_EVENT_BYTES: usize = 4 * 1024 * 1024;
 struct ChatStreamDecoder {
     line: Vec<u8>,
     event: String,
+    object_depth: usize,
     after_cr: bool,
 }
 
 impl ChatStreamDecoder {
+    fn has_pending_data(&self) -> bool {
+        !self.line.is_empty() || !self.event.is_empty()
+    }
+
     fn push(&mut self, byte: u8) -> Result<Option<ParsedSseChunk>, &'static str> {
         let after_cr = self.after_cr;
         self.after_cr = byte == b'\r';
@@ -1996,9 +2032,14 @@ impl ChatStreamDecoder {
     }
 
     fn finish_line(&mut self) -> Result<Option<ParsedSseChunk>, &'static str> {
-        let line = std::str::from_utf8(&self.line).map_err(|_| "Invalid UTF-8 in chat stream.")?;
-        let data = line.strip_prefix("data:").map(str::trim);
-        if !self.event.is_empty() && (line.is_empty() || data == Some("[DONE]")) {
+        let data = self
+            .line
+            .strip_prefix(b"data:")
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|_| "Invalid UTF-8 in chat stream.")?
+            .map(str::trim);
+        if !self.event.is_empty() && (self.line.is_empty() || data == Some("[DONE]")) {
             return Err("Incomplete JSON event in chat stream.");
         }
         let Some(data) = data else {
@@ -2006,22 +2047,41 @@ impl ChatStreamDecoder {
         };
         // OpenAI chat events are JSON objects or [DONE]. Ignore standalone
         // keep-alives (e.g. "data: ping") without starting a multiline event.
-        if data.is_empty() || (self.event.is_empty() && !data.starts_with('{') && data != "[DONE]")
+        if matches!(data, "" | "ping" | "keep-alive" | "heartbeat")
+            || (self.event.is_empty() && !data.starts_with('{') && data != "[DONE]")
         {
             return Ok(None);
         }
-        // Some providers omit blank separators. Dispatch complete objects as
-        // soon as they parse, including the last line of a multiline object.
-        self.event.push_str(data);
-        if data.ends_with('}') || data == "[DONE]" {
-            match parse_sse_data(&self.event) {
-                Ok(chunk) => {
-                    self.event.clear();
-                    return Ok(Some(chunk));
+        // A provider can omit blank separators. Scan each data line once,
+        // then let serde validate the entire object when its outer brace closes.
+        // SSE joins lines with a newline, which cannot occur inside a JSON string.
+        let mut quoted = false;
+        let mut bytes = data.bytes();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'\\' if quoted => {
+                    bytes.next();
                 }
-                Err(err) if err.is_eof() => {}
-                Err(_) => return Err("Invalid JSON event in chat stream."),
+                b'"' => quoted = !quoted,
+                b'{' if !quoted => self.object_depth += 1,
+                b'}' if !quoted => {
+                    self.object_depth = self
+                        .object_depth
+                        .checked_sub(1)
+                        .ok_or("Invalid JSON event in chat stream.")?;
+                }
+                _ => {}
             }
+        }
+        if quoted {
+            return Err("Invalid JSON string in chat stream.");
+        }
+        self.event.push_str(data);
+        if self.object_depth == 0 {
+            let chunk =
+                parse_sse_data(&self.event).map_err(|_| "Invalid JSON event in chat stream.")?;
+            self.event.clear();
+            return Ok(Some(chunk));
         }
         self.event.push('\n');
         Ok(None)
@@ -2174,6 +2234,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         // A finish_reason completes the choice. Allow trailing usage or errors,
         // but bound the wait even if a provider keeps sending heartbeats.
         let mut trailing_deadline = None;
+        let mut extended = false;
         let mut handle_chunk = |chunk: ParsedSseChunk| {
             prompt_tokens = chunk.prompt_tokens.or(prompt_tokens);
             completion_tokens = chunk.completion_tokens.or(completion_tokens);
@@ -2197,7 +2258,22 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                 None => resp.chunk().await,
                 Some(deadline) => tokio::select! {
                     biased;
-                    _ = tokio::time::sleep_until(deadline) => Ok(None),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        // Allow a split usage or error event to finish once.
+                        // A trickle of bytes cannot keep moving the deadline.
+                        if !extended && decoder.has_pending_data() {
+                            extended = true;
+                            trailing_deadline = Some(deadline + Duration::from_secs(1));
+                            continue;
+                        }
+                        // This local deadline is not a transport EOF. Process a
+                        // complete last line, but do not fail a finished choice
+                        // just because we stopped reading a partial trailer.
+                        if let Ok(Some(chunk)) = decoder.push(b'\n') {
+                            handle_chunk(chunk);
+                        }
+                        break 'stream;
+                    },
                     result = resp.chunk() => result,
                 },
             };
@@ -2211,7 +2287,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                     return;
                 }
             };
-            // At EOF or the deadline, validate any pending data before completing.
+            // At a real EOF, validate any pending data before completing.
             for &byte in bytes.as_deref().unwrap_or(b"\n\n") {
                 match decoder.push(byte) {
                     Ok(Some(chunk)) => {
@@ -2445,10 +2521,9 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                             Action::StopGeneration => {
                                 if let Some(handle) = active_task.take() {
                                     handle.abort();
+                                    let _ = handle.await;
                                 }
-                                if let Some(active_id) = model.active.as_ref().map(|a| a.id) {
-                                    model.finish_turn(active_id, None, None, true, Instant::now());
-                                }
+                                model.stop_generation(&mut stream_rx);
                                 dirty = true;
                             }
                             Action::CopySnippet(tab) => {
@@ -2507,25 +2582,9 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                 }
             }
             Some(sev) = stream_rx.recv() => {
-                match sev {
-                    StreamEvent::Delta { id, content, reasoning } => {
-                        model.append_delta(id, &content, &reasoning, Instant::now());
-                    }
-                    StreamEvent::Done { id, prompt_tokens, completion_tokens } => {
-                        if model.active.as_ref().is_some_and(|a| a.id == id) {
-                            active_task = None;
-                        }
-                        model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
-                    }
-                    StreamEvent::Failed { id, error } => {
-                        if model.active.as_ref().is_some_and(|a| a.id == id) {
-                            active_task = None;
-                        }
-                        model.fail_turn(id, error);
-                    }
-                    StreamEvent::StreamingUnsupported => {
-                        model.supports_streaming = false;
-                    }
+                model.apply_stream_event(sev);
+                if !model.is_streaming() {
+                    active_task = None;
                 }
                 draw_and_measure(&mut term, &mut model)?;
                 dirty = false;
@@ -2758,6 +2817,35 @@ mod tests {
     }
 
     #[test]
+    fn queued_completion_wins_over_escape() {
+        let mut m = Model::new(sample_config());
+        let id = m.start_turn("hi".into(), Instant::now());
+        let (tx, mut rx) = unbounded_channel();
+        tx.send(StreamEvent::Delta {
+            id,
+            content: "hello".into(),
+            reasoning: String::new(),
+        })
+        .unwrap();
+        tx.send(StreamEvent::Done {
+            id,
+            prompt_tokens: Some(3),
+            completion_tokens: Some(2),
+        })
+        .unwrap();
+        assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::StopGeneration);
+        m.stop_generation(&mut rx);
+        assert!(m.toast.is_none());
+        assert_eq!(
+            m.api_messages(),
+            vec![
+                json!({"role":"user","content":"hi"}),
+                json!({"role":"assistant","content":"hello"}),
+            ]
+        );
+    }
+
+    #[test]
     fn key_handling_starter_prompts_slash_commands_and_esc() {
         let mut m = Model::new(sample_config());
 
@@ -2773,11 +2861,14 @@ mod tests {
         let id = m.start_turn("hi".into(), t0);
         m.append_delta(id, "partial answer", "", t0);
         assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::StopGeneration);
-        m.finish_turn(id, None, None, true, t0);
+        m.stop_generation(&mut unbounded_channel().1);
+        assert!(m.toast.is_some());
         m.toast = None;
-        let screen = render_to_string(&m, 80, 24);
-        assert!(screen.contains("partial answer"));
-        assert!(screen.contains("exchange excluded from history"));
+        for width in [32, 80] {
+            let screen = render_to_string(&m, width, 24);
+            assert!(screen.contains("partial answer"));
+            assert!(screen.contains("stopped · not in history"), "{screen}");
+        }
         assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::Exit);
 
         // Slash commands update state cleanly.
@@ -2835,7 +2926,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finished_choice_does_not_wait_for_an_open_connection() {
+    async fn finished_choice_allows_split_usage_then_closes_an_open_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -2847,10 +2938,17 @@ mod tests {
                     concat!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
                         "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
-                        "data: {\"usage\":{\"completion_tokens\":12}}\n\n",
+                        "data: {\"usage\":{\"completion_tokens\":",
                     )
                     .as_bytes(),
                 )
+                .await
+                .unwrap();
+            // Start the usage event before the grace period ends and finish it just after.
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            // Leave a second trailer unfinished when the local deadline fires.
+            socket
+                .write_all(b"12}}\n\ndata: {\"metadata\":")
                 .await
                 .unwrap();
             // Hold the response open until the client finishes.
@@ -2870,8 +2968,29 @@ mod tests {
     }
 
     #[test]
+    fn multiline_chat_objects_ignore_braces_and_escaped_quotes_in_strings() {
+        let mut decoder = ChatStreamDecoder::default();
+        let data = concat!(
+            "data: {\"choices\":[\n",
+            "data: ping\n",
+            r#"data: {"delta":{"content":"} \" { \\ }"}}"#,
+            "\n",
+            "data: ],\"usage\":{\"completion_tokens\":5}\n",
+            "data: }\n",
+        );
+        let mut chunks = data.bytes().filter_map(|b| decoder.push(b).unwrap());
+        let chunk = chunks.next().unwrap();
+        assert_eq!(chunk.content, "} \" { \\ }");
+        assert_eq!(chunk.completion_tokens, Some(5));
+        assert!(chunks.next().is_none());
+    }
+
+    #[test]
     fn chat_decoder_dispatches_before_eof_and_bounds_pending_bytes() {
         let mut decoder = ChatStreamDecoder::default();
+        for byte in b": ignored \xff\n" {
+            assert!(decoder.push(*byte).unwrap().is_none());
+        }
         for byte in b"data: [DONE]" {
             assert!(decoder.push(*byte).unwrap().is_none());
         }
