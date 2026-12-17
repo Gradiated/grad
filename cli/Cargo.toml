@@ -1,6 +1,6 @@
 [package]
 name = "grad-cli"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 license = "MIT"
 description = "CLI for the Gradiated training and serving platform"
@@ -15,15 +15,15 @@ name = "grad"
 path = "src/main.rs"
 
 [dependencies]
-grad-core = { path = "../core", version = "=0.5.1" }
-grad-runtime = { path = "../server/trainer", version = "=0.5.1" }
+grad-core = { path = "../core", version = "=0.5.2" }
+grad-runtime = { path = "../server/trainer", version = "=0.5.2" }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.5"
 crossterm = "=0.29.0"
 getrandom = "0.2"
 # Imported as `grad_sdk` inside the CLI so it never clashes with the `grad` binary.
-grad_sdk = { package = "grad-sdk", path = "../sdks/rust", version = "=0.5.1" }
+grad_sdk = { package = "grad-sdk", path = "../sdks/rust", version = "=0.5.2" }
 hex = "0.4"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
