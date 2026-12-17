@@ -8,8 +8,11 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - Source syncs with `min_score: 0` now require a score and exclude negative scores. Run `grad sources sync SOURCE_ID --replay --wait` to update previously stored traces.
+- Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
+- Defer TypeScript pagination requests until iteration begins.
 - `grad deploy` now honors `--thinking on` and `--thinking off` in curl, Python and interactive chat. With `auto`, the serving template chooses the mode.
+- Python SDK: keep reading filtered run metrics across empty pages when `after_step` excludes all points on a page.
 - Idle GPU workers compile Qwen3.5+ training kernels before they claim a job. A Qwen3.5+ job on a worker that finished it no longer waits about 2 min for them at its first step. While kernels compile, the run status says "Compiling GPU kernels" instead of "Preparing the first training step". Set `GRAD_KERNEL_PREWARM=0` to turn it off.
 
 ## [0.5.1] - 2026-12-17
