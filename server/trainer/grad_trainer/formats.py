@@ -86,7 +86,7 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
 
     Exporters mix the two field pairs, and tabular formats pad the unused ones with nulls or
     empty strings, so each turn reads whichever field has text. Blank ``content`` beside a tool
-    call or refusal is intentional and stays blank.
+    call, refusal or numeric ``value`` is intentional and stays blank.
     """
     if not isinstance(conversations, list):
         return coerce_messages(conversations)
@@ -95,14 +95,14 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         content, value = item.get("content"), item.get("value")
+        number = isinstance(value, (int, float))  # beside a content field, a score or label
         if not _blank(item.get("role")):
             raw_role = str(item["role"]).strip()
-            explained = "content" in item and any(item.get(k) for k in ("tool_calls", "function_call", "refusal"))
-            # A number here is a score or label, not a reply.
-            use_value = _blank(content) and isinstance(value, str) and not explained
+            explained = number or any(item.get(k) for k in ("tool_calls", "function_call", "refusal"))
+            use_value = _blank(content) and not ("content" in item and explained)
         else:
             raw_role = "user" if _blank(item.get("from")) else str(item["from"]).strip().lower()
-            use_value = True
+            use_value = _blank(content) or not number
         role = _SHAREGPT_ROLES.get(raw_role.lower(), raw_role)
         turn = {**item, "role": role}
         if use_value and not _blank(value):

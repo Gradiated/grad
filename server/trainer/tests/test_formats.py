@@ -163,6 +163,16 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             messages = normalize_traces([row], source=source)[0]["messages"]
             self.assertEqual([m["content"] for m in messages], ["Hi", "", ""])
 
+    def test_value_can_hold_content_parts_or_a_numeric_answer(self) -> None:
+        row = {"conversations": [
+            {"role": "user", "content": None, "value": [{"type": "text", "text": "6*7?"}]},
+            {"role": "assistant", "value": 42},
+            {"from": "human", "value": "Are you sure?"},
+            {"from": "gpt", "content": "Yes, 42", "value": 0.9},
+        ]}
+        messages = normalize_traces([row])[0]["messages"]
+        self.assertEqual([m["content"] for m in messages], ["6*7?", "42", "Are you sure?", "Yes, 42"])
+
     def test_native_content_is_not_replaced_by_a_value_extension(self) -> None:
         calls = [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
         row = {"messages": [
