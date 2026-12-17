@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Local training on Apple Metal uses gradient checkpointing and smaller micro-batches by default, and AMD ROCm GPUs use gradient checkpointing by default. `grad train --local` retries once from its newest checkpoint with half the `micro_batch_tokens` when it runs out of memory. Thanks to @benben ([#240](https://github.com/Gradiated/grad/pull/240)).
 - Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
 - Defer TypeScript pagination requests until iteration begins.

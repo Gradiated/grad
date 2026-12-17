@@ -94,10 +94,14 @@ def train(args: dict, device: Device, stdout) -> dict:
     records = json.loads(Path(args["records_path"]).read_text())
     bundle = directory / "artifact.grad.tar.gz"
 
+    resume = None if queued else local.resume
     retried = False
     while True:
         retry_tokens: int | None = None
-        with tempfile.TemporaryDirectory(dir=directory) as work, (directory / "metrics.jsonl").open("w") as metrics:
+        with (
+            tempfile.TemporaryDirectory(dir=directory) as work,
+            (directory / "metrics.jsonl").open("a" if retried else "w") as metrics,
+        ):
 
             def log(metric):
                 line = json.dumps(metric)
@@ -112,7 +116,7 @@ def train(args: dict, device: Device, stdout) -> dict:
                 output = runner.run(
                     config, records, budget=Budget(args.get("max_cost_usd"), args.get("price", 0)),
                     callbacks=RunCallbacks(on_step=log, on_checkpoint=None if queued else local.save),
-                    workdir=Path(work), resume=None if queued else local.resume,
+                    workdir=Path(work), resume=resume,
                 )
             except GPUOutOfMemoryError as exc:
                 if queued or retried or not exc.micro_batch_tokens or exc.micro_batch_tokens < 2048:
@@ -132,8 +136,11 @@ def train(args: dict, device: Device, stdout) -> dict:
                 break
         # The failed attempt's model and activations are unreachable once the except block exits.
         release_gpu_memory()
+        # The runner hands over every pending checkpoint before it raises, so the newest is complete.
+        resume = local.retry_from
+        origin = f"step {resume.step}" if resume else "the start"
         print(
-            f"Out of GPU memory; retrying with micro_batch_tokens={retry_tokens}",
+            f"Out of GPU memory; retrying from {origin} with micro_batch_tokens={retry_tokens}",
             file=sys.stderr,
             flush=True,
         )

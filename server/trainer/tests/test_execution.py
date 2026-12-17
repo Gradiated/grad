@@ -12,6 +12,7 @@ from helpers import TempDirCase
 
 from grad_trainer import direct
 from grad_trainer.bundles import read_artifact_bundle
+from grad_trainer.errors import GPUOutOfMemoryError
 from grad_trainer.runner_types import Budget
 
 
@@ -137,3 +138,36 @@ class ExecutionTests(TempDirCase):
         with self.assertRaisesRegex(SystemExit, "micro_batch_tokens=16384"):
             self.invoke(queued_runner, action="execute", config=self.config, directory=str(self.root), run_id="run_q")
         self.assertEqual(len(queued_runner.calls), 1)
+
+    def test_direct_training_oom_retry_continues_from_the_newest_checkpoint(self) -> None:
+        args = {"action": "train", "resolved": {"resolved_config": self.config, "warnings": []}, "plan": False}
+
+        class LateOom(StubRunner):
+            """Runs out of memory after its steps, as a long batch late in a run does."""
+
+            def run(self, *args, **kwargs):
+                output = super().run(*args, **kwargs)
+                if len(self.calls) == 1:
+                    raise GPUOutOfMemoryError("qwen/qwen3-8b", 16384, "FakeGPU (80.0 GiB)")
+                return output
+
+        runner = LateOom(checkpoint_at=(1, 2, 4))
+        self.invoke(runner, **args)
+        self.assertEqual(len(runner.calls), 2)
+        self.assertIsNone(runner.calls[0]["resume"])
+        self.assertEqual(runner.calls[1]["resume"].step, 2)
+        self.assertEqual(runner.calls[1]["resume_files"], ["adapter_config.json", "adapter_model.safetensors"])
+        (run,) = (self.root / ".grad/runs").iterdir()
+        steps = [json.loads(line)["step"] for line in (run / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual(steps, [1, 2, 3, 3, 4, 5])
+        self.assertEqual(list(run.glob("checkpoint-*")), [])
+
+    def test_resumed_run_that_ooms_before_saving_retries_from_its_starting_checkpoint(self) -> None:
+        args = {"action": "train", "resolved": {"resolved_config": self.config, "warnings": []}, "plan": False}
+        with self.assertRaisesRegex(SystemExit, "Training ended with status cancelled"):
+            self.invoke(StubRunner(checkpoint_at=2, status="cancelled"), **args)
+        (previous,) = (self.root / ".grad/runs").iterdir()
+        runner = StubRunner(checkpoint_at=4, oom_runs=1)
+        self.invoke(runner, **args, resume=str(previous))
+        self.assertEqual([call["resume"].step for call in runner.calls], [2, 2])
+        self.assertTrue((previous / "checkpoint-2").exists())
