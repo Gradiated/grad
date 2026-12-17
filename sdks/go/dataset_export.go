@@ -3,6 +3,7 @@ package grad
 import (
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"net/http"
@@ -67,7 +68,9 @@ type DownloadOptions struct {
 
 // Download exports a version of the dataset server-side and writes it to
 // path: one file, or for a Parquet export of several files, a directory of
-// part-NNNNN.parquet files. It returns path.
+// part-NNNNN.parquet files. It returns path. Each file is published separately.
+// If the process is killed, a .grad-export-*.part file may remain beside the
+// destination. Remove abandoned partial files only after downloads have stopped.
 func (s *DatasetsService) Download(ctx context.Context, name, path string, o DownloadOptions) (string, error) {
 	format := o.Format
 	if format == "" {
@@ -146,8 +149,9 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 				return err
 			}
 			target := filepath.Join(path, fmt.Sprintf("part-%05d.parquet", i))
-			_ = os.Remove(target) // a download again replaces it, never appends
-			if err := s.fetchInto(ctx, u, target, false); err != nil {
+			if err := stageExportFile(target, func(out io.Writer) error {
+				return s.fetchInto(ctx, u, out, false)
+			}); err != nil {
 				return err
 			}
 		}
@@ -161,34 +165,44 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 		}
 		return nil
 	}
-	// Keep the original parent, including any symlink followed by "..", just as Rename does.
+	// gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.
+	gunzip := format == DownloadJSONL && !strings.HasSuffix(path, ".gz")
+	return stageExportFile(path, func(out io.Writer) error {
+		for i := 0; i < count; i++ {
+			u, err := urlOf(ctx, i)
+			if err != nil {
+				return err
+			}
+			if err := s.fetchInto(ctx, u, out, gunzip); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func stageExportFile(path string, write func(io.Writer) error) error {
+	// Split preserves symlink/.. components and drive-relative paths for Rename.
 	dir, _ := filepath.Split(path)
-	if dir == "" {
-		dir = "."
+	if dir != "" && dir != filepath.VolumeName(path) {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("grad: %w", err)
+		}
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("grad: %w", err)
-	}
-	stage, err := os.MkdirTemp(dir, ".grad-export-*")
+	// Keep the normal export permissions and the caller's umask. Never sweep
+	// other partial files: they may belong to a concurrent download.
+	tmp := dir + ".grad-export-" + rand.Text() + ".part"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return fmt.Errorf("grad: %w", err)
 	}
-	defer os.RemoveAll(stage)
-	// Stage privately but preserve the normal export permissions and the caller's umask.
-	tmp := stage + string(os.PathSeparator) + "export"
-	if err := os.WriteFile(tmp, nil, 0o644); err != nil {
-		return fmt.Errorf("grad: %w", err)
+	defer os.Remove(tmp)
+	defer out.Close()
+	if err := write(out); err != nil {
+		return err
 	}
-	// gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.
-	gunzip := format == DownloadJSONL && !strings.HasSuffix(path, ".gz")
-	for i := 0; i < count; i++ {
-		u, err := urlOf(ctx, i)
-		if err == nil {
-			err = s.fetchInto(ctx, u, tmp, gunzip)
-		}
-		if err != nil {
-			return err
-		}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("grad: %w", err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("grad: %w", err)
@@ -196,9 +210,9 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 	return nil
 }
 
-// fetchInto appends a presigned URL's body to target (gunzipped if asked).
+// fetchInto writes a presigned URL's body to out (gunzipped if asked).
 // It sends no grad credentials: the URL carries its own signature.
-func (s *DatasetsService) fetchInto(ctx context.Context, url, target string, gunzip bool) error {
+func (s *DatasetsService) fetchInto(ctx context.Context, url string, out io.Writer, gunzip bool) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return fmt.Errorf("grad: %w", err)
@@ -211,11 +225,6 @@ func (s *DatasetsService) fetchInto(ctx context.Context, url, target string, gun
 	if resp.StatusCode/100 != 2 {
 		return newError("download_failed", "download failed: HTTP %d", resp.StatusCode)
 	}
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return fmt.Errorf("grad: %w", err)
-	}
-	defer out.Close()
 	var body io.Reader = resp.Body
 	if gunzip {
 		zr, err := gzip.NewReader(resp.Body)
@@ -228,7 +237,7 @@ func (s *DatasetsService) fetchInto(ctx context.Context, url, target string, gun
 	if _, err := io.Copy(out, body); err != nil {
 		return fmt.Errorf("grad: download: %w", err)
 	}
-	return out.Close()
+	return nil
 }
 
 // Download writes this dataset's records to path (see DatasetsService.Download).

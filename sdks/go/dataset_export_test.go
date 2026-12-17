@@ -230,6 +230,23 @@ func TestDownloadFetchesEachFilesURLFreshAfterTheFirst(t *testing.T) {
 	if f.count("GET", "/files/b-expired") != 0 || f.count("GET", "/files/a2") != 0 {
 		t.Fatalf("used a stale or unneeded URL: %v", f.requests())
 	}
+
+	// Fail after the first part. The previous output and another download's stage survive.
+	other := filepath.Join(filepath.Dir(out), ".grad-export-other.part")
+	if err := os.WriteFile(other, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	routes["GET /files/b"] = raw([]byte("invalid gzip"))
+	if _, err := c.Datasets.Download(ctx, "logs", out, grad.DownloadOptions{}); err == nil {
+		t.Fatal("expected a gzip error")
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != "{\"id\":\"a\"}\n{\"id\":\"b\"}\n" {
+		t.Fatalf("previous export changed: %q, %v", b, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(out))
+	if err != nil || len(entries) != 2 || entries[0].Name() != filepath.Base(other) {
+		t.Fatalf("unexpected files after failure: %v, %v", entries, err)
+	}
 }
 
 func TestConcurrentDownloadsStageTheirFilesIndependently(t *testing.T) {
