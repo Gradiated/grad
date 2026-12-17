@@ -1944,11 +1944,23 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         gen_id,
         tx,
     } = req_cfg;
-    let auth_token = if let Some(login) = oauth {
+    let auth_token = if let Some(login) = oauth.clone() {
         match login.token().await {
             Ok(token) => Some(token),
-            Err(_) => {
-                let _ = tx.send(StreamEvent::Failed {id: gen_id, error: "Could not authorize inference. Run grad login again to grant inference access, or use /key.".into()});
+            Err(err) => {
+                let error = match err.code.as_str() {
+                    "inference_login_required"
+                    | "invalid_grant"
+                    | "invalid_target"
+                    | "invalid_scope" => {
+                        "Run grad login again to authorize inference, or use /key."
+                    }
+                    _ => "Could not renew inference access. Check connectivity and use /retry.",
+                };
+                let _ = tx.send(StreamEvent::Failed {
+                    id: gen_id,
+                    error: error.into(),
+                });
                 return;
             }
         }
@@ -2001,7 +2013,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         } else {
             let _ = tx.send(StreamEvent::Failed {
                 id: gen_id,
-                error: format_http_error(400, &body),
+                error: format_http_error(400, &body, oauth.is_some()),
             });
             return;
         }
@@ -2009,10 +2021,15 @@ async fn run_chat_request(req_cfg: ChatRequest) {
 
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
+        if matches!(status, 401 | 403) {
+            if let (Some(login), Some(token)) = (&oauth, &auth_token) {
+                login.invalidate(token).await;
+            }
+        }
         let body = resp.text().await.unwrap_or_default();
         let _ = tx.send(StreamEvent::Failed {
             id: gen_id,
-            error: format_http_error(status, &body),
+            error: format_http_error(status, &body, oauth.is_some()),
         });
         return;
     }
@@ -2155,7 +2172,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
     }
 }
 
-fn format_http_error(status: u16, body: &str) -> String {
+fn format_http_error(status: u16, body: &str, oauth: bool) -> String {
     let cleaned = clean_error_text(body);
     let detail = if cleaned.trim().is_empty() {
         format!("HTTP {status}")
@@ -2163,6 +2180,7 @@ fn format_http_error(status: u16, body: &str) -> String {
         format!("HTTP {status}: {}", cleaned.trim())
     };
     match status {
+        401 | 403 if oauth => format!("{detail}\nHint: Use /retry to renew access. If denied again, check workspace permissions or run grad login."),
         401 | 403 => format!(
             "{detail}\nHint: Inference requires a Gradiated API key (`grad_...`). Run `/key <your-key>` here, or press Esc to see curl/Python instructions."
         ),

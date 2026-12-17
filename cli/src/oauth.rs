@@ -1214,7 +1214,10 @@ fn token_payload(token: &str) -> Option<serde_json::Value> {
 
 fn is_inference_token(token: &str, resource: &str) -> bool {
     token_payload(token).is_some_and(|claims| {
-        claims["aud"].as_str() == Some(resource)
+        (claims["aud"].as_str() == Some(resource)
+            || claims["aud"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some(resource)))
             && claims["scope"]
                 .as_str()
                 .is_some_and(|scope| scope.split_whitespace().any(|s| s == "inference"))
@@ -1244,6 +1247,7 @@ pub fn extract_token_identity(token: &str) -> Option<TokenIdentity> {
 
 /// Key inside `Profile::extra` storing the random CLI login session identifier so
 /// mid-command OAuth refreshes stay bound to one `grad login` without changing the SDK struct.
+pub const INFERENCE_SESSION_KEY: &str = "oauth_inference_session_id";
 pub const OAUTH_SESSION_ID_KEY: &str = "oauth_session_id";
 
 fn profile_session_id(profile: &Profile) -> Option<&str> {
@@ -1298,6 +1302,7 @@ pub async fn drain_in_flight_refreshes() {
 pub struct LoginSessionBinding {
     pub base_url: String,
     pub session_id: Option<String>,
+    pub inference_granted: bool,
     pub identity: Option<TokenIdentity>,
     /// Fallback positive binding for legacy opaque-token profiles that have neither
     /// `oauth_session_id` nor JWT identity claims.
@@ -1317,6 +1322,13 @@ impl LoginSessionBinding {
             });
         Self {
             base_url: config::normalize_base_url(&base_url),
+            inference_granted: profile_session_id(profile).is_some_and(|id| {
+                profile
+                    .extra
+                    .get(INFERENCE_SESSION_KEY)
+                    .and_then(|v| v.as_str())
+                    == Some(id)
+            }),
             session_id: profile_session_id(profile).map(str::to_string),
             identity: extract_token_identity(token),
             expected_refresh_token: std::sync::Mutex::new(
@@ -1524,16 +1536,25 @@ pub async fn refresh_login_token(
 /// token is shared with the training profile, under the same cross-process lock.
 pub struct InferenceSession {
     global: crate::cli::Global,
-    binding: LoginSessionBinding,
+    binding: std::sync::Arc<LoginSessionBinding>,
+    unavailable: std::sync::atomic::AtomicBool,
     cache: tokio::sync::Mutex<InferenceCache>,
 }
 
 impl InferenceSession {
-    pub fn new(global: crate::cli::Global, binding: LoginSessionBinding) -> Self {
+    pub fn new(global: crate::cli::Global, binding: std::sync::Arc<LoginSessionBinding>) -> Self {
         Self {
             global,
             binding,
+            unavailable: false.into(),
             cache: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub async fn invalidate(&self, rejected: &str) {
+        let mut cache = self.cache.lock().await;
+        if cache.as_ref().is_some_and(|(_, bearer)| bearer == rejected) {
+            *cache = None;
         }
     }
 
@@ -1541,6 +1562,15 @@ impl InferenceSession {
         let guard = InFlightRefreshGuard::enter();
         tokio::spawn(async move {
             let _guard = guard;
+            let _gate = self.binding.refresh_gate.lock().await;
+            if self.binding.is_disabled()
+                || self.unavailable.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(CliError::general(
+                    "inference_login_required",
+                    "Run grad login to authorize inference.",
+                ));
+            }
             let mut cache = self.cache.lock().await;
             if let Some((until, token)) = cache.as_ref() {
                 if Instant::now() < *until {
@@ -1556,6 +1586,8 @@ impl InferenceSession {
             )
             .await?;
             token.ok_or_else(|| {
+                self.unavailable
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 CliError::general(
                     "inference_login_required",
                     "Run grad login to authorize inference.",
@@ -1565,6 +1597,23 @@ impl InferenceSession {
         .await
         .map_err(|_| CliError::general("oauth_refresh_failed", "Inference refresh interrupted"))?
     }
+}
+
+fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime) -> u64 {
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let remaining = token_payload(token)
+        .and_then(|claims| claims["exp"].as_u64())
+        .map(|exp| exp.saturating_sub(now));
+    let ttl = expires_in
+        .into_iter()
+        .chain(remaining)
+        .min()
+        .unwrap_or(0)
+        .min(600);
+    ttl - REFRESH_LEEWAY_SECS.min(ttl / 2)
 }
 
 type InferenceCache = Option<(Instant, String)>;
@@ -1608,8 +1657,7 @@ async fn ensure_fresh_token_for(
     if non_empty(profile.api_key.as_deref()).is_some() {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
-    let Some(refresh_token) = non_empty(profile.refresh_token.as_deref()).map(str::to_string)
-    else {
+    if non_empty(profile.refresh_token.as_deref()).is_none() {
         return Ok((RefreshOutcome::NotApplicable, None));
     };
 
@@ -1666,8 +1714,6 @@ async fn ensure_fresh_token_for(
         return Ok((RefreshOutcome::Refreshed, initial_access_token));
     }
 
-    let initial_refresh_token = refresh_token;
-
     // Serialize refreshes across processes sharing this config.json via a sibling OS flock.
     let lock_target = path.clone();
     let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
@@ -1717,11 +1763,9 @@ async fn ensure_fresh_token_for(
         };
         return Ok((outcome, current_access_token));
     }
-    let rotated_from_sent =
-        force && sent_token.is_some() && current_access_token.as_deref() != sent_token;
-    let disk_rotated_usable = (refresh_token != initial_refresh_token
-        || (force && current_access_token != initial_access_token)
-        || rotated_from_sent)
+    // Inference can rotate the refresh token without replacing training access.
+    let disk_rotated_usable = force
+        && current_access_token.as_deref() != sent_token.or(initial_access_token.as_deref())
         && current_access_token.is_some()
         && non_empty(profile.expires_at.as_deref())
             .and_then(parse_rfc3339)
@@ -1814,11 +1858,7 @@ async fn ensure_fresh_token_for(
             if !is_inference_token(&new_access_token, &resource) {
                 return Ok((RefreshOutcome::NotApplicable, None));
             }
-            let ttl = refreshed
-                .expires_in
-                .unwrap_or(0)
-                .min(600)
-                .saturating_sub(REFRESH_LEEWAY_SECS);
+            let ttl = inference_cache_seconds(&new_access_token, refreshed.expires_in, refresh_now);
             *cache = Some((
                 requested + Duration::from_secs(ttl),
                 new_access_token.clone(),
@@ -2094,11 +2134,11 @@ mod tests {
         file.save(&path).unwrap();
         let login = std::sync::Arc::new(InferenceSession::new(
             Default::default(),
-            LoginSessionBinding::from_profile(base.clone(), &profile, "training"),
+            LoginSessionBinding::from_profile(base.clone(), &profile, "training").into(),
         ));
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
-            for n in 0..2 {
+            for n in 0..3 {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(socket);
                 let mut size = 0;
@@ -2116,9 +2156,15 @@ mod tests {
                 stream.read_exact(&mut body).await.unwrap();
                 let form: std::collections::HashMap<_, _> =
                     url::form_urlencoded::parse(&body).collect();
-                assert_eq!(form["resource"], format!("{base}/inference"));
+                let resource = if n == 2 {
+                    base.clone()
+                } else {
+                    format!("{base}/inference")
+                };
+                assert_eq!(form["resource"], resource);
                 assert_eq!(form["refresh_token"], format!("rotation{n}"));
-                let payload = json!({"aud": format!("{base}/inference"), "scope":"inference"});
+                let payload =
+                    json!({"aud": resource, "scope": if n == 2 {"training"} else {"inference"}});
                 let token = format!(
                     "grada_h.{}.sig{n}",
                     URL_SAFE_NO_PAD.encode(payload.to_string())
@@ -2145,13 +2191,52 @@ mod tests {
         });
         assert!(login.clone().token().await.unwrap().ends_with(".sig0"));
         assert!(login.clone().token().await.unwrap().ends_with(".sig0"));
-        login.cache.lock().await.as_mut().unwrap().0 = Instant::now();
-        assert!(login.token().await.unwrap().ends_with(".sig1"));
-        server.await.unwrap();
+        login.invalidate("older-token").await;
+        let rejected = login.clone().token().await.unwrap();
+        assert!(rejected.ends_with(".sig0"));
+        login.invalidate(&rejected).await;
+        assert!(login.clone().token().await.unwrap().ends_with(".sig1"));
         let saved = ConfigFile::load(&path).unwrap();
         let mut expected = profile;
         expected.refresh_token = Some("rotation2".into());
         assert_eq!(saved.profiles[DEFAULT_PROFILE], expected);
+        // The original training client must accept the twice-rotated opaque
+        // profile, then replace the rejected training token on a forced refresh.
+        let renewed = refresh_login_token(
+            Default::default(),
+            login.binding.clone(),
+            true,
+            Some("training".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(renewed.ends_with(".sig2"));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn inference_accepts_only_the_requested_audience_and_scales_renewal() {
+        let jwt = |aud: serde_json::Value| {
+            format!(
+                "h.{}.s",
+                URL_SAFE_NO_PAD.encode(
+                    json!({
+                        "scope": "inference", "aud": aud, "exp": 90
+                    })
+                    .to_string()
+                )
+            )
+        };
+        let single = jwt(json!(["chat"]));
+        assert!(is_inference_token(&single, "chat"));
+        assert!(!is_inference_token(
+            &jwt(json!(["chat", "training"])),
+            "chat"
+        ));
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(30);
+        assert_eq!(inference_cache_seconds(&single, None, now), 30);
+        assert_eq!(inference_cache_seconds(&single, Some(10), now), 5);
     }
 
     #[test]

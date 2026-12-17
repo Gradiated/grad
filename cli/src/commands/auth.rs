@@ -351,6 +351,21 @@ async fn login_oauth(
         crate::oauth::OAUTH_SESSION_ID_KEY.to_string(),
         serde_json::Value::String(crate::oauth::random_base64url(16)),
     );
+    // The training response may include only training scopes. Remember the
+    // requested inference resource for this login across training rotations.
+    profile.extra.remove(crate::oauth::INFERENCE_SESSION_KEY);
+    if matches!(flow, OAuthFlow::DeviceCode { .. })
+        && has_refresh
+        && outcome
+            .scope
+            .split_whitespace()
+            .any(|scope| scope == "inference")
+    {
+        profile.extra.insert(
+            crate::oauth::INFERENCE_SESSION_KEY.into(),
+            profile.extra[crate::oauth::OAUTH_SESSION_ID_KEY].clone(),
+        );
+    }
     file.profiles.insert(name.clone(), profile);
     if name == DEFAULT_PROFILE {
         file.default_profile = None;

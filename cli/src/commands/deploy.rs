@@ -271,7 +271,8 @@ fn deploy_error(
 
 pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     let out = &ctx.out;
-    let c = ctx.client().await?;
+    crate::oauth::ensure_fresh_token(ctx).await?;
+    let (c, login) = ctx.client_with_login()?;
     let me = c.whoami().await?;
     if !matches!(me.deployment_mode, DeploymentMode::Cloud) {
         return Err(CliError::new(
@@ -320,11 +321,6 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     let model = a.model.clone().unwrap_or_else(|| artifact.name.clone());
     // A `grad login` session deploys through grad-server (its token is for grad only);
     // an API key calls the Cloud API's routes directly.
-    let login = if ctx.global.api_key.is_none() {
-        ctx.login_session()?
-    } else {
-        None
-    };
     let via_login = login.is_some();
     let deployments = || {
         if via_login {
@@ -509,17 +505,26 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         status,
         tui::enabled(out.json, ctx.global.is_non_interactive()) && !is_ci_env(),
     ) {
-        let oauth = login.map(|(_, binding)| {
-            std::sync::Arc::new(crate::oauth::InferenceSession::new(
-                ctx.global.clone(),
-                binding,
-            ))
-        });
-        let auth_token = c
-            .resolved_config()
-            .api_key
-            .clone()
-            .filter(|k| !k.trim().is_empty());
+        let oauth = login
+            .filter(|binding| binding.inference_granted)
+            .map(|binding| {
+                std::sync::Arc::new(crate::oauth::InferenceSession::new(
+                    ctx.global.clone(),
+                    binding,
+                ))
+            });
+        let auth_token = if via_login && oauth.is_none() {
+            // Existing profiles cannot acquire an unapproved OAuth resource.
+            // Keep the old credential path only until their next device login.
+            deployments()
+                .playground_credential()
+                .await
+                .ok()
+                .map(|pg| pg.secret)
+        } else {
+            c.resolved_config().api_key.clone()
+        }
+        .filter(|key| !key.trim().is_empty());
         let auth_is_api_key = oauth.is_none();
         let pg_cfg = PlaygroundConfig {
             served: served.clone(),

@@ -62,6 +62,16 @@ impl Ctx {
 
     /// Build an API client from flags, env and the config file without refreshing OAuth tokens.
     pub fn client_sync(&self) -> CliResult<Client> {
+        Ok(self.client_with_login()?.0)
+    }
+
+    fn client_with_login(
+        &self,
+    ) -> CliResult<(
+        Client,
+        Option<std::sync::Arc<crate::oauth::LoginSessionBinding>>,
+    )> {
+        let mut login = None;
         let mut b = Client::builder();
         if let Some(u) = &self.global.base_url {
             b = b.base_url(u);
@@ -77,8 +87,11 @@ impl Ctx {
             if let Some((token, binding)) = self.login_session()? {
                 let global = self.global.clone();
                 let binding = std::sync::Arc::new(binding);
-                b = b.cli_login_token(token).cli_login_token_refresher(
-                    move |force, current_token| {
+                login = Some(binding.clone());
+                b = b
+                    .base_url(&binding.base_url)
+                    .cli_login_token(token)
+                    .cli_login_token_refresher(move |force, current_token| {
                         let g = global.clone();
                         let b = binding.clone();
                         async move {
@@ -86,8 +99,7 @@ impl Ctx {
                                 .await
                                 .map_err(|e| e.message)
                         }
-                    },
-                );
+                    });
             }
         }
         // Test-only knob: shortens retry backoff in the CLI suite.
@@ -97,7 +109,7 @@ impl Ctx {
         {
             b = b.retry_base_delay(std::time::Duration::from_millis(ms));
         }
-        b.build().map_err(CliError::from)
+        Ok((b.build().map_err(CliError::from)?, login))
     }
 
     /// The access token of the selected profile's `grad login` session, when

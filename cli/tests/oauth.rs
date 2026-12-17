@@ -1255,6 +1255,11 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
         .starts_with("gradr_"));
     assert_eq!(profile["oauth_client_id"], "grad-cli");
     assert_eq!(profile["oauth_resource"], srv.url.as_str());
+    assert!(profile["oauth_session_id"].is_string());
+    assert_eq!(
+        profile["oauth_inference_session_id"],
+        profile["oauth_session_id"]
+    );
 
     // 2. `grad deploy` with the login: grad-server's /v1/deployments/*, never the Cloud API's.
     let out = sb
