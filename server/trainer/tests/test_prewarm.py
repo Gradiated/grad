@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from fixtures.tiny_models import torch_available
@@ -110,22 +111,24 @@ class PrewarmTests(unittest.TestCase):
         with mock.patch.object(prewarm, "needed", return_value=False):
             self.assertIsNone(prewarm.Prewarm.start("NVIDIA H100", self.env))
 
-    def test_child_path_keeps_the_workers_imports_in_order_but_not_its_launch_location(self) -> None:
-        launch = str(self.cache.parent)
-        flags = mock.Mock(safe_path=False)
-        with mock.patch.object(sys, "flags", flags):
-            with (
-                mock.patch.object(sys, "argv", ["-c"]),
-                mock.patch.object(sys, "path", ["/opt/deps", "", launch, "/pythonpath", Path("/odd"), "/site"]),
-            ):  # a launcher's own insert stays; the cwd and non-str entries go
-                self.assertEqual(prewarm._child_path(cwd=launch), ["/opt/deps", "/pythonpath", "/site"])
-            # python /srv/app/run.py: the script's directory leads sys.path
-            with mock.patch.object(sys, "argv", ["/srv/app/run.py"]), mock.patch.object(sys, "path", ["/srv/app", "/user-site", "/site"]):
-                self.assertEqual(prewarm._child_path(cwd=launch), ["/user-site", "/site"])
-                with mock.patch.object(prewarm.os, "getcwd", side_effect=FileNotFoundError()):
-                    self.assertEqual(prewarm._child_path(), ["/user-site", "/site"])
-                flags.safe_path = True  # -I or -P: nothing was prepended
-                self.assertEqual(prewarm._child_path(cwd=launch), ["/srv/app", "/user-site", "/site"])
+    def test_child_path_is_configured_paths_and_where_the_kernel_packages_live(self) -> None:
+        def spec(name: str) -> Any:
+            return {
+                "torch": mock.Mock(submodule_search_locations=["/venv/site/torch"]),
+                "triton": mock.Mock(submodule_search_locations=["/venv/site/triton"]),
+                "fla": mock.Mock(submodule_search_locations=["/user/site/fla"]),
+                "transformers": None,
+            }[name]
+
+        with (
+            mock.patch.dict(os.environ, {"PYTHONPATH": os.pathsep.join(["/opt/deps", "", "/venv/site"])}),
+            mock.patch.object(prewarm.site, "ENABLE_USER_SITE", True),
+            mock.patch.object(prewarm.site, "getusersitepackages", return_value="/user/site"),
+            mock.patch.object(prewarm.importlib.util, "find_spec", side_effect=spec),
+            mock.patch.object(sys, "path", ["/srv/app", "", "/opt/deps", "/venv/site"]),
+        ):
+            # the script's directory and the cwd are never added; order is Python's own
+            self.assertEqual(prewarm._child_path(), ["/opt/deps", "/venv/site", "/user/site"])
 
     def test_a_cache_without_flock_warms_without_the_lock(self) -> None:
         self.cache.mkdir()

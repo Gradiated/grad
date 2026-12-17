@@ -21,8 +21,10 @@ import contextlib
 import fcntl
 import hashlib
 import importlib.metadata
+import importlib.util
 import json
 import os
+import site
 import subprocess
 import sys
 import time
@@ -66,11 +68,11 @@ def passes(shapes: Sequence[Shape] = SHAPES) -> list[Run]:
 VERSION = 1
 
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
+_MODULES = ("torch", "triton", "fla", "transformers")  # what those packages import as
 _STOP_WAIT_S = 5.0
 #: Like ``grad local up``'s worker: ``-I`` keeps the launch directory off ``sys.path``, and the
-#: package loads from this file's tree, not whatever ``-m`` would find. The child gets the
-#: worker's own import path otherwise (user site-packages, PYTHONPATH), so it sees the same
-#: torch, triton and fla-core the worker trains with (see ``_child_path``).
+#: package loads from this file's tree, not whatever ``-m`` would find. ``_child_path`` adds back
+#: the configured paths the worker imports its torch, triton and fla from.
 _ENTRY_POINT = (
     "import json, sys; root, path = sys.argv.pop(1), json.loads(sys.argv.pop(1)); "
     "sys.path[:0] = [root, *path]; import grad_trainer.prewarm as p; sys.path.remove(root); sys.exit(p.main())"
@@ -238,21 +240,25 @@ def _exclusive(path: Path) -> Any:
         yield
 
 
-def _child_path(cwd: str | None = None) -> list[str]:
-    """The worker's ``sys.path`` in its own order, for the child's dependencies, without what
-    ``-I`` keeps out: the script's directory Python prepends (unless the worker itself ran with
-    ``-I``/``-P``) and the current directory; entries a launcher inserted stay. The entry point
-    pins ``grad_trainer`` to this file's tree separately, so its order does not change."""
-    entries = [p for p in sys.path if isinstance(p, str) and p]
-    launch: set[str] = set()
-    script = sys.argv[0] if sys.argv else ""
-    if not sys.flags.safe_path and script and script not in ("-c", "-m"):
-        launch.add(os.path.realpath(os.path.dirname(script) or "."))
-    try:
-        launch.add(os.path.realpath(cwd or os.getcwd()))
-    except OSError:  # the launch directory was deleted
-        pass
-    return [p for p in entries if os.path.realpath(p) not in launch]
+def _child_path() -> list[str]:
+    """Where the child finds what ``-I`` hides from it, all of it configured, none of it guessed:
+    the worker's PYTHONPATH and user site-packages (when the worker uses them), then the
+    directories the worker imports torch, triton, fla and transformers from. Never the worker's
+    script directory or current directory, unless one of those packages lives there."""
+    paths: list[str] = []
+    if not sys.flags.ignore_environment:
+        paths += [os.path.abspath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if site.ENABLE_USER_SITE:
+        paths.append(site.getusersitepackages())
+    for name in _MODULES:
+        try:
+            spec = importlib.util.find_spec(name)
+        except (ImportError, ValueError):
+            continue
+        locations = list(spec.submodule_search_locations or []) if spec is not None else []
+        if locations:
+            paths.append(os.path.dirname(os.path.abspath(locations[0])))
+    return list(dict.fromkeys(p for p in paths if isinstance(p, str) and p))
 
 
 def _warm_into(cache_dir: Path, marker: Path, target: str) -> int:

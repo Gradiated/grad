@@ -886,13 +886,12 @@ class TrainerWorker:
             if prewarm.warming(prewarm.triton_cache_dir()):
                 state.triton_shared_writes = True
             elif state.triton_shared_writes:
-                # It ended: count from here, and say nothing this tick (whatever this job compiled
-                # meanwhile is in the new baseline). An unreadable cache keeps the old one.
+                # It ended: count from here (this tick claims no growth). An unreadable cache
+                # keeps the old baseline until a later tick can read it.
                 fresh = _triton_entries()
                 if fresh is not None:
                     state.triton_shared_writes = False
                     state.triton_entries = fresh
-                return
             else:
                 entries = _triton_entries()
         message: str | None = None
