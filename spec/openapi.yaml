@@ -5,8 +5,13 @@ info:
   description: |
     On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
     bearer header containing a grad_ API key or a grada_ OAuth access token for
-    the training audience. Direct user tokens require the training scope and
-    current workspace membership. Bare training JWTs and gradr_ refresh tokens
+    the training audience. Direct user tokens require the training scope, no
+    act claim and a client_id listed in GRAD_CLOUD_USER_CLIENTS (defaults to
+    grad-cli and gradiated-console). Other direct clients receive HTTP 401.
+    MCP delegation requires service:mcp as both client_id and actor (act.sub)
+    with training:mcp as the only scope. Both paths check current membership
+    in the token's workspace and organization. MCP permissions are limited
+    even for admins. Bare training JWTs and gradr_ refresh tokens
     receive HTTP 401. Run grad login again to replace an old user session.
     Self-hosted API keys and internal service authentication are unchanged.
 components:
