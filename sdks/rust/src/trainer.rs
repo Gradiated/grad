@@ -373,6 +373,8 @@ pub struct Datum {
     pub train_on: Option<String>,
     /// `auto` (the default), `on` or `off`.
     pub thinking: Option<String>,
+    /// `low`, `medium` or `xhigh` (`None` uses the template default).
+    pub reasoning_effort: Option<String>,
 }
 
 impl Datum {
@@ -434,6 +436,11 @@ impl Datum {
         self
     }
 
+    pub fn reasoning_effort(mut self, v: &str) -> Self {
+        self.reasoning_effort = Some(v.into());
+        self
+    }
+
     /// Trains a sample exactly as it was generated: `prompt_tokens + sample.tokens`,
     /// weight 0 on the prompt and 1 on the sample.
     pub fn from_sample(prompt_tokens: &[i32], sample: &Sample) -> Self {
@@ -465,6 +472,9 @@ impl Datum {
         }
         if let Some(v) = &self.thinking {
             m.insert("thinking".into(), json!(v));
+        }
+        if let Some(v) = &self.reasoning_effort {
+            m.insert("reasoning_effort".into(), json!(v));
         }
         Value::Object(m)
     }
@@ -522,6 +532,7 @@ pub enum Prompt {
         messages: Vec<ChatMessage>,
         tools: Option<Vec<Value>>,
         thinking: Option<String>,
+        reasoning_effort: Option<String>,
     },
     Continue {
         tokens: Vec<i32>,
@@ -529,6 +540,7 @@ pub enum Prompt {
         tools: Option<Vec<Value>>,
         thinking: Option<String>,
         preserve_thinking: bool,
+        reasoning_effort: Option<String>,
     },
 }
 
@@ -538,6 +550,7 @@ impl Prompt {
             messages,
             tools: None,
             thinking: None,
+            reasoning_effort: None,
         }
     }
 
@@ -560,11 +573,13 @@ impl Prompt {
                 messages,
                 tools,
                 thinking,
+                reasoning_effort,
             } => {
                 let d = Datum {
                     messages: Some(messages.clone()),
                     tools: tools.clone(),
                     thinking: thinking.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
                     ..Default::default()
                 };
                 d.chat_wire(&[])
@@ -575,11 +590,13 @@ impl Prompt {
                 tools,
                 thinking,
                 preserve_thinking,
+                reasoning_effort,
             } => {
                 let d = Datum {
                     messages: Some(messages.clone()),
                     tools: tools.clone(),
                     thinking: thinking.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
                     ..Default::default()
                 };
                 let mut c = d.chat_wire(&[]);
@@ -989,6 +1006,8 @@ pub struct EndpointOptions {
     pub thinking: Option<String>,
     /// Default `preserve_thinking` flag on multi-turn continuations.
     pub preserve_thinking: Option<bool>,
+    /// Default reasoning effort (`"low"`, `"medium"`, or `"xhigh"`).
+    pub reasoning_effort: Option<String>,
 }
 
 /// Scoped server-side OpenAI + Anthropic sampling endpoint bound to a trainer or snapshot.
@@ -1565,6 +1584,9 @@ impl<'c> TrainerSession<'c> {
         }
         if let Some(preserve) = o.preserve_thinking {
             body.insert("preserve_thinking".into(), json!(preserve));
+        }
+        if let Some(effort) = &o.reasoning_effort {
+            body.insert("reasoning_effort".into(), json!(effort));
         }
         let mut ep: TrainerEndpoint = self
             .c

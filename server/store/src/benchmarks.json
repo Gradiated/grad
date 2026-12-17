@@ -1,0 +1,106 @@
+{
+  "gsm8k": {
+    "repo": "openai/gsm8k",
+    "config": "main",
+    "split": "test",
+    "revision": "740312add88f781978c0658806c59bc2815b9866",
+    "score": "gsm8k_answer",
+    "validator": "final_number"
+  },
+  "mmlu": {
+    "repo": "cais/mmlu",
+    "config": "all",
+    "split": "test",
+    "revision": "c30699e8356da336a370243923dbaf21066bb9fe",
+    "score": "mmlu_answer",
+    "validator": "choice"
+  },
+  "mmlu_pro": {
+    "repo": "TIGER-Lab/MMLU-Pro",
+    "config": "default",
+    "split": "test",
+    "revision": "b189ec765aa7ed75c8acfea42df31fdae71f97be",
+    "score": "mmlu_pro_answer",
+    "validator": "choice"
+  },
+  "arc_challenge": {
+    "repo": "allenai/ai2_arc",
+    "config": "ARC-Challenge",
+    "split": "test",
+    "revision": "210d026faf9955653af8916fad021475a3f00453",
+    "score": "arc_answer",
+    "validator": "choice"
+  },
+  "arc_easy": {
+    "repo": "allenai/ai2_arc",
+    "config": "ARC-Easy",
+    "split": "test",
+    "revision": "210d026faf9955653af8916fad021475a3f00453",
+    "score": "arc_easy_answer",
+    "validator": "choice"
+  },
+  "hellaswag": {
+    "repo": "Rowan/hellaswag",
+    "config": "default",
+    "split": "validation",
+    "revision": "218ec52e09a7e7462a5400043bb9a69a41d06b76",
+    "score": "hellaswag_answer",
+    "validator": "choice"
+  },
+  "winogrande": {
+    "repo": "allenai/winogrande",
+    "config": "winogrande_xl",
+    "split": "validation",
+    "revision": "01e74176c63542e6b0bcb004dcdea22d94fb67b5",
+    "score": "winogrande_answer",
+    "validator": "choice"
+  },
+  "truthfulqa_mc1": {
+    "repo": "truthfulqa/truthful_qa",
+    "config": "multiple_choice",
+    "split": "validation",
+    "revision": "741b8276f2d1982aa3d5b832d3ee81ed3b896490",
+    "score": "truthfulqa_mc1_answer",
+    "validator": "choice"
+  },
+  "boolq": {
+    "repo": "google/boolq",
+    "config": "default",
+    "split": "validation",
+    "revision": "35b264d03638db9f4ce671b711558bf7ff0f80d5",
+    "score": "boolq_answer",
+    "validator": "choice"
+  },
+  "openbookqa": {
+    "repo": "allenai/openbookqa",
+    "config": "main",
+    "split": "test",
+    "revision": "388097ea7776314e93a529163e0fea805b8a6454",
+    "score": "openbookqa_answer",
+    "validator": "choice"
+  },
+  "commonsense_qa": {
+    "repo": "tau/commonsense_qa",
+    "config": "default",
+    "split": "validation",
+    "revision": "94630fe30dad47192a8546eb75f094926d47e155",
+    "score": "commonsense_qa_answer",
+    "validator": "choice"
+  },
+  "math500": {
+    "repo": "HuggingFaceH4/MATH-500",
+    "config": "default",
+    "split": "test",
+    "revision": "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be",
+    "score": "math500_answer",
+    "validator": "math_equivalence"
+  },
+  "ifeval": {
+    "repo": "google/IFEval",
+    "config": "default",
+    "split": "train",
+    "revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
+    "score": "ifeval_instructions",
+    "validator": "ifeval"
+  }
+}

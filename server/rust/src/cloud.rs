@@ -1,0 +1,349 @@
+use crate::{
+    auth::{unauthorized, Principal},
+    error::{Problem, Result},
+    AppState, ServerError,
+};
+use axum::http::{header::AUTHORIZATION, HeaderMap, StatusCode};
+use grad_store::Store;
+use gradiated_auth::{
+    parse_bearer, Bearer, Expected, HttpJwksSource, Jwks, Subject, TokenKind, Verifier, VerifyError,
+};
+use reqwest::Url;
+
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+
+pub(crate) struct Cloud {
+    db: Store,
+    schema: String,
+    keys: Arc<Jwks>,
+    legacy_users: bool,
+    legacy_services: bool,
+    verifier: Verifier,
+    clients: Vec<String>,
+}
+
+pub(crate) fn base(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    let internal = matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || host.ends_with(".svc")
+        || host.ends_with(".svc.cluster.local");
+    if (url.scheme() == "https" || (url.scheme() == "http" && internal))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+    {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn token(headers: &HeaderMap) -> Result<gradiated_auth::Classified<'_>> {
+    let mut keys = headers.get_all(AUTHORIZATION).iter();
+    let value = keys.next().ok_or_else(unauthorized)?;
+    if keys.next().is_some() {
+        return Err(unauthorized());
+    }
+    match parse_bearer(&[value.as_bytes()], &[], &[]) {
+        Bearer::Token(token) => Ok(token),
+        _ => Err(unauthorized()),
+    }
+}
+impl Cloud {
+    pub(crate) fn read(
+        get: &impl Fn(&str) -> Option<String>,
+    ) -> std::result::Result<Self, ServerError> {
+        let invalid = ServerError::Configuration(
+            "Cloud authentication requires a valid auth database, issuer and JWKS URL",
+        );
+        let issuer = get("GRAD_CLOUD_JWT_ISSUER")
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(invalid)?;
+        let audience = get("GRAD_CLOUD_TRAINING_AUDIENCE").unwrap_or_else(|| issuer.clone());
+        let keys = get("GRAD_CLOUD_JWKS_URL")
+            .and_then(|s| base(&s))
+            .ok_or(ServerError::Configuration("Invalid cloud signing key URL"))?;
+        let source = HttpJwksSource::new(keys.as_str())
+            .map_err(|_| ServerError::Configuration("Invalid JWKS client"))?;
+        let schema = get("GRAD_CLOUD_AUTH_SCHEMA").unwrap_or_else(|| "public".into());
+        if !(1..=63).contains(&schema.len())
+            || !schema
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(ServerError::Configuration("Invalid cloud auth schema"));
+        }
+        let keys = Jwks::new(Arc::new(source));
+        let flag = |name| match get(name).as_deref() {
+            Some("true" | "1") | None => Ok(true),
+            Some("false" | "0") => Ok(false),
+            _ => Err(ServerError::Configuration("Invalid legacy auth option")),
+        };
+        Ok(Self {
+            schema,
+            keys: keys.clone(),
+            legacy_users: flag("GRAD_CLOUD_LEGACY_USER_JWTS")?,
+            legacy_services: flag("GRAD_CLOUD_LEGACY_SERVICE_JWTS")?,
+            db: Store::connect_auth_lazy(
+                &get("GRAD_CLOUD_AUTH_DATABASE_URL")
+                    .ok_or(ServerError::Configuration("Missing cloud auth database"))?,
+                get("GRAD_CLOUD_AUTH_POOL_SIZE")
+                    .filter(|s| !s.trim().is_empty())
+                    .as_deref()
+                    .unwrap_or("10")
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=10).contains(n))
+                    .ok_or(ServerError::Configuration(
+                        "GRAD_CLOUD_AUTH_POOL_SIZE must be an integer from 1 to 10",
+                    ))?,
+            )?,
+            verifier: Verifier::new(keys, Expected::new(issuer, audience)),
+            clients: get("GRAD_CLOUD_USER_CLIENTS")
+                .unwrap_or_else(|| "grad-cli,gradiated-console".into())
+                .split(',')
+                .map(|s| s.trim().to_owned())
+                .collect(),
+        })
+    }
+    async fn verify(&self, jwt: &str) -> Result<gradiated_auth::Principal> {
+        self.verifier
+            .verify_now(&format!("grada_{jwt}"))
+            .await
+            .map_err(|e| match e {
+                VerifyError::KeysUnavailable => Problem::unavailable(),
+                _ => unauthorized(),
+            })
+    }
+    pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Principal> {
+        let raw = token(headers)?;
+        let (row, limit) = match raw.kind {
+            TokenKind::Access => {
+                let p = self.verify(raw.secret).await?;
+                let (Subject::User(user), Some(ws), Some(org)) = (&p.subject, p.ws, p.org) else {
+                    return Err(unauthorized());
+                };
+                let direct = self.clients.contains(&p.client_id)
+                    && p.act.is_none()
+                    && p.has_scope("training");
+                let mcp = p.client_id == "service:mcp"
+                    && p.act.as_deref() == Some("service:mcp")
+                    && p.scopes == ["training:mcp"];
+                if !direct && !mcp {
+                    return Err(unauthorized());
+                }
+                let row=self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,NULL::text[],'user:'||user_id::text,workspace_name FROM {}.grad_lookup_member_v1($1::text::uuid,$2::text::uuid)
+                    WHERE organization_id=$3::text::uuid AND user_id=$1::text::uuid AND workspace_id=$2::text::uuid LIMIT 1",self.schema),
+                    [user.to_string(),ws.to_string(),org.to_string()]).await?;
+                (row, mcp)
+            }
+            TokenKind::Refresh => return Err(unauthorized()),
+            TokenKind::Unknown
+                if raw.secret.starts_with("eyJ") && raw.secret.matches('.').count() == 2 =>
+            {
+                if !self.legacy_users {
+                    return Err(unauthorized());
+                }
+                let c = self.legacy(raw.secret).await?;
+                if !c.sub.starts_with("user:") || c.org.is_none() {
+                    return Err(unauthorized());
+                }
+                return Ok(Principal {
+                    actor: c.sub,
+                    workspace_name: None,
+                    workspace: c.ws,
+                    scopes: role_scopes(&c.role.ok_or_else(unauthorized)?, c.scopes, false)?,
+                });
+            }
+            _ => {
+                let digest = Sha256::digest(raw.secret.as_bytes()).to_vec();
+                (self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,scopes,actor,NULL::text FROM {}.grad_lookup_key_v1($1::bytea)
+                    WHERE expires_at IS NULL OR expires_at>statement_timestamp() LIMIT 1",self.schema),[digest]).await?,false)
+            }
+        };
+        let row = row.ok_or_else(unauthorized)?;
+        if row.get::<_, &str>(2) != "active" {
+            return Err(Problem::new(
+                StatusCode::FORBIDDEN,
+                "workspace_suspended",
+                "Forbidden",
+                "This workspace is suspended.",
+            ));
+        }
+        let scopes = role_scopes(row.get(1), row.get(3), limit)?;
+        Ok(Principal {
+            actor: row.get(4),
+            workspace_name: row.get(5),
+            workspace: row.get(0),
+            scopes,
+        })
+    }
+}
+fn role_scopes(role: &str, requested: Option<Vec<String>>, mcp: bool) -> Result<Vec<String>> {
+    let member = [
+        "datasets:read",
+        "datasets:write",
+        "runs:read",
+        "runs:write",
+        "artifacts:read",
+        "artifacts:write",
+        "sources:read",
+    ];
+    if !matches!(role, "admin" | "member") {
+        return Err(unauthorized());
+    }
+    if mcp {
+        return Ok(member[..5].iter().map(|s| s.to_string()).collect());
+    }
+    if let Some(mut scopes) = requested.filter(|s| !s.is_empty()) {
+        scopes.retain(|s| role == "admin" || member.contains(&s.as_str()));
+        Ok(scopes)
+    } else if role == "admin" {
+        Ok(vec!["admin".into()])
+    } else {
+        Ok(member.into_iter().map(String::from).collect())
+    }
+}
+pub(crate) async fn service(
+    state: &AppState,
+    headers: &HeaderMap,
+    workspace: &str,
+    scopes: &[&str],
+) -> Result<String> {
+    let cloud = state.cloud.as_ref().ok_or_else(unauthorized)?;
+    let raw = token(headers)?;
+    if raw.kind == TokenKind::Unknown && cloud.legacy_services {
+        let c = cloud.legacy(raw.secret).await?;
+        if c.ws != workspace
+            || !c.sub.strip_prefix("service:").is_some_and(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        {
+            return Err(unauthorized());
+        }
+        if !c
+            .scopes
+            .as_ref()
+            .is_some_and(|got| got.iter().any(|s| scopes.contains(&s.as_str())))
+        {
+            return Err(Problem::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Forbidden",
+                "Missing service scope.",
+            ));
+        }
+        return Ok(c.sub);
+    }
+    if raw.kind != TokenKind::Access {
+        return Err(unauthorized());
+    }
+    let p = cloud.verify(raw.secret).await?;
+    if !matches!(p.subject, Subject::Service(_)) || p.act.is_some() {
+        return Err(unauthorized());
+    }
+    if !scopes.iter().any(|s| p.has_scope(s)) {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Forbidden",
+            "Missing service scope.",
+        ));
+    }
+    Ok(p.subject.sub())
+}
+
+mod deployments;
+mod legacy;
+mod transport;
+pub(crate) use deployments::routes;
+pub(crate) use transport::{channel, request};
+pub(crate) fn is_session(headers: &HeaderMap) -> bool {
+    token(headers).is_ok_and(|t| {
+        t.kind == TokenKind::Access
+            || t.kind == TokenKind::Unknown
+                && t.secret.starts_with("eyJ")
+                && t.secret.matches('.').count() == 2
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cloud_auth_pool_limits() {
+        for size in [
+            None,
+            Some("1"),
+            Some(" 5 "),
+            Some(" "),
+            Some("10"),
+            Some("0"),
+            Some("11"),
+            Some("bad"),
+        ] {
+            let config = Cloud::read(&|key| match key {
+                "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+                "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+                "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+                "GRAD_CLOUD_AUTH_POOL_SIZE" => size.map(str::to_owned),
+                _ => None,
+            });
+            if matches!(size, Some("0" | "11" | "bad")) {
+                assert!(
+                    matches!(config, Err(ServerError::Configuration(message)) if message.contains("GRAD_CLOUD_AUTH_POOL_SIZE"))
+                );
+            } else {
+                assert!(config.is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn cloud_channels_require_trusted_origins() {
+        for url in [
+            "https://service.test",
+            "http://127.0.0.1:8080",
+            "http://billing.grad.svc",
+            "http://[::1]",
+            "http://billing.svc.cluster.local",
+            "https://billing.test/prices?product=training",
+        ] {
+            assert!(base(url).is_some());
+        }
+        for url in [
+            "http://localhost.example.com",
+            "http://example.test",
+            "file:///tmp/x",
+            "https://u@host",
+            "https://host/#frag",
+        ] {
+            assert!(base(url).is_none());
+        }
+    }
+    #[test]
+    fn member_scopes_cannot_elevate() {
+        assert_eq!(role_scopes("admin", None, false).unwrap(), ["admin"]);
+        assert!(role_scopes("other", None, false).is_err());
+        assert_eq!(
+            role_scopes(
+                "member",
+                Some(vec!["runs:read".into(), "admin".into()]),
+                false
+            )
+            .unwrap(),
+            ["runs:read"]
+        );
+        assert!(!role_scopes("admin", None, true)
+            .unwrap()
+            .contains(&"artifacts:write".to_string()));
+        assert!(role_scopes("member", Some(vec![]), false)
+            .unwrap()
+            .contains(&"sources:read".to_string()));
+    }
+}

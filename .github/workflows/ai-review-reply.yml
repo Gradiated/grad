@@ -35,7 +35,7 @@ jobs:
       !github.event.pull_request.draft &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    uses: Gradiated/ai-review/.github/workflows/reply.yml@af3d8e5c17f0e8153e28528b87964742fa10e135 # v1.6.0
+    uses: Gradiated/ai-review/.github/workflows/reply.yml@7524361ccfa5390db3b4257ad6c483d57949ab60 # v1.6.1
     permissions:
       actions: write
       pull-requests: read

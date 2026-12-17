@@ -149,11 +149,12 @@ class OffPolicyDistillTests(TorchCase):
 class RewardModelTests(TorchCase):
     def test_pairwise_bundle_scores_chosen_above_rejected(self) -> None:
         rec = Recorder(self.tmpdir())
-        out = run_recipe("reward", REWARD, PAIRS, self.tmpdir(), recorder=rec)
+        out = run_recipe("reward", {**REWARD, "reasoning_effort": "low"}, PAIRS, self.tmpdir(), recorder=rec)
         self.assertEqual((out.status, out.artifact_format), ("completed", "reward_bundle"))
         files = sorted(p.name for p in out.artifact_dir.iterdir())
         self.assertEqual(files, ["adapter_config.json", "adapter_model.safetensors", "reward_config.json", "reward_head.safetensors"])
         config = json.loads((out.artifact_dir / "reward_config.json").read_text())
+        self.assertEqual(config["chat_template_kwargs"]["reasoning_effort"], "low")
         self.assertEqual((config["format"], config["format_version"], config["objectives"], config["score"]), ("reward_bundle", 2, ["pairwise"], "sigmoid"))
         self.assertEqual((config["pooling"], config["head_file"], config["hidden_size"]), ("last_token", "reward_head.safetensors", 32))
 

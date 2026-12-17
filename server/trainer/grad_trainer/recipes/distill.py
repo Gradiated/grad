@@ -16,7 +16,7 @@
   endpoint (a labeling eval) and sends those answers as the records; the student trains on
   them with cross-entropy, exactly like SFT. The selection metric is ``eval_loss``.
 
-Metering (shared with ``server/api/src/distill-plan.ts``): an on-policy prompt costs
+Metering (shared with ``core/src/distill.rs``): an on-policy prompt costs
 ``2 * (student prompt + answer)`` tokens (the student writes the answer, then trains on it)
 plus ``teacher_token_weight * (teacher prompt + answer)`` for the teacher's scoring, where the
 weight is the teacher's catalog price over the student's. Each held-out answer costs the

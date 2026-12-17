@@ -10,6 +10,9 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ include "grad.fullname" $ }}-worker-{{ $name }}
+  # New worker request fields require every API replica to be upgraded first.
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
   labels:
     {{- include "grad.labels" $ | nindent 4 }}
     app.kubernetes.io/component: worker
@@ -51,6 +54,9 @@ spec:
       terminationGracePeriodSeconds: {{ $w.terminationGracePeriodSeconds }}
       securityContext:
         {{- include "grad.podSecurity" (list 10001) | nindent 8 }}
+        {{- with $w.supplementalGroups }}
+        supplementalGroups: {{ toJson . }}
+        {{- end }}
       {{- with $w.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -117,12 +123,12 @@ spec:
             requests:
               {{- toYaml $w.resources.requests | nindent 14 }}
               {{- if gt (int $w.gpuCount) 0 }}
-              nvidia.com/gpu: {{ $w.gpuCount }}
+              {{ $w.gpuResource | default "nvidia.com/gpu" }}: {{ $w.gpuCount }}
               {{- end }}
             limits:
               {{- toYaml $w.resources.limits | nindent 14 }}
               {{- if gt (int $w.gpuCount) 0 }}
-              nvidia.com/gpu: {{ $w.gpuCount }}
+              {{ $w.gpuResource | default "nvidia.com/gpu" }}: {{ $w.gpuCount }}
               {{- end }}
           volumeMounts:
             - name: tmp
@@ -145,7 +151,7 @@ spec:
         - name: grad-eval-worker
           image: "{{ $.Values.api.image.repository }}:{{ default $.Values.api.image.tag $.Values.evals.workerImageTag }}"
           imagePullPolicy: {{ $.Values.api.image.pullPolicy }}
-          command: ["node", "dist/main.js", "worker", "--kinds", "eval"]
+          command: ["grad-server", "worker", "--kinds", "eval"]
           env:
             - name: GRAD_SERVER_URL
               value: "http://{{ include "grad.fullname" $ }}-api:{{ $.Values.api.service.port }}"

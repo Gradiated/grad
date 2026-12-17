@@ -22,7 +22,7 @@ import grad
 from grad import Environment, Gate, GateResult, Judge, Observation, Rubric, Scorer, Task, Trajectory, environments
 from grad import cli as grad_cli
 from grad._env_evals import EXIT_ERROR_RATE, EXIT_REGRESSION
-from grad.policies import TurnRequest, TurnResult
+from grad.policies import OpenAI, TurnRequest, TurnResult
 
 
 class FakeEnvEvalServer:
@@ -346,30 +346,51 @@ class EnvEvalClient(unittest.TestCase):
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS[:1]]
         server = FakeEnvEvalServer(datasets={"calc": records})
         client, _ = wire_env_eval_client(server)
-        seen: list[tuple[str | None, bool | None]] = []
+        seen: list[tuple[str | None, bool | None, str | None]] = []
 
         class RecordingPolicy(CalcPolicy):
             def turn(self, request: TurnRequest) -> TurnResult:
-                seen.append((request.thinking, request.preserve_thinking))
+                seen.append((request.thinking, request.preserve_thinking, request.reasoning_effort))
                 return super().turn(request)
 
         p = RecordingPolicy()
         p.label = "m1"
-        ev = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, thinking="off", preserve_thinking=False).wait()
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, thinking="off", preserve_thinking=False, reasoning_effort="low").wait()
         self.assertEqual(ev.status, "completed")
-        self.assertTrue(seen and all(x == ("off", False) for x in seen))
+        self.assertTrue(seen and all(x == ("off", False, "low") for x in seen))
 
         # Resume forwards thinking/preserve_thinking too, and invalid values or non-env evals raise.
-        ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1)
+        ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, reasoning_effort="medium")
         seen.clear()
+        with self.assertRaisesRegex(ValueError, "reasoning_effort"):
+            client.evals.resume(ev2.id, env=calc_env(), models=[p], reasoning_effort="low")
         client.evals.resume(ev2.id, env=calc_env(), models=[p], thinking=True, preserve_thinking=True).wait()
-        self.assertTrue(seen and all(x == ("on", True) for x in seen))
+        self.assertTrue(seen and all(x == ("on", True, "medium") for x in seen))
         with self.assertRaises(ValueError):
             client.evals.create(env=calc_env(), dataset="calc", models=[p], preserve_thinking="bad")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             client.evals.resume(ev2.id, env=calc_env(), models=[p], preserve_thinking="bad")  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "agent evals"):
             client.evals.create(models=["m1"], dataset="calc", thinking="off")
+
+    def test_eval_effort_cannot_change_from_default_on_resume_or_retry(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="same")
+        with self.assertRaisesRegex(ValueError, "reasoning_effort=None"):
+            client.evals.resume(ev.id, env=calc_env(), models=[policy], reasoning_effort="low")
+        with self.assertRaisesRegex(ValueError, "reasoning_effort=None"):
+            client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="same", reasoning_effort="low")
+
+    def test_eval_warns_when_openai_drops_effort(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        with OpenAI("m", base_url="http://x/v1") as policy:
+            with self.assertWarnsRegex(UserWarning, "forward_reasoning_effort"):
+                ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], reasoning_effort="low")
+            with self.assertWarnsRegex(UserWarning, "forward_reasoning_effort"):
+                client.evals.resume(ev.id, env=calc_env(), models=[policy])
 
     def test_group_scorer_in_env_evals(self) -> None:
         records = [
@@ -689,6 +710,33 @@ class EnvEvalClient(unittest.TestCase):
 
 
 class EnvEvalCLI(unittest.TestCase):
+    def test_cli_forwards_only_configured_or_restored_effort(self) -> None:
+        from test_policies import completion, endpoint
+
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        transport, sent = endpoint([completion({"role": "assistant", "content": "2"})])
+
+        def policy(model: str, **kwargs: Any) -> OpenAI:
+            return OpenAI(model, transport=transport, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("grad.client.Grad", return_value=client),
+            mock.patch("grad.cli.load_env", return_value=calc_env()),
+            mock.patch("grad.policies.OpenAI", side_effect=policy),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            args = ["env-eval", "--env", "calc:env", "--models", "m", "--inference-url", "http://inf.test/v1", "--json"]
+            self.assertEqual(grad_cli.main([*args, "--dataset", "calc"]), 0)
+            self.assertNotIn("reasoning_effort", json.loads(sent[-1].content))
+            self.assertEqual(grad_cli.main([*args, "--dataset", "calc", "--reasoning-effort", "low"]), 0)
+            self.assertEqual(json.loads(sent[-1].content)["reasoning_effort"], "low")
+            with OpenAI("m", base_url="http://inf.test/v1", forward_reasoning_effort=True) as base:
+                saved = client.evals.create(env=calc_env(), models=[base], dataset="calc", reasoning_effort="medium")
+            self.assertEqual(grad_cli.main([*args, "--resume", saved.id]), 0)
+            self.assertEqual(json.loads(sent[-1].content)["reasoning_effort"], "medium")
+
     def test_cli_step_summary_json_github_run_id_and_exit_codes(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS]
         server = FakeEnvEvalServer(datasets={"calc": records})
@@ -708,6 +756,7 @@ class EnvEvalCLI(unittest.TestCase):
             summary_file = Path(tmp) / "summary.md"
 
             def fake_openai(model: str, **_kw: Any) -> CalcPolicy:
+                self.assertTrue(_kw["forward_reasoning_effort"])
                 pol = CalcPolicy(wrong={"all"} if model == "cand" else None)
                 pol.label = model
                 return pol
@@ -739,6 +788,8 @@ class EnvEvalCLI(unittest.TestCase):
                         "http://inf.test/v1",
                         "--inference-key-env",
                         "INFERENCE_KEY",
+                        "--reasoning-effort",
+                        "low",
                         "--baseline",
                         "base",
                         "--max-drop",
@@ -758,6 +809,7 @@ class EnvEvalCLI(unittest.TestCase):
             self.assertEqual(doc["error"]["regressed"], ["cand"])
             self.assertEqual(doc["gate"]["exit_code"], EXIT_REGRESSION)
             self.assertIn("gh-run-999", server.by_key)
+            self.assertEqual(server.evals[server.by_key["gh-run-999"]]["env"]["reasoning_effort"], "low")
             md = summary_file.read_text(encoding="utf-8")
             self.assertIn("**regressed**", md)
             self.assertIn("| cand ✗ |", md)

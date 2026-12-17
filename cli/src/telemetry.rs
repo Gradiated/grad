@@ -82,9 +82,6 @@ pub struct CommandMeta {
     pub target_mode_override: Option<&'static str>,
     pub auth_method: Option<&'static str>,
     pub local_detach: Option<bool>,
-    pub local_build: Option<bool>,
-    pub local_dev_models: Option<bool>,
-    pub local_gpu: Option<bool>,
     pub format: Option<&'static str>,
     pub provider: Option<&'static str>,
     pub recipe: Option<&'static str>,
@@ -123,12 +120,6 @@ struct TelemetryProperties {
     auth_method: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     local_detach: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_build: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_dev_models: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local_gpu: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -310,9 +301,6 @@ impl TelemetrySession {
                 error_kind,
                 auth_method: self.meta.auth_method,
                 local_detach: self.meta.local_detach,
-                local_build: self.meta.local_build,
-                local_dev_models: self.meta.local_dev_models,
-                local_gpu: self.meta.local_gpu,
                 format: self.meta.format,
                 provider: self.meta.provider,
                 recipe: self.meta.recipe,
@@ -1107,6 +1095,23 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command_group: "data",
                 ..Default::default()
             },
+            DatasetsCmd::Inspect { .. } => CommandMeta {
+                command: "datasets inspect",
+                command_group: "data",
+                ..Default::default()
+            },
+            DatasetsCmd::Validate { recipe, .. } => CommandMeta {
+                command: "datasets validate",
+                command_group: "data",
+                recipe: normalize_recipe(recipe.as_deref()),
+                ..Default::default()
+            },
+            DatasetsCmd::Preview { recipe, .. } => CommandMeta {
+                command: "datasets preview",
+                command_group: "data",
+                recipe: normalize_recipe(Some(recipe)),
+                ..Default::default()
+            },
             DatasetsCmd::Get { .. } => CommandMeta {
                 command: "datasets get",
                 command_group: "data",
@@ -1233,6 +1238,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         Command::Render(_) => CommandMeta {
             command: "render",
             command_group: "data",
+            ..Default::default()
+        },
+        Command::Serve { .. } => CommandMeta {
+            command: "serve",
+            command_group: "train",
             ..Default::default()
         },
         Command::Train(a) => CommandMeta {
@@ -1442,6 +1452,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command_group: "artifacts",
                 ..Default::default()
             },
+            ArtifactsCmd::Export { .. } => CommandMeta {
+                command: "artifacts export",
+                command_group: "artifacts",
+                ..Default::default()
+            },
             ArtifactsCmd::Get { .. } => CommandMeta {
                 command: "artifacts get",
                 command_group: "artifacts",
@@ -1589,30 +1604,32 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             target_mode_override: Some("none"),
             ..Default::default()
         },
-        Command::Local { action } => match action {
+        Command::Local { action: None, .. } => CommandMeta {
+            command: "local up",
+            command_group: "local",
+            target_mode_override: Some("local"),
+            ..Default::default()
+        },
+        Command::Local {
+            action: Some(action),
+            ..
+        } => match action {
             LocalCmd::Up {
-                detach,
-                build,
-                dev_models,
-                gpu,
-                ..
+                detach, no_wait, ..
             } => CommandMeta {
                 command: "local up",
                 command_group: "local",
                 target_mode_override: Some("local"),
-                local_detach: Some(*detach),
-                local_build: Some(*build),
-                local_dev_models: Some(*dev_models),
-                local_gpu: Some(*gpu),
+                local_detach: Some(*detach || *no_wait),
                 ..Default::default()
             },
-            LocalCmd::Down { .. } => CommandMeta {
+            LocalCmd::Down => CommandMeta {
                 command: "local down",
                 command_group: "local",
                 target_mode_override: Some("local"),
                 ..Default::default()
             },
-            LocalCmd::Status { .. } => CommandMeta {
+            LocalCmd::Status => CommandMeta {
                 command: "local status",
                 command_group: "local",
                 target_mode_override: Some("local"),

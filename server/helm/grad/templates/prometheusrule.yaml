@@ -73,6 +73,14 @@ spec:
             runbook_url: {{ $runbook }}#gradjobfailureratehigh
             summary: "{{ "{{" }} $value | humanizePercentage {{ "}}" }} of {{ "{{" }} $labels.kind {{ "}}" }} jobs failed in the last 30 minutes."
             description: grad_job_failures_total's error_code says why (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error); the worker logs carry the stack, keyed by job_id.
+        - alert: GradUsageBacklogIncomplete
+          expr: min(avg_over_time(grad_usage_backlog_sample_complete{ {{- $sel }}}[10m]) and grad_usage_backlog_sample_complete{ {{- $sel }}}) < 0.9
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            runbook_url: {{ $runbook }}#gradusagebacklogincomplete
+            summary: Grad cannot reliably measure the billing backlog.
+            description: Check the export cursor, ledger locks and query latency. Counts above 10000 and their lag are lower bounds. Failed samples omit backlog gauges.
         - alert: GradUsagePushLagging
           expr: max(grad_usage_export_lag_seconds{ {{- $sel }}}) > {{ $r.usagePushLagSeconds }}
           for: 10m
@@ -130,7 +138,7 @@ spec:
           annotations:
             runbook_url: {{ $runbook }}#gradmaintenancestalled
             summary: grad-server's maintenance loop has not finished a tick for {{ "{{" }} $value | humanizeDuration {{ "}}" }}.
-            description: Lease expiry, requeues, source syncs, usage pushes and the queue gauges (and KEDA) are stale. Check the API pods and the database.
+            description: Check job and trainer step errors and API logs. A failed trainer step can leave job maintenance running.
         - alert: GradDatasetFoldBacklog
           expr: max(grad_dataset_unfolded_age_seconds{ {{- $sel }}}) > 900
           for: 5m

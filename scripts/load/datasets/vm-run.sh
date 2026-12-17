@@ -3,9 +3,9 @@
 #
 #   vm-run.sh COMMIT [ROWS ...]          # e.g. vm-run.sh origin/main 100000000 1000000000
 #
-# Run it on the VM (Ubuntu 24.04, sudo, a large data disk). It installs Docker, Node 22, pnpm
+# Run it on the VM (Ubuntu 24.04, sudo, a large data disk). It installs Docker, Rust
 # and uv if missing, clones github.com/Gradiated/grad at COMMIT (a SHA, a branch, or pull/N),
-# installs server/api and the trainer's CPU lock, and runs the harness once per ROWS value,
+# builds grad-server and installs the trainer's CPU lock, and runs the harness once per ROWS value,
 # each on a fresh stack (Postgres and grad-server here, import workers here).
 #
 # Storage, chosen by environment:
@@ -40,7 +40,7 @@ RUN_ID="${RUN_ID:-$(date -u +%Y%m%d%H%M)}"
 SRC="$DATA_DIR/grad"
 OUT="$DATA_DIR/results/$RUN_ID"
 export TMPDIR="$DATA_DIR/tmp"
-export PATH="$HOME/.local/bin:/usr/local/node/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 # A fold opens every input Parquet file; a login shell's 1024 is far below a pod's default.
@@ -56,13 +56,11 @@ if ! command -v docker >/dev/null; then
 fi
 # A throwaway dev VM: let this user reach the daemon without a new login.
 sudo chmod 666 /var/run/docker.sock
-if ! command -v node >/dev/null || [[ "$(node --version)" != v22* ]]; then
-  log "installing node 22"
-  curl -fsSL https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz -o "$TMPDIR/node.tar.xz"
-  sudo mkdir -p /usr/local/node && sudo tar -xJf "$TMPDIR/node.tar.xz" -C /usr/local/node --strip-components=1
+if ! command -v cargo >/dev/null; then
+  log "installing Rust"
+  curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
 fi
-# The pnpm mise.toml pins (a newer one refuses esbuild's build script).
-PNPM=(env COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@10.34.5)
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config libssl-dev >/dev/null
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh
 command -v aws >/dev/null || uv tool install -q awscli
 
@@ -75,7 +73,8 @@ case "$COMMIT" in
 esac
 SHA=$(git -C "$SRC" rev-parse --short HEAD)
 log "grad $SHA"
-(cd "$SRC/server/api" && "${PNPM[@]}" install --frozen-lockfile --silent)
+(cd "$SRC" && cargo build --locked --release --bin grad-server)
+export GRAD_TEST_NATIVE_SERVER="${CARGO_TARGET_DIR:-$SRC/target}/release/grad-server"
 if [ ! -x "$DATA_DIR/venv/bin/python" ]; then uv venv -q -p 3.13 "$DATA_DIR/venv"; fi
 uv pip install -q -p "$DATA_DIR/venv/bin/python" -r "$SRC/server/trainer/requirements-cpu.lock"
 PY="$DATA_DIR/venv/bin/python"
