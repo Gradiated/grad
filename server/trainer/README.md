@@ -82,6 +82,17 @@ and a restarted worker deletes the ones a killed worker left, so a crash loop ca
 `GRAD_RECLAIM_GRACE_SECONDS` (25: how long a reclaimed worker may spend saving a checkpoint; the Helm chart sets the pod's grace less 30 s),
 `GRAD_TERMINATION_NOTICE` (`aws` polls the spot interruption notice) and `GRAD_WORKER_METRICS_HOST` (`0.0.0.0`).
 
+A GPU worker in the GPU image compiles the Gated DeltaNet kernels of Qwen3.5+ in the background
+when it starts (`grad_trainer/prewarm.py`). On an H100 that takes 10 min, after which the first
+step of every catalog Qwen3.5 model takes about 3 s instead of 137 s. The worker keeps polling
+while the prewarm runs, on the worker's own GPU (`GRAD_TRAINER_DEVICE`). A claimed train job lets
+it continue through its downloads and stops it before loading the model, a trainer session stops
+it at once, and imports and dataset folds leave it running. A stopped prewarm starts again when the
+worker is idle, keeping what it had compiled. A marker in `TRITON_CACHE_DIR` ends it for good on
+that cache. Keep the cache on a volume that outlives the container (the
+image's `/home/grad/.cache/huggingface/triton`, the Helm chart's model cache). `GRAD_KERNEL_PREWARM=0` turns
+it off. Local workers (`grad train --local`) never prewarm.
+
 A training step that hasn't finished in 10 times the run's step time (at least 30 min) is hung (a
 wedged GPU, a stuck read): the worker hands the attempt back with a warning event and exits with
 code 70, so the container restarts and the run resumes from its last checkpoint elsewhere. Model
@@ -202,7 +213,8 @@ load to first step from runs through the stack (grad-server, Postgres, S3, one w
 warm page cache). Qwen3.5+ trains on padded rows with fla-core's Gated DeltaNet kernels; without
 them (transformers' PyTorch fallback) 4B ran at 3,459 tokens/s and 9B at 2,999. Triton compiles
 those kernels at a node's first Qwen3.5 run (measured in the GPU image: 187 s to the first step
-cold, 43 s with the cache, which sits in the model cache volume via `TRITON_CACHE_DIR`).
+cold, 43 s with the cache, which sits in the model cache volume via `TRITON_CACHE_DIR`; an idle
+worker compiles them ahead of time, see [Running the worker](#running-the-worker)).
 
 Qwen3-32B and Gemma 4 31B leave under 7 GB of an 80 GB GPU free, so they are eval and judge
 models only. Qwen3.6-35B-A3B leaves 9 GiB (its 67 GiB of weights are mostly experts, which LoRA

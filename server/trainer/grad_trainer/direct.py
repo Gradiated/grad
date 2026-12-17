@@ -184,6 +184,7 @@ def _run(stdout):
                     GRAD_SERVER_URL=args["url"],
                     GRAD_WORKER_TOKEN=args.pop("key"),
                     GRAD_WORKER_KINDS=os.environ.get("GRAD_WORKER_KINDS", "").strip() or default_kinds,
+                    GRAD_KERNEL_PREWARM="0",  # local workers start for a job: no idle time to warm in
                 )
                 if embedded:
                     return worker.main()
