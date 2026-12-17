@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- TypeScript SDK: a browser dataset push with an `idempotencyKey` no longer fails at its second batch.
+
 ## [0.5.2] - 2026-12-17
 
 - **Behavior change:** `min_score: 0` now excludes missing and negative scores. Use `grad sources sync SOURCE_ID --full --wait` for traces the provider still returns. To refilter stored raw traces too, back up Grad edits first. Replay can overwrite edited scores and expected outputs. Check `grad sources get SOURCE_ID` for follow-up jobs and caps. Wait for syncs and the cooldown to finish before running `grad sources sync SOURCE_ID --replay --wait`.
