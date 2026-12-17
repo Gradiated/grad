@@ -206,13 +206,16 @@ impl Catalog {
         saved_rule: Option<&str>,
     ) -> Result<Value> {
         let mut req = Request::parse(request)?;
-        if req.recipe.kind == "sft" {
-            req.recipe.sft_v3 = match saved_rule {
-                None | Some("auto@3") => true,
-                Some("auto@2") => false,
-                Some(rule) => return Err(invalid(format!("Unsupported saved SFT rule '{rule}'"))),
-            };
-        }
+        req.recipe.sft_v3 = match (req.recipe.kind.as_str(), saved_rule) {
+            ("sft", None | Some("auto@3")) => true,
+            (_, None | Some("auto@2")) => false,
+            (kind, Some(rule)) => {
+                return Err(invalid(format!(
+                    "Unsupported saved {} rule '{rule}'",
+                    kind.to_ascii_uppercase()
+                )))
+            }
+        };
         if req.recipe.off_policy() {
             return Err(unsupported(
                 "Off-policy distillation requires an inference endpoint and labeling eval",

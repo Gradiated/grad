@@ -97,6 +97,22 @@ fn sft_auto_batch_respects_the_floor_and_counts_partial_batches() {
 }
 
 #[test]
+fn sft_warning_distinguishes_the_auto_floor_from_a_manual_batch() {
+    let rows = vec![record(); 500];
+    let mut req = request(json!({"kind":"sft"}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let auto = plan(&req, &rows, 1).unwrap();
+    assert_eq!(auto["estimated_steps"], 63);
+    let warnings = auto["warnings"].to_string();
+    assert!(warnings.contains("minimum automatic batch size of 8"));
+    assert!(!warnings.contains("use batch_size="));
+
+    req["recipe"]["batch_size"] = json!(8);
+    let manual = plan(&req, &rows, 1).unwrap();
+    assert!(manual["warnings"].to_string().contains("use batch_size=5"));
+}
+
+#[test]
 fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
     let mut req = request(json!({"kind":"sft"}));
     req["split"] = json!({"eval_fraction":0.0});
@@ -135,11 +151,21 @@ fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
 }
 
 #[test]
-fn saved_sft_rules_must_be_supported() {
+fn saved_rules_must_be_supported_by_the_recipe() {
     for rule in ["auto@1", "auto@4"] {
         let req = request(json!({"kind":"sft"}));
         let err = grad_core::plan_with_rule(&req, &[record()], 1, Some(rule)).unwrap_err();
         assert!(err.to_string().contains("Unsupported saved SFT rule"));
+    }
+    let req = request(json!({"kind":"dpo"}));
+    let rows = [json!({"prompt":"Q","chosen":"yes","rejected":"no"})];
+    assert_eq!(
+        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap(),
+        plan(&req, &rows, 1).unwrap()
+    );
+    for rule in ["auto@1", "auto@3", "invalid"] {
+        let err = grad_core::plan_with_rule(&req, &rows, 1, Some(rule)).unwrap_err();
+        assert!(err.to_string().contains("Unsupported saved DPO rule"));
     }
 }
 

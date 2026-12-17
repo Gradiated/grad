@@ -100,21 +100,25 @@ impl Schedule {
         let raw_steps = if fixed { 1 } else { per_epoch * epochs };
         let steps = r.max_steps.unwrap_or(raw_steps).min(raw_steps);
         if !fixed && steps < RECOMMENDED_STEPS && r.max_steps.is_none() {
-            let reach = items * epochs / RECOMMENDED_STEPS;
-            let advice = if reach >= if embedding { 16 } else { 1 } && reach < batch {
-                format!("use batch_size={reach} (or add epochs or data)")
-            } else if embedding {
-                "add more epochs or more training examples (contrastive InfoNCE needs in-batch negatives; keep batch_size >= 16)".to_owned()
-            } else {
-                "consider more data, more epochs or a smaller batch_size".to_owned()
-            };
             let suffix = |n| if n == 1 { "" } else { "s" };
             let total = if epochs == 1 {
                 String::new()
             } else {
                 format!(" ({steps} over {epochs} epochs)")
             };
-            warnings.push(format!("{items} training example{} at batch {batch} is {per_epoch} step{} per epoch{total}, below the {RECOMMENDED_STEPS} steps we recommend; {advice}.",suffix(items),suffix(per_epoch)));
+            if r.sft_v3 && r.batch_size.is_none() {
+                warnings.push(format!("With {items} training example{} and the minimum automatic batch size of {batch}, Grad estimates {per_epoch} step{} per epoch{total}, below the {RECOMMENDED_STEPS} steps we recommend. Add epochs or training examples.", suffix(items), suffix(per_epoch)));
+            } else {
+                let reach = items * epochs / RECOMMENDED_STEPS;
+                let advice = if reach >= if embedding { 16 } else { 1 } && reach < batch {
+                    format!("use batch_size={reach} (or add epochs or data)")
+                } else if embedding {
+                    "add more epochs or more training examples (contrastive InfoNCE needs in-batch negatives; keep batch_size >= 16)".to_owned()
+                } else {
+                    "consider more data, more epochs or a smaller batch_size".to_owned()
+                };
+                warnings.push(format!("{items} training example{} at batch {batch} is {per_epoch} step{} per epoch{total}, below the {RECOMMENDED_STEPS} steps we recommend; {advice}.",suffix(items),suffix(per_epoch)));
+            }
         }
         if counts.truncated > 0 {
             let truncated = counts.truncated;
