@@ -111,6 +111,54 @@ class ConnectorTests(unittest.TestCase):
 
 
 class ConnectorEdgeCaseTests(unittest.TestCase):
+    def test_explicit_openai_chat_preserves_nulls_with_padded_columns(self) -> None:
+        row = {"messages": [
+            {"role": "user", "content": "Hi", "from": None},
+            {"role": "assistant", "content": None, "from": None, "value": "generation timed out"},
+        ]}
+        messages = normalize_traces([row], source="openai_chat")[0]["messages"]
+        self.assertEqual(messages[1]["content"], "")
+
+    def test_mapped_hf_conversations_preserve_layout(self) -> None:
+        from grad_trainer.sources import _map_hf_columns
+
+        row = {"conversations": [
+            {"role": "user", "content": "Hi", "value": None},
+            {"role": "assistant", "content": None, "value": "Hello"},
+        ]}
+        mapped = _map_hf_columns(row, {"messages": "conversations"}, repo="test/chat")
+        self.assertEqual(normalize_traces([mapped])[0]["messages"], normalize_traces([row])[0]["messages"])
+
+    def test_native_null_content_is_not_filled_from_extensions(self) -> None:
+        for source in ("auto", "grad_trajectories", "openai_chat"):
+            for role in ("assistant", "tool"):
+                with self.subTest(source=source, role=role):
+                    row = {"messages": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": role, "content": None, "value": "internal-label-7"},
+                    ]}
+                    self.assertEqual(normalize_traces([row], source=source)[0]["messages"][1]["content"], "")
+
+    def test_sharegpt_text_survives_reasoning_and_tool_metadata(self) -> None:
+        turns = [
+            {"from": None, "role": "gpt", "content": None, "value": "Answer", "reasoning_content": "thinking"},
+            {"from": None, "role": "tool", "content": None, "value": "Result", "tool_call_id": "c1"},
+            {"role": "gpt", "content": None, "value": "Reply", "reasoning": "notes"},
+            {"role": "bot", "content": "", "value": "Done"},
+            {"role": "observation", "content": " ", "value": "Output"},
+        ]
+        for column in ("conversations", "messages"):
+            messages = normalize_traces([{column: turns}])[0]["messages"]
+            self.assertEqual([msg["content"] for msg in messages], ["Answer", "Result", "Reply", "Done", "Output"])
+            self.assertEqual(messages[0]["reasoning_content"], "thinking")
+            self.assertEqual(messages[1]["tool_call_id"], "c1")
+            self.assertEqual(messages[2]["reasoning"], "notes")
+
+    def test_unsupported_reasoning_shape_does_not_hide_sharegpt_text(self) -> None:
+        for reasoning in ({"summary": "notes"}, ["notes"]):
+            turn = {"role": "assistant", "content": None, "value": "Answer", "reasoning": reasoning}
+            self.assertEqual(normalize_traces([{"conversations": [turn]}])[0]["messages"][0]["content"], "Answer")
+
     def test_sharegpt_turns_keep_content_when_exporters_mix_field_names(self) -> None:
         row = {
             "conversations": [
@@ -230,11 +278,12 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 {"role": "assistant", "content": "", "value": "metadata"},
                 {"role": "assistant", "content": "  ", "value": "metadata"},
                 {"role": "assistant", "content": None, "function_call": {"name": "lookup"}, "value": "metadata"},
+                {"role": "tool", "content": None, "value": "metadata"},
                 {"role": "tool", "content": None, "tool_call_id": "lookup", "value": "metadata"},
                 {"role": "assistant", "content": None, "refusal": "no", "value": "metadata"},
             ]
             messages = normalize_traces([{column: turns}])[0]["messages"]
-            self.assertEqual([msg["content"] for msg in messages], ["Hi", "", "  ", "", "", ""])
+            self.assertEqual([msg["content"] for msg in messages], ["Hi", "", "  ", "", "", "", ""])
 
     def test_native_tool_call_does_not_import_extension_as_text(self) -> None:
         turn = {"role": "assistant", "content": None, "value": "metadata",

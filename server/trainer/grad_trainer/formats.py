@@ -13,7 +13,7 @@ Provider formats (Langfuse, LangSmith, ...) live in ``grad_trainer.providers``, 
 from __future__ import annotations
 
 import json
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, message, record_metadata
 
@@ -77,43 +77,57 @@ def is_sharegpt_conversations(value: Any) -> bool:
     )
 
 
-def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
-    """Normalize ShareGPT ``[{from, value}]`` (or standard ``[{role, content}]``) turns to chat messages."""
+def _blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def normalize_sharegpt_messages(
+    conversations: Any, *, layout: Literal["conversations", "messages", "openai_chat"] = "conversations"
+) -> list[dict[str, Any]]:
+    """Read ShareGPT aliases without treating native message extensions as answers."""
     if not isinstance(conversations, list):
         return coerce_messages(conversations)
+    # A role/value prompt establishes a padded column for subsequent native
+    # speaker names too. A from/value prompt alone can precede native turns.
+    value_column = any(
+        isinstance(turn, dict)
+        and str(turn.get("role") or "").strip().lower() in {"user", "human"}
+        and _blank(turn.get("content"))
+        and not _blank(turn.get("value"))
+        for turn in conversations
+    )
     out: list[dict[str, Any]] = []
     for item in conversations:
         if not isinstance(item, dict):
             continue
-        # Tabular exports may pad unused columns with null or blank strings.
-        explicit_role = str(item.get("role") or "").strip()
-        raw_role = explicit_role or str(item.get("from") or "").strip().lower() or "user"
-        role = _SHAREGPT_ROLES.get(raw_role.lower(), raw_role)
-        if explicit_role:
-            # A native structured turn can intentionally have no answer.
-            # When content is absent, value can still narrate a call or refusal.
-            structured = any(item.get(k) for k in (
-                "tool_call_id", "function_call", "refusal", "reasoning", "reasoning_content",
-            ))
-            if item.get("tool_calls") or ("content" in item and structured):
-                out.append(message({**item, "role": role}, role))
-                continue
-        # Treat nulls as padding. Preserve deliberate empty strings unless
-        # the turn also uses ShareGPT fields or speaker names.
-        sharegpt = not explicit_role or "from" in item or raw_role.lower() in {"human", "gpt"}
-        primary, fallback = ("content", "value") if explicit_role else ("value", "content")
-        content = item.get(primary)
-        blank = isinstance(content, str) and not content.strip()
-        if (content is None or (sharegpt and blank)) and item.get(fallback) is not None:
-            content = item[fallback]
-        out.append(message({**item, "role": role, "content": content}, role))
+        explicit = str(item.get("role") or "").strip()
+        raw = explicit or str(item.get("from") or "").strip().lower() or "user"
+        role = _SHAREGPT_ROLES.get(raw.lower(), raw)
+        turn = {**item, "role": role}
+        if not explicit:
+            if not _blank(item.get("value")) or "content" not in item:
+                turn["content"] = item.get("value")
+        elif not item.get("tool_calls") and _blank(item.get("content")) and item.get("value") is not None:
+            # Missing content differs from an explicitly empty answer. In
+            # OpenAI chat, a present content field always takes precedence.
+            alias = raw.lower() != role and raw.lower() in _SHAREGPT_ROLES
+            padded = "from" in item or alias or (value_column and item.get("content") is None)
+            structured = item.get("function_call") or item.get("refusal") or any(
+                isinstance(item.get(key), str) and item[key] for key in ("reasoning", "reasoning_content")
+            )
+            plain_null = (
+                layout == "conversations" and role != "tool" and not structured and item.get("content") is None
+            )
+            if "content" not in item or (layout != "openai_chat" and (padded or plain_null)):
+                turn["content"] = item["value"]
+        out.append(message(turn, role))
     return out
 
 
-def normalize_messages_column(messages: Any) -> list[dict[str, Any]]:
+def normalize_messages_column(messages: Any, *, openai_chat: bool = False) -> list[dict[str, Any]]:
     """Normalize message lists while retaining support for other native shapes."""
     if is_sharegpt_conversations(messages):
-        return normalize_sharegpt_messages(messages)
+        return normalize_sharegpt_messages(messages, layout="openai_chat" if openai_chat else "messages")
     return coerce_messages(messages)
 
 
@@ -166,7 +180,7 @@ def is_standard_layout(row: dict[str, Any]) -> bool:
     return detect_standard_layout(row) is not None
 
 
-def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
+def parse_grad_trajectories(row: dict[str, Any], *, openai_chat: bool = False) -> dict[str, Any]:
     detected = detect_standard_layout(row)
     if detected is not None:
         record, consumed = detected
@@ -179,7 +193,7 @@ def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
         # Provider payloads of an export made with include_raw; other "raw" columns are data.
         record["raw"] = row["raw"]
     if "messages" in record:
-        record["messages"] = normalize_messages_column(record["messages"])
+        record["messages"] = normalize_messages_column(record["messages"], openai_chat=openai_chat)
     for key in ("id", "session_id", "group_id"):
         if key in record:
             record[key] = str(record[key])
@@ -291,6 +305,6 @@ def is_otel(row: dict[str, Any]) -> bool:
 
 FORMATS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "grad_trajectories": parse_grad_trajectories,
-    "openai_chat": parse_grad_trajectories,  # same fields: messages (+ tools)
+    "openai_chat": lambda row: parse_grad_trajectories(row, openai_chat=True),
     "otel": parse_otel,
 }
