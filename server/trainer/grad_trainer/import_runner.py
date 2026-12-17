@@ -176,7 +176,7 @@ def run(
         batch_size = max(1, int(source.get("batch_size", DEFAULT_BATCH_SIZE)))
         return emit_rows(rows, connector, emit_batch=emit_batch, batch_size=batch_size, input_bytes=lambda: read)
     if kind in ("hf", "huggingface"):
-        rows = hf_rows(source, openai_chat=connector == "openai_chat")
+        rows = hf_rows(source)
     else:
         raise SourceUnavailableError(f"Unknown import source type '{kind}' (file, hf or provider).")
 

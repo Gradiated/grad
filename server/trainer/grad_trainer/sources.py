@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 from . import benchmarks
 from .errors import SourceUnavailableError
-from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_conversations, normalize_messages_column
+from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages
 from .models import is_offline
 from .records import NATIVE_FIELDS, coerce_messages
 
@@ -110,9 +110,7 @@ def _coerce_label(value: Any) -> float | None:
     return None
 
 
-def _map_hf_columns(
-    row: dict[str, Any], columns: dict[str, str], *, repo: str, openai_chat: bool = False
-) -> dict[str, Any]:
+def _map_hf_columns(row: dict[str, Any], columns: dict[str, str], *, repo: str) -> dict[str, Any]:
     raw = {field: _get_nested(row, col, repo=repo) for field, col in columns.items()}
     record: dict[str, Any] = {}
     for field in (
@@ -153,16 +151,15 @@ def _map_hf_columns(
             record["output"] = out
         else:
             record["completion"] = out
-    # Preserve the source layout before the column is renamed to messages.
-    if (
-        columns.get("messages", "").split(".")[-1] == "conversations"
-        and is_sharegpt_conversations(record.get("messages"))
-    ):
-        record["messages"] = normalize_conversations(record["messages"], openai_chat=openai_chat)
     sys_val = raw.get("system")
     if isinstance(sys_val, str) and sys_val.strip():
         if "messages" in record:
-            msgs = normalize_messages_column(record["messages"], openai_chat=openai_chat)
+            raw_msgs = record["messages"]
+            msgs = (
+                normalize_sharegpt_messages(raw_msgs)
+                if is_sharegpt_conversations(raw_msgs)
+                else coerce_messages(raw_msgs)
+            )
             if not msgs or msgs[0].get("role") != "system":
                 msgs = [{"role": "system", "content": sys_val}, *msgs]
             record["messages"] = msgs
@@ -492,7 +489,7 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-def hf_rows(source: dict[str, Any], *, openai_chat: bool = False) -> Iterator[Row]:
+def hf_rows(source: dict[str, Any]) -> Iterator[Row]:
     repo = source.get("repo") or source.get("dataset") or source.get("path")
     if not repo:
         raise SourceUnavailableError("Hugging Face source needs 'repo' (for example 'HuggingFaceH4/ultrachat_200k').")
@@ -554,10 +551,10 @@ def hf_rows(source: dict[str, Any], *, openai_chat: bool = False) -> Iterator[Ro
                 _get_nested(row, col, repo=repo)
             checked = True
         if columns:
-            record = _map_hf_columns(row, columns, repo=repo, openai_chat=openai_chat)
+            record = _map_hf_columns(row, columns, repo=repo)
             mapped_roots = {c.split(".", 1)[0] for c in columns.values()}
         else:
-            detected = detect_standard_layout(row, openai_chat=openai_chat)
+            detected = detect_standard_layout(row)
             if detected is not None:
                 record, consumed = detected
                 for k in _AUX_HF_FIELDS:

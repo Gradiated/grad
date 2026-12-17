@@ -237,21 +237,6 @@ class ImportRunnerTests(TempDirCase):
         with self.assertRaisesRegex(SourceUnavailableError, "not a valid JSON array"):
             self.run_import({"path": str(bad)})
 
-    def test_mapped_openai_chat_keeps_null_content(self) -> None:
-        row = {"sys": "System", "conversations": [
-            {"role": "user", "content": "Hi"},
-            {"role": "assistant", "content": None, "from": None, "value": "metadata"},
-        ]}
-        fake = fake_hf_datasets(lambda *a, **k: iter([row]))
-        with mock.patch.dict(sys.modules, {"datasets": fake}), mock.patch.dict(os.environ, {"GRAD_OFFLINE": "", "HF_HUB_OFFLINE": ""}):
-            _, batches = self.run_import(
-                {"type": "hf", "repo": "org/chats", "columns": {"messages": "conversations", "system": "sys"}},
-                connector="openai_chat",
-            )
-            _, unmapped = self.run_import({"type": "hf", "repo": "org/chats"}, connector="openai_chat")
-        for result in (batches, unmapped):
-            self.assertEqual(result[0][0]["messages"][-1], {"role": "assistant", "content": ""})
-
     def test_huggingface_source_with_column_mapping(self) -> None:
         rows = [{"conv": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}], "other": i} for i in range(5)]
         calls = []

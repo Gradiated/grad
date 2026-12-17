@@ -13,7 +13,7 @@ Provider formats (Langfuse, LangSmith, ...) live in ``grad_trainer.providers``, 
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Literal
+from typing import Any, Callable
 
 from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, message, record_metadata
 
@@ -81,109 +81,36 @@ def _blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-_ChatLayout = Literal["conversations", "messages", "openai_chat"]
-_Prompt = Literal["native", "alias", "value"]
+def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
+    """Normalize ShareGPT ``[{from, value}]``, ``[{role, content}]`` and mixed turns to chat messages.
 
-
-def _use_value(
-    item: dict[str, Any], layout: _ChatLayout, role: str, alias: bool, *, uniform: bool, prompt: _Prompt
-) -> bool:
-    """Resolve missing or blank content on a turn with an explicit role."""
-    if item.get("tool_calls") or item.get("value") is None or not _blank(item.get("content")):
-        return False
-    # Sender labels and arbitrary extension objects are not speaker aliases.
-    sender = item.get("from")
-    speaker = isinstance(sender, str) and _SHAREGPT_ROLES.get(sender.strip().lower()) == role
-    if not _blank(sender) and not speaker and not alias:
-        return False
-    if "content" not in item or speaker:
-        return True
-    if layout == "openai_chat":
-        return alias and item["content"] is None
-    if alias:
-        return True
-    if item.get("function_call") or item.get("refusal"):
-        return False
-    if any(isinstance(item.get(k), str) and item[k] for k in ("reasoning", "reasoning_content")):
-        return role == "assistant" and prompt == "alias" and item["content"] is None
-    if "from" in item:  # Tabular export with a padded speaker column.
-        return True
-    if item.get("tool_call_id"):
-        return False
-    if uniform:
-        return True
-    inferred = prompt == "value" or (prompt == "alias" and role in {"user", "assistant", "tool"})
-    return item["content"] is None and (inferred or (layout == "conversations" and role != "tool"))
-
-
-def normalize_sharegpt_messages(
-    conversations: Any, *, layout: _ChatLayout = "conversations"
-) -> list[dict[str, Any]]:
-    """Read ShareGPT aliases without treating native message extensions as answers."""
+    Exporters mix the two field pairs, and tabular formats pad the unused ones with nulls or
+    empty strings, so each turn reads whichever field has text. Blank ``content`` beside a tool
+    call or refusal is intentional and stays blank.
+    """
     if not isinstance(conversations, list):
         return coerce_messages(conversations)
-    # Only a consistent value column can establish the layout of leading
-    # turns. A later prompt must never reinterpret earlier native metadata.
-    uniform = all(
-        isinstance(t, dict) and _blank(t.get("content")) and not _blank(t.get("value"))
-        for t in conversations
-    ) and any(str(t.get("role") or "").strip().lower() in {"user", "human"} for t in conversations)
-    prompt: _Prompt = "native"
-    alias_used_value = False
     out: list[dict[str, Any]] = []
     for item in conversations:
         if not isinstance(item, dict):
             continue
-        explicit = str(item.get("role") or "").strip()
-        raw = explicit or str(item.get("from") or "").strip().lower() or "user"
-        role = _SHAREGPT_ROLES.get(raw.lower(), raw)
-        alias = raw.lower() in _SHAREGPT_ROLES and raw.lower() != role
         content, value = item.get("content"), item.get("value")
-        # Carry evidence across a padded prompt only if the previous
-        # exchange actually supplied text through an alias and value.
-        if role == "user":
-            if explicit and alias:
-                prompt = "alias"
-            elif explicit and content is None and not _blank(value):
-                prompt = "value"
-            elif explicit and alias_used_value and "value" in item:
-                prompt = "alias"
-            else:
-                prompt = "native"
-            alias_used_value = False
+        if not _blank(item.get("role")):
+            raw_role = str(item["role"]).strip()
+            explained = "content" in item and any(item.get(k) for k in ("tool_calls", "function_call", "refusal"))
+            use_value = _blank(content) and not explained
+        else:
+            raw_role = "user" if _blank(item.get("from")) else str(item["from"]).strip().lower()
+            use_value = True
+        role = _SHAREGPT_ROLES.get(raw_role.lower(), raw_role)
         turn = {**item, "role": role}
-        if not explicit:
-            if not _blank(value) or content is None:
-                turn["content"] = value
-        elif _use_value(item, layout, role, alias, uniform=uniform, prompt=prompt):
+        if use_value and not _blank(value):
             turn["content"] = value
-            if alias and not _blank(value):
-                alias_used_value = True
         out.append(message(turn, role))
     return out
 
 
-def normalize_conversations(turns: list[dict[str, Any]], *, openai_chat: bool) -> list[dict[str, Any]]:
-    # A plain role/value table can be labeled OpenAI chat. If it also has
-    # populated speaker fields, validate each speaker separately instead.
-    value_only = any(t.get("role") == "user" for t in turns) and all(
-        _blank(t.get("from")) and t.get("content") is None and not _blank(t.get("value"))
-        for t in turns
-    )
-    layout: _ChatLayout = "openai_chat" if openai_chat and not value_only else "conversations"
-    return normalize_sharegpt_messages(turns, layout=layout)
-
-
-def normalize_messages_column(messages: Any, *, openai_chat: bool = False) -> list[dict[str, Any]]:
-    """Normalize message lists while retaining support for other native shapes."""
-    if is_sharegpt_conversations(messages):
-        return normalize_sharegpt_messages(messages, layout="openai_chat" if openai_chat else "messages")
-    return coerce_messages(messages)
-
-
-def detect_standard_layout(
-    row: dict[str, Any], *, openai_chat: bool = False
-) -> tuple[dict[str, Any], set[str]] | None:
+def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str]] | None:
     """Recognize standard public dataset layouts (ShareGPT/OpenHermes, Alpaca, QA/Math).
 
     Returns ``(normalized_fields, consumed_columns)`` or ``None`` when the row already carries
@@ -192,7 +119,7 @@ def detect_standard_layout(
     if row.get("schema") == "grad.trajectory/1" or any(row.get(k) is not None for k in _PRIMARY_NATIVE_FIELDS):
         return None
     if is_sharegpt_conversations(row.get("conversations")):
-        msgs = normalize_conversations(row["conversations"], openai_chat=openai_chat)
+        msgs = normalize_sharegpt_messages(row["conversations"])
         consumed = {"conversations"}
         sys_val = row.get("system")
         if isinstance(sys_val, str) and sys_val.strip():
@@ -232,8 +159,8 @@ def is_standard_layout(row: dict[str, Any]) -> bool:
     return detect_standard_layout(row) is not None
 
 
-def parse_grad_trajectories(row: dict[str, Any], *, openai_chat: bool = False) -> dict[str, Any]:
-    detected = detect_standard_layout(row, openai_chat=openai_chat)
+def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
+    detected = detect_standard_layout(row)
     if detected is not None:
         record, consumed = detected
         for k in _AUX_NATIVE_FIELDS:
@@ -245,8 +172,9 @@ def parse_grad_trajectories(row: dict[str, Any], *, openai_chat: bool = False) -
         # Provider payloads of an export made with include_raw; other "raw" columns are data.
         record["raw"] = row["raw"]
     if "messages" in record:
-        record["messages"] = normalize_messages_column(
-            record["messages"], openai_chat=openai_chat or row.get("schema") == "grad.trajectory/1"
+        raw_msgs = record["messages"]
+        record["messages"] = (
+            normalize_sharegpt_messages(raw_msgs) if is_sharegpt_conversations(raw_msgs) else coerce_messages(raw_msgs)
         )
     for key in ("id", "session_id", "group_id"):
         if key in record:
@@ -359,6 +287,6 @@ def is_otel(row: dict[str, Any]) -> bool:
 
 FORMATS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "grad_trajectories": parse_grad_trajectories,
-    "openai_chat": lambda row: parse_grad_trajectories(row, openai_chat=True),
+    "openai_chat": parse_grad_trajectories,  # same fields: messages (+ tools)
     "otel": parse_otel,
 }
