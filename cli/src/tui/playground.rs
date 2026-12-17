@@ -2592,6 +2592,10 @@ async fn next_input(
         {
             return Some(event);
         }
+        // Repeated Esc belongs to the turn being stopped, never the next one.
+        if matches!(&event, Event::Key(key) if key.code == KeyCode::Esc) {
+            continue;
+        }
         deferred.push_back(event);
     }
     None
@@ -2980,14 +2984,12 @@ mod tests {
     async fn cancellation_defers_followups_in_order_but_allows_ctrl_c() {
         let (tx, mut rx) = unbounded_channel();
         let mut deferred = VecDeque::new();
-        let followup = [
-            Event::Paste("next".into()),
-            Event::Key(key(KeyCode::Enter)),
-            Event::Key(key(KeyCode::Esc)),
-        ];
+        let followup = [Event::Paste("next".into()), Event::Key(key(KeyCode::Enter))];
+        tx.send(Event::Key(key(KeyCode::Esc))).unwrap();
         for event in &followup {
             tx.send(event.clone()).unwrap();
         }
+        tx.send(Event::Key(key(KeyCode::Esc))).unwrap();
         let exit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
         tx.send(exit.clone()).unwrap();
         drop(tx);
@@ -2995,6 +2997,7 @@ mod tests {
         for event in followup {
             assert_eq!(next_input(&mut rx, &mut deferred, false).await, Some(event));
         }
+        assert!(deferred.is_empty());
     }
 
     #[tokio::test]
