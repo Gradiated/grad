@@ -3,6 +3,7 @@ package grad
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -71,5 +72,22 @@ func TestPollUsesInjectedClock(t *testing.T) {
 	var timeout *WaitTimeoutError
 	if !errors.As(err, &timeout) || timeout.LastStatus != "running" {
 		t.Fatalf("want timeout from injected clock, got %v", err)
+	}
+}
+
+func TestPollTimeoutForwardedAsCancellation(t *testing.T) {
+	c := NewClient()
+	w := newWaitConfig([]WaitOption{WithWaitTimeout(100 * time.Millisecond)})
+	err := c.poll(context.Background(), w, "eval", func(ctx context.Context) (string, bool, error) {
+		worker, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+		<-worker.Done()
+		return "awaiting_scores", false, fmt.Errorf("scorer: %w", worker.Err())
+	})
+	var timeout *WaitTimeoutError
+	if !errors.As(err, &timeout) || timeout.LastStatus != "awaiting_scores" {
+		t.Fatalf("expected a poll timeout, got %v", err)
 	}
 }

@@ -13,6 +13,7 @@ type waitConfig struct {
 	onStatus    func(status string)
 	onMetric    func(MetricPoint)
 	onEvent     func(RunEvent)
+	confirmDone func() bool
 	rubric      Rubric
 }
 
@@ -99,7 +100,9 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 		if expired() {
 			// A definitive failure (e.g. an invalid local score) is still
 			// actionable even when the step ran past the deadline.
-			if err != nil && !isTransient(err) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errPollTimeout) {
+			// A scorer may forward the deadline to a worker as cancellation.
+			canceled := context.Cause(ctx) == errPollTimeout && errors.Is(err, context.Canceled)
+			if err != nil && !isTransient(err) && !canceled && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errPollTimeout) {
 				return err
 			}
 			if status != "" {
@@ -116,7 +119,7 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 				w.onStatus(status)
 			}
 			last = status
-			if done {
+			if done && (w.confirmDone == nil || w.confirmDone()) {
 				return nil
 			}
 		}

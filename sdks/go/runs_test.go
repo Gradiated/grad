@@ -499,3 +499,30 @@ func TestRunWaitTimeoutCancelsAnInFlightPoll(t *testing.T) {
 		t.Fatalf("expected initial lookup, observed status, and one interrupted poll, got %d requests", n)
 	}
 }
+
+func TestRunWaitContinuesAfterStatusCallbackResumesRun(t *testing.T) {
+	ctx := context.Background()
+	stopped := runFixture(t, "stopped_budget")
+	id := stopped["id"].(string)
+	done := runFixture(t, "completed")
+	done["artifact_id"] = nil
+	f := newFake(t, map[string]route{
+		"GET /v1/runs/" + id:              sequence(jsonValue(200, runFixture(t, "running")), jsonValue(200, stopped), jsonValue(200, done)),
+		"POST /v1/runs/" + id + "/resume": jsonValue(200, runFixture(t, "queued")),
+	})
+	c, _ := f.client()
+	r, err := c.Runs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = r.Wait(ctx, grad.WithOnStatus(func(status string) {
+		if status == "stopped_budget" {
+			if err := r.Resume(ctx, grad.ResumeOptions{MaxCostUSD: 25}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}))
+	if err != nil || r.Status != grad.RunCompleted || f.count("POST", "/v1/runs/"+id+"/resume") != 1 {
+		t.Fatalf("wait after resume: %v, %v", r.Status, err)
+	}
+}
