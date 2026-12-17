@@ -136,15 +136,18 @@ fn content(message: &Value, small: bool, media_only: bool) -> String {
             plain.trim().to_owned()
         };
     }
-    array(&message["content"])
-        .iter()
-        .filter_map(|part| match part["type"].as_str() {
-            Some("text") if !media_only => part["text"].as_str().map(str::trim),
-            Some("image_url") => Some("<|image|>"),
-            Some("input_audio") if small => Some("<|audio|>"),
-            _ => None,
-        })
-        .collect()
+    let mut body = String::new();
+    for part in array(&message["content"]) {
+        match part["type"].as_str() {
+            Some("text") if !media_only => {
+                body.push_str(part["text"].as_str().unwrap_or_default().trim());
+            }
+            Some("image_url") => body.push_str("<|image|>"),
+            Some("input_audio") if small => body.push_str("<|audio|>"),
+            _ => continue,
+        }
+    }
+    body
 }
 
 fn function(call: &Value) -> &Value {
@@ -186,11 +189,9 @@ impl Renderer<'_> {
         preview: bool,
         small: bool,
     ) -> Result<Tokens> {
-        let mut tokens = Tokens {
-            segments: preview.then(Vec::new),
-            ..Tokens::default()
-        };
-        let mut emit = |s: &str, train: bool| tokens.emit(s, self.piece(s), train);
+        let mut tokens = self.tokens(preview);
+        let mut emit =
+            |s: &str, train: bool, parts: &[Value]| self.emit_piece(&mut tokens, s, train, parts);
         let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
         let preserve = self.recipe.preserve_thinking.unwrap_or(false);
         let all = self.recipe.train_on.as_deref() == Some("all_assistant")
@@ -208,6 +209,7 @@ impl Renderer<'_> {
         let mut reasoning_on = thinking == "on";
         let mut assistants = 0;
         let mut has_thought = false;
+        let mut empty_answer = false;
         for (i, m) in messages.iter().enumerate() {
             if m["role"] != "assistant" {
                 if m["train"] == true {
@@ -228,7 +230,7 @@ impl Renderer<'_> {
                 reasoning_on |= reason;
             }
         }
-        emit("<bos>", false);
+        emit("<bos>", false, &[]);
         if first_system || reasoning_on || !tools.is_empty() {
             let mut prefix = String::from("<|turn>system\n");
             if reasoning_on {
@@ -239,9 +241,10 @@ impl Renderer<'_> {
             }
             prefix.extend(tools.iter().map(tool));
             prefix.push_str("<turn|>\n");
-            emit(&prefix, false);
+            emit(&prefix, false, &[]);
         }
         let mut previous_model = false;
+        let mut turn_has_content = false;
         for (i, m) in messages.iter().enumerate().skip(usize::from(first_system)) {
             let model = match m["role"].as_str() {
                 Some("assistant") => true,
@@ -252,9 +255,10 @@ impl Renderer<'_> {
             };
             let train = trained(i);
             if !model {
-                emit("<|turn>user\n", false);
+                emit("<|turn>user\n", false, &[]);
             } else if !previous_model {
-                emit("<|turn>model\n", false);
+                turn_has_content = false;
+                emit("<|turn>model\n", false, &[]);
             }
             let calls = if model { array(&m["tool_calls"]) } else { &[] };
             let body = if model {
@@ -262,13 +266,18 @@ impl Renderer<'_> {
                 let (thought, answer) = reasoning(m, &source);
                 let thought = thought.trim();
                 if !thought.is_empty() && (Some(i) > last_user || (preserve && !calls.is_empty())) {
-                    emit(&format!("<|channel>thought\n{thought}\n<channel|>"), train);
+                    turn_has_content = true;
+                    emit(
+                        &format!("<|channel>thought\n{thought}\n<channel|>"),
+                        train,
+                        &[],
+                    );
                 } else if thought.is_empty()
                     && Some(i) == final_trained
                     && !small
                     && !previous_model
                 {
-                    emit("<|channel>thought\n<channel|>", false);
+                    emit("<|channel>thought\n<channel|>", false, &[]);
                 }
                 answer
                     .split("<channel|>")
@@ -282,7 +291,7 @@ impl Renderer<'_> {
             let mut following = messages[i + 1..].iter().peekable();
             let mut answered = false;
             if !calls.is_empty() {
-                emit(&calls_text(calls)?, train);
+                emit(&calls_text(calls)?, train, &[]);
             }
             while let Some(response) = following.next_if(|r| r["role"] == "tool") {
                 if calls.is_empty() {
@@ -295,29 +304,31 @@ impl Renderer<'_> {
                     .and_then(|call| function(call)["name"].as_str())
                     .or_else(|| response["name"].as_str())
                     .unwrap_or("unknown");
-                emit("<|tool_response>", train);
+                emit("<|tool_response>", train, &[]);
                 let value = quote(&text(response).replace(crate::media::IMAGE, ""));
                 let media = content(response, small, true);
-                emit(
-                    &format!("response:{name}{{value:{value}}}<tool_response|>{media}"),
-                    false,
-                );
+                let piece = format!("response:{name}{{value:{value}}}<tool_response|>{media}");
+                emit(&piece, false, array(&response["content"]));
                 answered = true;
             }
-            emit(&body, train);
+            turn_has_content |= !body.is_empty() || !calls.is_empty();
+            emit(&body, train, array(&m["content"]));
             let next = following.next();
             if !calls.is_empty() && !answered {
-                emit("<|tool_response>", train);
+                emit("<|tool_response>", train, &[]);
             } else if !(model && next.is_some_and(|m| m["role"] == "assistant")
                 || answered && body.is_empty() && next.is_none())
             {
-                emit("<turn|>", train);
-                emit("\n", false);
+                // Adjacent assistant messages share a single end-of-turn token.
+                empty_answer |= train && !turn_has_content;
+                emit("<turn|>", train, &[]);
+                emit("\n", false, &[]);
             }
             previous_model = model;
         }
         tokens.assistants = assistants;
         tokens.reasoning = has_thought;
+        tokens.empty_answer = empty_answer;
         Ok(tokens)
     }
 }

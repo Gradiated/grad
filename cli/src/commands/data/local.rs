@@ -122,7 +122,11 @@ pub(super) fn validate(
         ))
         .hint("Review the record shapes or select a different recipe."));
     }
-    out.line(format!("All {count} records are usable by {kind}"));
+    if kind == "sft" {
+        out.line(format!("{count} records passed SFT validation. The trainer checks which targets fit after tokenization."));
+    } else {
+        out.line(format!("All {count} records are usable by {kind}"));
+    }
     for warning in plan["warnings"]
         .as_array()
         .into_iter()

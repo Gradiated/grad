@@ -330,6 +330,72 @@ fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
 }
 
 #[test]
+fn direct_resume_uses_the_saved_rule_and_still_checks_the_config_and_data() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let home = tempfile::tempdir().unwrap();
+    let row = json!({"prompt":"Hi","completion":"Hello"});
+    let dataset = home.path().join("train.jsonl");
+    fs::write(&dataset, row.to_string()).unwrap();
+    let request =
+        json!({"name":"tiny","dataset":"local","recipe":{"kind":"sft","model":"test/tiny-qwen3"}});
+    let rows = [row];
+    let saved = grad_core::plan_with_rule(&request, &rows, 1, Some("auto@2")).unwrap();
+    let plan_path = home.path().join("plan.json");
+    fs::write(&plan_path, saved.to_string()).unwrap();
+    fs::write(
+        home.path().join("records.sha256"),
+        hex::encode(Sha256::digest(serde_json::to_vec(&rows).unwrap())),
+    )
+    .unwrap();
+    let resume = |extra: &[&str]| {
+        let output = grad(&home)
+            .args([
+                "train",
+                "--local",
+                "--device",
+                "cpu",
+                "--resume",
+                ".",
+                "--recipe",
+                "sft",
+                "--model",
+                "test/tiny-qwen3",
+                "--name",
+                "tiny",
+                "--dataset",
+                "train.jsonl",
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    // Reaching checkpoint lookup proves the real trainer accepted the saved identity.
+    let same = resume(&[]);
+    assert!(same.contains("no complete checkpoint"), "{same}");
+    let mismatch = "Resume requires the original training configuration and records";
+    assert!(resume(&["--epochs", "2"]).contains(mismatch));
+
+    let mut unsupported = saved.clone();
+    unsupported["resolved_config"]["rule_version"] = json!("auto@1");
+    fs::write(&plan_path, unsupported.to_string()).unwrap();
+    let error = resume(&[]);
+    assert!(
+        error.contains("auto@1") && error.contains("original Grad version"),
+        "{error}"
+    );
+    fs::write(&plan_path, saved.to_string()).unwrap();
+
+    fs::write(dataset, r#"{"prompt":"Hi","completion":"Changed"}"#).unwrap();
+    assert!(resume(&[]).contains(mismatch));
+    fs::write(plan_path, "{}").unwrap();
+    assert!(resume(&[]).contains("Missing rule_version"));
+}
+
+#[test]
 fn cli_waits_for_the_runtime_to_drain_on_interrupt_and_termination() {
     use rustix::process::{kill_process, Pid, Signal};
     use std::time::{Duration, Instant};

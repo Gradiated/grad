@@ -430,14 +430,14 @@ pub fn measure(
     split: &Split,
     warnings: &mut Vec<String>,
 ) -> Result<Counts> {
-    let render = Renderer::new(recipe, model)?;
+    let mut render = Renderer::new(recipe, model)?;
     let limit = recipe
         .max_seq_len
         .unwrap_or_else(|| model["max_context_tokens"].as_u64().unwrap() as usize);
-    let mut counts = Counts {
-        limit,
-        ..Counts::default()
-    };
+    render.train_limit = recipe.sft_v3.then_some(limit);
+    let mut counts = Counts::new(limit);
+    let mut uncertain = Counts::new(limit);
+    let mut empty_answers = 0;
     let mut examples = Vec::new();
     let mut reasons = Vec::new();
     let mut groups = BTreeMap::new();
@@ -492,20 +492,18 @@ pub fn measure(
             }
             _ => {
                 let chat = conversation(r);
-                counts.items += usize::from(!eval);
-                if chat.is_empty() {
-                    counts.add(
+                let (tokens, reason) = if chat.is_empty() {
+                    (
                         Tokens {
                             total: 16,
                             trained: 8,
                             ..Tokens::default()
                         },
-                        eval,
-                    );
-                    Some("record has no prompt (a user or system turn before the answer)")
+                        Some("record has no prompt (a user or system turn before the answer)"),
+                    )
                 } else {
-                    counts.add(render.chat(&chat, array(&r["tools"]))?, eval);
-                    match recipe.kind.as_str() {
+                    let tokens = render.chat(&chat, array(&r["tools"]))?;
+                    let reason = match recipe.kind.as_str() {
                         "distill" => {
                             if grpo_prompt(r).iter().any(|m| m["role"] == "user") {
                                 None
@@ -525,15 +523,32 @@ pub fn measure(
                                 Some("record has no user question as its last prompt turn")
                             }
                         }
-                        _ => {
-                            if has_target(&chat) {
-                                None
-                            } else {
-                                Some("record has no assistant answer (an assistant turn, completion or expected_output) to train on")
-                            }
+                        _ if recipe.sft_v3 && !tokens.has_loss => {
+                            Some("record has no trained assistant tokens")
                         }
-                    }
+                        _ if recipe.sft_v3 && tokens.empty_answer => {
+                            empty_answers += 1;
+                            None
+                        }
+                        _ if !recipe.sft_v3 && !has_target(&chat) => {
+                            Some("record has no assistant answer (an assistant turn, completion or expected_output) to train on")
+                        }
+                        _ => None,
+                    };
+                    (tokens, reason)
+                };
+                // Only tokenization can confirm truncation. Keep these records eligible,
+                // but estimate the schedule using rows likely to survive when possible.
+                if recipe.sft_v3 && reason.is_none() && (tokens.trained == 0 || tokens.media_cut) {
+                    uncertain.usable += 1;
+                    uncertain.items += usize::from(!eval);
+                    uncertain.add(tokens, eval);
+                } else if !recipe.sft_v3 || reason.is_none() {
+                    // auto@2 counted even skipped rows. Preserve its exact schedule for replay.
+                    counts.items += usize::from(!eval);
+                    counts.add(tokens, eval);
                 }
+                reason
             }
         };
         if let Some(reason) = reason {
@@ -571,6 +586,28 @@ pub fn measure(
             examples.push(format!("'{id}'"));
         }
         reasons.push("trajectory group has only a chosen or only a rejected side");
+    }
+    if uncertain.usable > 0 {
+        let basis = if counts.items == 0 && uncertain.items > 0 {
+            counts = Counts {
+                usable: counts.usable,
+                eval_tokens: counts.eval_tokens + uncertain.eval_tokens,
+                ..uncertain
+            };
+            "All eligible training rows are uncertain, so estimates include them. Training may have no usable examples."
+        } else {
+            counts.assistants += uncertain.assistants;
+            counts.reasoning |= uncertain.reasoning;
+            counts.truncated += uncertain.truncated;
+            "Step and token estimates exclude those rows."
+        };
+        warnings.push(format!(
+            "{} of {} records may lose all trained tokens or part of their media at the {limit}-token limit. {basis} The trainer checks the actual tokenization.",
+            uncertain.usable, records.len()
+        ));
+    }
+    if empty_answers > 0 {
+        warnings.push(format!("{empty_answers} records have empty assistant answers. Training on the end-of-turn token can teach the model to return an empty reply."));
     }
     if counts.usable == 0 || counts.items == 0 {
         return Err(invalid(format!(

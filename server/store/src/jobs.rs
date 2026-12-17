@@ -104,12 +104,12 @@ impl Store {
     /// The caller still verifies the complete resolved hash, including the
     /// original request budget. Resume can set or replace a cap but cannot
     /// clear it, so a null cap rules out an originally budgeted request.
-    pub async fn legacy_run_version(
+    pub async fn legacy_run_versions(
         &self,
         workspace: &str,
         key: &str,
         request: &Value,
-    ) -> Result<Option<u64>, StoreError> {
+    ) -> Result<Option<(u64, String)>, StoreError> {
         let recipe = &request["recipe"];
         let mut pinned = json!({
             "name": request["name"],
@@ -139,9 +139,11 @@ impl Store {
             .client()
             .await?
             .query_opt(
-                "SELECT r.dataset_version FROM grad_jobs j JOIN grad_runs r ON r.id=j.id
+                "SELECT r.dataset_version, r.resolved_config->>'rule_version'
+             FROM grad_jobs j JOIN grad_runs r ON r.id=j.id
              WHERE j.workspace_id=$1 AND j.idempotency_key=$2 AND j.kind='train'
                AND j.payload->>'executor'='local' AND NOT (j.payload ? 'request_hash_format')
+               AND r.resolved_config->>'rule_version' IS NOT NULL
                AND r.resolved_config @> $3 AND (NOT $4 OR r.max_cost_usd IS NOT NULL)",
                 &[
                     &workspace,
@@ -151,7 +153,8 @@ impl Store {
                 ],
             )
             .await?;
-        row.map(|r| Ok(r.try_get::<_, i32>(0)? as u64)).transpose()
+        row.map(|r| Ok((r.try_get::<_, i32>(0)? as u64, r.try_get(1)?)))
+            .transpose()
     }
 
     /// Check the shared job namespace before resolving mutable dataset or pricing state.

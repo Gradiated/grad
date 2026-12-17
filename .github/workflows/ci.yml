@@ -449,22 +449,18 @@ jobs:
           persist-credentials: false
 
       # Makes Depot the default Docker builder, so the smoke test's
-      # `docker compose up --build` compiles on Depot with its cache and loads
-      # the images back for Compose and kind. DEPOT_PR_PROJECT_ID is a separate
-      # project from the publishing one (DEPOT_PROJECT_ID), so PR builds don't
-      # share the publishing cache. That separation is a convention: a
-      # same-repo branch can read both variables, and only the publishing
-      # project's Depot trust policy can enforce it (as with the repository's
-      # Docker Hub secrets). Fork and Dependabot runs get no OIDC token and
-      # build locally, as does every run while the variable is unset.
+      # `docker compose up --build` compiles on Depot and loads the images back
+      # for Compose and kind. It shares images.yml's Depot project and cache.
+      # Fork and Dependabot runs get no OIDC token and build locally, as does
+      # every run while DEPOT_PROJECT_ID is unset.
       - name: Set up Depot CLI
-        if: vars.DEPOT_PR_PROJECT_ID != '' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: vars.DEPOT_PROJECT_ID != '' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
 
       - name: Build images on Depot
-        if: vars.DEPOT_PR_PROJECT_ID != '' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: vars.DEPOT_PROJECT_ID != '' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
-          DEPOT_PROJECT_ID: ${{ vars.DEPOT_PR_PROJECT_ID }}
+          DEPOT_PROJECT_ID: ${{ vars.DEPOT_PROJECT_ID }}
         run: |
           depot configure-docker
           echo "DEPOT_PROJECT_ID=$DEPOT_PROJECT_ID" >> "$GITHUB_ENV"
