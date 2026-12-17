@@ -259,6 +259,13 @@ async fn login_api_key(
     }))
 }
 
+// RFC 6749 §5.1 allows omission when the grant equals the request.
+fn granted_scope<'a>(requested: &'a str, returned: Option<&'a str>) -> &'a str {
+    returned
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(requested)
+}
+
 async fn login_oauth(
     ctx: &Ctx,
     args: LoginArgs,
@@ -313,12 +320,7 @@ async fn login_oauth(
         verified = true;
     }
 
-    let saved_scope = outcome
-        .tokens
-        .scope
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| Some(outcome.scope.clone()));
+    let saved_scope = granted_scope(&outcome.scope, outcome.tokens.scope.as_deref()).to_owned();
     let masked_token = mask(&outcome.tokens.access_token);
     let has_refresh = outcome
         .tokens
@@ -346,13 +348,13 @@ async fn login_oauth(
     profile.revocation_endpoint = metadata.revocation_endpoint;
     profile.oauth_client_id = Some(outcome.client_id);
     profile.oauth_resource = Some(outcome.resource);
-    profile.oauth_scope = saved_scope.clone();
+    profile.oauth_scope = Some(saved_scope.clone());
     profile.extra.insert(
         crate::oauth::OAUTH_SESSION_ID_KEY.to_string(),
         serde_json::Value::String(crate::oauth::random_base64url(16)),
     );
-    // Persist only explicit approval of the inference scope. A later training
-    // refresh need not echo the original grant.
+    // A missing scope means the requested scopes were granted (RFC 6749 §5.1).
+    // An explicit narrower grant must still use the legacy credential.
     profile.extra.remove(crate::oauth::INFERENCE_SESSION_KEY);
     if matches!(flow, OAuthFlow::DeviceCode { .. })
         && has_refresh
@@ -360,11 +362,7 @@ async fn login_oauth(
             .scope
             .split_whitespace()
             .any(|scope| scope == "inference")
-        && outcome
-            .tokens
-            .scope
-            .as_deref()
-            .is_some_and(|granted| granted.split_whitespace().any(|s| s == "inference"))
+        && saved_scope.split_whitespace().any(|s| s == "inference")
     {
         profile.extra.insert(
             crate::oauth::INFERENCE_SESSION_KEY.into(),
@@ -789,6 +787,14 @@ pub fn set_default_profile_if_unset(name: &str) -> CliResult<(bool, bool)> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn omitted_scope_retains_inference_but_explicit_reduction_does_not() {
+        let requested = "training inference offline_access";
+        assert_eq!(granted_scope(requested, None), requested);
+        assert_eq!(granted_scope(requested, Some(" ")), requested);
+        assert_eq!(granted_scope(requested, Some("training")), "training");
+    }
 
     #[test]
     fn warns_on_permissive_config_and_tightens_dir() {

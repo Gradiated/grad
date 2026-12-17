@@ -1540,13 +1540,45 @@ pub async fn refresh_login_token(
     }
 }
 
+#[derive(Default)]
+struct ChatState {
+    token: InferenceCache,
+    retry_after: Option<Instant>,
+    invalid_response: bool,
+    disabled: bool,
+}
+
+impl ChatState {
+    fn failed(&mut self, code: &str) {
+        match code {
+            "invalid_grant"
+            | "invalid_scope"
+            | "invalid_target"
+            | "oauth_missing_token_endpoint"
+            | "inference_login_required" => self.disabled = true,
+            // Allow one recovery from a malformed issuer response. An issuer
+            // consistently ignoring resource must not rotate on every message.
+            "invalid_inference_response" if self.invalid_response => self.disabled = true,
+            "invalid_inference_response" => self.invalid_response = true,
+            _ => {}
+        }
+        self.retry_after = Some(Instant::now() + Duration::from_secs(10));
+    }
+}
+
+fn inference_login_required() -> CliError {
+    CliError::general(
+        "inference_login_required",
+        "Run grad login to authorize inference.",
+    )
+}
+
 /// Chat keeps its separate access token in memory. Only the rotated refresh
 /// token is shared with the training profile, under the same cross-process lock.
 pub struct InferenceSession {
     global: crate::cli::Global,
     binding: std::sync::Arc<LoginSessionBinding>,
-    retry_after: std::sync::Mutex<Option<Instant>>,
-    cache: tokio::sync::Mutex<InferenceCache>,
+    state: tokio::sync::Mutex<ChatState>,
 }
 
 impl InferenceSession {
@@ -1554,15 +1586,18 @@ impl InferenceSession {
         Self {
             global,
             binding,
-            retry_after: std::sync::Mutex::new(None),
-            cache: tokio::sync::Mutex::new(None),
+            state: Default::default(),
         }
     }
 
     pub async fn invalidate(&self, rejected: &str) {
-        let mut cache = self.cache.lock().await;
-        if cache.as_ref().is_some_and(|(_, bearer)| bearer == rejected) {
-            *cache = None;
+        let mut state = self.state.lock().await;
+        if state
+            .token
+            .as_ref()
+            .is_some_and(|(_, bearer)| bearer == rejected)
+        {
+            state.token = None;
         }
     }
 
@@ -1571,40 +1606,46 @@ impl InferenceSession {
         tokio::spawn(async move {
             let _guard = guard;
             let _gate = self.binding.refresh_gate.lock().await;
-            if self
-                .retry_after
-                .lock()
-                .unwrap()
-                .is_some_and(|at| Instant::now() < at)
-            {
+            let mut state = self.state.lock().await;
+            if self.binding.is_disabled() || state.disabled {
+                return Err(inference_login_required());
+            }
+            if state.retry_after.is_some_and(|at| Instant::now() < at) {
                 return Err(CliError::general(
                     "inference_retry_later",
                     "Retry inference in a few seconds.",
                 ));
             }
-            let mut cache = self.cache.lock().await;
-            if let Some((until, token)) = cache.as_ref() {
+            if let Some((until, token)) = state.token.as_ref() {
                 if Instant::now() < *until {
                     return Ok(token.clone());
                 }
             }
-            let (_, token) = ensure_fresh_token_for(
+            let result = ensure_fresh_token_for(
                 &self.global,
                 Some(&self.binding),
                 true,
                 None,
-                Some(&mut cache),
+                Some(&mut state.token),
             )
-            .await?;
-            token.ok_or_else(|| {
-                // A wrong-audience response or temporarily missing profile must
-                // not burn a refresh token on every message or disable training.
-                *self.retry_after.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
-                CliError::general(
-                    "inference_login_required",
-                    "Run grad login to authorize inference.",
-                )
-            })
+            .await;
+            let error = match result {
+                Ok((_, Some(token))) => {
+                    state.invalid_response = false;
+                    state.retry_after = None;
+                    return Ok(token);
+                }
+                Ok((_, None)) => {
+                    CliError::general("inference_retry_later", "Login profile unavailable.")
+                }
+                Err(err) => err,
+            };
+            state.failed(&error.code);
+            if state.disabled {
+                Err(inference_login_required())
+            } else {
+                Err(error)
+            }
         })
         .await
         .map_err(|_| CliError::general("oauth_refresh_failed", "Inference refresh interrupted"))?
@@ -1619,7 +1660,12 @@ fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime
     let remaining = token_payload(token)
         .and_then(|claims| claims["exp"].as_u64())
         .map(|exp| exp.saturating_sub(now));
-    let ttl = expires_in.or(remaining).unwrap_or(0).min(600);
+    let ttl = expires_in
+        .into_iter()
+        .chain(remaining)
+        .min()
+        .unwrap_or(0)
+        .min(600);
     ttl - REFRESH_LEEWAY_SECS.min(ttl / 2)
 }
 
@@ -1771,8 +1817,8 @@ async fn ensure_fresh_token_for(
         return Ok((outcome, current_access_token));
     }
     // Inference can rotate the refresh token without replacing training access.
-    let disk_rotated_usable = current_access_token.as_deref()
-        != sent_token.or(initial_access_token.as_deref())
+    let disk_rotated_usable = force
+        && current_access_token.as_deref() != sent_token.or(initial_access_token.as_deref())
         && current_access_token.is_some()
         && non_empty(profile.expires_at.as_deref())
             .and_then(parse_rfc3339)
@@ -1856,18 +1902,22 @@ async fn ensure_fresh_token_for(
         if !b.matches_token_identity(&new_access_token) {
             // Stop further mid-command refreshes on this client rather than switching
             // identities or repeatedly rotating tokens.
-            if inference.is_none() {
-                b.disable();
+            if inference.is_some() {
+                return Err(inference_login_required());
             }
+            b.disable();
             return Ok((RefreshOutcome::NotApplicable, None));
         }
         if let Some(cache) = inference {
             // Older issuers may ignore the resource parameter. Keep their rotated
             // refresh token, but never send a training token to the chat endpoint.
-            if !is_inference_token(&new_access_token, &resource) {
-                return Ok((RefreshOutcome::NotApplicable, None));
-            }
             let ttl = inference_cache_seconds(&new_access_token, refreshed.expires_in, refresh_now);
+            if !is_inference_token(&new_access_token, &resource) || ttl == 0 {
+                return Err(CliError::general(
+                    "invalid_inference_response",
+                    "Issuer returned an unusable inference token.",
+                ));
+            }
             *cache = Some((
                 requested + Duration::from_secs(ttl),
                 new_access_token.clone(),
@@ -2210,9 +2260,9 @@ mod tests {
             login.clone().token().await.unwrap_err().code,
             "inference_retry_later"
         );
-        *login.retry_after.lock().unwrap() = None;
+        login.state.lock().await.retry_after = None;
         assert!(login.clone().token().await.unwrap().ends_with(".sig2"));
-        login.cache.lock().await.as_mut().unwrap().0 = Instant::now();
+        login.state.lock().await.token.as_mut().unwrap().0 = Instant::now();
         assert!(login.clone().token().await.unwrap().ends_with(".sig3"));
         let saved = ConfigFile::load(&path).unwrap();
         let mut expected = profile;
@@ -2230,6 +2280,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(renewed.ends_with(".sig4"));
+        login.binding.disable();
+        assert_eq!(
+            login.token().await.unwrap_err().code,
+            "inference_login_required"
+        );
         server.await.unwrap();
     }
 
@@ -2254,7 +2309,33 @@ mod tests {
         ));
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(30);
         assert_eq!(inference_cache_seconds(&single, None, now), 30);
+        assert_eq!(inference_cache_seconds(&single, Some(600), now), 30);
+        assert_eq!(
+            inference_cache_seconds(&single, Some(600), now + Duration::from_secs(61)),
+            0
+        );
         assert_eq!(inference_cache_seconds(&single, Some(10), now), 5);
+    }
+
+    #[test]
+    fn chat_refresh_failures_are_bounded_and_isolated() {
+        let mut state = ChatState::default();
+        state.failed("oauth_refresh_failed");
+        assert!(!state.disabled && state.retry_after.is_some());
+        state.failed("invalid_inference_response");
+        assert!(!state.disabled);
+        state.failed("invalid_inference_response");
+        assert!(state.disabled);
+        for code in [
+            "invalid_grant",
+            "invalid_target",
+            "invalid_scope",
+            "inference_login_required",
+        ] {
+            let mut state = ChatState::default();
+            state.failed(code);
+            assert!(state.disabled);
+        }
     }
 
     #[test]
