@@ -557,11 +557,16 @@ impl Model {
                 Role::User => {
                     pending_user = Some(&msg.content);
                 }
-                Role::Assistant if !msg.streaming && !msg.content.is_empty() => {
+                Role::Assistant if !msg.streaming => {
+                    let replay_reasoning = preserve && !msg.reasoning.is_empty();
+                    let completed = msg.stats.as_ref().is_some_and(|stats| !stats.stopped);
+                    if msg.content.is_empty() && !(replay_reasoning && completed) {
+                        continue;
+                    }
                     if let Some(user_text) = pending_user.take() {
                         out.push(json!({"role": "user", "content": user_text}));
                         let mut reply = json!({"role": "assistant", "content": msg.content});
-                        if preserve && !msg.reasoning.is_empty() {
+                        if replay_reasoning {
                             reply["reasoning_content"] = json!(msg.reasoning);
                         }
                         out.push(reply);
@@ -2601,6 +2606,35 @@ mod tests {
                     json!({"role":"user", "content":"third"}),
                 ]
             );
+        }
+    }
+
+    #[test]
+    fn reasoning_only_history_requires_a_completed_turn_and_opt_in() {
+        for preserve in [false, true] {
+            let mut cfg = sample_config();
+            cfg.chat_template_kwargs = Some(json!({"preserve_thinking": preserve}));
+            let mut model = Model::new(cfg);
+            let now = Instant::now();
+
+            let id = model.start_turn("failed".into(), now);
+            model.append_delta(id, "", "incomplete", now);
+            model.fail_turn(id, "connection lost".into());
+            let id = model.start_turn("cancelled".into(), now);
+            model.append_delta(id, "", "interrupted", now);
+            model.finish_turn(id, None, None, true, now);
+            let id = model.start_turn("question".into(), now);
+            model.append_delta(id, "", "partial solution", now);
+            model.finish_turn(id, None, Some(512), false, now);
+            model.start_turn("continue".into(), now);
+
+            let mut expected = Vec::new();
+            if preserve {
+                expected.push(json!({"role":"user", "content":"question"}));
+                expected.push(json!({"role":"assistant", "content":"", "reasoning_content":"partial solution"}));
+            }
+            expected.push(json!({"role":"user", "content":"continue"}));
+            assert_eq!(model.api_messages(), expected);
         }
     }
 

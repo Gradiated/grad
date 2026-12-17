@@ -763,6 +763,14 @@ mod tests {
             (json!({}), None),
             (json!({"thinking": "auto"}), None),
             (
+                json!({"template_revision":"qwen3.5@1", "preserve_thinking":true}),
+                None,
+            ),
+            (
+                json!({"template_revision":"qwen3.8@1", "thinking":"on", "preserve_thinking":false}),
+                Some(true),
+            ),
+            (
                 json!({"template_revision":"qwen3.8@1", "reasoning_effort":"invalid", "preserve_thinking":"true"}),
                 None,
             ),
@@ -800,6 +808,10 @@ mod tests {
     #[test]
     fn chat_snippets_apply_reasoning_options_independently() {
         for (manifest, expected) in [
+            (
+                json!({"template_revision":"gemma4@1", "preserve_thinking":true}),
+                json!({"preserve_thinking":true}),
+            ),
             (
                 json!({"template_revision":"qwen3.6@1", "preserve_thinking":true, "reasoning_effort":"low"}),
                 json!({"preserve_thinking":true}),
