@@ -95,6 +95,32 @@ fn lists_and_opens_guides_reference_and_website_articles() {
 }
 
 #[test]
+fn offline_training_reference_matches_the_planner_schema() {
+    let spec: Value = serde_norway::from_str(include_str!("../../spec/openapi.yaml")).unwrap();
+    let article = json(&["docs", "show", "website/reference/training-api"]);
+    let markdown = article["markdown"].as_str().unwrap();
+    for (schema, field) in [
+        ("PlanRunResponse", "usable_records"),
+        ("RecipeSpec", "batch_size"),
+        ("ResolvedRunConfig", "rule_version"),
+        ("ResolvedRunConfig", "lr_source"),
+    ] {
+        let description = spec["components"]["schemas"][schema]["properties"][field]["description"]
+            .as_str()
+            .unwrap();
+        let (_, section) = markdown.split_once(&format!("### {schema}\n")).unwrap();
+        let section = section.split("\n### ").next().unwrap();
+        let prefix = format!("- `{field}` ");
+        assert!(
+            section
+                .lines()
+                .any(|line| line.starts_with(&prefix) && line.ends_with(description)),
+            "Stale docs for {schema}.{field}"
+        );
+    }
+}
+
+#[test]
 fn search_returns_bounded_results_and_opens_the_matching_section() {
     let response = json(&["docs", "search", "resume", "checkpoint", "--limit", "3"]);
     assert!(response["total"].as_u64().unwrap() >= 3);

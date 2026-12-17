@@ -47,7 +47,7 @@ import pyarrow as pa
 from . import artifact_import
 from . import bulk_import
 from . import dataset_jobs
-from . import limits, logs
+from . import limits, logs, prewarm
 from . import import_runner as connector_import_runner
 from .bundles import MAX_UPLOAD_BYTES, bundle_directory, extract_bundle
 from .errors import GPUOutOfMemoryError, InvalidManifestError, SourceUnavailableError
@@ -62,6 +62,8 @@ from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summa
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import", "trainer", "dataset")
+#: Setup steps of a train job that only download (CPU and network), so the kernel prewarm goes on.
+_PREWARM_SETUP_STEPS = frozenset({"dataset", "resume", "base_artifact", "model_download"})
 #: What this worker supports beyond the base protocol, sent on every claim: grad-server hands
 #: provider syncs (merge syncs pinned to a dataset version), dataset jobs (which honor a
 #: sync's provider snapshot and pending rows) and exports (which honor ``include_raw``) only to
@@ -466,6 +468,9 @@ class _JobState:
     setup_notice_at: float | None = None
     setup_notice_count: int = 0
     triton_cache_cold: bool = False
+    triton_shared_writes: bool = False  # a prewarm was writing to the cache at the last tick
+    # Triton cache entries when the first step started: more later means it is compiling kernels.
+    triton_entries: int | None = None
     setup_progress: "_SetupProgress | None" = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
@@ -489,27 +494,9 @@ def _triton_installed() -> bool:
     return importlib.util.find_spec("triton") is not None
 
 
-def _triton_cache_is_cold(env: Mapping[str, str] | None = None) -> bool:
-    """Whether Triton's compiled kernel cache looks empty on this worker.
-
-    Honors ``TRITON_CACHE_DIR`` and ``TRITON_HOME`` and returns ``False`` when the home
-    directory cannot be resolved (so missing ``HOME`` / passwd entries never fail setup).
-    """
-    source = os.environ if env is None else env
-    raw = source.get("TRITON_CACHE_DIR", "").strip()
-    if raw:
-        cache_dir = Path(raw)
-    else:
-        triton_home = source.get("TRITON_HOME", "").strip()
-        try:
-            base = Path(triton_home) if triton_home else Path.home()
-        except RuntimeError:
-            return False
-        cache_dir = base / ".triton" / "cache"
-    try:
-        return not cache_dir.is_dir() or next(cache_dir.iterdir(), None) is None
-    except OSError:
-        return False
+def _triton_entries() -> int | None:
+    """Entries in Triton's kernel cache; None when it cannot be read (never fails setup)."""
+    return prewarm.cache_entries(prewarm.triton_cache_dir())
 
 
 def _now_iso() -> str:
@@ -633,6 +620,7 @@ class TrainerWorker:
         max_jobs: int | None = None,
         setup_notice_s: float = 15.0,
         setup_progress_interval_s: float = 30.0,
+        prewarm_kernels: bool = False,
     ) -> None:
         unknown = sorted(set(kinds) - set(JOB_KINDS))
         if not kinds or unknown:
@@ -691,6 +679,13 @@ class TrainerWorker:
         # Steps shorter than this report in the background (see _report_step).
         self.background_report_max_step_s = 10.0
         self.give_up_s = UNANSWERED_GIVE_UP_S
+        # Compile GPU kernels in the background while idle (see prewarm.py).
+        self.prewarm_kernels = prewarm_kernels
+        self.prewarm_device: str | None = None  # the CUDA target configure_device selected
+        self._prewarm: prewarm.Prewarm | None = None
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_resume = False  # a job stopped it part way: start it again once idle
+        self._prewarm_stuck: prewarm.Prewarm | None = None  # stopped, but had not exited yet
 
     # -- public API ---------------------------------------------------------
 
@@ -823,15 +818,17 @@ class TrainerWorker:
             _log(f"event not reported: {exc}", "warn")
 
     def _phase(self, state: _JobState, phase: str, step: int | None = None) -> None:
+        if phase != "loading_model":  # a backstop: _prewarm_setup_hook stops it sooner
+            self._stop_prewarm()  # the job is past its download and load: the GPU is its own
         # Probe Triton's cache outside self._lock so filesystem I/O never blocks SIGTERM/heartbeats.
-        triton_cold = (
+        first_step = (
             phase == "training"
             and state.kind == "train"
             and state.setup is not None
             and isinstance(self._gpu, dict)
             and _triton_installed()
-            and _triton_cache_is_cold()
         )
+        triton_entries = _triton_entries() if first_step else None
         setup_progress: _SetupProgress | None = None
         with self._lock:
             if state.phase == phase:
@@ -841,7 +838,8 @@ class TrainerWorker:
             state.setup_notice_at = None
             state.setup_notice_count = 0
             if phase == "training" and state.setup is not None:
-                state.triton_cache_cold = triton_cold
+                state.triton_cache_cold = triton_entries == 0
+                state.triton_entries = triton_entries
             setup_progress = state.setup_progress
         if setup_progress is not None:
             setup_progress.signal()
@@ -878,6 +876,24 @@ class TrainerWorker:
 
     def _maybe_report_setup_progress(self, state: _JobState, now: float) -> None:
         """Emit periodic log events while a slow model load or cold first-step kernel compile runs."""
+        # Outside self._lock, like _phase: new cache entries since the first step began mean
+        # Triton is compiling, even when the cache held other kernels already.
+        baseline = state.triton_entries
+        # A prewarm writing to a shared cache (another worker's on the node) grows it too: while
+        # one is seen, growth is not this job's alone, so count again from when it ends.
+        entries: int | None = None
+        if baseline is not None:
+            if prewarm.warming(prewarm.triton_cache_dir()):
+                state.triton_shared_writes = True
+            elif state.triton_shared_writes:
+                # It ended: count from here (this tick claims no growth). An unreadable cache
+                # keeps the old baseline until a later tick can read it.
+                fresh = _triton_entries()
+                if fresh is not None:
+                    state.triton_shared_writes = False
+                    state.triton_entries = fresh
+            else:
+                entries = _triton_entries()
         message: str | None = None
         phase: str | None = None
         seq = 0
@@ -912,7 +928,8 @@ class TrainerWorker:
             step = state.step
             secs = max(1, int(round(elapsed)))
             if phase == "training":
-                if state.triton_cache_cold:
+                compiling = entries is not None and baseline is not None and entries > baseline
+                if state.triton_cache_cold or compiling:
                     if first_for_phase:
                         message = (
                             f"Compiling GPU kernels for the first step ({secs} s elapsed; "
@@ -1064,6 +1081,11 @@ class TrainerWorker:
             return None
 
         kind = str(job.get("kind") or "train")
+        if kind == "trainer":
+            # A train job keeps it through its downloads (see _prewarm_setup_hook) and imports and
+            # dataset folds run on the CPU; a trainer session sizes its sampler by free GPU memory,
+            # so it starts on a GPU of its own.
+            self._stop_prewarm()
         state = _JobState(job_id=str(job["id"]), attempt=int(job["attempt"]), kind=kind)
         owner = job.get("run") or job.get("import") or job.get("artifact_import") or {}
         run = job.get("run") or {}
@@ -1170,6 +1192,13 @@ class TrainerWorker:
         signal.signal(signal.SIGTERM, _handle)
         signal.signal(signal.SIGINT, _handle)
         sweep_stale_job_dirs(self.workdir)
+        self._start_prewarm()
+        try:
+            return self._serve()
+        finally:
+            self._stop_prewarm()
+
+    def _serve(self) -> int:
         if self.termination_notice == "aws":
             threading.Thread(target=self._watch_aws_notice, name="termination-notice", daemon=True).start()
         delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
@@ -1203,6 +1232,9 @@ class TrainerWorker:
                 continue
             delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
             if result is None:
+                if self._prewarm_resume:
+                    self._prewarm_resume = False
+                    self._start_prewarm()  # finishes what a job stopped; the cache keeps the rest
                 self._shutdown.wait(self.poll_interval_s)
                 continue
             jobs_run += 1
@@ -1214,6 +1246,41 @@ class TrainerWorker:
                 )
                 return 0
         return 0
+
+    def _start_prewarm(self) -> None:
+        if not self.prewarm_kernels or not {"train", "trainer"} & set(self.kinds):
+            return
+        gpu = self._gpu_info()
+        if gpu is None or self.prewarm_device is None:
+            return  # only on the CUDA device configure_device picked for this worker
+        if self._prewarm_stuck is not None:
+            if self._prewarm_stuck.alive():
+                self._prewarm_resume = True  # never two on one GPU: try again at a later idle poll
+                return
+            self._prewarm_stuck = None
+        try:
+            started = prewarm.Prewarm.start(str(gpu["name"]), device=self.prewarm_device)
+        except Exception as exc:  # never keeps the worker from taking jobs
+            _log(f"GPU kernel prewarm did not start ({exc})", "warn")
+            return
+        with self._prewarm_lock:
+            self._prewarm = started
+
+    def _stop_prewarm(self) -> None:
+        with self._prewarm_lock:
+            running, self._prewarm = self._prewarm, None
+        # Only a warm-up still running restarts: a finished one left its marker, a failed one
+        # would fail again.
+        if running is not None and running.stop():
+            self._prewarm_resume = True
+            if running.alive():
+                self._prewarm_stuck = running
+
+    def _prewarm_setup_hook(self, step: str, done: bool) -> None:
+        """A train job lets the warm-up run through its downloads, and stops it before anything
+        else in its setup (the model load, sampler planning, teacher generations) uses the GPU."""
+        if done and step == "model_download" or not done and step not in _PREWARM_SETUP_STEPS:
+            self._stop_prewarm()
 
     # -- shared helpers -------------------------------------------------------
 
@@ -1342,7 +1409,7 @@ class TrainerWorker:
     def _run_train(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
-        with recording_setup() as setup:
+        with recording_setup(self._prewarm_setup_hook) as setup:
             state.setup, state.setup_started = setup, time.monotonic()
             return self._setup_and_train(job, state, job_dir)
 
@@ -2024,6 +2091,8 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         termination_notice=env.get("GRAD_TERMINATION_NOTICE") or None,
         gpu=_gpu_from_env(env.get("GRAD_WORKER_GPU")),
         max_jobs=int(env["GRAD_MAX_JOBS"]) if env.get("GRAD_MAX_JOBS", "").strip() else None,
+        # Not for local workers: they start for a run, and the user's GPU is not ours to keep busy.
+        prewarm_kernels=env.get("GRAD_KERNEL_PREWARM", "1").strip() != "0" and not env.get("GRAD_LOCAL_WORKER_MARKER"),
     )
 
 
@@ -2073,6 +2142,8 @@ def configure_device(worker: TrainerWorker) -> None:
                 driver = None
             worker._gpu = driver or device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
+        if device.backend == "cuda":
+            worker.prewarm_device = device.target
         _log(f"Training device: {device.backend} ({device.target}, {device.name})")
     if os.environ.get("GRAD_LOCAL_CPU_FALLBACK") == "1":
         worker.device_caps.append("local_cpu_fallback")

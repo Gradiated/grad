@@ -342,8 +342,10 @@ jobs:
   images:
     name: Publish the container images to Docker Hub and GHCR
     needs: [prepare, python-build, cli-build]
+    # id-token: images.yml's build job authenticates to Depot with GitHub OIDC.
     permissions:
       contents: read
+      id-token: write
       packages: write
     uses: ./.github/workflows/images.yml
     with:

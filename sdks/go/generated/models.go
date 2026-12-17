@@ -3423,7 +3423,7 @@ type PlanRunResponse struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
 	// DatasetVersion The dataset version the run would pin.
 	DatasetVersion int `json:"dataset_version"`
-	// UsableRecords Records the recipe can train on (the rest are skipped; a warning says why).
+	// UsableRecords Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
 	UsableRecords int `json:"usable_records"`
 	// TotalRecords Records in the dataset version.
 	TotalRecords int `json:"total_records"`
@@ -3610,11 +3610,12 @@ const (
 
 // RecipeSpec is generated from the OpenAPI schema.
 type RecipeSpec struct {
-	Kind      RecipeKind          `json:"kind"`
-	Model     *string             `json:"model,omitempty"`
-	Adapter   *AdapterSpec        `json:"adapter,omitempty"`
-	LR        any                 `json:"lr,omitempty"`
-	LRScale   *float64            `json:"lr_scale,omitempty"`
+	Kind    RecipeKind   `json:"kind"`
+	Model   *string      `json:"model,omitempty"`
+	Adapter *AdapterSpec `json:"adapter,omitempty"`
+	LR      any          `json:"lr,omitempty"`
+	LRScale *float64     `json:"lr_scale,omitempty"`
+	// BatchSize Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does.
 	BatchSize *int                `json:"batch_size,omitempty"`
 	Epochs    *int                `json:"epochs,omitempty"`
 	Schedule  *RecipeSpecSchedule `json:"schedule,omitempty"`
@@ -3880,7 +3881,7 @@ type RenderedDatum struct {
 
 // ResolvedRunConfig is generated from the OpenAPI schema.
 type ResolvedRunConfig struct {
-	// RuleVersion The version of the rules that resolved the `auto` defaults (`auto@2`); a config keeps resolving the same way.
+	// RuleVersion Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
 	RuleVersion string `json:"rule_version"`
 	Dataset     string `json:"dataset"`
 	// DatasetVersion The pinned dataset version.
@@ -3894,7 +3895,7 @@ type ResolvedRunConfig struct {
 	Adapter          ResolvedRunConfigAdapter `json:"adapter"`
 	// LR The resolved learning rate.
 	LR float64 `json:"lr"`
-	// LRSource Where `lr` came from: the calibrated rule (`auto@2: calibrated for ... at batch 128, sqrt batch scaling`) or the value you passed.
+	// LRSource Where `lr` came from: the versioned calibration rule with square-root batch scaling or the value you passed.
 	LRSource string `json:"lr_source"`
 	// BatchSize Training examples per optimizer step.
 	BatchSize int `json:"batch_size"`

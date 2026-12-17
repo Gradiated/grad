@@ -2183,7 +2183,7 @@ pub struct PlanRunResponse {
     pub resolved_config: ResolvedRunConfig,
     /// The dataset version the run would pin.
     pub dataset_version: i64,
-    /// Records the recipe can train on (the rest are skipped; a warning says why).
+    /// Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
     pub usable_records: i64,
     /// Records in the dataset version.
     pub total_records: i64,
@@ -2340,6 +2340,7 @@ pub struct RecipeSpec {
     pub lr: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lr_scale: Option<f64>,
+    /// Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2673,7 +2674,7 @@ pub struct RenderedDatum {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRunConfig {
-    /// The version of the rules that resolved the `auto` defaults (`auto@2`); a config keeps resolving the same way.
+    /// Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
     pub rule_version: String,
     pub dataset: String,
     /// The pinned dataset version.
@@ -2687,7 +2688,7 @@ pub struct ResolvedRunConfig {
     pub adapter: ResolvedRunConfigAdapter,
     /// The resolved learning rate.
     pub lr: f64,
-    /// Where `lr` came from: the calibrated rule (`auto@2: calibrated for ... at batch 128, sqrt batch scaling`) or the value you passed.
+    /// Where `lr` came from: the versioned calibration rule with square-root batch scaling or the value you passed.
     pub lr_source: String,
     /// Training examples per optimizer step.
     pub batch_size: i64,

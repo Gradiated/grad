@@ -25,6 +25,9 @@ pub struct Split {
 pub struct Recipe {
     #[serde(skip)]
     pub labelled: bool,
+    // Chosen by the planner, never by a field in a caller's recipe.
+    #[serde(skip)]
+    pub sft_v3: bool,
     pub kind: String,
     pub model: Option<String>,
     pub adapter: Option<Adapter>,

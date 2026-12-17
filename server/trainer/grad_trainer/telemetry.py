@@ -57,23 +57,29 @@ def setup_step(name: str) -> Iterator[None]:
     """Times one step of a job's setup (``SETUP_STEPS``) into the thread's
     ``recording_setup``; a no-op outside one (tests, tools)."""
     started = time.monotonic()
+    hook = getattr(_SETUP, "hook", None)
+    if hook is not None:
+        hook(name, False)
     try:
         yield
     finally:
         steps = getattr(_SETUP, "steps", None)
         if steps is not None:
             steps[name] = steps.get(name, 0.0) + time.monotonic() - started
+        if hook is not None:
+            hook(name, True)
 
 
 @contextlib.contextmanager
-def recording_setup() -> Iterator[dict[str, float]]:
-    """Collects the ``setup_step`` seconds of the job running on this thread."""
+def recording_setup(hook: Callable[[str, bool], None] | None = None) -> Iterator[dict[str, float]]:
+    """Collects the ``setup_step`` seconds of the job running on this thread. ``hook(name, done)``
+    runs as each step starts (False) and ends (True)."""
     steps: dict[str, float] = {}
-    _SETUP.steps = steps
+    _SETUP.steps, _SETUP.hook = steps, hook
     try:
         yield steps
     finally:
-        _SETUP.steps = None
+        _SETUP.steps, _SETUP.hook = None, None
 
 
 def setup_summary(total_s: float, steps: dict[str, float]) -> str:
