@@ -34,6 +34,9 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
         Some(p) => trainfile::parse(p)?,
         None => RunFile::default(),
     };
+    if let (Some(p), Some(d)) = (&a.file, &rf.dataset) {
+        rf.dataset = Some(run_file_dataset(p, d));
+    }
     if a.dataset.is_some() {
         rf.dataset = a.dataset.clone();
     }
@@ -252,12 +255,32 @@ fn dataset_file(
 /// Dataset names never contain a path separator. A bare `x.jsonl` is a file
 /// only when it exists, so a dataset named `x.jsonl` still works.
 fn looks_like_file(dataset: &str) -> bool {
-    if dataset.contains(['/', '\\']) {
-        return true;
-    }
+    dataset.contains(['/', '\\'])
+        || (has_json_suffix(dataset) && std::path::Path::new(dataset).is_file())
+}
+
+fn has_json_suffix(dataset: &str) -> bool {
     let lower = dataset.to_ascii_lowercase();
-    (lower.ends_with(".jsonl") || lower.ends_with(".json"))
-        && std::path::Path::new(dataset).is_file()
+    lower.ends_with(".jsonl") || lower.ends_with(".json")
+}
+
+/// A relative file path in a run file is relative to the run file, like
+/// `context.file`, for both server and `--local` runs. Dataset names and
+/// `hf://` URLs pass through unchanged.
+fn run_file_dataset(run_file: &std::path::Path, dataset: &str) -> String {
+    let path = std::path::Path::new(dataset);
+    let Some(dir) = run_file.parent() else {
+        return dataset.to_owned();
+    };
+    if dataset.contains("://") || path.is_absolute() {
+        return dataset.to_owned();
+    }
+    let joined = dir.join(path);
+    if dataset.contains(['/', '\\']) || (has_json_suffix(dataset) && joined.is_file()) {
+        joined.to_string_lossy().into_owned()
+    } else {
+        dataset.to_owned()
+    }
 }
 
 /// Ask, push, wait until the new version is ready, and return its name.
@@ -281,13 +304,14 @@ async fn push_dataset_file(
         name,
         target
     )?;
-    // Read on a blocking thread so Ctrl-C still reaches the command's signal handling.
-    let answer = tokio::task::spawn_blocking(|| {
+    // A detached thread keeps Ctrl-C working: the signal handler can end the
+    // command, and exiting the process does not wait for this read.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
         let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer).map(|_| answer)
-    })
-    .await
-    .map_err(std::io::Error::other)??;
+        let _ = tx.send(std::io::stdin().read_line(&mut answer).map(|_| answer));
+    });
+    let answer = rx.await.map_err(std::io::Error::other)??;
     if !matches!(answer.trim(), "y" | "Y" | "yes") {
         return Err(CliError::usage(push_first_hint(
             &ctx.global,
@@ -339,6 +363,12 @@ fn grad_command(global: &crate::cli::Global, args: &[&str]) -> String {
     }
     if let Some(url) = &global.base_url {
         words.extend(["--base-url".into(), super::deploy::shell_quote(url)]);
+    }
+    // Keep an explicit empty key (no auth); never print a real one.
+    match global.api_key.as_deref() {
+        Some("") => words.extend(["--api-key".into(), "''".into()]),
+        Some(_) => words.extend(["--api-key".into(), "\"$GRADIATED_API_KEY\"".into()]),
+        None => {}
     }
     words.extend(args.iter().map(|a| super::deploy::shell_quote(a)));
     words.join(" ")
@@ -599,13 +629,15 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     }
     if a.direct {
         let request = build_request(&a.spec)?;
-        if !request.dataset.starts_with("hf://")
-            && !std::path::Path::new(&request.dataset).is_file()
-        {
-            return Err(CliError::usage(format!(
-                "--local trains on a JSONL file or hf:// dataset, and '{}' is neither. To train on the pushed dataset '{}', leave out --local.",
-                request.dataset, request.dataset
-            )));
+        let d = &request.dataset;
+        if !d.starts_with("hf://") && !std::path::Path::new(d).is_file() {
+            return Err(CliError::usage(
+                if d.contains(['/', '\\']) || has_json_suffix(d) {
+                    format!("--local trains on a local file, and there is no file at {d}.")
+                } else {
+                    format!("--local trains on a JSONL file or hf:// dataset. To train on the pushed dataset '{d}', leave out --local.")
+                },
+            ));
         }
         if request.max_cost_usd.is_some() {
             return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
@@ -2404,6 +2436,37 @@ mod tests {
         assert!(looks_like_file(file.to_str().unwrap()));
         assert!(!looks_like_file("support.jsonl"));
         assert!(!looks_like_file("support-prod"));
+    }
+
+    #[test]
+    fn run_file_dataset_paths_resolve_against_the_run_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rf = dir.path().join("run.yaml");
+        std::fs::write(dir.path().join("d.jsonl"), "{}\n").unwrap();
+        let joined = |d: &str| dir.path().join(d).to_string_lossy().into_owned();
+        assert_eq!(run_file_dataset(&rf, "./x.jsonl"), joined("./x.jsonl"));
+        assert_eq!(run_file_dataset(&rf, "d.jsonl"), joined("d.jsonl"));
+        assert_eq!(run_file_dataset(&rf, "support.jsonl"), "support.jsonl");
+        assert_eq!(run_file_dataset(&rf, "support-prod"), "support-prod");
+        assert_eq!(run_file_dataset(&rf, "hf://org/data"), "hf://org/data");
+        assert_eq!(run_file_dataset(&rf, "/abs/d.jsonl"), "/abs/d.jsonl");
+    }
+
+    #[test]
+    fn push_hint_keeps_the_auth_override_without_the_key() {
+        let mut global = crate::cli::Global {
+            base_url: Some("http://h:1".into()),
+            api_key: Some(String::new()),
+            ..Default::default()
+        };
+        assert_eq!(
+            grad_command(&global, &["datasets"]),
+            "grad --base-url http://h:1 --api-key '' datasets"
+        );
+        global.api_key = Some("secret".into());
+        let cmd = grad_command(&global, &["datasets"]);
+        assert!(!cmd.contains("secret"), "{cmd}");
+        assert!(cmd.contains("--api-key \"$GRADIATED_API_KEY\""), "{cmd}");
     }
 
     #[test]
