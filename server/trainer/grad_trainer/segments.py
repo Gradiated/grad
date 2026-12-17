@@ -4,7 +4,7 @@ A row is a record (``kind = "record"``) or a score update (``kind = "update"``).
 carry what filters and the merge read (``id``, ``id_hash``, ``seq``, ``ts``, ``session_id``,
 ``source``, ``tags``, ``scores``, ``metadata``, ``score_filter``, ``expected_output``) and
 ``payload`` holds the rest of the record as JSON, so a record round-trips exactly.
-``server/api/src/segments/format.ts`` writes the same columns.
+``server/store/src/segments.rs`` writes the same columns.
 
 ``SegmentWriter`` buffers rows, sorts a segment over ``SORT_ABOVE_ROWS`` rows by
 ``(id_hash, seq)`` (so every bucket is a row range) and writes it with zstd, statistics and the

@@ -1,7 +1,7 @@
 """Row -> record transforms for the built-in benchmarks (``datasets.from_benchmark``).
 
 The server owns the curated list (repo, config, split, pinned revision and the rubric that
-scores it: server/api/src/benchmarks.ts) and sends an ``hf`` import source with
+scores it: server/store/src/benchmarks.json) and sends an ``hf`` import source with
 ``benchmark: <name>``. Each transform turns one Hugging Face row into a chat record whose
 ``expected_output`` is the answer the benchmark's validator compares against.
 """

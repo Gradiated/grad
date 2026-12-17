@@ -1,5 +1,20 @@
 {{- include "grad.validate" . -}}
 {{- $ca := include "grad.postgresCa" . -}}
+{{- $hpa := .Values.api.autoscaling -}}
+{{- $multi := or (gt (int .Values.api.replicaCount) 1) (and $hpa.enabled (gt (int $hpa.maxReplicas) 1)) -}}
+{{- $env := .Values.api.env | default dict -}}
+{{- $requiresRedis := or $multi (has (toString (get $env "REDIS_REQUIRED_AT_STARTUP")) (list "true" "1")) -}}
+{{- /* An externally managed main Secret must provide redis-url when no other source is set. */ -}}
+{{- $redisURL := .Values.redis.url | default .Values.secrets.redisUrl -}}
+{{- if hasKey $env "REDIS_URL" -}}
+{{- $redisURL = toString $env.REDIS_URL -}}
+{{- if not (trim $redisURL) -}}
+{{- fail "api.env.REDIS_URL cannot be blank. Remove it to use the chart's Redis settings." -}}
+{{- end -}}
+{{- end -}}
+{{- if and $requiresRedis .Values.secrets.create (not (trim $redisURL)) (not (trim .Values.redis.existingSecret)) -}}
+{{- fail "Multiple API replicas or REDIS_REQUIRED_AT_STARTUP require shared Redis/Valkey. Set redis.url, redis.existingSecret or secrets.redisUrl." -}}
+{{- end -}}
 {{- /* Runs scale from zero only when KEDA scales a pool that takes train jobs. */ -}}
 {{- $autoscaling := false -}}
 {{- range $name, $w := omit .Values.workers "auth" -}}
@@ -91,18 +106,22 @@ spec:
             {{- end }}
           env:
             - {name: HOST, value: "0.0.0.0"}
+            {{- with .Values.api.publicUrl }}
+            - {name: GRAD_PUBLIC_URL, value: {{ . | quote }}}
+            {{- end }}
             - {name: PORT, value: {{ .Values.api.service.port | quote }}}
             {{- if gt (int .Values.api.internalPort) 0 }}
             - {name: INTERNAL_PORT, value: {{ .Values.api.internalPort | quote }}}
             {{- end }}
             # SIGTERM: readiness fails and the server keeps serving while the
-            # endpoint is removed, then closes (server/api/src/shutdown.ts).
+            # endpoint is removed, then closes.
             - {name: SHUTDOWN_DRAIN_SECONDS, value: {{ .Values.api.shutdownDrainSeconds | quote }}}
             - {name: AUTH_MODE, value: {{ .Values.api.authMode | quote }}}
             - {name: BILLING_MODE, value: {{ .Values.api.billingMode | quote }}}
             - {name: DEFAULT_WORKSPACE_ID, value: {{ .Values.api.defaultWorkspaceId | quote }}}
             {{- with .Values.api.queue }}
             - {name: GRAD_MAX_RUNNING_PER_WORKSPACE_TRAIN, value: {{ .maxRunningPerWorkspace.train | quote }}}
+            - {name: GRAD_MAX_RUNNING_PER_WORKSPACE_TRAINER, value: {{ .maxRunningPerWorkspace.trainer | quote }}}
             - {name: GRAD_MAX_RUNNING_PER_WORKSPACE_IMPORT, value: {{ .maxRunningPerWorkspace.import | quote }}}
             - {name: GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL, value: {{ .maxRunningPerWorkspace.eval | quote }}}
             - {name: GRAD_MAX_QUEUED_PER_WORKSPACE, value: {{ .maxQueuedPerWorkspace | quote }}}
@@ -122,6 +141,7 @@ spec:
             - {name: GRAD_INFERENCE_BASE_URL, value: {{ . | quote }}}
             {{- end }}
             - {name: GRAD_WORKER_AUTOSCALING, value: {{ $autoscaling | quote }}}
+            - {name: GRAD_STORAGE_DIR, value: /tmp/grad-storage}
             - {name: METRICS_ENABLED, value: {{ .Values.metrics.enabled | quote }}}
             {{- if .Values.metrics.enabled }}
             - {name: METRICS_PORT, value: {{ .Values.metrics.port | quote }}}
@@ -150,6 +170,10 @@ spec:
             {{- end }}
             {{- include "grad.secretEnv" (list . "GRAD_CLOUD_AUTH_DATABASE_URL" "cloud-auth-database-url" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 12 }}
+            {{- if and $multi (not (hasKey $env "REDIS_REQUIRED_AT_STARTUP")) }}
+            - {name: REDIS_REQUIRED_AT_STARTUP, value: "true"}
+            {{- end }}
+            {{- if not (hasKey $env "REDIS_URL") }}
             {{- if .Values.redis.existingSecret }}
             - name: REDIS_URL
               valueFrom:
@@ -159,10 +183,11 @@ spec:
             {{- else if .Values.redis.url }}
             - {name: REDIS_URL, value: {{ .Values.redis.url | quote }}}
             {{- else }}
-            {{- include "grad.secretEnv" (list . "REDIS_URL" "redis-url" true) | nindent 12 }}
+            {{- include "grad.secretEnv" (list . "REDIS_URL" "redis-url" (not $requiresRedis)) | nindent 12 }}
+            {{- end }}
             {{- end }}
             {{- if $ca }}
-            # verify-full against database.caBundle (server/api/src/store/postgres/tls.ts).
+            # verify-full against database.caBundle (server/store/src/connection.rs).
             - {name: PGSSLROOTCERT, value: /etc/grad/postgres-ca/ca.pem}
             {{- end }}
             {{- include "grad.secretEnv" (list . "ADMIN_API_KEY_HASH" "admin-api-key-hash" true) | nindent 12 }}
@@ -191,7 +216,6 @@ spec:
               path: /health/live
               port: http
             periodSeconds: 2
-            {{- $requiresRedis := has (toString (get (.Values.api.env | default dict) "REDIS_REQUIRED_AT_STARTUP")) (list "true" "1") }}
             failureThreshold: {{ .Values.api.startupFailureThreshold | default (ternary 100 60 $requiresRedis) }}
           livenessProbe:
             httpGet:

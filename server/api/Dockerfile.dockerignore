@@ -6,9 +6,9 @@
 **/.grad-data
 **/node_modules
 **/dist
-# @gradiated/auth's committed build, which the image ships as is.
-!auth/typescript/dist
 **/target
 **/.venv*
 **/__pycache__
 .agents
+**/.agents
+**/.grad

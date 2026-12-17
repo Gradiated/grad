@@ -236,7 +236,7 @@ def iter_pairs(records: Iterable[dict[str, Any]], dropped: list[int]) -> Iterato
 def prompt_key(rec: dict[str, Any]) -> str:
     """A router record's prompt group: its ``group_id``, else a hash of its prompt messages.
 
-    ``routerGroupKey`` in server/api/src/planner.ts computes the same key.
+    The Rust planner in core/src/records.rs computes the same key.
     """
     if rec.get("group_id") is not None:
         return str(rec["group_id"])
@@ -258,7 +258,7 @@ def prepare_router_records(records: Sequence[dict[str, Any]], strategy: str) -> 
     on one side of the split. When a prompt group has no ``session_id`` or distinct per-row
     ``session_id``s (e.g. per-response ids), its ``session_id`` falls back to ``group_id``.
 
-    Matches ``splitForRecipe("router", ...)`` in ``server/api/src/planner.ts``.
+    Matches the Rust planner in ``core/src/records.rs``.
     """
     grouped = with_prompt_groups(records)
     if strategy != "by_session":

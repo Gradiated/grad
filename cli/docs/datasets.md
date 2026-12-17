@@ -1,5 +1,15 @@
 # Inspect training data
 
+Check a local JSONL file offline before importing or training. Inspection and validation summarize the file. Preview prints example content.
+
+```sh
+grad datasets inspect ./examples.jsonl
+grad datasets validate ./examples.jsonl --recipe sft
+grad datasets preview ./examples.jsonl --limit 2
+```
+
+## Registered datasets
+
 ```sh
 grad datasets list --search support --limit 20 --json
 grad datasets get support-prod --json

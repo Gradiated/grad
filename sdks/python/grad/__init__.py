@@ -10,7 +10,7 @@
     run.download("./sql-helper")  # PEFT LoRA for vLLM / SGLang
 """
 
-from . import validators
+from . import local, validators
 from ._config import DEFAULT_BASE_URL, ResolvedConfig, default_config_path
 from ._errors import (
     APIConnectionError,
@@ -424,6 +424,7 @@ __all__ = [
     "pooling",
     "sources",
     "splits",
+    "local",
     "validators",
     "DockerProvider",
     "DockerSandbox",

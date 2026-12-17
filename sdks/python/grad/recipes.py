@@ -46,6 +46,7 @@ WAVE2_RECIPE_KINDS: tuple[str, ...] = ()
 RECIPE_FIELDS: frozenset[str] = SCHEMA_FIELDS["RecipeSpec"]
 
 Thinking = Literal["auto", "on", "off"] | bool
+ReasoningEffort = Literal["low", "medium", "xhigh"]
 
 
 def _dict_of(value: Any, what: str) -> dict[str, Any]:
@@ -64,6 +65,13 @@ def _thinking(value: Any) -> Any:
     if value is None or value in ("auto", "on", "off"):
         return value
     raise ValueError(f'thinking must be "auto", "on", "off" or a bool, got {value!r}.')
+
+
+def _reasoning_effort(value: Any) -> Any:
+    """The wire value: ``"low"``, ``"medium"`` or ``"xhigh"``."""
+    if value is None or value in ("low", "medium", "xhigh"):
+        return value
+    raise ValueError(f'reasoning_effort must be "low", "medium" or "xhigh", got {value!r}.')
 
 
 def _unsupported(recipe: str, setting: str, reason: str, alternative: str | None = None) -> NotAvailableInV0Error:
@@ -146,6 +154,7 @@ class Recipe:
     train_on: Literal["last", "all_assistant"] | None = None
     thinking: Thinking | None = None
     preserve_thinking: bool | None = None
+    reasoning_effort: ReasoningEffort | None = None
     reduction: Literal["per_example", "per_token"] | None = None
     select: Literal["best", "last"] | None = None
     checkpoint_ttl_days: int | None = None
@@ -161,6 +170,7 @@ class Recipe:
         ):
             raise ValueError(f'{name}: eval_every must be "auto" or a positive number of steps, got {self.eval_every!r}.')
         self.thinking = _thinking(self.thinking)
+        self.reasoning_effort = _reasoning_effort(self.reasoning_effort)
         if self.optimizer is not None:
             opt = self.optimizer
             if isinstance(opt, Mapping):
@@ -210,6 +220,7 @@ class Recipe:
             "train_on",
             "thinking",
             "preserve_thinking",
+            "reasoning_effort",
             "reduction",
             "select",
             "checkpoint_ttl_days",

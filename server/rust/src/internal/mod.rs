@@ -1,0 +1,261 @@
+//! Private listener for orchestrators and Cloud services. These routes must not
+//! share the public listener, even in a local server with user auth disabled.
+mod cloud;
+mod kubernetes;
+mod leases;
+
+use crate::{
+    auth::Worker,
+    error::{Problem, Result},
+    AppState, ServerError,
+};
+use axum::{
+    extract::DefaultBodyLimit,
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    middleware,
+    routing::get,
+    Json, Router,
+};
+use grad_store::internal::Grant;
+use gradiated_auth::{parse_bearer, Bearer, TokenKind};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use subtle::ConstantTimeEq;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Orchestrator {
+    label: String,
+    sha256: String,
+    kinds: Vec<String>,
+}
+
+fn invalid_config() -> ServerError {
+    ServerError::Configuration("Invalid worker authentication settings. Check GRAD_WORKER_AUTH, GRAD_WORKER_K8S_SERVICE_ACCOUNTS and GRAD_ORCHESTRATOR_KEYS_JSON.")
+}
+
+fn valid_kinds(kinds: &[String]) -> bool {
+    !kinds.is_empty()
+        && kinds.iter().all(|k| {
+            matches!(
+                k.as_str(),
+                "train" | "trainer" | "dataset" | "eval" | "import"
+            )
+        })
+}
+
+pub(crate) struct WorkerAuth {
+    modes: Vec<Mode>,
+    orchestrators: Vec<Orchestrator>,
+}
+
+enum Mode {
+    Static,
+    Lease,
+    Kubernetes(Box<kubernetes::Reviewer>),
+}
+
+pub(super) fn token(headers: &HeaderMap) -> Result<&str> {
+    let values: Vec<_> = headers
+        .get_all(AUTHORIZATION)
+        .iter()
+        .map(|h| h.as_bytes())
+        .collect();
+    if let Bearer::Token(t) = parse_bearer(&values, &[], &[]) {
+        if matches!(t.kind, TokenKind::Unknown | TokenKind::ApiKey) {
+            return Ok(t.secret);
+        }
+    }
+    Err(unauthorized())
+}
+
+fn unauthorized() -> Problem {
+    Problem::new(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Authentication required",
+        "Provide an authorized bearer credential for this endpoint.",
+    )
+}
+
+impl WorkerAuth {
+    pub(crate) fn from_env() -> std::result::Result<Self, ServerError> {
+        let raw = std::env::var("GRAD_WORKER_AUTH").unwrap_or_else(|_| "static".into());
+        let mut unique = BTreeSet::new();
+        let mut modes = Vec::new();
+        for mode in raw.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+            if !unique.insert(mode) {
+                return Err(invalid_config());
+            }
+            modes.push(match mode {
+                "static" => Mode::Static,
+                "lease" => Mode::Lease,
+                "kubernetes" => Mode::Kubernetes(Box::new(kubernetes::Reviewer::new(
+                    &std::env::var("GRAD_WORKER_K8S_SERVICE_ACCOUNTS")
+                        .map_err(|_| invalid_config())?,
+                )?)),
+                _ => return Err(invalid_config()),
+            });
+        }
+        if modes.is_empty() {
+            return Err(invalid_config());
+        }
+        let mut orchestrators: Vec<Orchestrator> = serde_json::from_str(
+            &std::env::var("GRAD_ORCHESTRATOR_KEYS_JSON").unwrap_or_else(|_| "[]".into()),
+        )
+        .map_err(|_| invalid_config())?;
+        let label = regex::Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").unwrap();
+        let mut labels = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        for o in &orchestrators {
+            if !label.is_match(&o.label)
+                || !valid_kinds(&o.kinds)
+                || o.sha256.len() != 64
+                || !o
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                || !labels.insert(&o.label)
+                || !digests.insert(&o.sha256)
+            {
+                return Err(invalid_config());
+            }
+        }
+        if !unique.contains("lease") {
+            orchestrators.clear();
+        }
+        Ok(Self {
+            modes,
+            orchestrators,
+        })
+    }
+
+    pub(crate) async fn authenticate(
+        &self,
+        state: &AppState,
+        headers: &HeaderMap,
+    ) -> Result<Worker> {
+        let token = token(headers)?;
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let mut failure = None;
+        for mode in &self.modes {
+            let result = match mode {
+                Mode::Static => Ok(state
+                    .workers
+                    .iter()
+                    .find(|k| bool::from(k.hash.ct_eq(&digest)))
+                    .map(|k| Worker {
+                        grant_fingerprint: None,
+                        key: hex::encode(digest),
+                        kinds: k.kinds.clone(),
+                        host: None,
+                        gpu_memory_gb: None,
+                    })),
+                Mode::Lease if token.starts_with("gradwt_") => state
+                    .store
+                    .worker_grant(&hex::encode(digest))
+                    .await
+                    .map(|g| g.map(|grant| Worker::leased(grant, digest)))
+                    .map_err(|_| Problem::unavailable()),
+                Mode::Lease => continue,
+                Mode::Kubernetes(reviewer) => reviewer.authenticate(token, digest).await,
+            };
+            match result {
+                Ok(Some(worker)) => return Ok(worker),
+                Ok(None) => {}
+                Err(e) => failure = Some(e),
+            }
+        }
+        Err(failure.unwrap_or_else(unauthorized))
+    }
+}
+
+impl Worker {
+    fn leased(g: Grant, digest: [u8; 32]) -> Self {
+        Self {
+            grant_fingerprint: Some(hex::encode(Sha256::digest(hex::encode(digest)))),
+            key: grad_store::internal::worker_key(&g.issuer, &g.host, &g.lease),
+            kinds: g.kinds,
+            host: Some(g.host),
+            gpu_memory_gb: g.gpu_memory_gb,
+        }
+    }
+
+    pub(crate) fn check_claim(&self, claim: &mut Value) -> Result<()> {
+        if let Some(host) = &self.host {
+            let id = claim["worker_id"].as_str().unwrap_or_default();
+            if id != host
+                && !id
+                    .strip_prefix(host)
+                    .and_then(|s| s.strip_prefix('-'))
+                    .is_some_and(|s| {
+                        (1..=32).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_alphanumeric())
+                    })
+            {
+                return Err(Problem::new(
+                    StatusCode::FORBIDDEN,
+                    "worker_host_mismatch",
+                    "Forbidden",
+                    "The worker id does not match the host bound to this token.",
+                ));
+            }
+        }
+        if let Some(bound) = self.gpu_memory_gb {
+            if !claim["gpu"].is_null() && !claim["gpu"].is_object() {
+                return Err(Problem::invalid("Expected a GPU report."));
+            }
+            let reported = &claim["gpu"]["memory_gb"];
+            if reported.is_null() {
+                claim["gpu"]["memory_gb"] = json!(bound);
+            } else if reported.as_f64().is_none_or(|v| v <= 0. || v > bound) {
+                return Err(Problem::new(
+                    StatusCode::FORBIDDEN,
+                    "gpu_memory_exceeds_token",
+                    "Forbidden",
+                    "Reported GPU memory is outside this token's allowance.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn listener(
+    state: &AppState,
+) -> std::result::Result<Option<(u16, Router)>, ServerError> {
+    let Ok(port) = std::env::var("INTERNAL_PORT") else {
+        return Ok(None);
+    };
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or(ServerError::Configuration(
+            "INTERNAL_PORT must be between 1 and 65535",
+        ))?;
+    let lease = !state.worker_auth.orchestrators.is_empty();
+    if !lease && state.cloud.is_none() {
+        return Err(ServerError::Configuration(
+            "INTERNAL_PORT requires lease issuance or Cloud service authentication.",
+        ));
+    }
+    let mut router = Router::new().route(
+        "/health/live",
+        get(|| async { Json(json!({"status":"ok"})) }),
+    );
+    if lease {
+        router = router.merge(leases::routes(state));
+    }
+    if state.cloud.is_some() {
+        router = router.merge(cloud::routes());
+    }
+    Ok(Some((
+        port,
+        router
+            .layer(DefaultBodyLimit::max(16 * 1024))
+            .layer(middleware::from_fn(crate::error::envelope))
+            .with_state(state.clone()),
+    )))
+}

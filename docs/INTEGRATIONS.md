@@ -99,7 +99,7 @@ Arize Phoenix is no longer supported. Creating a `phoenix` integration is a `422
 
 ## Where credentials live
 
-- **Self-hosted:** in grad's PostgreSQL, sealed with `GRAD_SECRETS_KEY` or AWS KMS ([SELF_HOSTING.md](SELF_HOSTING.md), [CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). Without either, the integration endpoints answer `501`.
+- **Self-hosted:** in grad's PostgreSQL, sealed with `GRAD_SECRETS_KEY` or AWS KMS ([SELF_HOSTING.md](SELF_HOSTING.md), [CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). If the keys are missing or invalid, operations that store or read credentials return `503 secrets_unavailable`.
 - **Gradiated Cloud:** in the main Gradiated API, next to the workspace; grad keeps none ([CLOUD_MODE.md](CLOUD_MODE.md#integrations)).
 
 The API is the same in both modes.

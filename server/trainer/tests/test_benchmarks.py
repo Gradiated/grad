@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -158,13 +159,10 @@ class TransformTests(unittest.TestCase):
                 benchmarks.to_record("ifeval", bad_row, 0)
 
     def test_transforms_match_server_benchmarks_list(self) -> None:
-        import re
         from pathlib import Path
 
-        ts_path = Path(__file__).resolve().parents[2] / "api" / "src" / "benchmarks.ts"
-        src = ts_path.read_text(encoding="utf-8")
-        block = src.split("export const BENCHMARKS = {", 1)[1].split("} as const", 1)[0]
-        server_names = set(re.findall(r"^  ([a-z0-9_]+): \{$", block, flags=re.MULTILINE))
+        catalog = Path(__file__).resolve().parents[2] / "store" / "src" / "benchmarks.json"
+        server_names = set(json.loads(catalog.read_text(encoding="utf-8")))
         self.assertEqual(set(benchmarks.TRANSFORMS), server_names)
         self.assertEqual(len(server_names), 13)
 

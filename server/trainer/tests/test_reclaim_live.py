@@ -61,7 +61,7 @@ class ReclaimLiveTest(unittest.TestCase):
             env={
                 **os.environ,
                 "PYTHONPATH": ".",
-                "GRAD_SERVER_URL": self.server.info["worker_url"],
+                **self.server.worker_env,
                 "GRAD_TRAINER_BACKEND": "reference",
                 "GRAD_LEASE_SECONDS": "30",
                 "GRAD_POLL_INTERVAL_S": "0.2",

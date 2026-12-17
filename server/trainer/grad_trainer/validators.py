@@ -1,6 +1,6 @@
 """Deterministic reward validators for managed verifiable RL (GRPO).
 
-Semantics match ``server/api/src/services/evals/scoring.ts`` and ``answers.ts`` so
+Semantics match ``server/rust/src/evals/scoring.rs`` so
 training rewards and server-side evaluation scores agree.
 """
 

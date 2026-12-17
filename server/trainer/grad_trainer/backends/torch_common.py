@@ -17,7 +17,8 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from safetensors.torch import load_file, save_file
 
-from ..config import TrainSpec
+from ..config import OptimizerSpec, TrainSpec
+from ..devices import active_accelerator
 from ..errors import RecipeConfigError
 from ..models import ResolvedModel
 
@@ -55,10 +56,13 @@ def setup_torch(seed: int) -> None:
 
 
 def pick_device() -> torch.device:
-    forced = os.environ.get("GRAD_TRAINER_DEVICE")
-    if forced:
-        return torch.device(forced)
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    from ..devices import select
+
+    return torch.device(select(os.environ.get("GRAD_TRAINER_DEVICE") or "auto").target)
+
+
+def nvidia(device: torch.device) -> bool:
+    return device.type == "cuda" and not torch.version.hip
 
 
 def pick_dtype(device: torch.device) -> torch.dtype:
@@ -90,7 +94,10 @@ def load_tokenizer(resolved: ResolvedModel) -> Any:
     return tok
 
 
-def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: bool = False) -> Any:
+def load_causal_lm(
+    resolved: ResolvedModel, device: torch.device, *, packed: bool = False, safetensors_only: bool = False,
+    quantization_config: Any | None = None,
+) -> Any:
     """Load a causal LM. ``packed`` models take varlen packed batches on CUDA (see collate_packed)
     when every layer is softmax attention (``packable``); the rest train on padded rows.
 
@@ -106,14 +113,20 @@ def load_causal_lm(resolved: ResolvedModel, device: torch.device, *, packed: boo
     arch = next(iter(getattr(config, "architectures", None) or []), "")
     cls = getattr(transformers, arch, None) if arch.endswith("ForConditionalGeneration") else None
     impl = VARLEN_ATTENTION if packed and packable(config) and use_varlen(device) else "sdpa"
+    placement = {} if quantization_config is None else {
+        "quantization_config": quantization_config,
+        "device_map": {"": device},
+    }
     model = (cls or AutoModelForCausalLM).from_pretrained(
         str(resolved.path),
         dtype=pick_dtype(device),
         attn_implementation={"text_config": impl} if cls is not None else impl,
+        use_safetensors=True if safetensors_only else None,
         trust_remote_code=False,
+        **placement,
     )
     model.config.use_cache = False
-    return model.to(device)
+    return model.to(device) if quantization_config is None else model
 
 
 def load_text_prefix(resolved: ResolvedModel, device: torch.device, layers: int) -> Any:
@@ -180,14 +193,19 @@ def parameter_count(model: torch.nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
-def default_micro_batch_tokens(model: torch.nn.Module) -> int:
-    """Tokens per forward/backward chunk at the defaults, by base model size (measured on 80 GB)."""
-    billions = parameter_count(model) / 1e9
+def default_micro_batch_tokens_for_params(param_count: int) -> int:
+    """Tokens per forward/backward chunk at the defaults, by base parameter count (measured on 80 GB)."""
+    billions = param_count / 1e9
     if billions <= 16:
         return 16384
     if billions <= 24:
         return 8192
     return 4096
+
+
+def default_micro_batch_tokens(model: torch.nn.Module) -> int:
+    """Tokens per forward/backward chunk at the defaults, by base model size (measured on 80 GB)."""
+    return default_micro_batch_tokens_for_params(parameter_count(model))
 
 
 # -- varlen attention -----------------------------------------------------------------------
@@ -198,7 +216,7 @@ VARLEN_ATTENTION = "grad_varlen"
 def use_varlen(device: torch.device) -> bool:
     """Packed batches use varlen flash attention on CUDA; CPU (and ``GRAD_TRAINER_VARLEN=0``)
     trains padded rows."""
-    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or device.type != "cuda":
+    if os.environ.get("GRAD_TRAINER_VARLEN", "").strip() == "0" or not nvidia(device):
         return False
     try:
         from torch.nn.attention.varlen import varlen_attn  # noqa: F401
@@ -234,7 +252,7 @@ def varlen_attention(
             module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, sliding_window=sliding_window, **kwargs
         )
     q, k, v = (t[0].transpose(0, 1) for t in (query, key, value))  # [T, H, D]
-    if q.is_cuda and q.shape[-1] <= 256:
+    if q.is_cuda and not torch.version.hip and q.shape[-1] <= 256:
         from torch.nn.attention.varlen import varlen_attn
 
         cu = cu_seq_lens_q.to(device=q.device, dtype=torch.int32)
@@ -330,11 +348,22 @@ def multimodal_projector_modules(model: Any, decoder: str | None = None) -> list
     return sorted(out)
 
 
+def targets_have_projector_submodules(targets: Iterable[str]) -> bool:
+    """Heuristic check for multimodal projector/merger target names without loading model weights."""
+    return any(
+        part in MULTIMODAL_PROJECTOR_SUBMODULES
+        for t in targets
+        for part in str(t).split(".")
+    )
+
+
 def adapter_has_projector_targets(model: Any, targets: Iterable[str]) -> bool:
     """Whether ``targets`` includes any multimodal projector/merger module of ``model``."""
     target_set = {str(t) for t in targets}
     if not target_set:
         return False
+    if model is None:
+        return targets_have_projector_submodules(target_set)
     return bool(target_set & set(multimodal_projector_modules(model)))
 
 
@@ -407,16 +436,14 @@ def language_model_prefix(model: Any) -> str:
     return next(name for name, module in model.named_modules() if module is decoder)
 
 
-def load_lora(
-    model: Any, adapter_dir: Path, adapter: dict[str, Any], resolved: ResolvedModel, gradient_checkpointing: bool = False
-) -> tuple[Any, dict[str, Any]]:
-    """Continued training: load a saved PEFT LoRA adapter onto its base model, trainable.
+def validate_lora_adapter_dir(
+    adapter_dir: Path, adapter: dict[str, Any], resolved: ResolvedModel, *, model: Any = None
+) -> dict[str, Any]:
+    """Validate an adapter directory's ``adapter_config.json`` against ``adapter`` and ``resolved``.
 
-    Returns the model and the adapter's LoRA settings (rank, alpha, target modules and
-    train_multimodal_projector).
+    Works with ``model=None`` so ``sample_only`` vLLM sessions can validate a starting adapter
+    before deciding whether PyTorch weights need to be loaded.
     """
-    from peft import PeftModel
-
     try:
         config = json.loads((adapter_dir / "adapter_config.json").read_text())
     except (OSError, json.JSONDecodeError) as exc:
@@ -440,22 +467,36 @@ def load_lora(
             f"The starting adapter has train_multimodal_projector={has_projector}, "
             f"not {bool(adapter['train_multimodal_projector'])}."
         )
-    if gradient_checkpointing:
-        _enable_gradient_checkpointing(model)
-    peft_model = PeftModel.from_pretrained(model, str(adapter_dir), is_trainable=True)
-    if gradient_checkpointing:
-        peft_model.train()
-    return peft_model, {
+    return {
         **expected,
         "target_modules": saved_targets,
         "train_multimodal_projector": has_projector,
     }
 
 
+def load_lora(
+    model: Any, adapter_dir: Path, adapter: dict[str, Any], resolved: ResolvedModel, gradient_checkpointing: bool = False
+) -> tuple[Any, dict[str, Any]]:
+    """Continued training: load a saved PEFT LoRA adapter onto its base model, trainable.
+
+    Returns the model and the adapter's LoRA settings (rank, alpha, target modules and
+    train_multimodal_projector).
+    """
+    from peft import PeftModel
+
+    resolved_lora = validate_lora_adapter_dir(adapter_dir, adapter, resolved, model=model)
+    if gradient_checkpointing:
+        _enable_gradient_checkpointing(model)
+    peft_model = PeftModel.from_pretrained(model, str(adapter_dir), is_trainable=True)
+    if gradient_checkpointing:
+        peft_model.train()
+    return peft_model, resolved_lora
+
+
 def use_gradient_checkpointing(spec: TrainSpec, device: torch.device) -> bool:
     value = spec.raw.get("gradient_checkpointing", "auto")
     if value == "auto":
-        return device.type == "cuda"
+        return nvidia(device)
     return bool(value)
 
 
@@ -483,9 +524,12 @@ def load_named(params: dict[str, torch.nn.Parameter], directory: Path) -> None:
 
 
 def make_optimizer(params: Iterable[torch.nn.Parameter], spec: TrainSpec) -> torch.optim.Optimizer:
-    opt = spec.optimizer
+    return adamw(params, spec.lr, spec.optimizer)
+
+
+def adamw(params: Iterable[torch.nn.Parameter], lr: float, opt: OptimizerSpec) -> torch.optim.Optimizer:
     return torch.optim.AdamW(
-        list(params), lr=spec.lr, betas=opt.betas, weight_decay=opt.weight_decay, eps=opt.eps
+        list(params), lr=lr, betas=opt.betas, weight_decay=opt.weight_decay, eps=opt.eps
     )
 
 
@@ -504,18 +548,40 @@ def optimizer_step(
     return float(norm)
 
 
+def _rng_backend() -> tuple[str, Any] | None:
+    active = active_accelerator(torch)
+    if active is not None and active[0] == "cuda" and torch.version.hip:
+        return "rocm", active[1]
+    return active
+
+
 def rng_state() -> dict[str, Any]:
     state: dict[str, Any] = {"torch": torch.get_rng_state(), "python": random.getstate()}
-    if torch.cuda.is_available():
-        state["cuda"] = torch.cuda.get_rng_state_all()
+    if active := _rng_backend():
+        # A run owns one device. Save its stream independently of its host ordinal.
+        backend, runtime = active
+        state["accelerator"] = {"backend": backend, "rng": runtime.get_rng_state()}
     return state
 
 
 def set_rng_state(state: dict[str, Any]) -> None:
     torch.set_rng_state(state["torch"])
     random.setstate(state["python"])
-    if "cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+    if active := _rng_backend():
+        backend, runtime = active
+        # Accelerator RNG formats are backend-specific. When migrating, keep
+        # the new device's seeded generator instead of loading incompatible bytes.
+        if saved := state.get("accelerator"):
+            if saved["backend"] == backend:
+                runtime.set_rng_state(saved["rng"])
+        elif backend == "mps" and "mps" in state:
+            runtime.set_rng_state(state["mps"])
+        else:
+            # Older checkpoints saved every visible ordinal, including HIP as cuda.
+            streams = state.get("cuda" if backend == "rocm" else backend)
+            if streams:
+                index = runtime.current_device()
+                runtime.set_rng_state(streams[index] if index < len(streams) else streams[0])
 
 
 def to_cpu(value: Any) -> Any:
@@ -600,6 +666,9 @@ def export_merged(
     merged = model.merge_and_unload()
     declared = getattr(merged.config, "dtype", None) or getattr(merged.config, "torch_dtype", None)
     if declared in (torch.bfloat16, torch.float16, "bfloat16", "float16"):
+        # Export on the host when Metal cannot represent the checkpoint dtype.
+        if merged.device.type == "mps" and declared in (torch.bfloat16, "bfloat16"):
+            merged = merged.cpu()
         merged = merged.to(getattr(torch, str(declared).replace("torch.", "")))
     merged.config.use_cache = True
     merged.save_pretrained(str(directory), safe_serialization=True, max_shard_size="5GB")
