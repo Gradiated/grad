@@ -48,6 +48,15 @@ types and the rollback window has closed. Retire those grants through
 reviewed database maintenance. Restore them before reverting to a client
 that still reads the views.
 
+Before deploying a release without the legacy user verifier, confirm every
+product API replica issues scoped training tokens to the console and CLI.
+Allow 11 minutes after the last bare user JWT for expiry and clock skew.
+First set `GRAD_CLOUD_LEGACY_USER_JWTS=false` on the compatible Grad image
+and verify console access and CLI refresh. If either fails, restore the
+previous setting on that image and stop the upgrade. After upgrading, restoring
+legacy acceptance requires rolling back the image as well as the setting.
+Keep scoped issuance enabled on any product API rollback.
+
 Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
