@@ -235,6 +235,13 @@ fn sft_distinguishes_empty_answers_from_missing_loss() {
     assert!(p["warnings"]
         .to_string()
         .contains("empty assistant answers"));
+    let multi = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":"A"},{"role":"user","content":"Q2"},
+        {"role":"assistant","content":""}]});
+    let p = plan(&req, &[multi], 1).unwrap();
+    assert!(p["warnings"]
+        .to_string()
+        .contains("empty assistant answers"));
     let long = "x ".repeat(3000);
     for row in [
         json!({"prompt":long}),
@@ -265,13 +272,51 @@ fn sft_estimates_lost_media_separately_from_trailing_text() {
     req["split"] = json!({"eval_fraction":0.0});
     let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
     let long = json!({"type":"text","text":"x ".repeat(3000)});
-    for (parts, steps) in [(json!([long, image]), 1), (json!([image, long]), 2)] {
+    let literal = json!({"type":"text","text":"<|audio|><|image_pad|>"});
+    for (parts, steps) in [
+        (json!([long, image]), 1),
+        (json!([image, long, literal]), 2),
+        (json!([long, literal]), 2),
+    ] {
         let row = json!({"messages":[{"role":"user","content":"Q"},
             {"role":"assistant","content":"A"},{"role":"user","content":parts},
             {"role":"assistant","content":"B"}]});
         let p = catalog.plan(&req, &[record(), row], 1).unwrap();
         assert_eq!(p["estimated_steps"], steps);
     }
+}
+
+#[test]
+fn sft_keeps_reasoning_and_truncation_warnings_consistent() {
+    let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3","batch_size":1}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let uncertain = json!({"messages":[{"role":"user","content":"x ".repeat(3000)},
+        {"role":"assistant","content":"A","reasoning_content":"Thinking."}]});
+    let p = plan(&req, &[record(), uncertain], 1).unwrap();
+    assert_eq!(p["estimated_steps"], 1);
+    let warnings = p["warnings"].to_string();
+    assert!(warnings.contains("estimated to exceed 2048 tokens"));
+    assert!(!warnings.contains("0% of assistant turns"));
+}
+
+#[test]
+fn qwen_special_tokens_count_in_all_prompt_segments() {
+    let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3","batch_size":1}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let tags = "<|fim_pad|>".repeat(300);
+    let row = json!({"messages":[
+        {"role":"system","content":tags},
+        {"role":"user","content":"Q"},
+        {"role":"assistant","content":tags,"reasoning_content":tags},
+        {"role":"user","content":"Q2"},
+        {"role":"assistant","content":"A"}
+    ]});
+    let rows = [record(), row];
+    let p = plan(&req, &rows, 1).unwrap();
+    assert_eq!(p["estimated_steps"], 2);
+    assert!(p["estimated_tokens"].as_u64().unwrap() < 1100);
+    let legacy = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert!(legacy["estimated_tokens"].as_u64().unwrap() > 2048);
 }
 
 #[test]

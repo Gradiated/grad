@@ -526,7 +526,7 @@ pub fn measure(
                         _ if recipe.sft_v3 && !tokens.has_loss => {
                             Some("record has no trained assistant tokens")
                         }
-                        _ if recipe.sft_v3 && !tokens.reasoning && !has_target(&chat) => {
+                        _ if recipe.sft_v3 && tokens.empty_answer => {
                             empty_answers += 1;
                             None
                         }
@@ -596,6 +596,9 @@ pub fn measure(
             };
             "All eligible training rows are uncertain, so estimates include them. Training may have no usable examples."
         } else {
+            counts.assistants += uncertain.assistants;
+            counts.reasoning |= uncertain.reasoning;
+            counts.truncated += uncertain.truncated;
             "Step and token estimates exclude those rows."
         };
         warnings.push(format!(

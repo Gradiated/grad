@@ -34,21 +34,26 @@ pub fn text_tokens(text: &str, cpt: f64) -> usize {
 }
 
 pub fn text(m: &Value) -> String {
-    m["content"].as_str().map_or_else(
-        || {
-            array(&m["content"])
-                .iter()
-                .filter_map(|p| {
-                    if p["type"] == "image_url" {
-                        Some(crate::media::IMAGE)
-                    } else {
-                        p["text"].as_str()
-                    }
-                })
-                .collect()
-        },
-        str::to_owned,
-    )
+    text_with_media(m).0
+}
+
+// Track the last actual image while rendering. A literal marker in user text
+// must not make the trainer's text-only path look like a lost media block.
+fn text_with_media(m: &Value) -> (String, Option<usize>) {
+    if let Some(plain) = m["content"].as_str() {
+        return (plain.to_owned(), None);
+    }
+    let mut body = String::new();
+    let mut media_end = None;
+    for part in array(&m["content"]) {
+        if part["type"] == "image_url" {
+            body.push_str(crate::media::IMAGE);
+            media_end = Some(body.len() - "<|vision_end|>".len());
+        } else if let Some(s) = part["text"].as_str() {
+            body.push_str(s);
+        }
+    }
+    (body, media_end)
 }
 
 fn reasoning<'a>(message: &'a Value, content: &'a str) -> (&'a str, &'a str) {
@@ -180,6 +185,7 @@ pub struct Tokens {
     pub trained: usize,
     pub has_loss: bool,
     pub media_cut: bool,
+    pub empty_answer: bool,
     pub(super) train_limit: Option<usize>,
     pub assistants: usize,
     pub reasoning: bool,
@@ -269,17 +275,12 @@ impl<'a> Renderer<'a> {
         n + text_tokens(&text[start..], self.cpt)
     }
 
-    fn emit_piece(&self, tokens: &mut Tokens, text: &str, train: bool) {
+    fn emit_piece(&self, tokens: &mut Tokens, text: &str, train: bool, media_end: Option<usize>) {
         let n = self.piece(text);
-        // The trainer skips the entire example if *any* media tokens are lost.
         // Text after the final media block can still be safely truncated.
-        if let Some(limit) = tokens.train_limit.filter(|&limit| tokens.total + n > limit) {
-            for marker in ["<|image_pad|>", "<|image|>", "<|audio|>"] {
-                if let Some(start) = text.rfind(marker) {
-                    tokens.media_cut |=
-                        tokens.total + self.piece(&text[..start + marker.len()]) > limit;
-                }
-            }
+        if let (Some(limit), Some(end)) = (tokens.train_limit, media_end) {
+            tokens.media_cut |=
+                tokens.total + n > limit && tokens.total + self.piece(&text[..end]) > limit;
         }
         tokens.emit(text, n, train);
     }
@@ -308,7 +309,7 @@ impl<'a> Renderer<'a> {
         let mut last_query = None;
         let mut contents = Vec::with_capacity(messages.len());
         for (i, m) in messages.iter().enumerate() {
-            let s = text(m);
+            let (s, media_end) = text_with_media(m);
             if version >= 38 && !thinking_on && m["role"] == "assistant" && train_turn(i, m) {
                 thinking_on = !reasoning(m, &s).0.trim().is_empty();
             }
@@ -318,7 +319,7 @@ impl<'a> Renderer<'a> {
                     last_query = Some(i);
                 }
             }
-            contents.push(s);
+            contents.push((s, media_end));
         }
         if modern && last_query.is_none() {
             return Err(invalid("Record has no user message"));
@@ -328,22 +329,28 @@ impl<'a> Renderer<'a> {
         let system = messages
             .first()
             .filter(|m| m["role"] == "system")
-            .map(|_| contents[0].as_str());
+            .map(|_| contents[0].0.as_str());
         self.qwen_prefix(&mut tokens, version, system, tools, thinking_on);
         for (i, m) in messages.iter().enumerate() {
             let role = m["role"].as_str().unwrap_or_default();
             if m["train"] == true && role != "assistant" {
                 return Err(invalid("Only assistant turns can be trained"));
             }
-            let content = &contents[i];
+            let (content, media_end) = &contents[i];
             let message = if modern { content.trim() } else { content };
+            let media_end = media_end.map(|end| end - (content.len() - content.trim_start().len()));
             match role {
                 "system" if i == 0 => {}
                 "system" if modern => return Err(invalid("A system message must come first")),
                 "user" | "system" => {
                     let piece = format!("<|im_start|>{role}\n{message}<|im_end|>\n");
                     if modern {
-                        self.emit_piece(&mut tokens, &piece, false);
+                        self.emit_piece(
+                            &mut tokens,
+                            &piece,
+                            false,
+                            media_end.map(|end| "<|im_start|>user\n".len() + end),
+                        );
                     } else {
                         tokens.emit(&piece, 5 + self.qwen3_text(message), false);
                     }
@@ -362,7 +369,12 @@ impl<'a> Renderer<'a> {
                     }
                     let piece = format!("\n<tool_response>\n{message}\n</tool_response>");
                     if modern {
-                        self.emit_piece(&mut tokens, &piece, false);
+                        self.emit_piece(
+                            &mut tokens,
+                            &piece,
+                            false,
+                            media_end.map(|end| "\n<tool_response>\n".len() + end),
+                        );
                     } else {
                         tokens.emit(&piece, 5 + self.qwen3_text(message), false);
                     }
@@ -391,6 +403,8 @@ impl<'a> Renderer<'a> {
                         )));
                     }
                     let calls = array(&m["tool_calls"]);
+                    tokens.empty_answer |=
+                        train && !has_reason && answer.trim().is_empty() && calls.is_empty();
                     if modern {
                         tokens.emit(
                             "<|im_start|>assistant\n",
@@ -420,7 +434,7 @@ impl<'a> Renderer<'a> {
                         if show {
                             tokens.emit(
                                 &format!("<think>\n{reason}\n</think>\n\n"),
-                                4 + text_tokens(reason, self.cpt),
+                                4 + self.qwen3_text(reason),
                                 train && has_reason,
                             );
                         }
@@ -431,7 +445,7 @@ impl<'a> Renderer<'a> {
                         }
                         .to_owned();
                         emit_calls(&mut body, calls, version)?;
-                        let n = text_tokens(&body, self.cpt) + 1;
+                        let n = self.qwen3_text(&body) + 1;
                         body.push_str("<|im_end|>");
                         tokens.emit(&body, n, train);
                         tokens.emit("\n", 1, false);
@@ -487,7 +501,7 @@ impl<'a> Renderer<'a> {
             let n = if modern {
                 self.piece(&piece)
             } else {
-                5 + text_tokens(&body, self.cpt)
+                5 + self.qwen3_text(&body)
             };
             tokens.emit(&piece, n, false);
         }

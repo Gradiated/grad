@@ -1593,7 +1593,7 @@ export interface PlanRunResponse {
   resolvedConfig: ResolvedRunConfig;
   /** The dataset version the run would pin. */
   datasetVersion: number;
-  /** Records the recipe can train on (the rest are skipped; a warning says why). */
+  /** Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context. */
   usableRecords: number;
   /** Records in the dataset version. */
   totalRecords: number;

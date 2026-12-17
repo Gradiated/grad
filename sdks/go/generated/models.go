@@ -3423,7 +3423,7 @@ type PlanRunResponse struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
 	// DatasetVersion The dataset version the run would pin.
 	DatasetVersion int `json:"dataset_version"`
-	// UsableRecords Records the recipe can train on (the rest are skipped; a warning says why).
+	// UsableRecords Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
 	UsableRecords int `json:"usable_records"`
 	// TotalRecords Records in the dataset version.
 	TotalRecords int `json:"total_records"`

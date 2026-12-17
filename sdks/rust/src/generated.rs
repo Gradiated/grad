@@ -2183,7 +2183,7 @@ pub struct PlanRunResponse {
     pub resolved_config: ResolvedRunConfig,
     /// The dataset version the run would pin.
     pub dataset_version: i64,
-    /// Records the recipe can train on (the rest are skipped; a warning says why).
+    /// Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
     pub usable_records: i64,
     /// Records in the dataset version.
     pub total_records: i64,

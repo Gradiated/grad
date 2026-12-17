@@ -13,7 +13,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from helpers import BERT_ID, QWEN_ID, TorchCase, run_recipe
+from helpers import BERT_ID, QWEN_ID, Recorder, TorchCase, run_recipe
 
 REPO = Path(__file__).resolve().parents[3]
 TARGET = REPO / os.environ.get("CARGO_TARGET_DIR", "target")
@@ -93,6 +93,11 @@ CASES = [
     case("sft-special-tokens", {"kind": "sft", "batch_size": 1}, [
         {"id": "thought", "prompt": "<think>\n</think>\n" * 200, "completion": "A"},
         {"id": "padding", "prompt": "<|fim_pad|>" * 300, "completion": "B"},
+        {"id": "system", "messages": [
+            {"role": "system", "content": "<think>\n</think>\n" * 200},
+            {"role": "user", "content": "Q"},
+            {"role": "assistant", "content": "<|fim_pad|>" * 300},
+        ]},
     ]),
     case("sft-reasoning-only", {"kind": "sft"}, [
         {"id": f"reason{i}", "messages": [
@@ -159,6 +164,23 @@ class PlanParityTests(TorchCase):
                 self.assertAlmostEqual(
                     plan["estimated_cost_usd"], plan["cost_breakdown"]["train_usd"] + plan["cost_breakdown"]["eval_usd"], places=3
                 )
+
+    def test_no_surviving_target_fails_before_steps_or_checkpoints(self) -> None:
+        from grad_trainer.errors import RecipeDataError
+
+        rows = [{"prompt": "x " * 3000, "completion": "A"}]
+        result = subprocess.run(
+            [str(PLANNER)],
+            input=json.dumps({"cases": [case("sft-over-limit", {"kind": "sft"}, rows)]}),
+            cwd=REPO, capture_output=True, text=True, timeout=120, check=True,
+        )
+        plan = json.loads(result.stdout)[0]
+        self.assertIn("Training may have no usable examples", " ".join(plan["warnings"]))
+        recorder = Recorder(self.tmpdir())
+        with self.assertRaisesRegex(RecipeDataError, "at least one training record"):
+            run_recipe("sft", plan["resolved_config"], rows, self.tmpdir(), recorder=recorder)
+        self.assertEqual(recorder.metrics, [])
+        self.assertEqual(recorder.checkpoints, [])
 
     def test_small_datasets_get_several_steps_per_epoch(self) -> None:
         small = {p["resolved_config"]["name"]: p for p in self.plans}
