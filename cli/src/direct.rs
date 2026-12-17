@@ -254,12 +254,28 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
             ("batch size", config["batch_size"].to_string()),
             ("learning rate", config["lr"].to_string()),
         ];
+        if config["recipe_kind"] == "sft" {
+            for (label, key, default) in [
+                (
+                    "micro-batch tokens",
+                    "micro_batch_tokens",
+                    "auto (model size)",
+                ),
+                ("max sequence length", "max_seq_len", "auto (model context)"),
+            ] {
+                let value = config[key]
+                    .as_u64()
+                    .map_or_else(|| default.to_owned(), |n| n.to_string());
+                rows.push((label, value));
+            }
+        }
         if let Some(memory) = device["memory_gib"].as_f64() {
             rows.push(("GPU memory", format!("{memory:.1} GiB scheduling budget")));
             if let Some(needed) = data["min_gpu_memory_gb"].as_f64() {
-                rows.push(("estimated minimum", format!("{needed} GiB")));
+                rows.push(("model minimum", format!("{needed} GiB (catalog)")));
             }
         }
+        rows.push(("peak training memory", "unknown".into()));
         if config["adapter"]["quantization"] == "nf4" {
             rows.push(("adapter", "QLoRA · NF4".into()));
         } else if let (Some(seconds), Some(cost)) = (

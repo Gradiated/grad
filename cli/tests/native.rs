@@ -320,6 +320,14 @@ fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
         human.contains("cpu") && human.contains("Cloud estimate"),
         "{human}"
     );
+    assert!(
+        human.contains("auto (model size)") && human.contains("auto (model context)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("peak training memory") && human.contains("unknown"),
+        "{human}"
+    );
     let nf4 = cli.arg("--qlora").output().unwrap();
     assert!(!nf4.status.success());
     assert!(

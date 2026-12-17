@@ -43,9 +43,16 @@ def plan(resolved: dict, device: Device) -> dict:
     if resolved.get("resolved_config", {}).get("adapter", {}).get("quantization") == "nf4" and not device.id.startswith("cuda:"):
         raise ValueError("QLoRA requires a CUDA device. Omit --qlora to train with a full-precision base.")
     minimum = resolved.get("min_gpu_memory_gb")
+    resolved["peak_training_memory_gib"] = None
+    if device.memory_gib is not None:
+        note = "The catalog minimum is independent of batch size. " if minimum else ""
+        resolved["warnings"].append(
+            note + "Peak training memory is unknown and may exceed the scheduling budget. "
+            "Larger batches and longer sequences can increase memory use."
+        )
     if minimum and device.memory_gib is not None and device.memory_gib < minimum:
         resolved["warnings"].append(
-            f"{device.id} has {device.memory_gib} GiB, below the estimated {minimum} GiB required."
+            f"{device.id} has {device.memory_gib} GiB, below the catalog minimum of {minimum} GiB."
         )
     resolved["warnings"].insert(0, "Cost and duration estimates are for Cloud. This local run incurs no Grad charges.")
     return resolved
