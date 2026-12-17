@@ -824,11 +824,16 @@ fn terminal_statuses() {
     m.run.max_cost_usd = None;
     assert!(text(&render(&m, 100, 30)).contains("no cap"));
     m.run.max_cost_usd = Some(m.run.cost_usd);
+    let warn_color = if no_color() {
+        Color::Reset
+    } else {
+        Color::Yellow
+    };
     let b = render(&m, 100, 30);
     assert!(b
         .content
         .iter()
-        .any(|c| c.fg == Color::Yellow && c.symbol() == "━"));
+        .any(|c| c.fg == warn_color && c.symbol() == "━"));
 
     // A restart with no checkpoint says so (servers without phases).
     let mut q = no_phase(&run_from(&fx["queued"]));
@@ -1199,11 +1204,16 @@ fn attaching_mid_run_backfills_the_whole_history() {
     // The y axis spans the early, high losses; the one spike is clipped, not scaled to.
     assert!(t.contains(" 6.") && !t.contains(" 8.9"), "{}", t);
     assert!(t.contains("1,691"), "x runs to total_steps:\n{}", t);
+    let warn_color = if no_color() {
+        Color::Reset
+    } else {
+        Color::Yellow
+    };
     let b = render(&m, 100, 30);
     assert!(
         b.content
             .iter()
-            .any(|c| c.fg == Color::Yellow && c.symbol() == "•"),
+            .any(|c| c.fg == warn_color && c.symbol() == "•"),
         "the clipped spike is marked"
     );
     snapshot("attached", &b);

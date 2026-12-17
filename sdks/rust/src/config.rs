@@ -78,6 +78,7 @@ impl Profile {
         self.oauth_resource = None;
         self.oauth_scope = None;
         self.extra.remove("oauth_session_id");
+        self.extra.remove("oauth_inference_session_id");
     }
 
     /// True if this profile holds an OAuth access or refresh token.
@@ -596,9 +597,13 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<none>".into());
+        let command = if profile_name == "local" {
+            "grad local".to_owned()
+        } else {
+            format!("grad login --profile {profile_name}")
+        };
         return Err(Error::Config(format!(
-            "profile '{}' not found in {}; create it with `grad login --profile {}`",
-            profile_name, path, profile_name
+            "profile '{profile_name}' not found in {path}; create it with `{command}`"
         )));
     }
     let profile_url = profile.as_ref().and_then(|p| non_empty(p.base_url.clone()));

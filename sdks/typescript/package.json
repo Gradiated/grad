@@ -1,6 +1,6 @@
 {
   "name": "@gradiated/grad",
-  "version": "0.4.2",
+  "version": "0.5.1",
   "description": "TypeScript SDK for the Gradiated training and serving platform",
   "license": "MIT",
   "homepage": "https://gradiated.com/docs/training",
@@ -54,6 +54,7 @@
     "openai": "7.71.0",
     "typescript": "5.9.3",
     "vitest": "4.1.12",
+    "yaml": "2.9.1",
     "zod": "^4.6.7"
   }
 }
