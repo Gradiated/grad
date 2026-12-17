@@ -113,3 +113,36 @@ class AcceleratorTests(TorchCase):
                 gpu.release_gpu_memory()
                 runtime.empty_cache.assert_called_once_with()
                 self.assertEqual(runtime.reset_peak_memory_stats.called, backend == "xpu")
+
+    def test_gradient_checkpointing_defaults_on_for_all_accelerators(self):
+        import torch
+        from grad_trainer.backends import torch_common as tc
+        from grad_trainer.backends.runtime import DeviceBackend
+        from grad_trainer.config import parse_train_spec
+
+        auto_spec = parse_train_spec("sft", {"model": QWEN_ID})
+        off_spec = parse_train_spec("sft", {"model": QWEN_ID, "gradient_checkpointing": False})
+        on_spec = parse_train_spec("sft", {"model": QWEN_ID, "gradient_checkpointing": True})
+
+        self.assertFalse(tc.use_gradient_checkpointing(auto_spec, torch.device("cpu")))
+        self.assertTrue(tc.use_gradient_checkpointing(on_spec, torch.device("cpu")))
+        self.assertFalse(DeviceBackend(torch.device("cpu")).checkpointing(None))
+        self.assertTrue(DeviceBackend(torch.device("cpu")).checkpointing(True))
+
+        for name in ("cuda", "mps", "xpu"):
+            dev = torch.device(name)
+            with self.subTest(device=name):
+                self.assertTrue(tc.use_gradient_checkpointing(auto_spec, dev))
+                self.assertFalse(tc.use_gradient_checkpointing(off_spec, dev))
+                self.assertTrue(DeviceBackend(dev).checkpointing(None))
+                self.assertFalse(DeviceBackend(dev).checkpointing(False))
+
+    def test_default_micro_batch_tokens_caps_apple_metal(self):
+        import torch
+        from grad_trainer.backends import torch_common as tc
+
+        mps = torch.device("mps")
+        cuda = torch.device("cuda")
+        for params, cuda_expected in ((0.8e9, 16384), (2e9, 16384), (20e9, 8192), (32e9, 4096)):
+            self.assertEqual(tc.default_micro_batch_tokens_for_params(int(params), cuda), cuda_expected)
+            self.assertEqual(tc.default_micro_batch_tokens_for_params(int(params), mps), 2048)
