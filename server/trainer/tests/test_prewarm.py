@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -36,13 +37,15 @@ class PrewarmTests(unittest.TestCase):
         self.cache.mkdir()
         (self.cache / "abc").mkdir()
         self.assertEqual(prewarm.cache_entries(self.cache), 1)
-        (self.cache / prewarm.LOCK_NAME).touch()
+        lock = prewarm.lock_path(self.cache, "grad-prewarm-0123456789abcdef.done")
+        self.assertEqual(lock.name, "grad-prewarm-0123456789abcdef.lock")
+        lock.touch()
         (self.cache / "grad-prewarm-0123456789abcdef.done").touch()
         self.assertEqual(prewarm.cache_entries(self.cache), 1)  # the prewarm's own files are not kernels
         self.assertFalse(prewarm.warming(self.cache))
         import fcntl
 
-        with (self.cache / prewarm.LOCK_NAME).open("a") as held:
+        with lock.open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             # flock locks are per open file description: another open of the file sees it held.
             self.assertTrue(prewarm.warming(self.cache))
@@ -91,9 +94,12 @@ class PrewarmTests(unittest.TestCase):
             running = prewarm.Prewarm.start("NVIDIA H100", env, device="cuda:1")
             assert running is not None
             package_root = str(Path(prewarm.__file__).resolve().parents[1])
-            self.assertEqual(
-                spawn.call_args.args[0][1:], ["-I", "-B", "-c", prewarm._ENTRY_POINT, package_root, "NVIDIA H100", "cuda:1"]
-            )
+            cmd = spawn.call_args.args[0]
+            self.assertEqual(cmd[1:5], ["-I", "-B", "-c", prewarm._ENTRY_POINT])
+            self.assertEqual(cmd[6:], ["NVIDIA H100", "cuda:1"])
+            child_path = json.loads(cmd[5])
+            self.assertEqual(child_path[0], package_root)
+            self.assertEqual(child_path[1:], prewarm._child_path(package_root)[1:])
             self.assertEqual(spawn.call_args.kwargs["env"], {**self.env, "GRAD_PREWARM_PARENT_PID": str(os.getpid())})
             started = time.monotonic()
             self.assertTrue(running.stop())
@@ -104,6 +110,23 @@ class PrewarmTests(unittest.TestCase):
         self.assertEqual(out.getvalue().count("stopped the GPU kernel prewarm"), 1)
         with mock.patch.object(prewarm, "needed", return_value=False):
             self.assertIsNone(prewarm.Prewarm.start("NVIDIA H100", self.env))
+
+    def test_child_path_keeps_the_workers_imports_but_not_the_launch_directory(self) -> None:
+        launch = str(self.cache.parent)
+        with mock.patch.object(sys, "path", ["", launch, "/site", "/user-site"]):
+            self.assertEqual(prewarm._child_path("/pkg", cwd=launch), ["/pkg", "/site", "/user-site"])
+
+    def test_a_cache_without_flock_warms_without_the_lock(self) -> None:
+        self.cache.mkdir()
+        with (
+            mock.patch.object(prewarm.fcntl, "flock", side_effect=OSError(38, "Function not implemented")),
+            contextlib.redirect_stdout(io.StringIO()) as out,
+        ):
+            with prewarm._exclusive(self.cache / "grad-prewarm-x.lock"):
+                entered = True
+            self.assertFalse(prewarm.warming(self.cache))
+        self.assertTrue(entered)
+        self.assertIn("runs without its cache lock", out.getvalue())
 
     def test_stop_kills_a_process_that_ignores_terminate(self) -> None:
         process = mock.Mock()

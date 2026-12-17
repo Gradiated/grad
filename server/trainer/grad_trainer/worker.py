@@ -468,6 +468,7 @@ class _JobState:
     setup_notice_at: float | None = None
     setup_notice_count: int = 0
     triton_cache_cold: bool = False
+    triton_shared_writes: bool = False  # a prewarm wrote to the cache during the first step
     # Triton cache entries when the first step started: more later means it is compiling kernels.
     triton_entries: int | None = None
     setup_progress: "_SetupProgress | None" = None
@@ -878,10 +879,11 @@ class TrainerWorker:
         # Outside self._lock, like _phase: new cache entries since the first step began mean
         # Triton is compiling, even when the cache held other kernels already.
         baseline = state.triton_entries
-        # A prewarm writing to a shared cache (another worker's on the node) grows it too.
-        entries = (
-            _triton_entries() if baseline is not None and not prewarm.warming(prewarm.triton_cache_dir()) else None
-        )
+        # A prewarm writing to a shared cache (another worker's on the node) grows it too: once
+        # one is seen, growth since the baseline is no longer this job's alone.
+        if baseline is not None and not state.triton_shared_writes:
+            state.triton_shared_writes = prewarm.warming(prewarm.triton_cache_dir())
+        entries = _triton_entries() if baseline is not None and not state.triton_shared_writes else None
         message: str | None = None
         phase: str | None = None
         seq = 0
@@ -1243,7 +1245,8 @@ class TrainerWorker:
             return  # only on the CUDA device configure_device picked for this worker
         if self._prewarm_stuck is not None:
             if self._prewarm_stuck.alive():
-                return  # never two on one GPU
+                self._prewarm_resume = True  # never two on one GPU: try again at a later idle poll
+                return
             self._prewarm_stuck = None
         try:
             started = prewarm.Prewarm.start(str(gpu["name"]), device=self.prewarm_device)

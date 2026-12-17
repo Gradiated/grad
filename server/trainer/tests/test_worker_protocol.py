@@ -1320,7 +1320,8 @@ class WorkerProtocolTests(unittest.TestCase):
         with (
             mock.patch.object(worker_module, "_triton_installed", return_value=True),
             mock.patch.object(worker_module, "_triton_entries", side_effect=lambda: next(counts)),
-            mock.patch.object(worker_module.prewarm, "warming", return_value=True),  # another worker's
+            # Another worker's prewarm writes for a moment, then finishes: what it wrote still is not ours.
+            mock.patch.object(worker_module.prewarm, "warming", side_effect=[True] + [False] * 1000),
         ):
             worker = self.worker(
                 srv,
@@ -1409,8 +1410,10 @@ class WorkerProtocolTests(unittest.TestCase):
         with mock.patch.object(worker_module.prewarm.Prewarm, "start") as start:
             worker._start_prewarm()
         start.assert_not_called()  # never two on one GPU
-        stuck.alive.return_value = False
-        polls = iter([None, None])
+        self.assertTrue(worker._prewarm_resume)  # tried again at a later idle poll
+        # Through _serve: still alive at the first idle poll, gone by the second.
+        stuck.alive.side_effect = [True, False]
+        polls = iter([None, None, None])
 
         def poll() -> None:
             try:
@@ -1424,7 +1427,7 @@ class WorkerProtocolTests(unittest.TestCase):
             mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=None) as start,
         ):
             self.assertEqual(worker._serve(), 0)
-        start.assert_called_once_with("NVIDIA H100", device="cuda:0")  # once, on the first idle poll
+        start.assert_called_once_with("NVIDIA H100", device="cuda:0")  # once, at the second idle poll
         self.assertFalse(worker._prewarm_resume)
         self.assertIsNone(worker._prewarm_stuck)
 

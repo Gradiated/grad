@@ -67,10 +67,13 @@ VERSION = 1
 
 _PACKAGES = ("torch", "triton", "fla-core", "transformers")
 _STOP_WAIT_S = 5.0
-#: Like ``grad local up``'s worker: ``-I`` keeps the launch directory and PYTHONPATH off
-#: ``sys.path``, and the package loads from this file's tree, not whatever ``-m`` would find.
+#: Like ``grad local up``'s worker: ``-I`` keeps the launch directory off ``sys.path``, and the
+#: package loads from this file's tree, not whatever ``-m`` would find. The child gets the
+#: worker's own import path otherwise (user site-packages, PYTHONPATH), so it sees the same
+#: torch, triton and fla-core the worker trains with (see ``_child_path``).
 _ENTRY_POINT = (
-    "import sys; sys.path.insert(0, sys.argv.pop(1)); from grad_trainer.prewarm import main; sys.exit(main())"
+    "import json, sys; sys.path[:0] = json.loads(sys.argv.pop(1)); "
+    "from grad_trainer.prewarm import main; sys.exit(main())"
 )
 #: The warm-up downloads nothing and talks to no server, so it gets no credentials.
 _SECRET_ENV = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "ACCESS_KEY", "CREDENTIAL")
@@ -102,7 +105,9 @@ def cache_entries(cache_dir: Path | None) -> int | None:
         return None
 
 
-LOCK_NAME = "grad-prewarm.lock"
+def lock_path(cache_dir: Path, marker: str) -> Path:
+    """The lock a prewarm holds while it warms one kernel set (one marker) into the cache."""
+    return cache_dir / f"{marker.removesuffix('.done')}.lock"
 
 
 def warming(cache_dir: Path | None) -> bool:
@@ -110,13 +115,14 @@ def warming(cache_dir: Path | None) -> bool:
     if cache_dir is None:
         return False
     try:
-        with (cache_dir / LOCK_NAME).open("rb") as handle:
-            try:
-                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(handle, fcntl.LOCK_UN)
-    except OSError:
+        for path in cache_dir.glob("grad-prewarm-*.lock"):
+            with path.open("rb") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(handle, fcntl.LOCK_UN)
+    except OSError:  # no cache yet, or a filesystem without flock
         return False
     return False
 
@@ -201,7 +207,7 @@ def main() -> int:
         return 0  # the worker died before this started
     cache_dir.mkdir(parents=True, exist_ok=True)
     marker = cache_dir / marker_name(gpu_name)
-    with _exclusive(cache_dir / LOCK_NAME):
+    with _exclusive(lock_path(cache_dir, marker.name)):
         # Workers sharing a cache (one node's model-cache volume) take turns: the first warms
         # it, the rest find its marker and exit. A held lock also tells a job's status that
         # new cache entries may not be its own (see ``warming``).
@@ -218,9 +224,21 @@ def _bind_parent_death_signal(parent_pid: int | None) -> bool:
 
 @contextlib.contextmanager
 def _exclusive(path: Path) -> Any:
+    """Holds ``path`` locked; without the lock on a filesystem that has no flock (some FUSE and
+    NFS mounts), where workers sharing the cache may then warm it side by side."""
     with path.open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        except OSError as exc:
+            logs.log("warn", f"GPU kernel prewarm runs without its cache lock ({exc})")
         yield
+
+
+def _child_path(package_root: str, cwd: str | None = None) -> list[str]:
+    """``sys.path`` for the child: this package's tree, then the worker's own entries except the
+    launch directory (``""`` or the current directory), which ``-I`` keeps out."""
+    here = os.path.realpath(cwd or os.getcwd())
+    return [package_root, *(p for p in sys.path if p and os.path.realpath(p) != here)]
 
 
 def _warm_into(cache_dir: Path, marker: Path, target: str) -> int:
@@ -272,7 +290,12 @@ class Prewarm:
         child_env["GRAD_PREWARM_PARENT_PID"] = str(os.getpid())
         package_root = str(Path(__file__).resolve().parents[1])
         process = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", _ENTRY_POINT, package_root, gpu_name, *([device] if device else [])],
+            [
+                sys.executable,
+                *("-I", "-B", "-c", _ENTRY_POINT, json.dumps(_child_path(package_root))),
+                gpu_name,
+                *([device] if device else []),
+            ],
             env=child_env,
             stdin=subprocess.DEVNULL,
             start_new_session=True,  # a terminal's Ctrl-C reaches the worker, which stops it
