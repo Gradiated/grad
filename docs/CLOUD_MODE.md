@@ -50,9 +50,11 @@ that still reads the views.
 
 Before deploying a release without the legacy user verifier, confirm every
 product API replica issues scoped training tokens to the console and CLI.
-Allow 11 minutes after the last bare user JWT for expiry and clock skew.
-First set `GRAD_CLOUD_LEGACY_USER_JWTS=false` on the compatible Grad image
-and verify console access and CLI refresh. If either fails, restore the
+Wait at least 12 minutes after the last possible bare user JWT issuance
+for the 10-minute lifetime and up to one minute of clock skew at each end.
+On the previous compatible Grad image, omitting `GRAD_CLOUD_LEGACY_USER_JWTS`
+enables bare user JWTs by default. Set it to `false` on that image and verify
+console access and CLI refresh. If either fails, restore the
 previous setting on that image and stop the upgrade. After upgrading, restoring
 legacy acceptance requires rolling back the image as well as the setting.
 Keep scoped issuance enabled on any product API rollback.
