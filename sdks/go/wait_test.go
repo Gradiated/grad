@@ -10,20 +10,38 @@ import (
 func TestPollDeadlineDuringStep(t *testing.T) {
 	c := NewClient()
 	w := newWaitConfig([]WaitOption{WithWaitTimeout(100 * time.Millisecond)})
+	// Only the callback ran past the deadline. The response was on time.
+	var observed context.Context
+	w.onStatus = func(string) { <-observed.Done() }
 	err := c.poll(context.Background(), w, "run", func(ctx context.Context) (string, bool, error) {
-		// The terminal response arrived, but a status callback ran past the deadline.
-		<-ctx.Done()
+		observed = ctx
 		return "completed", true, nil
 	})
 	if err != nil {
 		t.Errorf("lost terminal result: %v", err)
+	}
+	w.onStatus = nil
+	failure := newError("invalid_score", "invalid score")
+	err = c.poll(context.Background(), w, "eval", func(ctx context.Context) (string, bool, error) {
+		<-ctx.Done()
+		return "awaiting_scores", false, failure
+	})
+	if err != failure {
+		t.Errorf("lost scorer failure: %v", err)
+	}
+	err = c.poll(context.Background(), w, "run", func(ctx context.Context) (string, bool, error) {
+		<-ctx.Done()
+		return "completed", true, nil
+	})
+	var timeout *WaitTimeoutError
+	if !errors.As(err, &timeout) {
+		t.Errorf("accepted a late result: %v", err)
 	}
 	err = c.poll(context.Background(), w, "run", func(ctx context.Context) (string, bool, error) {
 		// A metrics fetch was interrupted after the run status was observed.
 		<-ctx.Done()
 		return "running", false, ctx.Err()
 	})
-	var timeout *WaitTimeoutError
 	if !errors.As(err, &timeout) || timeout.LastStatus != "running" {
 		t.Errorf("expected timeout with latest status, got %v", err)
 	}
@@ -36,5 +54,22 @@ func TestPollDeadlineDuringStep(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("lost caller cancellation: %v", err)
+	}
+}
+
+func TestPollUsesInjectedClock(t *testing.T) {
+	now := time.Unix(1, 0)
+	c := NewClient(WithClock(func() time.Time { return now }))
+	w := newWaitConfig([]WaitOption{WithWaitTimeout(time.Minute)})
+	err := c.poll(context.Background(), w, "run", func(ctx context.Context) (string, bool, error) {
+		if _, ok := ctx.Deadline(); ok {
+			t.Error("unexpected wall-clock deadline with injected clock")
+		}
+		now = now.Add(time.Minute)
+		return "running", false, nil
+	})
+	var timeout *WaitTimeoutError
+	if !errors.As(err, &timeout) || timeout.LastStatus != "running" {
+		t.Fatalf("want timeout from injected clock, got %v", err)
 	}
 }

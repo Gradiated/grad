@@ -489,7 +489,7 @@ func TestRunWaitTimeoutCancelsAnInFlightPoll(t *testing.T) {
 	f := newFake(t, map[string]route{
 		"GET /v1/runs/" + id: sequence(jsonValue(200, running), jsonValue(200, running), stalled),
 	})
-	c, _ := f.client()
+	c, _ := f.client(grad.WithClock(nil), grad.WithSleep(nil))
 	_, err := c.Runs.Wait(ctx, id, grad.WithWaitTimeout(300*time.Millisecond), grad.WithPollInterval(time.Millisecond, time.Millisecond))
 	var timeout *grad.WaitTimeoutError
 	if !errors.As(err, &timeout) || timeout.LastStatus != "running" {

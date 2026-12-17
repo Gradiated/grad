@@ -71,9 +71,11 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 	var deadline time.Time
 	if w.timeout > 0 {
 		deadline = c.now().Add(w.timeout)
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, w.timeout, errPollTimeout)
-		defer cancel()
+		if !c.customClock {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadlineCause(ctx, deadline, errPollTimeout)
+			defer cancel()
+		}
 	}
 	interval := w.minInterval
 	last := ""
@@ -83,13 +85,23 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 			LastStatus: last,
 		}
 	}
+	expired := func() bool {
+		if ctx.Err() != nil {
+			return context.Cause(ctx) == errPollTimeout
+		}
+		return !deadline.IsZero() && !c.now().Before(deadline)
+	}
 	for {
-		if context.Cause(ctx) == errPollTimeout || (ctx.Err() == nil && !deadline.IsZero() && !c.now().Before(deadline)) {
+		if expired() {
 			return timeout()
 		}
 		status, done, err := step(ctx)
-		// A completed response wins if a callback outlasted the timer.
-		if context.Cause(ctx) == errPollTimeout && (err != nil || !done) {
+		if expired() {
+			// A definitive failure (e.g. an invalid local score) is still
+			// actionable even when the step ran past the deadline.
+			if err != nil && !isTransient(err) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errPollTimeout) {
+				return err
+			}
 			if status != "" {
 				last = status
 			}
