@@ -1239,7 +1239,8 @@ class Runs(_Resource):
             data = page.get("data") or []
             for point in data:
                 yield MetricPoint.from_api(point, self._client)
-            nxt = trail.follow(page.get("next_cursor"), data)
+            # The server applies after_step after paging, so an empty page can have a successor.
+            nxt = trail.follow(page.get("next_cursor"), data, allow_empty=after_step is not None)
             if nxt is None:
                 return
             cursor = nxt

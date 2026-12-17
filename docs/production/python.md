@@ -6,7 +6,7 @@ Train a decision model or a router with grad, deploy it on Gradiated Cloud, and 
 
 ```bash
 pip install grad-sdk pydantic        # pydantic types your decision schemas
-export GRADIATED_API_KEY=grad_...    # or `grad login`
+export GRADIATED_API_KEY=grad_...
 ```
 
 ## Deploy
