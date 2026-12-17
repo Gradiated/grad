@@ -49,6 +49,7 @@ pub struct PlaygroundConfig {
     pub format: String,
     pub base_model: String,
     pub endpoint: String,
+    pub chat_template_kwargs: Option<Value>,
     pub auth_token: Option<String>,
     pub auth_is_api_key: bool,
     pub curl: String,
@@ -1920,6 +1921,7 @@ struct ChatRequest {
     oauth: Option<ChatLogin>,
     http: reqwest::Client,
     endpoint: String,
+    chat_template_kwargs: Option<Value>,
     auth_token: Option<String>,
     model: String,
     messages: Vec<Value>,
@@ -1935,6 +1937,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         oauth,
         http,
         endpoint,
+        chat_template_kwargs,
         auth_token,
         model,
         messages,
@@ -1971,16 +1974,20 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         auth_token
     };
     let send_once = |stream: bool| {
+        let mut body = json!({
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": stream,
+        });
+        if let Some(kwargs) = &chat_template_kwargs {
+            body["chat_template_kwargs"] = kwargs.clone();
+        }
         let mut req = http
             .post(&endpoint)
             .header("Accept", "text/event-stream, application/json")
-            .json(&json!({
-                "model": model,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "stream": stream,
-            }));
+            .json(&body);
         if let Some(tok) = &auth_token {
             req = req.bearer_auth(tok);
         }
@@ -2338,6 +2345,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                                 let handle = tokio::spawn(run_chat_request(ChatRequest {
                                     http: http.clone(),
                                     endpoint: model.cfg.endpoint.clone(),
+                                    chat_template_kwargs: model.cfg.chat_template_kwargs.clone(),
                                     oauth: if model.cfg.auth_is_api_key { None } else { oauth.clone() },
                                     auth_token: model.cfg.auth_token.clone(),
                                     model: model.cfg.call_as.clone(),
@@ -2444,6 +2452,7 @@ mod tests {
             format: "peft_lora".into(),
             base_model: "qwen/qwen3.5-0.8b".into(),
             endpoint: "https://api.gradiated.com/v1/chat/completions".into(),
+            chat_template_kwargs: None,
             auth_token: Some("grad_test_key".into()),
             auth_is_api_key: true,
             curl: "curl https://api.gradiated.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -d '{\"model\":\"acme/yoda\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'".into(),

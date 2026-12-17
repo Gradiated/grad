@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- `grad deploy` now disables thinking in curl and Python chat examples for models trained with `--thinking off`.
+- `grad deploy` now carries explicit thinking settings into curl and Python examples and the interactive chat.
 
 ## [0.5.1] - 2026-12-17
 

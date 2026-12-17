@@ -540,6 +540,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             format: artifact.format.to_string(),
             base_model: artifact.base_model.clone(),
             endpoint: endpoint.clone(),
+            chat_template_kwargs: examples::chat_template_kwargs(&artifact),
             auth_token,
             auth_is_api_key,
             curl: curl.clone(),
@@ -747,14 +748,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chat_snippets_disable_thinking_only_when_trained_off() {
-        let mut artifact: Artifact = serde_json::from_value(json!({
-            "format": "peft_lora",
-            "recipe_kind": "sft",
-            "base_model": "qwen/qwen3-4b"
-        }))
-        .unwrap();
-        for mode in [None, Some("auto"), Some("on"), Some("off")] {
+    fn chat_snippets_follow_explicit_thinking_modes() {
+        for (mode, expected) in [
+            (None, None),
+            (Some("auto"), None),
+            (Some("on"), Some(true)),
+            (Some("off"), Some(false)),
+        ] {
+            let mut artifact: Artifact = serde_json::from_value(json!({
+                "format": "peft_lora",
+                "recipe_kind": "sft",
+                "base_model": if expected == Some(true) { "google/gemma-4-31b" } else { "qwen/qwen3-4b" }
+            })).unwrap();
             if let Some(mode) = mode {
                 artifact.manifest.insert("thinking".into(), json!(mode));
             }
@@ -767,19 +772,37 @@ mod tests {
                 .strip_suffix('\'')
                 .unwrap();
             let body: Value = serde_json::from_str(data).unwrap();
-            if mode == Some("off") {
+            if let Some(enabled) = expected {
                 assert_eq!(
                     body["chat_template_kwargs"],
-                    json!({"enable_thinking": false})
+                    json!({"enable_thinking": enabled})
                 );
-                assert!(python.contains(
-                    r#"extra_body={"chat_template_kwargs": {"enable_thinking": False}}"#
-                ));
+                assert!(python.contains("extra_body={"));
+                assert!(python.contains(r#""chat_template_kwargs": {"#));
+                let flag = if enabled { "True" } else { "False" };
+                assert!(python.contains(&format!(r#""enable_thinking": {flag}"#)));
             } else {
                 assert!(body.get("chat_template_kwargs").is_none());
                 assert!(!python.contains("extra_body"));
             }
         }
+    }
+
+    #[test]
+    fn chat_snippets_keep_template_options_and_escape_python_strings() {
+        let artifact: Artifact = serde_json::from_value(json!({
+            "format": "peft_lora",
+            "manifest": {"thinking": "on", "preserve_thinking": true, "reasoning_effort": "low"}
+        }))
+        .unwrap();
+        let (curl, python) =
+            examples::call_snippets(r#"https://example.com/a"b"#, r"acme/a\b", &artifact);
+        assert!(curl.contains(r#""preserve_thinking":true"#));
+        assert!(curl.contains(r#""reasoning_effort":"low""#));
+        assert!(python.contains(r#""preserve_thinking": True"#));
+        assert!(python.contains(r#""reasoning_effort": "low""#));
+        assert!(python.contains(r#"base_url="https://example.com/a\"b/v1""#));
+        assert!(python.contains(r#"model="acme/a\\b""#));
     }
 
     #[test]

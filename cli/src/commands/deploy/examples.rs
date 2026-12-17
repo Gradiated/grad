@@ -225,6 +225,23 @@ fn router_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, Str
     (curl, python)
 }
 
+pub(super) fn chat_template_kwargs(artifact: &Artifact) -> Option<Value> {
+    let manifest = &artifact.manifest;
+    let mut kwargs = Map::new();
+    if let Some(mode @ ("on" | "off")) = manifest.get("thinking").and_then(Value::as_str) {
+        kwargs.insert("enable_thinking".into(), json!(mode == "on"));
+    }
+    if manifest.get("preserve_thinking") == Some(&Value::Bool(true)) {
+        kwargs.insert("preserve_thinking".into(), json!(true));
+    }
+    if let Some(effort @ ("low" | "medium" | "xhigh")) =
+        manifest.get("reasoning_effort").and_then(Value::as_str)
+    {
+        kwargs.insert("reasoning_effort".into(), json!(effort));
+    }
+    (!kwargs.is_empty()).then_some(Value::Object(kwargs))
+}
+
 pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, String) {
     let base = base.trim_end_matches('/');
     match artifact.format {
@@ -233,19 +250,21 @@ pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (St
         _ => {
             let mut body =
                 json!({"model": model, "messages": [{"role": "user", "content": "Hello"}]});
-            let extra = if artifact.manifest.get("thinking").and_then(Value::as_str) == Some("off")
-            {
-                body["chat_template_kwargs"] = json!({"enable_thinking": false});
-                r#", extra_body={"chat_template_kwargs": {"enable_thinking": False}}"#
+            let extra = if let Some(kwargs) = chat_template_kwargs(artifact) {
+                let extra_body = json!({"chat_template_kwargs": kwargs});
+                body["chat_template_kwargs"] = kwargs;
+                format!(", extra_body={}", python_literal(&extra_body, 0))
             } else {
-                ""
+                String::new()
             };
             let curl = curl_json(
                 &format!("{base}/v1/chat/completions"),
                 &shell_literal(&body.to_string()),
             );
+            let base_url = python_literal(&json!(format!("{base}/v1")), 0);
+            let model = python_literal(&json!(model), 0);
             let python = format!(
-                "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=\"{base}/v1\", api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model=\"{model}\", messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]{extra})\nprint(reply.choices[0].message.content)"
+                "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url={base_url}, api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model={model}, messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]{extra})\nprint(reply.choices[0].message.content)"
             );
             (curl, python)
         }
