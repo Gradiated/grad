@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- `min_score: 0` now excludes missing and negative scores. Use `grad sources sync SOURCE_ID --full --wait` for traces the provider still returns. To refilter stored raw traces too, back up Grad edits first. Replay can overwrite edited scores and expected outputs. Check `grad sources get SOURCE_ID` for follow-up jobs and caps. Wait for syncs and the cooldown to finish before running `grad sources sync SOURCE_ID --replay --wait`.
 - Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
 - Defer TypeScript pagination requests until iteration begins.

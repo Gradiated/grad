@@ -273,6 +273,7 @@ class FilterTests(unittest.TestCase):
         self.assertFalse(Filters({"from": "2026-11-27T10:00:00Z"}).matches({"id": "t"}), "a time window needs a timestamp")
         self.assertFalse(Filters({"session_id": "s2"}).matches(record))
         self.assertIsNone(Filters({"has_feedback": False}).score_rule())
+        self.assertEqual(Filters({"min_score": 0, "has_feedback": False}).score_rule(), {"min_score": 0})
         self.assertEqual(Filters({"has_feedback": True, "model": "m"}).score_rule(), {"has_feedback": True})
 
     def test_sampling_rate_is_honoured_and_stable(self) -> None:
