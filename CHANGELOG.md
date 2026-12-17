@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.5.1] - 2026-12-17
+
+- `grad deploy` chat renews short-lived OAuth inference tokens automatically. Run `grad login` again to grant inference access if you signed in with an older CLI.
+
 - `grad train` and `grad runs plan` with a local file as `--dataset` offer to push it first in a terminal, and otherwise print the `grad datasets push` command to run, instead of a dataset name error. `grad train --local` with a dataset name says to leave out `--local`.
 - Helm users can set a deadline for the migration Job.
 

@@ -1089,7 +1089,7 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
                     "token_endpoint": format!("{}/api/auth/oauth2/token", base),
                     "registration_endpoint": format!("{}/api/auth/oauth2/register", base),
                     "device_authorization_endpoint": format!("{}/api/auth/oauth2/device/code", base),
-                    "scopes_supported": ["training", "offline_access", "mcp"],
+                    "scopes_supported": ["training", "offline_access", "mcp", "inference"],
                     "grant_types_supported": ["authorization_code", "refresh_token",
                                               "urn:ietf:params:oauth:grant-type:device_code"]
                 }),
@@ -1101,10 +1101,16 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
                 if form.get("client_id").map(String::as_str) != Some("grad-cli") {
                     return oauth_error("invalid_client");
                 }
-                if form.get("resource").map(String::as_str) != Some(base.as_str()) {
+                let resources: Vec<_> = url::form_urlencoded::parse(&r.body)
+                    .filter(|(k, _)| k == "resource")
+                    .map(|(_, v)| v.into_owned())
+                    .collect();
+                if resources != [base.clone(), format!("{base}/inference")] {
                     return oauth_error("invalid_target");
                 }
-                if form.get("scope").map(String::as_str) != Some("training offline_access") {
+                if form.get("scope").map(String::as_str)
+                    != Some("training offline_access inference")
+                {
                     return oauth_error("invalid_scope");
                 }
                 Reply::json(

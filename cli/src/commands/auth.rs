@@ -269,7 +269,21 @@ async fn login_oauth(
     metadata: oauth::OAuthMetadata,
 ) -> CliResult {
     let flow = oauth::select_flow(&args, &metadata, oauth::is_headless())?;
-    let scope = oauth::resolve_scope(args.scope.as_deref(), &metadata);
+    let mut scope = oauth::resolve_scope(args.scope.as_deref(), &metadata);
+    if matches!(flow, OAuthFlow::DeviceCode { .. })
+        && args.scope.is_none()
+        && args
+            .client_id
+            .as_deref()
+            .unwrap_or(oauth::DEFAULT_CLIENT_ID)
+            == oauth::DEFAULT_CLIENT_ID
+        && metadata
+            .scopes_supported
+            .as_ref()
+            .is_some_and(|s| s.iter().any(|v| v == "inference"))
+    {
+        scope.push_str(" inference");
+    }
     let outcome = match flow {
         OAuthFlow::PkceLoopback { open_browser } => {
             oauth::run_pkce_flow(
