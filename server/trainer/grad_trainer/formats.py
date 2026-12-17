@@ -77,7 +77,7 @@ def is_sharegpt_conversations(value: Any) -> bool:
     )
 
 
-def normalize_sharegpt_messages(conversations: Any, *, native_column: bool = False) -> list[dict[str, Any]]:
+def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
     """Normalize ShareGPT ``[{from, value}]`` (or standard ``[{role, content}]``) turns to chat messages."""
     if not isinstance(conversations, list):
         return coerce_messages(conversations)
@@ -88,28 +88,24 @@ def normalize_sharegpt_messages(conversations: Any, *, native_column: bool = Fal
         # Tabular exports may pad unused columns with null or blank strings.
         explicit_role = str(item.get("role") or "").strip()
         raw_role = explicit_role or str(item.get("from") or "").strip().lower() or "user"
-        # Canonicalize known aliases in both columns to the ChatMessage
-        # roles. Role spelling alone does not identify a value column.
         role = _SHAREGPT_ROLES.get(raw_role.lower(), raw_role)
         if explicit_role:
-            content = item.get("content")
-            # A null content field in conversations is often Parquet padding.
-            # Native messages can instead carry unrelated value metadata.
-            structured = item.get("tool_calls") or item.get("function_call") or item.get("refusal")
-            native_role = raw_role.lower() == role
-            if native_column:
-                preserve = native_role or content is not None
-            else:
-                preserve = raw_role.lower() == "tool" or (native_role and content is not None)
-            if structured or ("content" in item and "from" not in item and preserve):
+            # A native structured turn can intentionally have no answer.
+            # When content is absent, value can still narrate a call or refusal.
+            structured = any(item.get(k) for k in (
+                "tool_call_id", "function_call", "refusal", "reasoning", "reasoning_content",
+            ))
+            if item.get("tool_calls") or ("content" in item and structured):
                 out.append(message({**item, "role": role}, role))
                 continue
-            alternative = item.get("value")
-        else:
-            content, alternative = item.get("value"), item.get("content")
-        blank = content is None or (isinstance(content, str) and not content.strip())
-        if blank and alternative is not None:
-            content = alternative
+        # Treat nulls as padding. Preserve deliberate empty strings unless
+        # the turn also uses ShareGPT fields or speaker names.
+        sharegpt = not explicit_role or "from" in item or raw_role.lower() in {"human", "gpt"}
+        primary, fallback = ("content", "value") if explicit_role else ("value", "content")
+        content = item.get(primary)
+        blank = isinstance(content, str) and not content.strip()
+        if (content is None or (sharegpt and blank)) and item.get(fallback) is not None:
+            content = item[fallback]
         out.append(message({**item, "role": role, "content": content}, role))
     return out
 
@@ -117,7 +113,7 @@ def normalize_sharegpt_messages(conversations: Any, *, native_column: bool = Fal
 def normalize_messages_column(messages: Any) -> list[dict[str, Any]]:
     """Normalize message lists while retaining support for other native shapes."""
     if is_sharegpt_conversations(messages):
-        return normalize_sharegpt_messages(messages, native_column=True)
+        return normalize_sharegpt_messages(messages)
     return coerce_messages(messages)
 
 

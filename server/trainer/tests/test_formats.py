@@ -192,6 +192,29 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             messages = normalize_traces([{column: turns}])[0]["messages"]
             self.assertEqual(messages[0], {"role": "tool", "content": "Result"})
 
+    def test_sharegpt_fallback_depends_on_turn_shape_in_both_columns(self) -> None:
+        turns = [
+            {"role": "human", "content": "", "value": "Question"},
+            {"role": "gpt", "content": "  ", "value": "Answer"},
+            {"role": "user", "content": None, "value": "Next"},
+            {"role": "assistant", "function_call": {"name": "lookup"}, "value": "Calling lookup"},
+            {"role": "tool", "content": None, "value": "Result"},
+            {"role": "assistant", "refusal": "no", "value": "No thanks"},
+            {"role": "assistant", "content": None, "value": "Final"},
+        ]
+        for column in ("conversations", "messages"):
+            with self.subTest(column=column):
+                messages = normalize_traces([{column: turns}])[0]["messages"]
+                self.assertEqual([msg["content"] for msg in messages], [
+                    "Question", "Answer", "Next", "Calling lookup", "Result", "No thanks", "Final",
+                ])
+
+    def test_reasoning_is_not_replaced_by_metadata(self) -> None:
+        turn = {"role": "assistant", "content": None, "reasoning_content": "thinking", "value": "metadata"}
+        for column in ("conversations", "messages"):
+            messages = normalize_traces([{column: [{"from": "human", "value": "Hi"}, turn]}])[0]["messages"]
+            self.assertEqual(messages[1], {"role": "assistant", "content": "", "reasoning_content": "thinking"})
+
     def test_native_alias_with_empty_content_keeps_it(self) -> None:
         row = {"messages": [
             {"role": "user", "content": "Hi"},
@@ -207,7 +230,7 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 {"role": "assistant", "content": "", "value": "metadata"},
                 {"role": "assistant", "content": "  ", "value": "metadata"},
                 {"role": "assistant", "content": None, "function_call": {"name": "lookup"}, "value": "metadata"},
-                {"role": "tool", "content": None, "value": "metadata"},
+                {"role": "tool", "content": None, "tool_call_id": "lookup", "value": "metadata"},
                 {"role": "assistant", "content": None, "refusal": "no", "value": "metadata"},
             ]
             messages = normalize_traces([{column: turns}])[0]["messages"]
