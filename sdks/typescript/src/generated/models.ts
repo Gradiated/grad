@@ -1593,7 +1593,7 @@ export interface PlanRunResponse {
   resolvedConfig: ResolvedRunConfig;
   /** The dataset version the run would pin. */
   datasetVersion: number;
-  /** Records the recipe can train on (the rest are skipped; a warning says why). */
+  /** Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context. */
   usableRecords: number;
   /** Records in the dataset version. */
   totalRecords: number;
@@ -1724,6 +1724,7 @@ export interface RecipeSpec {
   adapter?: AdapterSpec | undefined;
   lr?: "auto" | number | undefined;
   lrScale?: number | undefined;
+  /** Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does. */
   batchSize?: number | undefined;
   epochs?: number | undefined;
   schedule?: "linear" | "cosine" | "constant" | undefined;
@@ -1856,7 +1857,7 @@ export interface RenderedDatum {
 }
 
 export interface ResolvedRunConfig {
-  /** The version of the rules that resolved the `auto` defaults (`auto@2`); a config keeps resolving the same way. */
+  /** Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule. */
   ruleVersion: string;
   dataset: string;
   /** The pinned dataset version. */
@@ -1884,7 +1885,7 @@ export interface ResolvedRunConfig {
   };
   /** The resolved learning rate. */
   lr: number;
-  /** Where `lr` came from: the calibrated rule (`auto@2: calibrated for ... at batch 128, sqrt batch scaling`) or the value you passed. */
+  /** Where `lr` came from: the versioned calibration rule with square-root batch scaling or the value you passed. */
   lrSource: string;
   /** Training examples per optimizer step. */
   batchSize: number;

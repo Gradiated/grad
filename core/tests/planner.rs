@@ -40,6 +40,429 @@ fn split_groups_stay_together_and_snapshot_version_survives() {
 }
 
 #[test]
+fn sft_auto_batch_targets_steps_after_the_split_without_adding_epochs() {
+    let records: Vec<_> = (0..1000)
+        .map(|i| json!({"id":format!("42-{i}"), "prompt":"Q", "completion":"A"}))
+        .collect();
+    let resolve = |recipe| plan(&request(recipe), &records, 1).unwrap();
+    let auto = resolve(json!({"kind":"sft"}));
+    let config = &auto["resolved_config"];
+    assert_eq!(config["split"]["train_records"], 900);
+    assert_eq!(config["rule_version"], "auto@3");
+    assert_eq!(config["batch_size"], 8);
+    assert_eq!(config["epochs"], 1);
+    assert_eq!(auto["estimated_steps"], 113);
+    assert!(!auto["warnings"].to_string().contains("below the 100 steps"));
+
+    let large = resolve(json!({"kind":"sft","batch_size":128}));
+    assert_eq!(large["resolved_config"]["rule_version"], "auto@3");
+    assert_eq!(large["estimated_steps"], 8);
+    assert!(large["warnings"]
+        .to_string()
+        .contains("below the 100 steps"));
+    assert_eq!(large["estimated_tokens"], auto["estimated_tokens"]);
+    assert_eq!(large["estimated_cost_usd"], auto["estimated_cost_usd"]);
+    let explicit = resolve(json!({"kind":"sft","batch_size":8}));
+    assert_eq!(config["lr"], explicit["resolved_config"]["lr"]);
+
+    let twice = resolve(json!({"kind":"sft","epochs":2,"lr":0.001}));
+    assert_eq!(twice["resolved_config"]["batch_size"], 16);
+    assert_eq!(twice["resolved_config"]["lr"], 0.001);
+    assert_eq!(twice["estimated_steps"], 114);
+}
+
+#[test]
+fn sft_auto_batch_respects_the_floor_and_counts_partial_batches() {
+    for (n, epochs, batch, steps) in [
+        (792, 1, 8, 99),
+        (793, 1, 8, 100),
+        (1584, 1, 8, 198),
+        (1585, 1, 16, 100),
+        (12673, 1, 128, 100),
+        (392, 2, 8, 98),
+        (393, 2, 8, 100),
+        (784, 2, 8, 196),
+        (785, 2, 16, 100),
+    ] {
+        let mut req = request(json!({"kind":"sft","epochs":epochs}));
+        req["split"] = json!({"eval_fraction":0.0});
+        let p = plan(&req, &vec![record(); n], 1).unwrap();
+        assert_eq!(p["resolved_config"]["batch_size"], batch);
+        assert_eq!(p["estimated_steps"], steps);
+        assert_eq!(
+            p["warnings"].to_string().contains("below the 100 steps"),
+            steps < 100
+        );
+    }
+}
+
+#[test]
+fn sft_warning_distinguishes_the_auto_floor_from_a_manual_batch() {
+    let rows = vec![record(); 500];
+    let mut req = request(json!({"kind":"sft"}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let auto = plan(&req, &rows, 1).unwrap();
+    assert_eq!(auto["estimated_steps"], 63);
+    let warnings = auto["warnings"].to_string();
+    assert!(warnings.contains("minimum automatic batch size of 8"));
+    assert!(!warnings.contains("use batch_size="));
+
+    req["recipe"]["batch_size"] = json!(8);
+    let manual = plan(&req, &rows, 1).unwrap();
+    assert!(manual["warnings"].to_string().contains("use batch_size=5"));
+}
+
+#[test]
+fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
+    let mut req = request(json!({"kind":"sft"}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let mut rows = vec![record(); 900];
+    let clean = plan(&req, &rows, 1).unwrap();
+    rows.resize(1599, json!({"prompt":"Unanswered"}));
+    rows.push(json!({"messages":[
+        {"role":"user","content":"Q"},
+        {"role":"assistant","content":"A","train":false}
+    ]}));
+    let p = plan(&req, &rows, 1).unwrap();
+    assert_eq!(p["usable_records"], 900);
+    assert_eq!(p["resolved_config"]["batch_size"], 8);
+    assert_eq!(p["estimated_steps"], 113);
+    assert_eq!(p["estimated_tokens"], clean["estimated_tokens"]);
+    assert!(p["warnings"].to_string().contains("700 of 1600"));
+    assert!(!p["warnings"].to_string().contains("below the 100 steps"));
+    assert_eq!(
+        p,
+        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@3")).unwrap()
+    );
+
+    let legacy = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(legacy["resolved_config"]["rule_version"], "auto@2");
+    assert_eq!(legacy["resolved_config"]["batch_size"], 128);
+    assert_eq!(legacy["estimated_steps"], 13);
+    req["recipe"]["batch_size"] = json!(16);
+    let explicit = plan(&req, &rows, 1).unwrap();
+    assert_eq!(explicit["estimated_steps"], 57);
+    assert!(explicit["warnings"]
+        .to_string()
+        .contains("900 training examples at batch 16"));
+    let resumed = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(resumed["resolved_config"]["batch_size"], 16);
+    assert_eq!(resumed["estimated_steps"], 100);
+}
+
+#[test]
+fn saved_rules_must_be_supported_by_the_recipe() {
+    for rule in ["auto@1", "auto@4"] {
+        let req = request(json!({"kind":"sft"}));
+        let err = grad_core::plan_with_rule(&req, &[record()], 1, Some(rule)).unwrap_err();
+        assert!(err.to_string().contains("Unsupported saved SFT rule"));
+    }
+    let req = request(json!({"kind":"dpo"}));
+    let rows = [json!({"prompt":"Q","chosen":"yes","rejected":"no"})];
+    assert_eq!(
+        grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap(),
+        plan(&req, &rows, 1).unwrap()
+    );
+    for rule in ["auto@1", "auto@3", "invalid"] {
+        let err = grad_core::plan_with_rule(&req, &rows, 1, Some(rule)).unwrap_err();
+        assert!(err.to_string().contains("Unsupported saved DPO rule"));
+    }
+}
+
+#[test]
+fn sft_counts_only_loss_tokens_inside_the_context_window() {
+    let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let long = "x ".repeat(3000);
+    let mut rows = vec![record(); 900];
+    let clean = plan(&req, &rows, 1).unwrap();
+    rows.resize(1600, json!({"prompt":long,"completion":"A"}));
+    let p = plan(&req, &rows, 1).unwrap();
+    // Estimates inform sizing, but cannot prove a record is unusable.
+    assert_eq!(p["usable_records"], 1600);
+    assert_eq!(p["resolved_config"]["batch_size"], 8);
+    assert_eq!(p["estimated_steps"], 113);
+    assert_eq!(p["estimated_tokens"], clean["estimated_tokens"]);
+    assert!(p["warnings"].to_string().contains("700 of 1600"));
+    let old = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(old["usable_records"], 1600);
+    assert_eq!(old["estimated_steps"], 13);
+
+    let system = json!({"messages":[{"role":"system","content":long},
+        {"role":"user","content":"Q"},{"role":"assistant","content":"A"}]});
+    let p = plan(&req, &[system], 1).unwrap();
+    assert!(p["warnings"]
+        .to_string()
+        .contains("All eligible training rows are uncertain"));
+    let multi = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":"A"},{"role":"user","content":long},
+        {"role":"assistant","content":"B"}]});
+    let p = plan(&req, std::slice::from_ref(&multi), 1).unwrap();
+    assert_eq!(p["trained_token_fraction"], 0.);
+    req["recipe"]["train_on"] = json!("all_assistant");
+    let kept = plan(&req, &[multi], 1).unwrap();
+    assert_eq!(kept["estimated_tokens"], 2048);
+    assert_eq!(kept["trained_token_fraction"], 0.001);
+}
+
+#[test]
+fn sft_estimates_cannot_veto_trainable_prompts() {
+    for prompt in [
+        "<think>\n</think>\n".repeat(200),
+        "<|fim_pad|>".repeat(300),
+        "a".repeat(4000),
+    ] {
+        let rows = vec![json!({"prompt":prompt, "completion":"A"}); 17];
+        for batch in [None, Some(16)] {
+            let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+            req["split"] = json!({"eval_fraction":0.0});
+            if let Some(size) = batch {
+                req["recipe"]["batch_size"] = json!(size);
+            }
+            let p = plan(&req, &rows, 1).unwrap();
+            assert_eq!(p["usable_records"], 17);
+            assert_eq!(p["estimated_steps"], if batch.is_some() { 2 } else { 3 });
+            assert!(p["estimated_tokens"].as_u64().unwrap() > 0);
+        }
+    }
+}
+
+#[test]
+fn sft_distinguishes_empty_answers_from_missing_loss() {
+    let req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+    let p = plan(&req, &[json!({"prompt":"Q","completion":""})], 1).unwrap();
+    assert_eq!(p["usable_records"], 1);
+    assert!(p["warnings"]
+        .to_string()
+        .contains("empty assistant answers"));
+    let multi = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":"A"},{"role":"user","content":"Q2"},
+        {"role":"assistant","content":""}]});
+    let p = plan(&req, &[multi], 1).unwrap();
+    assert!(p["warnings"]
+        .to_string()
+        .contains("empty assistant answers"));
+    let long = "x ".repeat(3000);
+    for row in [
+        json!({"prompt":long}),
+        json!({"messages":[{"role":"user","content":long},{"role":"assistant","content":"A","train":false}]}),
+    ] {
+        let err = plan(&req, &[row], 1).unwrap_err().to_string();
+        assert!(err.contains("no trained assistant tokens"));
+        assert!(!err.contains("truncation"));
+    }
+}
+
+fn vision_catalog(template: &str) -> grad_core::Catalog {
+    let models = json!([{
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007},
+        "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+        "modalities":["text","image"],"template_revision":template
+    }]);
+    grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap()
+}
+
+#[test]
+fn sft_estimates_lost_media_separately_from_trailing_text() {
+    let mut req = request(
+        json!({"kind":"sft","model":"test/vision","train_on":"all_assistant","batch_size":1}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let long = json!({"type":"text","text":"x ".repeat(3000)});
+    let literal = json!({"type":"text","text":"<|vision_start|>"});
+    let padding = json!({"type":"text","text":"<|audio|><|image_pad|>"});
+    let audio = json!({"type":"text","text":"<|audio|>"});
+    for (template, parts, steps) in [
+        ("qwen3.5@1", json!([long, image]), 1),
+        ("qwen3.5@1", json!([image, long, literal]), 1),
+        ("qwen3.5@1", json!([image, long, padding]), 1),
+        ("qwen3.5@1", json!([long, padding]), 2),
+        ("qwen3.5@1", json!([image, long, audio]), 2),
+        ("qwen3.5@1", json!([long, literal]), 2),
+        ("gemma4-e@1", json!([long, audio]), 2),
+        ("gemma4-e@1", json!([image, long]), 2),
+        ("gemma4-e@1", json!([image, long, audio]), 1),
+    ] {
+        let row = json!({"messages":[{"role":"user","content":"Q"},
+            {"role":"assistant","content":"A"},{"role":"user","content":parts},
+            {"role":"assistant","content":"B"}]});
+        let p = vision_catalog(template)
+            .plan(&req, &[record(), row], 1)
+            .unwrap();
+        assert_eq!(p["estimated_steps"], steps, "{template}");
+    }
+}
+
+#[test]
+fn qwen_checks_vision_markers_in_later_rendered_segments() {
+    let mut req = request(
+        json!({"kind":"sft","model":"test/vision","train_on":"all_assistant","batch_size":1}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let catalog = vision_catalog("qwen3.5@1");
+    for tail in [
+        json!({"role":"tool","content":"<|vision_start|>"}),
+        json!({"role":"assistant","content":"<|vision_end|>"}),
+        json!({"role":"assistant","reasoning_content":"<|vision_start|>","content":"B"}),
+    ] {
+        let row = json!({"messages":[
+            {"role":"user","content":"Q"},{"role":"assistant","content":"A"},
+            {"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}},
+                {"type":"text","text":"x ".repeat(3000)}
+            ]},tail
+        ]});
+        let p = catalog.plan(&req, &[record(), row], 1).unwrap();
+        assert_eq!(p["estimated_steps"], 1, "{tail}");
+    }
+}
+
+#[test]
+fn sft_expands_only_structured_media() {
+    let mut req = request(json!({"kind":"sft","model":"test/vision","batch_size":1}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    for (template, parts, images) in [
+        (
+            "qwen3.5@1",
+            json!([{"type":"text","text":"<|image_pad|>".repeat(3)}]),
+            0,
+        ),
+        (
+            "gemma4-e@1",
+            json!([{"type":"text","text":"<|image|>".repeat(3)}]),
+            0,
+        ),
+        (
+            "gemma4-e@1",
+            json!([image, {"type":"text","text":"<|audio|><|audio|>"}]),
+            1,
+        ),
+    ] {
+        let row = json!({"messages":[{"role":"user","content":parts},{"role":"assistant","content":"A"}]});
+        let catalog = vision_catalog(template);
+        let rows = [record(), row];
+        let p = catalog.plan(&req, &rows, 1).unwrap();
+        assert_eq!(p["estimated_steps"], 2, "{template}");
+        let legacy = catalog
+            .plan_with_rule(&req, &rows, 1, Some("auto@2"))
+            .unwrap();
+        assert!(legacy["estimated_tokens"].as_u64().unwrap() > 1024);
+        let preview = catalog.preview_options(&rows[1], &req["recipe"]).unwrap();
+        let tokens = preview["estimated_tokens"].as_u64().unwrap();
+        assert!(
+            (images * 512..images * 512 + 64).contains(&tokens),
+            "{template}: {tokens}"
+        );
+    }
+}
+
+#[test]
+fn gemma_warns_only_for_an_empty_rendered_turn_with_a_trained_stop() {
+    let catalog = vision_catalog("gemma4-e@1");
+    let req = request(json!({"kind":"sft","model":"test/vision","train_on":"all_assistant"}));
+    for (a, b, warn) in [("", "A", false), ("A", "", false), ("", "", true)] {
+        let row = json!({"messages":[{"role":"user","content":"Q"},
+            {"role":"assistant","content":a},{"role":"assistant","content":b}]});
+        let p = catalog.plan(&req, &[row], 1).unwrap();
+        assert_eq!(
+            p["warnings"]
+                .to_string()
+                .contains("empty assistant answers"),
+            warn,
+            "{a:?} {b:?}"
+        );
+    }
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let row = json!({"messages":[{"role":"user","content":[image,image]},
+        {"role":"assistant","content":""}]});
+    let warnings = catalog.plan(&req, &[row], 1).unwrap()["warnings"].to_string();
+    assert!(warnings.contains("empty assistant answers"));
+    assert!(warnings.contains("All eligible training rows are uncertain"));
+}
+
+#[test]
+fn sft_warns_when_an_earlier_trained_thought_is_stripped_and_only_the_stop_remains() {
+    let row = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","reasoning_content":"thinking","content":""},
+        {"role":"user","content":"Q2"},{"role":"assistant","content":"B"}]});
+    for (template, preserve, warn) in [
+        ("qwen3@3", false, true),
+        ("qwen3.5@1", false, true),
+        ("qwen3.5@1", true, false),
+        ("qwen3.8@1", false, false),
+        ("gemma4-e@1", false, true),
+    ] {
+        let req = request(
+            json!({"kind":"sft","model":"test/vision","train_on":"all_assistant",
+            "preserve_thinking":preserve}),
+        );
+        let p = vision_catalog(template)
+            .plan(&req, std::slice::from_ref(&row), 1)
+            .unwrap();
+        assert_eq!(
+            p["warnings"]
+                .to_string()
+                .contains("empty assistant answers"),
+            warn,
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn sft_keeps_reasoning_and_truncation_warnings_consistent() {
+    let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3","batch_size":1}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let uncertain = json!({"messages":[{"role":"user","content":"x ".repeat(3000)},
+        {"role":"assistant","content":"A","reasoning_content":"Thinking."}]});
+    let p = plan(&req, &[record(), uncertain], 1).unwrap();
+    assert_eq!(p["estimated_steps"], 1);
+    let warnings = p["warnings"].to_string();
+    assert!(warnings.contains("estimated to exceed 2048 tokens"));
+    assert!(!warnings.contains("0% of assistant turns"));
+}
+
+#[test]
+fn qwen_special_tokens_count_in_all_prompt_segments() {
+    let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3","batch_size":1}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let tags = "<|fim_pad|>".repeat(300);
+    let row = json!({"messages":[
+        {"role":"system","content":tags},
+        {"role":"user","content":"Q"},
+        {"role":"assistant","content":tags,"reasoning_content":tags},
+        {"role":"user","content":"Q2"},
+        {"role":"assistant","content":"A"}
+    ]});
+    let rows = [record(), row];
+    let p = plan(&req, &rows, 1).unwrap();
+    assert_eq!(p["estimated_steps"], 2);
+    assert!(p["estimated_tokens"].as_u64().unwrap() < 1100);
+    let legacy = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert!(legacy["estimated_tokens"].as_u64().unwrap() > 2048);
+}
+
+#[test]
+fn sft_retains_assistant_reasoning_without_visible_answer_text() {
+    let req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+    let row = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":null,"reasoning_content":"Working it out."}]});
+    let p = plan(&req, &[row], 1).unwrap();
+    assert_eq!(p["usable_records"], 1);
+    assert!(p["trained_token_fraction"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
+fn preference_training_keeps_its_existing_auto_batch() {
+    let records = vec![json!({"prompt":"Q","chosen":"yes","rejected":"no"}); 1000];
+    let p = plan(&request(json!({"kind":"dpo"})), &records, 1).unwrap();
+    assert_eq!(p["resolved_config"]["batch_size"], 128);
+    assert_eq!(p["resolved_config"]["rule_version"], "auto@2");
+}
+
+#[test]
 fn preview_mask_matches_the_plan_and_explicit_turn_overrides() {
     let row = json!({"messages":[
         {"role":"system","content":"Be brief."},
@@ -132,6 +555,8 @@ fn malformed_recipes_are_never_silently_downgraded() {
         json!({"kind":"sft","lr":0}),
         json!({"kind":"sft","epochs":0}),
         json!({"kind":"sft","batch_size":4097}),
+        json!({"kind":"sft","max_steps":10}),
+        json!({"kind":"sft","sft_v3":false}),
         json!({"kind":"sft","optimizer":{"betas":[0.9,1]}}),
         json!({"kind":"sft","checkpoint_ttl_days":0}),
         json!({"kind":"sft","warmup":0.55}),

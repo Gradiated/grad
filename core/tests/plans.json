@@ -16,7 +16,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -31,7 +31,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.00025,
-        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -85,7 +85,7 @@
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
         "Training thinking model 'test/tiny-qwen3' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   },
@@ -158,7 +158,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -173,7 +173,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.0005,
-        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 3,
         "schedule": "linear",
@@ -210,23 +210,23 @@
       "usable_records": 1,
       "total_records": 1,
       "estimated_steps": 3,
-      "estimated_tokens": 1176,
-      "estimated_cost_usd": 0.001176,
+      "estimated_tokens": 1041,
+      "estimated_cost_usd": 0.001041,
       "estimated_duration_s": 9,
       "min_gpu_memory_gb": 1,
       "price_per_million_tokens": 1,
-      "trained_token_fraction": 0.1301,
+      "trained_token_fraction": 0.1037,
       "labeling": null,
       "teacher": null,
       "cost_breakdown": {
-        "train_usd": 0.001176,
+        "train_usd": 0.001041,
         "teacher_usd": 0,
         "eval_usd": 0
       },
       "router_summary": null,
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
-        "1 training example at batch 8 is 1 step per epoch (3 over 3 epochs), below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch (3 over 3 epochs), below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   },
@@ -291,7 +291,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -306,7 +306,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.000125,
-        "lr_source": "auto@2: calibrated for qwen/qwen3.5-9b at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for qwen/qwen3.5-9b at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -360,7 +360,7 @@
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
         "Training thinking model 'qwen/qwen3.5-9b' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size.",
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples.",
         "eval_every=9 is more than the 1 estimated steps; the held-out split is evaluated only at the end."
       ]
     }
@@ -390,7 +390,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -405,7 +405,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.000075,
-        "lr_source": "auto@2: calibrated for qwen/qwen3.8-27b at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for qwen/qwen3.8-27b at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -458,7 +458,7 @@
       "router_summary": null,
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   },
@@ -1780,7 +1780,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -1889,7 +1889,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -1904,7 +1904,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.000175,
-        "lr_source": "auto@2: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -1957,7 +1957,7 @@
       "router_summary": null,
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   },
@@ -2004,7 +2004,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -2019,7 +2019,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.00025,
-        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -2056,16 +2056,16 @@
       "usable_records": 1,
       "total_records": 1,
       "estimated_steps": 1,
-      "estimated_tokens": 84,
-      "estimated_cost_usd": 0.000084,
+      "estimated_tokens": 69,
+      "estimated_cost_usd": 0.000069,
       "estimated_duration_s": 9,
       "min_gpu_memory_gb": 1,
       "price_per_million_tokens": 1,
-      "trained_token_fraction": 0.5833,
+      "trained_token_fraction": 0.4928,
       "labeling": null,
       "teacher": null,
       "cost_breakdown": {
-        "train_usd": 0.000084,
+        "train_usd": 0.000069,
         "teacher_usd": 0,
         "eval_usd": 0
       },
@@ -2073,7 +2073,7 @@
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
         "Training thinking model 'test/tiny-qwen3' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   },
@@ -2120,7 +2120,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -2135,7 +2135,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.000175,
-        "lr_source": "auto@2: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -2189,7 +2189,7 @@
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
         "Training thinking model 'qwen/qwen3.5-2b' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   },
@@ -2233,7 +2233,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -2248,7 +2248,7 @@
           "train_multimodal_projector": true
         },
         "lr": 0.000175,
-        "lr_source": "auto@2: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for qwen/qwen3.5-2b at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -2302,7 +2302,7 @@
       "warnings": [
         "The eval split is empty; eval metrics will be unavailable. Add records or raise split.eval_fraction.",
         "Training thinking model 'qwen/qwen3.5-2b' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   },
@@ -2668,7 +2668,7 @@
     ],
     "expected": {
       "resolved_config": {
-        "rule_version": "auto@2",
+        "rule_version": "auto@3",
         "dataset": "local",
         "dataset_version": 1,
         "name": "trial",
@@ -2683,7 +2683,7 @@
           "train_multimodal_projector": false
         },
         "lr": 0.00025,
-        "lr_source": "auto@2: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
+        "lr_source": "auto@3: calibrated for test/tiny-qwen3 at batch 128, sqrt batch scaling",
         "batch_size": 8,
         "epochs": 1,
         "schedule": "linear",
@@ -2736,7 +2736,7 @@
       "router_summary": null,
       "warnings": [
         "Training thinking model 'test/tiny-qwen3' with thinking='auto', but 0% of assistant turns contain <think> reasoning. Pass thinking='off' if non-thinking answers are intended, or verify your traces include <think>...</think> reasoning.",
-        "1 training example at batch 8 is 1 step per epoch, below the 100 steps we recommend; consider more data, more epochs or a smaller batch_size."
+        "With 1 training example and the minimum automatic batch size of 8, Grad estimates 1 step per epoch, below the 100 steps we recommend. Add epochs or training examples."
       ]
     }
   }

@@ -30,6 +30,29 @@ fn data(home: &TempDir, args: &[&str]) -> Value {
 }
 
 #[test]
+fn sft_validation_distinguishes_eligibility_from_tokenization() {
+    let home = TempDir::new().unwrap();
+    let row = json!({"prompt":"x ".repeat(3000),"completion":"A"});
+    std::fs::write(home.path().join("long.jsonl"), row.to_string()).unwrap();
+    let result = command(
+        &home,
+        &[
+            "validate",
+            "long.jsonl",
+            "--recipe",
+            "sft",
+            "--model",
+            "test/tiny-qwen3",
+        ],
+    );
+    assert!(result.status.success());
+    let output = String::from_utf8_lossy(&result.stdout);
+    assert!(output.contains("after tokenization"));
+    assert!(output.contains("Training may have no usable examples"));
+    assert!(!output.contains("records are usable"));
+}
+
+#[test]
 fn inspect_and_validate_do_not_print_record_values() {
     let home = TempDir::new().unwrap();
     let example = json!({"messages":[{"role":"user","content":"private fixture"},{"role":"assistant","content":"Hi"}]});
