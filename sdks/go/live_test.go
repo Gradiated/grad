@@ -1,9 +1,8 @@
 package grad_test
 
 // Live tests: the docs' Go snippets, nearly verbatim, against a real grad-server
-// started by tests/harness/stack.ts. They skip when server/api/node_modules is
-// missing (pnpm -C server/api install --frozen-lockfile), with -short, or with
-// GRAD_SKIP_LIVE=1.
+// started by grad-test-stack. They skip when the binary has not been built,
+// with -short, or with GRAD_SKIP_LIVE=1.
 
 import (
 	"bufio"
@@ -62,12 +61,22 @@ func startStack(t *testing.T, args ...string) *liveStack {
 		t.Skip("live tests disabled (-short or GRAD_SKIP_LIVE=1)")
 	}
 	root := repoRoot(t)
-	tsx := filepath.Join(root, "server", "api", "node_modules", ".bin", "tsx")
-	if _, err := os.Stat(tsx); err != nil {
-		t.Skipf("skipping live test: %s missing (pnpm -C server/api install --frozen-lockfile)", tsx)
+	harness := os.Getenv("GRAD_TEST_STACK")
+	if harness == "" {
+		target := os.Getenv("CARGO_TARGET_DIR")
+		if target == "" {
+			target = "target"
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(root, target)
+		}
+		harness = filepath.Join(target, "debug", "grad-test-stack")
+		if _, err := os.Stat(harness); os.IsNotExist(err) {
+			t.Skipf("skipping live test: %s not built", harness)
+		}
 	}
-	cmd := exec.Command(tsx, append([]string{filepath.Join(root, "tests", "harness", "stack.ts"), "--auth", "api_key"}, args...)...)
-	cmd.Dir = filepath.Join(root, "server", "api")
+	cmd := exec.Command(harness, append([]string{"--auth", "api_key"}, args...)...)
+	cmd.Dir = root
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

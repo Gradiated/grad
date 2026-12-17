@@ -1,61 +1,60 @@
 //! Live: a TrainerSession through a real grad-server and the torch trainer worker on the tiny
-//! CPU Qwen3 (tests/harness/stack.ts --worker torch). Skips without
-//! `server/api/node_modules/.bin/tsx`, with `GRAD_SKIP_LIVE=1`, or without
+//! CPU Qwen3 (grad-test-stack --worker torch). Skips without
+//! `grad-test-stack`, with `GRAD_SKIP_LIVE=1`, or without
 //! `GRAD_TRAINER_PYTHON` (a Python with torch, transformers and peft).
 
 use grad::*;
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
 struct Stack {
     child: Child,
-    stdin: Option<ChildStdin>,
     info: Value,
 }
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        // Closing stdin makes the harness tear everything down; SIGTERM as a backstop.
-        self.stdin.take();
-        let _ = Command::new("kill")
-            .arg(self.child.id().to_string())
-            .status();
+        // wait() closes the child's stdin, which triggers the stack's cleanup.
         let _ = self.child.wait();
     }
 }
 
 fn start_torch_stack() -> Option<Stack> {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let tsx = repo.join("server/api/node_modules/.bin/tsx");
+    let harness = std::env::var_os("GRAD_TEST_STACK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+            repo.join(target).join("debug/grad-test-stack")
+        });
+    if !harness.exists() && std::env::var_os("GRAD_TEST_STACK").is_none() {
+        eprintln!("skipping live test: {} not built", harness.display());
+        return None;
+    }
     let python = std::env::var("GRAD_TRAINER_PYTHON").ok().filter(|py| {
         Command::new(py)
             .args(["-c", "import torch, transformers, peft"])
             .status()
             .is_ok_and(|s| s.success())
     });
-    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") || !tsx.exists() || python.is_none() {
-        eprintln!("skipping the trainer live test: needs server/api deps and GRAD_TRAINER_PYTHON");
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") || python.is_none() {
+        eprintln!(
+            "skipping the trainer live test: needs live tests enabled and GRAD_TRAINER_PYTHON"
+        );
         return None;
     }
-    let mut child = Command::new(&tsx)
-        .args([
-            "../../tests/harness/stack.ts",
-            "--worker",
-            "torch",
-            "--auth",
-            "api_key",
-        ])
-        .current_dir(repo.join("server/api"))
+    let mut child = Command::new(harness)
+        .args(["--worker", "torch", "--auth", "api_key"])
+        .current_dir(repo)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("start harness");
-    let stdin = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -67,8 +66,8 @@ fn start_torch_stack() -> Option<Stack> {
         .recv_timeout(Duration::from_secs(600))
         .expect("harness did not report ready");
     let info = serde_json::from_str(line.trim())
-        .unwrap_or_else(|e| panic!("harness output {line:?}: {e}"));
-    Some(Stack { child, stdin, info })
+        .unwrap_or_else(|e| panic!("invalid harness response: {e}"));
+    Some(Stack { child, info })
 }
 
 #[tokio::test(flavor = "multi_thread")]

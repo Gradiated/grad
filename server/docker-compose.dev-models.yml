@@ -1,0 +1,23 @@
+# Add this file and --profile dev-models for tiny CPU training and eval tests.
+# The shared model catalog marks these artifacts test_only.
+services:
+  grad-server:
+    environment:
+      GRAD_DEV_MODELS: "1"
+      GRAD_INFERENCE_BASE_URL: "${GRAD_INFERENCE_BASE_URL:-http://grad-dev-inference:8000/v1}"
+      GRAD_JUDGE_BASE_URL: "${GRAD_JUDGE_BASE_URL:-${GRAD_INFERENCE_BASE_URL:-http://grad-dev-inference:8000/v1}}"
+      GRAD_JUDGE_MODELS_JSON: >-
+        ${GRAD_JUDGE_MODELS_JSON:-[{"id":"test/tiny-judge","price_per_million_tokens_usd":1}]}
+  grad-eval-worker:
+    depends_on:
+      grad-dev-inference:
+        condition: service_healthy
+        required: false
+    environment:
+      GRAD_INFERENCE_BASE_URL: "${GRAD_INFERENCE_BASE_URL:-http://grad-dev-inference:8000/v1}"
+      GRAD_JUDGE_BASE_URL: "${GRAD_JUDGE_BASE_URL:-${GRAD_INFERENCE_BASE_URL:-http://grad-dev-inference:8000/v1}}"
+      # grad-dev-inference generates one completion at a time.
+      EVAL_CONCURRENCY: "${GRAD_EVAL_CONCURRENCY:-2}"
+  grad-trainer:
+    environment:
+      GRAD_DEV_MODELS: "1"

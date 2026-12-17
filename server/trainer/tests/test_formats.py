@@ -111,6 +111,81 @@ class ConnectorTests(unittest.TestCase):
 
 
 class ConnectorEdgeCaseTests(unittest.TestCase):
+    def test_sharegpt_turns_keep_content_when_exporters_mix_field_names(self) -> None:
+        row = {
+            "conversations": [
+                {"from": "human", "content": "What happens next?"},
+                {"role": "assistant", "value": "Review the report."},
+                {"role": "user", "content": "Do I need another run?"},
+                {"from": "gpt", "value": "Use the existing report."},
+            ],
+        }
+        self.assertEqual(
+            normalize_traces([row])[0]["messages"],
+            [
+                {"role": "user", "content": "What happens next?"},
+                {"role": "assistant", "content": "Review the report."},
+                {"role": "user", "content": "Do I need another run?"},
+                {"role": "assistant", "content": "Use the existing report."},
+            ],
+        )
+
+    def test_sharegpt_turns_read_past_padded_columns(self) -> None:
+        for column in ("conversations", "messages"):
+            for pad in (None, "", "  "):
+                with self.subTest(column=column, pad=pad):
+                    turns = [
+                        {"from": pad, "role": "system", "value": "Be terse", "content": pad},
+                        {"from": "human", "role": pad, "value": pad, "content": "Question"},
+                        {"from": pad, "role": "gpt", "value": "Answer", "content": pad},
+                        {"from": pad, "role": "user", "value": "Next", "content": pad},
+                        {"from": "gpt-4o", "role": "assistant", "value": "Reply", "content": pad},
+                        {"from": pad, "role": "tool", "value": "Result", "content": pad},
+                        {"from": pad, "role": "assistant", "value": pad, "content": "Done"},
+                    ]
+                    self.assertEqual(normalize_traces([{column: turns}])[0]["messages"], [
+                        {"role": "system", "content": "Be terse"},
+                        {"role": "user", "content": "Question"},
+                        {"role": "assistant", "content": "Answer"},
+                        {"role": "user", "content": "Next"},
+                        {"role": "assistant", "content": "Reply"},
+                        {"role": "tool", "content": "Result"},
+                        {"role": "assistant", "content": "Done"},
+                    ])
+
+    def test_numeric_value_beside_empty_content_is_not_a_reply(self) -> None:
+        row = {"messages": [
+            {"role": "user", "content": "Hi", "value": 1},
+            {"role": "assistant", "content": "", "value": 0.8},
+            {"role": "assistant", "content": None, "value": 0.2},
+        ]}
+        for source in ("auto", "openai_chat"):
+            messages = normalize_traces([row], source=source)[0]["messages"]
+            self.assertEqual([m["content"] for m in messages], ["Hi", "", ""])
+
+    def test_value_can_hold_content_parts_or_a_numeric_answer(self) -> None:
+        row = {"conversations": [
+            {"role": "user", "content": None, "value": [{"type": "text", "text": "6*7?"}]},
+            {"role": "assistant", "value": 42},
+            {"from": "human", "value": "Are you sure?"},
+            {"from": "gpt", "content": "Yes, 42", "value": 0.9},
+        ]}
+        messages = normalize_traces([row])[0]["messages"]
+        self.assertEqual([m["content"] for m in messages], ["6*7?", "42", "Are you sure?", "Yes, 42"])
+
+    def test_native_content_is_not_replaced_by_a_value_extension(self) -> None:
+        calls = [{"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]
+        row = {"messages": [
+            {"role": "user", "content": "Hi", "value": "label"},
+            {"role": "assistant", "content": None, "tool_calls": calls, "value": "label"},
+            {"role": "assistant", "content": None, "function_call": {"name": "lookup"}, "value": "label"},
+            {"role": "assistant", "content": "", "refusal": "no", "value": "label"},
+        ]}
+        for source in ("auto", "openai_chat"):
+            messages = normalize_traces([row], source=source)[0]["messages"]
+            self.assertEqual([m["content"] for m in messages], ["Hi", None, "", ""])
+            self.assertEqual(messages[1]["tool_calls"], calls)
+
     def test_openinference_and_otlp_list_attributes(self) -> None:
         openinference = {
             "span_id": "s",

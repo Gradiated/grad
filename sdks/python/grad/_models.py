@@ -188,7 +188,7 @@ class CursorTrail:
     """Remembers the cursors a list walk has followed so a server that repeats one cannot loop it forever.
 
     :meth:`follow` returns the cursor to request next, or ``None`` when the walk is over
-    (no ``next_cursor``, or an empty page), and raises :class:`grad.PaginationLoopError`
+    (no ``next_cursor``, or an empty page unless ``allow_empty=True``), and raises :class:`grad.PaginationLoopError`
     when ``next_cursor`` repeats a cursor this walk already requested.
     """
 
@@ -202,9 +202,9 @@ class CursorTrail:
         self._pages += 1
         return self._pages
 
-    def follow(self, next_cursor: Any, data: Sequence[Any], *, page_id: int = 0) -> str | None:
+    def follow(self, next_cursor: Any, data: Sequence[Any], *, page_id: int = 0, allow_empty: bool = False) -> str | None:
         """The next cursor to request after a page with ``data`` and ``next_cursor``."""
-        if not next_cursor or not data:
+        if not next_cursor or (not data and not allow_empty):
             return None
         cursor = str(next_cursor)
         owner = self._owners.get(cursor)
@@ -678,7 +678,7 @@ class Plan(APIObject):
     estimated_tokens: int = 0
     estimated_cost_usd: float = 0.0
     estimated_duration_s: int = 0
-    """Wall-clock estimate on one H100 80 GB (model load, training, evals, checkpoints)."""
+    """Cloud wall-clock estimate including model load, training, evals and checkpoints."""
     min_gpu_memory_gb: float | None = None
     """GPU memory the run needs (the base's requirement plus a teacher loaded beside it)."""
     price_per_million_tokens: float = 0.0

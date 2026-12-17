@@ -1,0 +1,84 @@
+"""One recoverable optimizer checkpoint per unfinished direct run."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+
+from .runner_types import ResumeState
+
+
+@dataclass
+class LocalRun:
+    directory: Path
+    resume: ResumeState | None
+    latest: Path | None = None
+
+    @classmethod
+    def create(cls, directory: Path, plan: dict, records: Path, previous: str | None) -> LocalRun:
+        # Hash the actual ordered input. Equal row counts and a matching recipe
+        # are insufficient when a dataset has been edited in place.
+        with records.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        resume = None
+        if previous:
+            prior = Path(previous)
+            if (prior / "artifact.grad.tar.gz").exists():
+                raise ValueError("This run has already finished.")
+            saved = json.loads((prior / "plan.json").read_text())
+            if saved["resolved_config"] != plan["resolved_config"] or (prior / "records.sha256").read_text() != digest:
+                raise ValueError("Resume requires the original training configuration and records.")
+            try:
+                suffix = (prior / "latest").read_text().strip()
+            except FileNotFoundError as error:
+                raise ValueError("This run has no complete checkpoint yet.") from error
+            # A second save at the same step carries a generation suffix.
+            match = re.fullmatch(r"([1-9][0-9]*)(?:-[0-9]+)?", suffix)
+            if not match:
+                raise ValueError("Missing or invalid local checkpoint.")
+            resume = ResumeState(int(match[1]), prior / f"checkpoint-{suffix}")
+            if not resume.checkpoint_dir.is_dir():
+                raise ValueError("Missing or invalid local checkpoint.")
+        directory.mkdir(mode=0o700, parents=True)
+        (directory / "plan.json").write_text(json.dumps(plan, indent=2))
+        (directory / "records.sha256").write_text(digest)
+        if resume:
+            (directory / "resumed_from").write_text(str(resume.checkpoint_dir.resolve()))
+        return cls(directory, resume)
+
+    @property
+    def retry_from(self) -> ResumeState | None:
+        """This run's newest checkpoint, or the one it started from when it has saved none."""
+        if self.latest is None:
+            return self.resume
+        return ResumeState(int(self.latest.name.split("-")[1]), self.latest)
+
+    def save(self, step: int, _score: float | None, source: Path, _metadata: dict) -> None:
+        # The runner writes under this directory and removes source after the
+        # callback. Rename on the same filesystem and publish only complete state.
+        suffix = str(step)
+        generation = 0
+        while (checkpoint := self.directory / f"checkpoint-{suffix}").exists():
+            generation += 1
+            suffix = f"{step}-{generation}"
+        source.rename(checkpoint)
+        pointer = self.directory / "latest.tmp"
+        try:
+            pointer.write_text(suffix)
+            pointer.replace(self.directory / "latest")
+        except OSError:
+            shutil.rmtree(checkpoint, ignore_errors=True)
+            raise
+        if self.latest:
+            shutil.rmtree(self.latest)
+        self.latest = checkpoint
+
+    def finish(self) -> None:
+        # The canonical bundle is now durable. Free the optimizer and RNG state.
+        (self.directory / "latest").unlink(missing_ok=True)
+        if self.latest:
+            shutil.rmtree(self.latest)

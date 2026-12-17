@@ -131,7 +131,8 @@ def load_base(config, dtype):
 
 Causal-LM bundles are trained using each base model's exact Hugging Face `chat_template` (`qwen3@3`, `qwen3.5@1`, `qwen3.6@1`, `qwen3.8@1`, `gemma4@1`, `gemma4-e@1`). Render prompts at serving time with `tokenizer.apply_chat_template(...)` and tokenize with `add_special_tokens=False`.
 
-Check `thinking` and `preserve_thinking` in `manifest.json` to match serving kwargs:
+Check the chat settings in `manifest.json` when serving an adapter.
+- If `reasoning_effort` is present, pass it to the Qwen3.8 chat template to match the training prompt.
 - `thinking: "off"` matches `enable_thinking=False` (empty `<think>\n\n</think>\n\n` on Qwen3, empty thought channel on Gemma 4).
 - `preserve_thinking: true` kept reasoning from prior turns (on Qwen3.6, pass `chat_template_kwargs={"preserve_thinking": true}`; Qwen3.8 keeps prior reasoning by default).
 
