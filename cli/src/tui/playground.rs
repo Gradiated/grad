@@ -563,8 +563,15 @@ impl Model {
                     if msg.stats.as_ref().is_none_or(|stats| stats.stopped) {
                         continue;
                     }
-                    let has_answer = !msg.content.trim().is_empty();
-                    let replay_reasoning = !msg.reasoning.trim().is_empty()
+                    // Preserve literal whitespace answers, but don't treat padding
+                    // around a reasoning-only response as a visible answer.
+                    let has_reasoning = !msg.reasoning.trim().is_empty();
+                    let has_answer = if has_reasoning {
+                        !msg.content.trim().is_empty()
+                    } else {
+                        !msg.content.is_empty()
+                    };
+                    let replay_reasoning = has_reasoning
                         && match self.cfg.replay_reasoning {
                             ReasoningReplay::Never => false,
                             ReasoningReplay::WithAnswer => has_answer,
@@ -626,7 +633,7 @@ impl Model {
             self.finish_turn(id, None, None, true, Instant::now());
             self.set_toast(
                 Tone::Warn,
-                "Stopped. This exchange won’t be sent with follow-ups.",
+                "Stopped · not in history. Esc again to exit and show snippets.",
             );
         }
     }
@@ -1958,6 +1965,13 @@ fn generation_error(value: &Value) -> Option<String> {
     }
 }
 
+fn chat_reasoning(message: &Value) -> Option<&str> {
+    message["reasoning_content"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or_else(|| message["reasoning"].as_str())
+}
+
 /// Parse the joined data fields of one chat completion event.
 fn parse_sse_data(payload: &str) -> serde_json::Result<ParsedSseChunk> {
     let trimmed = payload.trim();
@@ -1981,11 +1995,7 @@ fn parse_sse_data(payload: &str) -> serde_json::Result<ParsedSseChunk> {
             if let Some(c) = delta.get("content").and_then(Value::as_str) {
                 out.content.push_str(c);
             }
-            if let Some(r) = delta
-                .get("reasoning_content")
-                .or_else(|| delta.get("reasoning"))
-                .and_then(Value::as_str)
-            {
+            if let Some(r) = chat_reasoning(delta) {
                 out.reasoning.push_str(r);
             }
         }
@@ -2350,11 +2360,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let reasoning = msg
-            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let reasoning = msg.and_then(chat_reasoning).unwrap_or_default().to_owned();
         if !content.is_empty() || !reasoning.is_empty() {
             let _ = tx.send(StreamEvent::Delta {
                 id: gen_id,
@@ -2784,6 +2790,22 @@ mod tests {
     }
 
     #[test]
+    fn completed_whitespace_answer_is_preserved_verbatim() {
+        let mut m = Model::new(sample_config());
+        let now = Instant::now();
+        let id = m.start_turn("send a newline".into(), now);
+        m.append_delta(id, "\n", "", now);
+        m.finish_turn(id, None, None, false, now);
+        assert_eq!(
+            m.api_messages(),
+            vec![
+                json!({"role":"user","content":"send a newline"}),
+                json!({"role":"assistant","content":"\n"}),
+            ]
+        );
+    }
+
+    #[test]
     fn reasoning_only_history_requires_a_completed_turn_and_replay() {
         for preserve in [
             ReasoningReplay::Never,
@@ -2862,7 +2884,7 @@ mod tests {
         m.append_delta(id, "partial answer", "", t0);
         assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::StopGeneration);
         m.stop_generation(&mut unbounded_channel().1);
-        assert!(m.toast.is_some());
+        assert!(render_to_string(&m, 80, 24).contains("Esc again to exit"));
         m.toast = None;
         for width in [32, 80] {
             let screen = render_to_string(&m, width, 24);
@@ -3002,6 +3024,29 @@ mod tests {
         };
         assert!(decoder.push(b'a').unwrap().is_none());
         assert!(decoder.push(b'b').is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_falls_back_to_reasoning_when_reasoning_content_is_null() {
+        let reply = json!({"reasoning_content":null,"reasoning":"step 1"});
+        let chunk = json!({"choices":[{"delta":reply}]});
+        for (mime, body) in [
+            (
+                "text/event-stream",
+                format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+            ),
+            (
+                "application/json",
+                json!({"choices":[{"message":reply}]}).to_string(),
+            ),
+        ] {
+            let mut rx = chat_events(mime, body).await;
+            assert!(
+                matches!(rx.try_recv(), Ok(StreamEvent::Delta { reasoning, .. }) if reasoning == "step 1"),
+                "{mime}"
+            );
+            assert!(matches!(rx.try_recv(), Ok(StreamEvent::Done { .. })));
+        }
     }
 
     #[tokio::test]
