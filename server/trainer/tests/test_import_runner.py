@@ -248,7 +248,9 @@ class ImportRunnerTests(TempDirCase):
                 {"type": "hf", "repo": "org/chats", "columns": {"messages": "conversations", "system": "sys"}},
                 connector="openai_chat",
             )
-        self.assertEqual(batches[0][0]["messages"][-1], {"role": "assistant", "content": ""})
+            _, unmapped = self.run_import({"type": "hf", "repo": "org/chats"}, connector="openai_chat")
+        for result in (batches, unmapped):
+            self.assertEqual(result[0][0]["messages"][-1], {"role": "assistant", "content": ""})
 
     def test_huggingface_source_with_column_mapping(self) -> None:
         rows = [{"conv": [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": "a"}], "other": i} for i in range(5)]

@@ -82,28 +82,34 @@ def _blank(value: Any) -> bool:
 
 
 _ChatLayout = Literal["conversations", "messages", "openai_chat"]
+_Prompt = Literal["native", "alias", "value"]
 
 
-def _use_value(item: dict[str, Any], layout: _ChatLayout, role: str, alias: bool, value_prompt: bool) -> bool:
+def _use_value(
+    item: dict[str, Any], layout: _ChatLayout, role: str, alias: bool, *, uniform: bool, prompt: _Prompt
+) -> bool:
     """Resolve missing or blank content on a turn with an explicit role."""
     if item.get("tool_calls") or item.get("value") is None or not _blank(item.get("content")):
         return False
     if "content" not in item:
         return True
+    speaker = not _blank(item.get("from"))
     if layout == "openai_chat":
-        # Only a non-native speaker with null content signals a mislabeled export.
-        return alias and item["content"] is None
-    if alias or not _blank(item.get("from")):
+        return (alias or speaker) and item["content"] is None
+    if alias or speaker:
         return True
-    if item.get("function_call") or item.get("refusal") or any(
-        isinstance(item.get(key), str) and item[key] for key in ("reasoning", "reasoning_content")
-    ):
+    if item.get("function_call") or item.get("refusal"):
         return False
+    if any(isinstance(item.get(k), str) and item[k] for k in ("reasoning", "reasoning_content")):
+        return role == "assistant" and prompt == "alias" and item["content"] is None
     if "from" in item:  # Tabular export with a padded speaker column.
         return True
-    if item["content"] is not None or item.get("tool_call_id"):
+    if item.get("tool_call_id"):
         return False
-    return value_prompt or (layout == "conversations" and role != "tool")
+    if uniform:
+        return True
+    inferred = prompt != "native" and role in {"user", "assistant", "tool"}
+    return item["content"] is None and (inferred or (layout == "conversations" and role != "tool"))
 
 
 def normalize_sharegpt_messages(
@@ -112,7 +118,13 @@ def normalize_sharegpt_messages(
     """Read ShareGPT aliases without treating native message extensions as answers."""
     if not isinstance(conversations, list):
         return coerce_messages(conversations)
-    value_prompt = False
+    # Only a consistent value column can establish the layout of leading
+    # turns. A later prompt must never reinterpret earlier native metadata.
+    uniform = all(
+        isinstance(t, dict) and _blank(t.get("content")) and not _blank(t.get("value"))
+        for t in conversations
+    ) and any(str(t.get("role") or "").strip().lower() in {"user", "human"} for t in conversations)
+    prompt: _Prompt = "native"
     out: list[dict[str, Any]] = []
     for item in conversations:
         if not isinstance(item, dict):
@@ -122,15 +134,20 @@ def normalize_sharegpt_messages(
         role = _SHAREGPT_ROLES.get(raw.lower(), raw)
         alias = raw.lower() in _SHAREGPT_ROLES and raw.lower() != role
         content, value = item.get("content"), item.get("value")
-        # Only the current prompt can disambiguate a reply padded with nulls.
-        # Do not infer a column from an intentionally empty native string.
+        # A ShareGPT exchange may switch text columns within a tabular
+        # export. A native prompt without the value column resets the hint.
         if role == "user":
-            value_prompt = bool(explicit) and (alias or (content is None and not _blank(value)))
+            if explicit and (alias or (prompt == "alias" and "value" in item)):
+                prompt = "alias"
+            elif explicit and content is None and not _blank(value):
+                prompt = "value"
+            else:
+                prompt = "native"
         turn = {**item, "role": role}
         if not explicit:
             if not _blank(value) or content is None:
                 turn["content"] = value
-        elif _use_value(item, layout, role, alias, value_prompt):
+        elif _use_value(item, layout, role, alias, uniform=uniform, prompt=prompt):
             turn["content"] = value
         out.append(message(turn, role))
     return out
@@ -143,7 +160,9 @@ def normalize_messages_column(messages: Any, *, openai_chat: bool = False) -> li
     return coerce_messages(messages)
 
 
-def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str]] | None:
+def detect_standard_layout(
+    row: dict[str, Any], *, openai_chat: bool = False
+) -> tuple[dict[str, Any], set[str]] | None:
     """Recognize standard public dataset layouts (ShareGPT/OpenHermes, Alpaca, QA/Math).
 
     Returns ``(normalized_fields, consumed_columns)`` or ``None`` when the row already carries
@@ -152,7 +171,9 @@ def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str
     if row.get("schema") == "grad.trajectory/1" or any(row.get(k) is not None for k in _PRIMARY_NATIVE_FIELDS):
         return None
     if is_sharegpt_conversations(row.get("conversations")):
-        msgs = normalize_sharegpt_messages(row["conversations"])
+        msgs = normalize_sharegpt_messages(
+            row["conversations"], layout="openai_chat" if openai_chat else "conversations"
+        )
         consumed = {"conversations"}
         sys_val = row.get("system")
         if isinstance(sys_val, str) and sys_val.strip():
@@ -193,7 +214,7 @@ def is_standard_layout(row: dict[str, Any]) -> bool:
 
 
 def parse_grad_trajectories(row: dict[str, Any], *, openai_chat: bool = False) -> dict[str, Any]:
-    detected = detect_standard_layout(row)
+    detected = detect_standard_layout(row, openai_chat=openai_chat)
     if detected is not None:
         record, consumed = detected
         for k in _AUX_NATIVE_FIELDS:

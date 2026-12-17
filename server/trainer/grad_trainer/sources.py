@@ -558,7 +558,7 @@ def hf_rows(source: dict[str, Any], *, openai_chat: bool = False) -> Iterator[Ro
             record = _map_hf_columns(row, columns, repo=repo, openai_chat=openai_chat)
             mapped_roots = {c.split(".", 1)[0] for c in columns.values()}
         else:
-            detected = detect_standard_layout(row)
+            detected = detect_standard_layout(row, openai_chat=openai_chat)
             if detected is not None:
                 record, consumed = detected
                 for k in _AUX_HF_FIELDS:

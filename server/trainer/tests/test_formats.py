@@ -111,6 +111,62 @@ class ConnectorTests(unittest.TestCase):
 
 
 class ConnectorEdgeCaseTests(unittest.TestCase):
+    def test_native_speaker_names_can_switch_text_columns(self) -> None:
+        row = {"messages": [
+            {"role": "user", "content": None, "value": "Question"},
+            {"role": "assistant", "content": "Answer", "value": None},
+            {"role": "user", "content": None, "value": "Next"},
+            {"role": "assistant", "content": None, "value": "Reply"},
+        ]}
+        messages = normalize_traces([row])[0]["messages"]
+        self.assertEqual([m["content"] for m in messages], ["Question", "Answer", "Next", "Reply"])
+
+    def test_padded_sharegpt_switches_fields_without_losing_replies(self) -> None:
+        row = {"messages": [
+            {"role": "human", "content": None, "value": "Question"},
+            {"role": "assistant", "content": None, "value": "Answer", "reasoning_content": "notes"},
+            {"role": "gpt", "content": None, "value": "Extra"},
+            {"role": "user", "content": "Next", "value": None},
+            {"role": "assistant", "content": None, "value": "Reply"},
+        ]}
+        messages = normalize_traces([row])[0]["messages"]
+        self.assertEqual([m["content"] for m in messages], ["Question", "Answer", "Extra", "Next", "Reply"])
+        self.assertEqual(messages[1]["reasoning_content"], "notes")
+
+    def test_uniform_value_column_includes_leading_turns(self) -> None:
+        for empty in (None, "", "  "):
+            with self.subTest(empty=empty):
+                row = {"messages": [
+                    {"role": "system", "content": None, "value": "Be terse"},
+                    {"role": "assistant", "content": None, "value": "Hello"},
+                    {"role": "user", "content": empty, "value": "Question"},
+                    {"role": "assistant", "content": None, "value": "Answer"},
+                ]}
+                messages = normalize_traces([row])[0]["messages"]
+                self.assertEqual([m["content"] for m in messages], ["Be terse", "Hello", "Question", "Answer"])
+
+    def test_native_system_extension_is_not_an_instruction(self) -> None:
+        row = {"messages": [
+            {"role": "human", "content": "Hi"},
+            {"role": "system", "content": None, "value": "internal-label"},
+        ]}
+        self.assertEqual(normalize_traces([row])[0]["messages"][1]["content"], "")
+
+    def test_explicit_native_layouts_only_use_populated_sharegpt_speakers(self) -> None:
+        turns = [
+            {"role": "user", "content": None, "from": "human", "value": "Question"},
+            {"role": "assistant", "content": None, "from": "gpt", "value": "Answer"},
+            {"role": "assistant", "content": None, "from": None, "value": "metadata"},
+        ]
+        for source, row in (
+            ("openai_chat", {"conversations": turns}),
+            ("openai_chat", {"messages": turns}),
+            ("auto", {"schema": "grad.trajectory/1", "messages": turns}),
+        ):
+            with self.subTest(source=source):
+                messages = normalize_traces([row], source=source)[0]["messages"]
+                self.assertEqual([m["content"] for m in messages], ["Question", "Answer", ""])
+
     def test_sharegpt_prompt_only_affects_its_own_replies(self) -> None:
         row = {"messages": [
             {"role": "user", "content": "Hi"},
