@@ -99,6 +99,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--dataset-version", type=int)
     p.add_argument("--inference-url", help="OpenAI-compatible endpoint serving the models (ends in /v1)")
     p.add_argument("--inference-key-env", help="Environment variable holding the endpoint's API key")
+    p.add_argument("--reasoning-effort", choices=("low", "medium", "xhigh"), help="Reasoning effort sent to all models at the eval endpoint")
     p.add_argument("--name", help="Eval name")
     p.add_argument("--baseline", help="One of --models to compare the others against")
     p.add_argument("--baseline-eval", help="A completed eval to compare against: ID[@MODEL] or name:NAME[@MODEL] (newest completed eval with that name)")
@@ -221,7 +222,7 @@ def env_eval(argv: Sequence[str]) -> int:
     client = Grad()
     baseline_eval = _baseline_eval(client, args.baseline_eval, models) if args.baseline_eval else None
     key = args.idempotency_key or os.environ.get("GITHUB_RUN_ID")
-    pols = [policies.OpenAI(m, base_url=args.inference_url, api_key=api_key) for m in models]
+    pols = [policies.OpenAI(m, base_url=args.inference_url, api_key=api_key, forward_reasoning_effort=True) for m in models]
 
     def progress(done: int, total: int) -> None:
         if not args.json and (done == total or done % 10 == 0):
@@ -238,6 +239,7 @@ def env_eval(argv: Sequence[str]) -> int:
                 max_concurrency=args.max_concurrency,
                 timeout_s=args.timeout_s,
                 seed=args.seed,
+                reasoning_effort=args.reasoning_effort,
             )
         else:
             ev = client.evals.create(
@@ -257,8 +259,14 @@ def env_eval(argv: Sequence[str]) -> int:
                 max_concurrency=args.max_concurrency,
                 timeout_s=args.timeout_s,
                 seed=args.seed,
+                reasoning_effort=args.reasoning_effort,
                 idempotency_key=key,
             )
+        # Creation can resume by idempotency key. Only the stored eval config
+        # opts the CLI's external policies into sending this optional field.
+        saved_effort = (ev.raw.get("env") or {}).get("reasoning_effort")
+        for policy in pols:
+            policy.forward_reasoning_effort = saved_effort is not None
         if not args.json:
             print(f"Eval {ev.id} ({ev.name}): running {len(models)} model(s) here", file=sys.stderr)
         ev.wait(on_progress=progress)
@@ -317,6 +325,7 @@ def proxy_parser() -> argparse.ArgumentParser:
     p.add_argument("--snapshot", type=int, help="Existing snapshot seq (default: sample on trainer's live lane)")
     p.add_argument("--ttl-s", type=int, default=3600, help="Scoped endpoint token TTL in seconds (default: 3600)")
     p.add_argument("--thinking", choices=("auto", "on", "off"), default="auto", help="Default thinking mode (default: auto)")
+    p.add_argument("--reasoning-effort", choices=("low", "medium", "xhigh"), help="Default reasoning effort")
     p.add_argument("--preserve-thinking", action="store_true", help="Preserve prior-turn thinking on continue prompts")
     p.add_argument("--json", action="store_true", help="Print endpoint metadata as one JSON object")
     return p
@@ -338,6 +347,7 @@ def proxy_cmd(argv: Sequence[str]) -> int:
         ttl_s=args.ttl_s,
         thinking=args.thinking,
         preserve_thinking=args.preserve_thinking,
+        reasoning_effort=args.reasoning_effort,
     )
     if args.json:
         print(

@@ -16,43 +16,35 @@ COPY server/ui/public ./public
 COPY server/ui/src ./src
 RUN pnpm exec vite build
 
-FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS builder
-WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@10.34.5 --activate
+FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd70bc0401e42e4a97 AS builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY spec/openapi.yaml spec/openapi.yaml
+COPY auth/rust auth/rust
+COPY sdks/rust sdks/rust
+COPY sdks/python/grad/validators.py sdks/python/grad/_errors.py sdks/python/grad/
+COPY cli cli
+COPY core core
+COPY tests/harness tests/harness
+COPY server/api/migrations server/api/migrations
+COPY server/store server/store
+COPY server/trainer/Cargo.toml server/trainer/build.rs server/trainer/requirements-*.lock server/trainer/
+COPY server/trainer/grad_trainer server/trainer/grad_trainer
+COPY server/trainer/src server/trainer/src
+COPY server/rust server/rust
+COPY --from=ui /src/server/ui/dist server/ui/dist
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    GRAD_UI_ASSETS=/src/server/ui/dist cargo build --locked --release --bin grad-server --features grad-server/kms
 
-# @gradiated/auth, linked from ../../auth/typescript (/auth/typescript from /app): its
-# committed build (dist/ is checked against src/ in CI), so nothing builds it here.
-COPY auth/typescript/package.json /auth/typescript/
-COPY auth/typescript/dist /auth/typescript/dist
-COPY server/api/package.json server/api/pnpm-lock.yaml server/api/tsconfig.json server/api/tsconfig.build.json ./
-RUN pnpm install --frozen-lockfile
-
-COPY server/api/src ./src
-COPY server/api/migrations ./migrations
-RUN pnpm build && pnpm prune --prod
-
-FROM node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS runtime
-WORKDIR /app
-ENV NODE_ENV=production
-ENV HOST=0.0.0.0
-ENV PORT=8787
-
-COPY --from=builder --chown=node:node /app/package.json ./
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-# The linked @gradiated/auth: its built files, at the path the link points to.
-COPY --from=builder --chown=node:node /auth/typescript/package.json /auth/typescript/
-COPY --from=builder --chown=node:node /auth/typescript/dist /auth/typescript/dist
-COPY --from=builder --chown=node:node /app/dist ./dist
-COPY --from=builder --chown=node:node /app/migrations ./migrations
-# The web UI, served at / (UI_ENABLED=false turns it off).
-COPY --from=ui --chown=node:node /src/server/ui/dist ./ui
-
-RUN mkdir -p /var/lib/grad && chown node:node /var/lib/grad
-USER node
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /src/target/release/grad-server /usr/local/bin/grad-server
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/* \
+    && install -d -o 1000 -g 1000 /var/lib/grad
+WORKDIR /var/lib/grad
+ENV HOST=0.0.0.0 PORT=8787 GRAD_STORAGE_DIR=/var/lib/grad
+USER 1000:1000
 EXPOSE 8787
-
-# Allow for bootstrap and the optional Redis startup wait before counting failures.
 HEALTHCHECK --interval=15s --timeout=3s --start-period=200s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8787) + '/health/live').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
-
-CMD ["node", "dist/main.js"]
+  CMD ["grad-server", "health", "live"]
+CMD ["grad-server"]

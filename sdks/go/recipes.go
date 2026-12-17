@@ -157,6 +157,8 @@ type Common struct {
 	// Thinking is auto (default), on or off.
 	Thinking         string
 	PreserveThinking bool
+	// ReasoningEffort is low, medium or xhigh (empty uses the template default).
+	ReasoningEffort string
 	// Reduction is per_example (default) or per_token.
 	Reduction string
 	// Select is best (default) or last.
@@ -272,6 +274,9 @@ func (c Common) spec(kind generated.RecipeKind) (RecipeSpec, error) {
 	}
 	if c.PreserveThinking {
 		s.PreserveThinking = ptr(true)
+	}
+	if c.ReasoningEffort != "" {
+		s.ReasoningEffort = ptr(generated.ReasoningEffort(c.ReasoningEffort))
 	}
 	if c.Reduction != "" {
 		s.Reduction = ptr(generated.RecipeSpecReduction(c.Reduction))

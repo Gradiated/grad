@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN useradd --create-home --uid 10001 grad \
     && install -d -o 10001 -g 10001 /home/grad/.cache/huggingface
 WORKDIR /app
-COPY requirements-cpu.lock ./
+COPY requirements-cpu.lock requirements-mps.lock ./
 RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements-cpu.lock
 COPY pyproject.toml README.md ./
 COPY grad_trainer ./grad_trainer
@@ -21,6 +21,24 @@ USER 10001:10001
 # Dataset jobs read Parquet in place over presigned URLs (DuckDB httpfs, pinned to the
 # duckdb version); without it they download the files instead.
 RUN python -c "import duckdb; duckdb.connect().install_extension('httpfs')"
+CMD ["grad-trainer"]
+
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS rocm
+ENV GRAD_TRAINER_DEVICE=rocm GRAD_WORKER_KINDS=train,trainer PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    HF_HOME=/home/grad/.cache/huggingface \
+    HF_HUB_DISABLE_PROGRESS_BARS=1
+RUN useradd --create-home --uid 10001 grad \
+    && install -d -o 10001 -g 10001 /home/grad/.cache/huggingface
+WORKDIR /app
+COPY requirements-rocm.lock ./
+RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements-rocm.lock
+RUN apt-get update -qq && apt-get install -y --no-install-recommends libatomic1 libnuma1 libdrm2 libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY pyproject.toml README.md ./
+COPY grad_trainer ./grad_trainer
+RUN pip install --no-cache-dir --no-deps .
+USER 10001:10001
+RUN python -c "import torch, grad_trainer.worker, transformers, peft; assert torch.version.hip"
 CMD ["grad-trainer"]
 
 FROM nvidia/cuda:13.4.3-runtime-ubuntu24.04@sha256:f58bd7a0701fae3a2160f22e1d451b77b349bd9ef83dad76f5529aa413c149a8 AS gpu

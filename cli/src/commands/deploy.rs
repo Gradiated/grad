@@ -91,7 +91,7 @@ fn timed_out(args: &DeployArgs) -> CliError {
     .hint(hint)
 }
 
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     if !arg.is_empty()
         && arg.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'/' | b':' | b'-')
@@ -271,7 +271,8 @@ fn deploy_error(
 
 pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     let out = &ctx.out;
-    let c = ctx.client().await?;
+    crate::oauth::ensure_fresh_token(ctx).await?;
+    let (c, login) = ctx.client_with_login()?;
     let me = c.whoami().await?;
     if !matches!(me.deployment_mode, DeploymentMode::Cloud) {
         return Err(CliError::new(
@@ -320,7 +321,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     let model = a.model.clone().unwrap_or_else(|| artifact.name.clone());
     // A `grad login` session deploys through grad-server (its token is for grad only);
     // an API key calls the Cloud API's routes directly.
-    let via_login = ctx.global.api_key.is_none() && ctx.login_token()?.is_some();
+    let via_login = login.is_some();
     let deployments = || {
         if via_login {
             c.deployments_via_grad_server()
@@ -504,22 +505,32 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         status,
         tui::enabled(out.json, ctx.global.is_non_interactive()) && !is_ci_env(),
     ) {
-        let (auth_token, auth_is_api_key) = if via_login {
+        let oauth = login
+            .filter(|binding| binding.request_inference)
+            .map(|binding| {
+                std::sync::Arc::new(crate::oauth::InferenceSession::new(
+                    ctx.global.clone(),
+                    binding,
+                ))
+            });
+        let auth_token = if via_login && oauth.is_none() {
+            // Existing profiles cannot acquire an unapproved OAuth resource.
+            // Keep the old credential path only until their next device login.
             match deployments().playground_credential().await {
-                Ok(pg) if !pg.secret.trim().is_empty() => (Some(pg.secret), true),
-                _ => (ctx.login_token().ok().flatten(), false),
+                Ok(pg) => Some(pg.secret),
+                Err(_) => {
+                    out.warn("Could not obtain a legacy playground credential. Run grad login to grant inference access or use /key.");
+                    None
+                }
             }
+        } else if via_login {
+            // The SDK stores the training bearer in its resolved API key field.
+            None
         } else {
-            match c
-                .resolved_config()
-                .api_key
-                .clone()
-                .filter(|k| !k.trim().is_empty())
-            {
-                Some(key) => (Some(key), true),
-                None => (None, false),
-            }
-        };
+            c.resolved_config().api_key.clone()
+        }
+        .filter(|key| !key.trim().is_empty());
+        let auth_is_api_key = oauth.is_none();
         let pg_cfg = PlaygroundConfig {
             served: served.clone(),
             call_as: call_as.to_string(),
@@ -529,12 +540,13 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             format: artifact.format.to_string(),
             base_model: artifact.base_model.clone(),
             endpoint: endpoint.clone(),
+            chat_template_kwargs: examples::chat_template_kwargs(&artifact),
             auth_token,
             auth_is_api_key,
             curl: curl.clone(),
             python: python.clone(),
         };
-        if let Err(err) = tui::playground::run(pg_cfg).await {
+        if let Err(err) = tui::playground::run(pg_cfg, oauth).await {
             out.warn(format!(
                 "interactive playground closed early: {}",
                 err.message
@@ -734,6 +746,60 @@ fn version_json(v: &ModelVersion) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_snippets_follow_explicit_thinking_modes() {
+        for (manifest, expected) in [
+            (json!({}), None),
+            (json!({"thinking": "auto"}), None),
+            (json!({"thinking": "on"}), Some(true)),
+            (json!({"thinking": "off"}), Some(false)),
+            (
+                json!({"thinking": "off", "reasoning_effort": "low", "preserve_thinking": true}),
+                Some(false),
+            ),
+        ] {
+            let artifact: Artifact = serde_json::from_value(json!({
+                "format": "peft_lora",
+                "manifest": manifest,
+            }))
+            .unwrap();
+            let (curl, python) =
+                examples::call_snippets("https://api.gradiated.com", "acme/chat", &artifact);
+            let data = curl
+                .split_once("-d '")
+                .unwrap()
+                .1
+                .strip_suffix('\'')
+                .unwrap();
+            let body: Value = serde_json::from_str(data).unwrap();
+            if let Some(enabled) = expected {
+                assert_eq!(
+                    body["chat_template_kwargs"],
+                    json!({"enable_thinking": enabled})
+                );
+                assert!(python.contains("\n    extra_body={\n"));
+                assert!(python.contains(r#""chat_template_kwargs": {"#));
+                let flag = if enabled { "True" } else { "False" };
+                assert!(python.contains(&format!(r#""enable_thinking": {flag}"#)));
+            } else {
+                assert!(body.get("chat_template_kwargs").is_none());
+                assert!(!python.contains("extra_body"));
+            }
+        }
+    }
+
+    #[test]
+    fn chat_snippets_escape_python_strings() {
+        let artifact: Artifact = serde_json::from_value(json!({
+            "format": "peft_lora",
+        }))
+        .unwrap();
+        let (_, python) =
+            examples::call_snippets(r#"https://example.com/a"b"#, r"acme/a\b", &artifact);
+        assert!(python.contains(r#"base_url="https://example.com/a\"b/v1""#));
+        assert!(python.contains(r#"model="acme/a\\b""#));
+    }
 
     #[test]
     fn deploy_summary_matches_demo_layout() {

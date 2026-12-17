@@ -4,6 +4,37 @@
 rule_files: [alerts.yml]
 evaluation_interval: 1m
 tests:
+  - interval: 1m
+    input_series:
+      - series: 'grad_usage_backlog_sample_complete{namespace="t", service="g-grad-api", pod="a"}'
+        values: '0x10 1x15'
+      - series: 'grad_usage_backlog_sample_complete{namespace="t", service="g-grad-api", pod="b"}'
+        values: '1x26'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: GradUsageBacklogIncomplete
+      - eval_time: 8m
+        alertname: GradUsageBacklogIncomplete
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: Grad cannot reliably measure the billing backlog.
+              description: Check the export cursor, ledger locks and query latency. Counts above 10000 and their lag are lower bounds. Failed samples omit backlog gauges.
+              runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradusagebacklogincomplete
+      - eval_time: 24m
+        alertname: GradUsageBacklogIncomplete
+
+  # Retired replicas do not keep the warning active after a rollout.
+  - interval: 1m
+    input_series:
+      - series: 'grad_usage_backlog_sample_complete{namespace="t", service="g-grad-api", pod="old"}'
+        values: '0x2 stale'
+      - series: 'grad_usage_backlog_sample_complete{namespace="t", service="g-grad-api", pod="new"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: GradUsageBacklogIncomplete
+
   # Train jobs queued (seen by both replicas), no train worker online: one alert, not one per replica.
   - interval: 1m
     input_series:
@@ -164,7 +195,7 @@ tests:
           - exp_labels: {severity: warning}
             exp_annotations:
               summary: grad-server's maintenance loop has not finished a tick for 20m 0s.
-              description: Lease expiry, requeues, source syncs, usage pushes and the queue gauges (and KEDA) are stale. Check the API pods and the database.
+              description: Check job and trainer step errors and API logs. A failed trainer step can leave job maintenance running.
               runbook_url: https://github.com/Gradiated/grad/blob/v@APP_VERSION@/docs/SELF_HOSTING.md#gradmaintenancestalled
 
   # A dataset version pending past 15 minutes: one warning.

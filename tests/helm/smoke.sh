@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Install the grad chart on a throwaway kind cluster and exercise it:
-# readiness, the migrations Job, worker auth by service-account token
+# readiness, migration Job deadlines for a missing Secret and missing key,
+# successful migrations, worker auth by service-account token
 # (workers.auth=kubernetes), a run claimed by a `train` worker while both
 # API pods are force-deleted, `helm upgrade` under traffic (no request may fail
 # while the API pods roll) and `helm uninstall`.
@@ -62,7 +63,30 @@ kubectl -n "$NS" create secret tls postgres-tls --cert "$TLS/tls.crt" --key "$TL
 kubectl -n "$NS" create configmap postgres-ca --from-file=ca.pem="$TLS/ca.pem" >/dev/null
 rm -rf "$TLS"
 kubectl -n "$NS" apply -f "$ROOT/tests/helm/fixtures.yaml"
-kubectl -n "$NS" rollout status deploy/postgres deploy/seaweedfs --timeout 180s
+kubectl -n "$NS" rollout status deploy/postgres deploy/seaweedfs deploy/valkey --timeout 180s
+
+step "migration deadline with a missing Secret or key"
+kubectl -n "$NS" create secret generic missing-key
+for fixture in missing-secret missing-key; do
+  helm template "$fixture" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" \
+    --set "migrations.databaseSecretName=$fixture,migrations.activeDeadlineSeconds=90" \
+    --show-only templates/migrations-job.yaml | kubectl -n "$NS" create -f -
+  # Wait on the named Job until its controller has created an active Pod.
+  # Observe this fixture before starting the next fixture's deadline.
+  job="$fixture-grad-migrate"
+  kubectl -n "$NS" wait --for=jsonpath='{.status.active}'=1 "job/$job" --timeout=25s
+  pod=$(kubectl -n "$NS" get pods -l "job-name=$job" -o name)
+  [[ $pod == pod/* && $pod != *$'\n'* ]] || { echo "FAIL: expected one Pod for $job, got '$pod'" >&2; exit 1; }
+  kubectl -n "$NS" wait --for=jsonpath='{.status.containerStatuses[0].state.waiting.reason}'=CreateContainerConfigError \
+    "$pod" --timeout=40s
+done
+for fixture in missing-secret missing-key; do
+  job="$fixture-grad-migrate"
+  kubectl -n "$NS" wait --for=condition=Failed "job/$job" --timeout=150s
+  reason=$(kubectl -n "$NS" get "job/$job" -o jsonpath='{.status.conditions[?(@.type=="Failed")].reason}')
+  [ "$reason" = DeadlineExceeded ] || { echo "FAIL: $job failed with '$reason'" >&2; exit 1; }
+done
+kubectl -n "$NS" delete job/missing-secret-grad-migrate job/missing-key-grad-migrate secret/missing-key --timeout=60s
 
 step "helm install"
 helm install "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --wait --timeout 6m
@@ -96,15 +120,16 @@ echo "ok: service accounts, TokenReview-only RBAC and the training PriorityClass
 # with verify-full against database.caBundle. Without the bundle, or under a name
 # the certificate lacks, the same connection must fail.
 DB_URL=$(secret_key database-url)
-migrate_fails() {  # migrate_fails <expected error> <env args...>
-  local want=$1 out; shift
-  if out=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- env "$@" node dist/main.js migrate 2>&1); then
-    echo "FAIL: migrate with $* connected" >&2; exit 1
+kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- grad-server migrate >/dev/null
+migrate_fails() {
+  local out
+  if out=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- env "$@" grad-server migrate 2>&1); then
+    echo "FAIL: migrate accepted an untrusted connection" >&2; exit 1
   fi
-  grep -q "$want" <<<"$out" || { echo "FAIL: migrate with $* failed otherwise: $out" >&2; exit 1; }
+  grep -q "PostgreSQL connection unavailable" <<<"$out" || { echo "FAIL: unexpected migration error" >&2; exit 1; }
 }
-migrate_fails "no encryption" -u PGSSLROOTCERT
-migrate_fails "is not in the cert's altnames" DATABASE_URL="${DB_URL/@postgres:/@postgres-alias:}"
+migrate_fails -u PGSSLROOTCERT
+migrate_fails DATABASE_URL="${DB_URL/@postgres:/@postgres-alias:}"
 echo "ok: Postgres verify-full (database.caBundle): no bundle and a wrong hostname are refused"
 # workers.auth=static still renders one key per pool, scoped to its kinds.
 helm template "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --set workers.auth=static \
@@ -116,13 +141,13 @@ GENERATED=$(kubectl -n "$NS" get secret "$SECRET" -o jsonpath='{.data}')
 helm template "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" --set keda.enabled=true --set keda.trigger=metrics-api \
   | python3 -c 'import json,re,sys; [print(json.loads(u)) for u in re.findall(r"^ +url: (\".*\")$", sys.stdin.read(), re.M)]' \
   | while read -r url; do
-      body=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- node -e "fetch(process.argv[1]).then(r=>r.text()).then(t=>console.log(t))" "$url")
+      body=$(kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- python3 -c 'import sys, urllib.request; print(urllib.request.urlopen(sys.argv[1], timeout=10).read().decode())' "$url")
       python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert isinstance(d["open"], int), d' "$body" \
         || { echo "FAIL: KEDA metrics-api $url answered '$body'" >&2; exit 1; }
       echo "ok: KEDA metrics-api $url -> $body"
     done
-kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- node -e \
-  "fetch('http://127.0.0.1:9464/metrics').then(r=>r.text()).then(t=>{if(!/^grad_jobs_open\{kind=\"train\"\} \d+/m.test(t))process.exit(1)})" \
+kubectl -n "$NS" exec deploy/"$RELEASE-grad-api" -- python3 -c \
+  'import re, urllib.request; data = urllib.request.urlopen("http://127.0.0.1:9464/metrics", timeout=10).read(); assert re.search(rb"^grad_jobs_open\{kind=\"train\"\} \d+", data, re.M)' \
   || { echo "FAIL: /metrics has no grad_jobs_open series" >&2; exit 1; }
 echo "ok: /metrics exports grad_jobs_open"
 python3 "$ROOT/tests/helm/smoke.py" --namespace "$NS" --release "$RELEASE" --admin-key "$ADMIN_KEY"
@@ -135,7 +160,7 @@ TRAFFIC=(kubectl -n "$NS" exec -i deploy/"$RELEASE-grad-worker-import" -c grad-t
 TRAFFIC_PID=$!
 sleep 5
 helm upgrade "$RELEASE" "$CHART" -n "$NS" -f "$CHART/ci/kind-values.yaml" \
-  --set api.env.MAX_ATTEMPTS=5 --wait --timeout 6m
+  --set api.env.MAX_ATTEMPTS=5,migrations.activeDeadlineSeconds=300 --wait --timeout 6m
 sleep 15  # the last old pod drains (5 s) and closes after --wait returns
 "${TRAFFIC[@]}" touch /tmp/traffic-stop
 wait "$TRAFFIC_PID" || { echo "FAIL: requests failed during the rolling upgrade: $(cat "${TMPDIR:-/tmp}/grad-traffic.out")" >&2; exit 1; }
