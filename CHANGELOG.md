@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Source syncs with `min_score: 0` now require a score and exclude negative scores. Run `grad sources sync SOURCE_ID --full --wait` to update existing traces the provider still returns.
+- Source syncs with `min_score: 0` now require a score and exclude negative scores. Run `grad sources sync SOURCE_ID --full --wait` to update traces the provider still returns. Other traces keep their old filter until you run `grad sources sync SOURCE_ID --replay --wait` on stored raw data. Back up Grad edits first. Replay can overwrite edited scores and expected outputs with provider values. Check `grad sources get SOURCE_ID` for follow-up jobs and record caps.
 - Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
 - Defer TypeScript pagination requests until iteration begins.
