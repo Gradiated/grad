@@ -83,6 +83,9 @@ jobs:
       contents: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      # Read once here, with no environment, so every build sees the repository
+      # value even when a release runs in the `release` environment.
+      depot_project: ${{ vars.DEPOT_PROJECT_ID }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -120,12 +123,14 @@ jobs:
           echo "GPU image: $gpu"
 
   # Compiling the Rust server under QEMU exceeds an hour. When Depot remote
-  # builders are configured (vars.DEPOT_PROJECT_ID), Depot compiles amd64 and
-  # arm64 natively in parallel and this pre-warm job is skipped. Otherwise,
-  # build the ARM layers natively first so the publishing job hits the cache.
+  # builders are configured (the repository variable DEPOT_PROJECT_ID), Depot
+  # compiles amd64 and arm64 natively in parallel and this pre-warm is skipped.
+  # Otherwise, build the ARM layers natively first so the publishing job hits
+  # the cache. A cache_release dispatch always runs: reruns of older release
+  # tags use that tag's Buildx workflow and its GHA cache.
   server-arm64:
     name: Compile the server on native ARM64
-    if: vars.DEPOT_PROJECT_ID == '' && (inputs.version != '' || github.ref == 'refs/heads/main')
+    if: (vars.DEPOT_PROJECT_ID == '' || inputs.cache_release) && (inputs.version != '' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     # An unavailable cache can slow a publish, but should not fail it.
@@ -166,11 +171,13 @@ jobs:
     needs: [plan, server-arm64]
     # The cache is optional even if the native runner times out or is skipped for Depot.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: depot-ubuntu-24.04
+    # Depot runners only with Depot builders, so the Buildx path needs nothing from Depot.
+    runs-on: ${{ needs.plan.outputs.depot_project != '' && 'depot-ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.image == 'grad-server' && 120 || startsWith(matrix.suffix, '-') && 90 || 60 }}
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
+      # Depot authenticates with GitHub OIDC.
       id-token: write
       packages: write
     strategy:
@@ -187,19 +194,19 @@ jobs:
 
       # The CUDA torch + vLLM image does not fit on a stock runner disk.
       - name: Free disk space
-        if: vars.DEPOT_PROJECT_ID == '' && startsWith(matrix.suffix, '-')
+        if: needs.plan.outputs.depot_project == '' && startsWith(matrix.suffix, '-')
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /opt/az /usr/share/swift /usr/local/share/boost
 
       - name: Set up Depot CLI
-        if: vars.DEPOT_PROJECT_ID != ''
+        if: needs.plan.outputs.depot_project != ''
         uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
 
       - name: Set up QEMU
-        if: vars.DEPOT_PROJECT_ID == '' && contains(matrix.platforms, 'arm64')
+        if: needs.plan.outputs.depot_project == '' && contains(matrix.platforms, 'arm64')
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        if: vars.DEPOT_PROJECT_ID == ''
+        if: needs.plan.outputs.depot_project == ''
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to Docker Hub
@@ -237,10 +244,10 @@ jobs:
 
       - name: Build and push (Depot)
         id: build-depot
-        if: vars.DEPOT_PROJECT_ID != ''
+        if: needs.plan.outputs.depot_project != ''
         uses: depot/build-push-action@98e78adca7817480b8185f474a400b451d74e287 # v1.18.0
         with:
-          project: ${{ vars.DEPOT_PROJECT_ID }}
+          project: ${{ needs.plan.outputs.depot_project }}
           # grad-server builds from the repository root (its image includes server/ui).
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
@@ -255,7 +262,7 @@ jobs:
 
       - name: Build and push (Buildx fallback)
         id: build-local
-        if: vars.DEPOT_PROJECT_ID == ''
+        if: needs.plan.outputs.depot_project == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           # grad-server builds from the repository root (its image includes server/ui).
