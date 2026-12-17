@@ -13,7 +13,6 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_JWT_ISSUER` | `AUTH_MODE=cloud` | Expected `iss` claim (the product API's URL, e.g. `https://api.gradiated.com`). |
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | The OAuth clients (`client_id`) whose user access tokens grad accepts, comma separated. Default: `grad-cli` and `gradiated-console`. A token from any other client, such as a third-party app with the `training` scope, gets 401. Helm `cloud.userClients`. |
-| `GRAD_CLOUD_LEGACY_USER_JWTS` | the cut-over | Default `true`: the public API also accepts today's bare training JWTs (`aud` `training`, `sub` `user:<id>`, the `role` claim; ES256, at most 10 minutes) from the console and existing `grad login`s, so grad-server can deploy before the product issues access tokens. Step 1b sets it `false` 10 minutes after the product API stops issuing them. |
 | `GRAD_CLOUD_LEGACY_SERVICE_JWTS` | the internal listener | Default `true`: the internal listener also accepts the product's bare service JWTs (`aud` `training`) beside `grada_` service tokens. Keep it `true`: the product still sends bare service JWTs today (`artifacts:pin`, `integrations:usage`, `integrations:rotated`) and issues no training-audience service tokens. Set `false` only once it sends client-credentials tokens on every call. |
 | `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets client-credentials tokens there, one scope per request, on the internal resource: `billing:prices`, `billing:check`, `billing:usage` and `integrations:resolve`. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy`; deploy). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
 | `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client, default `service:grad` (Helm `cloud.clientId`). |
@@ -53,7 +52,7 @@ Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
 2. **`grada_` access tokens** verified locally against `GRAD_CLOUD_JWKS_URL`, then the member's role read with `public.grad_lookup_member_v1`.
-3. **Bare JWTs from `GRAD_CLOUD_JWT_ISSUER`**: today's training JWTs, by their own claims (`ws`, `role`), while `GRAD_CLOUD_LEGACY_USER_JWTS` is on (the cut-over); otherwise `401`. Never a worker lookup.
+3. **Bare user JWTs** are rejected with `401` before any database lookup. Sign in again to get a scoped access token.
 4. **Worker credentials** (`static`, `kubernetes`, or `lease`).
 5. **`grad_` API keys** looked up by digest with `public.grad_lookup_key_v1`.
 

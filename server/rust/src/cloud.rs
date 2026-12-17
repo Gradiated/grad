@@ -17,7 +17,6 @@ pub(crate) struct Cloud {
     db: Store,
     schema: String,
     keys: Arc<Jwks>,
-    legacy_users: bool,
     legacy_services: bool,
     verifier: Verifier,
     clients: Vec<String>,
@@ -84,7 +83,6 @@ impl Cloud {
         Ok(Self {
             schema,
             keys: keys.clone(),
-            legacy_users: flag("GRAD_CLOUD_LEGACY_USER_JWTS")?,
             legacy_services: flag("GRAD_CLOUD_LEGACY_SERVICE_JWTS")?,
             db: Store::connect_auth_lazy(
                 &get("GRAD_CLOUD_AUTH_DATABASE_URL")
@@ -144,19 +142,7 @@ impl Cloud {
             TokenKind::Unknown
                 if raw.secret.starts_with("eyJ") && raw.secret.matches('.').count() == 2 =>
             {
-                if !self.legacy_users {
-                    return Err(unauthorized());
-                }
-                let c = self.legacy(raw.secret).await?;
-                if !c.sub.starts_with("user:") || c.org.is_none() {
-                    return Err(unauthorized());
-                }
-                return Ok(Principal {
-                    actor: c.sub,
-                    workspace_name: None,
-                    workspace: c.ws,
-                    scopes: role_scopes(&c.role.ok_or_else(unauthorized)?, c.scopes, false)?,
-                });
+                return Err(unauthorized());
             }
             _ => {
                 let digest = Sha256::digest(raw.secret.as_bytes()).to_vec();
@@ -264,17 +250,35 @@ mod transport;
 pub(crate) use deployments::routes;
 pub(crate) use transport::{channel, request};
 pub(crate) fn is_session(headers: &HeaderMap) -> bool {
-    token(headers).is_ok_and(|t| {
-        t.kind == TokenKind::Access
-            || t.kind == TokenKind::Unknown
-                && t.secret.starts_with("eyJ")
-                && t.secret.matches('.').count() == 2
-    })
+    token(headers).is_ok_and(|t| t.kind == TokenKind::Access)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bare_user_jwts_are_rejected_before_key_lookup() {
+        let cloud = Cloud::read(&|key| match key {
+            "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+            "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+            "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "GRAD_CLOUD_LEGACY_USER_JWTS" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            "Bearer eyJhbGciOiJFUzI1NiJ9.e30.test".parse().unwrap(),
+        );
+        assert!(!is_session(&headers));
+        let Err(error) = cloud.authenticate(&headers).await else {
+            panic!("bare JWT accepted")
+        };
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+    }
+
     #[test]
     fn cloud_auth_pool_limits() {
         for size in [
