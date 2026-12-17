@@ -258,7 +258,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn bare_user_jwts_are_rejected_before_key_lookup() {
+    async fn signed_bare_user_jwt_is_rejected_even_with_retired_flag() {
         let cloud = Cloud::read(&|key| match key {
             "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
             "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
