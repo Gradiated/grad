@@ -262,8 +262,9 @@ cloud:
   # cloud-service-token, comma separated (GRAD_CLOUD_SERVICE_TOKEN_CHANNELS):
   # prices, billing_check, billing_usage, integrations. Needs tokenUrl.
   serviceTokenChannels: ""
-  # The OAuth clients whose user tokens grad accepts (GRAD_CLOUD_USER_CLIENTS);
-  # empty: grad-cli and gradiated-console.
+  # Direct OAuth clients only (GRAD_CLOUD_USER_CLIENTS). Empty omits the
+  # variable, defaulting to grad-cli and gradiated-console. MCP delegation
+  # is checked separately and does not require adding service:mcp here.
   userClients: ""
 
 models:
