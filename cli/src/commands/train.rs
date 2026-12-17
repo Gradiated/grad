@@ -34,11 +34,10 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
         Some(p) => trainfile::parse(p)?,
         None => RunFile::default(),
     };
-    if let (Some(p), Some(d)) = (&a.file, &rf.dataset) {
-        rf.dataset = Some(run_file_dataset(p, d));
-    }
     if a.dataset.is_some() {
         rf.dataset = a.dataset.clone();
+    } else if let (Some(p), Some(d)) = (&a.file, &rf.dataset) {
+        rf.dataset = Some(run_file_dataset(p, d));
     }
     if a.name.is_some() {
         rf.name = a.name.clone();
