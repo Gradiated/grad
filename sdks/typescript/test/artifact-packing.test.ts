@@ -29,7 +29,7 @@ it("packs a valid Unicode ustar path using a byte-valid split", async () => {
 
 it("cleans up staging when packaging fails", async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "grad-artifact-staging-"));
-  vi.stubEnv("TMPDIR", temp);
+  vi.stubEnv(process.platform === "win32" ? "TEMP" : "TMPDIR", temp);
   try {
     const invalid = path.join(temp, "f".repeat(101));
     await writeFile(invalid, "content");
