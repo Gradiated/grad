@@ -171,8 +171,8 @@ jobs:
     needs: [plan, server-arm64]
     # The cache is optional even if the native runner times out or is skipped for Depot.
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    # Depot runners only with Depot builders, so the Buildx path needs nothing from Depot.
-    runs-on: ${{ needs.plan.outputs.depot_project != '' && 'depot-ubuntu-24.04' || 'ubuntu-latest' }}
+    # With Depot, the build runs on Depot's builders and this runner only sends the context.
+    runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.image == 'grad-server' && 120 || startsWith(matrix.suffix, '-') && 90 || 60 }}
     environment: ${{ inputs.environment }}
     permissions:

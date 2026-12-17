@@ -441,7 +441,7 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      id-token: write # Depot OIDC (fork PRs use Depot's public-PR access, without the cache)
+      id-token: write # Depot OIDC
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -449,17 +449,20 @@ jobs:
           persist-credentials: false
 
       # Makes Depot the default Docker builder, so the smoke test's
-      # `docker compose up --build` compiles on Depot with its shared cache and
-      # loads the images back for Compose and kind. Without DEPOT_PROJECT_ID the
-      # images build locally as before.
+      # `docker compose up --build` compiles on Depot with its cache and loads
+      # the images back for Compose and kind. DEPOT_PR_PROJECT_ID is a separate
+      # project from the publishing one (DEPOT_PROJECT_ID), so unmerged code
+      # never writes to the cache release images build from. Fork and
+      # Dependabot runs get no OIDC token and build locally, as does every run
+      # while the variable is unset.
       - name: Set up Depot CLI
-        if: vars.DEPOT_PROJECT_ID != ''
+        if: vars.DEPOT_PR_PROJECT_ID != '' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
 
       - name: Build images on Depot
-        if: vars.DEPOT_PROJECT_ID != ''
+        if: vars.DEPOT_PR_PROJECT_ID != '' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         env:
-          DEPOT_PROJECT_ID: ${{ vars.DEPOT_PROJECT_ID }}
+          DEPOT_PROJECT_ID: ${{ vars.DEPOT_PR_PROJECT_ID }}
         run: |
           depot configure-docker
           echo "DEPOT_PROJECT_ID=$DEPOT_PROJECT_ID" >> "$GITHUB_ENV"
