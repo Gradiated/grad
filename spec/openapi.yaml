@@ -2,6 +2,13 @@ openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
   version: 0.5.1
+  description: |
+    On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
+    bearer header containing a grad_ API key or a grada_ OAuth access token for
+    the training audience. Direct user tokens require the training scope and
+    current workspace membership. Bare training JWTs and gradr_ refresh tokens
+    receive HTTP 401. Run grad login again to replace an old user session.
+    Self-hosted API keys and internal service authentication are unchanged.
 components:
   schemas:
     IdempotencyKey:

@@ -267,11 +267,42 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            "Bearer eyJhbGciOiJFUzI1NiJ9.e30.test".parse().unwrap(),
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+        use ring::{
+            rand::SystemRandom,
+            signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
+        };
+        use serde_json::json;
+
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+        let point = key.public_key().as_ref();
+        let jwks = json!({"keys": [{
+            "kid":"fixture", "alg":"ES256", "kty":"EC", "crv":"P-256", "use":"sig",
+            "x": B64.encode(&point[1..33]), "y": B64.encode(&point[33..])
+        }]});
+        cloud
+            .keys
+            .install(gradiated_auth::KeySet::parse(jwks.to_string().as_bytes()).unwrap());
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let header = json!({"alg":"ES256","kid":"fixture","typ":"JWT"});
+        let claims = json!({
+            "iss":"https://issuer.test", "aud":"training", "sub":"user:fixture",
+            "org":"org", "ws":"workspace", "role":"member", "iat":now, "exp":now+600
+        });
+        let signed = format!(
+            "{}.{}",
+            B64.encode(header.to_string()),
+            B64.encode(claims.to_string())
         );
+        let signature = key.sign(&rng, signed.as_bytes()).unwrap();
+        let jwt = format!("{signed}.{}", B64.encode(signature.as_ref()));
+        // Prove the fixture passes the old signature, issuer and lifetime checks.
+        assert_eq!(cloud.legacy(&jwt).await.unwrap().sub, "user:fixture");
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {jwt}").parse().unwrap());
         assert!(!is_session(&headers));
         let Err(error) = cloud.authenticate(&headers).await else {
             panic!("bare JWT accepted")
