@@ -223,8 +223,9 @@ fn dataset_file(
 ) -> CliResult<Option<DatasetFile>> {
     if let Some(repo) = dataset.strip_prefix("hf://") {
         return Err(CliError::usage(format!(
-            "Only `grad train --local` reads hf:// datasets directly. To train on a server, import it first:\n  {}\nthen pass --dataset with that name",
-            grad_command(&ctx.global, &["datasets", "import", "hf", repo])
+            "Only `grad train --local` reads hf:// datasets directly. To train on a server, import it first:\n  {}\nthen pass --dataset with that name{}",
+            grad_command(&ctx.global, &["datasets", "import", "hf", repo]),
+            key_note(&ctx.global)
         )));
     }
     if !looks_like_file(dataset) {
@@ -277,11 +278,22 @@ fn run_file_dataset(run_file: &std::path::Path, dataset: &str) -> String {
         return dataset.to_owned();
     }
     let joined = dir.join(path);
-    if (dataset.contains(['/', '\\']) || has_json_suffix(dataset)) && joined.is_file() {
-        joined.to_string_lossy().into_owned()
-    } else {
-        dataset.to_owned()
+    if !(dataset.contains(['/', '\\']) || has_json_suffix(dataset)) {
+        return dataset.to_owned();
     }
+    if joined.is_file() {
+        return joined.to_string_lossy().into_owned();
+    }
+    if path.is_file() {
+        // Older run files used working-directory paths; keep them working,
+        // but say which file is used so a stray copy can't be picked silently.
+        eprintln!(
+            "warning: {} is not next to {}; using {dataset} from the working directory",
+            joined.display(),
+            run_file.display()
+        );
+    }
+    dataset.to_owned()
 }
 
 /// Ask, push, wait until the new version is ready, and return its name.
@@ -356,6 +368,14 @@ fn dataset_name_for(file: &std::path::Path) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// Tells the user to fill in the `KEY` placeholder `grad_command` printed.
+fn key_note(global: &crate::cli::Global) -> &'static str {
+    match global.api_key.as_deref() {
+        Some(k) if !k.is_empty() => "\n(replace KEY with the API key you passed to this command)",
+        _ => "",
+    }
+}
+
 /// A copyable `grad` command that targets the same server as this one.
 fn grad_command(global: &crate::cli::Global, args: &[&str]) -> String {
     let mut words = vec!["grad".to_string()];
@@ -387,16 +407,11 @@ fn push_first_hint(
         Some(rf) => format!("then set `dataset: \"{name}\"` in {}", rf.display()),
         None => format!("then pass --dataset {name}"),
     };
-    let next = match global.api_key.as_deref() {
-        Some(k) if !k.is_empty() => {
-            format!("{next}\n(replace KEY with the API key you passed to this command)")
-        }
-        _ => next,
-    };
     format!(
-        "--dataset takes a pushed dataset name, and {} is a file. Push it first:\n  {}\n{next}",
+        "--dataset takes a pushed dataset name, and {} is a file. Push it first:\n  {}\n{next}{}",
         file.display(),
-        grad_command(global, &["datasets", "push", name, &file.to_string_lossy()])
+        grad_command(global, &["datasets", "push", name, &file.to_string_lossy()]),
+        key_note(global),
     )
 }
 
@@ -2482,6 +2497,12 @@ mod tests {
         let cmd = grad_command(&global, &["datasets"]);
         assert!(!cmd.contains("secret"), "{cmd}");
         assert!(cmd.contains("--api-key KEY"), "{cmd}");
+        let hint = push_first_hint(&global, std::path::Path::new("./d.jsonl"), Some("d"), None);
+        assert!(
+            hint.ends_with("(replace KEY with the API key you passed to this command)"),
+            "{hint}"
+        );
+        assert!(key_note(&global).contains("replace KEY"));
         assert!(!cmd.contains('$'), "{cmd}");
     }
 
