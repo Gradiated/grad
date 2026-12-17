@@ -853,16 +853,18 @@ mod tests {
 
     #[test]
     fn playground_replay_follows_the_training_template() {
+        use crate::tui::playground::ReasoningReplay::{Always, Never, WithAnswer};
         for (revision, preserve, expected) in [
-            ("qwen3.8@1", None, true),
-            ("qwen3.8@1", Some(false), true),
-            ("qwen3.6@1", None, false),
-            ("qwen3.6@1", Some(true), true),
-            ("qwen3.5@1", Some(true), true),
-            ("qwen3@3", Some(true), true),
-            ("systemone@1", Some(true), true),
-            ("gemma4@1", Some(true), false),
-            ("gemma4-e@1", Some(true), false),
+            ("qwen3.8@1", None, Always),
+            ("qwen3.8@1", Some(false), Always),
+            ("qwen3.8@2", None, Always),
+            ("qwen3.6@1", None, Never),
+            ("qwen3.6@1", Some(true), Always),
+            ("qwen3.5@1", Some(true), WithAnswer),
+            ("qwen3@3", Some(true), Always),
+            ("systemone@1", Some(true), Always),
+            ("gemma4@1", Some(true), Never),
+            ("gemma4-e@1", Some(true), Never),
         ] {
             let mut artifact: Artifact = serde_json::from_value(json!({
                 "format": "peft_lora", "base_model": "qwen/qwen3.8-27b",
@@ -884,14 +886,24 @@ mod tests {
 
     #[test]
     fn legacy_manifest_uses_catalog_or_explicit_preservation() {
+        use crate::tui::playground::ReasoningReplay::{Always, Never};
         let artifact: Artifact = serde_json::from_value(json!({
-            "format": "peft_lora", "base_model": "qwen/qwen3.8-27b",
+            "format": "peft_lora", "base_model": "Qwen/Qwen3.8-27B",
             "manifest": {"reasoning_effort":"low"}
         }))
         .unwrap();
         let options = examples::chat_options(&artifact);
-        assert!(options.replay_reasoning);
+        assert_eq!(options.replay_reasoning, Always);
         assert_eq!(options.kwargs, Some(json!({"reasoning_effort":"low"})));
+
+        for base in ["google/gemma-4-E2B-it", "google/gemma-4-31b-it"] {
+            let retired: Artifact = serde_json::from_value(json!({
+                "format": "peft_lora", "base_model": base,
+                "manifest": {"template_revision":" ", "preserve_thinking":true}
+            }))
+            .unwrap();
+            assert_eq!(examples::chat_options(&retired).replay_reasoning, Never);
+        }
 
         let legacy: Artifact = serde_json::from_value(json!({
             "format": "peft_lora", "base_model": "custom/legacy",
@@ -899,7 +911,7 @@ mod tests {
         }))
         .unwrap();
         let options = examples::chat_options(&legacy);
-        assert!(options.replay_reasoning);
+        assert_eq!(options.replay_reasoning, Always);
         assert_eq!(options.kwargs, Some(json!({"preserve_thinking":true})));
     }
 

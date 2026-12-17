@@ -1,3 +1,4 @@
+use crate::tui::playground::ReasoningReplay;
 use grad_sdk::{Artifact, ArtifactFormat};
 use serde_json::{json, Map, Value};
 
@@ -227,7 +228,22 @@ fn router_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, Str
 
 pub(super) struct ChatOptions {
     pub kwargs: Option<Value>,
-    pub replay_reasoning: bool,
+    pub replay_reasoning: ReasoningReplay,
+}
+
+fn legacy_template(base_model: &str) -> Option<String> {
+    let base = base_model.trim().to_ascii_lowercase();
+    // Retired Gemma bases remain loadable by the trainer (models.py LEGACY_MODELS).
+    match base.as_str() {
+        "google/gemma-4-e2b-it" | "google/gemma-4-e4b-it" => Some("gemma4-e@1".into()),
+        "google/gemma-4-12b-it" | "google/gemma-4-26b-a4b-it" | "google/gemma-4-31b-it" => {
+            Some("gemma4@1".into())
+        }
+        _ => grad_core::models(true)
+            .into_iter()
+            .find(|m| m["id"] == base)
+            .and_then(|m| m["template_revision"].as_str().map(str::to_owned)),
+    }
 }
 
 pub(super) fn chat_options(artifact: &Artifact) -> ChatOptions {
@@ -240,27 +256,26 @@ pub(super) fn chat_options(artifact: &Artifact) -> ChatOptions {
     let revision = manifest
         .get("template_revision")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            grad_core::models(false)
-                .into_iter()
-                .find(|m| m["id"] == artifact.base_model)
-                .and_then(|m| m["template_revision"].as_str().map(str::to_owned))
-        });
-    let template = revision.as_deref();
+        .map(str::to_ascii_lowercase)
+        .or_else(|| legacy_template(&artifact.base_model));
+    let template = revision.as_deref().and_then(|s| s.split('@').next());
     let preserve = manifest.get("preserve_thinking").and_then(Value::as_bool) == Some(true);
-    if preserve && !matches!(template, Some("qwen3@3" | "systemone@1" | "qwen3.5@1")) {
+    if preserve && !matches!(template, Some("qwen3" | "systemone" | "qwen3.5")) {
         kwargs.insert("preserve_thinking".into(), json!(true));
     }
     // Qwen3.8 keeps prior reasoning by default. Gemma only keeps it on tool calls,
     // which the playground does not send.
     let replay_reasoning = match template {
-        Some("qwen3.8@1") => true,
-        Some("gemma4@1" | "gemma4-e@1") => false,
-        _ => preserve,
+        Some("qwen3.8") => ReasoningReplay::Always,
+        Some("gemma4" | "gemma4-e") => ReasoningReplay::Never,
+        // Upstream Qwen3.5 strips earlier reasoning even when the trainer kept it.
+        Some("qwen3.5") if preserve => ReasoningReplay::WithAnswer,
+        _ if preserve => ReasoningReplay::Always,
+        _ => ReasoningReplay::Never,
     };
-    if template == Some("qwen3.8@1") && mode != Some("off") {
+    if template == Some("qwen3.8") && mode != Some("off") {
         if let Some(effort @ ("low" | "medium" | "xhigh")) =
             manifest.get("reasoning_effort").and_then(Value::as_str)
         {

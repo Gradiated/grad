@@ -38,6 +38,14 @@ const WIDE_THRESHOLD: u16 = 96;
 const TICK_MS: u64 = 80;
 const TOAST_TICKS: u64 = 45; // ~3.6s
 
+/// Whether previous reasoning can be rendered on a plain assistant turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningReplay {
+    Never,
+    WithAnswer,
+    Always,
+}
+
 /// Deployment details and credentials handed to the interactive playground.
 #[derive(Debug, Clone)]
 pub struct PlaygroundConfig {
@@ -50,7 +58,7 @@ pub struct PlaygroundConfig {
     pub base_model: String,
     pub endpoint: String,
     pub chat_template_kwargs: Option<Value>,
-    pub replay_reasoning: bool,
+    pub replay_reasoning: ReasoningReplay,
     pub auth_token: Option<String>,
     pub auth_is_api_key: bool,
     pub curl: String,
@@ -536,10 +544,9 @@ impl Model {
         self.follow = true;
     }
 
-    /// Build OpenAI Chat Completions `messages` payload for the current conversation
-    /// with strictly alternating user/assistant roles: any prior user turn whose reply
-    /// failed or was stopped before producing text is skipped so chat templates never
-    /// receive consecutive user messages.
+    /// Send completed pairs and the current prompt. Failed and cancelled turns
+    /// stay visible locally, but neither their partial answers nor their reasoning
+    /// are reliable conversation history.
     pub fn api_messages(&self) -> Vec<Value> {
         let mut out = Vec::new();
         if let Some(sys) = &self.system_prompt {
@@ -552,13 +559,21 @@ impl Model {
                     pending_user = Some(&msg.content);
                 }
                 Role::Assistant if !msg.streaming => {
-                    let replay_reasoning = self.cfg.replay_reasoning
-                        && !msg.reasoning.trim().is_empty()
-                        && msg.stats.as_ref().is_some_and(|stats| !stats.stopped);
-                    if msg.content.is_empty() && !replay_reasoning {
+                    let user = pending_user.take();
+                    if msg.stats.as_ref().is_none_or(|stats| stats.stopped) {
                         continue;
                     }
-                    if let Some(user_text) = pending_user.take() {
+                    let has_answer = !msg.content.trim().is_empty();
+                    let replay_reasoning = !msg.reasoning.trim().is_empty()
+                        && match self.cfg.replay_reasoning {
+                            ReasoningReplay::Never => false,
+                            ReasoningReplay::WithAnswer => has_answer,
+                            ReasoningReplay::Always => true,
+                        };
+                    if !has_answer && !replay_reasoning {
+                        continue;
+                    }
+                    if let Some(user_text) = user {
                         out.push(json!({"role": "user", "content": user_text}));
                         let mut reply = json!({"role": "assistant", "content": msg.content});
                         if replay_reasoning {
@@ -1888,6 +1903,8 @@ struct ParsedSseChunk {
     reasoning: String,
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
+    finished: bool,
+    error: Option<String>,
     done: bool,
 }
 
@@ -1905,7 +1922,18 @@ fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
     }
     let value: Value = serde_json::from_str(trimmed).ok()?;
     let mut out = ParsedSseChunk::default();
+    if !value["error"].is_null() {
+        out.error = Some(clean_error_text(trimmed));
+        return Some(out);
+    }
     if let Some(choice) = value.get("choices").and_then(|c| c.get(0)) {
+        if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
+            if reason == "error" {
+                out.error = Some("The server reported a generation error.".into());
+                return Some(out);
+            }
+            out.finished = true;
+        }
         if let Some(delta) = choice.get("delta") {
             if let Some(c) = delta.get("content").and_then(Value::as_str) {
                 out.content.push_str(c);
@@ -2068,65 +2096,47 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         let mut buf: Vec<u8> = Vec::new();
         let mut prompt_tokens = None;
         let mut completion_tokens = None;
-        let mut saw_done = false;
+        let mut finished = false;
+        let mut stream_error = None;
 
-        let handle_line = |line_bytes: &[u8],
-                           prompt_tokens: &mut Option<u64>,
-                           completion_tokens: &mut Option<u64>,
-                           saw_done: &mut bool| {
+        // A finish_reason completes the choice. Keep reading for usage or an
+        // error until [DONE] or clean EOF, whichever comes first.
+        let mut handle_line = |line_bytes: &[u8]| {
             let line = String::from_utf8_lossy(line_bytes);
-            let line = line.trim_end_matches('\r');
-            if let Some(data) = line.strip_prefix("data:") {
-                if let Some(chunk) = parse_sse_data(data) {
-                    if let Some(p) = chunk.prompt_tokens {
-                        *prompt_tokens = Some(p);
-                    }
-                    if let Some(c) = chunk.completion_tokens {
-                        *completion_tokens = Some(c);
-                    }
-                    if !chunk.content.is_empty() || !chunk.reasoning.is_empty() {
-                        let _ = tx.send(StreamEvent::Delta {
-                            id: gen_id,
-                            content: chunk.content,
-                            reasoning: chunk.reasoning,
-                        });
-                    }
-                    if chunk.done {
-                        *saw_done = true;
-                    }
-                }
+            let Some(chunk) = line.strip_prefix("data:").and_then(parse_sse_data) else {
+                return false;
+            };
+            if let Some(error) = chunk.error {
+                stream_error = Some(error);
+                return true;
             }
+            prompt_tokens = chunk.prompt_tokens.or(prompt_tokens);
+            completion_tokens = chunk.completion_tokens.or(completion_tokens);
+            if !chunk.content.is_empty() || !chunk.reasoning.is_empty() {
+                let _ = tx.send(StreamEvent::Delta {
+                    id: gen_id,
+                    content: chunk.content,
+                    reasoning: chunk.reasoning,
+                });
+            }
+            finished |= chunk.finished || chunk.done;
+            chunk.done
         };
 
-        loop {
+        'stream: loop {
             match resp.chunk().await {
                 Ok(Some(bytes)) => {
                     buf.extend_from_slice(&bytes);
                     while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
-                        let line_bytes = &line_bytes[..line_bytes.len().saturating_sub(1)];
-                        handle_line(
-                            line_bytes,
-                            &mut prompt_tokens,
-                            &mut completion_tokens,
-                            &mut saw_done,
-                        );
-                        if saw_done {
-                            break;
+                        let line: Vec<u8> = buf.drain(..=pos).collect();
+                        if handle_line(&line) {
+                            break 'stream;
                         }
-                    }
-                    if saw_done {
-                        break;
                     }
                 }
                 Ok(None) => {
-                    if !buf.is_empty() && !saw_done {
-                        handle_line(
-                            &buf,
-                            &mut prompt_tokens,
-                            &mut completion_tokens,
-                            &mut saw_done,
-                        );
+                    if !buf.is_empty() {
+                        handle_line(&buf);
                     }
                     break;
                 }
@@ -2139,7 +2149,11 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                 }
             }
         }
-        if !saw_done {
+        if let Some(error) = stream_error {
+            let _ = tx.send(StreamEvent::Failed { id: gen_id, error });
+            return;
+        }
+        if !finished {
             let _ = tx.send(StreamEvent::Failed {
                 id: gen_id,
                 error: "Stream ended before the completion marker.".into(),
@@ -2471,7 +2485,7 @@ mod tests {
             base_model: "qwen/qwen3.5-0.8b".into(),
             endpoint: "https://api.gradiated.com/v1/chat/completions".into(),
             chat_template_kwargs: None,
-            replay_reasoning: false,
+            replay_reasoning: ReasoningReplay::Never,
             auth_token: Some("grad_test_key".into()),
             auth_is_api_key: true,
             curl: "curl https://api.gradiated.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -d '{\"model\":\"acme/yoda\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'".into(),
@@ -2577,7 +2591,11 @@ mod tests {
 
     #[test]
     fn prior_reasoning_follows_the_playground_replay_setting() {
-        for replay in [false, true] {
+        for replay in [
+            ReasoningReplay::Never,
+            ReasoningReplay::WithAnswer,
+            ReasoningReplay::Always,
+        ] {
             let mut cfg = sample_config();
             cfg.replay_reasoning = replay;
             let mut model = Model::new(cfg);
@@ -2591,7 +2609,7 @@ mod tests {
             model.start_turn("third".into(), now);
 
             let mut first_reply = json!({"role":"assistant", "content":"answer"});
-            if replay {
+            if replay != ReasoningReplay::Never {
                 first_reply["reasoning_content"] = json!("prior reasoning");
             }
             assert_eq!(
@@ -2609,17 +2627,21 @@ mod tests {
 
     #[test]
     fn reasoning_only_history_requires_a_completed_turn_and_replay() {
-        for preserve in [false, true] {
+        for preserve in [
+            ReasoningReplay::Never,
+            ReasoningReplay::WithAnswer,
+            ReasoningReplay::Always,
+        ] {
             let mut cfg = sample_config();
             cfg.replay_reasoning = preserve;
             let mut model = Model::new(cfg);
             let now = Instant::now();
 
             let id = model.start_turn("failed".into(), now);
-            model.append_delta(id, "", "incomplete", now);
+            model.append_delta(id, "failed text", "incomplete", now);
             model.fail_turn(id, "connection lost".into());
             let id = model.start_turn("cancelled".into(), now);
-            model.append_delta(id, "", "interrupted", now);
+            model.append_delta(id, "stopped text", "interrupted", now);
             model.finish_turn(id, None, None, true, now);
             let id = model.start_turn("question".into(), now);
             model.append_delta(id, "", "partial solution", now);
@@ -2627,7 +2649,7 @@ mod tests {
             model.start_turn("continue".into(), now);
 
             let mut expected = Vec::new();
-            if preserve {
+            if preserve == ReasoningReplay::Always {
                 expected.push(json!({"role":"user", "content":"question"}));
                 expected.push(json!({"role":"assistant", "content":"", "reasoning_content":"partial solution"}));
             }
@@ -2677,12 +2699,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reasoning_stream_distinguishes_token_limit_from_disconnect() {
+    async fn reasoning_stream_requires_completion_and_keeps_trailing_usage() {
         let delta = r#"data: {"choices":[{"delta":{"reasoning_content":"partial"}}]}"#;
         let limit = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
-        for (ending, complete) in [
-            (format!("{limit}\n\ndata: [DONE]\n\n"), true),
-            (String::new(), false),
+        let usage = r#"data: {"choices":[],"usage":{"completion_tokens":512}}"#;
+        let error = r#"data: {"error":{"message":"generation failed"}}"#;
+        for (ending, complete, expected_tokens) in [
+            (format!("{limit}\n\ndata: [DONE]\n\n"), true, None),
+            ("data: [DONE]".into(), true, None),
+            (limit.replace("length", "stop"), true, None),
+            (format!("{limit}\n\n{usage}\n\n"), true, Some(512)),
+            (
+                format!("{limit}\n\n{usage}\n\ndata: [DONE]\n\n"),
+                true,
+                Some(512),
+            ),
+            (format!("{error}\n\ndata: [DONE]\n\n"), false, None),
+            (format!("{limit}\n\n{error}"), false, None),
+            (limit.replace("length", "error"), false, None),
+            (String::new(), false, None),
         ] {
             let (endpoint, server) = crate::tui::tests::serve(vec![(
                 200,
@@ -2710,10 +2745,16 @@ mod tests {
             assert!(
                 matches!(rx.try_recv(), Ok(StreamEvent::Delta { reasoning, .. }) if reasoning == "partial")
             );
-            assert!(matches!(
-                (complete, rx.try_recv()),
-                (true, Ok(StreamEvent::Done { .. })) | (false, Ok(StreamEvent::Failed { .. }))
-            ));
+            match rx.try_recv().unwrap() {
+                StreamEvent::Done {
+                    completion_tokens, ..
+                } if complete => {
+                    assert_eq!(completion_tokens, expected_tokens);
+                }
+                StreamEvent::Failed { error, .. } if !complete => assert!(!error.is_empty()),
+                _ => panic!("unexpected completion for {ending:?}"),
+            }
+            assert!(rx.try_recv().is_err());
         }
     }
 
