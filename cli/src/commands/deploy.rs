@@ -861,8 +861,8 @@ mod tests {
             ("qwen3.6@1", None, Never),
             ("qwen3.6@1", Some(true), Always),
             ("qwen3.5@1", Some(true), WithAnswer),
-            ("qwen3@3", Some(true), Always),
-            ("systemone@1", Some(true), Always),
+            ("qwen3@3", Some(true), WithAnswer),
+            ("systemone@1", Some(true), WithAnswer),
             ("gemma4@1", Some(true), Never),
             ("gemma4-e@1", Some(true), Never),
         ] {
@@ -904,6 +904,18 @@ mod tests {
             .unwrap();
             assert_eq!(examples::chat_options(&retired).replay_reasoning, Never);
         }
+
+        let retired: Artifact = serde_json::from_value(json!({
+            "format":"peft_lora", "base_model":"Qwen/Qwen3-8B",
+            "manifest":{"preserve_thinking":true}
+        }))
+        .unwrap();
+        let options = examples::chat_options(&retired);
+        assert_eq!(
+            options.replay_reasoning,
+            crate::tui::playground::ReasoningReplay::WithAnswer
+        );
+        assert!(options.kwargs.is_none());
 
         let legacy: Artifact = serde_json::from_value(json!({
             "format": "peft_lora", "base_model": "custom/legacy",

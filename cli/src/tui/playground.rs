@@ -1908,7 +1908,18 @@ struct ParsedSseChunk {
     done: bool,
 }
 
-/// Parse one SSE `data: ...` payload line from an OpenAI-compatible chat completion stream.
+fn generation_error(value: &Value) -> Option<String> {
+    if !value["error"].is_null() || value["object"] == "error" {
+        return Some(clean_error_text(&value.to_string()));
+    }
+    match value["choices"][0]["finish_reason"].as_str() {
+        Some("abort") => Some("The server aborted the generation.".into()),
+        Some("error") => Some("The server reported a generation error.".into()),
+        _ => None,
+    }
+}
+
+/// Parse the joined data fields of one chat completion event.
 fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
     let trimmed = payload.trim();
     if trimmed.is_empty() {
@@ -1921,19 +1932,15 @@ fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
         });
     }
     let value: Value = serde_json::from_str(trimmed).ok()?;
-    let mut out = ParsedSseChunk::default();
-    if !value["error"].is_null() {
-        out.error = Some(clean_error_text(trimmed));
-        return Some(out);
-    }
+    let mut out = ParsedSseChunk {
+        error: generation_error(&value),
+        ..Default::default()
+    };
     if let Some(choice) = value.get("choices").and_then(|c| c.get(0)) {
-        if let Some(reason) = choice["finish_reason"].as_str().filter(|s| !s.is_empty()) {
-            if reason == "error" {
-                out.error = Some("The server reported a generation error.".into());
-                return Some(out);
-            }
-            out.finished = true;
-        }
+        out.finished = out.error.is_none()
+            && choice["finish_reason"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty());
         if let Some(delta) = choice.get("delta") {
             if let Some(c) = delta.get("content").and_then(Value::as_str) {
                 out.content.push_str(c);
@@ -2101,15 +2108,22 @@ async fn run_chat_request(req_cfg: ChatRequest) {
 
         // A finish_reason completes the choice. Keep reading for usage or an
         // error until [DONE] or clean EOF, whichever comes first.
+        let mut event = String::new();
         let mut handle_line = |line_bytes: &[u8]| {
             let line = String::from_utf8_lossy(line_bytes);
-            let Some(chunk) = line.strip_prefix("data:").and_then(parse_sse_data) else {
+            let line = line.trim_end_matches(['\r', '\n']);
+            if !line.is_empty() {
+                if let Some(data) = line.strip_prefix("data:") {
+                    event.push_str(data.strip_prefix(' ').unwrap_or(data));
+                    event.push('\n');
+                }
+                return false;
+            }
+            let parsed = parse_sse_data(&event);
+            event.clear();
+            let Some(chunk) = parsed else {
                 return false;
             };
-            if let Some(error) = chunk.error {
-                stream_error = Some(error);
-                return true;
-            }
             prompt_tokens = chunk.prompt_tokens.or(prompt_tokens);
             completion_tokens = chunk.completion_tokens.or(completion_tokens);
             if !chunk.content.is_empty() || !chunk.reasoning.is_empty() {
@@ -2118,6 +2132,10 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                     content: chunk.content,
                     reasoning: chunk.reasoning,
                 });
+            }
+            if let Some(error) = chunk.error {
+                stream_error = Some(error);
+                return true;
             }
             finished |= chunk.finished || chunk.done;
             chunk.done
@@ -2138,6 +2156,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                     if !buf.is_empty() {
                         handle_line(&buf);
                     }
+                    handle_line(&[]);
                     break;
                 }
                 Err(err) => {
@@ -2197,6 +2216,10 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                 content,
                 reasoning,
             });
+        }
+        if let Some(error) = generation_error(&body) {
+            let _ = tx.send(StreamEvent::Failed { id: gen_id, error });
+            return;
         }
         let prompt_tokens = body
             .get("usage")
@@ -2698,16 +2721,87 @@ mod tests {
         assert!(!m.show_help);
     }
 
+    async fn chat_events(
+        content_type: &'static str,
+        body: String,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<StreamEvent> {
+        let (endpoint, server) = crate::tui::tests::serve(vec![(200, content_type, body)]).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        run_chat_request(ChatRequest {
+            oauth: None,
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            endpoint,
+            chat_template_kwargs: None,
+            auth_token: None,
+            model: "test".into(),
+            messages: vec![json!({"role":"user","content":"question"})],
+            temperature: 0.0,
+            max_tokens: 512,
+            try_stream: true,
+            gen_id: 1,
+            tx,
+        })
+        .await;
+        server.await.unwrap();
+        rx
+    }
+
+    #[tokio::test]
+    async fn failed_generations_never_become_completed_history() {
+        for failure in [
+            json!({"object":"error","message":"generation failed","code":500}),
+            json!({"error":{"message":"generation failed"}}),
+            json!({"choices":[{"finish_reason":"abort"}]}),
+            json!({"choices":[{"finish_reason":"error"}]}),
+        ] {
+            for (mime, body) in [
+                (
+                    "text/event-stream",
+                    format!("data: {failure}\n\ndata: [DONE]\n\n"),
+                ),
+                ("application/json", failure.to_string()),
+            ] {
+                let mut rx = chat_events(mime, body).await;
+                assert!(
+                    matches!(rx.try_recv(), Ok(StreamEvent::Failed { .. })),
+                    "{mime} {failure}"
+                );
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn final_delta_is_visible_before_failure() {
+        let event = json!({"choices":[{"delta":{"content":"partial"},"finish_reason":"abort"}]});
+        let mut rx = chat_events(
+            "text/event-stream",
+            format!("data: {event}\n\ndata: [DONE]\n\n"),
+        )
+        .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(StreamEvent::Delta {content, ..}) if content == "partial")
+        );
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Failed { .. })));
+    }
+
     #[tokio::test]
     async fn reasoning_stream_requires_completion_and_keeps_trailing_usage() {
         let delta = r#"data: {"choices":[{"delta":{"reasoning_content":"partial"}}]}"#;
         let limit = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
         let usage = r#"data: {"choices":[],"usage":{"completion_tokens":512}}"#;
         let error = r#"data: {"error":{"message":"generation failed"}}"#;
+        let bare_error = r#"data: {"object":"error","message":"failed"}"#;
         for (ending, complete, expected_tokens) in [
             (format!("{limit}\n\ndata: [DONE]\n\n"), true, None),
             ("data: [DONE]".into(), true, None),
             (limit.replace("length", "stop"), true, None),
+            (limit.replace("[{", "[{\r\ndata: "), true, None),
+            (
+                format!("{limit}\n\n{bare_error}\n\ndata: [DONE]\n\n"),
+                false,
+                None,
+            ),
             (format!("{limit}\n\n{usage}\n\n"), true, Some(512)),
             (
                 format!("{limit}\n\n{usage}\n\ndata: [DONE]\n\n"),
@@ -2719,29 +2813,7 @@ mod tests {
             (limit.replace("length", "error"), false, None),
             (String::new(), false, None),
         ] {
-            let (endpoint, server) = crate::tui::tests::serve(vec![(
-                200,
-                "text/event-stream",
-                format!("{delta}\n\n{ending}"),
-            )])
-            .await;
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            run_chat_request(ChatRequest {
-                oauth: None,
-                http: reqwest::Client::builder().no_proxy().build().unwrap(),
-                endpoint,
-                chat_template_kwargs: None,
-                auth_token: None,
-                model: "test".into(),
-                messages: vec![json!({"role":"user","content":"question"})],
-                temperature: 0.0,
-                max_tokens: 512,
-                try_stream: true,
-                gen_id: 1,
-                tx,
-            })
-            .await;
-            server.await.unwrap();
+            let mut rx = chat_events("text/event-stream", format!("{delta}\n\n{ending}")).await;
             assert!(
                 matches!(rx.try_recv(), Ok(StreamEvent::Delta { reasoning, .. }) if reasoning == "partial")
             );

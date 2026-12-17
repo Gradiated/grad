@@ -233,8 +233,11 @@ pub(super) struct ChatOptions {
 
 fn legacy_template(base_model: &str) -> Option<String> {
     let base = base_model.trim().to_ascii_lowercase();
-    // Retired Gemma bases remain loadable by the trainer (models.py LEGACY_MODELS).
+    // Retired bases remain loadable by the trainer (models.py LEGACY_MODELS).
     match base.as_str() {
+        "qwen/qwen3-0.6b" | "qwen/qwen3-1.7b" | "qwen/qwen3-4b" | "qwen/qwen3-8b"
+        | "qwen/qwen3-14b" | "qwen/qwen3-32b" => Some("qwen3@3".into()),
+        "qwen/qwen3.6-35b-a3b" => Some("qwen3.6@1".into()),
         "google/gemma-4-e2b-it" | "google/gemma-4-e4b-it" => Some("gemma4-e@1".into()),
         "google/gemma-4-12b-it" | "google/gemma-4-26b-a4b-it" | "google/gemma-4-31b-it" => {
             Some("gemma4@1".into())
@@ -270,8 +273,8 @@ pub(super) fn chat_options(artifact: &Artifact) -> ChatOptions {
     let replay_reasoning = match template {
         Some("qwen3.8") => ReasoningReplay::Always,
         Some("gemma4" | "gemma4-e") => ReasoningReplay::Never,
-        // Upstream Qwen3.5 strips earlier reasoning even when the trainer kept it.
-        Some("qwen3.5") if preserve => ReasoningReplay::WithAnswer,
+        // These templates strip earlier reasoning, leaving a blank turn without visible text.
+        Some("qwen3" | "systemone" | "qwen3.5") if preserve => ReasoningReplay::WithAnswer,
         _ if preserve => ReasoningReplay::Always,
         _ => ReasoningReplay::Never,
     };
