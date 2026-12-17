@@ -374,6 +374,18 @@ func (r *Run) pollUntilDone(ctx context.Context, w *waitConfig) error {
 	polled := *w
 	polled.onStatus = nil
 	last := ""
+	notifyStatus := func() {
+		if key := r.statusKey(); key != last && onStatus != nil {
+			last = key
+			onStatus(string(r.Status))
+		}
+	}
+	// A callback can resume a stopped run. Recheck it without restarting
+	// the timeout or charging a slow callback against a timely result.
+	polled.confirmDone = func() bool {
+		notifyStatus()
+		return r.finished()
+	}
 	return r.c.poll(ctx, &polled, "run "+r.ID, func(ctx context.Context) (string, bool, error) {
 		api, err := r.c.api()
 		if err != nil {
@@ -384,10 +396,11 @@ func (r *Run) pollUntilDone(ctx context.Context, w *waitConfig) error {
 			return "", false, err
 		}
 		r.Run = *fresh
-		if key := r.statusKey(); key != last && onStatus != nil {
-			last = key
-			onStatus(string(r.Status))
+		// Let poll check the terminal response time before running user code.
+		if w.onMetric == nil && r.finished() {
+			return string(r.Status), true, nil
 		}
+		notifyStatus()
 		if w.onMetric != nil {
 			page, err := api.ListRunMetrics(ctx, r.ID, &generated.ListRunMetricsParams{Cursor: cursor})
 			if err != nil {
