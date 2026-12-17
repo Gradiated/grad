@@ -747,6 +747,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_snippets_disable_thinking_only_when_trained_off() {
+        let mut artifact: Artifact = serde_json::from_value(json!({
+            "format": "peft_lora",
+            "recipe_kind": "sft",
+            "base_model": "qwen/qwen3-4b"
+        }))
+        .unwrap();
+        for mode in [None, Some("auto"), Some("on"), Some("off")] {
+            if let Some(mode) = mode {
+                artifact.manifest.insert("thinking".into(), json!(mode));
+            }
+            let (curl, python) =
+                examples::call_snippets("https://api.gradiated.com", "acme/chat", &artifact);
+            let data = curl
+                .split_once("-d '")
+                .unwrap()
+                .1
+                .strip_suffix('\'')
+                .unwrap();
+            let body: Value = serde_json::from_str(data).unwrap();
+            if mode == Some("off") {
+                assert_eq!(
+                    body["chat_template_kwargs"],
+                    json!({"enable_thinking": false})
+                );
+                assert!(python.contains(
+                    r#"extra_body={"chat_template_kwargs": {"enable_thinking": False}}"#
+                ));
+            } else {
+                assert!(body.get("chat_template_kwargs").is_none());
+                assert!(!python.contains("extra_body"));
+            }
+        }
+    }
+
+    #[test]
     fn deploy_summary_matches_demo_layout() {
         let artifact: Artifact = serde_json::from_value(json!({
             "id": "yoda@2026-12-08-1",

@@ -230,12 +230,25 @@ pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (St
     match artifact.format {
         ArtifactFormat::DecisionBundle => decision_snippets(base, model, artifact),
         ArtifactFormat::RouterBundle => router_snippets(base, model, artifact),
-        _ => (
-            curl_json(&format!("{base}/v1/chat/completions"), &shell_literal(&json!({"model": model, "messages": [{"role": "user", "content": "Hello"}]}).to_string())),
-            format!(
-                "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=\"{base}/v1\", api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model=\"{model}\", messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}])\nprint(reply.choices[0].message.content)"
-            ),
-        ),
+        _ => {
+            let mut body =
+                json!({"model": model, "messages": [{"role": "user", "content": "Hello"}]});
+            let extra = if artifact.manifest.get("thinking").and_then(Value::as_str) == Some("off")
+            {
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+                r#", extra_body={"chat_template_kwargs": {"enable_thinking": False}}"#
+            } else {
+                ""
+            };
+            let curl = curl_json(
+                &format!("{base}/v1/chat/completions"),
+                &shell_literal(&body.to_string()),
+            );
+            let python = format!(
+                "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=\"{base}/v1\", api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model=\"{model}\", messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]{extra})\nprint(reply.choices[0].message.content)"
+            );
+            (curl, python)
+        }
     }
 }
 
