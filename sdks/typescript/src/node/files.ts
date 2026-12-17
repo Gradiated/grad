@@ -171,9 +171,15 @@ export const packArtifact = async (target: string): Promise<{ path: string; clea
   }
   const dir = await mkdtemp(path.join(tmpdir(), "grad-upload-"));
   const out = path.join(dir, "upload.tar.gz");
-  const cleanup = () => rm(dir, { recursive: true, force: true });
+  const cleanup = () => rm(dir, { recursive: true, force: true, maxRetries: 3 });
   try {
-    await pipeline(Readable.from(tarStream(root, names)), createGzip(), createWriteStream(out));
+    const gzip = createGzip();
+    const output = createWriteStream(out);
+    // A failed pipeline can reject before the file descriptor closes.
+    const closed = new Promise<void>((resolve) => {
+      output.once("close", resolve);
+    });
+    await pipeline(Readable.from(tarStream(root, names)), gzip, output).finally(() => closed);
     return { path: out, cleanup };
   } catch (error) {
     await cleanup().catch(() => undefined);
