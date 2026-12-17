@@ -264,9 +264,10 @@ fn has_json_suffix(dataset: &str) -> bool {
     lower.ends_with(".jsonl") || lower.ends_with(".json")
 }
 
-/// A relative file path in a run file is relative to the run file, like
-/// `context.file`, for both server and `--local` runs. Dataset names and
-/// `hf://` URLs pass through unchanged.
+/// A relative file path in a run file is read next to the run file, like
+/// `context.file`, when that file exists; otherwise from the working
+/// directory, as before. Applies to server and `--local` runs alike. Dataset
+/// names and `hf://` URLs pass through unchanged.
 fn run_file_dataset(run_file: &std::path::Path, dataset: &str) -> String {
     let path = std::path::Path::new(dataset);
     let Some(dir) = run_file.parent() else {
@@ -276,7 +277,7 @@ fn run_file_dataset(run_file: &std::path::Path, dataset: &str) -> String {
         return dataset.to_owned();
     }
     let joined = dir.join(path);
-    if dataset.contains(['/', '\\']) || (has_json_suffix(dataset) && joined.is_file()) {
+    if (dataset.contains(['/', '\\']) || has_json_suffix(dataset)) && joined.is_file() {
         joined.to_string_lossy().into_owned()
     } else {
         dataset.to_owned()
@@ -364,10 +365,11 @@ fn grad_command(global: &crate::cli::Global, args: &[&str]) -> String {
     if let Some(url) = &global.base_url {
         words.extend(["--base-url".into(), super::deploy::shell_quote(url)]);
     }
-    // Keep an explicit empty key (no auth); never print a real one.
+    // Keep an explicit empty key (no auth). Never print a real key, and never
+    // substitute an ambient one: the user fills in KEY themselves.
     match global.api_key.as_deref() {
         Some("") => words.extend(["--api-key".into(), "''".into()]),
-        Some(_) => words.extend(["--api-key".into(), "\"$GRADIATED_API_KEY\"".into()]),
+        Some(_) => words.extend(["--api-key".into(), "KEY".into()]),
         None => {}
     }
     words.extend(args.iter().map(|a| super::deploy::shell_quote(a)));
@@ -384,6 +386,12 @@ fn push_first_hint(
     let next = match run_file {
         Some(rf) => format!("then set `dataset: \"{name}\"` in {}", rf.display()),
         None => format!("then pass --dataset {name}"),
+    };
+    let next = match global.api_key.as_deref() {
+        Some(k) if !k.is_empty() => {
+            format!("{next}\n(replace KEY with the API key you passed to this command)")
+        }
+        _ => next,
     };
     format!(
         "--dataset takes a pushed dataset name, and {} is a file. Push it first:\n  {}\n{next}",
@@ -2444,7 +2452,14 @@ mod tests {
         let rf = dir.path().join("run.yaml");
         std::fs::write(dir.path().join("d.jsonl"), "{}\n").unwrap();
         let joined = |d: &str| dir.path().join(d).to_string_lossy().into_owned();
-        assert_eq!(run_file_dataset(&rf, "./x.jsonl"), joined("./x.jsonl"));
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/t.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            run_file_dataset(&rf, "data/t.jsonl"),
+            joined("data/t.jsonl")
+        );
+        // Not next to the run file: keep the working-directory path.
+        assert_eq!(run_file_dataset(&rf, "./x.jsonl"), "./x.jsonl");
         assert_eq!(run_file_dataset(&rf, "d.jsonl"), joined("d.jsonl"));
         assert_eq!(run_file_dataset(&rf, "support.jsonl"), "support.jsonl");
         assert_eq!(run_file_dataset(&rf, "support-prod"), "support-prod");
@@ -2466,7 +2481,8 @@ mod tests {
         global.api_key = Some("secret".into());
         let cmd = grad_command(&global, &["datasets"]);
         assert!(!cmd.contains("secret"), "{cmd}");
-        assert!(cmd.contains("--api-key \"$GRADIATED_API_KEY\""), "{cmd}");
+        assert!(cmd.contains("--api-key KEY"), "{cmd}");
+        assert!(!cmd.contains('$'), "{cmd}");
     }
 
     #[test]
