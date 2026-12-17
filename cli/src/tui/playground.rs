@@ -50,6 +50,7 @@ pub struct PlaygroundConfig {
     pub base_model: String,
     pub endpoint: String,
     pub chat_template_kwargs: Option<Value>,
+    pub replay_reasoning: bool,
     pub auth_token: Option<String>,
     pub auth_is_api_key: bool,
     pub curl: String,
@@ -544,13 +545,6 @@ impl Model {
         if let Some(sys) = &self.system_prompt {
             out.push(json!({"role": "system", "content": sys}));
         }
-        let preserve = self
-            .cfg
-            .chat_template_kwargs
-            .as_ref()
-            .and_then(|kwargs| kwargs.get("preserve_thinking"))
-            .and_then(Value::as_bool)
-            == Some(true);
         let mut pending_user: Option<&str> = None;
         for msg in &self.messages {
             match msg.role {
@@ -558,9 +552,10 @@ impl Model {
                     pending_user = Some(&msg.content);
                 }
                 Role::Assistant if !msg.streaming => {
-                    let replay_reasoning = preserve && !msg.reasoning.is_empty();
-                    let completed = msg.stats.as_ref().is_some_and(|stats| !stats.stopped);
-                    if msg.content.is_empty() && !(replay_reasoning && completed) {
+                    let replay_reasoning = self.cfg.replay_reasoning
+                        && !msg.reasoning.trim().is_empty()
+                        && msg.stats.as_ref().is_some_and(|stats| !stats.stopped);
+                    if msg.content.is_empty() && !replay_reasoning {
                         continue;
                     }
                     if let Some(user_text) = pending_user.take() {
@@ -2144,6 +2139,13 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                 }
             }
         }
+        if !saw_done {
+            let _ = tx.send(StreamEvent::Failed {
+                id: gen_id,
+                error: "Stream ended before the completion marker.".into(),
+            });
+            return;
+        }
         let _ = tx.send(StreamEvent::Done {
             id: gen_id,
             prompt_tokens,
@@ -2469,6 +2471,7 @@ mod tests {
             base_model: "qwen/qwen3.5-0.8b".into(),
             endpoint: "https://api.gradiated.com/v1/chat/completions".into(),
             chat_template_kwargs: None,
+            replay_reasoning: false,
             auth_token: Some("grad_test_key".into()),
             auth_is_api_key: true,
             curl: "curl https://api.gradiated.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -d '{\"model\":\"acme/yoda\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'".into(),
@@ -2573,15 +2576,10 @@ mod tests {
     }
 
     #[test]
-    fn prior_reasoning_is_only_replayed_when_preservation_is_enabled() {
-        for (kwargs, replay) in [
-            (None, false),
-            (Some(json!({"enable_thinking": true})), false),
-            (Some(json!({"preserve_thinking": false})), false),
-            (Some(json!({"preserve_thinking": true})), true),
-        ] {
+    fn prior_reasoning_follows_the_playground_replay_setting() {
+        for replay in [false, true] {
             let mut cfg = sample_config();
-            cfg.chat_template_kwargs = kwargs;
+            cfg.replay_reasoning = replay;
             let mut model = Model::new(cfg);
             let now = Instant::now();
             let id = model.start_turn("first".into(), now);
@@ -2610,10 +2608,10 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_only_history_requires_a_completed_turn_and_opt_in() {
+    fn reasoning_only_history_requires_a_completed_turn_and_replay() {
         for preserve in [false, true] {
             let mut cfg = sample_config();
-            cfg.chat_template_kwargs = Some(json!({"preserve_thinking": preserve}));
+            cfg.replay_reasoning = preserve;
             let mut model = Model::new(cfg);
             let now = Instant::now();
 
@@ -2676,6 +2674,47 @@ mod tests {
         // Esc closes help modal without exiting playground.
         assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::None);
         assert!(!m.show_help);
+    }
+
+    #[tokio::test]
+    async fn reasoning_stream_distinguishes_token_limit_from_disconnect() {
+        let delta = r#"data: {"choices":[{"delta":{"reasoning_content":"partial"}}]}"#;
+        let limit = r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#;
+        for (ending, complete) in [
+            (format!("{limit}\n\ndata: [DONE]\n\n"), true),
+            (String::new(), false),
+        ] {
+            let (endpoint, server) = crate::tui::tests::serve(vec![(
+                200,
+                "text/event-stream",
+                format!("{delta}\n\n{ending}"),
+            )])
+            .await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            run_chat_request(ChatRequest {
+                oauth: None,
+                http: reqwest::Client::builder().no_proxy().build().unwrap(),
+                endpoint,
+                chat_template_kwargs: None,
+                auth_token: None,
+                model: "test".into(),
+                messages: vec![json!({"role":"user","content":"question"})],
+                temperature: 0.0,
+                max_tokens: 512,
+                try_stream: true,
+                gen_id: 1,
+                tx,
+            })
+            .await;
+            server.await.unwrap();
+            assert!(
+                matches!(rx.try_recv(), Ok(StreamEvent::Delta { reasoning, .. }) if reasoning == "partial")
+            );
+            assert!(matches!(
+                (complete, rx.try_recv()),
+                (true, Ok(StreamEvent::Done { .. })) | (false, Ok(StreamEvent::Failed { .. }))
+            ));
+        }
     }
 
     #[test]

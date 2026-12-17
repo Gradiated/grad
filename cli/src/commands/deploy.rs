@@ -531,6 +531,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         }
         .filter(|key| !key.trim().is_empty());
         let auth_is_api_key = oauth.is_none();
+        let options = examples::chat_options(&artifact);
         let pg_cfg = PlaygroundConfig {
             served: served.clone(),
             call_as: call_as.to_string(),
@@ -540,7 +541,8 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
             format: artifact.format.to_string(),
             base_model: artifact.base_model.clone(),
             endpoint: endpoint.clone(),
-            chat_template_kwargs: examples::chat_template_kwargs(&artifact),
+            chat_template_kwargs: options.kwargs,
+            replay_reasoning: options.replay_reasoning,
             auth_token,
             auth_is_api_key,
             curl: curl.clone(),
@@ -847,6 +849,58 @@ mod tests {
                 expected.get("preserve_thinking").is_some()
             );
         }
+    }
+
+    #[test]
+    fn playground_replay_follows_the_training_template() {
+        for (revision, preserve, expected) in [
+            ("qwen3.8@1", None, true),
+            ("qwen3.8@1", Some(false), true),
+            ("qwen3.6@1", None, false),
+            ("qwen3.6@1", Some(true), true),
+            ("qwen3.5@1", Some(true), true),
+            ("qwen3@3", Some(true), true),
+            ("systemone@1", Some(true), true),
+            ("gemma4@1", Some(true), false),
+            ("gemma4-e@1", Some(true), false),
+        ] {
+            let mut artifact: Artifact = serde_json::from_value(json!({
+                "format": "peft_lora", "base_model": "qwen/qwen3.8-27b",
+                "manifest": {"template_revision": revision}
+            }))
+            .unwrap();
+            if let Some(value) = preserve {
+                artifact
+                    .manifest
+                    .insert("preserve_thinking".into(), json!(value));
+            }
+            assert_eq!(
+                examples::chat_options(&artifact).replay_reasoning,
+                expected,
+                "{revision}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_manifest_uses_catalog_or_explicit_preservation() {
+        let artifact: Artifact = serde_json::from_value(json!({
+            "format": "peft_lora", "base_model": "qwen/qwen3.8-27b",
+            "manifest": {"reasoning_effort":"low"}
+        }))
+        .unwrap();
+        let options = examples::chat_options(&artifact);
+        assert!(options.replay_reasoning);
+        assert_eq!(options.kwargs, Some(json!({"reasoning_effort":"low"})));
+
+        let legacy: Artifact = serde_json::from_value(json!({
+            "format": "peft_lora", "base_model": "custom/legacy",
+            "manifest": {"preserve_thinking":true}
+        }))
+        .unwrap();
+        let options = examples::chat_options(&legacy);
+        assert!(options.replay_reasoning);
+        assert_eq!(options.kwargs, Some(json!({"preserve_thinking":true})));
     }
 
     #[test]

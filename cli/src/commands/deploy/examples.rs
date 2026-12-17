@@ -225,21 +225,41 @@ fn router_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, Str
     (curl, python)
 }
 
-pub(super) fn chat_template_kwargs(artifact: &Artifact) -> Option<Value> {
+pub(super) struct ChatOptions {
+    pub kwargs: Option<Value>,
+    pub replay_reasoning: bool,
+}
+
+pub(super) fn chat_options(artifact: &Artifact) -> ChatOptions {
     let manifest = &artifact.manifest;
     let mode = manifest.get("thinking").and_then(Value::as_str);
     let mut kwargs = Map::new();
     if let Some(explicit @ ("on" | "off")) = mode {
         kwargs.insert("enable_thinking".into(), json!(explicit == "on"));
     }
-    let template = manifest.get("template_revision").and_then(Value::as_str);
-    if matches!(
-        template,
-        Some("qwen3.6@1" | "qwen3.8@1" | "gemma4@1" | "gemma4-e@1")
-    ) && manifest.get("preserve_thinking").and_then(Value::as_bool) == Some(true)
-    {
+    let revision = manifest
+        .get("template_revision")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            grad_core::models(false)
+                .into_iter()
+                .find(|m| m["id"] == artifact.base_model)
+                .and_then(|m| m["template_revision"].as_str().map(str::to_owned))
+        });
+    let template = revision.as_deref();
+    let preserve = manifest.get("preserve_thinking").and_then(Value::as_bool) == Some(true);
+    if preserve && !matches!(template, Some("qwen3@3" | "systemone@1" | "qwen3.5@1")) {
         kwargs.insert("preserve_thinking".into(), json!(true));
     }
+    // Qwen3.8 keeps prior reasoning by default. Gemma only keeps it on tool calls,
+    // which the playground does not send.
+    let replay_reasoning = match template {
+        Some("qwen3.8@1") => true,
+        Some("gemma4@1" | "gemma4-e@1") => false,
+        _ => preserve,
+    };
     if template == Some("qwen3.8@1") && mode != Some("off") {
         if let Some(effort @ ("low" | "medium" | "xhigh")) =
             manifest.get("reasoning_effort").and_then(Value::as_str)
@@ -247,7 +267,10 @@ pub(super) fn chat_template_kwargs(artifact: &Artifact) -> Option<Value> {
             kwargs.insert("reasoning_effort".into(), json!(effort));
         }
     }
-    (!kwargs.is_empty()).then_some(Value::Object(kwargs))
+    ChatOptions {
+        kwargs: (!kwargs.is_empty()).then_some(Value::Object(kwargs)),
+        replay_reasoning,
+    }
 }
 
 pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, String) {
@@ -258,7 +281,7 @@ pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (St
         _ => {
             let mut body =
                 json!({"model": model, "messages": [{"role": "user", "content": "Hello"}]});
-            let extra = if let Some(kwargs) = chat_template_kwargs(artifact) {
+            let extra = if let Some(kwargs) = chat_options(artifact).kwargs {
                 let extra_body = json!({"chat_template_kwargs": kwargs});
                 body["chat_template_kwargs"] = kwargs;
                 format!("    extra_body={},\n", python_literal(&extra_body, 1))

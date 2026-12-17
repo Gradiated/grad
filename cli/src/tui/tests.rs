@@ -937,7 +937,7 @@ fn helpers() {
 
 /// A one-request-per-connection HTTP server answering `replies` in order;
 /// resolves to the request heads it saw.
-async fn serve(
+pub(super) async fn serve(
     replies: Vec<(u16, &'static str, String)>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
