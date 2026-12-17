@@ -2041,27 +2041,50 @@ impl ChatStreamDecoder {
         result
     }
 
-    fn finish_line(&mut self) -> Result<Option<ParsedSseChunk>, &'static str> {
-        let data = self
-            .line
-            .strip_prefix(b"data:")
-            .map(std::str::from_utf8)
-            .transpose()
-            .map_err(|_| "Invalid UTF-8 in chat stream.")?
-            .map(str::trim);
-        if !self.event.is_empty() && (self.line.is_empty() || data == Some("[DONE]")) {
-            return Err("Incomplete JSON event in chat stream.");
-        }
-        let Some(data) = data else {
+    fn data_field(line: &[u8], pending: bool) -> Result<Option<&str>, &'static str> {
+        let Some(raw) = line.strip_prefix(b"data:") else {
             return Ok(None);
         };
-        // OpenAI chat events are JSON objects or [DONE]. Ignore standalone
-        // keep-alives (e.g. "data: ping") without starting a multiline event.
+        let data = std::str::from_utf8(raw)
+            .map_err(|_| "Invalid UTF-8 in chat stream.")?
+            .trim();
+        if pending && data == "[DONE]" {
+            return Err("Incomplete JSON event in chat stream.");
+        }
+        // OpenAI chat events are JSON objects or [DONE]. Ignore keep-alives.
         if matches!(data, "" | "ping" | "keep-alive" | "heartbeat")
-            || (self.event.is_empty() && !data.starts_with('{') && data != "[DONE]")
+            || (!pending && !data.starts_with('{') && data != "[DONE]")
         {
             return Ok(None);
         }
+        Ok(Some(data))
+    }
+
+    fn finish_at_deadline(mut self) -> Result<Option<ParsedSseChunk>, &'static str> {
+        // A local cutoff can split a UTF-8 character or a JSON token. Only
+        // tolerate incomplete input, never a definite syntax error.
+        if let Err(err) = std::str::from_utf8(&self.line) {
+            if err.error_len().is_none() {
+                self.line.truncate(err.valid_up_to());
+            }
+        }
+        if let Some(data) = Self::data_field(&self.line, !self.event.is_empty())? {
+            self.event.push_str(data);
+        }
+        match parse_sse_data(&self.event) {
+            Ok(chunk) => Ok(Some(chunk)),
+            Err(err) if err.is_eof() => Ok(None),
+            Err(_) => Err("Invalid JSON event in chat stream."),
+        }
+    }
+
+    fn finish_line(&mut self) -> Result<Option<ParsedSseChunk>, &'static str> {
+        if self.line.is_empty() && !self.event.is_empty() {
+            return Err("Incomplete JSON event in chat stream.");
+        }
+        let Some(data) = Self::data_field(&self.line, !self.event.is_empty())? else {
+            return Ok(None);
+        };
         // A provider can omit blank separators. Scan each data line once,
         // then let serde validate the entire object when its outer brace closes.
         // SSE joins lines with a newline, which cannot occur inside a JSON string.
@@ -2276,11 +2299,10 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                             trailing_deadline = Some(deadline + Duration::from_secs(1));
                             continue;
                         }
-                        // This local deadline is not a transport EOF. Process a
-                        // complete last line, but do not fail a finished choice
-                        // just because we stopped reading a partial trailer.
-                        if let Ok(Some(chunk)) = decoder.push(b'\n') {
-                            handle_chunk(chunk);
+                        match decoder.finish_at_deadline() {
+                            Ok(Some(chunk)) => { handle_chunk(chunk); }
+                            Ok(None) => {}
+                            Err(error) => stream_error = Some(error.into()),
                         }
                         break 'stream;
                     },
@@ -2947,8 +2969,7 @@ mod tests {
         rx
     }
 
-    #[tokio::test]
-    async fn finished_choice_allows_split_usage_then_closes_an_open_connection() {
+    async fn split_usage_with_trailer(trailer: &'static [u8]) -> StreamEvent {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -2968,25 +2989,54 @@ mod tests {
                 .unwrap();
             // Start the usage event before the grace period ends and finish it just after.
             tokio::time::sleep(Duration::from_millis(2200)).await;
-            // Leave a second trailer unfinished when the local deadline fires.
-            socket
-                .write_all(b"12}}\n\ndata: {\"metadata\":")
-                .await
-                .unwrap();
+            socket.write_all(b"12}}\n\n").await.unwrap();
+            socket.write_all(trailer).await.unwrap();
             // Hold the response open until the client finishes.
             socket.read_to_end(&mut Vec::new()).await.unwrap();
         });
         let mut rx = tokio::time::timeout(Duration::from_secs(6), chat_events_from(endpoint))
             .await
             .expect("playground waited for the server to disconnect");
+        server.await.unwrap();
+        rx.try_recv().unwrap()
+    }
+
+    #[tokio::test]
+    async fn finished_choice_allows_split_usage_then_closes_an_open_connection() {
+        let event = split_usage_with_trailer(br#"data: {"metadata":"#).await;
         assert!(matches!(
-            rx.try_recv(),
-            Ok(StreamEvent::Done {
+            event,
+            StreamEvent::Done {
                 completion_tokens: Some(12),
                 ..
-            })
+            }
         ));
-        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deadline_rejects_malformed_unterminated_trailer() {
+        let event = split_usage_with_trailer(br#"data: {"object":"error","message":}"#).await;
+        assert!(matches!(event, StreamEvent::Failed { .. }));
+    }
+
+    #[test]
+    fn deadline_distinguishes_partial_data_from_invalid_or_complete_events() {
+        let decode = |bytes: &[u8]| {
+            let mut decoder = ChatStreamDecoder::default();
+            for &byte in bytes {
+                assert!(decoder.push(byte).unwrap().is_none());
+            }
+            decoder.finish_at_deadline()
+        };
+        assert_eq!(decode(b"data: {\"key\":\"\xe2\x82"), Ok(None));
+        assert_eq!(decode(b"data: {\"usage\":\n"), Ok(None));
+        assert!(decode(b"data: {\"usage\":bad\n").is_err());
+        assert!(decode(b"data: {\"key\":\"\xff").is_err());
+        assert!(decode(br#"data: {"object":"error"}"#)
+            .unwrap()
+            .unwrap()
+            .error
+            .is_some());
     }
 
     #[test]
