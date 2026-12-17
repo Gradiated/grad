@@ -506,7 +506,7 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
         tui::enabled(out.json, ctx.global.is_non_interactive()) && !is_ci_env(),
     ) {
         let oauth = login
-            .filter(|binding| binding.inference_granted)
+            .filter(|binding| binding.request_inference)
             .map(|binding| {
                 std::sync::Arc::new(crate::oauth::InferenceSession::new(
                     ctx.global.clone(),

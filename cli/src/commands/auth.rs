@@ -260,18 +260,12 @@ async fn login_api_key(
 }
 
 // RFC 6749 §5.1 allows omission when the grant equals the request.
-fn granted_scope(requested: &str, returned: Option<&str>, access_token: &str) -> String {
-    if let Some(scope) = returned.filter(|s| !s.trim().is_empty()) {
-        return scope.to_owned();
-    }
-    let Some(claim) = oauth::token_scope(access_token) else {
-        return requested.to_owned();
-    };
-    requested
-        .split_whitespace()
-        .filter(|s| *s != "inference" || claim.split_whitespace().any(|v| v == *s))
-        .collect::<Vec<_>>()
-        .join(" ")
+// A training JWT describes only its own resource. The separate inference
+// exchange must succeed before chat can use the requested inference scope.
+fn granted_scope<'a>(requested: &'a str, returned: Option<&'a str>) -> &'a str {
+    returned
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(requested)
 }
 
 async fn login_oauth(
@@ -328,11 +322,7 @@ async fn login_oauth(
         verified = true;
     }
 
-    let saved_scope = granted_scope(
-        &outcome.scope,
-        outcome.tokens.scope.as_deref(),
-        &outcome.tokens.access_token,
-    );
+    let saved_scope = granted_scope(&outcome.scope, outcome.tokens.scope.as_deref()).to_owned();
     let masked_token = mask(&outcome.tokens.access_token);
     let has_refresh = outcome
         .tokens
@@ -803,21 +793,9 @@ mod tests {
     #[test]
     fn omitted_scope_retains_inference_but_explicit_reduction_does_not() {
         let requested = "training inference offline_access";
-        let training_only = "grada_h.eyJzY29wZSI6InRyYWluaW5nIn0.s";
-        assert_eq!(
-            granted_scope(requested, None, training_only),
-            "training offline_access"
-        );
-        assert_eq!(
-            granted_scope(requested, Some(requested), training_only),
-            requested
-        );
-        assert_eq!(granted_scope(requested, None, "opaque"), requested);
-        assert_eq!(granted_scope(requested, Some(" "), "opaque"), requested);
-        assert_eq!(
-            granted_scope(requested, Some("training"), "opaque"),
-            "training"
-        );
+        assert_eq!(granted_scope(requested, None), requested);
+        assert_eq!(granted_scope(requested, Some(" ")), requested);
+        assert_eq!(granted_scope(requested, Some("training")), "training");
     }
 
     #[test]

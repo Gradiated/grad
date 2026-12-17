@@ -1220,12 +1220,6 @@ fn token_payload(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-// A token claim may narrow the requested scope when the OAuth response
-// omits scope. Never use an unverified claim to expand the request.
-pub fn token_scope(token: &str) -> Option<String> {
-    token_payload(token)?["scope"].as_str().map(str::to_owned)
-}
-
 fn is_inference_token(token: &str, resource: &str) -> bool {
     token_payload(token).is_some_and(|claims| {
         (claims["aud"].as_str() == Some(resource)
@@ -1316,7 +1310,8 @@ pub async fn drain_in_flight_refreshes() {
 pub struct LoginSessionBinding {
     pub base_url: String,
     pub session_id: Option<String>,
-    pub inference_granted: bool,
+    pub request_inference: bool,
+    profile_name: String,
     pub identity: Option<TokenIdentity>,
     /// Fallback positive binding for legacy opaque-token profiles that have neither
     /// `oauth_session_id` nor JWT identity claims.
@@ -1327,7 +1322,12 @@ pub struct LoginSessionBinding {
 }
 
 impl LoginSessionBinding {
-    pub fn from_profile(base_url: String, profile: &Profile, token: &str) -> Self {
+    pub fn from_profile(
+        base_url: String,
+        profile_name: String,
+        profile: &Profile,
+        token: &str,
+    ) -> Self {
         let refresh_at = non_empty(profile.expires_at.as_deref())
             .and_then(parse_rfc3339)
             .map(|exp| {
@@ -1336,7 +1336,8 @@ impl LoginSessionBinding {
             });
         Self {
             base_url,
-            inference_granted: profile_session_id(profile).is_some_and(|id| {
+            profile_name,
+            request_inference: profile_session_id(profile).is_some_and(|id| {
                 profile
                     .extra
                     .get(INFERENCE_SESSION_KEY)
@@ -1636,7 +1637,9 @@ impl InferenceSession {
                     state.retry_after = None;
                     return Ok(token);
                 }
-                Ok((_, None)) => inference_login_required(),
+                // No bearer may be used while this profile is missing or changed.
+                // Recheck the same binding on retry if the profile is restored.
+                Ok((_, None)) => return Err(inference_login_required()),
                 Err(err) => err,
             };
             state.failed(&error.code);
@@ -1653,7 +1656,7 @@ impl InferenceSession {
 
 // Fresh tokens have issuer-relative lifetimes. Prefer the issuer's clock
 // for both endpoints of the interval, and cache against monotonic time.
-// None means no known lifetime (use once), Some(0) means expired.
+// None means unknown lifetime, Some(0) means expired.
 fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime) -> Option<u64> {
     let claims = token_payload(token)?;
     let seconds = |name: &str| {
@@ -1663,16 +1666,22 @@ fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime
             .map(|v| v as u64)
     };
     let issued_at = seconds("iat");
+    let local_now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let remaining = seconds("exp").map(|exp| {
-        let issued = issued_at.unwrap_or_else(|| {
-            now.duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        });
-        exp.saturating_sub(issued)
+        // Without expires_in an issuer may be reusing an older bearer.
+        // Do not restart its original lifetime on receipt.
+        let start = match (issued_at, expires_in) {
+            (Some(iat), Some(_)) => iat,
+            (Some(iat), None) => iat.max(local_now),
+            _ => local_now,
+        };
+        exp.saturating_sub(start)
     });
-    // If iat is absent and only the local clock contradicts a positive
-    // issuer lifetime, let the gateway decide once without caching it.
+    // If only the local clock contradicts the issuer, limit reuse to a
+    // brief interval. A gateway rejection immediately evicts the bearer.
     if issued_at.is_none() && remaining == Some(0) && expires_in.is_some_and(|s| s > 0) {
         return None;
     }
@@ -1708,8 +1717,9 @@ async fn ensure_fresh_token_for(
         .and_then(|s| non_empty(Some(s)))
         .map(str::to_string)
         .or_else(|| env_non_empty(config::ENV_PROFILE));
-    let profile_name = explicit_profile
-        .clone()
+    let profile_name = binding
+        .map(|b| b.profile_name.clone())
+        .or_else(|| explicit_profile.clone())
         .or_else(|| non_empty(file.default_profile.as_deref()).map(str::to_string))
         .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
 
@@ -1936,12 +1946,12 @@ async fn ensure_fresh_token_for(
                     "Issuer returned an unusable inference token.",
                 ));
             }
-            *cache = ttl.map(|seconds| {
-                (
-                    requested + Duration::from_secs(seconds),
-                    new_access_token.clone(),
-                )
-            });
+            // The product always issues exp, iat and expires_in. Bound reuse
+            // for other issuers without rotating on every rapid chat message.
+            *cache = Some((
+                requested + Duration::from_secs(ttl.unwrap_or(10)),
+                new_access_token.clone(),
+            ));
         } else {
             b.record_lifetime(refreshed.expires_in, refresh_now);
         }
@@ -2210,10 +2220,19 @@ mod tests {
         let mut file = ConfigFile::default();
         file.profiles
             .insert(DEFAULT_PROFILE.into(), profile.clone());
+        // A different terminal can change the default without replacing this login.
+        file.default_profile = Some("other".into());
+        file.profiles.insert("other".into(), Profile::default());
         file.save(&path).unwrap();
         let login = std::sync::Arc::new(InferenceSession::new(
             Default::default(),
-            LoginSessionBinding::from_profile(base.clone(), &profile, "training").into(),
+            LoginSessionBinding::from_profile(
+                base.clone(),
+                DEFAULT_PROFILE.into(),
+                &profile,
+                "training",
+            )
+            .into(),
         ));
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -2343,6 +2362,10 @@ mod tests {
         assert_eq!(inference_cache_seconds(&single, Some(10), now), Some(5));
         let jwt = |claims: &str| format!("h.{}.s", URL_SAFE_NO_PAD.encode(claims));
         let issued = jwt(r#"{"iat":30.0,"exp":150.0}"#);
+        assert_eq!(
+            inference_cache_seconds(&issued, None, now + Duration::from_secs(110)),
+            Some(5)
+        );
         let fast_clock = now + Duration::from_secs(600);
         assert_eq!(
             inference_cache_seconds(&single, Some(600), fast_clock),
@@ -2616,8 +2639,12 @@ mod tests {
             OAUTH_SESSION_ID_KEY.to_string(),
             serde_json::Value::String("sess_1".into()),
         );
-        let binding =
-            LoginSessionBinding::from_profile("https://api.example".into(), &profile_a, &tok_a);
+        let binding = LoginSessionBinding::from_profile(
+            "https://api.example".into(),
+            DEFAULT_PROFILE.into(),
+            &profile_a,
+            &tok_a,
+        );
         // Unknown expiry must NOT trigger proactive refresh on every request.
         assert!(!binding.needs_proactive_refresh(SystemTime::now()));
         assert!(binding.matches_token_identity(&tok_a_rotated));
@@ -2660,6 +2687,7 @@ mod tests {
         };
         let legacy_binding = LoginSessionBinding::from_profile(
             "https://api.example".into(),
+            DEFAULT_PROFILE.into(),
             &legacy,
             "grada_opaque_a",
         );

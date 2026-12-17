@@ -159,6 +159,7 @@ impl Ctx {
             .map(|token| {
                 let binding = crate::oauth::LoginSessionBinding::from_profile(
                     resolved.base_url,
+                    resolved.profile,
                     profile,
                     &token,
                 );
