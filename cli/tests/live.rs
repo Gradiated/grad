@@ -1,7 +1,7 @@
-//! Live CLI suite against the real grad-server started by tests/harness/stack.ts.
+//! Live CLI suite against the real grad-server started by grad-test-stack.
 //!
-//! Skips cleanly when `server/api/node_modules/.bin/tsx` is missing (run
-//! `pnpm -C server/api install --frozen-lockfile`) or `GRAD_SKIP_LIVE=1` is set.
+//! Skips cleanly when `grad-test-stack` is missing (run
+//! `cargo build --bin grad-test-stack --bin grad-server`) or `GRAD_SKIP_LIVE=1` is set.
 //! The torch test also uploads the harness's tiny LoRAs (`grad artifacts
 //! upload`), valid and invalid, and plans continued training from one. It
 //! needs `GRAD_TRAINER_PYTHON` pointing at a Python with the pinned torch stack
@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -23,7 +23,6 @@ fn repo() -> PathBuf {
 
 struct Stack {
     child: Child,
-    _stdin: Option<ChildStdin>,
     info: Value,
 }
 
@@ -38,11 +37,7 @@ impl Stack {
 
 impl Drop for Stack {
     fn drop(&mut self) {
-        // Closing stdin makes the harness tear everything down; SIGTERM as a backstop.
-        self._stdin.take();
-        let _ = Command::new("kill")
-            .arg(self.child.id().to_string())
-            .status();
+        // wait() closes the child's stdin, which triggers the stack's cleanup.
         let _ = self.child.wait();
     }
 }
@@ -52,24 +47,25 @@ fn start(args: &[&str]) -> Option<Stack> {
         eprintln!("skipping live test: GRAD_SKIP_LIVE=1");
         return None;
     }
-    let tsx = repo().join("server/api/node_modules/.bin/tsx");
-    if !tsx.exists() {
-        eprintln!(
-            "skipping live test: {} not found (pnpm -C server/api install)",
-            tsx.display()
-        );
+    let repo = repo();
+    let harness = std::env::var_os("GRAD_TEST_STACK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let target = std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into());
+            repo.join(target).join("debug/grad-test-stack")
+        });
+    if !harness.exists() && std::env::var_os("GRAD_TEST_STACK").is_none() {
+        eprintln!("skipping live test: {} not built", harness.display());
         return None;
     }
-    let mut child = Command::new(&tsx)
-        .arg("../../tests/harness/stack.ts")
+    let mut child = Command::new(harness)
         .args(args)
-        .current_dir(repo().join("server/api"))
+        .current_dir(repo)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("start harness");
-    let stdin = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -81,12 +77,8 @@ fn start(args: &[&str]) -> Option<Stack> {
         .recv_timeout(Duration::from_secs(300))
         .expect("harness did not report ready");
     let info: Value = serde_json::from_str(line.trim())
-        .unwrap_or_else(|e| panic!("harness output {:?}: {}", line, e));
-    Some(Stack {
-        child,
-        _stdin: stdin,
-        info,
-    })
+        .unwrap_or_else(|e| panic!("invalid harness response: {e}"));
+    Some(Stack { child, info })
 }
 
 struct Home {
@@ -942,13 +934,10 @@ fn live_router_quickstart_with_torch_worker() {
         &[],
     );
     ok(&o);
+    assert!(home.dir.join("support-router/router_config.json").is_file());
     assert!(home
         .dir
-        .join("support-router/adapter_config.json")
-        .is_file());
-    assert!(home
-        .dir
-        .join("support-router/adapter_model.safetensors")
+        .join("support-router/router_head.safetensors")
         .is_file());
 
     // docs: artifacts.mdx "Upload or import an artifact": the harness's tiny LoRAs.
@@ -1084,4 +1073,226 @@ fn live_router_quickstart_with_torch_worker() {
     );
     ok(&o);
     assert_eq!(o.json()["data"]["format"], "reward_bundle");
+}
+
+#[test]
+fn direct_plan_and_train_share_a_config_without_a_profile() {
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") {
+        return;
+    }
+    let Some(python) = torch_python() else { return };
+    let home = Home::new("direct");
+    write_sft(&home.dir.join("train.jsonl"), 4);
+    let env = [
+        ("GRAD_TRAINER_PYTHON", python.as_str()),
+        ("GRAD_TRAINER_DEVICE", "cpu"),
+        ("GRAD_TORCH_THREADS", "2"),
+        ("HF_HUB_OFFLINE", "1"),
+        ("GRADIATED_BASE_URL", "http://127.0.0.1:1"),
+    ];
+    let mut args = vec![
+        "train",
+        "--direct",
+        "--device",
+        "cpu",
+        "--json",
+        "--dataset",
+        "train.jsonl",
+        "--recipe",
+        "sft",
+        "--name",
+        "demo",
+        "--model",
+        "test/tiny-qwen3",
+        "--batch-size",
+        "2",
+        "--plan",
+    ];
+    let plan = grad(&home, &args, &env);
+    ok(&plan);
+    assert!(!home.dir.join(".grad/runs").exists());
+    assert_eq!(plan.json()["data"]["resolved_config"]["batch_size"], 2);
+    assert_eq!(plan.json()["data"]["device"]["id"], "cpu");
+    args.pop();
+    args.extend(["--export", "peft_dir"]);
+    let run = grad(&home, &args, &env);
+    ok(&run);
+    let output = &run.json()["data"];
+    let bundle = output["artifact"].as_str().unwrap();
+    let path = home.dir.join(bundle);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(path.parent().unwrap().join("plan.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved, plan.json()["data"]);
+    assert!(home
+        .dir
+        .join(output["export"].as_str().unwrap())
+        .join("adapter_model.safetensors")
+        .exists());
+    let export = [
+        "artifacts",
+        "export",
+        bundle,
+        "--format",
+        "merged_hf",
+        "--output",
+        "merged",
+    ];
+    ok(&grad(&home, &export, &env));
+    assert!(home.dir.join("merged/model.safetensors").exists());
+    assert_ne!(grad(&home, &export, &env).code, 0);
+    assert!(path.exists());
+}
+
+#[test]
+fn local_cpu_plan_uses_the_host_without_a_server_or_torch() {
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") {
+        return;
+    }
+    let home = Home::new("cpu-plan");
+    write_sft(&home.dir.join("train.jsonl"), 4);
+    let env = [
+        ("GRAD_TRAINER_PYTHON", "python3"),
+        ("GRAD_TRAINER_DEVICE", "cuda:999"),
+    ];
+    let args = [
+        "train",
+        "--plan",
+        "--recipe",
+        "sft",
+        "--model",
+        "test/tiny-qwen3",
+        "--name",
+        "demo",
+        "--dataset",
+        "train.jsonl",
+        "--device",
+        "cpu",
+    ];
+    let remote = grad(&home, &args, &env);
+    assert_ne!(remote.code, 0);
+    assert!(remote.stderr.contains("--direct"));
+    let mut local = args.to_vec();
+    local.push("--direct");
+    let plan = grad(&home, &local, &env);
+    ok(&plan);
+    assert!(plan.stdout.contains("cpu · "));
+    assert!(!plan.stdout.contains("GPU memory"));
+    local[11] = "unknown";
+    let invalid = grad(&home, &local, &env);
+    assert_eq!(invalid.code, 2);
+    assert!(
+        invalid.stderr.contains("Invalid training device 'unknown'"),
+        "{}",
+        invalid.stderr
+    );
+}
+
+/// Exercise both sides of the Cloud boundary against the local product fixture.
+/// Only the fixture issues credentials and records deployment changes.
+#[tokio::test]
+async fn live_cloud_login_deployment_and_service_channels() {
+    let Some(stack) = start(&["--cloud"]) else {
+        return;
+    };
+    let api = stack.url();
+    let cloud = stack.info["cloud_url"].as_str().unwrap();
+    let internal = stack.info["internal_url"].as_str().unwrap();
+    let ws = stack.info["workspace_id"].as_str().unwrap();
+    let http = reqwest::Client::new();
+    let issue = |kind: &str, scopes: &[&str]| {
+        http.post(format!("{cloud}/_control/{kind}"))
+            .json(&json!({"workspace_id":ws,"scopes":scopes}))
+    };
+    async fn request(builder: reqwest::RequestBuilder, expected: u16) -> Value {
+        let response = builder.send().await.unwrap();
+        let status = response.status();
+        let data = response.json::<Value>().await.unwrap();
+        assert_eq!(status.as_u16(), expected, "code: {}", data["code"]);
+        data
+    }
+    let login = request(issue("console-token", &[]), 200).await;
+    let token = login["token"].as_str().unwrap();
+    let deploy = format!("{api}/v1/deployments");
+    let identity = format!("{deploy}/identity");
+    let who = request(http.get(&identity).bearer_auth(token), 200).await;
+    assert_eq!(who["workspace_id"], ws);
+    request(http.get(&identity).bearer_auth(stack.key()), 403).await;
+    request(
+        http.post(format!("{deploy}/playground-credential"))
+            .bearer_auth(token),
+        201,
+    )
+    .await;
+    let model = format!("{deploy}/models/demo");
+    let missing = request(http.get(&model).bearer_auth(token), 404).await;
+    assert_eq!(missing["code"], "not_found");
+    let publish = |body: Value| {
+        http.post(format!("{model}/versions"))
+            .bearer_auth(token)
+            .json(&body)
+    };
+    request(publish(json!({"artifact":"bad","extra":true})), 422).await;
+    let version = request(
+        publish(json!({"artifact":"demo@latest","name":"canary"})),
+        201,
+    )
+    .await;
+    let listed = request(
+        http.get(format!("{model}/versions/canary"))
+            .bearer_auth(token),
+        200,
+    )
+    .await;
+    assert_eq!(listed["id"], version["id"]);
+    let promoted = request(
+        http.put(format!("{model}/production"))
+            .bearer_auth(token)
+            .json(&json!({"version_id":version["id"]})),
+        200,
+    )
+    .await;
+    assert_eq!(promoted["production_version_id"], version["id"]);
+
+    let base = format!("{internal}/internal/v1/workspaces/{ws}");
+    for kind in ["service-token", "service-access-token"] {
+        let grant = request(
+            issue(
+                kind,
+                &[
+                    "integrations:usage",
+                    "integrations:rotated",
+                    "artifacts:read",
+                ],
+            ),
+            200,
+        )
+        .await;
+        let key = grant["token"].as_str().unwrap();
+        request(
+            http.get(format!("{base}/artifacts/missing"))
+                .bearer_auth(key),
+            404,
+        )
+        .await;
+        let integration = format!("{base}/integrations/int_missing");
+        request(
+            http.get(format!("{integration}/usage")).bearer_auth(key),
+            200,
+        )
+        .await;
+        let result = request(
+            http.post(format!("{integration}/rotated")).bearer_auth(key),
+            200,
+        )
+        .await;
+        assert_eq!(result["resumed"], json!([]));
+        let restricted = request(issue(kind, &["integrations:usage"]), 200).await;
+        request(
+            http.post(format!("{integration}/rotated"))
+                .bearer_auth(restricted["token"].as_str().unwrap()),
+            403,
+        )
+        .await;
+    }
 }

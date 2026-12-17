@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$comment": "Generated from spec/openapi.yaml by server/api/scripts/emit-openapi.ts; do not edit.",
+  "$comment": "Generated from spec/openapi.yaml by cargo run -p grad-server --example record-schema",
   "$ref": "#/$defs/DatasetRecord",
   "$defs": {
     "DatasetRecord": {

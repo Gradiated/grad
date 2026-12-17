@@ -21,6 +21,9 @@ apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
   name: {{ include "grad.fullname" $ }}-worker-{{ $name }}
+  # New worker request fields require every API replica to be upgraded first.
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
   labels:
     {{- include "grad.labels" $ | nindent 4 }}
 spec:

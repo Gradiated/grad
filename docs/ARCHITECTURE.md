@@ -2,14 +2,22 @@
 
 `grad` is a self-hostable training and evaluation platform built around one OpenAPI 3.1 contract (`spec/openapi.yaml`), stateless API replicas, and pull-based workers. Self-hosted and Gradiated Cloud run the exact same codebase - Cloud attaches auth, billing, and gateway adapters without forking.
 
+## Native execution
+
+The Rust CLI and native HTTP server share `grad-core` for validation, model selection and planning. `grad-runtime` packages Python sources and backend dependency locks. A direct run consumes an immutable local record snapshot and writes its plan, metrics and canonical bundle to the project. Its last complete optimizer checkpoint is retained until publication. Conversion happens only when exporting or serving.
+
+`grad local` starts the Rust server on loopback with a private PostgreSQL cluster or a dedicated database specified by `GRAD_DATABASE_URL`. It also starts a private Valkey server unless `REDIS_URL` is set. Local files hold dataset parts and bundles. A Python worker starts on demand for the selected device and uses the same HTTP lease protocol as hosted workers. The server embeds the dashboard and runs the evaluation loop locally.
+
+The CLI and server ship as native binaries. Compose and Helm run the same Rust server with S3-compatible storage, a separate `grad-server worker --kinds eval` process and Python trainers. The TypeScript dashboard is compiled before distribution. The Rust server embeds the published OpenAPI contract. The SDK generator and the Rust record schema generator read the same document.
+
 ## System overview
 
 ```mermaid
 flowchart TB
     Clients["SDKs (Python · TS · Go · Rust)<br/>CLI · Web UI & Playground"] -->|HTTPS / SSE| API["grad-server (stateless replicas)"]
     API --> PG[("PostgreSQL 17<br/>metadata · queue · usage")]
+    API --> VK[("Valkey<br/>sample streams · worker presence · notifications")]
     API --> S3[("S3-compatible storage<br/>datasets · checkpoints · artifacts")]
-    API -. optional .-> Redis[("Valkey / Redis<br/>multi-replica trainer SSE")]
 
     Trainers["grad-trainer (GPU workers)<br/>recipes · interactive trainers"] -->|poll / heartbeat| API
     Imports["grad-trainer (CPU workers)<br/>imports · source syncs"] -->|poll / heartbeat| API
@@ -24,13 +32,14 @@ flowchart TB
 
 ### Control plane (`grad-server`)
 - **Stateless API replicas:** handle datasets, trace sources, secrets, runs, checkpoints, immutable artifacts, interactive trainers, evals, API keys, usage reporting, and the built-in Web UI. Any replica can serve any request or resume any SSE stream via `Last-Event-ID`.
-- **Strict request validation:** all public request bodies reject unknown keys (`422 unknown_field` with typo suggestions) and return `application/problem+json` errors with a `request_id`.
-- **Direct-to-storage data plane:** dataset uploads, checkpoints, and artifact downloads stream directly to/from object storage via checksum-bound presigned URLs - large payloads never buffer through API memory.
+- **Request validation** uses typed request bodies, shared planning validation and structured `application/problem+json` errors with a request ID.
+- **Transfers** use checksum-bound signed URLs for S3 uploads and short-lived transfer tickets on the local filesystem. Some dataset operations, including recovery of pre-upgrade versions, materialize rows in API memory.
 
 ### Storage and state
 - **PostgreSQL 17** is the single source of truth for metadata, the job queue, run event streams, trainer op ordering, and the usage ledger. No ClickHouse, Temporal, or separate broker is required.
 - **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2) stores immutable, content-addressed objects: dataset versions as Parquet segments (`ws/.../datasets/`, [DATASET_STORAGE.md](DATASET_STORAGE.md)), checkpoints (`ws/.../jobs/`), staged uploads (`uploads/`), and released artifact bundles (`artifacts/<workspace>/<sha256>`).
-- **Optional Valkey / Redis (`REDIS_URL`)** fans out token-by-token SSE deltas (`GET /v1/trainers/{id}/ops/{op_id}/stream`) across multiple API replicas via Redis Streams. Without `REDIS_URL`, a single replica uses an in-memory stream bus.
+- **Interactive sessions** keep endpoint grant hashes, conversation state, leases and final results in PostgreSQL.
+- **Valkey** shares worker presence, notifications and ordered sample chunks between replicas. Chunk streams expire after 15 minutes of inactivity. Clients can recover the final result from PostgreSQL after expiry. Notifications wake readers early and a timeout triggers a fresh read even if a notification is lost. A single self-hosted API can run without Valkey using bounded process memory.
 
 ### Workers and fair scheduling
 Workers never connect to Postgres or hold S3 credentials - they poll `grad-server` over HTTP with scoped worker tokens (`static`, Kubernetes projected `TokenReview`, or short-lived `lease` tokens) and transfer bytes via presigned URLs.
@@ -38,7 +47,7 @@ Workers never connect to Postgres or hold S3 credentials - they poll `grad-serve
 - **GPU trainer workers (`grad-trainer`):** execute managed recipes (`sft`, `dpo`, `router`, `decision`, `cartridge`, `embedding`, `distill`, `reward`) and interactive [Trainer sessions](TRAINER_API.md) (LoRA training + colocated vLLM/HF sampling).
 - **CPU import workers (`grad-trainer` with `import` kind):** ingest local files, Hugging Face datasets/benchmarks, external artifact uploads/imports, and scheduled observability source syncs (Langfuse, LangSmith, Braintrust, PostHog). Isolating imports on a separate pool keeps integration credentials off GPU pods.
 - **Eval workers (`grad-eval-worker`):** run single-turn evals, dataset scoring, router labeling, and distillation teacher calls against OpenAI-compatible inference/judge endpoints (`GRAD_INFERENCE_BASE_URL`, `GRAD_JUDGE_BASE_URL`). API deploys never interrupt in-flight evals.
-- **Fair queue & GPU matching:** claims are fair across workspaces (fewest running jobs first, bounded by per-workspace running and queued caps). GPU workers prioritize runs that require their GPU memory tier before claiming smaller runs.
+- **Queue scheduling** favors workspaces with fewer running jobs. PostgreSQL enforces workspace limits across replicas. All device backends share one claim protocol. The scheduler matches the job kind, memory requirement and any worker recipe or model filters. The server translates restrictions from older worker versions when it receives a claim.
 
 ### Clients, environments, and serving boundary
 - **SDKs and CLI:** thin idiomatic clients (Python, TypeScript, Go, Rust, and the `grad` binary) built over code-generated OpenAPI transports.
@@ -56,6 +65,6 @@ Workers never connect to Postgres or hold S3 credentials - they poll `grad-serve
 | **Object storage outage or 5xx** | Uploads/downloads get `503 storage_unavailable` (`Retry-After: 1`). | Clients and workers retry safely; objects are content-addressed and database commits only happen after storage confirms the write. |
 | **Worker SIGTERM or spot preemption** | Current attempt only. | Managed runs save a checkpoint within `GRAD_RECLAIM_GRACE_SECONDS` and requeue immediately as a preemption (does not consume `MAX_ATTEMPTS`). Interactive trainers pause at an op boundary and park with zero lost steps. |
 | **Worker crash (`kill -9`, OOM, host loss)** | Work since last checkpoint. | Managed runs and evals requeue after lease expiry and resume from the latest checkpoint / stored outputs without double-billing. Interactive trainers fail loudly (`trainer_lost`) with the last saved `checkpoint_id` for explicit resume. |
-| **Eval inference endpoint down or cold pool** | Eval pauses (`waiting_reason` reported). | Eval workers sleep `Retry-After` and retry in place while holding the lease (up to `GRAD_EVAL_CAPACITY_WAIT_SECONDS` for capacity/rate limits, 10 min for 5xx outages) without storing error outputs or zero scores. |
+| **Eval inference endpoint down or cold pool** | Eval pauses. | Workers retry within the capacity wait window. PostgreSQL defers the next claim when a rate limit outlasts the window. Failed calls do not produce outputs or zero scores. |
 | **Kubernetes TokenReview API outage** | Unseen worker tokens get `503 worker_auth_unavailable`. | Tokens verified in the last 15 minutes continue working until their `exp`, letting active leases ride out control-plane blips. |
-| **Cloud auth, billing, or usage ingest outage** | Unseen Cloud keys fail closed after 5 min; new creates return `503 billing_unavailable` if balance checks fail. | Cached API keys (5 min stale grace), JWKS, and price lists (24 h grace) keep active traffic running. Usage rows remain in Postgres and export idempotently when billing recovers; permanently rejected rows are parked without blocking the stream ([CLOUD_MODE.md](CLOUD_MODE.md#parked-usage-rows)). |
+| **Cloud auth, billing, or usage ingest outage** | Requests requiring an unavailable membership lookup or balance check fail closed. | The API caches signing keys and prices. Usage remains in PostgreSQL for idempotent export when billing recovers. |

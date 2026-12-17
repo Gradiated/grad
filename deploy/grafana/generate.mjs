@@ -154,7 +154,7 @@ const render = (panel, id, gridPos) => {
               },
             }),
       },
-      overrides: [],
+      overrides: panel.overrides ?? [],
     },
     options: stat
       ? {
@@ -268,7 +268,7 @@ const platform = dashboard({
         { type: "stat", w: 3, h: 4, title: "Oldest waiting", unit: "s", thresholds: [[600, "orange"], [1800, "red"]], targets: [q(`max(grad_job_oldest_queued_age_seconds${s()})`)] },
         { type: "stat", w: 3, h: 4, title: "Workers online", targets: [q(`sum(max by (kind) (grad_workers_online${s()}))`)] },
         { type: "stat", w: 3, h: 4, title: "Failed jobs (1h)", unit: "ratio", thresholds: [[0.1, "orange"], [0.25, "red"]], description: "Failed jobs over finished jobs in the last hour.", targets: [q(ratio(`sum(increase(grad_job_failures_total${s()}[1h])) or vector(0)`, `sum(increase(grad_job_duration_seconds_count${s()}[1h]))`))] },
-        { type: "stat", w: 3, h: 4, title: "Last tick", unit: "s", thresholds: [[60, "orange"], [300, "red"]], description: "Seconds since the maintenance loop (lease expiry, gauges, usage, syncs) last finished a tick; it runs every 15 s.", targets: [q(`time() - max(grad_maintenance_last_tick_timestamp_seconds${s()})`)] },
+        { type: "stat", w: 3, h: 4, title: "Last tick", unit: "s", thresholds: [[60, "orange"], [300, "red"]], description: "Seconds since both job and trainer maintenance last succeeded in one tick.", targets: [q(`time() - max(grad_maintenance_last_tick_timestamp_seconds${s()})`)] },
       ],
     },
     {
@@ -339,12 +339,17 @@ const platform = dashboard({
     {
       title: "Billing & usage (Cloud)",
       panels: [
-        { title: "Usage push lag and backlog", unit: "s", description: "Cloud: age of the oldest ledger row not yet pushed to billing, and the rows waiting.", targets: [q(`max(grad_usage_export_lag_seconds${s()})`, "lag s"), q(`max(grad_usage_export_pending_rows${s()})`, "pending rows")] },
+        { title: "Usage push lag and backlog", unit: "s", description: "Age of the oldest sampled event and the number of pending rows. At 10,001 rows both values are lower bounds.", targets: [q(`max(grad_usage_export_lag_seconds${s()})`, "lag s"), q(`max(grad_usage_export_pending_rows${s()})`, "pending rows")] },
         { title: "Usage push failures/min", targets: [q(`${rate("grad_usage_export_failures_total")} * 60`, "failures/min")] },
         { title: "Parked usage rows", description: "Cloud: ledger rows billing ingest refused for good (422/409). The rest keep exporting; retry these by hand once the cause is fixed (CLOUD_MODE.md).", targets: [q(`max(grad_usage_parked_rows${s()})`, "parked rows")] },
         { title: "Balance checks by op and result", unit: "ops", description: "start: a new run or eval (refused: 402-style insufficient balance); continue: a running job's heartbeat (refused: the job stops as stopped_balance). Errors never stop running work.", targets: [q(rate("grad_billing_checks_total", "op, result"), "{{op}} {{result}}")] },
         { title: "Balance stops", unit: "ops", description: "Runs that stopped because the workspace ran out of balance.", targets: [q(rate("grad_job_duration_seconds_count", "kind", 'status="stopped_balance"'), "{{kind}}")] },
-        { title: "Price list age", unit: "s", description: "Cloud: since the price list was last confirmed; past 24 h new runs and evals are refused (503 billing_unavailable).", targets: [q(`max(grad_price_list_age_seconds${s()})`, "oldest replica")] },
+        {
+          title: "Price list age", unit: "s",
+          description: "The oldest successful price confirmation and the number of replicas still waiting for their first one. New work requires prices confirmed within 24 hours.",
+          targets: [q(`max(grad_price_list_age_seconds${s()} < +Inf)`, "oldest replica"), q(`sum(grad_price_list_confirmed${s()} == bool 0)`, "unconfirmed replicas")],
+          overrides: [{ matcher: { id: "byName", options: "unconfirmed replicas" }, properties: [{ id: "unit", value: "short" }] }],
+        },
         { title: "Billed cost per hour", unit: "usd", targets: [q(`${rate("grad_billed_cost_usd_total", "kind")} * 3600`, "{{kind}}")] },
       ],
     },

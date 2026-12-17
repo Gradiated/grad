@@ -299,7 +299,7 @@ def _pinned_revision(model_id: str, repo: str) -> str | None:
     return catalog.revision if catalog and catalog.repo == repo else None
 
 
-def _from_hub(model_id: str, repo: str) -> ResolvedModel:
+def _from_hub(model_id: str, repo: str, revision: str | None = None) -> ResolvedModel:
     offline = is_offline()
     try:
         from huggingface_hub import snapshot_download
@@ -309,7 +309,7 @@ def _from_hub(model_id: str, repo: str) -> ResolvedModel:
     try:
         path = snapshot_download(
             repo,
-            revision=_pinned_revision(model_id, repo),
+            revision=revision or _pinned_revision(model_id, repo),
             local_files_only=offline,
             allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "*.jinja", "*.tiktoken"],
         )
@@ -323,7 +323,7 @@ def _from_hub(model_id: str, repo: str) -> ResolvedModel:
     return _resolved(model_id, Path(path), repo, "hub")
 
 
-def resolve_model(model_id: str) -> ResolvedModel:
+def resolve_model(model_id: str, *, revision: str | None = None) -> ResolvedModel:
     key = model_id.strip().lower()
     catalog = _lookup_catalog(key)
     repo = catalog.repo if catalog else None
@@ -355,7 +355,7 @@ def resolve_model(model_id: str) -> ResolvedModel:
             f"Model '{model_id}' is unavailable. {hint} Set GRAD_MODEL_PATHS="
             f'\'{{"{model_id}": "/path/to/weights"}}\' or put the weights under GRAD_MODELS_MIRROR.'
         )
-    return _from_hub(key, repo)
+    return _from_hub(key, repo, revision)
 
 
 def _hub_config(model_id: str, repo: str) -> Path:

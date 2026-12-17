@@ -1,5 +1,4 @@
-//! Gradiated access tokens (docs/AUTH_TOKENS.md in Gradiated/gradiated), the
-//! Rust twin of `@gradiated/auth`:
+//! Gradiated access tokens for services (docs/AUTH_TOKENS.md in Gradiated/gradiated).
 //!
 //! - [`classify_token`] / [`parse_bearer`]: a token's kind by prefix, and the
 //!   request's credential with the standard's precedence;

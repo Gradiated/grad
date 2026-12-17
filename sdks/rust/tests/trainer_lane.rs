@@ -320,6 +320,7 @@ async fn snapshot_samples_go_to_the_lane_and_resolve_through_ops_wait() {
         tools: None,
         thinking: None,
         preserve_thinking: true,
+        reasoning_effort: None,
     };
     let mut o2 = SnapshotSampleOptions::new(4);
     o2.sample.temperature = 0.7;
