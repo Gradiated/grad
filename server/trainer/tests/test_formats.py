@@ -136,7 +136,11 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 {"from": "human", "role": None, "value": None, "content": "Question"},
                 {"from": None, "role": "gpt", "value": "Answer", "content": None},
                 {"from": "human", "role": None, "value": "Next", "content": None},
-                {"from": None, "role": "assistant", "value": "unused", "content": ""},
+                {"from": None, "role": "assistant", "value": "Fallback", "content": ""},
+                {"role": None, "content": "Still here"},
+                {"role": "  ", "from": "gpt", "value": "Answer", "content": ""},
+                {"role": "human", "value": "Question", "content": "  "},
+                {"role": "assistant", "content": ""},
             ],
         }
         self.assertEqual(
@@ -145,9 +149,22 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
                 {"role": "user", "content": "Question"},
                 {"role": "assistant", "content": "Answer"},
                 {"role": "user", "content": "Next"},
+                {"role": "assistant", "content": "Fallback"},
+                {"role": "user", "content": "Still here"},
+                {"role": "assistant", "content": "Answer"},
+                {"role": "user", "content": "Question"},
                 {"role": "assistant", "content": ""},
             ],
         )
+
+    def test_native_tool_call_does_not_import_extension_as_text(self) -> None:
+        turn = {"role": "assistant", "content": None, "value": "metadata",
+                "tool_calls": [{"id": "call", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}
+        for prompt in ({"role": "user", "content": "Hi"}, {"from": "human", "value": "Hi"}):
+            row = {"messages": [prompt, turn]}
+            message = normalize_traces([row], source="openai_chat")[0]["messages"][1]
+            self.assertIsNone(message["content"])
+            self.assertEqual(message["tool_calls"], turn["tool_calls"])
 
     def test_openinference_and_otlp_list_attributes(self) -> None:
         openinference = {

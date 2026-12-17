@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 from . import benchmarks
 from .errors import SourceUnavailableError
-from .formats import detect_standard_layout, is_sharegpt_conversations, normalize_sharegpt_messages
+from .formats import detect_standard_layout, normalize_messages_column
 from .models import is_offline
 from .records import NATIVE_FIELDS, coerce_messages
 
@@ -154,12 +154,7 @@ def _map_hf_columns(row: dict[str, Any], columns: dict[str, str], *, repo: str) 
     sys_val = raw.get("system")
     if isinstance(sys_val, str) and sys_val.strip():
         if "messages" in record:
-            raw_msgs = record["messages"]
-            msgs = (
-                normalize_sharegpt_messages(raw_msgs)
-                if is_sharegpt_conversations(raw_msgs)
-                else coerce_messages(raw_msgs)
-            )
+            msgs = normalize_messages_column(record["messages"])
             if not msgs or msgs[0].get("role") != "system":
                 msgs = [{"role": "system", "content": sys_val}, *msgs]
             record["messages"] = msgs

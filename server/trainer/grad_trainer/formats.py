@@ -85,21 +85,28 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
     for item in conversations:
         if not isinstance(item, dict):
             continue
-        # Tabular exports may include both schemas with nulls in the unused columns.
-        if item.get("role") is not None:
-            raw_role = str(item["role"])
-            primary, fallback = "content", "value"
-        elif "from" in item or "value" in item:
-            raw_role = str(item.get("from") or "user").strip().lower()
-            primary, fallback = "value", "content"
-        else:
-            continue
-        role = _SHAREGPT_ROLES.get(raw_role.strip().lower(), raw_role or "user")
+        # Tabular exports may pad unused columns with null or blank strings.
+        explicit_role = str(item.get("role") or "").strip()
+        raw_role = explicit_role or str(item.get("from") or "").strip().lower() or "user"
+        role = _SHAREGPT_ROLES.get(raw_role.lower(), raw_role)
+        primary, fallback = ("content", "value") if explicit_role else ("value", "content")
         content = item.get(primary)
-        if content is None:
-            content = item.get(fallback)
+        alternative = item.get(fallback)
+        blank = content is None or (isinstance(content, str) and not content.strip())
+        if blank and alternative is not None and not (explicit_role and item.get("tool_calls")):
+            content = alternative
         out.append(message({**item, "role": role, "content": content}, role))
     return out
+
+
+def normalize_messages_column(messages: Any) -> list[dict[str, Any]]:
+    """Native messages may have a value extension unrelated to their content."""
+    if is_sharegpt_conversations(messages) and any(
+        item.get("from") or "content" not in item or not str(item.get("role") or "").strip()
+        for item in messages
+    ):
+        return normalize_sharegpt_messages(messages)
+    return coerce_messages(messages)
 
 
 def detect_standard_layout(row: dict[str, Any]) -> tuple[dict[str, Any], set[str]] | None:
@@ -164,10 +171,7 @@ def parse_grad_trajectories(row: dict[str, Any]) -> dict[str, Any]:
         # Provider payloads of an export made with include_raw; other "raw" columns are data.
         record["raw"] = row["raw"]
     if "messages" in record:
-        raw_msgs = record["messages"]
-        record["messages"] = (
-            normalize_sharegpt_messages(raw_msgs) if is_sharegpt_conversations(raw_msgs) else coerce_messages(raw_msgs)
-        )
+        record["messages"] = normalize_messages_column(record["messages"])
     for key in ("id", "session_id", "group_id"):
         if key in record:
             record[key] = str(record[key])
