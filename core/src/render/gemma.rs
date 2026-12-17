@@ -196,7 +196,24 @@ impl Renderer<'_> {
         small: bool,
     ) -> Result<Tokens> {
         let mut tokens = self.tokens(preview);
-        let mut emit = |s: &str, train: bool, end| self.emit_piece(&mut tokens, s, train, end);
+        let mut multimodal = false;
+        let mut emit = |s: &str, train: bool, mut end: Option<usize>| {
+            multimodal |= end.is_some();
+            // Once real media is present, the trainer also checks special token
+            // IDs in the discarded tail, even when they came from literal text.
+            if multimodal && tokens.train_limit.is_some() {
+                let images = ["<|image>", "<|image|>", "<image|>"];
+                let audio = ["<|audio>", "<|audio|>", "<audio|>"];
+                for marker in images.iter().chain(audio.iter().filter(|_| small)) {
+                    if let Some(start) = s.rfind(marker) {
+                        end = end.max(Some(start + marker.len()));
+                    }
+                }
+            }
+            let before = tokens.trained;
+            self.emit_piece(&mut tokens, s, train, end);
+            tokens.trained > before
+        };
         let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
         let preserve = self.recipe.preserve_thinking.unwrap_or(false);
         let all = self.recipe.train_on.as_deref() == Some("all_assistant")
@@ -224,12 +241,9 @@ impl Renderer<'_> {
             }
             assistants += 1;
             let body = text(m);
-            let (thought, answer) = reasoning(m, &body);
-            let reason = !thought.trim().is_empty();
+            let reason = !reasoning(m, &body).0.trim().is_empty();
             has_thought |= reason;
             if trained(i) {
-                empty_answer |=
-                    !reason && answer.trim().is_empty() && array(&m["tool_calls"]).is_empty();
                 if (thinking == "on" && !reason) || (thinking == "off" && reason) {
                     return Err(invalid(format!(
                         "Message {i} reasoning conflicts with thinking='{thinking}'"
@@ -252,6 +266,7 @@ impl Renderer<'_> {
             emit(&prefix, false, None);
         }
         let mut previous_model = false;
+        let mut turn_has_content = false;
         for (i, m) in messages.iter().enumerate().skip(usize::from(first_system)) {
             let model = match m["role"].as_str() {
                 Some("assistant") => true,
@@ -264,6 +279,7 @@ impl Renderer<'_> {
             if !model {
                 emit("<|turn>user\n", false, None);
             } else if !previous_model {
+                turn_has_content = false;
                 emit("<|turn>model\n", false, None);
             }
             let calls = if model { array(&m["tool_calls"]) } else { &[] };
@@ -272,6 +288,7 @@ impl Renderer<'_> {
                 let (thought, answer) = reasoning(m, &source);
                 let thought = thought.trim();
                 if !thought.is_empty() && (Some(i) > last_user || (preserve && !calls.is_empty())) {
+                    turn_has_content = true;
                     emit(
                         &format!("<|channel>thought\n{thought}\n<channel|>"),
                         train,
@@ -319,6 +336,7 @@ impl Renderer<'_> {
                 emit(&piece, false, (!media.is_empty()).then_some(piece.len()));
                 answered = true;
             }
+            turn_has_content |= !body.is_empty() || !calls.is_empty();
             emit(&body, train, media_end);
             let next = following.next();
             if !calls.is_empty() && !answered {
@@ -326,7 +344,9 @@ impl Renderer<'_> {
             } else if !(model && next.is_some_and(|m| m["role"] == "assistant")
                 || answered && body.is_empty() && next.is_none())
             {
-                emit("<turn|>", train, None);
+                // Adjacent assistant messages share a single end-of-turn token.
+                let trained_stop = emit("<turn|>", train, None);
+                empty_answer |= trained_stop && !turn_has_content;
                 emit("\n", false, None);
             }
             previous_model = model;

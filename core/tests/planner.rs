@@ -253,19 +253,17 @@ fn sft_distinguishes_empty_answers_from_missing_loss() {
     }
 }
 
-#[test]
-fn sft_estimates_lost_media_separately_from_trailing_text() {
-    let catalog = grad_core::Catalog::configured(
-        true,
-        Some(
-            r#"[{
+fn vision_catalog(template: &str) -> grad_core::Catalog {
+    let models = json!([{
         "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.0007},
         "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
-        "modalities":["text","image"],"template_revision":"qwen3.5@1"
-    }]"#,
-        ),
-    )
-    .unwrap();
+        "modalities":["text","image"],"template_revision":template
+    }]);
+    grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap()
+}
+
+#[test]
+fn sft_estimates_lost_media_separately_from_trailing_text() {
     let mut req = request(
         json!({"kind":"sft","model":"test/vision","train_on":"all_assistant","batch_size":1}),
     );
@@ -273,16 +271,40 @@ fn sft_estimates_lost_media_separately_from_trailing_text() {
     let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
     let long = json!({"type":"text","text":"x ".repeat(3000)});
     let literal = json!({"type":"text","text":"<|audio|><|image_pad|>"});
-    for (parts, steps) in [
-        (json!([long, image]), 1),
-        (json!([image, long, literal]), 2),
-        (json!([long, literal]), 2),
+    let audio = json!({"type":"text","text":"<|audio|>"});
+    for (template, parts, steps) in [
+        ("qwen3.5@1", json!([long, image]), 1),
+        ("qwen3.5@1", json!([image, long, literal]), 2),
+        ("qwen3.5@1", json!([long, literal]), 2),
+        ("gemma4-e@1", json!([long, audio]), 2),
+        ("gemma4-e@1", json!([image, long]), 2),
+        ("gemma4-e@1", json!([image, long, audio]), 1),
     ] {
         let row = json!({"messages":[{"role":"user","content":"Q"},
             {"role":"assistant","content":"A"},{"role":"user","content":parts},
             {"role":"assistant","content":"B"}]});
-        let p = catalog.plan(&req, &[record(), row], 1).unwrap();
-        assert_eq!(p["estimated_steps"], steps);
+        let p = vision_catalog(template)
+            .plan(&req, &[record(), row], 1)
+            .unwrap();
+        assert_eq!(p["estimated_steps"], steps, "{template}");
+    }
+}
+
+#[test]
+fn gemma_warns_only_for_an_empty_rendered_turn_with_a_trained_stop() {
+    let catalog = vision_catalog("gemma4-e@1");
+    let req = request(json!({"kind":"sft","model":"test/vision","train_on":"all_assistant"}));
+    for (a, b, warn) in [("", "A", false), ("A", "", false), ("", "", true)] {
+        let row = json!({"messages":[{"role":"user","content":"Q"},
+            {"role":"assistant","content":a},{"role":"assistant","content":b}]});
+        let p = catalog.plan(&req, &[row], 1).unwrap();
+        assert_eq!(
+            p["warnings"]
+                .to_string()
+                .contains("empty assistant answers"),
+            warn,
+            "{a:?} {b:?}"
+        );
     }
 }
 

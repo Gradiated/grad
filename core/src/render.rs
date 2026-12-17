@@ -48,7 +48,7 @@ fn text_with_media(m: &Value) -> (String, Option<usize>) {
     for part in array(&m["content"]) {
         if part["type"] == "image_url" {
             body.push_str(crate::media::IMAGE);
-            media_end = Some(body.len() - "<|vision_end|>".len());
+            media_end = Some(body.len());
         } else if let Some(s) = part["text"].as_str() {
             body.push_str(s);
         }
