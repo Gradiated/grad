@@ -21,6 +21,7 @@ import builtins
 import contextlib
 import math
 import time
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -29,8 +30,8 @@ from . import _helpers as h
 from ._errors import GradError
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX
 from ._rollouts import run_rollouts, tasks_of
-from .policies import check_policies, label_of
-from .recipes import _thinking
+from .policies import OpenAI, check_policies, label_of
+from .recipes import _reasoning_effort, _thinking
 from .records import Task, Trajectory
 from .rubrics import Rubric
 
@@ -161,6 +162,26 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
     return out, owned
 
 
+def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:
+    # Creation can also return an existing eval when an idempotency key is reused.
+    config = ev.raw.get("env")
+    saved = _reasoning_effort(config.get("reasoning_effort")) if isinstance(config, Mapping) else None
+    if requested is not None and requested != saved:
+        raise ValueError(f"Eval {ev.id} was created with reasoning_effort={saved!r}.")
+    if saved is not None:
+        for policy in policies:
+            if isinstance(policy, OpenAI):
+                extra = policy.extra_body or {}
+                effective = extra.get("reasoning_effort", saved if policy.forward_reasoning_effort else None)
+                if effective != saved:
+                    warnings.warn(
+                        f"OpenAI policy {policy.label!r} will not use the eval's reasoning_effort={saved!r}. "
+                        "Set forward_reasoning_effort=True on compatible endpoints and check extra_body overrides.",
+                        stacklevel=3,
+                    )
+    return saved
+
+
 def _labels(policies: Sequence[Any]) -> list[str]:
     from .trainers import Snapshot
 
@@ -236,6 +257,7 @@ def create_env_eval(
     seed: int | None = None,
     thinking: Any = None,
     preserve_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
     idempotency_key: str | None = None,
 ) -> Eval:
     """``client.evals.create(env=...)``: dry-run the environment, then create (or, with the same
@@ -246,6 +268,7 @@ def create_env_eval(
     try:
         _check_run_params(max_turns, max_concurrency, timeout_s)
         thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
+        effort = _reasoning_effort(reasoning_effort)
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
         if baseline is not None and baseline_eval is not None:
@@ -271,6 +294,8 @@ def create_env_eval(
             "rubric": rubric.to_wire_items(),
             "env": {"name": type(env).__name__, "max_turns": turns, "fingerprint": env.fingerprint()},
         }
+        if effort is not None:
+            body["env"]["reasoning_effort"] = effort
         if name is not None:
             body["name"] = h.check_slug(name, "eval name")
         for key, value in (("dataset_version", dataset_version), ("samples", samples), ("temperature", temperature), ("max_tokens", max_tokens), ("limit", limit)):
@@ -300,6 +325,7 @@ def create_env_eval(
             seed=seed,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=_eval_effort(ev, effort, policies),
         )
         return ev
     except BaseException:
@@ -321,12 +347,14 @@ def resume_env_eval(
     seed: int | None = None,
     thinking: Any = None,
     preserve_thinking: bool | None = None,
+    reasoning_effort: str | None = None,
 ) -> Eval:
     """Attach an environment and policies to an existing agent eval so ``.wait()`` runs any missing cells."""
     policies, owned = _policies(models)
     try:
         _check_run_params(max_turns, max_concurrency, timeout_s)
         thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
+        effort = _reasoning_effort(reasoning_effort)
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
         ev = client.evals.get(eval_id)
@@ -348,6 +376,7 @@ def resume_env_eval(
             seed=seed,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=_eval_effort(ev, effort, policies),
         )
         return ev
     except BaseException:
@@ -393,6 +422,7 @@ class _EnvEvalRun:
         seed: int | None,
         thinking: str | None = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.client = client
         self.env = env
@@ -405,6 +435,7 @@ class _EnvEvalRun:
         self.seed = seed
         self.thinking = thinking
         self.preserve_thinking = preserve_thinking
+        self.reasoning_effort = reasoning_effort
 
     def done_cells(self, eval_id: str) -> set[tuple[str, int, int]]:
         from ._models import CursorTrail
@@ -501,6 +532,7 @@ class _EnvEvalRun:
                 seed=self.seed,
                 thinking=self.thinking,
                 preserve_thinking=self.preserve_thinking,
+                reasoning_effort=self.reasoning_effort,
                 metadata={"eval_id": ev.id, **({"workspace_id": ev.workspace_id} if ev.workspace_id else {})},
             )
             with contextlib.closing(rollouts):

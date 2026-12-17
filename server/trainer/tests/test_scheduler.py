@@ -353,11 +353,16 @@ class WorkerSchedulerTests(TorchCase):
     def test_sample_batch_isolates_oversized_chat_and_bad_vocab_prompts_from_healthy_siblings(self) -> None:
         """One op with an out-of-vocab token id or an oversized chat prompt inside a claimed sample
         batch must fail ONLY that op (invalid_datum) without poisoning healthy sibling ops."""
+        from grad_trainer.sampler import HFSampler
+        from grad_trainer.session import Session
+
         ensure_tiny_models()
         train_queue = [{"seq": 1, "type": "snapshot", "request": {}}]
         # max_seq_len=256 in _job(); a 300-word chat exceeds 256 tokens, and token 999999 is OOV.
         sample_batch = [
+            {"id": "smp_trigger", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 220, "int32")}], "max_tokens": 5}},
             {"id": "smp_good_1", "snapshot_seq": 1, "request": {"prompts": [{"messages": CHATS[0][:1]}], "max_tokens": 4, "num_samples": 1}},
+            {"id": "smp_before_shrink", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 200, "int32")}], "max_tokens": 4}},
             {"id": "smp_oov", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5, 999999], "int32")}], "max_tokens": 4, "num_samples": 1}},
             {
                 "id": "smp_long_chat",
@@ -393,15 +398,157 @@ class WorkerSchedulerTests(TorchCase):
                 return {"accepted": True}
             raise AssertionError(f"unexpected call {suffix}")
 
+        # Emulate strict vLLM recovering at 128 after the 200-token op has
+        # already passed validation. The two shorter requests must still run.
+        sample_batch_fn = Session.sample_batch
+
+        def shrink_on_first_group(session: Session, snapshot_seq: int, requests: Any, **kwargs: Any) -> Any:
+            if requests[0]["max_tokens"] == 5:
+                session.engine._sampler.max_model_len = 128
+            return sample_batch_fn(session, snapshot_seq, requests, **kwargs)
+
         worker = _FakeTrainerWorker(handle)
-        out = serve(worker, self._job(), _FakeState(), self.tmpdir())
+        with mock.patch.object(HFSampler, "strict", True, create=True), mock.patch.object(
+            HFSampler, "max_model_len", 256, create=True
+        ), mock.patch.object(Session, "sample_batch", shrink_on_first_group):
+            out = serve(worker, self._job(), _FakeState(), self.tmpdir())
         self.assertEqual(out["status"], "completed")
         self.assertEqual(sample_results["smp_good_1"]["status"], "done", sample_results["smp_good_1"])
         self.assertEqual(sample_results["smp_good_2"]["status"], "done", sample_results["smp_good_2"])
+        for op_id in ("smp_before_shrink", "smp_trigger"):
+            self.assertEqual(sample_results[op_id]["status"], "failed")
+            self.assertIn("128", sample_results[op_id]["error"]["message"])
         self.assertEqual(sample_results["smp_oov"]["status"], "failed")
         self.assertEqual(sample_results["smp_oov"]["error"]["code"], "invalid_datum")
         self.assertEqual(sample_results["smp_long_chat"]["status"], "failed")
         self.assertEqual(sample_results["smp_long_chat"]["error"]["code"], "invalid_datum")
+
+    def test_sample_batches_account_for_media_and_full_prompt_scoring(self) -> None:
+        from grad_trainer.multimodal import MediaItem
+        from grad_trainer.session import _QueuedSample, _next_sample_batch
+
+        image = MediaItem("image", "image/png", b"abc")
+        prompts = [([5], False, (image, image))]
+        first = _QueuedSample({}, {"prompts": [{"tokens": []}]}, prompts, (), 3)
+        second = _QueuedSample({}, {"prompts": [{"continue": {}}]}, prompts, (), 2)
+        small = _QueuedSample({}, {"prompts": [{"tokens": []}]}, [([5], False, ())], (), 3)
+        with mock.patch("grad_trainer.session.MAX_MEDIA_BYTES_PER_OP", 10):
+            self.assertEqual(_next_sample_batch([first, second, small], 128, 256), [first, small])
+
+        mixed = _QueuedSample(
+            {}, {"prompts": [{"continue": {}}, {"continue": {}}], "prompt_logprobs": True},
+            [([5], False, ()), ([5] * 128, False, ())], (), 2,
+        )
+        small.request["prompt_logprobs"] = True
+        self.assertEqual(_next_sample_batch([small, mixed], 128, 256), [small])
+        self.assertEqual(_next_sample_batch([mixed, small], 128, 256), [mixed])
+        self.assertEqual(_next_sample_batch([mixed, small], 256, 256), [mixed, small])
+        # Past the trainer limit there is no PyTorch scoring pass to isolate.
+        mixed.prompts[1] = ([5] * 257, False, ())
+        self.assertEqual(_next_sample_batch([mixed, small], 128, 256), [mixed, small])
+
+    def test_stalled_continuation_runs_after_claimed_requests_that_fit(self) -> None:
+        from grad_trainer.sampler import HFSampler
+        from grad_trainer.session import Session
+
+        ensure_tiny_models()
+        ops = [
+            {"id": "score", "snapshot_seq": 1, "request": {
+                "prompts": [{"tokens": encode([5] * 8, "int32")}], "max_tokens": 0, "prompt_logprobs": True,
+            }},
+            {"id": "short", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 20}}], "max_tokens": 2}},
+            {"id": "stalled", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 150}}], "max_tokens": 2}},
+            {"id": "second", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 40}}], "max_tokens": 2}},
+            {"id": "chat", "snapshot_seq": 1, "request": {
+                "prompts": [{"messages": [], "size": 126}, {"messages": [], "size": 20}], "max_tokens": 4,
+            }},
+            {"id": "other", "snapshot_seq": 1, "request": {"prompts": [{"tokens": encode([5] * 9, "int32")}], "max_tokens": 3}},
+            {"id": "last_chat", "snapshot_seq": 1, "request": {
+                "prompts": [{"messages": [], "size": 126}], "max_tokens": 6,
+            }},
+            {"id": "full", "snapshot_seq": 1, "request": {"prompts": [{"continue": {"size": 256}}], "max_tokens": 2}},
+            {"id": "full_score", "snapshot_seq": 1, "request": {
+                "prompts": [{"continue": {"size": 256}}], "max_tokens": 2, "prompt_logprobs": True,
+            }},
+            {"id": "last_score", "snapshot_seq": 1, "request": {
+                "prompts": [{"tokens": encode([5] * 8, "int32")}], "max_tokens": 0, "prompt_logprobs": True,
+                "temperature": 0.5,
+            }},
+        ]
+        results: dict[str, str] = {}
+        events: list[str] = []
+
+        def handle(suffix: str, payload: dict[str, Any]) -> dict[str, Any]:
+            if suffix == "ready":
+                return {}
+            if suffix == "ops/next":
+                return {"op": None, "close": not ops, "samples": len(ops), "snapshots": [1]}
+            if suffix == "samples/claim":
+                claimed = list(ops)
+                ops.clear()
+                return {"ops": claimed}
+            if suffix.startswith("samples/") and suffix.endswith("/result"):
+                results[suffix.split("/")[1]] = payload["status"]
+                return {"accepted": True}
+            raise AssertionError(suffix)
+
+        render = Session.prompt
+        sample = HFSampler.sample_many
+        dispatch = Session.sample_batch
+
+        def prompt(session: Session, wire: Any, **kwargs: Any) -> Any:
+            if "continue" in wire:
+                return [5] * wire["continue"]["size"], False, ()
+            if "size" in wire:
+                return [5] * wire["size"], False, ()
+            return render(session, wire, **kwargs)
+
+        def score_first(session: Session, snapshot_seq: int, requests: Any, **kwargs: Any) -> Any:
+            if requests[0].get("prompt_logprobs"):
+                events.append("score" if requests[0]["max_tokens"] == 0 else "full_score")
+            return dispatch(session, snapshot_seq, requests, **kwargs)
+
+        def ready(sampler: Any) -> bool:
+            if not sampler.worker_ready:
+                events.append("profile")
+                sampler.max_model_len = 128
+                sampler.worker_ready = True
+            return True
+
+        def capacity(sampler: Any, required: int, preferred: int) -> None:
+            if preferred == 132:
+                sampler.max_model_len = 132
+            elif max(required, preferred) > sampler.max_model_len:
+                events.append("growth")
+                raise RuntimeError("restart failed")
+
+        def generate(sampler: Any, items: Any, **kwargs: Any) -> Any:
+            events.append(f"generate {[item.max_tokens for item in items]}")
+            return sample(sampler, items, **kwargs)
+
+        with mock.patch.object(Session, "prompt", prompt), mock.patch.object(
+            Session, "sample_batch", score_first
+        ), mock.patch.object(HFSampler, "strict", True, create=True), mock.patch.object(
+            HFSampler, "worker_ready", False, create=True
+        ), mock.patch.object(HFSampler, "ensure_ready", ready, create=True), mock.patch.object(
+            HFSampler, "max_model_len", 192, create=True
+        ), mock.patch.object(HFSampler, "ensure_capacity", capacity, create=True), mock.patch.object(
+            HFSampler, "sample_many", generate
+        ):
+            job = self._job()
+            job["trainer"]["mode"] = "sample"
+            serve(_FakeTrainerWorker(handle), job, _FakeState(), self.tmpdir())
+        # Drain all scores while PyTorch is resident. The raw request
+        # protects the cache for the first chat. The last chat can grow
+        # even though a full continuation is still queued.
+        self.assertEqual(events, [
+            "score", "full_score", "score", "profile", "generate [2, 2]", "generate [2, 4]",
+            "generate [3]", "generate [6]", "growth",
+        ])
+        self.assertEqual(results, {
+            "score": "done", "stalled": "failed", "short": "done", "second": "done", "chat": "done", "other": "done",
+            "last_chat": "done", "full": "done", "full_score": "done", "last_score": "done",
+        })
 
     def test_background_result_post_error_surfaces_promptly_without_burning_remaining_ops(self) -> None:
         """A fatal error in the background result poster (e.g. non-413 ServerError) must surface

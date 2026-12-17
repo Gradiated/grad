@@ -24,6 +24,7 @@ from ..multimodal import MediaItem, build_mm_inputs, load_processor
 class PooledLMTask(TorchTask):
     head_file = "head.safetensors"
     default_adapter_kind = "lora"
+    add_generation_prompt = True
     #: Prompts are text only: no multimodal processor is loaded.
     text_only = False
 
@@ -93,6 +94,18 @@ class PooledLMTask(TorchTask):
         heads = self.head_tensors() if params is None else {**self.head_tensors(), **(part("heads.") or {})}
         save_file({n: t.contiguous() for n, t in heads.items()}, str(directory / self.head_file), metadata={"format": self.artifact_format})
 
+    def chat_template_kwargs(self) -> dict[str, Any]:
+        """Use the same template settings for training, render probes and exported bundles."""
+        options: dict[str, Any] = {
+            "add_generation_prompt": self.add_generation_prompt,
+            "enable_thinking": self.spec.thinking != "off",
+        }
+        if self.spec.preserve_thinking:
+            options["preserve_thinking"] = True
+        if self.spec.reasoning_effort is not None:
+            options["reasoning_effort"] = self.spec.reasoning_effort
+        return options
+
     def backbone_manifest(self) -> dict[str, Any]:
         adapter: dict[str, Any] = {"kind": self.adapter_kind}
         if self.lora:
@@ -104,7 +117,7 @@ class PooledLMTask(TorchTask):
             "input_format": "chat_template + assistant generation header",
             # How the prompt is rendered and cut: the base model's chat template with these
             # arguments, tokenized without special tokens, keeping the last max_seq_len tokens.
-            "chat_template_kwargs": {"add_generation_prompt": True, "enable_thinking": True},
+            "chat_template_kwargs": self.chat_template_kwargs(),
             "truncation_side": "left",
             "hidden_size": self.hidden_size,
             "max_seq_len": self.max_len,

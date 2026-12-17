@@ -1,5 +1,5 @@
 {
-  "description": "Each source provider's filter keys: grad_trainer Provider.filter_keys and SOURCE_FILTER_KEYS in server/api/src/contracts/sources.ts must both equal this.",
+  "description": "Each source provider's filter keys: grad_trainer Provider.filter_keys and the server filter allowlist must both equal this.",
   "providers": {
     "langfuse": [
       "tags",

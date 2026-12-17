@@ -488,6 +488,7 @@ type RenderOptions struct {
 	TrainOn          string
 	Thinking         string
 	PreserveThinking bool
+	ReasoningEffort  string
 	Limit            int
 }
 
@@ -506,6 +507,9 @@ func (s *DatasetsService) Render(ctx context.Context, name string, o RenderOptio
 	}
 	if o.PreserveThinking {
 		body.PreserveThinking = ptr(true)
+	}
+	if o.ReasoningEffort != "" {
+		body.ReasoningEffort = ptr(generated.ReasoningEffort(o.ReasoningEffort))
 	}
 	return api.RenderDataset(ctx, name, body)
 }

@@ -14,7 +14,7 @@ from typing import Any, Iterable, Sequence
 
 log = logging.getLogger(__name__)
 
-#: The server's bounds (server/api/src/contracts/run-examples.ts).
+#: The server's bounds (spec/openapi.yaml).
 MAX_EXAMPLES = 500
 MAX_MESSAGES = 24
 MAX_CONTENT_CHARS = 4000

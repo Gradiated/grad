@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "grad-trainer"
-version = "0.4.2"
+version = "0.5.1"
 description = "Gradiated training runtime: torch/transformers/peft recipes, artifact bundles and trace connectors"
 readme = "README.md"
 license = { text = "MIT" }
@@ -31,6 +31,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+qlora = ["bitsandbytes==0.51.0"]
 dev = ["coverage==7.17.4"]
 
 [project.scripts]

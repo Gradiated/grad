@@ -1,5 +1,5 @@
 // Live: a Trainer driven through a real grad-server and the torch trainer worker on the tiny
-// CPU Qwen3 (tests/harness/stack.ts --worker torch; needs GRAD_TRAINER_PYTHON).
+// CPU Qwen3 (grad-test-stack --worker torch; needs GRAD_TRAINER_PYTHON).
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { Datum, Grad, losses, optim, TrainerOpError } from "../../src/index.js";

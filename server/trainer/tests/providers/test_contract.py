@@ -272,7 +272,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual({f.name for f in FIXTURES}, set(PROVIDERS))
 
     def test_filter_keys_match_the_servers(self) -> None:
-        # grad-server validates against the same file (server/api/test/sources.test.ts).
+        # Keep provider filters consistent with the server contract.
         wire = Path(__file__).resolve().parents[4] / "tests" / "fixtures" / "wire" / "source-filter-keys.json"
         keys = json.loads(wire.read_text())["providers"]
         self.assertEqual({name: set(cls.filter_keys) for name, cls in PROVIDERS.items()}, {name: set(k) for name, k in keys.items()})

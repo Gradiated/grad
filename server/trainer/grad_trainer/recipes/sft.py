@@ -58,6 +58,7 @@ class SFTTask(TorchTask):
             spec.model,
             spec.adapter,
             device=self.device,
+            runtime=self.runtime,
             seed=spec.seed,
             adapter_dir=None if base is None else base.directory,
             gradient_checkpointing=tc.use_gradient_checkpointing(spec, self.device),
@@ -225,7 +226,12 @@ class SFTTask(TorchTask):
             **self.base_manifest(self.resolved),
             "reduction": self.spec.reduction,
             "max_seq_len": self.max_len,
-            "adapter": {**self.lora, "kind": "lora", "merge_on_export": self.merge},
+            "adapter": {
+                **self.lora,
+                "kind": "lora",
+                "merge_on_export": self.merge,
+                **({"quantization": "nf4"} if self.spec.adapter.get("quantization") == "nf4" else {}),
+            },
             "packing": "varlen" if self.varlen else "padded",
             "modalities": [m for m in ("text", "image", "audio") if m in self.observed_modalities],
         }

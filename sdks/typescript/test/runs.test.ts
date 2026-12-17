@@ -56,7 +56,9 @@ describe("runs", () => {
     ]) {
       expect(text).toContain(want);
     }
-    expect(text).not.toContain("on one GPU"); // the CPU test model needs none
+    expect(text).toContain("Duration    ~");
+    expect(text).not.toContain("Device      ");
+    expect(text).not.toContain("on one GPU");
     expect(server.lastBody("POST", "/v1/runs/plan")).toEqual({
       dataset: "support-prod",
       name: "support-sft",

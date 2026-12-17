@@ -296,7 +296,7 @@ def _quote(text: str) -> str:
 
 
 def filter_sql(con: Any, flt: dict[str, Any]) -> str | None:
-    """A DatasetFilter (server/api/src/services/dataset-filter.ts) as SQL over merged columns; ``ids``
+    """A DatasetFilter (spec/openapi.yaml) as SQL over merged columns; ``ids``
     become the temp table ``grad_ids``. None when it filters nothing."""
     clauses: list[str] = []
     for name, raw in (flt.get("scores") or {}).items():

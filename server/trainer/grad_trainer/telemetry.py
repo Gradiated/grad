@@ -11,9 +11,12 @@ when it is installed and a GPU is present, else from torch's allocator.
 from __future__ import annotations
 
 import contextlib
+import os
 import threading
 import time
 from typing import Any, Callable, Iterator
+
+from .devices import active_accelerator
 
 PHASES = (
     "idle",
@@ -54,23 +57,29 @@ def setup_step(name: str) -> Iterator[None]:
     """Times one step of a job's setup (``SETUP_STEPS``) into the thread's
     ``recording_setup``; a no-op outside one (tests, tools)."""
     started = time.monotonic()
+    hook = getattr(_SETUP, "hook", None)
+    if hook is not None:
+        hook(name, False)
     try:
         yield
     finally:
         steps = getattr(_SETUP, "steps", None)
         if steps is not None:
             steps[name] = steps.get(name, 0.0) + time.monotonic() - started
+        if hook is not None:
+            hook(name, True)
 
 
 @contextlib.contextmanager
-def recording_setup() -> Iterator[dict[str, float]]:
-    """Collects the ``setup_step`` seconds of the job running on this thread."""
+def recording_setup(hook: Callable[[str, bool], None] | None = None) -> Iterator[dict[str, float]]:
+    """Collects the ``setup_step`` seconds of the job running on this thread. ``hook(name, done)``
+    runs as each step starts (False) and ends (True)."""
     steps: dict[str, float] = {}
-    _SETUP.steps = steps
+    _SETUP.steps, _SETUP.hook = steps, hook
     try:
         yield steps
     finally:
-        _SETUP.steps = None
+        _SETUP.steps, _SETUP.hook = None, None
 
 
 def setup_summary(total_s: float, steps: dict[str, float]) -> str:
@@ -98,7 +107,10 @@ def _nvml() -> Any | None:
 def gpu_stats() -> list[dict[str, float]]:
     """Per-GPU ``{"utilization", "memory_used_bytes"}`` (utilization 0-1, or -1
     when unknown); empty without a GPU."""
-    nvml = _nvml()
+    requested = (os.environ.get("GRAD_TRAINER_DEVICE") or "auto").partition(":")[0]
+    if requested == "cpu":
+        return []
+    nvml = _nvml() if requested in ("auto", "cuda") else None
     if nvml is not None:
         try:
             out = []
@@ -109,17 +121,22 @@ def gpu_stats() -> list[dict[str, float]]:
                 out.append(
                     {"utilization": float(util.gpu) / 100.0, "memory_used_bytes": float(mem.used)}
                 )
-            return out
+            if out:
+                return out
         except Exception:
             pass
     try:
         import torch
 
-        if not torch.cuda.is_available():
+        active = active_accelerator(torch)
+        if active is None:
             return []
+        api, runtime = active
+        if api == "mps":
+            return [{"utilization": -1.0, "memory_used_bytes": float(runtime.current_allocated_memory())}]
         return [
-            {"utilization": -1.0, "memory_used_bytes": float(torch.cuda.memory_allocated(i))}
-            for i in range(torch.cuda.device_count())
+            {"utilization": -1.0, "memory_used_bytes": float(runtime.memory_allocated(i))}
+            for i in range(runtime.device_count())
         ]
     except Exception:
         return []

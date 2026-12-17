@@ -25,6 +25,7 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
         "Training",
         &[
             "train",
+            "serve",
             "runs",
             "models",
             "artifacts",
@@ -398,6 +399,14 @@ Examples:
 -f takes the flat YAML written by `grad runs get RUN --yaml`; flags override it.
 --wait streams live metrics and prints the results and next commands.")]
     Train(Box<TrainArgs>),
+    /// Serve a local Grad bundle on loopback at /v1/chat/completions
+    Serve {
+        /// Local .grad.tar.gz artifact
+        bundle: PathBuf,
+        /// Listen on this loopback port
+        #[arg(long, default_value_t = 8000)]
+        port: u16,
+    },
 
     /// Manage training runs and interactive trainers
     #[command(
@@ -601,7 +610,7 @@ with this profile's key: it goes once in the URL fragment, which browsers never
 send to the server, and is never printed. BROWSER overrides the browser command.")]
     Ui(UiArgs),
 
-    /// Diagnose config, auth, Docker, and hardware
+    /// Diagnose config, auth, the local server and hardware
     #[command(after_help = "\
 Examples:
   grad doctor
@@ -623,10 +632,17 @@ Examples:
         shell: clap_complete::Shell,
     },
 
-    /// Run a local grad stack with Docker Compose
+    /// Start or manage the local server, dashboard and training worker
+    #[command(args_conflicts_with_subcommands = true)]
     Local {
+        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
+        #[arg(long)]
+        device: Option<String>,
+        /// Port for this server (default 18787)
+        #[arg(long)]
+        port: Option<u16>,
         #[command(subcommand)]
-        action: LocalCmd,
+        action: Option<LocalCmd>,
     },
 
     /// Start a local OpenAI/Anthropic proxy for BYO evals
@@ -819,10 +835,40 @@ pub enum DatasetsCmd {
         page: PageArgs,
     },
     /// Get one dataset
-    #[command(aliases = ["show", "inspect"])]
+    #[command(alias = "show")]
     Get {
         /// Dataset name
         name: String,
+    },
+    /// Inspect a local JSONL file offline, or get a registered dataset by name
+    Inspect {
+        /// Local path (./data.jsonl) or registered dataset name
+        input: String,
+    },
+    /// Validate local JSONL offline, optionally checking recipe compatibility
+    Validate {
+        /// Path to a local JSONL file
+        file: PathBuf,
+        /// Run the training planner for this recipe after schema validation
+        #[arg(long)]
+        recipe: Option<String>,
+        /// Check against this model instead of the recipe default
+        #[arg(long, requires = "recipe")]
+        model: Option<String>,
+    },
+    /// Preview local JSONL examples and estimated training tokens offline
+    Preview {
+        /// Path to a local JSONL file
+        file: PathBuf,
+        /// Recipe used to estimate tokens
+        #[arg(long, default_value = "sft")]
+        recipe: String,
+        /// Model for the training template and token estimate
+        #[arg(long)]
+        model: Option<String>,
+        /// Number of examples to read (1–100)
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
     },
     /// List dataset versions, their readiness and the changes that produced them
     Versions {
@@ -1148,6 +1194,9 @@ pub struct RenderArgs {
     /// Thinking mode
     #[arg(long, value_parser = ["auto", "on", "off"])]
     pub thinking: Option<String>,
+    /// Reasoning effort for supported chat templates (Qwen3.8 defaults to xhigh)
+    #[arg(long, value_parser = ["low", "medium", "xhigh"])]
+    pub reasoning_effort: Option<String>,
     /// Keep reasoning/thinking blocks in rendered assistant turns
     #[arg(long)]
     pub preserve_thinking: bool,
@@ -1186,7 +1235,7 @@ pub struct RunSpecArgs {
     /// Passes over the training split
     #[arg(long)]
     pub epochs: Option<u32>,
-    /// Examples per optimizer step
+    /// Examples per optimizer step. SFT defaults to 8–128, targeting at least 100 steps across the requested epochs
     #[arg(long)]
     pub batch_size: Option<u32>,
     /// LoRA rank
@@ -1198,6 +1247,9 @@ pub struct RunSpecArgs {
     /// Thinking mode for the chat template
     #[arg(long, value_parser = ["auto", "on", "off"])]
     pub thinking: Option<String>,
+    /// Reasoning effort for supported chat templates (Qwen3.8 defaults to xhigh)
+    #[arg(long, value_parser = ["low", "medium", "xhigh"])]
+    pub reasoning_effort: Option<String>,
     /// DPO beta
     #[arg(long)]
     pub beta: Option<f64>,
@@ -1285,6 +1337,29 @@ pub struct RunSpecArgs {
 #[derive(Args, Debug, Default)]
 #[command(allow_negative_numbers = true)]
 pub struct TrainArgs {
+    /// Train synchronously on a local JSONL file or hf:// dataset without a server
+    #[arg(long, visible_alias = "local", conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout", "cloud"])]
+    pub direct: bool,
+    /// Use the Cloud profile and refuse a non-Cloud endpoint
+    #[arg(long)]
+    pub cloud: bool,
+    /// Train an SFT adapter with a frozen 4-bit NF4 base on CUDA
+    #[arg(long, requires = "direct")]
+    pub qlora: bool,
+    /// Continue a direct run from its last checkpoint in a new run directory
+    #[arg(
+        long,
+        requires = "direct",
+        conflicts_with = "plan",
+        value_name = "RUN_DIR"
+    )]
+    pub resume: Option<PathBuf>,
+    /// Training device on this host (auto, cpu, mps, cuda[:N] or rocm[:N])
+    #[arg(long, requires = "direct")]
+    pub device: Option<String>,
+    /// Also export the completed direct run into its run directory
+    #[arg(long, requires = "direct", conflicts_with = "plan", value_enum)]
+    pub export: Option<ExportFormat>,
     #[command(flatten)]
     pub spec: RunSpecArgs,
     /// Idempotency-Key: rerunning with the same key returns the run it created
@@ -1846,6 +1921,9 @@ pub struct EvalRunArgs {
     /// Agent eval: your environment, module:attr or path/to/env.py:attr (runs here, in ${GRAD_PYTHON:-python3})
     #[arg(long, value_name = "MODULE:ATTR", help_heading = "Agent evals (--env)")]
     pub env: Option<String>,
+    /// Reasoning effort for all models at the agent eval endpoint
+    #[arg(long, requires = "env", value_parser = ["low", "medium", "xhigh"], help_heading = "Agent evals (--env)")]
+    pub reasoning_effort: Option<String>,
     /// OpenAI-compatible endpoint serving --models (ends in /v1)
     #[arg(
         long,
@@ -2100,8 +2178,35 @@ impl From<LegacyEvalCmd> for EvalsCmd {
     }
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum ExportFormat {
+    PeftDir,
+    MergedHf,
+    Gguf,
+    Ollama,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ArtifactsCmd {
+    /// Convert a Grad bundle (file or registry reference) into a new directory
+    Export {
+        /// Path to a local archive or a registry artifact reference
+        reference: String,
+        /// Output model format
+        #[arg(long, value_enum)]
+        format: ExportFormat,
+        /// New directory for the exported files
+        #[arg(long, short)]
+        output: PathBuf,
+        /// llama.cpp quantization for GGUF or Ollama
+        #[arg(long)]
+        quant: Option<String>,
+        /// Also publish the exported files to a new private Hugging Face model repo
+        #[arg(long, value_name = "OWNER/REPO")]
+        push_to: Option<String>,
+    },
     /// List artifacts (newest first)
     #[command(alias = "ls")]
     List {
@@ -2501,118 +2606,51 @@ pub struct SourceLimitArgs {
     pub version_interval: Option<u64>,
 }
 
-#[derive(Args, Debug, Clone)]
-pub struct ComposeArgs {
-    /// Compose file to use instead of the one built into grad; repeat it to
-    /// add override files (GRAD_COMPOSE_FILE takes a ':'-separated list)
-    #[arg(
-        long,
-        short = 'f',
-        env = "GRAD_COMPOSE_FILE",
-        value_name = "FILE",
-        value_delimiter = ':'
-    )]
-    pub file: Vec<PathBuf>,
-    /// Compose project name
-    #[arg(long, env = "COMPOSE_PROJECT_NAME", default_value = "grad-local")]
-    pub project_name: String,
-}
-
 #[derive(Subcommand, Debug)]
 pub enum LocalCmd {
-    /// Start the stack on 127.0.0.1, with one mprocs pane per service
+    /// Start the local server and dashboard on loopback
     #[command(after_help = "\
 Examples:
-  grad local up                  # core services, then mprocs: one pane per service
-  grad local up -d               # core services in the background (CI, scripts, agents)
-  grad local up --build          # build images from a source checkout
+  grad local up                   # foreground, Ctrl-C to stop
+  grad local up -d --device cpu   # run in the background
+  grad local up -d --port 18790   # use a specific port
 
-In a terminal with mprocs installed (brew install mprocs, or cargo install
-mprocs), the core services (API, trainer, eval worker, Postgres, S3, Valkey)
-run in their own panes and the optional ones start from theirs:
-grad-dev-inference (a CPU endpoint for evals on the tiny test models),
-grad-trainer-gpu (needs the NVIDIA Container Toolkit) and grafana (with
-Prometheus). Quitting mprocs stops the stack. Without mprocs, it offers to
-install it with Homebrew. With -d, --json, no terminal or no mprocs, only the
-core services start, in the background.
-
-Every local stack registers tiny, randomly initialised test models
-(test/tiny-qwen3, test/tiny-qwen3-teacher, test/tiny-bert) that train in
-seconds on a CPU; their artifacts are marked test_only.
-
-First run generates an admin key, a trainer key and the key that encrypts
-integration credentials, and saves them in the 'local' profile, so the local server runs with
-authentication on.
-
-Ports: the API and web UI on 127.0.0.1:18787, Grafana on 18788 and Prometheus
-on 18789. A busy one moves to a free port in 18790-18809 (one line says so);
-the choice is saved, so later runs keep the same URLs, and the 'local'
-profile follows it. `grad local status` prints the real URLs.")]
+Grad automatically provisions its local services on first launch. It saves
+the URL and access key in the local profile. Use GRADIATED_PROFILE=local
+to target it from another terminal.")]
     Up {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Start the core services in the background instead of opening mprocs
+        /// Training device (auto, cpu, mps, cuda[:N], rocm[:N] or xpu[:N])
+        #[arg(long)]
+        device: Option<String>,
+        /// Run in the background (automatic with --json or --no-wait)
         #[arg(long, short = 'd')]
         detach: bool,
-        /// Build images from this source checkout instead of pulling them
+        /// Loopback port for the API and dashboard (default 18787)
         #[arg(long)]
-        build: bool,
-        /// Tag of the published images to pull (default: this binary's version for a
-        /// release build, `main` for a source build; see SELF_HOSTING.md)
-        #[arg(long, value_name = "TAG", conflicts_with = "build")]
-        image_tag: Option<String>,
-        /// Loopback port for the API and web UI (default 18787, or the port the
-        /// last `up` chose; a busy default falls back to a free port, a busy
-        /// --port fails)
-        #[arg(long, env = "GRAD_PORT")]
         port: Option<u16>,
-        /// Do not wait for the API to become healthy
+        /// Return once the process starts, before the API is ready
         #[arg(long)]
         no_wait: bool,
-        /// Seconds to wait for the API to become healthy
+        /// How long to wait for the background server to become ready
         #[arg(long, value_name = "SECS", default_value_t = 180)]
         timeout: u64,
-        /// Removed: start the grad-trainer-gpu pane
-        #[arg(long, hide = true)]
-        gpu: bool,
-        /// Removed: start the grafana pane
-        #[arg(long, hide = true)]
-        observability: bool,
-        /// The default now
-        #[arg(long, hide = true)]
-        dev_models: bool,
     },
-    /// Stop the stack (keeps data unless --volumes)
-    Down {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Also delete the database and stored artifacts
-        #[arg(long, short = 'v')]
-        volumes: bool,
-    },
-    /// Show container status, API health and the API, UI, Grafana and Prometheus URLs
-    Status {
-        #[command(flatten)]
-        compose: ComposeArgs,
-    },
-    /// Print container logs
+    /// Stop the local server gracefully and keep its data
+    Down,
+    /// Show the local server URL, readiness and training device
+    Status,
+    /// Print the background server log
     Logs {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Only this service (grad-server, grad-eval-worker, grad-trainer, postgres)
-        service: Option<String>,
-        /// Follow log output
-        #[arg(long)]
+        /// Follow log output until the server stops
+        #[arg(long, short = 'f', conflicts_with = "json")]
         follow: bool,
-        /// Lines from the end of each log
-        #[arg(long, default_value = "200")]
-        tail: String,
+        /// Lines from the end of the log
+        #[arg(long, default_value_t = 200)]
+        tail: usize,
     },
-    /// Delete all local data and keys, then start fresh with `grad local up`
+    /// Stop the server and delete the managed local database and artifacts
     Reset {
-        #[command(flatten)]
-        compose: ComposeArgs,
-        /// Do not ask for confirmation
+        /// Confirm deletion without prompting
         #[arg(long, short = 'y')]
         yes: bool,
     },

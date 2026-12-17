@@ -202,7 +202,7 @@ def _open(path: Path) -> IO[bytes]:
 
 #: The largest JSONL record (one line, its line ending aside) an import reads. 256 MiB: the most
 #: a staged push takes uncompressed (MAX_STAGED_PUSH_UNCOMPRESSED_BYTES in
-#: server/api/src/contracts/datasets.ts), with no limit on one line, so any line a push accepts
+#: spec/openapi.yaml), with no limit on one line, so any line a push accepts
 #: imports. It is there to stop a line of gigabytes, not to judge a large record. Fixed, not
 #: configurable: the API documents it.
 MAX_RECORD_BYTES = 256 * 1024 * 1024

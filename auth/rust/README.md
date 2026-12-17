@@ -1,6 +1,6 @@
 # gradiated-auth
 
-Gradiated access tokens for Rust services: classifying bearers, verifying `grada_` access tokens against the product API's JWKS, and redaction. It is the Rust twin of `@gradiated/auth`'s verifying half, with the same rules and the same test vectors. The standard is [`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) in Gradiated/gradiated.
+Gradiated access tokens for Rust services: classifying bearers, verifying `grada_` access tokens against the product API's JWKS, and redaction. The standard is [`docs/AUTH_TOKENS.md`](https://github.com/Gradiated/gradiated/blob/main/docs/AUTH_TOKENS.md) in Gradiated/gradiated.
 
 ## Depending on it: internal, not published
 
