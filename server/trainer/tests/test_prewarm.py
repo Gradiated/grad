@@ -74,13 +74,13 @@ class PrewarmTests(unittest.TestCase):
             mock.patch.object(prewarm.subprocess, "Popen", side_effect=lambda cmd, **kw: popen(sleeper, **kw)) as spawn,
             contextlib.redirect_stdout(io.StringIO()) as out,
         ):
-            running = prewarm.Prewarm.start("NVIDIA H100", self.env)
+            running = prewarm.Prewarm.start("NVIDIA H100", self.env, device="cuda:1")
             assert running is not None
-            self.assertEqual(spawn.call_args.args[0][1:], ["-m", "grad_trainer.prewarm", "NVIDIA H100"])
+            self.assertEqual(spawn.call_args.args[0][1:], ["-m", "grad_trainer.prewarm", "NVIDIA H100", "cuda:1"])
             self.assertEqual(spawn.call_args.kwargs["env"], self.env)
             started = time.monotonic()
-            running.stop()
-            running.stop()  # already gone: a no-op
+            self.assertTrue(running.stop())
+            self.assertFalse(running.stop())  # already gone: a no-op
         self.assertLess(time.monotonic() - started, 5)
         self.assertIsNotNone(running.process.returncode)
         self.assertIn("prewarming GPU kernels in the background", out.getvalue())
@@ -93,8 +93,17 @@ class PrewarmTests(unittest.TestCase):
         process.poll.return_value = None
         process.wait.side_effect = [subprocess.TimeoutExpired("x", 5), 0]
         with contextlib.redirect_stdout(io.StringIO()):
-            prewarm.Prewarm(process).stop()
+            self.assertTrue(prewarm.Prewarm(process).stop())
         process.kill.assert_called_once()
+
+    def test_stop_gives_up_on_a_process_that_survives_kill(self) -> None:
+        process = mock.Mock()
+        process.poll.return_value = None
+        process.wait.side_effect = subprocess.TimeoutExpired("x", 5)  # stuck in the GPU driver
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertTrue(prewarm.Prewarm(process).stop())
+        self.assertEqual(process.wait.call_count, 2)
+        self.assertIn("did not exit after SIGKILL", out.getvalue())
 
     @unittest.skipUnless(torch_available(), "torch is not installed")
     def test_main_writes_the_marker_only_after_a_full_warm_up(self) -> None:
@@ -118,7 +127,15 @@ class PrewarmTests(unittest.TestCase):
                 self.assertFalse(self.cache.exists())
                 with mock.patch.object(prewarm, "warm") as warm:
                     self.assertEqual(prewarm.main(), 0)
-                warm.assert_called_once()
+                warm.assert_called_once_with(torch.device("cuda"))
+                with (
+                    mock.patch.object(sys, "argv", [*argv, "cuda:1"]),
+                    mock.patch.object(torch.cuda, "set_device") as set_device,
+                    mock.patch.object(prewarm, "warm") as warm,
+                ):
+                    self.assertEqual(prewarm.main(), 0)
+                set_device.assert_called_once_with(torch.device("cuda:1"))
+                warm.assert_called_once_with(torch.device("cuda:1"))
             with mock.patch.object(prewarm, "triton_cache_dir", return_value=None):
                 self.assertEqual(prewarm.main(), 0)
         self.assertTrue((self.cache / prewarm.marker_name("NVIDIA H100")).exists())

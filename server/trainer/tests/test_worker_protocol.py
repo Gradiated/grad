@@ -1322,23 +1322,78 @@ class WorkerProtocolTests(unittest.TestCase):
         prewarm.stop.side_effect = lambda: phases.append(worker._current.phase if worker._current else None)
         with mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=prewarm) as start:
             worker._start_prewarm()
-        start.assert_called_once_with("NVIDIA H100")
+        start.assert_called_once_with("NVIDIA H100", device=None)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(worker.run_once()["status"], "completed")
         self.assertEqual(phases, ["loading_model"])  # stopped once, as the job left its load for its first step
         self.assertIsNone(worker._prewarm)
 
-    def test_kernel_prewarm_stops_before_other_jobs(self) -> None:
+    def test_kernel_prewarm_runs_through_cpu_jobs_and_stops_before_trainer_sessions(self) -> None:
         srv = self.server(jobs=[import_job({"kind": "upload", "upload_id": "upl_x", "format": "jsonl", "download_url": "/blobs/objects?key=raw"})])
         srv.blobs["/blobs/objects?key=raw"] = b'{"messages": [{"role": "user", "content": "hi"}]}\n'
         prewarm = mock.Mock()
         worker = self.worker(srv, gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)
         running: list[bool] = []
-        prewarm.stop.side_effect = lambda: running.append(worker._current is not None)
+        prewarm.stop.side_effect = lambda: running.append(worker._current is not None) or True
         worker._prewarm = prewarm
         with contextlib.redirect_stdout(io.StringIO()):
             worker.run_once()
-        self.assertEqual(running, [False])
+        self.assertEqual(running, [])  # an import runs on the CPU
+        self.assertIs(worker._prewarm, prewarm)
+        session = {"id": "job_s", "attempt": 1, "kind": "trainer"}
+        with (
+            mock.patch.object(worker, "claim", return_value=session),
+            mock.patch.object(worker, "_run_claimed", return_value={"job_id": "job_s", "status": "completed"}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            worker.run_once()
+        self.assertEqual(running, [False])  # before the session started
+        self.assertTrue(worker._prewarm_resume)
+
+    def test_kernel_prewarm_stops_once_a_train_jobs_setup_leaves_its_downloads(self) -> None:
+        worker = self.worker(self.server(), gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True)
+        prewarm = mock.Mock()
+        worker._prewarm = prewarm
+        for step in ("dataset", "resume", "base_artifact", "model_download"):
+            worker._prewarm_setup_hook(step, False)
+            if step != "model_download":
+                worker._prewarm_setup_hook(step, True)
+        prewarm.stop.assert_not_called()
+        worker._prewarm_setup_hook("model_download", True)
+        prewarm.stop.assert_called_once()
+        for step in ("model_load", "tokenize"):  # anything else stops it as it starts
+            worker._prewarm = mock.Mock()
+            worker._prewarm_setup_hook(step, False)
+            self.assertIsNone(worker._prewarm)
+
+    def test_kernel_prewarm_resumes_when_the_worker_is_idle_again(self) -> None:
+        worker = self.worker(self.server(), gpu={"name": "NVIDIA H100", "memory_gb": 80.0}, prewarm_kernels=True, poll_interval_s=0.01)
+        finished = mock.Mock()
+        finished.stop.return_value = False  # it had exited (done or failed): never restarted
+        worker._prewarm = finished
+        worker._stop_prewarm()
+        self.assertFalse(worker._prewarm_resume)
+        stopped = mock.Mock()
+        stopped.stop.return_value = True
+        worker._prewarm = stopped
+        worker._stop_prewarm()
+        self.assertTrue(worker._prewarm_resume)
+        polls = iter([None, None])
+
+        def poll() -> None:
+            try:
+                return next(polls)
+            except StopIteration:
+                worker._shutdown.set()
+                return None
+
+        with (
+            mock.patch.object(worker, "run_once", side_effect=poll),
+            mock.patch.object(worker_module.prewarm.Prewarm, "start", return_value=None) as start,
+        ):
+            self.assertEqual(worker._serve(), 0)
+        start.assert_called_once_with("NVIDIA H100", device=None)  # once, on the first idle poll
+        self.assertFalse(worker._prewarm_resume)
 
     def test_kernel_prewarm_needs_a_gpu_and_training_kinds(self) -> None:
         srv = self.server()

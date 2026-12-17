@@ -62,6 +62,8 @@ from .telemetry import WorkerTelemetry, recording_setup, setup_step, setup_summa
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import", "trainer", "dataset")
+#: Setup steps of a train job that only download (CPU and network), so the kernel prewarm goes on.
+_PREWARM_SETUP_STEPS = frozenset({"dataset", "resume", "base_artifact", "model_download"})
 #: What this worker supports beyond the base protocol, sent on every claim: grad-server hands
 #: provider syncs (merge syncs pinned to a dataset version), dataset jobs (which honor a
 #: sync's provider snapshot and pending rows) and exports (which honor ``include_raw``) only to
@@ -678,7 +680,10 @@ class TrainerWorker:
         self.give_up_s = UNANSWERED_GIVE_UP_S
         # Compile GPU kernels in the background while idle (see prewarm.py).
         self.prewarm_kernels = prewarm_kernels
+        self.prewarm_device: str | None = None  # the CUDA target configure_device selected
         self._prewarm: prewarm.Prewarm | None = None
+        self._prewarm_lock = threading.Lock()
+        self._prewarm_resume = False  # a job stopped it part way: start it again once idle
 
     # -- public API ---------------------------------------------------------
 
@@ -811,7 +816,7 @@ class TrainerWorker:
             _log(f"event not reported: {exc}", "warn")
 
     def _phase(self, state: _JobState, phase: str, step: int | None = None) -> None:
-        if phase != "loading_model":
+        if phase != "loading_model":  # a backstop: _prewarm_setup_hook stops it sooner
             self._stop_prewarm()  # the job is past its download and load: the GPU is its own
         # Probe Triton's cache outside self._lock so filesystem I/O never blocks SIGTERM/heartbeats.
         first_step = (
@@ -1060,9 +1065,10 @@ class TrainerWorker:
             return None
 
         kind = str(job.get("kind") or "train")
-        if kind != "train":
-            # A train job keeps it through its download and load (see _phase); a trainer session
-            # sizes its sampler by free GPU memory, so it starts on a GPU of its own.
+        if kind == "trainer":
+            # A train job keeps it through its downloads (see _prewarm_setup_hook) and imports and
+            # dataset folds run on the CPU; a trainer session sizes its sampler by free GPU memory,
+            # so it starts on a GPU of its own.
             self._stop_prewarm()
         state = _JobState(job_id=str(job["id"]), attempt=int(job["attempt"]), kind=kind)
         owner = job.get("run") or job.get("import") or job.get("artifact_import") or {}
@@ -1154,7 +1160,6 @@ class TrainerWorker:
             job_lock.close()
             # The runner, its model and outputs are out of scope now: give the GPU back.
             release_gpu_memory()
-            self._stop_prewarm()
             if state.auth_error is not None:
                 raise state.auth_error
 
@@ -1211,6 +1216,9 @@ class TrainerWorker:
                 continue
             delays = backoff_delays(max(self.poll_interval_s, 0.5), 30.0)
             if result is None:
+                if self._prewarm_resume:
+                    self._prewarm_resume = False
+                    self._start_prewarm()  # finishes what a job stopped; the cache keeps the rest
                 self._shutdown.wait(self.poll_interval_s)
                 continue
             jobs_run += 1
@@ -1230,14 +1238,26 @@ class TrainerWorker:
         if gpu is None:
             return
         try:
-            self._prewarm = prewarm.Prewarm.start(str(gpu["name"]))
+            started = prewarm.Prewarm.start(str(gpu["name"]), device=self.prewarm_device)
         except Exception as exc:  # never keeps the worker from taking jobs
             _log(f"GPU kernel prewarm did not start ({exc})", "warn")
+            return
+        with self._prewarm_lock:
+            self._prewarm = started
 
     def _stop_prewarm(self) -> None:
-        running, self._prewarm = self._prewarm, None
-        if running is not None:
-            running.stop()
+        with self._prewarm_lock:
+            running, self._prewarm = self._prewarm, None
+        # Only a warm-up still running restarts: a finished one left its marker, a failed one
+        # would fail again.
+        if running is not None and running.stop():
+            self._prewarm_resume = True
+
+    def _prewarm_setup_hook(self, step: str, done: bool) -> None:
+        """A train job lets the warm-up run through its downloads, and stops it before anything
+        else in its setup (the model load, sampler planning, teacher generations) uses the GPU."""
+        if done and step == "model_download" or not done and step not in _PREWARM_SETUP_STEPS:
+            self._stop_prewarm()
 
     # -- shared helpers -------------------------------------------------------
 
@@ -1366,7 +1386,7 @@ class TrainerWorker:
     def _run_train(
         self, job: dict[str, Any], state: _JobState, job_dir: Path
     ) -> dict[str, Any]:
-        with recording_setup() as setup:
+        with recording_setup(self._prewarm_setup_hook) as setup:
             state.setup, state.setup_started = setup, time.monotonic()
             return self._setup_and_train(job, state, job_dir)
 
@@ -2099,6 +2119,8 @@ def configure_device(worker: TrainerWorker) -> None:
                 driver = None
             worker._gpu = driver or device.gpu()
         worker.device_caps.append(f"backend_{device.backend}")
+        if device.backend == "cuda":
+            worker.prewarm_device = device.target
         _log(f"Training device: {device.backend} ({device.target}, {device.name})")
     if os.environ.get("GRAD_LOCAL_CPU_FALLBACK") == "1":
         worker.device_caps.append("local_cpu_fallback")

@@ -85,9 +85,11 @@ and a restarted worker deletes the ones a killed worker left, so a crash loop ca
 A GPU worker in the GPU image compiles the Gated DeltaNet kernels of Qwen3.5+ in the background
 when it starts (`grad_trainer/prewarm.py`). On an H100 that takes 10 min, after which the first
 step of every catalog Qwen3.5 model takes about 3 s instead of 137 s. The worker keeps polling
-while the prewarm runs. A claimed train job lets it continue through the model download and load
-and stops it at the first step, and any other job stops it at once. A marker in `TRITON_CACHE_DIR`
-ends it for good on that cache. Keep the cache on a volume that outlives the container (the
+while the prewarm runs, on the worker's own GPU (`GRAD_TRAINER_DEVICE`). A claimed train job lets
+it continue through its downloads and stops it before loading the model, a trainer session stops
+it at once, and imports and dataset folds leave it running. A stopped prewarm starts again when the
+worker is idle, keeping what it had compiled. A marker in `TRITON_CACHE_DIR` ends it for good on
+that cache. Keep the cache on a volume that outlives the container (the
 image's `/home/grad/.cache/huggingface/triton`, the Helm chart's model cache). `GRAD_KERNEL_PREWARM=0` turns
 it off. Local workers (`grad train --local`) never prewarm.
 

@@ -159,9 +159,11 @@ def warm(device: Any, runs: Sequence[Run] | None = None, *, hidden: int = 256) -
 
 
 def main() -> int:
-    """``python -m grad_trainer.prewarm GPU_NAME``: warm the kernels, then write the marker."""
+    """``python -m grad_trainer.prewarm GPU_NAME [DEVICE]``: warm the kernels on DEVICE (the
+    worker's, e.g. ``cuda:1``; default ``cuda``), then write the marker."""
     logs.install()
     gpu_name = sys.argv[1] if len(sys.argv) > 1 else ""
+    target = sys.argv[2] if len(sys.argv) > 2 else "cuda"
     cache_dir = triton_cache_dir()
     if cache_dir is None:
         return 0
@@ -172,7 +174,10 @@ def main() -> int:
         return 0
     before = cache_entries(cache_dir) or 0
     try:
-        warm(torch.device("cuda"))
+        device = torch.device(target)
+        if device.index is not None:
+            torch.cuda.set_device(device)
+        warm(device)
     except Exception:
         logs.log("warn", "GPU kernel prewarm failed; the first training step compiles them instead", exc=True)
         return 1
@@ -198,12 +203,15 @@ class Prewarm:
         self.process = process
 
     @classmethod
-    def start(cls, gpu_name: str, env: Mapping[str, str] | None = None) -> "Prewarm | None":
-        """Starts the warm-up if this worker needs one (see ``needed``)."""
+    def start(
+        cls, gpu_name: str, env: Mapping[str, str] | None = None, *, device: str | None = None
+    ) -> "Prewarm | None":
+        """Starts the warm-up on ``device`` (the worker's CUDA target) if this worker needs one
+        (see ``needed``)."""
         if not needed(gpu_name, env):
             return None
         process = subprocess.Popen(
-            [sys.executable, "-m", "grad_trainer.prewarm", gpu_name],
+            [sys.executable, "-m", "grad_trainer.prewarm", gpu_name, *([device] if device else [])],
             env=dict(os.environ if env is None else env),
             stdin=subprocess.DEVNULL,
             start_new_session=True,  # a terminal's Ctrl-C reaches the worker, which stops it
@@ -211,17 +219,24 @@ class Prewarm:
         logs.log("info", "prewarming GPU kernels in the background while waiting for a job", pid=process.pid)
         return cls(process)
 
-    def stop(self) -> None:
-        """Stops a warm-up still running (a job was claimed, or the worker is exiting)."""
+    def stop(self) -> bool:
+        """Stops a warm-up still running (a job needs the GPU, or the worker is exiting); True if
+        it was still running. Never waits more than twice ``_STOP_WAIT_S``: a process stuck in
+        the GPU driver may not die at once, and the job goes on regardless."""
         if self.process.poll() is not None:
-            return
+            return False
         self.process.terminate()
         try:
             self.process.wait(_STOP_WAIT_S)
         except subprocess.TimeoutExpired:
             self.process.kill()
-            self.process.wait()
+            try:
+                self.process.wait(_STOP_WAIT_S)
+            except subprocess.TimeoutExpired:
+                logs.log("warn", "the GPU kernel prewarm did not exit after SIGKILL; going on without it", pid=self.process.pid)
+                return True
         logs.log("info", "stopped the GPU kernel prewarm; a job compiles whatever it had not")
+        return True
 
 
 if __name__ == "__main__":
