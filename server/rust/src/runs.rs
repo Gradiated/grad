@@ -142,7 +142,7 @@ async fn resolve(
     state: &AppState,
     ws: &str,
     mut request: Value,
-    legacy: Option<(u64, Option<String>)>,
+    legacy: Option<(u64, String)>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
@@ -165,7 +165,7 @@ async fn resolve(
     let labelled = labels.is_some();
     let catalog = state.catalog.clone();
     let replay = legacy.is_some();
-    let saved_rule = legacy.and_then(|(_, rule)| rule);
+    let saved_rule = legacy.map(|(_, rule)| rule);
     let (dataset, plan) = tokio::task::spawn_blocking(move || {
         let plan = if labelled {
             catalog.plan_with_labels(request, &dataset.records, dataset.version)

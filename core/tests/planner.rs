@@ -135,6 +135,56 @@ fn sft_counts_only_trainable_rows_and_replays_the_old_schedule() {
 }
 
 #[test]
+fn saved_sft_rules_must_be_supported() {
+    for rule in ["auto@1", "auto@4"] {
+        let req = request(json!({"kind":"sft"}));
+        let err = grad_core::plan_with_rule(&req, &[record()], 1, Some(rule)).unwrap_err();
+        assert!(err.to_string().contains("Unsupported saved SFT rule"));
+    }
+}
+
+#[test]
+fn sft_counts_only_loss_tokens_inside_the_context_window() {
+    let mut req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let long = "x ".repeat(3000);
+    let mut rows = vec![record(); 900];
+    let clean = plan(&req, &rows, 1).unwrap();
+    rows.resize(1600, json!({"prompt":long,"completion":"A"}));
+    let p = plan(&req, &rows, 1).unwrap();
+    assert_eq!(p["usable_records"], 900);
+    assert_eq!(p["resolved_config"]["batch_size"], 8);
+    assert_eq!(p["estimated_steps"], 113);
+    assert_eq!(p["estimated_tokens"], clean["estimated_tokens"]);
+    assert!(p["warnings"].to_string().contains("700 of 1600"));
+    let old = grad_core::plan_with_rule(&req, &rows, 1, Some("auto@2")).unwrap();
+    assert_eq!(old["usable_records"], 1600);
+    assert_eq!(old["estimated_steps"], 13);
+
+    let system = json!({"messages":[{"role":"system","content":long},
+        {"role":"user","content":"Q"},{"role":"assistant","content":"A"}]});
+    assert!(plan(&req, &[system], 1).is_err());
+    let multi = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":"A"},{"role":"user","content":long},
+        {"role":"assistant","content":"B"}]});
+    assert!(plan(&req, std::slice::from_ref(&multi), 1).is_err());
+    req["recipe"]["train_on"] = json!("all_assistant");
+    let kept = plan(&req, &[multi], 1).unwrap();
+    assert_eq!(kept["estimated_tokens"], 2048);
+    assert_eq!(kept["trained_token_fraction"], 0.001);
+}
+
+#[test]
+fn sft_retains_assistant_reasoning_without_visible_answer_text() {
+    let req = request(json!({"kind":"sft","model":"test/tiny-qwen3"}));
+    let row = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":null,"reasoning_content":"Working it out."}]});
+    let p = plan(&req, &[row], 1).unwrap();
+    assert_eq!(p["usable_records"], 1);
+    assert!(p["trained_token_fraction"].as_f64().unwrap() > 0.0);
+}
+
+#[test]
 fn preference_training_keeps_its_existing_auto_batch() {
     let records = vec![json!({"prompt":"Q","chosen":"yes","rejected":"no"}); 1000];
     let p = plan(&request(json!({"kind":"dpo"})), &records, 1).unwrap();

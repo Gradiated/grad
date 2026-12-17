@@ -379,6 +379,8 @@ fn direct_resume_uses_the_saved_rule_and_still_checks_the_config_and_data() {
     assert!(resume(&["--epochs", "2"]).contains(mismatch));
     fs::write(dataset, r#"{"prompt":"Hi","completion":"Changed"}"#).unwrap();
     assert!(resume(&[]).contains(mismatch));
+    fs::write(home.path().join("plan.json"), "{}").unwrap();
+    assert!(resume(&[]).contains("Missing rule_version"));
 }
 
 #[test]

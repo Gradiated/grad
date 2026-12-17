@@ -430,10 +430,11 @@ pub fn measure(
     split: &Split,
     warnings: &mut Vec<String>,
 ) -> Result<Counts> {
-    let render = Renderer::new(recipe, model)?;
+    let mut render = Renderer::new(recipe, model)?;
     let limit = recipe
         .max_seq_len
         .unwrap_or_else(|| model["max_context_tokens"].as_u64().unwrap() as usize);
+    render.train_limit = recipe.sft_v3.then_some(limit);
     let mut counts = Counts {
         limit,
         ..Counts::default()
@@ -523,11 +524,14 @@ pub fn measure(
                                 Some("record has no user question as its last prompt turn")
                             }
                         }
-                        _ if !has_target(&chat) => {
-                            Some("record has no assistant answer (an assistant turn, completion or expected_output) to train on")
+                        _ if recipe.sft_v3 && tokens.trained == 0 && tokens.total > limit => {
+                            Some("no trained assistant tokens remain after truncation")
                         }
                         _ if recipe.sft_v3 && tokens.trained == 0 => {
                             Some("record has no trained assistant tokens")
+                        }
+                        _ if !recipe.sft_v3 && !has_target(&chat) => {
+                            Some("record has no assistant answer (an assistant turn, completion or expected_output) to train on")
                         }
                         _ => None,
                     };

@@ -186,10 +186,7 @@ impl Renderer<'_> {
         preview: bool,
         small: bool,
     ) -> Result<Tokens> {
-        let mut tokens = Tokens {
-            segments: preview.then(Vec::new),
-            ..Tokens::default()
-        };
+        let mut tokens = self.tokens(preview);
         let mut emit = |s: &str, train: bool| tokens.emit(s, self.piece(s), train);
         let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
         let preserve = self.recipe.preserve_thinking.unwrap_or(false);

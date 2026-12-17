@@ -87,6 +87,15 @@ def case(name: str, recipe: dict, records: list[dict]) -> dict:
 CASES = [
     case("s-sft", {"kind": "sft"}, CHAT[:40]),
     case("sft-skipped", {"kind": "sft"}, CHAT[:16] + [{"id": f"skip{i}", "prompt": "Unanswered"} for i in range(24)]),
+    case("sft-truncated", {"kind": "sft"}, CHAT[:16] + [
+        {"id": f"long{i}", "prompt": "x " * 3000, "completion": "Out of context"} for i in range(24)
+    ]),
+    case("sft-reasoning-only", {"kind": "sft"}, [
+        {"id": f"reason{i}", "messages": [
+            {"role": "user", "content": "What is two plus two?"},
+            {"role": "assistant", "content": None, "reasoning_content": "Add the numbers to get four."},
+        ]} for i in range(16)
+    ]),
     case("sft-cot-expected", {"kind": "sft", "thinking": "on"}, COT_WITH_EXPECTED),
     case("sft-epochs", {"kind": "sft", "epochs": 3, "batch_size": 16}, CHAT),
     case("s-dpo", {"kind": "dpo"}, PAIRS[:40]),

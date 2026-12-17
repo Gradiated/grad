@@ -171,12 +171,14 @@ pub struct Renderer<'a> {
     template: Template,
     pub cpt: f64,
     recipe: &'a Recipe,
+    pub train_limit: Option<usize>,
 }
 
 #[derive(Default)]
 pub struct Tokens {
     pub total: usize,
     pub trained: usize,
+    pub(super) train_limit: Option<usize>,
     pub assistants: usize,
     pub reasoning: bool,
     pub segments: Option<Vec<Value>>,
@@ -187,10 +189,14 @@ impl Tokens {
         if let Some(segments) = &mut self.segments {
             segments.push(json!({"text":text,"estimated_tokens":n,"train":train}));
         }
-        self.total += n;
         if train {
-            self.trained += n;
+            // Training right-truncates the sequence, including its loss mask.
+            // Keep the full length for reporting and the surviving loss tokens for SFT.
+            self.trained += self
+                .train_limit
+                .map_or(n, |limit| n.min(limit.saturating_sub(self.total)));
         }
+        self.total += n;
     }
 }
 
@@ -215,7 +221,16 @@ impl<'a> Renderer<'a> {
             template,
             cpt: model["chars_per_token"].as_f64().unwrap(),
             recipe,
+            train_limit: None,
         })
+    }
+
+    fn tokens(&self, preview: bool) -> Tokens {
+        Tokens {
+            segments: preview.then(Vec::new),
+            train_limit: self.train_limit,
+            ..Tokens::default()
+        }
     }
 
     fn piece(&self, s: &str) -> usize {
@@ -250,14 +265,16 @@ impl<'a> Renderer<'a> {
         let all = self.recipe.train_on.as_deref() == Some("all_assistant")
             && !matches!(self.recipe.kind.as_str(), "grpo" | "router");
         let last = messages.iter().rposition(|m| m["role"] == "assistant");
-        let mut tokens = Tokens {
-            segments: preview.then(Vec::new),
-            ..Tokens::default()
-        };
+        let train_turn = |i, m: &Value| m["train"].as_bool().unwrap_or(all || last == Some(i));
+        let mut tokens = self.tokens(preview);
+        let mut thinking_on = thinking == "on";
         let mut last_query = None;
         let mut contents = Vec::with_capacity(messages.len());
         for (i, m) in messages.iter().enumerate() {
             let s = text(m);
+            if version >= 38 && !thinking_on && m["role"] == "assistant" && train_turn(i, m) {
+                thinking_on = !reasoning(m, &s).0.trim().is_empty();
+            }
             if m["role"] == "user" && (modern || m["content"].is_string()) {
                 let t = if modern { s.trim() } else { &s };
                 if !(t.starts_with("<tool_response>") && t.ends_with("</tool_response>")) {
@@ -270,7 +287,12 @@ impl<'a> Renderer<'a> {
             return Err(invalid("Record has no user message"));
         }
         let last_query = last_query.unwrap_or_else(|| messages.len().saturating_sub(1));
-        let mut thinking_on = thinking == "on";
+        // The system/tool prefix consumes context before any assistant loss.
+        let system = messages
+            .first()
+            .filter(|m| m["role"] == "system")
+            .map(|_| contents[0].as_str());
+        self.qwen_prefix(&mut tokens, version, system, tools, thinking_on);
         for (i, m) in messages.iter().enumerate() {
             let role = m["role"].as_str().unwrap_or_default();
             if m["train"] == true && role != "assistant" {
@@ -323,7 +345,7 @@ impl<'a> Renderer<'a> {
                     }
                 }
                 "assistant" => {
-                    let train = m["train"].as_bool().unwrap_or(all || last == Some(i));
+                    let train = train_turn(i, m);
                     let (reason, answer) = reasoning(m, content);
                     let has_reason = !reason.trim().is_empty();
                     tokens.assistants += 1;
@@ -339,7 +361,6 @@ impl<'a> Renderer<'a> {
                             "Message {i} has no <think> reasoning but thinking='on'"
                         )));
                     }
-                    thinking_on |= train && has_reason;
                     let calls = array(&m["tool_calls"]);
                     if modern {
                         tokens.emit(
@@ -390,12 +411,20 @@ impl<'a> Renderer<'a> {
                 _ => return Err(invalid(format!("Unknown role '{role}'"))),
             }
         }
-        let first_is_system = messages.first().is_some_and(|m| m["role"] == "system");
-        let mut system = if first_is_system {
-            contents[0].to_owned()
-        } else {
-            String::new()
-        };
+        Ok(tokens)
+    }
+
+    fn qwen_prefix(
+        &self,
+        tokens: &mut Tokens,
+        version: u8,
+        system: Option<&str>,
+        tools: &[Value],
+        thinking_on: bool,
+    ) {
+        let modern = version >= 35;
+        let first_is_system = system.is_some();
+        let mut system = system.unwrap_or_default().to_owned();
         if modern {
             system = system.trim().to_owned();
         }
@@ -432,11 +461,7 @@ impl<'a> Renderer<'a> {
                 5 + text_tokens(&body, self.cpt)
             };
             tokens.emit(&piece, n, false);
-            if let Some(segments) = &mut tokens.segments {
-                segments.rotate_right(1);
-            }
         }
-        Ok(tokens)
     }
 }
 

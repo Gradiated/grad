@@ -109,7 +109,7 @@ impl Store {
         workspace: &str,
         key: &str,
         request: &Value,
-    ) -> Result<Option<(u64, Option<String>)>, StoreError> {
+    ) -> Result<Option<(u64, String)>, StoreError> {
         let recipe = &request["recipe"];
         let mut pinned = json!({
             "name": request["name"],
@@ -143,6 +143,7 @@ impl Store {
              FROM grad_jobs j JOIN grad_runs r ON r.id=j.id
              WHERE j.workspace_id=$1 AND j.idempotency_key=$2 AND j.kind='train'
                AND j.payload->>'executor'='local' AND NOT (j.payload ? 'request_hash_format')
+               AND r.resolved_config->>'rule_version' IS NOT NULL
                AND r.resolved_config @> $3 AND (NOT $4 OR r.max_cost_usd IS NOT NULL)",
                 &[
                     &workspace,

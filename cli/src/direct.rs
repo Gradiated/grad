@@ -41,22 +41,23 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
         adapter["quantization"] = json!("nf4");
     }
     request["dataset"] = json!("local");
-    let saved: Value = if let Some(previous) = args["resume"].as_str() {
+    let saved_rule = if let Some(previous) = args["resume"].as_str() {
         let path = Path::new(previous).join("plan.json");
         let bytes = std::fs::read(&path)
             .map_err(|e| CliError::usage(format!("Cannot read {} ({e})", path.display())))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| CliError::usage(format!("Invalid {} ({e})", path.display())))?
+        let saved: Value = serde_json::from_slice(&bytes)
+            .map_err(|e| CliError::usage(format!("Invalid {} ({e})", path.display())))?;
+        let rule = saved["resolved_config"]["rule_version"]
+            .as_str()
+            .ok_or_else(|| {
+                CliError::usage(format!("Missing rule_version in {}", path.display()))
+            })?;
+        Some(rule.to_owned())
     } else {
-        Value::Null
+        None
     };
-    args["resolved"] = grad_core::plan_with_rule(
-        &request,
-        &records,
-        1,
-        saved["resolved_config"]["rule_version"].as_str(),
-    )
-    .map_err(|e| CliError::usage(e.to_string()))?;
+    args["resolved"] = grad_core::plan_with_rule(&request, &records, 1, saved_rule.as_deref())
+        .map_err(|e| CliError::usage(e.to_string()))?;
     if args["plan"] != true {
         let path = dir.join("records.json");
         let mut writer = BufWriter::new(File::create_new(&path)?);
