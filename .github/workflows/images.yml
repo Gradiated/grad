@@ -20,7 +20,18 @@ on:
       - main
     paths:
       - server/api/**
-      - auth/typescript/**
+      - auth/rust/**
+      - server/rust/**
+      - tests/harness/**
+      - server/store/**
+      - core/**
+      - cli/**
+      - sdks/rust/**
+      - sdks/python/grad/validators.py
+      - sdks/python/grad/_errors.py
+      - spec/openapi.yaml
+      - Cargo.toml
+      - Cargo.lock
       - server/ui/**
       - sdks/typescript/src/**
       - server/trainer/**
@@ -28,6 +39,10 @@ on:
       - .github/workflows/images.yml
   workflow_dispatch:
     inputs:
+      cache_release:
+        description: Only warm the ARM server cache for a previously merged release tag (e.g. v0.5.0)
+        type: string
+        required: false
       gpu:
         description: Also build the GPU trainer image
         type: boolean
@@ -50,17 +65,27 @@ on:
 
 permissions: {}
 
+# Queue before native compilation so cache timing cannot reorder publishes.
+# Keep pending pushes because a later push may omit the GPU images. A cache
+# recovery does not publish and can run alongside the regular main build.
+concurrency:
+  group: images-${{ inputs.cache_release && 'recovery' || 'publish' }}-${{ github.ref }}
+  queue: max
+
 jobs:
   plan:
     name: Pick the images to build
     # Only main and releases publish; a manual run on another branch would move `main`.
-    if: inputs.version != '' || github.ref == 'refs/heads/main'
+    if: inputs.version != '' || (github.ref == 'refs/heads/main' && !inputs.cache_release)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
+      # Read once here, with no environment, so every build sees the repository
+      # value even when a release runs in the `release` environment.
+      depot_project: ${{ vars.DEPOT_PROJECT_ID }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,21 +122,66 @@ jobs:
           echo "matrix=$(jq -c . <<<"$matrix")" >> "$GITHUB_OUTPUT"
           echo "GPU image: $gpu"
 
+  # Compiling the Rust server under QEMU exceeds an hour. When Depot remote
+  # builders are configured (the repository variable DEPOT_PROJECT_ID), Depot
+  # compiles amd64 and arm64 natively in parallel and this pre-warm is skipped.
+  # Otherwise, build the ARM layers natively first so the publishing job hits
+  # the cache. A cache_release dispatch always runs: reruns of older release
+  # tags use that tag's Buildx workflow and its GHA cache.
+  server-arm64:
+    name: Compile the server on native ARM64
+    if: (vars.DEPOT_PROJECT_ID == '' || inputs.cache_release) && (inputs.version != '' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04-arm
+    # With Depot, main no longer warms the grad-server-arm64 scope, so a
+    # recovery may compile cold.
+    timeout-minutes: ${{ inputs.cache_release && 90 || 45 }}
+    # An unavailable cache can slow a publish, but should not fail it.
+    continue-on-error: ${{ !inputs.cache_release }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.cache_release && '0' || '1' }}
+      - name: Select a merged release for cache recovery
+        if: inputs.cache_release
+        env:
+          TAG: ${{ inputs.cache_release }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          commit=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          git checkout --detach "$commit"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Legacy tags import only the original grad-server scope. A recovery
+      # dispatch runs on main so tag reruns can read the default branch cache.
+      - name: Cache the ARM server build without publishing an image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: server/api/Dockerfile
+          platforms: linux/arm64
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=grad-server-arm64
+          cache-to: type=gha,scope=${{ inputs.cache_release && 'grad-server' || 'grad-server-arm64' }},mode=max
+
   build:
     name: ${{ matrix.image }}${{ matrix.suffix }}
-    needs: plan
+    needs: [plan, server-arm64]
+    # The cache is optional even if the native runner times out or is skipped for Depot.
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    # With Depot, the build runs on Depot's builders and this runner only sends the context.
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ startsWith(matrix.suffix, '-') && 90 || 60 }}
+    timeout-minutes: ${{ matrix.image == 'grad-server' && 120 || startsWith(matrix.suffix, '-') && 90 || 60 }}
     environment: ${{ inputs.environment }}
     permissions:
       contents: read
+      # Depot authenticates with GitHub OIDC.
+      id-token: write
       packages: write
-    # One build per image at a time. On main only the newest commit matters: a newer push
-    # replaces the build still waiting, never the one running (main gets pushes every few
-    # minutes, so cancelling would starve the slow arm64 builds).
-    concurrency:
-      group: images-${{ github.ref }}-${{ matrix.image }}${{ matrix.suffix }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -126,14 +196,19 @@ jobs:
 
       # The CUDA torch + vLLM image does not fit on a stock runner disk.
       - name: Free disk space
-        if: startsWith(matrix.suffix, '-')
+        if: needs.plan.outputs.depot_project == '' && startsWith(matrix.suffix, '-')
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /opt/az /usr/share/swift /usr/local/share/boost
 
+      - name: Set up Depot CLI
+        if: needs.plan.outputs.depot_project != ''
+        uses: depot/setup-action@91bc8495a33ebfc504ffc89e5674379ccf23c29c # v1.7.2
+
       - name: Set up QEMU
-        if: contains(matrix.platforms, 'arm64')
+        if: needs.plan.outputs.depot_project == '' && contains(matrix.platforms, 'arm64')
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
+        if: needs.plan.outputs.depot_project == ''
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to Docker Hub
@@ -169,8 +244,27 @@ jobs:
             type=raw,value=main,enable=${{ env.RELEASE != 'true' }}
             type=sha,prefix=sha-,format=short,enable=${{ env.RELEASE != 'true' }}
 
-      - name: Build and push
-        id: build
+      - name: Build and push (Depot)
+        id: build-depot
+        if: needs.plan.outputs.depot_project != ''
+        uses: depot/build-push-action@98e78adca7817480b8185f474a400b451d74e287 # v1.18.0
+        with:
+          project: ${{ needs.plan.outputs.depot_project }}
+          # grad-server builds from the repository root (its image includes server/ui).
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          target: ${{ matrix.target }}
+          platforms: ${{ matrix.platforms }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          sbom: true
+          provenance: mode=max
+
+      - name: Build and push (Buildx fallback)
+        id: build-local
+        if: needs.plan.outputs.depot_project == ''
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           # grad-server builds from the repository root (its image includes server/ui).
@@ -185,13 +279,15 @@ jobs:
           sbom: true
           provenance: mode=max
           # The GPU image's layers would crowd the CPU images out of the 10 GB cache.
-          cache-from: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}
-          cache-to: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }},mode=${{ startsWith(matrix.suffix, '-') && 'min' || 'max' }}
+          cache-from: |
+            type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}${{ matrix.image == 'grad-server' && '-multi' || '' }}
+            ${{ matrix.image == 'grad-server' && 'type=gha,scope=grad-server-arm64' || '' }}
+          cache-to: type=gha,scope=${{ matrix.image }}${{ matrix.suffix }}${{ matrix.image == 'grad-server' && '-multi' || '' }},mode=${{ startsWith(matrix.suffix, '-') && 'min' || 'max' }}
 
       - name: Summary
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.build-depot.outputs.digest || steps.build-local.outputs.digest }}
         run: |
           {
             echo "### ${{ matrix.image }}${{ matrix.suffix }}"
@@ -206,7 +302,7 @@ jobs:
   overview:
     name: Docker Hub overview (${{ matrix.image }})
     needs: build
-    if: ${{ !cancelled() && inputs.version == '' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && !inputs.cache_release && inputs.version == '' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

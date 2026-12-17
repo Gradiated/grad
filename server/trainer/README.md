@@ -1,6 +1,6 @@
 # grad-trainer
 
-Training runtime for `grad-server`: the eight v0 recipes on torch + transformers + peft, the
+Training runtime for `grad-server`: the nine v0 recipes on torch + transformers + peft, the
 `.grad.tar.gz` artifact bundle format, the import runner, file formats (`grad_trainer/formats.py`)
 and the observability source providers (`grad_trainer/providers/`, see its README).
 Every artifact bundle format is specified in [`docs/ARTIFACT_FORMATS.md`](../../docs/ARTIFACT_FORMATS.md),
@@ -16,6 +16,7 @@ validated by `grad_trainer/artifact_formats.py` against the JSON Schemas in
 | `cartridge` | Input embeddings distilled from the model reading the context   | `cartridge.safetensors`, `gradiated.cartridge/1` (`cartridge`)              |
 | `embedding` | Full encoder fine-tune with in-batch-negative InfoNCE           | transformers + sentence-transformers directory (`encoder_safetensors`)      |
 | `distill`   | LoRA student: on-policy top-k KL to a local teacher, or SFT on its answers | PEFT adapter (`peft_lora`), or merged safetensors (`merged_safetensors`)    |
+| `grpo`      | LoRA with group-relative rewards from deterministic validators | PEFT adapter (`peft_lora`) |
 | `reward`    | LoRA (or frozen) backbone + scalar head, Bradley-Terry and pointwise | adapter + `reward_head.safetensors` + `reward_config.json` (`reward_bundle`) |
 
 Each module docstring in `grad_trainer/recipes/` describes the data it accepts, the loss and
@@ -81,6 +82,17 @@ and a restarted worker deletes the ones a killed worker left, so a crash loop ca
 `GRAD_RECLAIM_GRACE_SECONDS` (25: how long a reclaimed worker may spend saving a checkpoint; the Helm chart sets the pod's grace less 30 s),
 `GRAD_TERMINATION_NOTICE` (`aws` polls the spot interruption notice) and `GRAD_WORKER_METRICS_HOST` (`0.0.0.0`).
 
+A GPU worker in the GPU image compiles the Gated DeltaNet kernels of Qwen3.5+ in the background
+when it starts (`grad_trainer/prewarm.py`). On an H100 that takes 10 min, after which the first
+step of every catalog Qwen3.5 model takes about 3 s instead of 137 s. The worker keeps polling
+while the prewarm runs, on the worker's own GPU (`GRAD_TRAINER_DEVICE`). A claimed train job lets
+it continue through its downloads and stops it before loading the model, a trainer session stops
+it at once, and imports and dataset folds leave it running. A stopped prewarm starts again when the
+worker is idle, keeping what it had compiled. A marker in `TRITON_CACHE_DIR` ends it for good on
+that cache. Keep the cache on a volume that outlives the container (the
+image's `/home/grad/.cache/huggingface/triton`, the Helm chart's model cache). `GRAD_KERNEL_PREWARM=0` turns
+it off. Local workers (`grad train --local`) never prewarm.
+
 A training step that hasn't finished in 10 times the run's step time (at least 30 min) is hung (a
 wedged GPU, a stuck read): the worker hands the attempt back with a warning event and exits with
 code 70, so the container restarts and the run resumes from its last checkpoint elsewhere. Model
@@ -97,13 +109,13 @@ its `grad_worker_*` gauges, so pools that can't be scraped still show up.
 
 ## Dev inference (`grad-dev-inference`)
 
-The `grad-dev-inference` pane of `grad local up` runs the image's `grad-dev-inference` command (`grad_trainer/dev_inference.py`):
+The optional Compose development profile runs `grad-dev-inference` (`grad_trainer/dev_inference.py`):
 a stdlib HTTP server with an OpenAI-compatible `POST /v1/chat/completions` for the local stack's evals. It
 serves the dev models by catalog id, `peft_lora`/`merged_safetensors` artifacts trained on them by artifact
 id (downloaded from `GRAD_SERVER_URL` with `GRADIATED_API_KEY`, checked against `X-Grad-Workspace`), and the
 deterministic `test/tiny-judge`. CPU only, one completion at a time, models loaded on first use. Settings:
 `GRAD_DEV_INFERENCE_HOST`/`_PORT` (`127.0.0.1`/`8000`), `GRAD_DEV_INFERENCE_CACHE` (loaded models, 4),
-`GRAD_DEV_INFERENCE_MAX_TOKENS` (64). See docs/SELF_HOSTING.md, "Local development".
+`GRAD_DEV_INFERENCE_MAX_TOKENS` (64). See docs/SELF_HOSTING.md, "Container deployments".
 
 ## Models
 
@@ -145,12 +157,14 @@ CPU runs transformers' PyTorch version, which is correct and slower).
 
 ### GPU memory and throughput
 
-Measured on one H100 80 GB at the SFT defaults (LoRA rank 32, batch 128, gradient
+Measured on one H100 80 GB with SFT (LoRA rank 32, batch 128, gradient
 checkpointing, chunked cross-entropy, varlen packing, `micro_batch_tokens` by model size,
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`). Peak is torch's reserved memory; the
 catalog's `min_gpu_memory_gb` adds headroom, and `runs.plan` refuses a run that needs more
-than one 80 GB GPU. Tokens/s is the median SFT step rate; `server/api/src/gpu-profile.ts`
-holds the same numbers for `estimated_duration_s`.
+than one 80 GB GPU. Tokens/s is the median SFT step rate; `core/data/catalog.json`
+holds the same numbers for `estimated_duration_s`. The planner uses these batch-128 rates
+for smaller SFT batches too. More optimizer steps per token can make those runs take
+longer than estimated.
 
 | Base | Peak reserved | `min_gpu_memory_gb` | SFT tokens/s | Load to first step |
 | --- | --- | --- | --- | --- |
@@ -201,7 +215,8 @@ load to first step from runs through the stack (grad-server, Postgres, S3, one w
 warm page cache). Qwen3.5+ trains on padded rows with fla-core's Gated DeltaNet kernels; without
 them (transformers' PyTorch fallback) 4B ran at 3,459 tokens/s and 9B at 2,999. Triton compiles
 those kernels at a node's first Qwen3.5 run (measured in the GPU image: 187 s to the first step
-cold, 43 s with the cache, which sits in the model cache volume via `TRITON_CACHE_DIR`).
+cold, 43 s with the cache, which sits in the model cache volume via `TRITON_CACHE_DIR`; an idle
+worker compiles them ahead of time, see [Running the worker](#running-the-worker)).
 
 Qwen3-32B and Gemma 4 31B leave under 7 GB of an 80 GB GPU free, so they are eval and judge
 models only. Qwen3.6-35B-A3B leaves 9 GiB (its 67 GiB of weights are mostly experts, which LoRA
@@ -231,6 +246,13 @@ in-process sampling.
   a separate `/opt/vllm-venv` (`requirements-vllm.lock`) and sets
   `GRAD_VLLM_PYTHON=/opt/vllm-venv/bin/python`, leaving `/opt/venv` (`requirements-gpu.lock`,
   `torch==2.15.0`, `transformers==5.23.0`, `fla-core==0.6.0`) untouched.
+- **Sampling-only trainers** (`mode="sample"`) on NVIDIA GPUs can plan vLLM from
+  checkpoint metadata and read the starting adapter directly from disk. This leaves up to
+  90% of GPU memory for vLLM. A forward pass, scaled prompt scoring or a Hugging Face
+  fallback shuts down the worker before loading PyTorch. Subsequent sampling can use
+  Hugging Face if both copies no longer fit. Strict vLLM sessions keep both copies
+  when possible. Otherwise they release PyTorch before restarting the worker. Checkpoints
+  with saved snapshots or missing architecture or weight metadata load PyTorch on startup.
 - **Memory modes:** `VLLMSampler` selects `coresident` (trainer and vLLM stay resident side by
   side) when the GPU has room for both, and `sleep` (`sleep(level=1)` before training, `wake_up()`
   before sampling) on tighter GPUs or larger models.
@@ -254,11 +276,18 @@ pip install -r requirements-dev.txt
 PYTHONPATH=. python -m coverage run -m unittest discover -s tests && python -m coverage report
 ```
 
-The suite trains every recipe on tiny randomly initialised models built locally (no network);
-it takes about 20 seconds on 4 CPU threads. `tests/test_torch_*.py` and the parity checks
+To test one device, install its torch build and run the following command from this directory.
+Use `mps`, `rocm:0`, `cuda:0`, `xpu:0` or `cpu`. The suite requires the requested device
+and trains each recipe on tiny models built locally. It also exercises interactive optimizer
+steps, sampling and checkpoint reload.
+
+```bash
+PYTHONPATH=.:tests GRAD_TRAINER_DEVICE=mps HF_HUB_OFFLINE=1 python -m unittest -v device_suite
+```
+
+The full suite also includes tests that require the native server and test harness. `tests/test_torch_*.py` and the parity checks
 skip when torch is not installed, so `PYTHONPATH=server/trainer python3 -m unittest discover -s server/trainer/tests`
-still runs the other tests anywhere `jsonschema` is installed. The split-parity test also runs `planner.ts` when
-`server/api/node_modules` is installed.
+still runs the other tests anywhere `jsonschema` is installed. The trainer and Rust planner share split fixtures. With Cargo available, the plan tests also compare optimizer steps and billed tokens against `grad-core`.
 
 All three locks are hash-pinned and resolve from PyPI only; installs use `--require-hashes`, so
 a package with the same name and version on another index can't be substituted. The one

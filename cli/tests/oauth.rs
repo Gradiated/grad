@@ -615,6 +615,9 @@ fn auto_refresh_rotates_tokens_and_handles_invalid_grant_and_logout_revocation()
                         "expires_in": 3600
                     }),
                 ),
+                code @ ("invalid_target" | "invalid_scope") => {
+                    Reply::json(400, json!({"error": code}))
+                }
                 "invalid_grant" => Reply::json(
                     400,
                     json!({
@@ -763,6 +766,19 @@ fn auto_refresh_rotates_tokens_and_handles_invalid_grant_and_logout_revocation()
             .header("authorization"),
         Some("Bearer grad_env_override_key")
     );
+
+    for code in ["invalid_target", "invalid_scope"] {
+        *refresh_mode.lock().unwrap() = code;
+        sb.write_config(&seed_profile("rt_denied", "2020-01-01T00:00:00Z"));
+        let out = sb
+            .grad()
+            .args(["models", "list", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        let result: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(result["error"]["code"], code);
+    }
 
     // 4. `400 invalid_grant` returns EXIT_AUTH (3) with actionable re-login hint.
     *refresh_mode.lock().unwrap() = "invalid_grant";
@@ -1074,7 +1090,7 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
             st.0 = format!("grada_eyJhbGciOiJFUzI1NiJ9.access{}.sig", st.3);
             st.1 = format!("gradr_refresh_token_{}_{}", st.3, "x".repeat(24));
             json!({ "access_token": st.0, "token_type": "Bearer", "expires_in": 600,
-                    "refresh_token": st.1, "scope": "offline_access training" })
+                    "refresh_token": st.1, "scope": "offline_access training inference" })
         };
         let bearer_ok = |r: &Recorded| {
             let st = state_srv.lock().unwrap();
@@ -1089,7 +1105,7 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
                     "token_endpoint": format!("{}/api/auth/oauth2/token", base),
                     "registration_endpoint": format!("{}/api/auth/oauth2/register", base),
                     "device_authorization_endpoint": format!("{}/api/auth/oauth2/device/code", base),
-                    "scopes_supported": ["training", "offline_access", "mcp"],
+                    "scopes_supported": ["training", "offline_access", "mcp", "inference"],
                     "grant_types_supported": ["authorization_code", "refresh_token",
                                               "urn:ietf:params:oauth:grant-type:device_code"]
                 }),
@@ -1101,10 +1117,16 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
                 if form.get("client_id").map(String::as_str) != Some("grad-cli") {
                     return oauth_error("invalid_client");
                 }
-                if form.get("resource").map(String::as_str) != Some(base.as_str()) {
+                let resources: Vec<_> = url::form_urlencoded::parse(&r.body)
+                    .filter(|(k, _)| k == "resource")
+                    .map(|(_, v)| v.into_owned())
+                    .collect();
+                if resources != [base.clone(), format!("{base}/inference")] {
                     return oauth_error("invalid_target");
                 }
-                if form.get("scope").map(String::as_str) != Some("training offline_access") {
+                if form.get("scope").map(String::as_str)
+                    != Some("training offline_access inference")
+                {
                     return oauth_error("invalid_scope");
                 }
                 Reply::json(
@@ -1249,6 +1271,11 @@ fn cloud_login_follows_the_products_rules_refreshes_and_deploys_through_grad_ser
         .starts_with("gradr_"));
     assert_eq!(profile["oauth_client_id"], "grad-cli");
     assert_eq!(profile["oauth_resource"], srv.url.as_str());
+    assert!(profile["oauth_session_id"].is_string());
+    assert_eq!(
+        profile["oauth_inference_session_id"],
+        profile["oauth_session_id"]
+    );
 
     // 2. `grad deploy` with the login: grad-server's /v1/deployments/*, never the Cloud API's.
     let out = sb

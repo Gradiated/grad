@@ -369,7 +369,7 @@ def _prompt(item: Any) -> dict[str, Any]:
             if wire.get("media"):
                 out["media"] = wire["media"]
             return out
-        return {k: wire[k] for k in ("messages", "tools", "thinking") if k in wire}
+        return {k: wire[k] for k in ("messages", "tools", "thinking", "reasoning_effort") if k in wire}
     if isinstance(item, (list, tuple)) and item and isinstance(item[0], Mapping):  # a chat
         return {"messages": list(item)}
     return {"tokens": encode_tensor(item, "int32")}
@@ -1041,6 +1041,7 @@ def _sample_body(
     weights: Any = None,
     stream: bool = False,
     thinking: Any = None,
+    reasoning_effort: Any = None,
 ) -> dict[str, Any]:
     if isinstance(prompts, (str, bytes)):
         raise TypeError("sample takes token arrays or chats, not text: pass [{'role': 'user', 'content': ...}].")
@@ -1055,6 +1056,15 @@ def _sample_body(
         for p in encoded_prompts:
             if isinstance(p, dict) and "messages" in p and "thinking" not in p:
                 p["thinking"] = thinking_mode
+    if reasoning_effort is not None:
+        from .recipes import _reasoning_effort
+
+        effort = str(_reasoning_effort(reasoning_effort))
+        for p in encoded_prompts:
+            if isinstance(p, dict) and "messages" in p and "reasoning_effort" not in p:
+                p["reasoning_effort"] = effort
+            elif isinstance(p, dict) and "continue" in p and "reasoning_effort" not in p["continue"]:
+                p["continue"]["reasoning_effort"] = effort
     body: dict[str, Any] = {
         "prompts": encoded_prompts,
         "num_samples": num_samples,
@@ -1114,6 +1124,8 @@ def _build_turn_prompt(request: Any) -> dict[str, Any]:
             prompt["tools"] = request.tools
         if getattr(request, "thinking", None) is not None:
             prompt["thinking"] = request.thinking
+        if getattr(request, "reasoning_effort", None) is not None:
+            prompt["reasoning_effort"] = request.reasoning_effort
         return prompt
     cont: dict[str, Any] = {"tokens": request.tokens, "messages": request.messages}
     if request.tools:
@@ -1122,6 +1134,8 @@ def _build_turn_prompt(request: Any) -> dict[str, Any]:
         cont["thinking"] = request.thinking
     if getattr(request, "preserve_thinking", None) is not None:
         cont["preserve_thinking"] = bool(request.preserve_thinking)
+    if getattr(request, "reasoning_effort", None) is not None:
+        cont["reasoning_effort"] = request.reasoning_effort
     return {"continue": cont}
 
 
@@ -1215,6 +1229,7 @@ class Snapshot:
         request_key: str | None = None,
         deadline_s: int = SAMPLE_DEADLINE_S,
         thinking: Any = None,
+        reasoning_effort: Any = None,
     ) -> Future[SampleResult]:
         """Sample from the snapshot, like ``trainer.sample`` (prompts may also be
         ``{"continue": {"tokens", "messages", "tools"}}``). ``request_key`` (default: random)
@@ -1234,6 +1249,7 @@ class Snapshot:
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
         )
         body["request_key"] = request_key or uuid.uuid4().hex
         body["deadline_s"] = int(deadline_s)
@@ -1253,6 +1269,7 @@ class Snapshot:
         stop: Sequence[str | int] | None = None,
         seed: int | None = None,
         thinking: Any = None,
+        reasoning_effort: Any = None,
         request_key: str | None = None,
         deadline_s: int = SAMPLE_DEADLINE_S,
         timeout: float | None = None,
@@ -1272,6 +1289,7 @@ class Snapshot:
             top_logprobs=top_logprobs,
             prompt_logprobs=prompt_logprobs,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
             stream=True,
         )
         body["request_key"] = request_key or uuid.uuid4().hex
@@ -1311,6 +1329,7 @@ class Snapshot:
         ttl_s: int = 3600,
         thinking: Any = "auto",
         preserve_thinking: bool = False,
+        reasoning_effort: Any = None,
     ) -> TrainerEndpoint:
         """Mint a scoped server-side OpenAI + Anthropic sampling endpoint bound to this snapshot."""
         return self.trainer.endpoint(
@@ -1318,6 +1337,7 @@ class Snapshot:
             ttl_s=ttl_s,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
         )
 
     def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
@@ -1875,6 +1895,7 @@ class Trainer(APIObject):
         seed: int | None = None,
         weights: Any = None,
         thinking: Any = None,
+        reasoning_effort: Any = None,
     ) -> Future[SampleResult]:
         """Sample from the current weights, in op order. ``prompts`` is one prompt or a list of
         them; a prompt is a token array (list, numpy or torch), a ``Datum`` or a chat (a list of
@@ -1885,7 +1906,9 @@ class Trainer(APIObject):
         ``"current"``, ``"base"``, ``"initial"``, or (on ``mode="sample"`` sessions) a hot-swapped
         ``"checkpoint:<id>"`` / ``"artifact:<id>"`` (or a :class:`Checkpoint` / :class:`Artifact`).
         ``thinking`` (``"auto"`` / ``"on"`` / ``"off"`` or ``True`` / ``False``) sets the default
-        thinking mode for chat prompts that don't specify one.
+        thinking mode for chat prompts that don't specify one. ``reasoning_effort``
+        (``"low"`` / ``"medium"`` / ``"xhigh"``) sets the default reasoning effort for chat prompts
+        that don't specify one (supported by templates such as ``qwen3.8@1``).
         Each result's ``prompt_tokens`` are what to train on (``Datum.from_sample``)."""
         body = _sample_body(
             prompts,
@@ -1900,6 +1923,7 @@ class Trainer(APIObject):
             prompt_logprobs=prompt_logprobs,
             weights=weights,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
         )
         return self._submit("sample", body, self._sample_decoder(body))
 
@@ -1918,6 +1942,7 @@ class Trainer(APIObject):
         seed: int | None = None,
         weights: Any = None,
         thinking: Any = None,
+        reasoning_effort: Any = None,
         timeout: float | None = None,
     ) -> SampleStream:
         """Stream token-by-token deltas from this trainer (returns a :class:`SampleStream`)."""
@@ -1934,6 +1959,7 @@ class Trainer(APIObject):
             prompt_logprobs=prompt_logprobs,
             weights=weights,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
             stream=True,
         )
         fut = self._submit("sample", body, self._sample_decoder(body))
@@ -2046,9 +2072,10 @@ class Trainer(APIObject):
         ttl_s: int = 3600,
         thinking: Any = "auto",
         preserve_thinking: bool = False,
+        reasoning_effort: Any = None,
     ) -> TrainerEndpoint:
         """Mint a scoped server-side OpenAI + Anthropic sampling endpoint for this trainer (or snapshot)."""
-        from .recipes import _thinking
+        from .recipes import _reasoning_effort, _thinking
 
         client = self._need_client()
         snap_obj: Snapshot | None = snapshot if isinstance(snapshot, Snapshot) else None
@@ -2063,6 +2090,8 @@ class Trainer(APIObject):
             "thinking": thinking_mode,
             "preserve_thinking": bool(preserve_thinking),
         }
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = str(_reasoning_effort(reasoning_effort))
         if snap_seq is not None:
             body["snapshot_seq"] = snap_seq
         resp = client.wire.create_trainer_endpoint_token(self.id, body)
@@ -2697,6 +2726,7 @@ class SamplingClient:
         seed: int | None = None,
         weights: Any = None,
         thinking: Any = None,
+        reasoning_effort: Any = None,
     ) -> Future[SampleResult]:
         """Sample completions from the loaded or hot-swapped weights (``"base"``,
         ``"checkpoint:<id>"``, ``"artifact:<id>"``, or a :class:`Checkpoint` / :class:`Artifact`)."""
@@ -2713,6 +2743,7 @@ class SamplingClient:
             seed=seed,
             weights=weights,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
         )
 
     def sample_stream(
@@ -2730,6 +2761,7 @@ class SamplingClient:
         seed: int | None = None,
         weights: Any = None,
         thinking: Any = None,
+        reasoning_effort: Any = None,
         timeout: float | None = None,
     ) -> SampleStream:
         """Stream token-by-token deltas from this sampling session (supports hot-swap ``weights``)."""
@@ -2746,6 +2778,7 @@ class SamplingClient:
             seed=seed,
             weights=weights,
             thinking=thinking,
+            reasoning_effort=reasoning_effort,
             timeout=timeout,
         )
 
@@ -2780,6 +2813,7 @@ class SamplingClient:
         ttl_s: int = 3600,
         thinking: Any = "auto",
         preserve_thinking: bool = False,
+        reasoning_effort: Any = None,
     ) -> TrainerEndpoint:
         """Mint a scoped server-side OpenAI + Anthropic sampling endpoint backed by this sampler."""
         return self.trainer.endpoint(
@@ -2787,6 +2821,7 @@ class SamplingClient:
             ttl_s=ttl_s,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
         )
 
     def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:

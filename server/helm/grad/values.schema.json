@@ -107,6 +107,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "publicUrl": {
+          "type": "string",
+          "description": "Public origin for trainer endpoints behind an ingress or proxy."
+        },
         "replicaCount": {
           "type": "integer",
           "minimum": 1
@@ -193,18 +197,31 @@
               "additionalProperties": false,
               "properties": {
                 "train": {
-                  "type": "integer"
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "trainer": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
                 },
                 "import": {
-                  "type": "integer"
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
                 },
                 "eval": {
-                  "type": "integer"
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
                 }
               }
             },
             "maxQueuedPerWorkspace": {
-              "type": "integer"
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
             }
           }
         },
@@ -293,6 +310,16 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "databaseSecretName": {
+          "type": "string",
+          "maxLength": 253,
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+        },
+        "activeDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
         },
         "backoffLimit": {
           "type": "integer"

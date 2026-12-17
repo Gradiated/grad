@@ -1,4 +1,4 @@
-"""End to end on real code paths: server/api process + TrainerWorker + the torch recipes.
+"""End to end on real code paths: grad-server process + TrainerWorker + the torch recipes.
 
 Imports a JSONL upload through the connectors, trains SFT on a tiny local Qwen3, downloads the
 artifact through the public API, verifies its checksum and loads it with peft.
@@ -11,7 +11,7 @@ import json
 import unittest
 import urllib.parse
 
-from fixtures.live_server import LiveServer, http, http_json
+from fixtures.live_server import LiveServer, http, http_json, wait_for_import
 from fixtures.tiny_models import QWEN_ID, ensure_tiny_models, torch_available
 
 from grad_trainer.bundles import extract_bundle
@@ -25,6 +25,7 @@ class RealRecipeEndToEndTest(unittest.TestCase):
         self.base = self.server.base
         self.worker = TrainerWorker(
             server_url=self.base,
+            api_key=self.server.trainer_key,
             worker_id="real-e2e",
             workdir=self.server.dir / "work",
             heartbeat_interval_s=0.5,
@@ -53,7 +54,7 @@ class RealRecipeEndToEndTest(unittest.TestCase):
             {"source": {"kind": "upload", "upload_id": ticket["upload_id"]}},
         )
         self.assertIsNotNone(self.worker.run_once(), "worker found no import job")
-        return http_json(self.url(f"/v1/imports/{job['id']}"))
+        return wait_for_import(self.url(f"/v1/imports/{job['id']}"))
 
     def test_import_then_sft_produces_a_peft_loadable_artifact(self) -> None:
         try:
@@ -82,6 +83,8 @@ class RealRecipeEndToEndTest(unittest.TestCase):
         self.assertEqual(imported["dropped_count"], 1)
         self.assertEqual(len(imported["drop_reasons"]), 1)
         self.assertIn("invalid JSON", imported["drop_reasons"][0])
+
+        self.assertEqual(imported["dataset_version"], 1)
 
         run = http_json(
             self.url("/v1/runs"),

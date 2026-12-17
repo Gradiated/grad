@@ -1,38 +1,49 @@
 # Self-Hosting Guide
 
-Self-hosted `grad` requires **PostgreSQL 17** and **S3-compatible object storage** (AWS S3, SeaweedFS, MinIO, Cloudflare R2), plus **Valkey / Redis** (`REDIS_URL`) for multi-replica API deployments (ephemeral worker presence, read-through caches, cross-replica pub/sub, maintenance leader locks, and trainer SSE token streaming; single-replica deployments fall back to in-process memory when unset).
+The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and final results. Self-hosted workers share **S3-compatible object storage**. For a single machine, `grad local` manages PostgreSQL and Valkey and stores files on the local filesystem. No Node.js runtime is required.
 
 `grad-server` is a training and evaluation control plane; to serve trained artifacts self-hosted, download the verified bundle with `grad artifacts download` and load it on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
 
-## Local stack (`grad local up`)
+## Local stack
 
-`grad local up` runs PostgreSQL 17, SeaweedFS (S3), Valkey, `grad-server`, a CPU trainer worker, and an eval worker in Docker from any directory:
+Install the Grad release and run it as a regular user on Linux or macOS. The first launch installs a checksum-verified PostgreSQL distribution. The release includes Valkey and the compiled dashboard. Neither database exposes a TCP port. Both use private sockets under your account.
 
 ```bash
-grad local up      # API & Web UI on http://127.0.0.1:18787, one mprocs pane per service
-grad local up -d   # the same core services in the background (CI, scripts, agents)
+grad local                     # auto-select the device, Ctrl-C to stop
+grad local up -d --device cpu  # alternatively, start in the background
+export GRADIATED_PROFILE=local
+grad local status
+grad ui
+grad local logs --tail 100 --follow
+grad local down
 ```
 
-The default stack probes a local accelerator on startup. Override selection
-with `GRAD_TRAINER_DEVICE=cpu`, `mps`, `cuda:0` or `rocm:0`. Auto mode reports
-a failed setup and continues on CPU. An explicit accelerator request reports
-an error if its probe fails. Custom Compose files and custom CPU images
-require explicit accelerator selection.
+The API binds to loopback and prefers port 18787. Use `--port` to pin it. Grad writes the actual URL and credentials to the `local` profile and keeps any existing default profile. Use `--device` or `GRAD_TRAINER_DEVICE` to select the training device. Queued and interactive training use the same Python worker. Tiny models including `test/tiny-qwen3` and `test/tiny-bert` let you try the workflow on CPU.
 
-- Apple Silicon with macOS 14+ and `uv` runs the matching trainer natively
-  using the CPU image's Python source and hashed dependencies. Only use
-  trusted images. `grad local down` also stops the native worker.
-- Linux uses the NVIDIA Container Toolkit or AMD CDI with Docker Compose
-  2.24.4+. The GPU image downloads on first use. Select an attached device
-  by its host index. Each worker sees one allocation.
-- Metal and ROCm workers accept SFT on `test/tiny-qwen3` by default.
-  Other jobs can still use the CPU. On self-hosted servers set
-  `GRAD_PORTABLE_SFT_MODELS` to a comma-separated list of tested model IDs.
-  Upgrade the server before these workers so it enforces the model list.
+Data lives under `$XDG_DATA_HOME/gradiated/local/native` (default `~/.local/share/gradiated/local/native`). Valkey persists an append-only log and syncs it every second. A crash can lose recent stream updates. PostgreSQL retains the completed operations. Set `GRAD_DATABASE_URL` to use a dedicated existing PostgreSQL database or `REDIS_URL` to use an existing Valkey instance. Grad applies migrations to the selected database. Keep the local files together with their database when backing up.
+
+New filesystem transfers use encrypted, signed links. Treat the entire URL as sensitive. Each API process keeps its private signing key in memory. PostgreSQL stores the public verification key and a separate payload encryption key so replicas can read links after restarts. Protect database backups accordingly. Each process rotates its keys daily and checks registration every 30 seconds during use and before signing each fold input list. Concurrent requests share a registration check. After a lookup error, the API can keep signing for up to 60 seconds from the last successful check. Requests share a two-second retry delay within that window. Once it ends, the next request retries immediately. A confirmed missing or changed registration requires a new key. Redeeming a link still requires PostgreSQL. After a restore, request fresh links if earlier ones fail. S3 deployments use S3 presigning instead.
+
+**Upgrading filesystem deployments** — Drain active uploads and downloads before switching all API replicas together. Older replicas cannot read encrypted links. The new server can still verify unexpired signed plaintext links from preview builds with a registered public key. Earlier process-local and integration-key tickets require fresh links. Retry interrupted transfers after upgrading.
+
+**Upgrading from Compose.** Stop the previous stack using the previous CLI. Preserve the volumes and export any data you want to move. The native server starts with separate storage and does not import Docker volumes. When Grad detects old Compose state it saves the previous local profile as `local-compose` (with a numeric suffix if needed). `grad local reset --yes` deletes local native data. It leaves Compose volumes alone.
+
+## Container deployments
+
+Compose remains available for testing the images and exercising presigned S3 transfers against SeaweedFS. Use the deployment files directly. Set `GRAD_AUTH_MODE=api_key`, `GRAD_ADMIN_API_KEY_HASH` (SHA-256 hex of your `GRADIATED_API_KEY`), `GRAD_TRAINER_API_KEY`, `GRAD_SECRETS_KEY` (32 random bytes, base64 encoded), `GRAD_S3_ACCESS_KEY`, `GRAD_S3_SECRET_KEY` and a URL-safe `GRAD_POSTGRES_PASSWORD` in your environment. Keep these values outside version control and reuse them when restarting.
+
+```bash
+docker compose -f server/docker-compose.yml up -d --build --wait
+export GRADIATED_BASE_URL=http://127.0.0.1:18787
+grad doctor
+docker compose -f server/docker-compose.yml down
+```
+
+To include test models and the CPU inference service, set `GRAD_DEV_INFERENCE_API_KEY` to the admin key and add `-f server/docker-compose.dev-models.yml --profile dev-models` before both `up` and `down`.
 
 ### AMD training without Gradiated Cloud
 
-On a Linux host with AMD CDI, use `GRAD_TRAINER_DEVICE=rocm:0 grad local up`.
+On Linux with a compatible AMD GPU, use `grad local --device rocm:0`.
 For a source deployment using Compose directly, the following example selects
 GPU 0 on a host where its render node is `renderD128`. Adjust the node and
 `GRAD_AMD_DEVICE_INDEX` together for other allocations. Keep the existing
@@ -41,54 +52,22 @@ local credentials and storage configuration.
 ```bash
 export GRAD_KFD_GID=$(stat -c %g /dev/kfd)
 export GRAD_RENDER_GID=$(stat -c %g /dev/dri/renderD128)
-docker compose -f server/docker-compose.yml -f cli/assets/dev-models.yml \
+docker compose -f server/docker-compose.yml -f server/docker-compose.dev-models.yml \
   -f server/docker-compose.rocm.yml --profile gpu up -d --build
 ```
 
 With the AMD Kubernetes device plugin, set `workers.train.gpuResource=amd.com/gpu`,
-`workers.train.image.tag=<your-version>-rocm` and `workers.train.kinds=[train]`.
+`workers.train.image.tag=<your-version>-rocm` and keep the default worker kinds
+`[train, trainer]` to enable both batch and interactive jobs.
 If the runtime preserves host device ownership, set
 `workers.train.supplementalGroups` to the numeric group IDs for `/dev/kfd`
 and the allocated render nodes. Run `stat -c %g /dev/kfd /dev/dri/renderD* | sort -u`
 on the worker nodes and use the distinct device GIDs, for example `[44, 108]`.
 Use nodes with consistent device groups in each pool.
-Set `api.env.GRAD_PORTABLE_SFT_MODELS` to an approved catalog model ID before
-submitting work. Keep a general worker for other recipes or interactive sessions.
-Use a fixed replica count with `keda.enabled=false` for ROCm. The chart's KEDA
-trigger counts all open training jobs, including those a portable worker cannot claim.
 A GPU worker exits if its optimizer probe fails so it never claims jobs it cannot
 run. Use a separate CPU worker for imports and dataset jobs that must remain
 available during GPU outages.
 The server matches workers locally. Neither path requires a cloud autoscaler.
-
-### Local process controls
-
-In a terminal with [mprocs](https://github.com/pvolok/mprocs) installed (`brew install mprocs` or `cargo install mprocs`), each service gets a pane (if mprocs is missing in a terminal, `grad local up` offers to install it with Homebrew). The core services start; the optional ones are stopped panes you start when you need them:
-
-| Pane                 | Starts                                                                 |
-| -------------------- | ---------------------------------------------------------------------- |
-| `grad-dev-inference` | A CPU OpenAI-compatible endpoint for evals on the test models          |
-| `grad-trainer-gpu`   | Linux GPU trainer (automatic when detected)                            |
-| `grafana`            | Prometheus (18789) and Grafana with the grad dashboards (18788)        |
-
-If automatic GPU startup fails, the GPU pane controls a surviving container without recreating it. If none survives, the pane is hidden until you retry with `grad local up`.
-
-Stopping a pane stops its containers. With Metal, core panes only follow logs so the services stay available while the native trainer drains. Quitting mprocs stops the stack. The native worker gets 30 seconds to hand back its job and exits after 35 seconds if still stuck. With `-d`, `--json`, no terminal or no mprocs, the core services and detected trainer start in the background.
-
-On first boot, `grad local up` generates random admin, trainer, workspace-secrets, and S3 keys, saves them to the `local` CLI profile (`0600`), sets `local` as the default profile if none exists yet, runs migrations, and waits for `/health/ready`:
-
-```bash
-export GRADIATED_PROFILE=local   # only needed if you already have another default profile
-grad doctor
-grad models list
-```
-
-Manage the stack with `grad local status`, `grad local logs [SERVICE] [--follow]`, `grad local down [--volumes]`, and `grad local reset` (wipes volumes and keys).
-
-- **Test models:** every local stack registers `test/tiny-qwen3`, `test/tiny-qwen3-teacher`, `test/tiny-bert`, and `test/tiny-judge` (random tiny weights; artifacts are marked test-only), so training, evals, and artifact downloads run end to end in seconds without a GPU. Evals call the `grad-dev-inference` pane; export `GRAD_INFERENCE_BASE_URL` before `grad local up` to use your own endpoint instead.
-- **Port collisions:** all host ports bind to `127.0.0.1` only. Busy default ports automatically shift to a free port in `18790–18809` and update your `local` profile (`grad local status` prints the active URLs).
-- **Local observability sources:** to sync from a local provider (such as Langfuse on port 3000), create its integration with `--host http://host.docker.internal:3000` and start with `GRAD_SOURCES_EGRESS_ALLOW=172.16.0.0/12 grad local up`.
-- **Custom compose & resource caps:** pass `--file` (or `GRAD_COMPOSE_FILE`) to layer overrides; tune container memory with `GRAD_SERVER_MEMORY`, `GRAD_TRAINER_MEMORY`, `GRAD_TRAINER_GPU_MEMORY`, `GRAD_TRAINER_SHM_SIZE` (default `2g` for vLLM LoRA hot-sync), `GRAD_DEV_INFERENCE_MEMORY`, `GRAD_POSTGRES_MEMORY`, `GRAD_S3_MEMORY`, `GRAD_VALKEY_MEMORY`, and `GRAD_EVAL_WORKER_MEMORY`.
 
 ### Images
 
@@ -100,7 +79,11 @@ Public multi-arch container images are published on Docker Hub (no login require
 | [`docker.io/gradiated/grad-trainer`](https://hub.docker.com/r/gradiated/grad-trainer) (CPU) | `linux/amd64`, `linux/arm64` | `X.Y.Z`, `latest` |
 | [`docker.io/gradiated/grad-trainer`](https://hub.docker.com/r/gradiated/grad-trainer) (CUDA) | `linux/amd64` | `X.Y.Z-gpu`, `latest-gpu` |
 
-Use `--image-tag TAG` with `grad local up` to select a specific tag, or mirror images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
+Mirror container images via `GRAD_SERVER_IMAGE` / `GRAD_TRAINER_IMAGE` / `GRAD_TRAINER_GPU_IMAGE` (Helm: `api.image.repository` and `workerDefaults.image.repository`). Every release image includes an SBOM and provenance attestation.
+
+For dataset imports, keep at least one Python worker polling with `import` enabled. The v0.4.2 and v0.5.0 workers also request `dataset` jobs and advertise `dataset_provider_snapshots`. Upgrade older or custom workers to support both before rolling out the API. Without a compatible worker, Parquet versions stay pending. Monitor `grad_dataset_unfolded_age_seconds` and check that `ready_version` catches up to the imported version. The API does not merge a Parquet backlog on timeout because that can exhaust its memory.
+
+When upgrading to eval workers that send `retry_after_seconds`, upgrade **all API replicas first**. Older replicas can ignore a rate limit delay on completion or claim the job early. Keep the existing eval worker image pinned until the API rollout finishes, then roll the workers. Reverse this order for a rollback.
 
 By default, the Helm chart uses `api.image.tag` for the API, migrations and every
 eval container. To change only the API and migration image tag within the same
@@ -178,8 +161,13 @@ the compatibility, template and drain checks on rollback.
 | `GRAD_ORCHESTRATOR_KEYS_JSON` | none | `lease` mode orchestrator keys allowed to mint lease tokens on `INTERNAL_PORT`. |
 | `INTERNAL_PORT` | off | Internal-only port for `lease` token minting and/or Cloud internal routes (never exposed publicly). |
 | `DATABASE_URL` | required | PostgreSQL 17 connection string (direct or session-mode; avoid transaction-pooling PgBouncer). |
+| `PGSSLMODE` | `disable` | Default Postgres TLS mode when the URL omits `sslmode`. A configured CA always enforces verification. |
 | `PGSSLROOTCERT` | none | PEM CA bundle path enforcing `verify-full` TLS on all Postgres connections ([Postgres TLS](#postgres-tls)). |
-| `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`node dist/main.js migrate`). |
+| `REDIS_URL` | none | Shared Valkey or Redis for trainer stream replay, worker presence and notifications. Set the same URL on all replicas (Helm `redis.url` or `redis.existingSecret`). Without a URL, a standalone self-hosted server keeps this state in process memory. |
+| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require a configured URL. Helm enables this for multiple API replicas. With a URL configured, startup always checks connectivity. When required, Grad starts retries for up to 75 seconds. A hard 77-second deadline covers connection, subscription and PING, including any attempt still in flight. |
+| `REDIS_CA_FILE` | none | PEM CA bundle for TLS connections using `rediss://`. |
+| `GRAD_PUBLIC_URL` | request origin | Set this to the externally reachable API origin for trainer sessions behind an ingress or TLS proxy. The Helm setting is `api.publicUrl`. |
+| `MIGRATE_ON_BOOT` | `true` | Set `false` when running migrations via a separate Job (`grad-server migrate`). In either mode, check [migration permissions](#migration-permissions) before installing or upgrading. |
 | `S3_BUCKET` | required | Object storage bucket for datasets, checkpoints, and artifacts (uses AWS default credential chain). |
 | `S3_REGION`, `S3_ENDPOINT` | AWS default, AWS S3 | Region and custom endpoint for SeaweedFS, MinIO, R2, etc. (enables path-style addressing). |
 | `S3_PUBLIC_ENDPOINT` | `S3_ENDPOINT` | Client-reachable S3 endpoint used when signing browser/SDK upload and download URLs. |
@@ -190,7 +178,7 @@ the compatibility, template and drain checks on rollback.
 | `GRAD_EXTRA_MODELS_JSON` | none | JSON array adding or overriding catalog models and prices. |
 | `GRAD_JUDGE_MODELS_JSON` | none | JSON array of additional judge models with prices (required for external judge models). |
 | `DEFAULT_WORKSPACE_ID` | `local` | Default workspace ID for the bootstrap admin key and `AUTH_MODE=none` (Helm sets `default`). |
-| `GRAD_SECRETS_KEY` / `GRAD_SECRETS_KEYS_OLD` | none | Base64 32-byte key(s) encrypting integration credentials at rest (keep old keys in `_OLD` during rotation). Without it (or `GRAD_SECRETS_KMS_KEY_ID`), the integration endpoints answer `501`. See [INTEGRATIONS.md](INTEGRATIONS.md). |
+| `GRAD_SECRETS_KEY` / `GRAD_SECRETS_KEYS_OLD` | none | Base64 32-byte key(s) encrypting integration credentials at rest (keep old keys in `_OLD` during rotation). Missing or invalid key settings make operations that store or read credentials return `503 secrets_unavailable`. Other API operations remain available. See [INTEGRATIONS.md](INTEGRATIONS.md). |
 | `MAX_ATTEMPTS` | `10` | Max failed/lost attempts before a job fails permanently. |
 | `MAX_PREEMPTIONS` | `20` | Max consecutive preemptions without progress (checkpoint/outputs) before failing. |
 | `GRAD_MAX_RUNNING_PER_WORKSPACE_TRAIN`, `GRAD_MAX_RUNNING_PER_WORKSPACE_IMPORT`, `GRAD_MAX_RUNNING_PER_WORKSPACE_EVAL`, `GRAD_MAX_RUNNING_PER_WORKSPACE_TRAINER` | `8` each | Max concurrent running jobs per workspace for each kind (parked trainers do not count). |
@@ -198,14 +186,10 @@ the compatibility, template and drain checks on rollback.
 | `GRAD_WORKER_AUTOSCALING` | `false` | Set `true` when GPU workers scale from zero (KEDA) so waiting runs report autoscaling status. |
 | `SOURCE_SYNC_INTERVAL_SECONDS` | `60` | Minimum interval between syncs of the same trace source. |
 | `SOURCE_RECONCILIATION_SECONDS` | `3600` | How far back scheduled reconciliation rereads timestamp-based sources. Set `0` to disable these rereads. Providers with change cursors use their own checkpoints. |
-| `MAINTENANCE_INTERVAL_MS` | `15000` | Interval for background lease expiry, retention sweeps, and metric gauge refreshes. |
+| `MAINTENANCE_INTERVAL_MS` | `15000` | Interval between background checks for expired leases, checkpoints, and unreferenced objects. |
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Grace window on SIGTERM where `/health/ready` returns 503 while in-flight requests finish (Helm: `5`). |
 | `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
-| `SSE_POLL_MS` | `2000` | Safety poll interval backing Postgres `LISTEN/NOTIFY` run event streams. |
-| `REDIS_URL` | none (in-memory) | Valkey/Redis 6.2+ URL (`redis://` or `rediss://`) for multi-replica API deployments (worker presence, caches, pub/sub, leader locks, and trainer SSE token streaming). |
-| `REDIS_REQUIRED_AT_STARTUP` | `false` | Require `REDIS_URL` and a successful PING before starting the API and maintenance. Any boot migrations run before this check. The API retries for 75 seconds with up to one second between attempts. The final PING can take up to two more seconds. Budget for bootstrap plus this 77-second window. With the check enabled, Helm allows about 200 seconds instead of 120. For slower migrations set `api.startupFailureThreshold` (one probe every two seconds). The server image gives all containers a 200-second health check start period. Override it with `docker run --health-start-period` or Compose `healthcheck.start_period` if needed. Startup fails if the cache remains unavailable. Later outages leave the existing readiness and retry behavior unchanged. |
-| `REDIS_CA_FILE` | none | Optional PEM CA bundle for `rediss://` connections. |
 | `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `/metrics` and KEDA queue depth at `/metrics/queue`. |
 | `METRICS_PORT` | the API port | Optional separate listener port for `/metrics` and `/metrics/queue`. |
 | `METRICS_TOKEN` | none | Require `Authorization: Bearer <token>` on metrics endpoints. |
@@ -214,7 +198,7 @@ the compatibility, template and drain checks on rollback.
 | `UI_ENABLED` | `true` (`false` with `AUTH_MODE=cloud`) | Serve the built-in Web UI at `/`. |
 | `GRAD_CONSOLE_URL` | none | Optional base URL used to populate `console_url` links on API responses (runs, trainers, evals, datasets, artifacts, checkpoints, `GET /v1/whoami`). `grad ui` and `grad <resource> view` open those links only on Gradiated Cloud; on a self-hosted server they open grad's own Web UI. |
 | `GRAD_CORS_ORIGINS` | none (CORS off) | Comma-separated allowed browser origins for `/v1` (bearer tokens only). |
-| `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID/ARN/alias for envelope-encrypting integration credentials ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
+| `GRAD_SECRETS_KMS_KEY_ID` | none | AWS KMS key ID, ARN or alias for envelope encryption. Use the server image or build `grad-server` with `--features kms` ([CLOUD_MODE.md](CLOUD_MODE.md#secrets-on-kms)). |
 | `UI_DIR` | the image's `/app/ui` | Override path to built Web UI static assets. |
 
 ### Queue fairness
@@ -243,9 +227,15 @@ Authorization: Bearer <orchestrator key>
 DELETE /internal/v1/worker-tokens/lease-8c1f
 ```
 
+For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
+
+To retire an idle training worker, send `POST /internal/v1/worker-tokens/{lease_id}/retire` with `{"host_id":"gpu-host-17"}`. Only release the host after `{"retired":true}`. A busy, mismatched or unknown lease returns `false`. Only host and lease pairs issued exclusively for `train` or `trainer` are eligible, including prior grants. Complete the API rollout on every replica before enabling retirement. A successful retirement prevents new claims, revokes all grants for that host and lease and can be retried after a lost response. Use a new lease ID for each replacement. Retirement permanently closes the host and lease pair. Ordinary token revocation still allows rotation. A job stays busy until it finishes or the scheduler clears its ownership, even if a heartbeat is late.
+
 Start leased trainers with `GRAD_WORKER_ID=<host_id>`. Drain a leased worker with SIGTERM before revoking its token so active jobs hand back as preemptions rather than failed attempts.
 
 ### Postgres TLS
+
+For compatibility with existing deployments, a URL with no TLS options uses an unencrypted connection by default. For remote databases, set `sslmode=verify-full` in the URL or `PGSSLMODE=verify-full` in the environment. The URL takes precedence over `PGSSLMODE`. With `sslmode=prefer`, Grad accepts a server that does not offer TLS but rejects an invalid certificate when TLS is offered.
 
 Set `PGSSLROOTCERT` to a PEM CA bundle to enforce `sslmode=verify-full` (certificate chain + hostname check) across `DATABASE_URL`, `migrate`, and Cloud auth DB connections. For Amazon RDS/Aurora, mount the [AWS RDS global CA bundle](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) via Helm's `database.caBundle`:
 
@@ -277,7 +267,7 @@ Serving stacks only need read-only access to the `artifacts/` prefix. For artifa
 Evals, `dataset.score()`, router labeling, distillation teacher generation, and checkpoint evals run on dedicated eval workers (a second entrypoint of `grad-server`, so API deploys never interrupt evals):
 
 ```bash
-node dist/main.js worker --kinds eval
+grad-server worker --kinds eval
 ```
 
 | Variable | Default | Notes |
@@ -288,15 +278,96 @@ node dist/main.js worker --kinds eval
 | `GRAD_INFERENCE_BASE_URL`, `GRAD_INFERENCE_API_KEY` | none | OpenAI-compatible endpoint for models under eval (receives `X-Grad-Workspace` header). |
 | `GRAD_JUDGE_BASE_URL`, `GRAD_JUDGE_API_KEY` | inference endpoint | OpenAI-compatible endpoint for `Judge` rubric items. |
 | `EVAL_CONCURRENCY` | `8` | Max concurrent model/judge calls per worker. |
-| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Max seconds a call waits in place on `503 capacity_unavailable` or `429` before failing the eval. |
+| `GRAD_EVAL_CAPACITY_WAIT_SECONDS` | `720` | Window for starting retries on a cold pool or rate limit. Requests started within the window keep their normal 90-second timeout (120 seconds through the cloud gateway). At zero, a cold pool fails immediately and HTTP 429 still gets ordinary retries for delays up to 120 seconds each. Longer rate limits requeue the eval for up to one day and count toward `MAX_ATTEMPTS`. Shutdown preserves the delay and uses the preemption budget. |
 | `GRAD_WORKER_ID` | hostname | Worker identifier shown in leases and logs. |
 | `GRAD_LEASE_SECONDS` / `GRAD_POLL_INTERVAL_S` | `180` / `1` | Lease duration and idle poll interval. |
+
+## Migration permissions
+
+Before installing or upgrading, use the login that runs `grad-server migrate`
+or the API login for migrations at startup. Check database-level access to
+create temporary tables:
+
+```sql
+SELECT has_database_privilege(current_user, current_database(), 'TEMP');
+```
+
+Fresh installs need this privilege for migration 0026. Skip the history
+query on an empty database. On an upgrade, use the existing owner's or
+API's connection to the intended Grad schema to check migration history.
+First run `SELECT to_regclass('grad_schema_migrations');`. If it returns
+`NULL` on an existing installation, stop and verify the database, schema
+and access before proceeding. Once the history table is visible and
+readable, run:
+
+```sql
+SELECT EXISTS (SELECT 1 FROM grad_schema_migrations WHERE version = '0026');
+```
+
+If 0026 is already recorded, it will not run again. For a fresh install or
+a pending 0026, if the privilege check returned false, have the database
+owner grant `TEMP` to the migration login on the Grad database before
+proceeding. No change to `PUBLIC` is needed.
 
 ## Production Kubernetes (Helm)
 
 The Helm chart (`server/helm/grad`) deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
 
+Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave 1, after the API replicas are healthy. For other deployment tools, upgrade all APIs before workers that use new request fields.
+
 ### 1. Create the Secret
+
+By default the migration Job reads the API's `database-url`. To separate
+schema changes from runtime access, set `migrations.databaseSecretName` to
+an existing Secret in the release namespace. Provision its `database-url`
+before the install or upgrade hook runs. This setting requires
+`migrations.enabled=true` and changes only the Job's Secret reference.
+The chart does not create roles or grant privileges.
+
+For a shared login, check [migration permissions](#migration-permissions)
+using the API connection. For a separate migration login, complete these
+steps before the first install and before each upgrade:
+
+1. Point both URLs at the same database with the configured CA. Ensure
+   the intended Grad schema exists. Give both roles schema `USAGE` and
+   the migration role `CREATE` on that schema.
+2. Set the same explicit `search_path` for both roles with the Grad schema
+   first. The default `"$user", public` can resolve differently by login.
+   Check `current_schema()` under both connections. On an existing install,
+   verify that `to_regclass('grad_schema_migrations')::oid` returns the same
+   non-null OID for both. Grad uses unqualified table names. Check
+   [migration permissions](#migration-permissions) using the new login for
+   `TEMP` and the existing owner or API login for upgrade history.
+3. Before switching an existing installation, arrange ownership
+   of existing Grad objects, including the migration history table. Transfer
+   those objects to the migration role or ensure it inherits the owning role's
+   rights. Table grants alone cannot authorize ownership changes or DDL such
+   as altering a table or creating an index.
+4. Configure the object creator's default privileges in the Grad schema
+   **before the install or upgrade hook runs**. Helm and Argo CD can start
+   the API immediately after the hook succeeds. There is no pause for
+   manual grants. The API needs `SELECT` on `grad_schema_migrations` at
+   startup, runtime access to application tables (`SELECT`, `INSERT`,
+   `UPDATE`, `DELETE` as needed) and `USAGE` on the sequences it uses.
+   Verify existing objects separately, since defaults affect only new ones.
+   For example, the API needs `SELECT` on `grad_local_transfer_signers` for
+   lookup and `DELETE` and `INSERT` to retire expired signers and register
+   new ones. Rehearse startup, uploads and transfers before retiring prior
+   access. Startup alone does not exercise those permissions.
+
+With Argo CD, ensure the migration Secret and its `database-url` key exist
+before PreSync. An ExternalSecret first applied in the following Sync
+phase arrives too late. A missing Secret or key can leave the hook Pod in
+`CreateContainerConfigError`. The Job has no deadline by default.
+
+With `migrations.enabled=true`, set `migrations.activeDeadlineSeconds` to a
+value from 1 to 2147483647 seconds to bound the Job, including startup, database
+locks and retries. This works with either database Secret. Rehearse the
+longest upgrade on a disposable database before choosing a limit. Leave
+time for Pod termination and failure reporting before the Helm or Argo CD
+timeout. An expired deadline can interrupt a running migration. On
+`DeadlineExceeded`, check the Secret mapping, database state and migration
+history before retrying. A deadline does not roll back applied changes.
 
 For GitOps (Argo CD / `helm template`), create the Secret outside Helm and pass `secrets.create=false --set secrets.existingSecret=grad`:
 
@@ -310,11 +381,11 @@ kubectl -n grad create secret generic grad \
 
 | Secret key | Used by | Purpose |
 | --- | --- | --- |
-| `database-url` | API, migrations | PostgreSQL 17 connection string (required) |
+| `database-url` | API and migrations unless `migrations.databaseSecretName` overrides the Job | PostgreSQL 17 connection string (required) |
 | `admin-api-key-hash` | API | SHA-256 hex of bootstrap admin key (`AUTH_MODE=api_key`) |
 | `secrets-key` | API | Base64 32-byte `GRAD_SECRETS_KEY` |
+| `redis-url` | API | Shared Valkey/Redis URL, required for multiple replicas unless supplied through `redis.url` or `redis.existingSecret` |
 | `inference-api-key`, `judge-api-key` | Eval workers | API keys for `evals.inferenceBaseUrl` / `evals.judgeBaseUrl` |
-| `redis-url` | API | Valkey/Redis URL (required for multi-replica API deployments; ephemeral state, caches, pub/sub, leader locks, and trainer SSE) |
 | `metrics-token` | API, Prometheus, KEDA | Bearer token when `metrics.requireToken=true` |
 | `trainer-api-key`, `trainer-keys-json` | API, workers | Static worker auth only (`workers.auth=static`) |
 | `orchestrator-keys-json` | API | Lease worker auth only (`workers.auth` includes `lease`) |
@@ -334,11 +405,12 @@ helm upgrade --install grad server/helm/grad --namespace grad \
 
 ### Key production Helm options
 
+- **API scaling** defaults to one replica. Before increasing `api.replicaCount` or allowing the HPA to scale above one, configure shared Valkey/Redis for stream replay, worker presence and notifications. Set `redis.url`, point `redis.existingSecret` at a Secret containing `redis-url`, or supply the URL in the main Secret (`secrets.redisUrl` when Helm creates it).
 - **Postgres sizing:** each API replica opens up to 11 connections (10 pooled + 1 LISTEN); size `max_connections` for `11 × maxReplicas` plus upgrade headroom. Enable API HPA with `api.autoscaling.enabled=true`.
 - **GPU pool & concurrency:** each `workers.train` pod claims 1 GPU (`nvidia.com/gpu: 1`) and trains one run at a time; raise `workers.train.replicaCount` (or enable KEDA) to match your GPUs, and raise `api.queue.maxRunningPerWorkspace.train` (default `8`) if you run more than 8 GPUs.
 - **Model cache & air-gapped mirrors:** mount a node-local `models.cache` (`hostPath`, writable by UID `10001`) so GPU pods don't re-download multi-GB base weights on every restart or KEDA scale-up. For air-gapped environments, set `models.mirror` (`s3://...` or path) and `GRAD_OFFLINE: "1"` in each worker pool's `env`.
 - **Spot GPUs & priority:** `workers.train` defaults to a low-priority non-preempting `PriorityClass` (`-10`) and updates one GPU pod at a time (`maxSurge: 0`). On spot nodes with a 2-minute termination notice, set `workers.train.env.GRAD_RECLAIM_GRACE_SECONDS: "25"` (or `GRAD_TERMINATION_NOTICE=aws` on plain EC2).
-- **NetworkPolicies & Ingress:** set `networkPolicy.enabled=true` to lock down API ingress and block worker egress to private/metadata IPs (allow private S3, inference, Redis, or private MLflow/Langfuse hosts via `networkPolicy.*Egress` and `GRAD_SOURCES_EGRESS_ALLOW`). Enable `ingress.enabled=true` to expose API + Web UI (SSE responses automatically send `X-Accel-Buffering: no` and 15 s pings).
+- **NetworkPolicies & Ingress:** set `networkPolicy.enabled=true` to lock down API ingress and block worker egress to private/metadata IPs (allow private S3, inference, or MLflow/Langfuse hosts via `networkPolicy.*Egress` and `GRAD_SOURCES_EGRESS_ALLOW`). Enable `ingress.enabled=true` to expose API + Web UI (SSE responses automatically send `X-Accel-Buffering: no` and 15 s pings).
 - **KEDA scale-to-zero:** set `keda.enabled=true` and `keda.workers.train.minReplicaCount=0` (see [KEDA](#keda)).
 
 ## Monitoring
@@ -356,13 +428,13 @@ metrics:
   grafanaDashboards: { enabled: true }
 ```
 
-Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance (or start the `grafana` pane of `grad local up` locally). Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
+With `REDIS_URL` configured, `/metrics` reports `grad_valkey_up` as 1 on a successful ping and 0 on failure or timeout. After startup, loss of Valkey can interrupt trainer streams while `/health/ready` continues to serve PostgreSQL-backed traffic.
 
-### Fresh Valkey / Redis connections
+Every 30 seconds each API replica also opens a fresh connection and checks for PONG within three seconds. Confirm that `grad_redis_probe_last_success_timestamp_seconds` advances and `grad_redis_probe_failures_total` stays flat after networking changes. The existing connection can keep working when new connections fail.
 
-With `REDIS_URL` and metrics enabled, each API replica opens a separate connection at startup and every 30 seconds using the configured credentials and TLS settings. The probe inherits the shared client's 2-second connection timeout and 2-second command timeout. It allows at most 3 seconds overall to connect and receive a `PONG`, then disconnects. The probe never accesses keys. It runs independently of scrapes, worker processes, readiness and `REDIS_REQUIRED_AT_STARTUP`.
+In Cloud mode, `grad_price_list_age_seconds` measures time since the last successful price refresh. Until the first confirmation, age is `+Inf` and `grad_price_list_confirmed` is zero. Monitor `grad_usage_export_lag_seconds` and `grad_usage_export_pending_rows` for delayed exports, `grad_usage_export_failures_total` for failed attempts and `grad_usage_parked_rows` for permanent rejections. If the billing ledger cannot be sampled within half a second, Grad omits its backlog gauges and still publishes queue metrics.
 
-Check `grad_redis_probe_last_success_timestamp_seconds` **per scrape target**. After a network change, allow for clock skew and require a timestamp more than 3 seconds after the change on every expected replica and check `grad_redis_probe_failures_total` for increases. A missing target or a zero timestamp gives no evidence of success. Failures leave the timestamp unchanged. Both values start at zero on process restart and stay zero in memory mode. A successful probe confirms a fresh connection to the configured endpoint only, without testing worker isolation or permissions on keys.
+Import [`deploy/grafana/grad.json`](../deploy/grafana/grad.json) into any Grafana instance. Aggregate Postgres-backed gauges across replicas with `max`, not `sum`.
 
 ### KEDA
 
@@ -397,6 +469,9 @@ Jobs have queued for 15 minutes without a lease of that kind. Source syncs use i
 #### GradJobFailureRateHigh
 More than 25% of jobs failed over 30 min (≥ 3 failures). Break down `grad_job_failures_total` by `error_code`: `attempts_exhausted` (check worker logs by `job_id`, often OOM), `preemptions_exhausted` (tune `GRAD_RECLAIM_GRACE_SECONDS` or checkpoint cadence), `invalid_artifact`, `source_unavailable`, or `job_error`.
 
+#### GradUsageBacklogIncomplete
+A Cloud replica reported incomplete billing samples more than 10% of the time over ten minutes. Grad reads up to 10,001 pending rows in export order and up to 10,001 parked rows. A count of 10,001 is a lower bound. If pending rows exceed 10,000, lag measures the oldest event in the sample and may understate the age of a requeued event outside it. Check the export cursor and billing ingest. If gauges are missing, check PostgreSQL pool saturation and locks on `grad_usage_export`. Both truncated and failed samples report `grad_usage_backlog_sample_complete 0`. Queue metrics continue independently.
+
 #### GradUsagePushLagging
 Cloud mode: usage export lagged > 30 min. Rows stay safely in Postgres. Check `grad_usage_export_failures_total`, API logs for `"usage export"`, and `pg_stat_activity` for long-running open transactions holding back the export cursor.
 
@@ -420,14 +495,14 @@ Object storage requests are failing repeatedly. Check bucket health, IRSA/Pod Id
 A dataset version has been pending for more than 15 minutes. New versions become readable only after a fold job (job kind `dataset`, run by the CPU workers of the import pool) merges them; until then reads, runs and evals use the dataset's last ready version ([DATASET_STORAGE.md](DATASET_STORAGE.md#folds)). Check that the import pool has workers (`grad_workers_online{kind="dataset"}`) and look for failed `dataset` jobs in the worker logs. A dataset over 4M records folds at most every `GRAD_DATASET_FOLD_INTERVAL_SECONDS` (120).
 
 #### GradMaintenanceStalled
-No API replica finished a maintenance tick for 5 min (affecting lease expiry, retention, and KEDA gauges). Usually caused by Postgres issues ([GradDatabaseErrors](#graddatabaseerrors)); otherwise roll API pods one at a time.
+No API replica has completed both job and trainer maintenance successfully for five minutes. Check `grad_maintenance_step_errors_total` by step and inspect the API logs. Job maintenance can still expire leases when trainer maintenance fails.
 
 #### GradSourcePaused
 A trace source paused after 10 consecutive sync failures. Run `grad sources list` to view the error, rotate its integration's credentials with `grad integrations update NAME` (which resumes every source using it), or trigger `grad sources sync ID`.
 
 ## Backup and restore
 
-Back up **PostgreSQL** and your **S3 bucket** together, plus `GRAD_SECRETS_KEY` (or your KMS key) and `ADMIN_API_KEY_HASH`. Valkey / Redis holds only ephemeral state and does not need backing up.
+Back up **PostgreSQL** and your **S3 bucket** together, plus `GRAD_SECRETS_KEY` (or your KMS key) and `ADMIN_API_KEY_HASH`.
 
 **Always snapshot Postgres first, then sync the bucket.** Because `grad` writes content-addressed objects before committing DB rows and deletes rows before objects, a bucket backup taken after a DB snapshot is guaranteed to contain every referenced object (enable 7-day S3 versioning to cover concurrent checkpoint expirations).
 

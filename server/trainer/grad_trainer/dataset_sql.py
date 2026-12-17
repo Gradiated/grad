@@ -10,7 +10,7 @@ is scanned with filters pushed into it and joined with the delta:
 - delta content rows are read as the delta has them (readers never look up base rows; a major
   fold's state, ``state_bucket_branches``, merges both exactly).
 
-The merge rule (``server/api/src/segments/merge.ts``): per-field last write wins in ingestion
+The merge rule (``server/store/src/segments.rs``): per-field last write wins in ingestion
 order: the latest ``record`` row's content, per-name latest scores, the latest non-null
 ``expected_output``. Ids with only updates are pending and never returned; a record with a score
 filter is returned once its merged scores pass.

@@ -40,7 +40,7 @@ def formula(version: str, directory: pathlib.Path) -> str:
         '  desc "CLI for grad: train, evaluate and ship small task-specific models"',
         f'  homepage "{REPO}"',
         f'  version "{version}"',
-        '  license "MIT"',
+        '  license all_of: ["MIT", "BSD-3-Clause"]',
     ]
     for os_block in ("on_macos", "on_linux"):
         lines += ["", f"  {os_block} do"]
@@ -57,11 +57,13 @@ def formula(version: str, directory: pathlib.Path) -> str:
     lines += [
         "",
         "  def install",
-        '    bin.install "grad"',
+        '    bin.install "grad", "grad-server", "grad-valkey-server"',
+        '    prefix.install "VALKEY-LICENSES.txt"',
         '    generate_completions_from_executable(bin/"grad", "completion")',
         "  end",
         "",
         "  test do",
+        '    assert_match "Valkey server", shell_output("#{bin}/grad-valkey-server --version")',
         '    assert_match version.to_s, shell_output("#{bin}/grad --version")',
         "  end",
         "end",

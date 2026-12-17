@@ -1751,11 +1751,12 @@ fn plan_readout_matches_the_other_sdks() {
     labeled.estimated_duration_s = 843;
     labeled.min_gpu_memory_gb = Some(36.0);
     let text = labeled.to_string();
+    assert!(!text.contains("Device      "), "{text}");
     for want in [
         "Params      context_text=<4 chars>, max_quality_drop=0.02, models=[\"a\",\"b\"]",
         "Labeling    1,200 model · 3 judge calls, ~$0.0040",
         "Teacher     big: ~25.0M tokens, ~$1,234.50",
-        "Duration    ~14 min on one GPU · needs 36 GB of GPU memory",
+        "Duration    ~14 min",
     ] {
         assert!(text.contains(want), "readout lacks {:?}:\n{}", want, text);
     }
@@ -1869,7 +1870,7 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
                 "total_cost_usd": 0.0,
                 "summary": [],
                 "progress": {"generated": 0, "total_outputs": 300, "pending_local_scores": 0},
-                "env": {"name": "calc_env:env", "max_turns": 4, "fingerprint": "sha256:abc"},
+                "env": {"name": "calc_env:env", "max_turns": 4, "reasoning_effort": "low", "fingerprint": "sha256:abc"},
                 "baseline_eval": {"id": "ev_base", "model": "base@0"},
                 "created_at": "2026-11-29T00:00:00Z"
             }),
@@ -1911,6 +1912,7 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         env: Some(EvalEnvConfig {
             name: "calc_env:env".into(),
             max_turns: 4,
+            reasoning_effort: Some(ReasoningEffort::Low),
             fingerprint: Some("sha256:abc".into()),
         }),
         baseline_eval: Some(EvalBaselineRef {
@@ -1930,6 +1932,10 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         .unwrap();
     assert_eq!(ev.status, EvalStatus::AwaitingOutputs);
     assert_eq!(ev.mode, EvalMode::Env);
+    assert_eq!(
+        srv.last("POST", "/v1/evals").unwrap().json()["env"]["reasoning_effort"],
+        "low"
+    );
 
     let keys = c
         .evals()
