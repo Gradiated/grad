@@ -749,20 +749,21 @@ mod tests {
 
     #[test]
     fn chat_snippets_follow_explicit_thinking_modes() {
-        for (mode, expected) in [
-            (None, None),
-            (Some("auto"), None),
-            (Some("on"), Some(true)),
-            (Some("off"), Some(false)),
+        for (manifest, expected) in [
+            (json!({}), None),
+            (json!({"thinking": "auto"}), None),
+            (json!({"thinking": "on"}), Some(true)),
+            (json!({"thinking": "off"}), Some(false)),
+            (
+                json!({"thinking": "off", "reasoning_effort": "low", "preserve_thinking": true}),
+                Some(false),
+            ),
         ] {
-            let mut artifact: Artifact = serde_json::from_value(json!({
+            let artifact: Artifact = serde_json::from_value(json!({
                 "format": "peft_lora",
-                "recipe_kind": "sft",
-                "base_model": if expected == Some(true) { "google/gemma-4-31b" } else { "qwen/qwen3-4b" }
-            })).unwrap();
-            if let Some(mode) = mode {
-                artifact.manifest.insert("thinking".into(), json!(mode));
-            }
+                "manifest": manifest,
+            }))
+            .unwrap();
             let (curl, python) =
                 examples::call_snippets("https://api.gradiated.com", "acme/chat", &artifact);
             let data = curl
@@ -777,7 +778,7 @@ mod tests {
                     body["chat_template_kwargs"],
                     json!({"enable_thinking": enabled})
                 );
-                assert!(python.contains("extra_body={"));
+                assert!(python.contains("\n    extra_body={\n"));
                 assert!(python.contains(r#""chat_template_kwargs": {"#));
                 let flag = if enabled { "True" } else { "False" };
                 assert!(python.contains(&format!(r#""enable_thinking": {flag}"#)));
@@ -789,18 +790,13 @@ mod tests {
     }
 
     #[test]
-    fn chat_snippets_keep_template_options_and_escape_python_strings() {
+    fn chat_snippets_escape_python_strings() {
         let artifact: Artifact = serde_json::from_value(json!({
             "format": "peft_lora",
-            "manifest": {"thinking": "on", "preserve_thinking": true, "reasoning_effort": "low"}
         }))
         .unwrap();
-        let (curl, python) =
+        let (_, python) =
             examples::call_snippets(r#"https://example.com/a"b"#, r"acme/a\b", &artifact);
-        assert!(curl.contains(r#""preserve_thinking":true"#));
-        assert!(curl.contains(r#""reasoning_effort":"low""#));
-        assert!(python.contains(r#""preserve_thinking": True"#));
-        assert!(python.contains(r#""reasoning_effort": "low""#));
         assert!(python.contains(r#"base_url="https://example.com/a\"b/v1""#));
         assert!(python.contains(r#"model="acme/a\\b""#));
     }

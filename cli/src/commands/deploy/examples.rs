@@ -226,20 +226,11 @@ fn router_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, Str
 }
 
 pub(super) fn chat_template_kwargs(artifact: &Artifact) -> Option<Value> {
-    let manifest = &artifact.manifest;
-    let mut kwargs = Map::new();
-    if let Some(mode @ ("on" | "off")) = manifest.get("thinking").and_then(Value::as_str) {
-        kwargs.insert("enable_thinking".into(), json!(mode == "on"));
+    match artifact.manifest.get("thinking")?.as_str()? {
+        "on" => Some(json!({"enable_thinking": true})),
+        "off" => Some(json!({"enable_thinking": false})),
+        _ => None,
     }
-    if manifest.get("preserve_thinking") == Some(&Value::Bool(true)) {
-        kwargs.insert("preserve_thinking".into(), json!(true));
-    }
-    if let Some(effort @ ("low" | "medium" | "xhigh")) =
-        manifest.get("reasoning_effort").and_then(Value::as_str)
-    {
-        kwargs.insert("reasoning_effort".into(), json!(effort));
-    }
-    (!kwargs.is_empty()).then_some(Value::Object(kwargs))
 }
 
 pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, String) {
@@ -253,7 +244,7 @@ pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (St
             let extra = if let Some(kwargs) = chat_template_kwargs(artifact) {
                 let extra_body = json!({"chat_template_kwargs": kwargs});
                 body["chat_template_kwargs"] = kwargs;
-                format!(", extra_body={}", python_literal(&extra_body, 0))
+                format!("    extra_body={},\n", python_literal(&extra_body, 1))
             } else {
                 String::new()
             };
@@ -264,7 +255,15 @@ pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (St
             let base_url = python_literal(&json!(format!("{base}/v1")), 0);
             let model = python_literal(&json!(model), 0);
             let python = format!(
-                "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url={base_url}, api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model={model}, messages=[{{\"role\": \"user\", \"content\": \"Hello\"}}]{extra})\nprint(reply.choices[0].message.content)"
+                r#"import os
+from openai import OpenAI
+
+client = OpenAI(base_url={base_url}, api_key=os.environ["GRADIATED_API_KEY"])
+reply = client.chat.completions.create(
+    model={model},
+    messages=[{{"role": "user", "content": "Hello"}}],
+{extra})
+print(reply.choices[0].message.content)"#
             );
             (curl, python)
         }
