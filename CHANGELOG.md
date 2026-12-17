@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Document local/server data flows, trace capture, and private self-hosted judge routing.
+
 - Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
 - Defer TypeScript pagination requests until iteration begins.
