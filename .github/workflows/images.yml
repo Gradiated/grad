@@ -132,7 +132,9 @@ jobs:
     name: Compile the server on native ARM64
     if: (vars.DEPOT_PROJECT_ID == '' || inputs.cache_release) && (inputs.version != '' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 45
+    # With Depot, main no longer warms the grad-server-arm64 scope, so a
+    # recovery may compile cold.
+    timeout-minutes: ${{ inputs.cache_release && 90 || 45 }}
     # An unavailable cache can slow a publish, but should not fail it.
     continue-on-error: ${{ !inputs.cache_release }}
     permissions:
