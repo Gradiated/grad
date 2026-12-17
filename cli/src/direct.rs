@@ -56,8 +56,11 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     } else {
         None
     };
-    args["resolved"] = grad_core::plan_with_rule(&request, &records, 1, saved_rule.as_deref())
+    args["resolved"] = grad_core::plan_local(&request, &records, 1, saved_rule.as_deref())
         .map_err(|e| CliError::usage(e.to_string()))?;
+    if let Some(tokens) = args["micro_batch_tokens"].as_u64() {
+        args["resolved"]["resolved_config"]["micro_batch_tokens"] = json!(tokens);
+    }
     if args["plan"] != true {
         let path = dir.join("records.json");
         let mut writer = BufWriter::new(File::create_new(&path)?);
@@ -254,19 +257,32 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
             ("batch size", config["batch_size"].to_string()),
             ("learning rate", config["lr"].to_string()),
         ];
+        let sizing = &data["sft_memory"];
         if config["recipe_kind"] == "sft" {
-            for (label, key, default) in [
-                (
-                    "micro-batch tokens",
-                    "micro_batch_tokens",
-                    "auto (model size)",
-                ),
-                ("max sequence length", "max_seq_len", "auto (model context)"),
-            ] {
-                let value = config[key]
+            let budget = if let Some(tokens) = sizing["micro_batch_tokens"].as_u64() {
+                let mode = if sizing["automatic"] == true {
+                    "auto"
+                } else {
+                    "override"
+                };
+                format!("{tokens} ({mode})")
+            } else {
+                config["micro_batch_tokens"]
                     .as_u64()
-                    .map_or_else(|| default.to_owned(), |n| n.to_string());
-                rows.push((label, value));
+                    .map_or_else(|| "auto (model size)".to_owned(), |n| n.to_string())
+            };
+            rows.push(("micro-batch tokens", budget));
+            let limit = config["max_seq_len"]
+                .as_u64()
+                .or_else(|| sizing["context_tokens"].as_u64())
+                .map_or_else(|| "auto (model context)".to_owned(), |n| n.to_string());
+            rows.push(("max sequence length", limit));
+            if let Some(width) = sizing["longest_row_tokens"].as_u64() {
+                rows.push(("est. longest row", format!("{width} tokens")));
+                rows.push((
+                    "est. passes / step",
+                    sizing["accumulation_steps"].to_string(),
+                ));
             }
         }
         if let Some(memory) = device["memory_gib"].as_f64() {
@@ -275,7 +291,18 @@ pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
                 rows.push(("model minimum", format!("{needed} GiB (catalog)")));
             }
         }
-        rows.push(("peak training memory", "unknown".into()));
+        if let Some(peak) = data["peak_training_memory_gib"].as_f64() {
+            rows.push(("memory target", format!("{} GiB", sizing["target_gib"])));
+            if sizing["accumulation_steps"].as_u64().is_some_and(|n| n > 1) {
+                rows.push((
+                    "unsplit batch estimate",
+                    format!("{} GiB", sizing["full_batch_gib"]),
+                ));
+            }
+            rows.push(("est. peak training memory", format!("{peak:.2} GiB")));
+        } else {
+            rows.push(("peak training memory", "unknown".into()));
+        }
         if config["adapter"]["quantization"] == "nf4" {
             rows.push(("adapter", "QLoRA · NF4".into()));
         } else if let (Some(seconds), Some(cost)) = (

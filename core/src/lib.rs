@@ -70,6 +70,16 @@ pub fn plan(request: &Value, records: &[Value], dataset_version: u64) -> Result<
     CATALOG.plan(request, records, dataset_version)
 }
 
+/// Include local-only SFT sizing inputs without changing the saved training configuration.
+pub fn plan_local(
+    request: &Value,
+    records: &[Value],
+    dataset_version: u64,
+    saved_rule: Option<&str>,
+) -> Result<Value> {
+    CATALOG.plan_unlabelled(request, records, dataset_version, saved_rule, true)
+}
+
 pub fn plan_with_rule(
     request: &Value,
     records: &[Value],
@@ -205,6 +215,17 @@ impl Catalog {
         dataset_version: u64,
         saved_rule: Option<&str>,
     ) -> Result<Value> {
+        self.plan_unlabelled(request, records, dataset_version, saved_rule, false)
+    }
+
+    fn plan_unlabelled(
+        &self,
+        request: &Value,
+        records: &[Value],
+        dataset_version: u64,
+        saved_rule: Option<&str>,
+        local: bool,
+    ) -> Result<Value> {
         let mut req = Request::parse(request)?;
         req.recipe.sft_v3 = match (req.recipe.kind.as_str(), saved_rule) {
             ("sft", None | Some("auto@3")) => true,
@@ -221,7 +242,7 @@ impl Catalog {
                 "Off-policy distillation requires an inference endpoint and labeling eval",
             ));
         }
-        self.plan_inner(req, records, dataset_version)
+        self.plan_inner(req, records, dataset_version, local)
     }
 
     /// Plan student training against the pinned prompts of a server-side labeling
@@ -242,10 +263,16 @@ impl Catalog {
         if !router && !req.recipe.off_policy() {
             return Err(invalid("Expected an off-policy teacher or router rubric"));
         }
-        self.plan_inner(req, records, dataset_version)
+        self.plan_inner(req, records, dataset_version, false)
     }
 
-    fn plan_inner(&self, req: Request, records: &[Value], dataset_version: u64) -> Result<Value> {
+    fn plan_inner(
+        &self,
+        req: Request,
+        records: &[Value],
+        dataset_version: u64,
+        local: bool,
+    ) -> Result<Value> {
         if records.is_empty() {
             return Err(invalid("Dataset has no records"));
         }
@@ -258,8 +285,9 @@ impl Catalog {
             .as_ref()
             .unwrap_or(&request::Optimizer::default())
             .resolve()?;
+        let mut has_media = false;
         for record in records {
-            media::validate(record, recipe, model)?;
+            has_media |= media::validate(record, recipe, model)?;
         }
         let split = records::Split::new(&req, records);
         let mut warnings = Vec::new();
@@ -337,7 +365,7 @@ impl Catalog {
         if let Some(effort) = &recipe.reasoning_effort {
             config["reasoning_effort"] = json!(effort);
         }
-        Ok(json!({
+        let mut plan = json!({
             "resolved_config": config,
             "dataset_version": dataset_version,
             "usable_records": counts.usable,
@@ -358,6 +386,22 @@ impl Catalog {
             },
             "router_summary": counts.router_summary,
             "warnings": warnings,
-        }))
+        });
+        if local
+            && recipe.kind == "sft"
+            && !has_media
+            && counts.eligible_train_items > 0
+            && model["profile"]["weights_gb"].is_number()
+            && model["param_billions"].is_number()
+        {
+            plan["sft_workload"] = json!({
+                "max_tokens": counts.max_tokens,
+                "train_items": counts.eligible_train_items,
+                "context_tokens": counts.limit,
+                "weights_gb": model["profile"]["weights_gb"],
+                "param_billions": model["param_billions"],
+            });
+        }
+        Ok(plan)
     }
 }

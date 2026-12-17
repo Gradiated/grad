@@ -286,6 +286,116 @@ else:
 }
 
 #[test]
+fn rejects_invalid_micro_batch_options() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["train", "--micro-batch-tokens", "1024"],
+        vec!["train", "--local", "--micro-batch-tokens", "0"],
+        vec![
+            "train",
+            "--local",
+            "--recipe",
+            "dpo",
+            "--name",
+            "test",
+            "--dataset",
+            "test.jsonl",
+            "--micro-batch-tokens",
+            "512",
+        ],
+    ] {
+        let result = grad(&home).args(&args).output().unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("--micro-batch-tokens"),
+            "{args:?} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
+fn local_sft_sizes_the_embedded_trainer_plan_and_honors_the_override() {
+    // Replace only device discovery. Run the real core planner and packaged Python.
+    let home = tempfile::tempdir().unwrap();
+    let python = home.path().join("mock-metal");
+    fs::write(
+        &python,
+        r#"#!/usr/bin/env python3
+import sys
+sys.path.insert(0, sys.argv[-1])
+from grad_trainer import direct, placement
+direct.resolve_device = lambda _: placement.Device("mps", "Apple Metal", 25.9)
+direct.main()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+    let rows = (0..32)
+        .map(|i| {
+            serde_json::json!({
+                "session_id": i.to_string(), "prompt": "hello ".repeat(1400), "completion": "ok",
+            })
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(home.path().join("train.jsonl"), rows).unwrap();
+    let plan = |batch: &str, extra: &[&str]| {
+        let out = grad(&home)
+            .env("GRAD_TRAINER_PYTHON", &python)
+            .args([
+                "train",
+                "--local",
+                "--plan",
+                "--recipe",
+                "sft",
+                "--name",
+                "demo",
+                "--model",
+                "qwen/qwen3.5-0.8b",
+                "--dataset",
+                "train.jsonl",
+                "--batch-size",
+                batch,
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for batch in ["2", "8"] {
+        let human = plan(batch, &[]);
+        for label in [
+            "(auto)",
+            "est. passes / step",
+            "unsplit batch estimate",
+            "est. peak training memory",
+            "uncalibrated",
+        ] {
+            assert!(human.contains(label), "{human}");
+        }
+        let json: serde_json::Value = serde_json::from_str(&plan(batch, &["--json"])).unwrap();
+        let data = &json["data"];
+        assert_eq!(data["sft_memory"]["accumulation_steps"].to_string(), batch);
+        assert!(data["peak_training_memory_gib"].as_f64().unwrap() < 25.9);
+        assert_eq!(data["resolved_config"]["batch_size"].to_string(), batch);
+    }
+    let tuned = plan("8", &["--micro-batch-tokens", "16384", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&tuned).unwrap();
+    let data = &json["data"];
+    assert_eq!(data["resolved_config"]["micro_batch_tokens"], 16384);
+    assert_eq!(data["resolved_config"]["batch_size"], 8);
+    assert_eq!(data["sft_memory"]["automatic"], false);
+    assert!(data["peak_training_memory_gib"].as_f64().unwrap() > 25.9);
+}
+
+#[test]
 fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
     let home = tempfile::tempdir().unwrap();
     fs::write(

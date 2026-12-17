@@ -276,6 +276,10 @@ Install the Grad release. The Rust CLI includes the training planner and Python 
 
 Use `grad train --local` (also available as `--direct`) with `--plan` to see the selected device, record counts, steps and Cloud estimates. Add `--json` to read `data.device`. Grad detects one local device automatically. Pin it with `--device cpu`, `--device mps`, `--device cuda:0` or `--device rocm:0`. The flag overrides `GRAD_TRAINER_DEVICE` and fails if the device is unavailable. GPU indices follow the runtime's visible device order. Use the same selection when starting the run.
 
+For local text SFT on catalog Qwen3.5 and Qwen3.8 models, Grad sizes the micro-batch to the workload and device on Apple Metal and BF16 CUDA. The plan shows the catalog minimum, estimated peak and estimated passes per optimizer step. Training checks the actual token lengths before the first step. Metal estimates are uncalibrated. Other configurations, including QLoRA and image inputs, keep the model-size default and report unknown peak memory.
+
+Use `--micro-batch-tokens 2048` to set the budget per forward/backward pass yourself. Grad accumulates gradients across passes, so `--batch-size` still controls examples per optimizer step. On Metal each row counts in 64-token chunks for supported models. A long example always runs intact, even if it exceeds the budget. If one example is too large, shorten it or use a larger device. See [local SFT memory estimates](server/trainer/README.md#local-sft-memory-estimates).
+
 For SFT on a supported CUDA GPU, add `--qlora` to train a LoRA adapter on a frozen 4-bit NF4 base. This requires the CUDA dependencies and a compatible model. Grad omits uncalibrated memory estimates for this mode. For Cloud, use `grad train --cloud` with a registered dataset and a Cloud login. Cloud assigns hardware automatically and estimates duration and cost. Switching targets does not upload a local file. Import it explicitly into the destination workspace first.
 
 Try a full training and export cycle with a tiny randomly initialized test model. Its outputs only check the pipeline.

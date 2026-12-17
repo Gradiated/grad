@@ -12,6 +12,7 @@ the same gradient as one big batch.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,9 @@ from ..engine import AdamW, LoraEngine
 from ..errors import RecipeDataError
 from ..losses import CrossEntropy, Datum
 from ..multimodal import MediaItem, MediaTruncationError, tokenize_multimodal
+from ..placement import Device
 from ..runner_types import BaseArtifact
+from ..sft_memory import estimate, sizing_warnings
 from ..telemetry import setup_step
 from ..trainer import EvalResult
 from .base import RecipeRunner
@@ -87,7 +90,30 @@ class SFTTask(TorchTask):
             self.eval_examples, self.eval_media = self._encode(held_out)
         if not self.train_examples:
             raise RecipeDataError("SFT needs at least one training record with a trained assistant turn.")
+        if sizing := spec.raw.get("_local_sft_memory"):
+            self._size_local_batch(sizing)
         self.artifact_format = "peft_lora"
+
+    def _size_local_batch(self, sizing: dict) -> None:
+        workload = {
+            **sizing["workload"],
+            "max_tokens": max(len(ids) for split in (self.train_examples, self.eval_examples) for ids, _ in split),
+            "train_items": len(self.train_examples),
+        }
+        memory = estimate(self.spec.raw, workload, Device(**sizing["device"]))
+        if memory is None:
+            return
+        self.engine.micro_batch_alignment = memory["row_alignment"]
+        self.micro_batch_tokens = self.engine.micro_batch_tokens = memory["micro_batch_tokens"]
+        mode = "auto" if memory["automatic"] else "override"
+        basis = "uncalibrated Metal" if memory["backend"] == "mps" else "H100 reference"
+        print(
+            f"SFT micro-batch: {self.micro_batch_tokens} tokens ({mode}), "
+            f"longest row {workload['max_tokens']} tokens, estimated peak {memory['peak_gib']:.2f} GiB ({basis}).",
+            file=sys.stderr,
+        )
+        for warning in sizing_warnings(memory):
+            print(f"Warning: {warning}", file=sys.stderr)
 
     def _encode(
         self, records: list[dict[str, Any]]
