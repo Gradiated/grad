@@ -157,6 +157,33 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
             ],
         )
 
+    def test_messages_with_only_role_aliases_and_padded_columns(self) -> None:
+        row = {"messages": [
+            {"from": None, "role": "human", "value": "Question", "content": None},
+            {"from": None, "role": "gpt", "value": "Answer", "content": None},
+            {"role": "observation", "content": "Result"},
+            {"role": "model", "content": "Done"},
+        ]}
+        self.assertEqual(normalize_traces([row])[0]["messages"], [
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": "Answer"},
+            {"role": "tool", "content": "Result"},
+            {"role": "assistant", "content": "Done"},
+        ])
+
+    def test_native_content_wins_over_extensions_in_mixed_turns(self) -> None:
+        for column in ("messages", "conversations"):
+            turns = [
+                {"from": "human", "value": "Hi"},
+                {"role": "assistant", "content": "", "value": "metadata"},
+                {"role": "assistant", "content": "  ", "value": "metadata"},
+                {"role": "assistant", "content": None, "function_call": {"name": "lookup"}, "value": "metadata"},
+                {"role": "tool", "content": None, "value": "metadata"},
+                {"role": "assistant", "content": None, "refusal": "no", "value": "metadata"},
+            ]
+            messages = normalize_traces([{column: turns}])[0]["messages"]
+            self.assertEqual([msg["content"] for msg in messages], ["Hi", "", "  ", "", "", ""])
+
     def test_native_tool_call_does_not_import_extension_as_text(self) -> None:
         turn = {"role": "assistant", "content": None, "value": "metadata",
                 "tool_calls": [{"id": "call", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}]}

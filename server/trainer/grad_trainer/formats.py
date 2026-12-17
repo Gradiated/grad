@@ -89,22 +89,29 @@ def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
         explicit_role = str(item.get("role") or "").strip()
         raw_role = explicit_role or str(item.get("from") or "").strip().lower() or "user"
         role = _SHAREGPT_ROLES.get(raw_role.lower(), raw_role)
-        primary, fallback = ("content", "value") if explicit_role else ("value", "content")
-        content = item.get(primary)
-        alternative = item.get(fallback)
+        # Decide per turn. Native content (even empty) wins over a value
+        # extension. ShareGPT aliases or a padded from column disambiguate
+        # exports where the actual text is in value instead.
+        if explicit_role:
+            content = item.get("content")
+            native = role == raw_role.lower() and "from" not in item
+            structured = raw_role.lower() == "tool" or item.get("function_call") or item.get("refusal")
+            if item.get("tool_calls") or ("content" in item and (native or structured)):
+                out.append(message({**item, "role": role}, role))
+                continue
+            alternative = item.get("value")
+        else:
+            content, alternative = item.get("value"), item.get("content")
         blank = content is None or (isinstance(content, str) and not content.strip())
-        if blank and alternative is not None and not (explicit_role and item.get("tool_calls")):
+        if blank and alternative is not None:
             content = alternative
         out.append(message({**item, "role": role, "content": content}, role))
     return out
 
 
 def normalize_messages_column(messages: Any) -> list[dict[str, Any]]:
-    """Native messages may have a value extension unrelated to their content."""
-    if is_sharegpt_conversations(messages) and any(
-        item.get("from") or "content" not in item or not str(item.get("role") or "").strip()
-        for item in messages
-    ):
+    """Normalize message lists while retaining support for other native shapes."""
+    if is_sharegpt_conversations(messages):
         return normalize_sharegpt_messages(messages)
     return coerce_messages(messages)
 
