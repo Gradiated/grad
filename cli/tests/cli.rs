@@ -51,12 +51,7 @@ impl Sandbox {
             .env_remove("GRADIATED_PROFILE")
             .env_remove("GRADIATED_API_KEY")
             .env_remove("GRADIATED_BASE_URL")
-            .env_remove("GRAD_COMPOSE_FILE")
-            .env_remove("COMPOSE_PROJECT_NAME")
             .env_remove("GRAD_PORT")
-            .env_remove("GRAD_GRAFANA_PORT")
-            .env_remove("GRAD_PROMETHEUS_PORT")
-            .env_remove("GRAD_S3_PORT")
             .timeout(Duration::from_secs(60));
         if let Some(u) = url {
             c.env("GRADIATED_BASE_URL", u)
@@ -1046,6 +1041,168 @@ fn global_flags_work_after_the_subcommand() {
 
 // ---------------------------------------------------------------- train & runs
 
+/// Exercise the managed runtime boundary without installing trainer dependencies.
+#[cfg(unix)]
+fn native_command(sb: &Sandbox, url: Option<&str>) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    let uv = sb.path("uv");
+    if !uv.exists() {
+        std::fs::write(
+            &uv,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+if "GRAD_TRAINER_PYTHON" not in os.environ:
+    assert sys.argv[1:4] == ["run", "--no-project", "--no-config"]
+req = json.load(sys.stdin)
+assert "-I" in sys.argv
+if failure := os.environ.get("TEST_RUNTIME_FAILURE"):
+    sys.exit(1 if failure == "runtime_failed" else 0)
+if req["action"] in ("train", "device") and req["device"] != "auto":
+    assert req["device"] == os.environ["GRAD_TRAINER_DEVICE"]
+    if req["device"] != "cuda:1":
+        sys.exit("device unavailable")
+if req["action"] == "train":
+    assert req["plan"] and req["resolved"]["resolved_config"]["recipe_kind"] == "sft"
+    print(json.dumps({
+        "resolved_config": {"name": "demo", "model": "tiny", "lr": 0.001, "batch_size": 1,
+                            "split": {"train_records": 5, "eval_records": 1}},
+        "estimated_steps": 5, "min_gpu_memory_gb": 16,
+        "device": {"id": req["device"], "name": "Example GPU", "memory_gib": 24}
+    }))
+elif req["action"] == "device":
+    print(json.dumps({"id":"cuda:1", "name":"Example GPU", "memory_gib":24}))
+elif req["action"] == "serve":
+    assert req["port"] == 9001
+    print("serving", req["bundle"])
+else:
+    assert req["action"] == "export"
+    assert pathlib.Path(req["bundle"]).is_file()
+    assert req["format"] == "peft_dir"
+    print(json.dumps({"export": req["output"]}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut cmd = sb.grad(url);
+    if cfg!(target_os = "linux") {
+        cmd.env_remove("GRAD_TRAINER_PYTHON").env(
+            "PATH",
+            format!("{}:{}", sb.dir.display(), std::env::var("PATH").unwrap()),
+        );
+    } else {
+        // A custom interpreter can emulate CUDA without a Linux-only lock.
+        cmd.env("GRAD_TRAINER_PYTHON", uv);
+    }
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn native_worker_gets_the_selected_device_and_local_stack_settings() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("worker");
+    let server = sb.path("server");
+    std::fs::write(
+        &server,
+        r#"#!/bin/sh
+set -eu
+test "$1" = local
+test "$GRAD_LOCAL_WORKER" = 1
+test "$GRAD_TRAINER_DEVICE" = cuda:1
+echo "$GRAD_LOCAL_DEVICE_INFO"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for selector in ["cuda:1", "auto"] {
+        let mut cmd = native_command(&sb, None);
+        cmd.env("GRAD_SERVER_BIN", &server);
+        let r = run(cmd, &["local", "up", "--device", selector]);
+        expect(&r, 0);
+        assert!(r.stdout.contains("Example GPU"));
+        assert!(r.stderr.contains("cuda:1"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_runtime_handles_local_bundles_and_reports_launch_failures() {
+    let sb = Sandbox::new("native-bundle");
+    let args = [
+        "artifacts",
+        "export",
+        "demo.grad.tar.gz",
+        "--format",
+        "peft_dir",
+        "--output",
+        "out",
+    ];
+    expect(&run(sb.grad(None), &args), 2);
+    std::fs::write(sb.path("demo.grad.tar.gz"), b"fixture").unwrap();
+    let r = run(
+        native_command(&sb, None),
+        &["serve", "demo.grad.tar.gz", "--port", "9001"],
+    );
+    expect(&r, 0);
+    assert!(r.stdout.contains("serving demo.grad.tar.gz"));
+    let mut cmd = sb.grad(None);
+    cmd.env("GRAD_TRAINER_PYTHON", sb.path("absent"));
+    let r = run(cmd, &args);
+    expect(&r, 2);
+    assert!(r.stderr.contains("GRAD_TRAINER_PYTHON"));
+    for code in ["runtime_failed", "runtime_output"] {
+        let mut cmd = native_command(&sb, None);
+        cmd.env("TEST_RUNTIME_FAILURE", code).arg("--json");
+        let r = run(cmd, &args);
+        assert!(r.stderr.contains(code), "{}", r.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_plan_shows_the_selected_gpu_and_native_worker_checks_it_before_launch() {
+    let sb = Sandbox::new("direct-gpu");
+    std::fs::write(
+        sb.path("demo.jsonl"),
+        r#"{"messages":[{"role":"user","content":"hey"},{"role":"assistant","content":"hello"}]}"#,
+    )
+    .unwrap();
+    let r = run(
+        native_command(&sb, None),
+        &[
+            "train",
+            "--direct",
+            "--device",
+            "cuda:1",
+            "--dataset",
+            "demo.jsonl",
+            "--recipe",
+            "sft",
+            "--name",
+            "demo",
+            "--model",
+            "test/tiny-qwen3",
+            "--plan",
+        ],
+    );
+    expect(&r, 0);
+    for text in [
+        "cuda:1 · Example GPU",
+        "24.0 GiB scheduling budget",
+        "16 GiB",
+    ] {
+        assert!(r.stdout.contains(text), "{}", r.stdout);
+    }
+
+    let mut cmd = native_command(&sb, None);
+    cmd.env("GRAD_SERVER_BIN", "/bin/sh");
+    let r = run(cmd, &["local", "up", "--device", "cuda:9"]);
+    expect(&r, 1);
+    assert!(r.stderr.contains("device unavailable"), "{}", r.stderr);
+    assert!(!sb.config_path().exists());
+}
+
 #[test]
 fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
     let srv = api();
@@ -1071,7 +1228,7 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
         "4,097 train / 723 eval",
         "~1.1M",
         "$0.17",
-        "~2m20s on one GPU (needs 24 GB of GPU memory)",
+        "~2m20s",
         "breakdown  train $0.15 · teacher $0.00 · evals $0.02 (held-out evals during training aren't billed)",
         "3 records have no scores",
     ] {
@@ -1082,6 +1239,8 @@ fn train_dry_run_prints_the_plan_and_sends_the_recipe() {
             r.stdout
         );
     }
+    assert!(!r.stdout.contains("on one GPU"));
+    assert!(!r.stdout.contains("Automatic"));
     let body = srv.last("POST", "/v1/runs/plan").unwrap().json();
     assert_eq!(
         body,
@@ -1311,6 +1470,69 @@ fn train_wait_streams_metrics_and_prints_the_readout() {
     );
     expect(&r, 0);
     assert!(r.stdout.contains("Follow it: grad runs watch run_1"));
+}
+
+#[test]
+fn router_fold_resolution_warnings_are_visible_in_wait_and_get() {
+    let warnings = json!([
+        "Selection fold has 16 fully scored prompts with binary scores: one net extra failure changes quality by 1/16 (about 6.25 percentage points), above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement.",
+        "Report fold has 6 fully scored prompts with binary scores: one net extra failure changes quality by 1/6 (about 16.7 percentage points), above max_quality_drop=0.02 (2 percentage points). Add more fully scored prompts for finer measurement."
+    ]);
+    let mut completed = run_obj("run_1", "support-router", "completed");
+    completed["eval_report"]["warnings"] = warnings.clone();
+    let srv = MockServer::start(
+        move |request| match (request.method.as_str(), request.path()) {
+            ("GET", "/v1/runs/run_1") => Reply::json(200, completed.clone()),
+            ("GET", "/v1/runs/run_1/events") => Reply::Stream {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                chunks: vec![(
+                    Duration::ZERO,
+                    sse_body(&[completed_ev("run_1", 1, completed.clone())]),
+                )],
+            },
+            _ => handler(request),
+        },
+    );
+    let sb = Sandbox::new("router-fold-resolution");
+    for (args, warning_path) in [
+        (
+            &[
+                "train",
+                "--dataset",
+                "support-prod",
+                "--name",
+                "support-router",
+                "--recipe",
+                "router",
+                "--wait",
+            ][..],
+            "/data/run/eval_report/warnings",
+        ),
+        (
+            &["runs", "wait", "run_1"][..],
+            "/data/run/eval_report/warnings",
+        ),
+        (&["runs", "get", "run_1"][..], "/data/eval_report/warnings"),
+    ] {
+        let human = run(sb.grad(Some(&srv.url)), args);
+        expect(&human, 0);
+        for warning in warnings.as_array().unwrap() {
+            let needle = format!("! {}", warning.as_str().unwrap());
+            assert_eq!(
+                human.stdout.matches(needle.as_str()).count(),
+                1,
+                "{args:?}: {}",
+                human.stdout
+            );
+        }
+
+        let json_args = [&["--json"][..], args].concat();
+        let structured = run(sb.grad(Some(&srv.url)), &json_args);
+        expect(&structured, 0);
+        let body = structured.json();
+        assert_eq!(body.pointer(warning_path), Some(&warnings));
+    }
 }
 
 #[test]
@@ -3480,6 +3702,23 @@ fn artifacts_download_extracts_a_verified_peft_directory() {
     assert!(sb
         .path("fast-diff-merge/adapter_model.safetensors")
         .is_file());
+    #[cfg(unix)]
+    {
+        let exported = run(
+            native_command(&sb, u),
+            &[
+                "artifacts",
+                "export",
+                "fast-diff-merge@latest",
+                "--format",
+                "peft_dir",
+                "--output",
+                "adapter",
+            ],
+        );
+        expect(&exported, 0);
+        assert!(exported.stdout.contains("export  adapter"));
+    }
     // vLLM refuses an adapter above --max-lora-rank (default 16): the hint carries its rank.
     assert!(
         r.stdout
@@ -4408,39 +4647,6 @@ fn eval_commands() {
     expect(&r, 2);
 }
 
-// ---------------------------------------------------------------- local stack
-
-/// A loopback port the OS just handed out, free again.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-/// A fake docker that logs its arguments and env. `docker ps` prints
-/// `docker-ps.txt` (the Ports column of our running containers), if present.
-fn docker_shim(sb: &Sandbox, exit: i32) -> PathBuf {
-    let shim = sb.path("docker-shim.sh");
-    std::fs::write(
-        &shim,
-        format!(
-            "#!/bin/sh\necho \"$@\" >> \"{log}\"\necho \"HASH=$GRAD_ADMIN_API_KEY_HASH TRAINER=$GRAD_TRAINER_API_KEY SECRETS=$GRAD_SECRETS_KEY PORT=$GRAD_PORT GRAFANA=$GRAD_GRAFANA_PORT PROMETHEUS=$GRAD_PROMETHEUS_PORT S3=$GRAD_S3_PORT S3KEYS=$GRAD_S3_ACCESS_KEY:$GRAD_S3_SECRET_KEY AUTH=$GRAD_AUTH_MODE DEVKEY=$GRAD_DEV_INFERENCE_API_KEY\" >> \"{log}\"\nif [ \"$1\" = ps ]; then cat \"{ps}\" 2>/dev/null; fi\nexit {exit}\n",
-            log = sb.path("docker.log").display(),
-            ps = sb.path("docker-ps.txt").display(),
-            exit = exit
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    shim
-}
-
 /// A fake browser that records the URL it was asked to open.
 #[cfg(unix)]
 fn browser_shim(sb: &Sandbox) -> PathBuf {
@@ -4903,11 +5109,10 @@ fn view_latest_opens_the_newest_of_each_resource_from_one_list_item() {
 }
 
 #[test]
-fn local_up_and_reset_only_ever_write_the_local_profile() {
+fn local_up_and_reset_refuse_remote_profiles() {
     // r8 code-quality P1: GRADIATED_PROFILE=staging used to make `grad local up`
     // overwrite staging's key and URL with the local stack's, and `reset` wipe it.
     let sb = Sandbox::new("local-profile");
-    let shim = docker_shim(&sb, 0);
     std::fs::create_dir_all(sb.config_path().parent().unwrap()).unwrap();
     let staging =
         json!({"base_url": "https://grad.staging.example", "api_key": "grad_staging_key"});
@@ -4928,7 +5133,6 @@ fn local_up_and_reset_only_ever_write_the_local_profile() {
         (Some("staging"), vec!["local", "reset", "--yes"]),
     ] {
         let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim);
         if let Some(p) = env {
             c.env("GRADIATED_PROFILE", p);
         }
@@ -4948,580 +5152,16 @@ fn local_up_and_reset_only_ever_write_the_local_profile() {
         assert_eq!(config()["profiles"]["staging"], staging, "{:?}", args);
         assert!(config()["profiles"].get("local").is_none());
     }
-    assert!(
-        !sb.path("docker.log").exists(),
-        "docker never ran for a refused command"
-    );
-
-    // A selected profile that isn't remote: the stack still lives in 'local'.
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim).env("GRADIATED_PROFILE", "dev");
-    let r = run(c, &["local", "up", "--no-wait"]);
-    expect(&r, 0);
-    assert!(
-        r.stderr.contains("uses the 'local' profile, not 'dev'"),
-        "{}",
-        r.stderr
-    );
-    let cfg = config();
-    assert!(cfg["profiles"]["local"]["api_key"]
-        .as_str()
-        .unwrap()
-        .starts_with("grad_local_"));
-    assert!(cfg["profiles"].get("dev").is_none());
-    assert_eq!(cfg["profiles"]["staging"], staging);
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim).env("GRADIATED_PROFILE", "dev");
-    let r = run(c, &["local", "reset", "--yes"]);
-    expect(&r, 0);
-    let cfg = config();
-    assert!(cfg["profiles"]["local"].get("api_key").is_none());
-    assert_eq!(cfg["profiles"]["staging"], staging);
-
-    // 'local' itself pointed at a remote server is refused too.
     let mut cfg = config();
     cfg["profiles"]["local"] = staging.clone();
     std::fs::write(sb.config_path(), cfg.to_string()).unwrap();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["local", "up", "--no-wait"]);
+    let r = run(sb.grad(None), &["local", "up", "--no-wait"]);
     expect(&r, 2);
     assert!(r
         .stderr
         .contains("profile 'local' points at https://grad.staging.example"));
     assert_eq!(config()["profiles"]["local"], staging);
 }
-
-#[test]
-fn local_up_moves_off_a_busy_default_port_and_refuses_a_busy_pinned_one() {
-    let sb = Sandbox::new("local-ports");
-    let shim = docker_shim(&sb, 0);
-    // Hold the default API port (if something else on this machine already
-    // does, it is just as busy).
-    let _hold = std::net::TcpListener::bind("127.0.0.1:18787");
-    assert!(std::net::TcpListener::bind("127.0.0.1:18787").is_err());
-    let profile_url = || -> String {
-        let cfg: Value =
-            serde_json::from_str(&std::fs::read_to_string(sb.config_path()).unwrap()).unwrap();
-        cfg["profiles"]["local"]["base_url"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
-
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["local", "up", "--no-wait"]);
-    expect(&r, 0);
-    let url = profile_url();
-    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
-    assert_ne!(port, 18787);
-    assert!(
-        r.stderr.contains(&format!(
-            "18787 is in use (by another process); serving the API on 127.0.0.1:{}",
-            port
-        )),
-        "{}",
-        r.stderr
-    );
-    assert!(r.stdout.contains(&format!("grad is running at {}", url)));
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    assert!(log.contains(&format!("PORT={} ", port)), "{}", log);
-    let saved: Value = serde_json::from_str(
-        &std::fs::read_to_string(sb.path("data/gradiated/local/ports.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(saved["grad-local"]["api"], port);
-
-    // The next `up` keeps the saved port (stable URLs), silently.
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["local", "up", "--no-wait"]);
-    expect(&r, 0);
-    assert_eq!(profile_url(), url);
-    assert!(!r.stderr.contains("is in use"), "{}", r.stderr);
-
-    // A pinned port that is busy fails with exit 2 and never starts docker.
-    std::fs::remove_file(sb.path("docker.log")).unwrap();
-    for (env, args, how) in [
-        (
-            None,
-            vec!["--json", "local", "up", "--port", "18787"],
-            "--port / GRAD_PORT",
-        ),
-        (
-            Some(("GRAD_PORT", "18787")),
-            vec!["--json", "local", "up"],
-            "--port / GRAD_PORT",
-        ),
-        (
-            Some(("GRAD_GRAFANA_PORT", "18787")),
-            vec!["--json", "local", "up"],
-            "GRAD_GRAFANA_PORT",
-        ),
-    ] {
-        let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim);
-        if let Some((k, v)) = env {
-            c.env(k, v);
-        }
-        let r = run(c, &args);
-        expect(&r, 2);
-        let err = &r.err_json()["error"];
-        assert_eq!(err["code"], "port_in_use", "{}", r.stderr);
-        assert!(
-            err["message"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("port 18787 ({})", how)),
-            "{}",
-            err
-        );
-        let hint = err["hint"].as_str().unwrap();
-        assert!(
-            hint.contains("lsof -i :18787") && hint.contains("ss -ltnp"),
-            "{}",
-            hint
-        );
-    }
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap_or_default();
-    assert!(!log.contains("up -d"), "{}", log);
-    assert_eq!(profile_url(), url, "a refused up keeps the profile");
-
-    // Our own running stack holding the port is not a clash.
-    std::fs::write(sb.path("docker-ps.txt"), "127.0.0.1:18787->8787/tcp\n").unwrap();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(
-        c,
-        &["--json", "local", "up", "--port", "18787", "--no-wait"],
-    );
-    expect(&r, 0);
-    assert_eq!(r.json()["data"]["base_url"], "http://127.0.0.1:18787");
-    assert_eq!(profile_url(), "http://127.0.0.1:18787");
-}
-
-#[test]
-fn local_up_uses_the_embedded_compose_from_any_directory_and_saves_keys() {
-    let srv = api();
-    let port = srv.url.rsplit(':').next().unwrap().to_string();
-    let sb = Sandbox::new("local");
-    let shim = docker_shim(&sb, 0);
-    // The mock API stands in for our own running stack: its port isn't a clash.
-    std::fs::write(
-        sb.path("docker-ps.txt"),
-        format!("127.0.0.1:{}->8787/tcp\n", port),
-    )
-    .unwrap();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim).current_dir("/");
-    let r = run(c, &["local", "up", "--port", &port, "--timeout", "10"]);
-    expect(&r, 0);
-    assert!(
-        r.stdout
-            .contains(&format!("grad is running at http://127.0.0.1:{}", port)),
-        "{}",
-        r.stdout
-    );
-    assert!(
-        r.stdout.contains("grad doctor && grad models list"),
-        "{}",
-        r.stdout
-    );
-    assert!(
-        r.stdout
-            .contains(&format!("Web UI: http://127.0.0.1:{}/", port)),
-        "{}",
-        r.stdout
-    );
-    let compose = sb.path("data/gradiated/local/docker-compose.yml");
-    let text = std::fs::read_to_string(&compose).unwrap();
-    // A source build pulls `main`; release.yml bakes the version in (build.rs).
-    assert!(text.contains(&format!(
-        "docker.io/gradiated/grad-server:{}",
-        env!("GRAD_DEFAULT_IMAGE_TAG")
-    )));
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    let files = format!(
-        "-f {} -f {}",
-        compose.display(),
-        sb.path("data/gradiated/local/dev-models.yml").display()
-    );
-    let pull = format!("compose -p grad-local {} pull", files);
-    let up = format!("compose -p grad-local {} up -d", files);
-    assert!(
-        log.find(&pull)
-            .is_some_and(|p| log.find(&up).is_some_and(|u| p < u)),
-        "pulls, then starts: {}",
-        log
-    );
-    let cfg: Value =
-        serde_json::from_str(&std::fs::read_to_string(sb.config_path()).unwrap()).unwrap();
-    let local = &cfg["profiles"]["local"];
-    let admin = local["api_key"].as_str().unwrap();
-    let trainer = local["trainer_key"].as_str().unwrap();
-    assert!(admin.starts_with("grad_local_") && trainer.starts_with("grad_trainer_"));
-    assert_eq!(local["base_url"], format!("http://127.0.0.1:{}", port));
-    assert!(log.contains(&format!("HASH={}", mock::sha256_hex(admin.as_bytes()))));
-    assert!(log.contains(&format!("TRAINER={}", trainer)) && log.contains("AUTH=api_key"));
-    let secrets = local["secrets_key"].as_str().unwrap();
-    assert_eq!(secrets.len(), 44, "32 bytes in base64: {}", secrets);
-    assert!(log.contains(&format!("SECRETS={}", secrets)));
-    // The S3 store's key pair, generated once and passed to compose.
-    let s3_keys = format!(
-        "{}:{}",
-        local["s3_access_key"].as_str().unwrap(),
-        local["s3_secret_key"].as_str().unwrap()
-    );
-    assert!(s3_keys.starts_with("grad") && s3_keys.len() == 20 + 1 + 48);
-    assert!(log.contains(&format!("S3KEYS={}", s3_keys)), "{}", log);
-    // ...and its loopback port, probed like the API's.
-    let s3_port: u16 = log
-        .split("S3=")
-        .skip(1)
-        .find_map(|rest| rest.split(' ').next()?.parse().ok())
-        .expect("GRAD_S3_PORT");
-    assert_ne!(s3_port.to_string(), port);
-    // The admin key reaches docker only as grad-dev-inference's key, which reads the
-    // artifacts it serves; no other service's environment names it.
-    assert_eq!(
-        log.matches(admin).count(),
-        log.matches(&format!("DEVKEY={}", admin)).count(),
-        "{}",
-        log
-    );
-    assert!(srv.count("GET", "/health/ready") >= 1);
-    assert_eq!(
-        srv.last("GET", "/v1/base-models")
-            .unwrap()
-            .header("authorization"),
-        Some(format!("Bearer {}", admin).as_str())
-    );
-
-    // Keys are reused on the next run. Without a terminal it runs in the background with
-    // the core services only: no profile, so the GPU trainer, dev inference and Grafana stay off.
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["--json", "local", "up", "--port", &port, "--no-wait"]);
-    expect(&r, 0);
-    assert_eq!(r.json()["data"]["keys_created"], false);
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    assert!(
-        log.contains(" up -d") && !log.contains("--profile"),
-        "{}",
-        log
-    );
-
-    // The removed --gpu and --observability say where those services went, before starting docker.
-    std::fs::remove_file(sb.path("docker.log")).unwrap();
-    for (flag, pane) in [
-        ("--gpu", "grad-trainer-gpu"),
-        ("--observability", "grafana"),
-    ] {
-        let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim);
-        let r = run(c, &["--json", "local", "up", flag, "--no-wait"]);
-        expect(&r, 2);
-        let err = &r.err_json()["error"];
-        assert!(err["hint"].as_str().unwrap().contains(pane), "{}", err);
-    }
-    assert!(!sb.path("docker.log").exists());
-
-    // Grafana and Prometheus get their ports, and the dashboards beside the compose file, on every up.
-    let stale = sb.path("data/gradiated/local/grafana/overview.json");
-    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
-    std::fs::write(&stale, "{}").unwrap();
-    let grafana = free_port();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim)
-        .env("GRAD_GRAFANA_PORT", grafana.to_string());
-    let r = run(c, &["--json", "local", "up", "--port", &port, "--no-wait"]);
-    expect(&r, 0);
-    assert_eq!(
-        r.json()["data"]["grafana_url"],
-        format!("http://127.0.0.1:{}/", grafana)
-    );
-    let prometheus = r.json()["data"]["ports"]["prometheus"].as_u64().unwrap();
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    assert!(
-        log.contains(&format!("PORT={} GRAFANA={} ", port, grafana)),
-        "{}",
-        log
-    );
-    let platform = sb.path("data/gradiated/local/grafana/grad.json");
-    let dashboard: Value =
-        serde_json::from_str(&std::fs::read_to_string(platform).unwrap()).unwrap();
-    assert_eq!(dashboard["uid"], "grad");
-    // An older CLI's dashboards are gone, so Grafana doesn't provision stale copies.
-    assert!(!sb
-        .path("data/gradiated/local/grafana/overview.json")
-        .exists());
-    assert!(text.contains("./grafana:/var/lib/grafana/dashboards/grad:ro"));
-
-    // status prints the URLs the last `up` chose.
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["--json", "local", "status"]);
-    expect(&r, 0);
-    let d = &r.json()["data"];
-    assert_eq!(d["base_url"], format!("http://127.0.0.1:{}", port));
-    assert_eq!(d["ui_url"], format!("http://127.0.0.1:{}/", port));
-    assert_eq!(d["grafana_url"], format!("http://127.0.0.1:{}/", grafana));
-    assert_eq!(
-        d["prometheus_url"],
-        format!("http://127.0.0.1:{}/", prometheus)
-    );
-    assert_eq!(d["healthy"], true);
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["local", "status"]);
-    expect(&r, 0);
-    assert!(
-        r.stdout
-            .contains(&format!("Grafana:    http://127.0.0.1:{}/", grafana)),
-        "{}",
-        r.stdout
-    );
-    for (args, needle) in [
-        (
-            vec!["local", "down", "--volumes"],
-            "--profile * down --volumes",
-        ),
-        (
-            vec!["local", "logs", "grad-server", "--tail", "50"],
-            "logs --tail 50 grad-server",
-        ),
-        (vec!["local", "status"], " ps"),
-        (
-            vec!["local", "reset", "--yes"],
-            "down --volumes --remove-orphans",
-        ),
-    ] {
-        let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim);
-        let r = run(c, &args);
-        expect(&r, 0);
-        let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-        assert!(log.contains(needle), "{:?}: {}", args, log);
-    }
-    let cfg: Value =
-        serde_json::from_str(&std::fs::read_to_string(sb.config_path()).unwrap()).unwrap();
-    assert!(
-        cfg["profiles"]["local"].get("api_key").is_none()
-            && cfg["profiles"]["local"].get("secrets_key").is_none()
-            && cfg["profiles"]["local"].get("s3_secret_key").is_none(),
-        "reset forgets the keys"
-    );
-
-    // --build needs a checkout; reset needs --yes without a terminal.
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim).current_dir("/");
-    let r = run(c, &["local", "up", "--build"]);
-    expect(&r, 2);
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["local", "reset"]);
-    expect(&r, 2);
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["local", "up", "--file", "missing.yml"]);
-    expect(&r, 2);
-    // --file repeats (or GRAD_COMPOSE_FILE lists files) for compose overrides.
-    let (base, extra) = (sb.path("base.yml"), sb.path("override.yml"));
-    std::fs::write(&base, "name: x\n").unwrap();
-    std::fs::write(&extra, "name: x\n").unwrap();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(
-        c,
-        &[
-            "--json",
-            "local",
-            "up",
-            "--no-wait",
-            "--file",
-            base.to_str().unwrap(),
-            "--file",
-            extra.to_str().unwrap(),
-        ],
-    );
-    expect(&r, 0);
-    let used = r.json()["data"]["compose_files"].clone();
-    assert_eq!(used.as_array().unwrap().len(), 3, "{}", used);
-    assert!(
-        used[2].as_str().unwrap().ends_with("dev-models.yml"),
-        "{}",
-        used
-    );
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim).env(
-        "GRAD_COMPOSE_FILE",
-        format!("{}:{}", base.display(), extra.display()),
-    );
-    let r = run(c, &["local", "down"]);
-    expect(&r, 0);
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    let pair = format!("-f {} -f {}", base.display(), extra.display());
-    assert!(
-        log.contains(&format!("{} -f {} up -d", pair, used[2].as_str().unwrap())),
-        "{}",
-        log
-    );
-    assert!(
-        log.contains(&format!("{} --profile * down", pair)),
-        "{}",
-        log
-    );
-    // Docker missing or failing.
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", sb.path("no-docker-here"));
-    let r = run(c, &["local", "up", "--no-wait"]);
-    expect(&r, 1);
-    assert!(r.stderr.contains("Install Docker"), "{}", r.stderr);
-    let failing = docker_shim(&sb, 3);
-    let spare = free_port().to_string();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &failing);
-    let r = run(c, &["local", "up", "--no-wait", "--port", &spare]);
-    expect(&r, 1);
-    assert!(
-        r.stderr.contains("docker output above") && !r.stderr.contains("in use"),
-        "a free port is not blamed: {}",
-        r.stderr
-    );
-
-    // Every up layers the tiny-model override on the compose file; --dev-models is a no-op now.
-    let shim = docker_shim(&sb, 0);
-    std::fs::remove_file(sb.path("docker.log")).unwrap();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(c, &["local", "up", "--no-wait", "--dev-models"]);
-    expect(&r, 0);
-    assert!(
-        r.stderr.contains("--dev-models is the default now"),
-        "{}",
-        r.stderr
-    );
-    let dev = sb.path("data/gradiated/local/dev-models.yml");
-    assert!(std::fs::read_to_string(&dev)
-        .unwrap()
-        .contains("GRAD_DEV_MODELS: \"1\""));
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    assert!(
-        log.contains(&format!(
-            "-f {} -f {} up -d",
-            compose.display(),
-            dev.display()
-        )),
-        "{}",
-        log
-    );
-    // grad-dev-inference reads artifacts with the local profile's admin key.
-    let cfg: Value =
-        serde_json::from_str(&std::fs::read_to_string(sb.config_path()).unwrap()).unwrap();
-    let admin_key = cfg["profiles"]["local"]["api_key"].as_str().unwrap();
-    assert!(log.contains(&format!("DEVKEY={}\n", admin_key)), "{}", log);
-
-    // --image-tag picks the tag; tags are validated; --build builds instead.
-    let shim = docker_shim(&sb, 0);
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim);
-    let r = run(
-        c,
-        &["local", "up", "--no-wait", "--image-tag", "sha-abc1234"],
-    );
-    expect(&r, 0);
-    let text = std::fs::read_to_string(&compose).unwrap();
-    assert!(text.contains("docker.io/gradiated/grad-trainer:sha-abc1234-gpu"));
-    for bad in [
-        vec!["local", "up", "--image-tag", "a\nb: c"],
-        vec!["local", "up", "--image-tag", "main", "--build"],
-    ] {
-        let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim);
-        expect(&run(c, &bad), 2);
-    }
-    // An image override means the user manages images: no pull.
-    std::fs::remove_file(sb.path("docker.log")).unwrap();
-    let mut c = sb.grad(None);
-    c.env("GRAD_DOCKER", &shim)
-        .env("GRAD_SERVER_IMAGE", "my-server:dev");
-    expect(&run(c, &["local", "up", "--no-wait"]), 0);
-    let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-    assert!(!log.contains(" pull") && log.contains("up -d"), "{}", log);
-
-    // A refused pull (a bad login) or a missing tag fails with a hint before `up`.
-    for (msg, code, hint) in [
-        (
-            "Error response from daemon: pull access denied for gradiated/grad-server, repository does not exist or may require 'docker login'",
-            "image_pull_denied",
-            "docker logout",
-        ),
-        (
-            "Error response from daemon: manifest unknown",
-            "image_not_found",
-            "--image-tag",
-        ),
-    ] {
-        let shim = sb.path("docker-pull-fails.sh");
-        std::fs::write(
-            &shim,
-            format!(
-                "#!/bin/sh\necho \"$@\" >> \"{log}\"\ncase \"$*\" in *pull*) echo \"{msg}\" >&2; exit 18;; esac\nexit 0\n",
-                log = sb.path("docker.log").display()
-            ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        std::fs::remove_file(sb.path("docker.log")).unwrap();
-        let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim).current_dir("/");
-        let r = run(c, &["--json", "local", "up", "--no-wait"]);
-        expect(&r, 1);
-        let err = &r.err_json()["error"];
-        assert_eq!(err["code"], code, "{}", r.stderr);
-        let h = err["hint"].as_str().unwrap_or_default();
-        assert!(h.contains(hint) && h.contains("--build"), "{}", h);
-        let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-        assert!(!log.contains("up -d"), "{}", log);
-
-        // Inside a grad checkout the same failure builds the images from it instead.
-        let checkout = sb.path("checkout");
-        std::fs::create_dir_all(checkout.join("server/sub")).unwrap();
-        std::fs::write(checkout.join("server/docker-compose.yml"), "name: x\n").unwrap();
-        std::fs::remove_file(sb.path("docker.log")).unwrap();
-        let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim)
-            .current_dir(checkout.join("server/sub"));
-        let r = run(c, &["local", "up", "--no-wait"]);
-        expect(&r, 0);
-        assert!(r.stderr.contains("building them from this checkout"), "{}", r.stderr);
-        let log = std::fs::read_to_string(sb.path("docker.log")).unwrap();
-        let source = checkout.join("server/docker-compose.yml");
-        assert!(
-            log.contains(&format!(
-                "{} -f {} up -d --build",
-                source.display(),
-                sb.path("data/gradiated/local/dev-models.yml").display()
-            )),
-            "{}",
-            log
-        );
-        // ...unless a tag was asked for explicitly.
-        let mut c = sb.grad(None);
-        c.env("GRAD_DOCKER", &shim)
-            .current_dir(checkout.join("server/sub"));
-        let r = run(c, &["--json", "local", "up", "--no-wait", "--image-tag", "9.9.9"]);
-        expect(&r, 1);
-        assert_eq!(r.err_json()["error"]["code"], code);
-        std::fs::remove_dir_all(&checkout).unwrap();
-    }
-}
-
-// ---------------------------------------------------------------- interrupt
 
 #[cfg(unix)]
 #[test]
@@ -6271,6 +5911,8 @@ fn eval_env_execs_the_python_runner_with_the_flags_and_its_exit_code() {
             "tasks",
             "--inference-url",
             "http://inference.test/v1",
+            "--reasoning-effort",
+            "low",
             "--inference-key-env",
             "INFERENCE_KEY",
             "--baseline",
@@ -6306,6 +5948,7 @@ fn eval_env_execs_the_python_runner_with_the_flags_and_its_exit_code() {
         ("--models", "base,tuned"),
         ("--dataset", "tasks"),
         ("--inference-url", "http://inference.test/v1"),
+        ("--reasoning-effort", "low"),
         ("--inference-key-env", "INFERENCE_KEY"),
         ("--baseline", "base"),
         ("--max-drop", "0.02"),
@@ -6778,8 +6421,7 @@ fn doctor_checks_health_models_permissions_and_failures() {
 
     // 1. Healthy server + --json schema + key is never leaked in plaintext.
     let mut cmd = sb.grad(None);
-    cmd.env("GRAD_DOCKER", "/nonexistent-docker")
-        .env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
+    cmd.env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
         .env("GRAD_PYTHON", "/nonexistent-python");
     let ok = run(cmd, &["doctor", "--json"]);
     expect(&ok, 0);
@@ -6814,8 +6456,7 @@ fn doctor_checks_health_models_permissions_and_failures() {
         std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let mut cmd = sb.grad(None);
-        cmd.env("GRAD_DOCKER", "/nonexistent-docker")
-            .env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
+        cmd.env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
             .env("GRAD_PYTHON", "/nonexistent-python");
         let perm = run(cmd, &["doctor", "--json"]);
         expect(&perm, 0);
@@ -6847,7 +6488,6 @@ fn doctor_checks_health_models_permissions_and_failures() {
     // 3. Invalid API key fails `grad doctor` with non-zero exit and structured details.
     let mut bad_auth = sb.grad(Some(&srv.url));
     bad_auth
-        .env("GRAD_DOCKER", "/nonexistent-docker")
         .env("GRAD_NVIDIA_SMI", "/nonexistent-nvidia-smi")
         .env("GRAD_PYTHON", "/nonexistent-python");
     let failed = run(bad_auth, &["doctor", "--json"]);

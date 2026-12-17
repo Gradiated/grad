@@ -1,7 +1,7 @@
-"""Starts tests/harness/stack.ts (the shared live stack) for the live integration tests.
+"""Starts grad-test-stack (the shared live stack) for the live integration tests.
 
-Live tests skip cleanly when ``server/api/node_modules`` is missing (run
-``pnpm -C server/api install --frozen-lockfile`` once) or ``GRAD_SKIP_LIVE=1`` is set.
+Live tests skip cleanly when ``grad-test-stack`` is missing (run
+``cargo build --bin grad-test-stack --bin grad-server`` once) or ``GRAD_SKIP_LIVE=1`` is set.
 """
 
 from __future__ import annotations
@@ -15,19 +15,16 @@ from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[3]
-API_DIR = REPO / "server" / "api"
-TSX = API_DIR / "node_modules" / ".bin" / "tsx"
-HARNESS = REPO / "tests" / "harness" / "stack.ts"
+TARGET = REPO / os.environ.get("CARGO_TARGET_DIR", "target")
+HARNESS = REPO / os.environ.get("GRAD_TEST_STACK", TARGET / "debug" / "grad-test-stack")
 
 
 def live_skip_reason(worker: str = "none") -> str | None:
     """Why live tests cannot run here, or ``None``."""
     if os.environ.get("GRAD_SKIP_LIVE") == "1":
         return "GRAD_SKIP_LIVE=1"
-    if not TSX.exists():
-        return f"{TSX} missing (run `pnpm -C server/api install --frozen-lockfile`)"
-    if not HARNESS.exists():
-        return f"{HARNESS} missing"
+    if not HARNESS.exists() and "GRAD_TEST_STACK" not in os.environ:
+        return f"{HARNESS} not built"
     if worker == "torch":
         python = os.environ.get("GRAD_TRAINER_PYTHON")
         if not python or not Path(python).exists():
@@ -41,7 +38,7 @@ class Stack:
     def __init__(
         self, *, cloud: bool = False, worker: str = "none", auth: str = "api_key", timeout: float = 240.0, database_url: str | None = None
     ) -> None:
-        args = [str(TSX), str(HARNESS), "--worker", worker, "--auth", auth]
+        args = [str(HARNESS), "--worker", worker, "--auth", auth]
         if cloud:
             args.append("--cloud")
         if database_url:
@@ -52,7 +49,7 @@ class Stack:
         self._log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
             args,
-            cwd=API_DIR,
+            cwd=REPO,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self._log,

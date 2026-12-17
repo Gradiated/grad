@@ -80,15 +80,9 @@ impl fmt::Display for PlanRunResponse {
             usd(b.teacher_usd),
             usd(b.eval_usd)
         ));
-        let gpu = self
-            .min_gpu_memory_gb
-            // "on one GPU" only for a base with a GPU requirement (the CPU dev models have none).
-            .map(|gb| format!(" on one GPU · needs {} GB of GPU memory", num(gb)))
-            .unwrap_or_default();
         lines.push(format!(
-            "Duration    ~{}{}",
-            duration(self.estimated_duration_s),
-            gpu
+            "Duration    ~{}",
+            duration(self.estimated_duration_s)
         ));
         if let Some(t) = &self.teacher {
             lines.push(format!(

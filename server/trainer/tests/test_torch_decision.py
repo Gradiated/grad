@@ -568,7 +568,7 @@ class LindenPromptTests(TempDirCase):
 
 class ScoreLevelTests(unittest.TestCase):
     """Score answers given as numbers: a rating of score_range, else a level name, else (only when
-    no level name is a number) an index. server/api/src/records.ts validateScoreNumber agrees."""
+    no level name is a number) an index. core/src/decision.rs agrees."""
 
     def test_numbers_name_levels_before_indexes(self) -> None:
         from grad_trainer.errors import RecipeDataError

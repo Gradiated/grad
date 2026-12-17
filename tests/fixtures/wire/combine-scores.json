@@ -1,5 +1,5 @@
 {
-  "description": "Golden test vectors for combineScores(rubric, scores) across server/api (TypeScript) and sdks/python (grad.combine). Every combined value is the exact IEEE-754 weighted mean rounded half away from zero to 4 decimal places (JavaScript Number.prototype.toFixed(4)); missing rubric scores count as 0 and unknown score keys are ignored.",
+  "description": "Golden test vectors for combineScores(rubric, scores) across grad-server (Rust) and sdks/python (grad.combine). Every combined value is the exact IEEE-754 weighted mean rounded half away from zero to 4 decimal places (JavaScript Number.prototype.toFixed(4)); missing rubric scores count as 0 and unknown score keys are ignored.",
   "cases": [
     {
       "name": "empty_rubric",

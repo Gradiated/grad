@@ -42,7 +42,7 @@ from ._errors import AuthenticationError, GradAPIError, GradError, PermissionDen
 from .environments import Action
 from .media import extract_media
 from .policies import TurnRequest, TurnResult, check_policies, info_of
-from .recipes import _thinking
+from .recipes import _reasoning_effort, _thinking
 from .records import TokenSegment, Task, Trajectory
 from .rubrics import Rubric, _as_score, combine
 
@@ -194,6 +194,7 @@ class _Runner:
         metadata: Mapping[str, str],
         thinking: str | None = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.env = env
         self.policy = policy
@@ -205,6 +206,7 @@ class _Runner:
         self.metadata = dict(metadata)
         self.thinking = thinking
         self.preserve_thinking = preserve_thinking
+        self.reasoning_effort = reasoning_effort
         self.tools = env.tools()
         self.events: queue.Queue[tuple[str, _Rollout, Any]] = queue.Queue()
         self.stop = threading.Event()
@@ -322,6 +324,7 @@ class _Runner:
                 seed=None if r.seed is None else r.seed * 1000 + turn,
                 thinking=self.thinking,
                 preserve_thinking=self.preserve_thinking,
+                reasoning_effort=self.reasoning_effort,
                 metadata=self.metadata,
             )
             try:
@@ -544,6 +547,7 @@ def iter_rollout_groups(
     seed: int | None = None,
     thinking: Any = None,
     preserve_thinking: bool | None = None,
+    reasoning_effort: Any = None,
     judges: bool = False,
     metadata: Mapping[str, str] | None = None,
 ) -> Iterator[list[Trajectory]]:
@@ -575,6 +579,7 @@ def iter_rollout_groups(
         seed=seed,
         thinking=thinking,
         preserve_thinking=preserve_thinking,
+        reasoning_effort=reasoning_effort,
         metadata=metadata or {},
     )
     groups: dict[int, list[Trajectory | None]] = {}
@@ -607,6 +612,7 @@ def run_rollouts(
     metadata: Mapping[str, str],
     thinking: Any = None,
     preserve_thinking: bool | None = None,
+    reasoning_effort: Any = None,
     work_by_policy: Sequence[Sequence[tuple[int, Task, int]]] | None = None,
 ) -> Generator[tuple[int, Trajectory], None, None]:
     """Run ``(task_index, task, sample_index)`` rollouts for every policy (``policies[k]``) with
@@ -624,6 +630,7 @@ def run_rollouts(
     thinking_mode: str | None = _thinking(thinking) if thinking is not None else None
     if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
         raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
+    effort_mode: str | None = _reasoning_effort(reasoning_effort) if reasoning_effort is not None else None
     with contextlib.ExitStack() as stack:
         scoped = [stack.enter_context(_policy_scope(p)) for p in policies]
         runners = [
@@ -638,6 +645,7 @@ def run_rollouts(
                 metadata=metadata,
                 thinking=thinking_mode,
                 preserve_thinking=preserve_thinking,
+                reasoning_effort=effort_mode,
             )
             for p in scoped
         ]

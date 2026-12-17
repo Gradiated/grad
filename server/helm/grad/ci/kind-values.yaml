@@ -47,3 +47,5 @@ networkPolicy:
         - podSelector: {matchLabels: {app: seaweedfs}}
       ports:
         - {protocol: TCP, port: 8333}
+redis:
+  url: redis://valkey:6379
