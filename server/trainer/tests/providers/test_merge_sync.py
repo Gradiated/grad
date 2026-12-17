@@ -218,6 +218,25 @@ class MergeSyncTests(unittest.TestCase):
             assert passes_score_filter(record_to_row(record, 0)) == bool(record.get("scores"))
         assert dataset.sync(self.path, provider, full=True).records == 0
 
+    def test_zero_minimum_full_sync_keeps_grad_feedback(self) -> None:
+        dataset = Dataset()
+        traces = [trace("edited")]
+        scores = [score("edited", -0.5), score("edited", "original", score_id="fix", kind="CORRECTION")]
+        filters = {"min_score": 0}
+        dataset.sync(self.path, Provider(traces, scores))
+        ident = Provider().record_id("edited", project="production")
+        prior = dataset.records[ident]
+        prior["metadata"][POLICY] = content_hash({"filters": filters, "sample_rate": 1.0})
+        prior["scores"]["review"] = 0.5
+        prior["expected_output"] = "Grad correction"
+
+        provider = Provider(traces, scores, filters=filters)
+        assert dataset.sync(self.path, provider, full=True).updated_rows == 1
+        updated = dataset.records[ident]
+        assert updated["scores"]["review"] == 0.5
+        assert updated["expected_output"] == "Grad correction"
+        assert passes_score_filter(record_to_row(updated, 0))
+
     def test_score_filter_and_cap_backlog_and_replay(self) -> None:
         dataset = Dataset()
         filter_ = {"min_score": 0.5}
