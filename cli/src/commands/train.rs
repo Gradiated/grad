@@ -7,7 +7,7 @@ use grad_sdk::{
     Artifact, ArtifactFormat, AttemptKind, CheckpointUpdate, Client, CreateOptions,
     Error as SdkError, EvalReport, ListParams, MetricPoint, MetricsQuery, Page, PhaseEvent,
     PlanRunRequest, PlanRunResponse, RecipeKind, Run, RunEvent, RunFilter, RunPhase, RunStatus,
-    Trainer, TrainerMode, TrainerStatus,
+    Trainer, TrainerMode, TrainerStatus, WaitOptions,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -204,36 +204,70 @@ pub fn build_request(a: &RunSpecArgs) -> CliResult<PlanRunRequest> {
     trainfile::build_request(rf)
 }
 
-/// `--dataset` names a pushed dataset. A local file goes to the server only
-/// after the user agrees to push it; scripts get the commands to run instead.
-async fn push_dataset_file(
+/// A local file passed as `--dataset`, which takes a pushed dataset's name.
+struct DatasetFile {
+    path: std::path::PathBuf,
+    name: String,
+}
+
+/// Runs before any request. Scripts, `--json` and `--progress-jsonl` get the
+/// push command instead of a prompt.
+fn dataset_file(
     ctx: &Ctx,
-    spec: &RunSpecArgs,
-    req: &mut PlanRunRequest,
-) -> CliResult<()> {
-    if !crate::commands::data::is_path(&req.dataset) {
-        return Ok(());
-    }
-    let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
-    let file = dataset_file_path(&req.dataset, run_file);
-    if !file.is_file() {
+    dataset: &str,
+    run_file: Option<&std::path::Path>,
+    may_prompt: bool,
+) -> CliResult<Option<DatasetFile>> {
+    if let Some(repo) = dataset.strip_prefix("hf://") {
         return Err(CliError::usage(format!(
-            "--dataset takes a pushed dataset name, and {} looks like a path, but there is no file at {}.",
-            req.dataset,
-            file.display()
+            "Only `grad train --local` reads hf:// datasets directly. To train on a server, import it first:\n  {}\nthen pass --dataset with that name",
+            grad_command(&ctx.global, &["datasets", "import", "hf", repo])
         )));
     }
-    let name = dataset_name_for(&file);
-    let interactive = !ctx.global.is_non_interactive() && std::io::stdin().is_terminal();
-    let (Some(name), true) = (name.clone(), interactive) else {
-        return Err(CliError::usage(push_first_hint(
-            &req.dataset,
-            &file,
+    if !looks_like_file(dataset) {
+        return Ok(None);
+    }
+    let path = std::path::PathBuf::from(dataset);
+    if !path.is_file() {
+        return Err(CliError::usage(format!(
+            "--dataset takes a pushed dataset name, and there is no file at {dataset}."
+        )));
+    }
+    let name = dataset_name_for(&path);
+    let interactive = may_prompt
+        && !ctx.global.is_non_interactive()
+        && std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal();
+    match name {
+        Some(name) if interactive => Ok(Some(DatasetFile { path, name })),
+        name => Err(CliError::usage(push_first_hint(
+            &ctx.global,
+            &path,
             name.as_deref(),
             run_file,
-        )));
-    };
-    let c = &ctx.client().await?;
+        ))),
+    }
+}
+
+/// Dataset names never contain a path separator. A bare `x.jsonl` is a file
+/// only when it exists, so a dataset named `x.jsonl` still works.
+fn looks_like_file(dataset: &str) -> bool {
+    if dataset.contains(['/', '\\']) {
+        return true;
+    }
+    let lower = dataset.to_ascii_lowercase();
+    (lower.ends_with(".jsonl") || lower.ends_with(".json"))
+        && std::path::Path::new(dataset).is_file()
+}
+
+/// Ask, push, wait until the new version is ready, and return its name.
+async fn push_dataset_file(
+    ctx: &Ctx,
+    c: &Client,
+    file: DatasetFile,
+    run_file: Option<&std::path::Path>,
+) -> CliResult<String> {
+    let DatasetFile { path, name } = file;
     let target = match c.datasets().get(&name).await {
         Ok(_) => "adds a version to the existing dataset",
         Err(SdkError::NotFound(_)) => "new dataset",
@@ -242,40 +276,42 @@ async fn push_dataset_file(
     write!(
         std::io::stderr().lock(),
         "--dataset takes a pushed dataset name, and {} is a file.\nPush it to {} as \"{}\" ({})? [y/N] ",
-        req.dataset,
+        path.display(),
         c.base_url(),
         name,
         target
     )?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    // Read on a blocking thread so Ctrl-C still reaches the command's signal handling.
+    let answer = tokio::task::spawn_blocking(|| {
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer).map(|_| answer)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
     if !matches!(answer.trim(), "y" | "Y" | "yes") {
         return Err(CliError::usage(push_first_hint(
-            &req.dataset,
-            &file,
+            &ctx.global,
+            &path,
             Some(&name),
             run_file,
         )));
     }
-    crate::commands::data::push_file(&ctx.out, c, &name, &file, 1000).await?;
+    let d = crate::commands::data::push_file(&ctx.out, c, &name, &path, 1000).await?;
+    if d.ready_version < d.version {
+        ctx.out
+            .note(format!("Waiting for version {} to be ready", d.version));
+        c.datasets()
+            .wait_ready(&name, d.version, &WaitOptions::default())
+            .await?;
+    }
     ctx.out.note(match run_file {
         Some(rf) => format!(
-            "Next time, set `dataset: {name}` in {} to skip the push.",
+            "Next time, set `dataset: \"{name}\"` in {} to skip the push.",
             rf.display()
         ),
         None => format!("Next time, pass `--dataset {name}` to skip the push."),
     });
-    req.dataset = name;
-    Ok(())
-}
-
-/// A relative path in a run file is relative to that file, like its other paths.
-fn dataset_file_path(dataset: &str, run_file: Option<&std::path::Path>) -> std::path::PathBuf {
-    let path = std::path::Path::new(dataset);
-    match run_file.and_then(|f| f.parent()) {
-        Some(dir) if path.is_relative() => dir.join(path),
-        _ => path.to_owned(),
-    }
+    Ok(name)
 }
 
 /// The file's stem as a dataset name: lowercase letters, digits, dots,
@@ -295,20 +331,34 @@ fn dataset_name_for(file: &std::path::Path) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// A copyable `grad` command that targets the same server as this one.
+fn grad_command(global: &crate::cli::Global, args: &[&str]) -> String {
+    let mut words = vec!["grad".to_string()];
+    if let Some(profile) = &global.profile {
+        words.extend(["--profile".into(), super::deploy::shell_quote(profile)]);
+    }
+    if let Some(url) = &global.base_url {
+        words.extend(["--base-url".into(), super::deploy::shell_quote(url)]);
+    }
+    words.extend(args.iter().map(|a| super::deploy::shell_quote(a)));
+    words.join(" ")
+}
+
 fn push_first_hint(
-    dataset: &str,
+    global: &crate::cli::Global,
     file: &std::path::Path,
     name: Option<&str>,
     run_file: Option<&std::path::Path>,
 ) -> String {
-    let name = name.unwrap_or("<name>");
+    let name = name.unwrap_or("NAME");
     let next = match run_file {
-        Some(rf) => format!("then set `dataset: {name}` in {}", rf.display()),
+        Some(rf) => format!("then set `dataset: \"{name}\"` in {}", rf.display()),
         None => format!("then pass --dataset {name}"),
     };
     format!(
-        "--dataset takes a pushed dataset name, and {dataset} is a file. Push it first:\n  grad datasets push {name} {}\n{next}",
-        file.display()
+        "--dataset takes a pushed dataset name, and {} is a file. Push it first:\n  {}\n{next}",
+        file.display(),
+        grad_command(global, &["datasets", "push", name, &file.to_string_lossy()])
     )
 }
 
@@ -521,8 +571,12 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
 
 pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
     let mut req = build_request(&spec)?;
-    push_dataset_file(ctx, &spec, &mut req).await?;
+    let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
+    let file = dataset_file(ctx, &req.dataset, run_file, true)?;
     let c = ctx.client().await?;
+    if let Some(file) = file {
+        req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
+    }
     let out = &ctx.out;
     let spinner = Spinner::start(
         out,
@@ -546,7 +600,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     if a.direct {
         let request = build_request(&a.spec)?;
         if !request.dataset.starts_with("hf://")
-            && !crate::commands::data::is_path(&request.dataset)
+            && !std::path::Path::new(&request.dataset).is_file()
         {
             return Err(CliError::usage(format!(
                 "--local trains on a JSONL file or hf:// dataset, and '{}' is neither. To train on the pushed dataset '{}', leave out --local.",
@@ -565,12 +619,17 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         return plan(ctx, a.spec, true).await;
     }
     let mut req = build_request(&a.spec)?;
-    push_dataset_file(ctx, &a.spec, &mut req).await?;
+    let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
+    let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
+    let pushed = file.is_some();
+    if let Some(file) = file {
+        req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
+    }
     let out = &ctx.out;
     let will_use_tui =
         a.wait && !a.progress_jsonl && tui::enabled(out.json, ctx.global.is_non_interactive());
-    if a.wait && !out.json && !a.progress_jsonl && !will_use_tui {
+    if a.wait && !out.json && !a.progress_jsonl && !will_use_tui && !pushed {
         match c.datasets().get(&req.dataset).await {
             Ok(d) => out.line(format!(
                 "✓ Dataset {}: {} records (version {})",
@@ -2337,37 +2396,40 @@ mod tests {
     }
 
     #[test]
-    fn run_file_dataset_paths_resolve_against_the_run_file() {
-        let rf = std::path::Path::new("configs/run.yaml");
-        assert_eq!(
-            dataset_file_path("./d.jsonl", Some(rf)),
-            std::path::Path::new("configs/./d.jsonl")
-        );
-        assert_eq!(
-            dataset_file_path("/abs/d.jsonl", Some(rf)),
-            std::path::Path::new("/abs/d.jsonl")
-        );
-        assert_eq!(
-            dataset_file_path("./d.jsonl", None),
-            std::path::Path::new("./d.jsonl")
-        );
+    fn only_paths_and_existing_json_files_count_as_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("Train.JSONL");
+        std::fs::write(&file, "{}\n").unwrap();
+        assert!(looks_like_file("./missing.jsonl"));
+        assert!(looks_like_file(file.to_str().unwrap()));
+        assert!(!looks_like_file("support.jsonl"));
+        assert!(!looks_like_file("support-prod"));
     }
 
     #[test]
-    fn push_first_hint_names_the_commands_to_run() {
-        let file = std::path::Path::new("./doodles.jsonl");
+    fn push_first_hint_targets_the_same_server_and_quotes() {
+        let global = crate::cli::Global {
+            profile: Some("local".into()),
+            ..Default::default()
+        };
+        let hint = push_first_hint(
+            &global,
+            std::path::Path::new("./My Set.jsonl"),
+            Some("my-set"),
+            None,
+        );
         assert_eq!(
-            push_first_hint("./doodles.jsonl", file, Some("doodles"), None),
-            "--dataset takes a pushed dataset name, and ./doodles.jsonl is a file. Push it first:\n  grad datasets push doodles ./doodles.jsonl\nthen pass --dataset doodles"
+            hint,
+            "--dataset takes a pushed dataset name, and ./My Set.jsonl is a file. Push it first:\n  grad --profile local datasets push my-set './My Set.jsonl'\nthen pass --dataset my-set"
         );
         let hint = push_first_hint(
-            "./doodles.jsonl",
-            file,
-            None,
+            &global,
+            std::path::Path::new("./123.jsonl"),
+            Some("123"),
             Some(std::path::Path::new("run.yaml")),
         );
         assert!(
-            hint.ends_with("then set `dataset: <name>` in run.yaml"),
+            hint.ends_with("then set `dataset: \"123\"` in run.yaml"),
             "{hint}"
         );
     }

@@ -13,7 +13,7 @@ use crate::{
     tui::inline::sanitize_inline_text,
 };
 
-pub(crate) fn is_path(input: &str) -> bool {
+pub(super) fn is_path(input: &str) -> bool {
     // Preserve the existing `datasets inspect NAME` alias. Never send a missing
     // path to the API even if it happens to contain a legal dataset name.
     input.contains(['/', '\\']) || input.ends_with(".jsonl") || Path::new(input).is_file()

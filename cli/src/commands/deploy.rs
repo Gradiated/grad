@@ -91,7 +91,7 @@ fn timed_out(args: &DeployArgs) -> CliError {
     .hint(hint)
 }
 
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     if !arg.is_empty()
         && arg.bytes().all(|b| {
             b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'_' | b'/' | b':' | b'-')

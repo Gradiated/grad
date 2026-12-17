@@ -3,7 +3,7 @@
 mod csv;
 mod local;
 
-pub(crate) use local::{is_path, read_records};
+pub(crate) use local::read_records;
 
 use grad_sdk::{
     recipes, Client, CreateOptions, DatasetDownloadOptions, DatasetExportFormat,
@@ -28,7 +28,6 @@ use crate::tui::inline::{
     Spinner,
 };
 
-/// `resolved>=0.8` -> ("resolved", ">=0.8"); the server validates the condition.
 /// `grad datasets push`, also used by `grad train` to push a local file first.
 pub(crate) async fn push_file(
     out: &Out,
@@ -63,6 +62,7 @@ pub(crate) async fn push_file(
     Ok(d)
 }
 
+/// `resolved>=0.8` -> ("resolved", ">=0.8"); the server validates the condition.
 fn score_condition(spec: &str) -> CliResult<(String, Value)> {
     let at = spec
         .find(['>', '<', '=', '!'])
