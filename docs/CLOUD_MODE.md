@@ -52,7 +52,7 @@ Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
 2. **`grada_` access tokens** verified locally against `GRAD_CLOUD_JWKS_URL`, then the member's role read with `public.grad_lookup_member_v1`.
-3. **Bare user JWTs** are rejected with `401` before any database lookup. Sign in again to get a scoped access token.
+3. **Bare JWTs** are no longer accepted as session credentials on `/v1`. The old `GRAD_CLOUD_LEGACY_USER_JWTS` setting has no effect. If a previous login returns `401`, run `grad login` again or refresh the console session. Internal service JWTs belong on the private listener only.
 4. **Worker credentials** (`static`, `kubernetes`, or `lease`).
 5. **`grad_` API keys** looked up by digest with `public.grad_lookup_key_v1`.
 
