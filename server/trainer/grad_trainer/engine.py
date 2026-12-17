@@ -172,7 +172,7 @@ class LoraEngine:
         try:
             with setup_step("model_load"):
                 base = self.runtime.adapter.load(self.resolved, self.runtime.backend, packed=True)
-            micro_batch = tc.default_micro_batch_tokens(base) if self._auto_batch else self.micro_batch_tokens
+            micro_batch = tc.default_micro_batch_tokens(base, self.device) if self._auto_batch else self.micro_batch_tokens
             with setup_step("adapter"):
                 model, lora = self.runtime.adapter.attach(
                     base, self.resolved, self._initial_adapter, self._initial_adapter_dir, False, sample_only=True
@@ -234,7 +234,7 @@ class LoraEngine:
         runtime: TorchRuntime | None = None,
     ) -> LoraEngine:
         """The base from the models cache plus a fresh LoRA, or the adapter in ``adapter_dir``
-        (an artifact's or a saved state's). ``gradient_checkpointing`` None: on CUDA only.
+        (an artifact's or a saved state's). ``gradient_checkpointing`` None: on accelerators only.
         When ``sample_only=True``, skips optimizer creation and gradient buffers (and on CUDA
         defers loading a duplicate in-process PyTorch copy when colocated vLLM can serve the
         session directly)."""
@@ -276,7 +276,7 @@ class LoraEngine:
                 else tc.validate_lora_adapter_dir(adapter_dir, adapter, resolved)
             )
             max_len = tc.text_max_len(config, max_seq_len)
-            mbt = micro_batch_tokens or tc.default_micro_batch_tokens_for_params(est_bytes // 2)
+            mbt = micro_batch_tokens or tc.default_micro_batch_tokens_for_params(est_bytes // 2, device)
             torch.manual_seed(seed)
             engine = cls(
                 runtime=runtime,
@@ -319,7 +319,7 @@ class LoraEngine:
             lora=lora,
             device=device,
             max_len=max_len,
-            micro_batch_tokens=micro_batch_tokens or tc.default_micro_batch_tokens(base),
+            micro_batch_tokens=micro_batch_tokens or tc.default_micro_batch_tokens(base, device),
             template_revision=template_revision or resolved.template_revision,
             work_dir=work_dir,
             sample_only=sample_only,

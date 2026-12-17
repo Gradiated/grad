@@ -27,7 +27,7 @@ class DeviceBackend:
         return (8 if large else 4) * micro_batch_tokens
 
     def checkpointing(self, override: bool | None) -> bool:
-        return self.device.type == "cuda" if override is None else override
+        return self.device.type != "cpu" if override is None else override
 
 
 class LoraStrategy:

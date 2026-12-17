@@ -50,6 +50,13 @@ class LocalRun:
             (directory / "resumed_from").write_text(str(resume.checkpoint_dir.resolve()))
         return cls(directory, resume)
 
+    @property
+    def retry_from(self) -> ResumeState | None:
+        """This run's newest checkpoint, or the one it started from when it has saved none."""
+        if self.latest is None:
+            return self.resume
+        return ResumeState(int(self.latest.name.split("-")[1]), self.latest)
+
     def save(self, step: int, _score: float | None, source: Path, _metadata: dict) -> None:
         # The runner writes under this directory and removes source after the
         # callback. Rename on the same filesystem and publish only complete state.

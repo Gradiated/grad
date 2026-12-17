@@ -193,19 +193,28 @@ def parameter_count(model: torch.nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
-def default_micro_batch_tokens_for_params(param_count: int) -> int:
-    """Tokens per forward/backward chunk at the defaults, by base parameter count (measured on 80 GB)."""
+def default_micro_batch_tokens_for_params(param_count: int, device: torch.device | None = None) -> int:
+    """Tokens per forward/backward chunk at the defaults, by base parameter count (measured on 80 GB).
+
+    Apple Metal trains in fp32 without fused varlen/linear-attention kernels in shared unified
+    memory, so cap its automatic micro-batch chunk at 2,048 tokens (effective batch size stays
+    unchanged via gradient accumulation).
+    """
     billions = param_count / 1e9
     if billions <= 16:
-        return 16384
-    if billions <= 24:
-        return 8192
-    return 4096
+        tokens = 16384
+    elif billions <= 24:
+        tokens = 8192
+    else:
+        tokens = 4096
+    if device is not None and device.type == "mps":
+        return min(tokens, 2048)
+    return tokens
 
 
-def default_micro_batch_tokens(model: torch.nn.Module) -> int:
+def default_micro_batch_tokens(model: torch.nn.Module, device: torch.device | None = None) -> int:
     """Tokens per forward/backward chunk at the defaults, by base model size (measured on 80 GB)."""
-    return default_micro_batch_tokens_for_params(parameter_count(model))
+    return default_micro_batch_tokens_for_params(parameter_count(model), device=device)
 
 
 # -- varlen attention -----------------------------------------------------------------------
@@ -496,7 +505,7 @@ def load_lora(
 def use_gradient_checkpointing(spec: TrainSpec, device: torch.device) -> bool:
     value = spec.raw.get("gradient_checkpointing", "auto")
     if value == "auto":
-        return nvidia(device)
+        return device.type != "cpu"
     return bool(value)
 
 

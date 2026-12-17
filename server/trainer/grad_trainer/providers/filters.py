@@ -83,7 +83,12 @@ class Filters:
         return parse_time(self.raw.get("to"))
 
     def score_rule(self) -> dict[str, Any] | None:
-        rule = {k: self.raw[k] for k in SCORE_KEYS if self.raw.get(k) not in (None, False)}
+        rule: dict[str, Any] = {}
+        if self.raw.get("has_feedback") is True:
+            rule["has_feedback"] = True
+        min_score = self.raw.get("min_score")
+        if min_score is not None:
+            rule["min_score"] = min_score
         return rule or None
 
     def matches(self, record: Mapping[str, Any]) -> bool:
