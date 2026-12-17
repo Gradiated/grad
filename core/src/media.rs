@@ -28,7 +28,8 @@ fn image_uri(url: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<()> {
+/// Validate every media part and report whether the record contains any.
+pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<bool> {
     let mut images = 0;
     for field in [
         &record["messages"],
@@ -75,5 +76,5 @@ pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<()> {
     if images > MAX_IMAGES {
         return Err(invalid("A training example may include at most 8 images"));
     }
-    Ok(())
+    Ok(images > 0)
 }

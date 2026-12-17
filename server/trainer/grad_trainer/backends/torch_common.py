@@ -21,6 +21,7 @@ from ..config import OptimizerSpec, TrainSpec
 from ..devices import active_accelerator
 from ..errors import RecipeConfigError
 from ..models import ResolvedModel
+from ..sft_memory import default_micro_batch_tokens_for_params
 
 DEFAULT_LORA_TARGETS = (
     "q_proj",
@@ -191,16 +192,6 @@ def uses_varlen(model: Any) -> bool:
 
 def parameter_count(model: torch.nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
-
-
-def default_micro_batch_tokens_for_params(param_count: int) -> int:
-    """Tokens per forward/backward chunk at the defaults, by base parameter count (measured on 80 GB)."""
-    billions = param_count / 1e9
-    if billions <= 16:
-        return 16384
-    if billions <= 24:
-        return 8192
-    return 4096
 
 
 def default_micro_batch_tokens(model: torch.nn.Module) -> int:

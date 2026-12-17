@@ -155,6 +155,26 @@ expert (Qwen) and the dense MLP (Gemma). On CPU, and with `GRAD_TRAINER_VARLEN=0
 trains padded rows. On CUDA, linear attention runs fla-core's kernels (the GPU image ships them;
 CPU runs transformers' PyTorch version, which is correct and slower).
 
+### Local SFT memory estimates
+
+`grad train --local --plan` estimates training-step memory for text-only LoRA on the five catalog Qwen3.5 and Qwen3.8 models. It uses the longest eligible rendered row across both splits. The runtime repeats the sizing after tokenization. A manual `--micro-batch-tokens` takes precedence. The device-dependent choice stays outside the saved training configuration so automatic runs can resume on different hardware.
+
+The target is 90% of the scheduling budget. CUDA also limits it to free memory plus this process's PyTorch reservations. Grad chooses the largest whole number of longest rows within that target and the existing model-size ceiling. A single row always runs intact. When one row exceeds the target, Grad warns and chooses a smaller cap for the remaining rows. Shorter rows can share a pass, so the actual number of passes per step can differ from the preview.
+
+The model includes frozen weights, FP32 trainable parameters and gradients, two AdamW moments, saved activations and a chunked cross-entropy workspace (three FP32 vocabulary buffers for up to 1,024 positions). The unsplit estimate assumes every row is as long as the longest one. These are planning estimates, not a fit guarantee or an estimate for export.
+
+- **Metal** uses FP32 weights. For each pinned decoder shape, a CPU probe counts distinct non-parameter tensor storage retained for backward in the reference linear and full attention layers. It takes the larger per-token count at widths 128 and 512 and weights the layers 3 to 1. The estimate adds a dense attention matrix per full attention layer and charges rows in 64-token DeltaNet chunks. These storage counts do not measure Metal allocator peaks.
+- **BF16 CUDA** uses the [H100 measurements below](#gpu-memory-and-throughput) as reference points. It subtracts rank-32 state, weights and loss workspace, then scales the residual with padded tokens relative to the default token ceiling, with a floor for checkpointed layer inputs. The original padding distribution is unknown. Different kernels and GPU models can change the peak.
+
+To reproduce the CPU storage counts or compare estimates to real hardware, run from `server/trainer` with the pinned trainer dependencies.
+
+```bash
+GRAD_SFT_STORAGE_PROBE=1 PYTHONPATH=. python -m unittest discover -s tests -p test_sft_memory_hardware.py
+GRAD_SFT_MEMORY_CALIBRATE=1 GRAD_TRAINER_DEVICE=mps PYTHONPATH=. python -m unittest discover -s tests -p test_sft_memory_hardware.py
+```
+
+The second command uses cached Qwen3.5-0.8B weights and synthetic examples. Set `GRAD_SFT_MEMORY_MODEL` to change the catalog model or use `GRAD_TRAINER_DEVICE=cuda:0`. It reports one JSON line per shape, including estimated and measured GiB and signed error. CUDA reports peak reserved memory. Metal samples driver allocations every 5 ms and can miss brief peaks.
+
 ### GPU memory and throughput
 
 Measured on one H100 80 GB with SFT (LoRA rank 32, batch 128, gradient

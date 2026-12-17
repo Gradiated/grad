@@ -298,6 +298,8 @@ pub struct Counts {
     pub truncated: usize,
     pub eval_tokens: usize,
     pub limit: usize,
+    pub max_tokens: usize,
+    pub eligible_train_items: usize,
     assistants: usize,
     reasoning: bool,
 }
@@ -537,6 +539,12 @@ pub fn measure(
                     };
                     (tokens, reason)
                 };
+                // A long row can drive peak memory on either split, even when its
+                // training targets are uncertain and excluded from the schedule.
+                if recipe.kind == "sft" && reason.is_none() {
+                    counts.max_tokens = counts.max_tokens.max(tokens.total.min(limit));
+                    counts.eligible_train_items += usize::from(!eval);
+                }
                 // Only tokenization can confirm truncation. Keep these records eligible,
                 // but estimate the schedule using rows likely to survive when possible.
                 if recipe.sft_v3 && reason.is_none() && (tokens.trained == 0 || tokens.media_cut) {
@@ -591,6 +599,8 @@ pub fn measure(
         let basis = if counts.items == 0 && uncertain.items > 0 {
             counts = Counts {
                 usable: counts.usable,
+                max_tokens: counts.max_tokens,
+                eligible_train_items: counts.eligible_train_items,
                 eval_tokens: counts.eval_tokens + uncertain.eval_tokens,
                 ..uncertain
             };
