@@ -290,3 +290,25 @@ func TestEventsFollowFailsFastWhenTheServerIsDown(t *testing.T) {
 		t.Fatalf("took %s", took)
 	}
 }
+
+func TestEventsResumeAfterLastDeliveredEventWhenAReplayDropsAgain(t *testing.T) {
+	ctx := context.Background()
+	page, blocks := loadEvents(t)
+	events, _ := sseRoute(t, blocks[:8], blocks[2:4], blocks[8:])
+	f := newFake(t, map[string]route{"GET /v1/runs/" + page.RunID + "/events": events})
+	c, _ := f.client(grad.WithMaxRetries(0))
+	got, err := grad.Collect(c.Runs.Events(ctx, page.RunID, grad.EventsOptions{Follow: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(page.Data) || got[len(got)-1].Type != grad.EventCompleted {
+		t.Fatalf("got %d events, want %d ending in completion", len(got), len(page.Data))
+	}
+	var lastIDs []string
+	for _, req := range f.requests() {
+		lastIDs = append(lastIDs, req.Header.Get("Last-Event-ID"))
+	}
+	if fmt.Sprint(lastIDs) != fmt.Sprintf("[ %d %d]", got[7].Seq, got[7].Seq) {
+		t.Fatalf("Last-Event-ID per connection %v, want the last delivered event on both reconnects", lastIDs)
+	}
+}

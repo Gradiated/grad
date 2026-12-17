@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
+	"time"
 
 	grad "github.com/Gradiated/grad/sdks/go"
 )
@@ -116,6 +118,21 @@ func TestDownloadWritesTheExportsFiles(t *testing.T) {
 	if b, _ := os.ReadFile(out); string(b) != "{\"id\":\"a\"}\n{\"id\":\"b\"}\n" {
 		t.Fatalf("jsonl %q", b)
 	}
+	// Compare with a normal export file so this works with restrictive umasks too.
+	control := filepath.Join(filepath.Dir(out), "control")
+	if err := os.WriteFile(control, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mode := func(path string) os.FileMode {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Mode().Perm()
+	}
+	if got, want := mode(out), mode(control); got != want {
+		t.Fatalf("download permissions %o, want %o", got, want)
+	}
 	body := f.last("POST", "/v1/datasets/logs/exports").JSON(t)
 	if !reflect.DeepEqual(body, map[string]any{"format": "jsonl", "version": 4.0}) {
 		t.Fatalf("body %v", body)
@@ -161,6 +178,27 @@ func TestDownloadWritesTheExportsFiles(t *testing.T) {
 			t.Fatalf("part %d %q", i, b)
 		}
 	}
+
+	t.Run("literal directory through symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows resolves .. lexically")
+		}
+		sub := filepath.Join(dir, "team", "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "link")
+		if err := os.Symlink(sub, link); err != nil {
+			t.Fatal(err)
+		}
+		dest := link + "/../export[1]"
+		if _, err := c.Datasets.Download(ctx, "logs", dest, grad.DownloadOptions{Format: grad.DownloadParquet}); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, "team", "export[1]", "part-00000.parquet")); err != nil || string(b) != "PAR1-zero" {
+			t.Fatalf("misplaced part: %q, %v", b, err)
+		}
+	})
 
 	// A failed export is an error; a bad format never reaches the server.
 	failed := files("jsonl")
@@ -213,5 +251,92 @@ func TestDownloadFetchesEachFilesURLFreshAfterTheFirst(t *testing.T) {
 	}
 	if f.count("GET", "/files/b-expired") != 0 || f.count("GET", "/files/a2") != 0 {
 		t.Fatalf("used a stale or unneeded URL: %v", f.requests())
+	}
+
+	// Fail after the first part. The previous output and another download's stage survive.
+	other := filepath.Join(filepath.Dir(out), ".grad-export-other.part")
+	if err := os.WriteFile(other, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	routes["GET /files/b"] = raw([]byte("invalid gzip"))
+	if _, err := c.Datasets.Download(ctx, "logs", out, grad.DownloadOptions{}); err == nil {
+		t.Fatal("expected a gzip error")
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != "{\"id\":\"a\"}\n{\"id\":\"b\"}\n" {
+		t.Fatalf("previous export changed: %q, %v", b, err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(out))
+	if err != nil || len(entries) != 2 || entries[0].Name() != filepath.Base(other) {
+		t.Fatalf("unexpected files after failure: %v, %v", entries, err)
+	}
+}
+
+func TestConcurrentDownloadsStageTheirFilesIndependently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	partTwoRequested := make(chan struct{})
+	resumePartTwo := make(chan struct{})
+	start := gzipped(t, "{\"id\":\"first\",\"part\":1}\n")
+	finish := gzipped(t, "{\"id\":\"first\",\"part\":2}\n")
+	second := gzipped(t, "{\"id\":\"second\"}\n")
+	routes := map[string]route{
+		"GET /files/first-1": raw(start),
+		"GET /files/first-2": func(w http.ResponseWriter, r *http.Request, _ []byte) {
+			close(partTwoRequested)
+			select {
+			case <-resumePartTwo:
+				_, _ = w.Write(finish)
+			case <-r.Context().Done():
+			}
+		},
+		"GET /files/second": raw(second),
+	}
+	f := newFake(t, routes)
+	export := func(name string, parts ...string) route {
+		files := make([]map[string]any, 0, len(parts))
+		for _, part := range parts {
+			files = append(files, map[string]any{"url": f.srv.URL + "/files/" + part, "bytes": 1, "rows": 1})
+		}
+		return jsonValue(200, map[string]any{
+			"id": "dse_" + name, "dataset": name, "version": 1, "format": "jsonl", "status": "completed",
+			"files": files, "error": nil, "created_at": "x", "finished_at": nil,
+		})
+	}
+	routes["POST /v1/datasets/first/exports"] = export("first", "first-1", "first-2")
+	routes["GET /v1/datasets/first/exports/dse_first"] = export("first", "first-1", "first-2")
+	routes["POST /v1/datasets/second/exports"] = export("second", "second")
+	c, _ := f.client()
+	path := filepath.Join(t.TempDir(), "logs.jsonl")
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Datasets.Download(ctx, "first", path, grad.DownloadOptions{})
+		done <- err
+	}()
+	select {
+	case <-partTwoRequested:
+	case <-ctx.Done():
+		t.Fatal("first download did not reach its second part")
+	}
+	stages, err := os.ReadDir(filepath.Dir(path))
+	if err != nil || len(stages) != 1 || !stages[0].IsDir() {
+		t.Errorf("expected a private staging directory: %v, %v", stages, err)
+	} else if info, err := stages[0].Info(); err != nil || (runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0) {
+		t.Errorf("incomplete export is exposed: %v, %v", info, err)
+	}
+	_, err = c.Datasets.Download(ctx, "second", path, grad.DownloadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "{\"id\":\"second\"}\n" {
+		t.Fatalf("second download: got %q, err %v", got, err)
+	}
+	close(resumePartTwo)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || string(got) != "{\"id\":\"first\",\"part\":1}\n{\"id\":\"first\",\"part\":2}\n" {
+		t.Fatalf("last completed download: got %q, err %v", got, err)
 	}
 }

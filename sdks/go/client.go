@@ -52,13 +52,14 @@ type Client struct {
 	// Trainers start LoRAs you drive op by op (custom training loops).
 	Trainers *TrainersService
 
-	baseURL    string
-	apiKey     string
-	httpClient *http.Client
-	configErr  error
-	sleep      func(ctx context.Context, d time.Duration) error
-	rand       func() float64
-	now        func() time.Time
+	baseURL     string
+	apiKey      string
+	httpClient  *http.Client
+	configErr   error
+	sleep       func(ctx context.Context, d time.Duration) error
+	rand        func() float64
+	now         func() time.Time
+	customClock bool
 
 	// identity caches the credential's Cloud workspace and organization (deployed models).
 	identityMu sync.Mutex
@@ -152,7 +153,9 @@ func WithSleep(fn func(ctx context.Context, d time.Duration) error) Option {
 // WithRand replaces the jitter source (values in [0, 1)).
 func WithRand(fn func() float64) Option { return func(s *settings) { s.rand = fn } }
 
-// WithClock replaces time.Now for wait timeouts (tests use a fake clock).
+// WithClock replaces time.Now for poll timeouts (tests use a fake clock).
+// An injected clock is checked between requests. Use ctx to bound in-flight
+// requests, since a custom clock cannot schedule a wall-clock timer.
 func WithClock(now func() time.Time) Option { return func(s *settings) { s.now = now } }
 
 // WithEnv replaces os.Getenv when resolving configuration (tests).
@@ -269,7 +272,7 @@ func NewClient(opts ...Option) *Client {
 			opt(s)
 		}
 	}
-	c := &Client{sleep: s.sleep, rand: s.rand, now: s.now}
+	c := &Client{sleep: s.sleep, rand: s.rand, now: s.now, customClock: s.now != nil}
 	if c.sleep == nil {
 		c.sleep = sleepContext
 	}
