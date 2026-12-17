@@ -161,16 +161,22 @@ func (s *DatasetsService) writeExport(ctx context.Context, count int, urlOf func
 		}
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	// Keep the original parent, including any symlink followed by "..", just as Rename does.
+	dir, _ := filepath.Split(path)
+	if dir == "" {
+		dir = "."
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("grad: %w", err)
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".grad-export-*")
+	stage, err := os.MkdirTemp(dir, ".grad-export-*")
 	if err != nil {
 		return fmt.Errorf("grad: %w", err)
 	}
-	tmp := f.Name()
-	defer os.Remove(tmp)
-	if err := f.Close(); err != nil {
+	defer os.RemoveAll(stage)
+	// Stage privately but preserve the normal export permissions and the caller's umask.
+	tmp := stage + string(os.PathSeparator) + "export"
+	if err := os.WriteFile(tmp, nil, 0o644); err != nil {
 		return fmt.Errorf("grad: %w", err)
 	}
 	// gzip members concatenate into one valid gzip file; plain JSONL is gunzipped.

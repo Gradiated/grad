@@ -8,7 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
-- Fix concurrent Go SDK dataset downloads so each complete export is staged independently.
+- Go SDK: concurrent downloads to one JSONL or single-file Parquet path now stage each download independently.
 - `grad deploy` now honors `--thinking on` and `--thinking off` in curl, Python and interactive chat. With `auto`, the serving template chooses the mode.
 - Idle GPU workers compile Qwen3.5+ training kernels before they claim a job. A Qwen3.5+ job on a worker that finished it no longer waits about 2 min for them at its first step. While kernels compile, the run status says "Compiling GPU kernels" instead of "Preparing the first training step". Set `GRAD_KERNEL_PREWARM=0` to turn it off.
 

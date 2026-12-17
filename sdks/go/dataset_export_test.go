@@ -117,6 +117,21 @@ func TestDownloadWritesTheExportsFiles(t *testing.T) {
 	if b, _ := os.ReadFile(out); string(b) != "{\"id\":\"a\"}\n{\"id\":\"b\"}\n" {
 		t.Fatalf("jsonl %q", b)
 	}
+	// Compare with a normal export file so this works with restrictive umasks too.
+	control := filepath.Join(filepath.Dir(out), "control")
+	if err := os.WriteFile(control, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mode := func(path string) os.FileMode {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Mode().Perm()
+	}
+	if got, want := mode(out), mode(control); got != want {
+		t.Fatalf("download permissions %o, want %o", got, want)
+	}
 	body := f.last("POST", "/v1/datasets/logs/exports").JSON(t)
 	if !reflect.DeepEqual(body, map[string]any{"format": "jsonl", "version": 4.0}) {
 		t.Fatalf("body %v", body)
