@@ -7,6 +7,7 @@
 //! Reuses the native-ANSI palette and terminal lifecycle from [`super`] so light and dark themes
 //! both work cleanly (`NO_COLOR=1` drops colors).
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
 use ratatui::Frame;
 use serde_json::{json, Value};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use unicode_width::UnicodeWidthChar;
 
@@ -578,6 +579,8 @@ impl Model {
                             ReasoningReplay::Always => true,
                         };
                     if !has_answer && !replay_reasoning {
+                        // Omit the pair together. The template would render an empty
+                        // assistant turn, and a lone prompt breaks role alternation.
                         continue;
                     }
                     if let Some(user_text) = user {
@@ -601,6 +604,30 @@ impl Model {
             out.push(json!({"role": "user", "content": user_text}));
         }
         out
+    }
+
+    fn apply_stream_batch(
+        &mut self,
+        first: Option<StreamEvent>,
+        events: &mut UnboundedReceiver<StreamEvent>,
+    ) {
+        let Some(event) = first else {
+            // The request owns every sender. Closure after the queue drains
+            // means the worker exited without reporting a terminal result.
+            if let Some(active) = &self.active {
+                self.fail_turn(
+                    active.id,
+                    "Chat request ended unexpectedly. Use /retry to try again.".into(),
+                );
+            }
+            return;
+        };
+        self.apply_stream_event(event);
+        // Batch the current backlog without starving keyboard events.
+        for _ in 0..events.len() {
+            let Ok(queued) = events.try_recv() else { break };
+            self.apply_stream_event(queued);
+        }
     }
 
     fn apply_stream_event(&mut self, event: StreamEvent) {
@@ -2165,12 +2192,18 @@ async fn run_chat_request(req_cfg: ChatRequest, stop: oneshot::Receiver<()>) {
     let mut progress = StreamProgress::default();
     let id = req_cfg.gen_id;
     let tx = req_cfg.tx.clone();
-    // The worker is the sole source of terminal events. Esc takes effect at an
-    // await point, after all deltas, errors and usage in the current chunk.
-    tokio::select! {
-        biased;
-        _ = stop => {}
-        _ = read_chat_response(req_cfg, &mut progress) => return,
+    {
+        // Once the provider finishes the choice, even Esc must wait for the
+        // bounded trailer read. A late error still invalidates the answer.
+        let (choice_finished, trailers) = oneshot::channel();
+        let response = read_chat_response(req_cfg, &mut progress, choice_finished);
+        tokio::pin!(response);
+        tokio::select! {
+            biased;
+            _ = trailers => return response.await,
+            _ = stop => {}
+            _ = &mut response => return,
+        }
     }
     let _ = tx.send(StreamEvent::Done {
         id,
@@ -2180,7 +2213,11 @@ async fn run_chat_request(req_cfg: ChatRequest, stop: oneshot::Receiver<()>) {
     });
 }
 
-async fn read_chat_response(req_cfg: ChatRequest, progress: &mut StreamProgress) {
+async fn read_chat_response(
+    req_cfg: ChatRequest,
+    progress: &mut StreamProgress,
+    choice_finished: oneshot::Sender<()>,
+) {
     let ChatRequest {
         oauth,
         http,
@@ -2305,6 +2342,7 @@ async fn read_chat_response(req_cfg: ChatRequest, progress: &mut StreamProgress)
 
         // A finish_reason completes the choice. Allow trailing usage or errors,
         // but bound the wait even if a provider keeps sending heartbeats.
+        let mut choice_finished = Some(choice_finished);
         let mut trailing_deadline = None;
         let mut extended = false;
         let mut drained_deadline = false;
@@ -2370,6 +2408,9 @@ async fn read_chat_response(req_cfg: ChatRequest, progress: &mut StreamProgress)
                 match decoder.push(byte) {
                     Ok(Some(chunk)) => {
                         if chunk.finished && trailing_deadline.is_none() {
+                            if let Some(finished) = choice_finished.take() {
+                                let _ = finished.send(());
+                            }
                             trailing_deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_secs(2));
                         }
@@ -2532,6 +2573,30 @@ impl Drop for BracketedPasteGuard {
     }
 }
 
+// Keep follow-ups in order until the worker has finalized history. Ctrl-C
+// remains available even while waiting for a trailer.
+async fn next_input(
+    events: &mut UnboundedReceiver<Event>,
+    deferred: &mut VecDeque<Event>,
+    stopping: bool,
+) -> Option<Event> {
+    if !stopping {
+        if let Some(event) = deferred.pop_front() {
+            return Some(event);
+        }
+        return events.recv().await;
+    }
+    while let Some(event) = events.recv().await {
+        if matches!(&event, Event::Key(key) if key.code == KeyCode::Char('c')
+            && key.modifiers.contains(KeyModifiers::CONTROL) && key.kind != KeyEventKind::Release)
+        {
+            return Some(event);
+        }
+        deferred.push_back(event);
+    }
+    None
+}
+
 /// Launch the interactive deploy playground on the alternate screen.
 /// Returns cleanly once the user presses `Esc` / `Ctrl-C` / `/exit`, restoring the terminal.
 pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<()> {
@@ -2546,7 +2611,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
     let mut model = Model::new(cfg);
 
     let (ev_tx, mut ev_rx) = unbounded_channel::<Event>();
-    let (stream_tx, mut stream_rx) = unbounded_channel::<StreamEvent>();
+    let mut stream_rx = unbounded_channel::<StreamEvent>().1;
 
     // Dedicated blocking reader thread for crossterm keyboard/resize events.
     let stop_reader = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2571,7 +2636,9 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
     draw_and_measure(&mut term, &mut model)?;
 
     let mut dirty = false;
+    let mut deferred_input = VecDeque::new();
     loop {
+        let stopping = model.is_streaming() && stop_request.is_none();
         tokio::select! {
             _ = ticker.tick() => {
                 let had_toast = model.toast.is_some();
@@ -2581,7 +2648,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                     dirty = false;
                 }
             }
-            Some(ev) = ev_rx.recv() => {
+            Some(ev) = next_input(&mut ev_rx, &mut deferred_input, stopping) => {
                 match ev {
                     Event::Key(key) => {
                         match model.handle_key(key) {
@@ -2616,6 +2683,8 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                                 let now = Instant::now();
                                 let gen_id = model.start_turn(prompt, now);
                                 let payload_messages = model.api_messages();
+                                let (stream_tx, events) = unbounded_channel();
+                                stream_rx = events;
                                 let (stop, cancelled) = oneshot::channel();
                                 stop_request = Some(stop);
                                 tokio::spawn(run_chat_request(ChatRequest {
@@ -2630,7 +2699,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                                     max_tokens: model.max_tokens,
                                     try_stream: model.supports_streaming,
                                     gen_id,
-                                    tx: stream_tx.clone(),
+                                    tx: stream_tx,
                                 }, cancelled));
                                 dirty = true;
                             }
@@ -2650,8 +2719,8 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                     dirty = false;
                 }
             }
-            Some(sev) = stream_rx.recv() => {
-                model.apply_stream_event(sev);
+            first = stream_rx.recv(), if model.is_streaming() => {
+                model.apply_stream_batch(first, &mut stream_rx);
                 if !model.is_streaming() {
                     stop_request = None;
                 }
@@ -2907,30 +2976,59 @@ mod tests {
         }
     }
 
-    #[test]
-    fn queued_completion_wins_over_escape() {
-        let mut m = Model::new(sample_config());
-        let id = m.start_turn("hi".into(), Instant::now());
-        assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::StopGeneration);
-        m.apply_stream_event(StreamEvent::Delta {
-            id,
-            content: "hello".into(),
-            reasoning: String::new(),
-        });
-        m.apply_stream_event(StreamEvent::Done {
-            id,
-            stopped: false,
-            prompt_tokens: Some(3),
-            completion_tokens: Some(2),
-        });
-        assert!(m.toast.is_none());
-        assert_eq!(
-            m.api_messages(),
-            vec![
-                json!({"role":"user","content":"hi"}),
-                json!({"role":"assistant","content":"hello"}),
-            ]
-        );
+    #[tokio::test]
+    async fn cancellation_defers_followups_in_order_but_allows_ctrl_c() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut deferred = VecDeque::new();
+        let followup = [
+            Event::Paste("next".into()),
+            Event::Key(key(KeyCode::Enter)),
+            Event::Key(key(KeyCode::Esc)),
+        ];
+        for event in &followup {
+            tx.send(event.clone()).unwrap();
+        }
+        let exit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        tx.send(exit.clone()).unwrap();
+        drop(tx);
+        assert_eq!(next_input(&mut rx, &mut deferred, true).await, Some(exit));
+        for event in followup {
+            assert_eq!(next_input(&mut rx, &mut deferred, false).await, Some(event));
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_exit_drains_queued_completion_or_fails_the_turn() {
+        for completed in [false, true] {
+            let mut m = Model::new(sample_config());
+            let id = m.start_turn("hi".into(), Instant::now());
+            let (tx, mut rx) = unbounded_channel();
+            tx.send(StreamEvent::Delta {
+                id,
+                content: "hello".into(),
+                reasoning: String::new(),
+            })
+            .unwrap();
+            if completed {
+                tx.send(StreamEvent::Done {
+                    id,
+                    stopped: false,
+                    prompt_tokens: Some(3),
+                    completion_tokens: Some(2),
+                })
+                .unwrap();
+            }
+            drop(tx);
+            assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::StopGeneration);
+            m.apply_stream_batch(rx.recv().await, &mut rx);
+            if !completed {
+                m.apply_stream_batch(rx.recv().await, &mut rx);
+                assert!(m.messages.last().unwrap().content.contains("/retry"));
+            }
+            assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::Exit);
+            assert!(m.toast.is_none());
+            assert_eq!(m.api_messages().is_empty(), !completed);
+        }
     }
 
     #[test]
@@ -3039,21 +3137,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn escape_preserves_received_usage_and_respects_terminal_errors() {
-        for reason in ["stop", "error", ""] {
+    async fn escape_preserves_usage_and_waits_for_a_delayed_error_after_finish() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (reason, trailing_error) in [
+            ("stop", true),
+            ("stop", false),
+            ("error", false),
+            ("", false),
+        ] {
             let choice = json!({"delta":{"content":"answer"}, "finish_reason":reason});
             let chunk =
                 json!({"choices":[choice], "usage":{"prompt_tokens":35,"completion_tokens":12}});
-            let (endpoint, server) = open_chat_stream(format!("data: {chunk}\n\n")).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let (tx, mut rx) = unbounded_channel();
             let (stop, cancelled) = oneshot::channel();
             let worker = tokio::spawn(run_chat_request(test_chat_request(endpoint, tx), cancelled));
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), socket.read(&mut [0; 8192]))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    > 0
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {chunk}\n\ndata: "
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
             let mut m = Model::new(sample_config());
             m.start_turn("question".into(), Instant::now());
-            // Request cancellation as soon as the worker publishes the delta.
-            m.apply_stream_event(rx.recv().await.unwrap());
+            let delta = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            m.apply_stream_event(delta);
             assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::StopGeneration);
             let _ = stop.send(());
+            if reason == "stop" {
+                // The socket has sent only "data: " at the original deadline.
+                // Advance the clock without sleeping through the grace window.
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_millis(2100)).await;
+                tokio::task::yield_now().await;
+                assert!(!worker.is_finished());
+                tokio::time::resume();
+                let trailer = if trailing_error {
+                    "{\"object\":\"error\"}\n\n"
+                } else {
+                    "{\"usage\":{\"completion_tokens\":18}}\n\ndata: [DONE]\n\n"
+                };
+                socket.write_all(trailer.as_bytes()).await.unwrap();
+            }
             tokio::time::timeout(Duration::from_secs(1), worker)
                 .await
                 .unwrap()
@@ -3061,17 +3199,22 @@ mod tests {
             let terminal = rx.try_recv().unwrap();
             assert_eq!(
                 matches!(terminal, StreamEvent::Failed { .. }),
-                reason == "error"
+                reason == "error" || trailing_error
             );
             m.apply_stream_event(terminal);
             assert!(rx.try_recv().is_err());
             assert!(!m.is_streaming());
-            assert_eq!(m.api_messages().is_empty(), reason != "stop");
-            if reason == "stop" {
+            assert_eq!(
+                m.api_messages().is_empty(),
+                reason != "stop" || trailing_error
+            );
+            if reason.is_empty() || (reason == "stop" && !trailing_error) {
                 assert_eq!(m.total_prompt_tokens, 35);
-                assert_eq!(m.total_completion_tokens, 12);
+                assert_eq!(
+                    m.total_completion_tokens,
+                    if reason == "stop" { 18 } else { 12 }
+                );
             }
-            server.await.unwrap();
         }
     }
 
