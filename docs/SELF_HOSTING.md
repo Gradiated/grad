@@ -244,8 +244,8 @@ Set `PGSSLROOTCERT` to a PEM CA bundle to enforce `sslmode=verify-full` (certifi
 ```bash
 curl -fsSLo global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 kubectl -n grad create configmap rds-ca --from-file=ca.pem=global-bundle.pem
-helm upgrade --install grad server/helm/grad --namespace grad \
-  --set database.caBundle.configMap.name=rds-ca
+helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
+  --namespace grad --reuse-values --set database.caBundle.configMap.name=rds-ca
 ```
 
 Include `sslmode=verify-full` in `DATABASE_URL` as well so connections fail closed if the CA mount is missing.
@@ -313,7 +313,9 @@ proceeding. No change to `PUBLIC` is needed.
 
 ## Production Kubernetes (Helm)
 
-The Helm chart (`server/helm/grad`) deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
+Each release publishes the Helm chart to Docker Hub as `oci://registry-1.docker.io/gradiated/grad`, next to the images. Pulling it needs no login. The chart's source is [`server/helm/grad`](https://github.com/Gradiated/grad/tree/main/server/helm/grad); the same `.tgz` is attached to each [GitHub Release](https://github.com/Gradiated/grad/releases).
+
+The Helm chart deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
 
 Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave 1, after the API replicas are healthy. For other deployment tools, upgrade all APIs before workers that use new request fields.
 
@@ -397,13 +399,17 @@ kubectl -n grad create secret generic grad \
 ### 2. Install the chart
 
 ```bash
-helm upgrade --install grad server/helm/grad --namespace grad \
+GRAD_VERSION=0.5.2
+helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
+  --namespace grad \
   --set secrets.create=false --set secrets.existingSecret=grad \
   --set storage.s3Bucket=my-grad-artifacts \
   --set evals.inferenceBaseUrl=https://vllm.internal.example.com/v1
 ```
 
-(Release charts are also published to `oci://ghcr.io/gradiated/charts/grad`.) Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint scoped keys for CI and SDKs with `grad keys create`.
+Always pass `--version`: without it Helm installs the newest chart, and the chart's version also picks the image tags. To install from a checkout instead, use `server/helm/grad` in place of the `oci://` reference and drop `--version`. Argo CD can use the chart as a Helm source with `repoURL: registry-1.docker.io/gradiated`, `chart: grad` and `targetRevision` set to the version.
+
+Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint scoped keys for CI and SDKs with `grad keys create`.
 
 ### Key production Helm options
 
@@ -514,13 +520,14 @@ pg_dump -Fc "$DATABASE_URL" > grad.dump
 aws s3 sync s3://my-grad-artifacts s3://my-grad-backup/latest
 ```
 
-Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas):
+Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas). Set `GRAD_VERSION` to the version you already run, so the restore doesn't also upgrade:
 
 ```bash
 kubectl -n grad scale deploy -l app.kubernetes.io/instance=grad --replicas 0
 pg_restore --no-owner --exit-on-error -d "$DATABASE_URL" grad.dump
 aws s3 sync s3://my-grad-backup/latest s3://my-grad-artifacts
-helm upgrade grad server/helm/grad --namespace grad --reuse-values
+helm upgrade grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
+  --namespace grad --reuse-values
 ```
 
 Any job active at snapshot time resumes automatically from its latest checkpoint after its old lease expires, with no duplicate billing.

@@ -220,7 +220,7 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
    - `grad-sdk`, `grad-core`, `grad-runtime`, then `grad-cli` to crates.io (Trusted Publishing)
    - the Go module by tagging `sdks/go/v0.4.0`
    - `docker.io/gradiated/grad-server` and `docker.io/gradiated/grad-trainer` (`0.4.0` for CPU, `0.4.0-gpu` for CUDA), mirrored to `ghcr.io/gradiated/`, with SBOM and provenance attestations via [`.github/workflows/images.yml`](.github/workflows/images.yml) (pushes to `main` also publish `main` / `sha-<7>` and sync Docker Hub overviews from `deploy/dockerhub/`)
-   - the Helm chart to `oci://ghcr.io/gradiated/charts/grad`
+   - the Helm chart to `oci://registry-1.docker.io/gradiated/grad` (public, via [`.github/workflows/chart.yml`](.github/workflows/chart.yml); to publish an existing tag's chart again, run Helm chart on `main` with that `tag`)
    - the GitHub Release (with changelog notes, CLI archives, Python packages, Helm chart, and `sha256sums.txt`) and `Formula/grad.rb` in [Gradiated/homebrew-tap](https://github.com/Gradiated/homebrew-tap)
 
 A prerelease suffix (like `0.4.0-rc.1`) doesn't move the Docker `latest` tag and marks the GitHub Release as a prerelease. On npm, `0.x` prereleases still use the `latest` dist-tag; from `1.0` onward they go to `next`.
