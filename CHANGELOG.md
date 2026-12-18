@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Breaking (Cloud mode):** grad-server no longer reads `CLOUD_SERVICE_TOKEN` or `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`. Every call to the product's internal API, eval-only versions included (`evals:versions`), uses a service token from `GRAD_CLOUD_TOKEN_URL`, which `BILLING_MODE=cloud` now requires. The Helm chart drops `secrets.cloudServiceToken`, the `cloud-service-token` Secret key and `cloud.serviceTokenChannels`; set `cloud.tokenUrl`.
 - **Breaking:** Use `grad datasets import file`, `grad datasets imports`, `grad datasets render` and `grad checkpoints promote`. The old `grad import`, `grad imports`, `grad render` and `grad runs promote` commands have been removed.
 
 ## [0.6.0] - 2026-12-18

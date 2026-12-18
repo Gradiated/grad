@@ -197,32 +197,17 @@ pub(crate) async fn channel(
 ) -> Result<Value> {
     let url = base(url).ok_or_else(Problem::unavailable)?;
     let timeout = if channel == "eval_versions" { 600 } else { 15 };
-    let oauth = env::var("GRAD_CLOUD_SERVICE_TOKEN_CHANNELS")
-        .unwrap_or_default()
-        .split(',')
-        .any(|s| s.trim() == channel);
     let kind = if channel == "billing_usage" {
         ResponseKind::Usage
     } else {
         ResponseKind::Service
     };
-    if !oauth {
-        return send(
-            method,
-            url,
-            &setting("CLOUD_SERVICE_TOKEN")?,
-            body,
-            timeout,
-            kind,
-        )
-        .await
-        .map(|(_, v)| v);
-    }
     let scope = match channel {
         "integrations" => "integrations:resolve",
         "prices" => "billing:prices",
         "billing_check" => "billing:check",
         "billing_usage" => "billing:usage",
+        "eval_versions" => "evals:versions",
         _ => return Err(Problem::unavailable()),
     };
     let credential = authorize(scope, None).await?;

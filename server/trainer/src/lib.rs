@@ -40,7 +40,6 @@ fn isolate(cmd: &mut Command) -> &mut Command {
         "GRAD_SECRETS_KEY",
         "TRAINER_API_KEY",
         "TRAINER_API_KEY_HASH",
-        "CLOUD_SERVICE_TOKEN",
         "GRAD_CLOUD_AUTH_DATABASE_URL",
         "GRAD_CLOUD_GATEWAY_TOKEN",
         "GRAD_INFERENCE_API_KEY",

@@ -392,7 +392,7 @@ kubectl -n grad create secret generic grad \
 | `trainer-api-key`, `trainer-keys-json` | API, workers | Static worker auth only (`workers.auth=static`) |
 | `orchestrator-keys-json` | API | Lease worker auth only (`workers.auth` includes `lease`) |
 | `aws-access-key-id`, `aws-secret-access-key` | API | Static S3 credentials (omit when using IRSA / EKS Pod Identity) |
-| `cloud-service-token`, `cloud-auth-database-url`, `cloud-gateway-token` | API / eval workers | Cloud mode only |
+| `cloud-auth-database-url`, `cloud-gateway-token` | API / eval workers | Cloud mode only |
 
 ### 2. Install the chart
 

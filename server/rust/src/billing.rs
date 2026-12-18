@@ -298,9 +298,9 @@ impl Billing {
                 "Cloud billing requires GRAD_CLOUD_GATEWAY_URL for evaluations.",
             ));
         }
-        if setting("CLOUD_SERVICE_TOKEN").is_none() {
+        if setting("GRAD_CLOUD_TOKEN_URL").is_none() {
             return Err(ServerError::Configuration(
-                "Cloud billing requires CLOUD_SERVICE_TOKEN.",
+                "Cloud billing requires GRAD_CLOUD_TOKEN_URL.",
             ));
         }
         let url = |key| {
