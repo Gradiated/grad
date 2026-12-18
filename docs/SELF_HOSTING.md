@@ -239,13 +239,11 @@ Start leased trainers with `GRAD_WORKER_ID=<host_id>`. Drain a leased worker wit
 
 For compatibility with existing deployments, a URL with no TLS options uses an unencrypted connection by default. For remote databases, set `sslmode=verify-full` in the URL or `PGSSLMODE=verify-full` in the environment. The URL takes precedence over `PGSSLMODE`. With `sslmode=prefer`, Grad accepts a server that does not offer TLS but rejects an invalid certificate when TLS is offered.
 
-Set `PGSSLROOTCERT` to a PEM CA bundle to enforce `sslmode=verify-full` (certificate chain + hostname check) across `DATABASE_URL`, `migrate`, and Cloud auth DB connections. For Amazon RDS/Aurora, mount the [AWS RDS global CA bundle](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) via Helm's `database.caBundle`:
+Set `PGSSLROOTCERT` to a PEM CA bundle to enforce `sslmode=verify-full` (certificate chain + hostname check) across `DATABASE_URL`, `migrate`, and Cloud auth DB connections. For Amazon RDS/Aurora, mount the [AWS RDS global CA bundle](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) via Helm's `database.caBundle`. Create the ConfigMap, then add `--set database.caBundle.configMap.name=rds-ca` (or the same key in your values file) to the [install command](#2-install-the-chart):
 
 ```bash
 curl -fsSLo global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 kubectl -n grad create configmap rds-ca --from-file=ca.pem=global-bundle.pem
-helm upgrade --install grad server/helm/grad --namespace grad \
-  --set database.caBundle.configMap.name=rds-ca
 ```
 
 Include `sslmode=verify-full` in `DATABASE_URL` as well so connections fail closed if the CA mount is missing.
@@ -313,7 +311,9 @@ proceeding. No change to `PUBLIC` is needed.
 
 ## Production Kubernetes (Helm)
 
-The Helm chart (`server/helm/grad`) deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
+Each release publishes the Helm chart to Docker Hub as `oci://registry-1.docker.io/gradiated/grad`, next to the images. Pulling it needs no login. The chart's source is [`server/helm/grad`](https://github.com/Gradiated/grad/tree/main/server/helm/grad); the same `.tgz` is attached to each [GitHub Release](https://github.com/Gradiated/grad/releases).
+
+The Helm chart deploys API replicas, a `pre-install`/`pre-upgrade` migrations Job, a GPU `train` pool (`kinds: [train, trainer]`), and a CPU `import` pool (`kinds: [import, eval]`).
 
 Argo CD applies the worker Deployments and their KEDA ScaledObjects in sync wave 1, after the API replicas are healthy. For other deployment tools, upgrade all APIs before workers that use new request fields.
 
@@ -397,13 +397,17 @@ kubectl -n grad create secret generic grad \
 ### 2. Install the chart
 
 ```bash
-helm upgrade --install grad server/helm/grad --namespace grad \
+GRAD_VERSION=0.5.2
+helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
+  --namespace grad \
   --set secrets.create=false --set secrets.existingSecret=grad \
   --set storage.s3Bucket=my-grad-artifacts \
   --set evals.inferenceBaseUrl=https://vllm.internal.example.com/v1
 ```
 
-(Release charts are also published to `oci://ghcr.io/gradiated/charts/grad`.) Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint scoped keys for CI and SDKs with `grad keys create`.
+Always pass `--version`: without it Helm installs the newest chart, and the chart's version also picks the image tags. To install from a checkout instead, use `server/helm/grad` in place of the `oci://` reference and drop `--version`. For Argo CD, register `registry-1.docker.io/gradiated` as a Helm repository with `enableOCI: "true"` and no credentials, then use it as the source's `repoURL` with `chart: grad` and `targetRevision` set to the version.
+
+Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint scoped keys for CI and SDKs with `grad keys create`.
 
 ### Key production Helm options
 
@@ -514,13 +518,15 @@ pg_dump -Fc "$DATABASE_URL" > grad.dump
 aws s3 sync s3://my-grad-artifacts s3://my-grad-backup/latest
 ```
 
-Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas):
+Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas). The block reads the chart version the release already runs and installs that version's chart from its GitHub Release, which has every version, so the restore doesn't also upgrade:
 
 ```bash
+GRAD_VERSION=$(helm get metadata grad --namespace grad -o json | jq -r .version)
 kubectl -n grad scale deploy -l app.kubernetes.io/instance=grad --replicas 0
 pg_restore --no-owner --exit-on-error -d "$DATABASE_URL" grad.dump
 aws s3 sync s3://my-grad-backup/latest s3://my-grad-artifacts
-helm upgrade grad server/helm/grad --namespace grad --reuse-values
+helm upgrade grad --namespace grad --reuse-values \
+  "https://github.com/Gradiated/grad/releases/download/v${GRAD_VERSION:?could not read the installed chart version}/grad-$GRAD_VERSION.tgz"
 ```
 
 Any job active at snapshot time resumes automatically from its latest checkpoint after its old lease expires, with no duplicate billing.
