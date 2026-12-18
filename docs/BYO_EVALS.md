@@ -1,5 +1,7 @@
 # 5-Minute Local BYO Evals, Rollout Proxy & GEPA Prompt Optimization
 
+Before using private records, review [Data Handling](DATA_HANDLING.md) for trace storage, uploads, and model/judge routing.
+
 Keep your existing agent, harness, and local secrets on your own machine. `grad` gives you a zero-dependency local loopback proxy (`RolloutProxy` / `createRolloutProxy` / `grad proxy`) and proxy-optional rollout sessions (`start_rollout` / `startRollout`) so you can:
 
 1. **Run local BYO evals in < 5 minutes** - compare frontier models (BYOK at 0% markup or personal-subscription CLIs like Claude Code / Codex CLI) side-by-side against Gradiated base or fine-tuned models, with crisp terminal tables and standard `grad.trajectory/1` JSONL logs.

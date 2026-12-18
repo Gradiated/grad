@@ -1,5 +1,7 @@
 # Self-Hosting Guide
 
+For local training versus server uploads, trace capture, and private judge routing, see [Data Handling](DATA_HANDLING.md).
+
 The Rust server uses **PostgreSQL 17** for metadata, queues, trainer sessions and final results. Self-hosted workers share **S3-compatible object storage**. For a single machine, `grad local` manages PostgreSQL and Valkey and stores files on the local filesystem. No Node.js runtime is required.
 
 `grad-server` is a training and evaluation control plane; to serve trained artifacts self-hosted, download the verified bundle with `grad artifacts download` and load it on vLLM, SGLang, or the standalone loaders in [ARTIFACT_FORMATS.md](ARTIFACT_FORMATS.md).
