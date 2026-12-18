@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Breaking:** Use `grad datasets import file`, `grad datasets imports`, `grad datasets render` and `grad checkpoints promote`. The old `grad import`, `grad imports`, `grad render` and `grad runs promote` commands have been removed.
+
 ## [0.6.0] - 2026-12-18
 
 - After `grad login` to Gradiated Cloud, `grad keys create`, `list`, `get` and `revoke` work with no browser, so agents and CI can get an API key from the terminal. A key made this way is a console key with your role, and shows in the console. `grad keys create --expires-in 30d` sets an expiry on Cloud. A retried create never makes a second key, and an agent's MCP token cannot manage keys. SDKs: `keys.create` takes no scopes for such a key and an optional expiry (`expires_at` in Python, `expiresAt` in TypeScript, `Keys.CreateUnscoped` and `Keys.CreateExpiring` in Go).

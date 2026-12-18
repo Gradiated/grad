@@ -2296,23 +2296,6 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             out.done(&res)
         }
         RunsCmd::Snapshots { action } => super::trainers::snapshots(out, &c, action).await,
-        RunsCmd::Promote { checkpoint, name } => {
-            let a = c
-                .checkpoints()
-                .promote(&checkpoint, name.as_deref())
-                .await?;
-            out.line(format!(
-                "✓ Promoted {} to artifact {}",
-                checkpoint,
-                a.reference()
-            ));
-            out.line(format!(
-                "  Next: grad artifacts download {} --output ./{}",
-                a.reference(),
-                a.name
-            ));
-            out.done(&a)
-        }
     }
 }
 

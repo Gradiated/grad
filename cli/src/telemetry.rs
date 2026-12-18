@@ -1235,8 +1235,12 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                     ..Default::default()
                 },
             },
-            DatasetsCmd::Imports { .. } => CommandMeta {
-                command: "datasets imports",
+            DatasetsCmd::Imports { action } => CommandMeta {
+                command: match action {
+                    ImportsCmd::List { .. } => "datasets imports list",
+                    ImportsCmd::Get { .. } => "datasets imports get",
+                    ImportsCmd::Wait { .. } => "datasets imports wait",
+                },
                 command_group: "data",
                 ..Default::default()
             },
@@ -1260,28 +1264,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 EnvsCmd::Import { .. } => "envs import",
             },
             command_group: "envs",
-            ..Default::default()
-        },
-        Command::Import(a) => CommandMeta {
-            command: "import",
-            command_group: "data",
-            format: normalize_format(a.connector.as_deref().or(a.format.as_deref()))
-                .or(Some("auto")),
-            wait: Some(!a.wait.no_wait),
-            ..Default::default()
-        },
-        Command::Imports { action } => CommandMeta {
-            command: match action {
-                ImportsCmd::List { .. } => "imports list",
-                ImportsCmd::Get { .. } => "imports get",
-                ImportsCmd::Wait { .. } => "imports wait",
-            },
-            command_group: "data",
-            ..Default::default()
-        },
-        Command::Render(_) => CommandMeta {
-            command: "render",
-            command_group: "data",
             ..Default::default()
         },
         Command::Serve { .. } => CommandMeta {
@@ -1383,11 +1365,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command: "runs resume",
                 command_group: "train",
                 wait: Some(*wait),
-                ..Default::default()
-            },
-            RunsCmd::Promote { .. } => CommandMeta {
-                command: "runs promote",
-                command_group: "train",
                 ..Default::default()
             },
             RunsCmd::Wait { .. } => CommandMeta {
@@ -1728,6 +1705,23 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_job_commands_record_the_verb_without_the_id() {
+        use clap::Parser;
+        for (args, expected) in [
+            ("list", "datasets imports list"),
+            ("get imp_1", "datasets imports get"),
+            ("wait imp_1", "datasets imports wait"),
+        ] {
+            let cmd = format!("grad datasets imports {args}");
+            let cli = crate::cli::Cli::try_parse_from(cmd.split_whitespace()).unwrap();
+            assert_eq!(
+                extract_command_meta(&cli.command, &cli.global).command,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn uuid_v4_format_is_valid() {
