@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Kubernetes worker tokens keep working for up to 15 minutes while Kubernetes can't review them, as documented, so a control-plane outage no longer expires every running job's lease. The Rust server had dropped this and failed workers after about a minute.
+- Kubernetes worker tokens that passed review in the last 15 minutes keep working while Kubernetes can't review them, so a control-plane outage no longer expires running jobs' leases.
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
 - Document local/server data flows, trace capture, and private self-hosted judge routing.
 - TypeScript SDK: dataset pushes measure `maxBatchBytes` in UTF-8 bytes instead of UTF-16 code units.
