@@ -31,8 +31,10 @@ if [[ -n "$MERGED_SHA" ]]; then
   if [[ "$GITHUB_EVENT_NAME" == status ]]; then
     # Ignore older completed versions when an unrelated Cloud status arrives.
     scripts/bump-version --check
-    current_version=$(grep '^__version__ = ' sdks/python/grad/_version.py)
-    if [[ "$current_version" != "__version__ = \"$version\"" ]]; then exit 0; fi
+    # The checker validates the quoted field and permits trailing comments.
+    current_version=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' sdks/python/grad/_version.py)
+    [[ -n "$current_version" ]]
+    if [[ "$current_version" != "$version" ]]; then exit 0; fi
     if git show-ref --verify --quiet "refs/tags/v$version"; then
       if [[ "$(git rev-parse "refs/tags/v$version^{commit}")" != "$MERGED_SHA" ]]; then
         echo "::warning::v$version already points elsewhere. Inspect PR #$PR_NUMBER manually."

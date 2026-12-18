@@ -48,7 +48,7 @@ git init -q --bare remote
 git remote add origin "$tmp/remote"
 git push -q origin "$MERGE:refs/heads/main" "$PR_HEAD:refs/pull/42/head"
 mkdir -p scripts sdks/python/grad
-echo '__version__ = "0.6.1"' > sdks/python/grad/_version.py
+echo '__version__ = "0.6.1"  # SDK release' > sdks/python/grad/_version.py
 cp "$script" scripts/cloud-ready
 cp "$(dirname "$script")/publish-release" scripts/publish-release
 printf '#!/bin/sh\nexit 0\n' > scripts/bump-version
