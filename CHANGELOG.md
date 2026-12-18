@@ -8,7 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
-- grad-server exports `grad_checkpoints_total` again, so the dashboard's checkpoint panels show registered checkpoints.
+- grad-server exports `grad_checkpoints_total` again, so the dashboard's checkpoint panels show registered checkpoints. Only workers on this release mark emergency checkpoints; older ones count as periodic.
 
 ## [0.7.0] - 2026-12-18
 

@@ -393,6 +393,20 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertNotIn("spot", json.dumps(events).lower())
         self.assertNotIn("preempt", json.dumps(events).lower())
 
+    def test_a_periodic_checkpoint_handed_over_after_a_reclaim_stays_periodic(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        worker = self.worker(
+            srv, StubRunner(steps=200, checkpoint_at=None, step_sleep=0.03, late_writer=True)
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            thread, out = self._run_until_progress(worker, srv, 3)
+            worker.request_shutdown()
+            thread.join(10)
+        last = srv.bodies("progress")[-1]["metric"]["step"]
+        saved = [(c["step"], c["metadata"]["reason"]) for c in srv.bodies("checkpoints")]
+        self.assertEqual(saved, [(last - 1, "periodic"), (last, "emergency")])
+        self.assertEqual(out["result"]["status"], "abandoned")
+
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])
         worker = self.worker(

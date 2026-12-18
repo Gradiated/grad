@@ -132,7 +132,8 @@ pub fn checkpoints() -> BTreeMap<(String, &'static str), u64> {
         .clone()
 }
 
-/// As the TypeScript server's `observeCheckpoint`. The worker sends
+/// The TypeScript server's rule (`observeCheckpoint` in
+/// `server/api/src/telemetry/metrics.ts` at `c5de13fb^`). The worker sends
 /// `reason: "emergency"` for a save made before its compute goes away.
 pub(crate) fn checkpoint_reason(metadata: &serde_json::Value) -> &'static str {
     if metadata["emergency"] == true || metadata["reason"] == "emergency" {

@@ -52,8 +52,12 @@ class StubRunner:
         status: str = "completed",
         manifest: dict[str, Any] | None = None,
         examples: list[dict[str, Any]] | None = None,
+        late_writer: bool = False,
     ) -> None:
         self.examples = examples or []
+        # On a "checkpoint" stop, first hand over the previous step's periodic checkpoint,
+        # as the loop's background writer does when it is still busy as the notice lands.
+        self.late_writer = late_writer
         self.steps = steps
         self.checkpoint_at = checkpoint_at  # "on_stop": checkpoint the step a stop lands on
         if isinstance(checkpoint_at, int):
@@ -95,13 +99,26 @@ class StubRunner:
             stop = callbacks.on_step(
                 {"step": step, "loss": 1.0 / step, "tokens": tokens, "cost_usd": 0.0}
             )
+            if stop == "checkpoint" and self.late_writer:
+                ckpt = Path(workdir) / f"ckpt-{step - 1}"
+                write_lora(ckpt)
+                callbacks.on_checkpoint(
+                    step - 1,
+                    0.5,
+                    ckpt,
+                    {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": "periodic"},
+                )
             if stop == "checkpoint" or (stop and self.checkpoint_at == "on_stop"):
                 if callbacks.on_phase:
                     callbacks.on_phase("checkpointing", step)
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
+                reason = "emergency" if stop == "checkpoint" else "periodic"
                 callbacks.on_checkpoint(
-                    step, None, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
+                    step,
+                    None,
+                    ckpt,
+                    {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": reason},
                 )
             if stop:
                 status = "cancelled"
