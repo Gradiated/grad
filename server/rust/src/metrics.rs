@@ -876,7 +876,6 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
     query_metrics(&mut body, &grad_store::metrics::queries());
     rejection_metrics(&mut body, &state.store.queue_rejections());
     checkpoint_metrics(&mut body, grad_store::metrics::checkpoints());
-    gauge(&mut body, "grad_jobs_unfit", 0);
     let health = &state.health;
     gauge(
         &mut body,
