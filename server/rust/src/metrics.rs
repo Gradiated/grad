@@ -582,9 +582,10 @@ fn count(errors: &mut BTreeMap<String, u64>, code: &str) {
         && code
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    let room = errors.len() < MAX_ERROR_CODES
-        || errors.contains_key(code)
-        || SEEDED_ERROR_CODES.contains(&code);
+    let seeded = |code: &str| SEEDED_ERROR_CODES.contains(&code);
+    let room = errors.contains_key(code)
+        || seeded(code)
+        || errors.keys().filter(|k| !seeded(k)).count() < MAX_ERROR_CODES;
     let code = if known && room { code } else { "other" };
     match errors.get_mut(code) {
         Some(count) => *count += 1,
@@ -832,22 +833,21 @@ mod tests {
         }
         count(&mut errors, &longest);
         assert_eq!(errors, [("other".into(), 6), (longest, 1)].into());
-        for n in errors.len()..MAX_ERROR_CODES {
+        // Seeded codes take none of the MAX_ERROR_CODES unseeded slots.
+        count(&mut errors, "queue_limit");
+        for n in 1..MAX_ERROR_CODES {
             count(&mut errors, &format!("code_{n}"));
         }
         count(&mut errors, "one_too_many");
         count(&mut errors, "code_9");
-        assert_eq!(errors.len(), MAX_ERROR_CODES);
-        assert_eq!((errors["other"], errors["code_9"]), (7, 2));
-        // Seeded codes always count as themselves.
         count(&mut errors, "lease_lost");
-        assert_eq!(
-            (errors.len(), errors["lease_lost"]),
-            (MAX_ERROR_CODES + 1, 1)
-        );
+        assert_eq!(errors.len(), MAX_ERROR_CODES + 3);
+        assert_eq!((errors["other"], errors["code_9"]), (7, 2));
+        assert_eq!((errors["queue_limit"], errors["lease_lost"]), (1, 1));
 
         count_error("unit_test_count_error");
-        let counted = ERRORS.lock().unwrap().get("unit_test_count_error").copied();
+        let errors = ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
+        let counted = errors.get("unit_test_count_error").copied();
         assert_eq!(counted, Some(1));
     }
 
