@@ -8,6 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - Add `grad feedback` (and the `grad_feedback` agent tool) for humans and coding agents to submit anonymous `cli_feedback` events and file `Gradiated/grad` GitHub issues (`--issue`), disabled when CLI telemetry is off.
+- The Helm chart is now published to Docker Hub as `oci://registry-1.docker.io/gradiated/grad`, which anyone can pull without logging in. New versions no longer go to `oci://ghcr.io/gradiated/charts/grad`, so point installs and Argo CD apps that used it at Docker Hub.
 - Grad Cloud no longer accepts bare user JWTs, even with `GRAD_CLOUD_LEGACY_USER_JWTS=true`. If an older session returns 401, run `grad login` again or refresh the console. [#236](https://github.com/Gradiated/grad/pull/236)
 - Kubernetes worker tokens that passed review in the last 15 minutes keep working while Kubernetes can't review them, so a control-plane outage no longer expires running jobs' leases.
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
