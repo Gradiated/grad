@@ -484,6 +484,7 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
                 "grad_job_fair_share_wait_seconds{{kind=\"{name}\"}} {}",
                 age(k.fair_share_wait)
             );
+            let _ = writeln!(out, "grad_workers_online{{kind=\"{name}\"}} {}", k.workers);
             let _ = writeln!(
                 out,
                 "grad_worker_tokens_per_second{{kind=\"{name}\"}} {}",
