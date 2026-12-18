@@ -158,10 +158,11 @@ spec:
             - {name: {{ $name }}, value: {{ . | quote }}}
             {{- end }}
             {{- end }}
-            {{- if eq .Values.api.billingMode "cloud" }}
-            {{- $_ := required "cloud.tokenUrl is required with api.billingMode=cloud" .Values.cloud.tokenUrl }}
+            {{- if or (eq .Values.api.billingMode "cloud") .Values.cloud.internalApiUrl }}
+            {{- $_ := required "cloud.tokenUrl is required with api.billingMode=cloud or cloud.internalApiUrl" .Values.cloud.tokenUrl }}
             {{- end }}
             {{- with .Values.cloud.tokenUrl }}
+            {{- $_ := required "cloud.jwtIssuer is required with cloud.tokenUrl" $.Values.cloud.jwtIssuer }}
             - {name: GRAD_CLOUD_TOKEN_URL, value: {{ . | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
