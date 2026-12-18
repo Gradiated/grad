@@ -14,15 +14,13 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_TRAINING_AUDIENCE` | `AUTH_MODE=cloud` | The `aud` of access tokens for grad, its resource URI. Default: `GRAD_CLOUD_JWT_ISSUER`. |
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | Comma-separated client IDs for direct user tokens. When unset, grad-server allows `grad-cli` and `gradiated-console`. An explicitly empty environment variable rejects all direct clients. Helm omits the variable when `cloud.userClients` is empty. MCP delegation is checked separately. |
 | `GRAD_CLOUD_LEGACY_SERVICE_JWTS` | the internal listener | Default `true`: the internal listener also accepts the product's bare service JWTs (`aud` `training`) beside `grada_` service tokens. Keep it `true`: the product still sends bare service JWTs today (`artifacts:pin`, `integrations:usage`, `integrations:rotated`) and issues no training-audience service tokens. Set `false` only once it sends client-credentials tokens on every call. |
-| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets client-credentials tokens there, one scope per request, on the internal resource: `billing:prices`, `billing:check`, `billing:usage` and `integrations:resolve`. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy` for deploy; `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
+| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets a client-credentials token there for every call to the product's internal API, one scope per call, on the internal resource `GRAD_CLOUD_INTERNAL_AUDIENCE` (see [Service tokens to the product](#service-tokens-to-the-product)). `BILLING_MODE=cloud` requires it. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy` for deploy; `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
 | `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client, default `service:grad` (Helm `cloud.clientId`). |
 | `GRAD_CLOUD_CLIENT_ASSERTION_FILE` | service tokens | The projected service-account token grad-server authenticates with (audience: the token endpoint), re-read on every request because the kubelet rotates it. Helm mounts it with `cloud.tokenEndpointAudience`. No stored secret. |
 | `GRAD_CLOUD_INTERNAL_AUDIENCE` | service tokens | The product's internal routes' resource URI. Default: `GRAD_CLOUD_JWT_ISSUER` + `/internal`. |
 | `BILLING_MODE=cloud` | billing | Enables balance checks, price list sync, and usage event export. |
 | `GRAD_CLOUD_BILLING_URL` | `BILLING_MODE=cloud` | Internal billing API base URL (`POST /check` and `POST /usage-events`). |
 | `GRAD_CLOUD_PRICES_URL` | `BILLING_MODE=cloud` | Full URL for the training/inference price list JSON. |
-| `CLOUD_SERVICE_TOKEN` | `BILLING_MODE=cloud`, gateway evals | Bearer token authenticating `grad-server` to the product's internal API, for every channel not listed in `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`. |
-| `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS` | service tokens, one channel at a time | Empty by default: every channel sends `CLOUD_SERVICE_TOKEN`. A comma-separated list of channels that send a client-credentials `grada_` token instead (resource `GRAD_CLOUD_INTERNAL_AUDIENCE`, one scope per channel): `prices` (`billing:prices`), `billing_check` (`billing:check`), `billing_usage` (`billing:usage`), `integrations` (`integrations:resolve`). Traces keep `CLOUD_SERVICE_TOKEN` until the product grants `traces:pull` by client credentials. Removing a channel switches it back on the next start. Needs `GRAD_CLOUD_TOKEN_URL`; an unknown channel stops boot. Helm `cloud.serviceTokenChannels`. |
 | `CLOUD_INTERNAL_API_URL` | gateway evals, the `gradiated` source | Product internal API base URL (`/api/internal/v1/training/...`). |
 | `GRAD_CLOUD_TRACES_ENABLED` | the `gradiated` source | Default `false` (`gradiated` sources return `501 source_unavailable`). Set `true` when the product trace-pull endpoint is live. |
 | `GRAD_CLOUD_GATEWAY_URL` | evals | OpenAI-compatible inference gateway URL. Required on both API and eval workers (mutually exclusive with `GRAD_INFERENCE_BASE_URL` in Cloud billing mode). |
@@ -33,7 +31,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CORS_ORIGINS` | the console | Comma-separated allowed browser origins on `/v1` (`https://host[:port]`; `http` for localhost only). Off by default. |
 | `GRAD_SECRETS_KMS_KEY_ID` | secrets | AWS KMS key ID, ARN, or alias for envelope-encrypting integration credentials stored by grad (uses AWS credential chain / Pod Identity; `AWS_ENDPOINT_URL_KMS` overrides endpoint). |
 
-Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Services (`*.svc`, `*.svc.cluster.local`); all other URLs must use `https://`. In Helm, configure these under `cloud.*` and store credentials in the `grad` Secret (`cloud-auth-database-url`, `cloud-service-token`, `cloud-gateway-token`).
+Plain `http://` Cloud URLs are permitted only for loopback and in-cluster Services (`*.svc`, `*.svc.cluster.local`); all other URLs must use `https://`. In Helm, configure these under `cloud.*` and store credentials in the `grad` Secret (`cloud-auth-database-url`, `cloud-gateway-token`).
 
 ## Authentication
 
@@ -164,24 +162,20 @@ UPDATE grad_usage SET parked_code = NULL, parked_at = NULL, txid = pg_current_xa
  WHERE parked_at IS NOT NULL;
 ```
 
-### Moving a channel to service tokens
+### Service tokens to the product
 
-Each channel from grad-server to the product moves from `CLOUD_SERVICE_TOKEN` to a client-credentials `grada_` token on its own. The product names the same channels differently, in `TRAINING_INTERNAL_STATIC_CHANNELS` (the channels that still accept the static token):
+grad-server requests a fresh client-credentials `grada_` token for each call to the product's internal API, with the call's one scope:
 
-| grad (`GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`) | product (`TRAINING_INTERNAL_STATIC_CHANNELS`) | route | scope |
-| --- | --- | --- | --- |
-| `prices` | `prices` | `GET /api/internal/v1/billing/prices` | `billing:prices` |
-| `billing_check` | `billing-check` | `POST /api/internal/v1/billing/check` | `billing:check` |
-| `billing_usage` | `usage-events` | `POST /api/internal/v1/billing/usage-events` | `billing:usage` |
-| `integrations` | `integrations` | `/api/internal/v1/training/workspaces/{ws}/integrations…` | `integrations:resolve` |
+| grad channel | route | scope |
+| --- | --- | --- |
+| `prices` | `GET /api/internal/v1/billing/prices` | `billing:prices` |
+| `billing_check` | `POST /api/internal/v1/billing/check` | `billing:check` |
+| `billing_usage` | `POST /api/internal/v1/billing/usage-events` | `billing:usage` |
+| `integrations` | `/api/internal/v1/training/workspaces/{ws}/integrations…` | `integrations:resolve` |
+| `eval_versions` | `POST /api/internal/v1/training/eval-versions` | `evals:versions` |
+| `traces` | `POST /api/internal/v1/training/traces:pull` | `traces:pull` (the product does not grant it yet; `GRAD_CLOUD_TRACES_ENABLED` stays off) |
 
-For each channel, in this order:
-1. Once the product accepts service tokens on the training listener (port 3005), add the channel to grad's `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS` and restart grad-server.
-2. Then remove it from the product's `TRAINING_INTERNAL_STATIC_CHANNELS`. Never the other way round: that would leave grad sending a token the product no longer accepts.
-
-To switch back, add the channel back to the product's list first, then remove it from grad's.
-
-A 401 from a channel drops grad's cached token and retries once with a new one.
+There is no shared static token: an unreachable token endpoint makes the call fail with `503`.
 
 ## Gateway evals
 
@@ -206,9 +200,9 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 ## Integrations
 
-In Cloud mode (`AUTH_MODE=cloud`), integrations always live in the main Gradiated API: one `integrations` table, next to the workspace's GitHub and Slack ones, with credentials encrypted under its KMS key. grad never uses its own `grad_integrations` table on Cloud. If migration 0026 made rows there from old workspace secrets, grad ignores them and logs once at boot `N local integrations are ignored in Cloud mode` (a count only). The public `/v1/integrations` API is the same as self-hosted: grad proxies it to the main API, and the console calls the main API directly. Sources, imports and loggers store the integration's id, which grad treats as an opaque string (a UUID on Cloud, `int_…` self-hosted). Without `CLOUD_INTERNAL_API_URL` and `CLOUD_SERVICE_TOKEN`, integrations answer `503 integrations_unavailable`, and boot logs a warning.
+In Cloud mode (`AUTH_MODE=cloud`), integrations always live in the main Gradiated API: one `integrations` table, next to the workspace's GitHub and Slack ones, with credentials encrypted under its KMS key. grad never uses its own `grad_integrations` table on Cloud. If migration 0026 made rows there from old workspace secrets, grad ignores them and logs once at boot `N local integrations are ignored in Cloud mode` (a count only). The public `/v1/integrations` API is the same as self-hosted: grad proxies it to the main API, and the console calls the main API directly. Sources, imports and loggers store the integration's id, which grad treats as an opaque string (a UUID on Cloud, `int_…` self-hosted). Without `CLOUD_INTERNAL_API_URL` and the service-token settings (`GRAD_CLOUD_TOKEN_URL`, `GRAD_CLOUD_CLIENT_ASSERTION_FILE`), integration calls answer `503`.
 
-grad calls the main API with its service token under `/api/internal/v1/training/workspaces/{ws}/integrations`:
+grad calls the main API with an `integrations:resolve` service token under `/api/internal/v1/training/workspaces/{ws}/integrations`:
 
 | Route | Use |
 | --- | --- |

@@ -26,7 +26,6 @@ secrets:
   #   secrets-key           GRAD_SECRETS_KEY, 32 random bytes in base64 (integration credentials)
   #   inference-api-key     key for evals.inferenceBaseUrl
   #   judge-api-key         key for evals.judgeBaseUrl
-  #   cloud-service-token   Cloud: grad's bearer for the product's internal listener (billing, prices, eval versions, traces)
   #   cloud-auth-database-url  AUTH_MODE=cloud: read-only URL (role grad_auth_reader) of the product DB's auth lookup functions
   #   cloud-gateway-token   Cloud evals: the gateway service credential (eval workers only)
   #   metrics-token         bearer token for /metrics and /metrics/queue (metrics.requireToken)
@@ -44,7 +43,6 @@ secrets:
   secretsKey: ""
   inferenceApiKey: ""
   judgeApiKey: ""
-  cloudServiceToken: ""
   cloudAuthDatabaseUrl: ""
   cloudGatewayToken: ""
   # Bearer token for /metrics (metrics.requireToken); empty generates one.
@@ -254,14 +252,11 @@ cloud:
   # http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token. The
   # API pods then mount a projected service-account token with
   # tokenEndpointAudience (lives 1 h; the kubelet rotates it), which grad
-  # sends as its client assertion. Empty: no service tokens, no deploy for logins.
+  # sends as its client assertion. Cloud billing, integrations and eval-only
+  # versions need it. Empty: no service tokens, no deploy for logins.
   tokenUrl: ""
   clientId: service:grad
   tokenEndpointAudience: https://api.gradiated.com/api/auth/oauth2/token
-  # Channels to the product that send a service token instead of
-  # cloud-service-token, comma separated (GRAD_CLOUD_SERVICE_TOKEN_CHANNELS):
-  # prices, billing_check, billing_usage, integrations. Needs tokenUrl.
-  serviceTokenChannels: ""
   # Direct OAuth clients only (GRAD_CLOUD_USER_CLIENTS). Empty omits the
   # variable, defaulting to grad-cli and gradiated-console. MCP delegation
   # is checked separately and does not require adding service:mcp here.

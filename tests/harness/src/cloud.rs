@@ -50,7 +50,6 @@ struct App {
     deployments: Mutex<deploy::Deployments>,
     keys: Mutex<keys::Keys>,
     traces: Mutex<HashMap<String, Vec<Value>>>,
-    service_token: String,
     gateway_token: String,
     gateway_url: String,
     client: reqwest::Client,
@@ -80,7 +79,6 @@ pub async fn start(database_url: &str, inference_url: &str, scratch: &Path) -> R
         directory.close().await;
         return Err(error);
     }
-    let service_token = Uuid::new_v4().to_string();
     let gateway_token = Uuid::new_v4().to_string();
     let env = [
         ("AUTH_MODE", "cloud".into()),
@@ -108,7 +106,6 @@ pub async fn start(database_url: &str, inference_url: &str, scratch: &Path) -> R
         ("GRAD_CLOUD_GATEWAY_URL", format!("{url}/gateway/v1")),
         ("GRAD_CLOUD_GATEWAY_TOKEN", gateway_token.clone()),
         ("CLOUD_INTERNAL_API_URL", url.clone()),
-        ("CLOUD_SERVICE_TOKEN", service_token.clone()),
         ("GRAD_CLOUD_TRACES_ENABLED", "true".into()),
         ("GRAD_WORKSPACE_PURGE_DELAY_SECONDS", "0".into()),
     ]
@@ -118,7 +115,6 @@ pub async fn start(database_url: &str, inference_url: &str, scratch: &Path) -> R
     let app = App {
         directory: directory.clone(),
         issuer,
-        service_token,
         ledger: Mutex::default(),
         traces: Mutex::default(),
         deployments: Mutex::default(),
@@ -193,7 +189,7 @@ async fn handle(
                     .lock()
                     .unwrap()
                     .handle(&method, route, claims, &body))
-            } else if bearer != app.service_token && !authorized(path, claims.as_ref()) {
+            } else if !authorized(path, claims.as_ref()) {
                 Ok(reply(401, json!({"detail":"invalid service token"})))
             } else if path == "/api/internal/v1/billing/prices" && method == Method::GET {
                 return billing::catalog(&headers);
@@ -220,6 +216,8 @@ fn authorized(path: &str, claims: Option<&Value>) -> bool {
         "/api/internal/v1/billing/prices" => "billing:prices",
         "/api/internal/v1/billing/check" => "billing:check",
         "/api/internal/v1/billing/usage-events" => "billing:usage",
+        "/api/internal/v1/training/eval-versions" => "evals:versions",
+        "/api/internal/v1/training/traces:pull" => "traces:pull",
         _ if path.contains("/integrations/") => "integrations:resolve",
         _ => return false,
     };
