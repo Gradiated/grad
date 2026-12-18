@@ -3,8 +3,14 @@
 use super::{invalid_config, valid_kinds, Problem, Result, Worker};
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use grad_store::metrics::Histogram;
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{LazyLock, PoisonError},
+    time::{Duration, Instant},
+};
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 
@@ -33,6 +39,65 @@ pub(super) struct Reviewer {
     client: OnceCell<reqwest::Client>,
     cache: Mutex<HashMap<[u8; 32], Passed>>,
     capacity: Semaphore,
+    reviews: &'static Reviews,
+}
+
+/// Every grad_token_reviews_total `result`, in `Outcome` order.
+const RESULTS: [&str; 4] = ["authenticated", "rejected", "error", "saturated"];
+#[derive(Clone, Copy)]
+enum Outcome {
+    Authenticated,
+    Rejected,
+    Error,
+    Saturated,
+}
+/// grad_token_review_duration_seconds buckets, the TypeScript server's.
+const DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30.,
+];
+
+/// The TokenReviews this process has made. Every result starts at 0.
+#[derive(Clone)]
+pub(crate) struct TokenReviews {
+    results: [u64; 4],
+    pub(crate) in_flight: u64,
+    pub(crate) duration: Histogram,
+}
+
+impl Default for TokenReviews {
+    fn default() -> Self {
+        Self {
+            results: [0; 4],
+            in_flight: 0,
+            duration: Histogram::new(DURATION_BUCKETS),
+        }
+    }
+}
+
+impl TokenReviews {
+    pub(crate) fn results(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        RESULTS.into_iter().zip(self.results)
+    }
+}
+
+type Reviews = std::sync::Mutex<TokenReviews>;
+static REVIEWS: LazyLock<Reviews> = LazyLock::new(Reviews::default);
+
+pub(crate) fn token_reviews() -> TokenReviews {
+    lock(&REVIEWS).clone()
+}
+
+fn lock(reviews: &Reviews) -> std::sync::MutexGuard<'_, TokenReviews> {
+    reviews.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Leaves grad_token_reviews_in_flight when its review ends, even if the
+/// request is dropped first.
+struct InFlight(&'static Reviews);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        lock(self.0).in_flight -= 1;
+    }
 }
 fn unavailable() -> Problem {
     Problem::new(
@@ -67,6 +132,7 @@ impl Reviewer {
             client: OnceCell::new(),
             cache: Mutex::default(),
             capacity: Semaphore::new(8),
+            reviews: &REVIEWS,
         })
     }
 
@@ -157,7 +223,18 @@ impl Reviewer {
         let own = tokio::fs::read_to_string(format!("{SERVICE_ACCOUNT}/token"))
             .await
             .map_err(|_| unavailable())?;
-        let mut response=client.post(url).bearer_auth(own.trim()).json(&json!({
+        self.ask(client, &url, own.trim(), token).await
+    }
+
+    /// Sends one TokenReview to `url`, as grad-server's own service account `own`.
+    async fn ask(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        own: &str,
+        token: &str,
+    ) -> Result<Option<Worker>> {
+        let mut response=client.post(url).bearer_auth(own).json(&json!({
             "apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":token,"audiences":["grad"]}
         })).send().await.map_err(|_|unavailable())?;
         if !matches!(response.status().as_u16(), 200 | 201) {
@@ -188,12 +265,36 @@ impl Reviewer {
                 return Ok(Some(hit.worker.clone()));
             }
         }
-        let result = match self.capacity.try_acquire() {
-            Ok(_permit) => self.review(token).await,
-            Err(_) => Err(unavailable()),
-        };
+        let result = self.counted(|| self.review(token)).await;
         let now = OffsetDateTime::now_utc().unix_timestamp();
         self.settle(digest, expiry, now, result).await
+    }
+
+    /// Runs `review` and counts it on the grad_token_review* metrics. With 8
+    /// already in flight, it refuses (`saturated`) without calling Kubernetes.
+    async fn counted<F>(&self, review: impl FnOnce() -> F) -> Result<Option<Worker>>
+    where
+        F: Future<Output = Result<Option<Worker>>>,
+    {
+        let Ok(_permit) = self.capacity.try_acquire() else {
+            lock(self.reviews).results[Outcome::Saturated as usize] += 1;
+            return Err(unavailable());
+        };
+        lock(self.reviews).in_flight += 1;
+        let _in_flight = InFlight(self.reviews);
+        let start = Instant::now();
+        let result = review().await;
+        let outcome = match &result {
+            Ok(Some(_)) => Outcome::Authenticated,
+            Ok(None) => Outcome::Rejected,
+            Err(_) => Outcome::Error,
+        };
+        {
+            let mut reviews = lock(self.reviews);
+            reviews.duration.observe(start.elapsed().as_secs_f64());
+            reviews.results[outcome as usize] += 1;
+        }
+        result
     }
 
     /// Records a review's outcome. A failed review falls back to a recent pass
@@ -276,8 +377,18 @@ mod tests {
             gpu_memory_gb: None,
         }
     }
+    /// Counts its reviews apart from the process's and other tests'.
     fn reviewer() -> Reviewer {
-        Reviewer::new(r#"{"default/grad-worker":["eval"]}"#).unwrap()
+        Reviewer {
+            reviews: Box::leak(Box::default()),
+            ..Reviewer::new(r#"{"default/grad-worker":["eval"]}"#).unwrap()
+        }
+    }
+    fn counts(reviewer: &Reviewer) -> TokenReviews {
+        lock(reviewer.reviews).clone()
+    }
+    fn results(reviews: &TokenReviews) -> Vec<(&'static str, u64)> {
+        reviews.results().collect()
     }
     fn key(r: Result<Option<Worker>>) -> Option<String> {
         r.ok().flatten().map(|w| w.key)
@@ -391,5 +502,136 @@ mod tests {
         assert!(cache.contains_key(&digest(CAPACITY)));
         assert!(!cache.contains_key(&digest(0)));
         assert_eq!(cache.len(), CAPACITY);
+    }
+
+    /// A Kubernetes API server that authenticates only the token "valid".
+    async fn api_server() -> String {
+        let path = "/apis/authentication.k8s.io/v1/tokenreviews";
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post(|axum::Json(review): axum::Json<Value>| async move {
+                axum::Json(json!({"status": {
+                    "authenticated": review["spec"]["token"] == "valid",
+                    "audiences": ["grad"],
+                    "user": {"username": "system:serviceaccount:default:grad-worker"},
+                }}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn each_review_counts_its_result_and_duration() {
+        let reviewer = reviewer();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let api = api_server().await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = format!("http://{}/", closed.local_addr().unwrap());
+        drop(closed);
+        let ask = |url: &str, token: &'static str| {
+            let url = url.to_owned();
+            let (reviewer, client) = (&reviewer, &client);
+            async move { reviewer.ask(client, &url, "own", token).await }
+        };
+        let passed = reviewer.counted(|| ask(&api, "valid")).await;
+        assert_eq!(key(passed).as_deref(), Some("k8s:default/grad-worker"));
+        assert!(key(reviewer.counted(|| ask(&api, "forged")).await).is_none());
+        assert!(reviewer
+            .counted(|| ask(&unreachable, "valid"))
+            .await
+            .is_err());
+        let reviews = counts(&reviewer);
+        assert_eq!(
+            results(&reviews),
+            [
+                ("authenticated", 1),
+                ("rejected", 1),
+                ("error", 1),
+                ("saturated", 0)
+            ]
+        );
+        assert_eq!((reviews.duration.count, reviews.in_flight), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn a_ninth_review_while_8_are_in_flight_is_saturated() {
+        let reviewer = std::sync::Arc::new(reviewer());
+        let gate = std::sync::Arc::new(Semaphore::new(0));
+        let mut held: Vec<_> = (0..8)
+            .map(|_| {
+                let (reviewer, gate) = (reviewer.clone(), gate.clone());
+                tokio::spawn(async move {
+                    reviewer
+                        .counted(|| async move {
+                            gate.acquire().await.unwrap().forget();
+                            Ok(None)
+                        })
+                        .await
+                })
+            })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while counts(&reviewer).in_flight < 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let ninth = reviewer
+            .counted(|| async { unreachable!("a saturated review must not call Kubernetes") })
+            .await;
+        assert_eq!(ninth.err().unwrap().code(), "worker_auth_unavailable");
+        let reviews = counts(&reviewer);
+        assert_eq!(results(&reviews)[3], ("saturated", 1));
+        assert_eq!((reviews.duration.count, reviews.in_flight), (0, 8));
+        // A review whose request is dropped leaves the in-flight gauge.
+        held.remove(0).abort();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while counts(&reviewer).in_flight > 7 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        gate.add_permits(7);
+        for review in held {
+            assert!(key(review.await.unwrap()).is_none());
+        }
+        let reviews = counts(&reviewer);
+        assert_eq!(
+            results(&reviews),
+            [
+                ("authenticated", 0),
+                ("rejected", 7),
+                ("error", 0),
+                ("saturated", 1)
+            ]
+        );
+        assert_eq!((reviews.duration.count, reviews.in_flight), (7, 0));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_cache_hit_is_not_a_review() {
+        let reviewer = reviewer();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let claims = json!({"aud":"grad","exp":now + 3600,"sub":"system:serviceaccount:default:grad-worker"});
+        let token = format!(
+            "header.{}.signature",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let digest = [9; 32];
+        reviewer
+            .settle(digest, now + 3600, now, Ok(Some(worker())))
+            .await
+            .unwrap();
+        assert!(key(reviewer.authenticate(&token, digest).await).is_some());
+        // Nor is a token that isn't a JWT for a mapped account.
+        assert!(key(reviewer.authenticate("static-key", [1; 32]).await).is_none());
+        let reviews = counts(&reviewer);
+        assert!(results(&reviews).iter().all(|(_, n)| *n == 0));
+        assert_eq!(reviews.duration.count, 0);
     }
 }

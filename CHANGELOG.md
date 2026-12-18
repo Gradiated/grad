@@ -8,6 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
+- grad-server exports `grad_token_reviews_total`, `grad_token_review_duration_seconds` and `grad_token_reviews_in_flight` again, so the TokenReview saturation alert and the dashboard's TokenReview panels work.
 
 ## [0.7.0] - 2026-12-18
 

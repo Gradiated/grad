@@ -535,6 +535,40 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
     }
 }
 
+fn token_review_metrics(body: &mut String, reviews: &crate::internal::TokenReviews) {
+    family(
+        body,
+        "grad_token_reviews_total",
+        "counter",
+        "Kubernetes TokenReviews, by result (authenticated, rejected, error, saturated: refused because 8 were in flight).",
+    );
+    for (result, count) in reviews.results() {
+        let _ = writeln!(
+            body,
+            "grad_token_reviews_total{{result=\"{result}\"}} {count}"
+        );
+    }
+    family(
+        body,
+        "grad_token_review_duration_seconds",
+        "histogram",
+        "Kubernetes TokenReview call duration.",
+    );
+    histogram(
+        body,
+        "grad_token_review_duration_seconds",
+        "",
+        &reviews.duration,
+    );
+    family(
+        body,
+        "grad_token_reviews_in_flight",
+        "gauge",
+        "Kubernetes TokenReviews in flight on this replica.",
+    );
+    let _ = writeln!(body, "grad_token_reviews_in_flight {}", reviews.in_flight);
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -553,6 +587,7 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
     );
+    token_review_metrics(&mut body, &crate::internal::token_reviews());
     let health = &state.health;
     gauge(
         &mut body,
@@ -720,6 +755,41 @@ mod tests {
                 "{line} missing from {body}"
             );
         }
+    }
+
+    #[test]
+    fn token_reviews_start_at_zero_with_the_typescript_names() {
+        let mut body = String::new();
+        token_review_metrics(&mut body, &crate::internal::TokenReviews::default());
+        let bounds = "0.005 0.01 0.025 0.05 0.1 0.25 0.5 1 2.5 5 10 30 +Inf";
+        let mut expected = vec![
+            "# HELP grad_token_reviews_total Kubernetes TokenReviews, by result (authenticated, \
+             rejected, error, saturated: refused because 8 were in flight)."
+                .to_owned(),
+            "# TYPE grad_token_reviews_total counter".into(),
+        ];
+        for result in ["authenticated", "rejected", "error", "saturated"] {
+            expected.push(format!("grad_token_reviews_total{{result=\"{result}\"}} 0"));
+        }
+        expected.extend([
+            "# HELP grad_token_review_duration_seconds Kubernetes TokenReview call duration."
+                .into(),
+            "# TYPE grad_token_review_duration_seconds histogram".into(),
+        ]);
+        for le in bounds.split(' ') {
+            expected.push(format!(
+                "grad_token_review_duration_seconds_bucket{{le=\"{le}\"}} 0"
+            ));
+        }
+        expected.extend([
+            "grad_token_review_duration_seconds_sum 0".into(),
+            "grad_token_review_duration_seconds_count 0".into(),
+            "# HELP grad_token_reviews_in_flight Kubernetes TokenReviews in flight on this replica."
+                .into(),
+            "# TYPE grad_token_reviews_in_flight gauge".into(),
+            "grad_token_reviews_in_flight 0".into(),
+        ]);
+        assert_eq!(body.lines().collect::<Vec<_>>(), expected);
     }
 
     #[test]

@@ -4,6 +4,8 @@ mod cloud;
 mod kubernetes;
 mod leases;
 
+pub(crate) use kubernetes::{token_reviews, TokenReviews};
+
 use crate::{
     auth::Worker,
     error::{Problem, Result},

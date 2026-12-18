@@ -255,6 +255,12 @@ async fn exercise(url: String) {
             // Before any job finishes, the alerts' series exist at 0.
             "grad_job_failures_total{kind=\"train\",recipe_kind=\"sft\",error_code=\"job_error\"} 0",
             "grad_job_duration_seconds_count{kind=\"import\",recipe_kind=\"none\",status=\"failed\"} 0",
+            "grad_token_reviews_total{result=\"authenticated\"} 0",
+            "grad_token_reviews_total{result=\"rejected\"} 0",
+            "grad_token_reviews_total{result=\"error\"} 0",
+            "grad_token_reviews_total{result=\"saturated\"} 0",
+            "grad_token_review_duration_seconds_count 0",
+            "grad_token_reviews_in_flight 0",
         ] {
             assert!(text.contains(line), "{line} missing from {text}");
         }
