@@ -1197,6 +1197,7 @@ async fn create_github_issue(gh_bin: &str, title: &str, body: &str) -> Result<St
     use tokio::io::AsyncWriteExt;
 
     let mut child = tokio::process::Command::new(gh_bin)
+        .env("GH_HOST", "github.com")
         .args([
             "issue",
             "create",
@@ -1669,7 +1670,9 @@ fn redact_secrets(text: &str) -> (String, bool) {
         let tok_start = idx + "bearer ".len();
         let tok_len = out[tok_start..]
             .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .take_while(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=')
+            })
             .count();
         if has_word_boundary_before(&out, idx) && tok_len >= 20 {
             out.replace_range(tok_start..tok_start + tok_len, "[REDACTED]");
@@ -1738,6 +1741,11 @@ mod tests {
             redact_secrets("Authorization: bearer eyJhbGciOiJFUzI1NiJ9.payload.sig");
         assert!(changed_bearer);
         assert_eq!(clean_bearer, "Authorization: bearer [REDACTED]");
+
+        let (clean_b64_bearer, changed_b64_bearer) =
+            redact_secrets("Authorization: Bearer abc+DEF/ghiJKLmnoPQRstuVWXyz0123456789==");
+        assert!(changed_b64_bearer);
+        assert_eq!(clean_b64_bearer, "Authorization: Bearer [REDACTED]");
 
         let synthetic_jwt = format!(
             "{}.{}.{}",
