@@ -5,6 +5,10 @@ set -euo pipefail
 branch=automation/next-release
 pr=${PR:-}
 if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+  if ! git diff --quiet HEAD origin/main -- sdks/python/grad/_version.py; then
+    echo "::notice::A new release is on main. Its publisher completion will check for pending changes."
+    exit 0
+  fi
   echo "::notice::main advanced during editing. Recompute the batch on the new main."
   gh workflow run draft-release.yml --ref main
   exit 0
@@ -30,9 +34,19 @@ scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
 git config user.name 'github-actions[bot]'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 # Keep the reviewed date and wording when a daily retry has identical inputs.
-digest=$(printf '%s\0' "$(git rev-parse HEAD)" "$VERSION" "$RAW_NOTES" "$EDITED" "$CONTEXT_HASH" | sha256sum | cut -d' ' -f1)
-if [[ -n "$pr" ]] && git rev-parse --verify --quiet "origin/$branch" >/dev/null &&
-   [[ "$(git log -1 --format='%(trailers:key=Draft-Input,valueonly)' "origin/$branch")" == "$digest" ]]; then
+batch=$(printf '%s\0' "$(git rev-parse HEAD)" "$VERSION" "$RAW_NOTES" | sha256sum | cut -d' ' -f1)
+digest="$batch:${CONTEXT_HASH:-fallback}"
+previous=''
+if [[ -n "$pr" ]] && git rev-parse --verify --quiet "origin/$branch" >/dev/null; then
+  previous=$(git log -1 --format='%(trailers:key=Draft-Input,valueonly)' "origin/$branch")
+fi
+# A gateway outage must not replace good prose with raw titles for the same batch.
+if [[ "$EDITED" != true && "$previous" == "$batch:"* && "$previous" != "$digest" ]]; then
+  echo "::notice::Keeping the previously edited notes for this batch."
+  EDITED=true
+  digest=$previous
+fi
+if [[ "$previous" == "$digest" ]]; then
   git show "origin/$branch:CHANGELOG.md" > CHANGELOG.md
   scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
 else
