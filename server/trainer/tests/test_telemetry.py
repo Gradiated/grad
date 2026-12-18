@@ -175,6 +175,7 @@ class WorkerIntegrationTests(unittest.TestCase):
 
         ckpt = srv.bodies("checkpoints")[0]
         self.assertIsInstance(ckpt["metadata"]["upload_seconds"], float)
+        self.assertEqual(ckpt["metadata"]["reason"], "periodic")
         self.assertEqual(telemetry.phase, "idle")
         self.assertIsNone(worker.client.traceparent)
 

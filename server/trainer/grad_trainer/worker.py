@@ -1540,7 +1540,8 @@ class TrainerWorker:
                         "eval_score": eval_score,
                         "upload_id": upload_id,
                         "format": fmt,
-                        "metadata": {**metadata, "upload_seconds": upload_seconds},
+                        # The server counts grad_checkpoints_total by this reason.
+                        "metadata": {**metadata, "upload_seconds": upload_seconds, "reason": reason},
                     },
                 )
                 took = time.monotonic() - started

@@ -152,6 +152,20 @@ pub fn queries() -> Queries {
         .clone()
 }
 
+/// Every grad_checkpoints_total `reason`.
+pub const CHECKPOINT_REASONS: [&str; 2] = ["periodic", "emergency"];
+
+static CHECKPOINTS: Mutex<BTreeMap<(String, &str), u64>> = Mutex::new(BTreeMap::new());
+
+/// Checkpoints this process registered since it started, by
+/// (recipe_kind, reason).
+pub fn checkpoints() -> BTreeMap<(String, &'static str), u64> {
+    CHECKPOINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 pub(crate) fn record_query(elapsed: Duration, failed: bool) {
     let mut queries = QUERIES.lock().unwrap_or_else(PoisonError::into_inner);
     queries.duration.observe(elapsed.as_secs_f64());
@@ -190,6 +204,25 @@ pub(crate) async fn recorded<T>(work: impl Future<Output = T>) -> ((u64, u64, u6
     let out = work.await;
     let (after_n, after_e, after_c) = RECORDED.get();
     ((after_n - n, after_e - e, after_c - c), out)
+}
+
+/// As the TypeScript server's `observeCheckpoint`. The worker sends
+/// `reason: "emergency"` for a save made before its compute goes away.
+pub(crate) fn checkpoint_reason(metadata: &serde_json::Value) -> &'static str {
+    if metadata["emergency"] == true || metadata["reason"] == "emergency" {
+        "emergency"
+    } else {
+        "periodic"
+    }
+}
+
+/// Count a new checkpoint. Call this only after its transaction committed.
+pub(crate) fn count_checkpoint(recipe_kind: &str, reason: &'static str) {
+    *CHECKPOINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((recipe_kind.to_owned(), reason))
+        .or_default() += 1;
 }
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
@@ -648,5 +681,30 @@ mod tests {
         session.pool_on_drop();
         drop(session);
         assert_ne!(backend_pid(&store.db().await.unwrap()).await, stalled);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn only_a_marked_save_is_an_emergency_checkpoint() {
+        for (metadata, reason) in [
+            (json!({"emergency": true}), "emergency"),
+            (json!({"reason": "emergency"}), "emergency"),
+            (
+                json!({"emergency": "true", "upload_seconds": 1.5}),
+                "periodic",
+            ),
+            (
+                json!({"emergency": false, "reason": "periodic"}),
+                "periodic",
+            ),
+            (json!({}), "periodic"),
+            (json!(null), "periodic"),
+        ] {
+            assert_eq!(super::checkpoint_reason(&metadata), reason, "{metadata}");
+        }
     }
 }

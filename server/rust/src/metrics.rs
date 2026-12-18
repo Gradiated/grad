@@ -13,8 +13,8 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, Queries, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
-        REACHABLE_OUTCOMES, STATES,
+        Histogram, JobOutcomes, Queries, Snapshot, CHECKPOINT_REASONS, JOB_DURATION_BUCKETS,
+        JOB_ERROR_CODES, REACHABLE_OUTCOMES, STATES,
     },
     Store,
 };
@@ -753,6 +753,28 @@ fn rejection_metrics(body: &mut String, counts: &BTreeMap<&str, u64>) {
     }
 }
 
+/// Registered checkpoints, every recipe and reason from 0.
+fn checkpoint_metrics(body: &mut String, mut counts: BTreeMap<(String, &str), u64>) {
+    for recipe in grad_core::RECIPE_KINDS {
+        for reason in CHECKPOINT_REASONS {
+            counts.entry((recipe.into(), reason)).or_default();
+        }
+    }
+    family(
+        body,
+        "grad_checkpoints_total",
+        "counter",
+        "Checkpoints registered, by recipe and reason (periodic, emergency).",
+    );
+    for ((recipe, reason), count) in &counts {
+        let _ = writeln!(
+            body,
+            "grad_checkpoints_total{{recipe_kind=\"{}\",reason=\"{reason}\"}} {count}",
+            label(recipe)
+        );
+    }
+}
+
 fn query_metrics(body: &mut String, queries: &Queries) {
     family(
         body,
@@ -842,6 +864,7 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
     token_review_metrics(&mut body, &crate::internal::token_reviews());
     query_metrics(&mut body, &grad_store::metrics::queries());
     rejection_metrics(&mut body, &state.store.queue_rejections());
+    checkpoint_metrics(&mut body, grad_store::metrics::checkpoints());
     let health = &state.health;
     gauge(
         &mut body,
@@ -1151,6 +1174,28 @@ mod tests {
         assert_eq!(budget("60"), SNAPSHOT_BUDGET);
         for invalid in ["0", "-1", "NaN", "inf", "1e400", "ten"] {
             assert_eq!(budget(invalid), SNAPSHOT_BUDGET, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn checkpoints_start_at_zero_for_every_recipe_and_reason() {
+        let mut body = String::new();
+        checkpoint_metrics(&mut body, [(("sft".into(), "emergency"), 2)].into());
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(
+            lines[..2],
+            [
+                "# HELP grad_checkpoints_total Checkpoints registered, by recipe and reason (periodic, emergency).",
+                "# TYPE grad_checkpoints_total counter",
+            ]
+        );
+        assert_eq!(lines.len(), 2 + 9 * 2);
+        for line in [
+            r#"grad_checkpoints_total{recipe_kind="sft",reason="emergency"} 2"#,
+            r#"grad_checkpoints_total{recipe_kind="sft",reason="periodic"} 0"#,
+            r#"grad_checkpoints_total{recipe_kind="grpo",reason="emergency"} 0"#,
+        ] {
+            assert!(lines.contains(&line), "{line} missing from {body}");
         }
     }
 
