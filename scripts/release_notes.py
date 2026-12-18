@@ -72,6 +72,10 @@ def render(entries, changes):
             or re.search(r"[<>\[\]@]|#\d|://|www\.|!\(|\*\*", prose)
         ):
             raise ValueError("Unexpected markup in release notes")
+        if entry["section"] != "Breaking changes" and any(
+            changes.get(n, "").startswith("BREAKING:") for n in numbers
+        ):
+            raise ValueError("A breaking change lost its warning")
         seen.extend(numbers)
         links = ", ".join(f"[#{n}]({URL}{n})" for n in numbers)
         groups[entry["section"]].append(f"- {text} ({links})")

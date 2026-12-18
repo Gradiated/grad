@@ -7,7 +7,10 @@ change-template: '- $CHANGE_TITLE ([$CHANGE_REFERENCE]($CHANGE_URL))'
 change-title-escapes: '\<*_&@#'
 replacers:
   - target: change-title
-    search: '/^(?:feat|fix|docs|chore|perf|refactor|test|ci|build)(?:\(([^)]+)\))?!?: (.*)$/'
+    search: '/^[a-zA-Z]+(?:\(([^)]+)\))?!: (.*)$/'
+    replace: 'BREAKING: $2'
+  - target: change-title
+    search: '/^(?:feat|fix|docs|chore|perf|refactor|test|ci|build)(?:\(([^)]+)\))?: (.*)$/'
     replace: '$1: $2'
   - target: change-title
     search: '/^: /'

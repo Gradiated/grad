@@ -212,7 +212,7 @@ If approval is blocked, fix the findings and rerun Draft release. Resolve outsta
 
 ### Manual releases
 
-Keep major versions, prereleases and first-time crate publication manual. Close any pending bot PR and coordinate the cut before merging more changes. For example, to cut `0.4.0` manually:
+Keep major versions, prereleases and first-time crate publication manual. A prerelease on `main` deliberately pauses automatic drafts until you publish its stable version manually. This prevents a daily job from promoting an RC or bumping from an older stable release. Close any pending bot PR and coordinate the cut before merging more changes. For example, to cut `0.4.0` manually:
 
 1. Bump the version everywhere and roll `## Unreleased` into the new section in `CHANGELOG.md`:
 

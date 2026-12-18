@@ -5,8 +5,9 @@ set -euo pipefail
 branch=automation/next-release
 pr=${PR:-}
 if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
-  echo "::error::main advanced during drafting. Rerun Draft release on main."
-  exit 1
+  echo "::notice::main advanced during editing. Recompute the batch on the new main."
+  gh workflow run draft-release.yml --ref main
+  exit 0
 fi
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ -n "$NOTES" && "$NOTES" != NO_CHANGES ]]

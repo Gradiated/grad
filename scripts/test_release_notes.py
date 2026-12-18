@@ -29,6 +29,13 @@ class ReleaseNotesTest(unittest.TestCase):
         )
         self.assertIn("### Fixes\n\n- Run `grad push [PATH]`.", notes)
 
+    def test_breaking_marker_cannot_be_downgraded(self):
+        with self.assertRaisesRegex(ValueError, "breaking change"):
+            render(
+                [{"section": "Fixes", "text": "Remove the old flag.", "prs": [1]}],
+                {1: "BREAKING: remove the old flag"},
+            )
+
     def test_invalid_coverage(self):
         for numbers in ([1], [1, 2, 2], [1, 3], [True, 2]):
             with self.subTest(numbers=numbers), self.assertRaises(ValueError):
