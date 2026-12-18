@@ -32,8 +32,9 @@ on:
 permissions: {}
 
 # One push per chart version at a time, so a manual run can't race the release.
+# Both forms key on the tag (vX.Y.Z).
 concurrency:
-  group: chart-${{ inputs.version || inputs.tag }}
+  group: chart-${{ inputs.version && format('v{0}', inputs.version) || inputs.tag }}
   cancel-in-progress: false
 
 jobs:

@@ -518,13 +518,15 @@ pg_dump -Fc "$DATABASE_URL" > grad.dump
 aws s3 sync s3://my-grad-artifacts s3://my-grad-backup/latest
 ```
 
-Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas). Set `GRAD_VERSION` to the version you already run, so the restore doesn't also upgrade:
+Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas). The block reads the chart version the release already runs, so the restore doesn't also upgrade:
 
 ```bash
+GRAD_VERSION=$(helm get metadata grad --namespace grad -o json | jq -r .version)
 kubectl -n grad scale deploy -l app.kubernetes.io/instance=grad --replicas 0
 pg_restore --no-owner --exit-on-error -d "$DATABASE_URL" grad.dump
 aws s3 sync s3://my-grad-backup/latest s3://my-grad-artifacts
-helm upgrade grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
+helm upgrade grad oci://registry-1.docker.io/gradiated/grad \
+  --version "${GRAD_VERSION:?could not read the installed chart version}" \
   --namespace grad --reuse-values
 ```
 
