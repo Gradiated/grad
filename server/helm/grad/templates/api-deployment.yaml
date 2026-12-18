@@ -162,7 +162,9 @@ spec:
             {{- $_ := required "cloud.tokenUrl is required with api.billingMode=cloud or cloud.internalApiUrl" .Values.cloud.tokenUrl }}
             {{- end }}
             {{- with .Values.cloud.tokenUrl }}
-            {{- $_ := required "cloud.jwtIssuer is required with cloud.tokenUrl" $.Values.cloud.jwtIssuer }}
+            {{- if not (or (trim ($.Values.cloud.jwtIssuer | toString)) (trim (get $env "GRAD_CLOUD_INTERNAL_AUDIENCE" | toString))) }}
+            {{- fail "cloud.tokenUrl needs cloud.jwtIssuer or api.env.GRAD_CLOUD_INTERNAL_AUDIENCE" }}
+            {{- end }}
             - {name: GRAD_CLOUD_TOKEN_URL, value: {{ . | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
