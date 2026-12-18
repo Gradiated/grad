@@ -132,7 +132,10 @@ async fn cloud_issue(
             return Err(Problem::invalid("expires_at must be in the future."));
         }
     }
-    let body = json!({"name": input.name, "expires_at": input.expires_at});
+    let mut body = json!({"name": input.name});
+    if let Some(at) = &input.expires_at {
+        body["expires_at"] = json!(at);
+    }
     let created = cloud_keys::create(cloud, headers, user, &body, retry).await?;
     Ok((
         StatusCode::CREATED,

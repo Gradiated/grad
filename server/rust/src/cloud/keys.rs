@@ -142,16 +142,24 @@ pub(crate) async fn create(
         .send(Method::POST, session.keys.clone(), Some(body), &forwarded)
         .await
     {
-        // The product's detail names the first key, so it can be revoked.
-        Err(e) if e.status == StatusCode::CONFLICT && idempotency.is_some() => Err(Problem::new(
-            StatusCode::CONFLICT,
-            "idempotency_replay_unavailable",
-            "Response not replayable",
-            format!(
-                "{} Revoke it with `grad keys revoke ID` if you do not have its secret.",
-                e.detail()
-            ),
-        )),
+        // Only the product's replay conflict, whose detail names the first
+        // key so it can be revoked; any other 409 passes through.
+        Err(e)
+            if e.status == StatusCode::CONFLICT
+                && idempotency.is_some()
+                && e.code() == "conflict"
+                && e.detail().contains("Idempotency-Key") =>
+        {
+            Err(Problem::new(
+                StatusCode::CONFLICT,
+                "idempotency_replay_unavailable",
+                "Response not replayable",
+                format!(
+                    "{} Revoke it with `grad keys revoke ID` if you do not have its secret.",
+                    e.detail()
+                ),
+            ))
+        }
         result => result,
     }
 }

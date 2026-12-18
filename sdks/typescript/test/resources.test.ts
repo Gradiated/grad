@@ -641,6 +641,7 @@ describe("models, keys, low-level api", () => {
     expect((missing as NotFoundError).code).toBe("model_not_found");
     const created = await grad.keys.create({ name: "ci", scopes: ["runs:read"] });
     expect(created.secret).toContain("grad_");
+    expect((await grad.keys.create({ name: "cloud", expiresAt: "2099-01-01T00:00:00Z" })).secret).toContain("grad_");
     expect((await grad.keys.list()).data.length).toBeGreaterThan(0);
     expect((await grad.keys.revoke("key_1")).revokedAt).toBe("2026-11-27T05:00:00Z");
     expect(grad.api).toBeInstanceOf(ApiClient);

@@ -61,6 +61,8 @@ class ModelsAndKeysTests(unittest.TestCase):
         self.assertEqual(sender.sent[0].json, {"name": "ci", "scopes": ["runs:read"]})
         self.assertEqual([k.name for k in client.keys.list()], ["ci"])
         self.assertIsNotNone(client.keys.revoke(created["key"]["id"]).revoked_at)
+        client.keys.create(name="cloud", expires_at="2099-01-01T00:00:00Z")
+        self.assertEqual(sender.sent[-1].json, {"name": "cloud", "expires_at": "2099-01-01T00:00:00Z"})
         with self.assertRaises(ValueError):
             client.keys.create(name="Bad Name", scopes=["admin"])
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	grad "github.com/Gradiated/grad/sdks/go"
 )
@@ -177,6 +178,19 @@ func TestKeysModels(t *testing.T) {
 	}
 	if body := f.last("POST", "/v1/keys").JSON(t); len(body["scopes"].([]any)) != 2 {
 		t.Fatalf("key body %v", body)
+	}
+	// No scopes and an expiry: neither "scopes" nor a null expires_at is sent.
+	if _, err := c.Keys.Create(ctx, "cloud"); err != nil {
+		t.Fatal(err)
+	}
+	if body := f.last("POST", "/v1/keys").JSON(t); len(body) != 1 || body["name"] != "cloud" {
+		t.Fatalf("unscoped key body %v", body)
+	}
+	if _, err := c.Keys.CreateExpiring(ctx, "cloud", time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if body := f.last("POST", "/v1/keys").JSON(t); body["expires_at"] != "2099-01-01T00:00:00Z" || body["scopes"] != nil {
+		t.Fatalf("expiring key body %v", body)
 	}
 	if got, err := c.Keys.Get(ctx, "key_1"); err != nil || got.ID == "" {
 		t.Fatalf("keys.get %v", err)

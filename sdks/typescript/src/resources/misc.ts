@@ -57,8 +57,12 @@ export class KeysResource {
     this.core = core;
   }
 
-  /** Mints a scoped key; `secret` is shown only once. */
-  create(input: { name: string; scopes: ApiKeyScope[] }, options?: RequestOptions): Promise<CreatedApiKey> {
+  /**
+   * Mints a key; `secret` is shown only once. Without `scopes` it is an `admin` key on a
+   * self-hosted server, or one with your role on Gradiated Cloud (after `grad login`).
+   * `expiresAt` (RFC 3339) is Cloud-only.
+   */
+  create(input: { name: string; scopes?: ApiKeyScope[]; expiresAt?: string }, options?: RequestOptions): Promise<CreatedApiKey> {
     return this.core.api.createApiKey(input, options);
   }
 

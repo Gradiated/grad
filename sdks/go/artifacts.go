@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/Gradiated/grad/sdks/go/generated"
 )
@@ -330,15 +331,28 @@ func (s *ModelsService) Get(ctx context.Context, modelID string) (*TrainableMode
 // KeysService manages scoped API keys.
 type KeysService struct{ c *Client }
 
-// Create mints a key; Secret is shown only once.
+// Create mints a key; Secret is shown only once. Without scopes it is an
+// admin key on a self-hosted server, or one with the caller's role on
+// Gradiated Cloud (after `grad login`).
 func (s *KeysService) Create(ctx context.Context, name string, scopes ...string) (*CreatedAPIKey, error) {
+	return s.create(ctx, &generated.CreateAPIKeyRequest{Name: name}, scopes)
+}
+
+// CreateExpiring mints a key that stops working at expiresAt (Gradiated
+// Cloud only; a self-hosted server answers 422 key_expiry_unsupported).
+func (s *KeysService) CreateExpiring(ctx context.Context, name string, expiresAt time.Time) (*CreatedAPIKey, error) {
+	at := expiresAt.UTC().Format(time.RFC3339)
+	return s.create(ctx, &generated.CreateAPIKeyRequest{Name: name, ExpiresAt: &at}, nil)
+}
+
+func (s *KeysService) create(ctx context.Context, req *generated.CreateAPIKeyRequest, scopes []string) (*CreatedAPIKey, error) {
 	api, err := s.c.api()
 	if err != nil {
 		return nil, err
 	}
-	req := &generated.CreateAPIKeyRequest{Name: name, Scopes: make([]generated.APIKeyScope, len(scopes))}
-	for i, sc := range scopes {
-		req.Scopes[i] = generated.APIKeyScope(sc)
+	// Leave Scopes nil without scopes so `omitzero` drops the field.
+	for _, sc := range scopes {
+		req.Scopes = append(req.Scopes, generated.APIKeyScope(sc))
 	}
 	return api.CreateAPIKey(ctx, req)
 }

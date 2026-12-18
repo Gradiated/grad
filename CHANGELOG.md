@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- After `grad login` to Gradiated Cloud, `grad keys create`, `list`, `get` and `revoke` work with no browser, so agents and CI can get an API key from the terminal. A key made this way is a console key with your role, and shows in the console. `grad keys create --expires-in 30d` sets an expiry on Cloud. A retried create never makes a second key, and an agent's MCP token cannot manage keys.
+- After `grad login` to Gradiated Cloud, `grad keys create`, `list`, `get` and `revoke` work with no browser, so agents and CI can get an API key from the terminal. A key made this way is a console key with your role, and shows in the console. `grad keys create --expires-in 30d` sets an expiry on Cloud. A retried create never makes a second key, and an agent's MCP token cannot manage keys. SDKs: `keys.create` takes no scopes for such a key and an optional expiry (`expires_at` in Python, `expiresAt` in TypeScript, `Keys.CreateExpiring` in Go).
 - **Behavior change:** `grad keys create` no longer takes `--scopes`. Keys from the CLI have full workspace access (an `admin` key on a self-hosted server) until scoped keys come back. `POST /v1/keys` still accepts `scopes` on a self-hosted server and makes an `admin` key without them.
 - Kubernetes worker tokens that passed review in the last 15 minutes keep working while Kubernetes can't review them, so a control-plane outage no longer expires running jobs' leases.
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
