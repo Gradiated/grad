@@ -148,6 +148,7 @@ mod tests {
             (None, false, JobError, "job_error"),
         ] {
             assert_eq!(error_code(artifact, exhausted, failure), code);
+            assert!(metrics::JOB_ERROR_CODES.contains(&code));
         }
     }
 }

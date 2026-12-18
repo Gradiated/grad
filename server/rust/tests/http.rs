@@ -781,7 +781,7 @@ async fn worker(url: String) {
     }
     let failures = metrics
         .lines()
-        .filter(|l| l.starts_with("grad_job_failures_total{"))
+        .filter(|l| l.starts_with("grad_job_failures_total{") && !l.ends_with(" 0"))
         .collect::<Vec<_>>();
     assert_eq!(
         failures,

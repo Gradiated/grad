@@ -7,6 +7,15 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+/// Every grad_job_failures_total `error_code`.
+pub const JOB_ERROR_CODES: [&str; 5] = [
+    "attempts_exhausted",
+    "preemptions_exhausted",
+    "invalid_artifact",
+    "source_unavailable",
+    "job_error",
+];
+
 /// grad_job_duration_seconds buckets, from minutes of setup to two days.
 pub const JOB_DURATION_BUCKETS: &[f64] = &[
     10., 30., 60., 300., 600., 1800., 3600., 7200., 14400., 28800., 86400., 172800.,

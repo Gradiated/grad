@@ -11,7 +11,9 @@ use axum::{
 };
 use grad_store::{
     billing::UsageBacklog,
-    metrics::{Histogram, JobOutcomes, Snapshot, STATES},
+    metrics::{
+        Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, KINDS, STATES,
+    },
     Store,
 };
 use serde::Deserialize;
@@ -469,6 +471,42 @@ fn histogram(body: &mut String, name: &str, labels: &str, histogram: &Histogram)
     let _ = writeln!(body, "{name}_count{labels} {count}");
 }
 
+/// Every series the alerts and dashboards read starts at 0. Otherwise
+/// `increase()` misses the jobs that finish before a series' first scrape.
+fn with_zero_series(mut outcomes: JobOutcomes) -> JobOutcomes {
+    for kind in KINDS {
+        let (recipes, statuses): (&[&str], &[&str]) = if kind == "train" {
+            (
+                &grad_core::RECIPE_KINDS,
+                &[
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "stopped_budget",
+                    "stopped_balance",
+                ],
+            )
+        } else {
+            (&["none"], &["completed", "failed", "cancelled"])
+        };
+        for recipe in recipes {
+            for status in statuses {
+                outcomes
+                    .durations
+                    .entry((kind.into(), (*recipe).into(), (*status).into()))
+                    .or_insert_with(|| Histogram::new(JOB_DURATION_BUCKETS));
+            }
+            for code in JOB_ERROR_CODES {
+                outcomes
+                    .failures
+                    .entry((kind.into(), (*recipe).into(), code.into()))
+                    .or_default();
+            }
+        }
+    }
+    outcomes
+}
+
 fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
     family(
         body,
@@ -516,7 +554,10 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
         tokio::join!(state.sample(), state.store.valkey_healthy(), state.usage());
     let snapshot = snapshot?;
     let mut body = format_metrics(&snapshot, &state.requests);
-    job_metrics(&mut body, &grad_store::metrics::job_outcomes());
+    job_metrics(
+        &mut body,
+        &with_zero_series(grad_store::metrics::job_outcomes()),
+    );
     let health = &state.health;
     gauge(
         &mut body,
@@ -653,6 +694,33 @@ mod tests {
             "grad_example_seconds_bucket{le=\"1\"} 0\ngrad_example_seconds_bucket{le=\"+Inf\"} 0\n\
              grad_example_seconds_sum 0\ngrad_example_seconds_count 0\n"
         );
+    }
+
+    #[test]
+    fn job_outcome_series_start_at_zero_and_keep_their_counts() {
+        let mut failed = Histogram::new(JOB_DURATION_BUCKETS);
+        failed.observe(20.);
+        let outcomes = with_zero_series(JobOutcomes {
+            durations: [(("train".into(), "sft".into(), "failed".into()), failed)].into(),
+            failures: [(("train".into(), "sft".into(), "job_error".into()), 3)].into(),
+        });
+        // Train: 9 recipes and 5 statuses. Five other kinds: 3 statuses.
+        assert_eq!(outcomes.durations.len(), 9 * 5 + 5 * 3);
+        assert_eq!(outcomes.failures.len(), (9 + 5) * JOB_ERROR_CODES.len());
+        let mut body = String::new();
+        job_metrics(&mut body, &outcomes);
+        for line in [
+            r#"grad_job_duration_seconds_count{kind="train",recipe_kind="sft",status="failed"} 1"#,
+            r#"grad_job_duration_seconds_count{kind="train",recipe_kind="grpo",status="completed"} 0"#,
+            r#"grad_job_duration_seconds_bucket{kind="sync",recipe_kind="none",status="failed",le="+Inf"} 0"#,
+            r#"grad_job_failures_total{kind="train",recipe_kind="sft",error_code="job_error"} 3"#,
+            r#"grad_job_failures_total{kind="eval",recipe_kind="none",error_code="attempts_exhausted"} 0"#,
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
     }
 
     #[test]
