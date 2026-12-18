@@ -22,6 +22,7 @@ echo "$RESULT"
 MOCK
 chmod +x gh
 RESULT=$'grad-cloud\tsuccess' "$script" HEAD
+RESULT=$'Grad-Cloud\tsuccess' "$script" HEAD
 RESULT=$'other\tfailure\ngrad-cloud\tsuccess' "$script" HEAD
 for status in $'other\tsuccess' $'grad-cloud\tfailure\ngrad-cloud\tsuccess' ''; do
   RESULT="$status" "$script" HEAD && exit 1
@@ -71,10 +72,12 @@ case "$*" in
   *) exit 1 ;;
 esac
 MOCK
-READY=none scripts/publish-release | grep -F '::warning::Merged PR'
+READY=none scripts/publish-release | grep -F 'is waiting for Grad Cloud'
 DECISION=DISMISSED READY="$BASE" scripts/publish-release | grep -F 'lacks AI approval'
 MERGE="$BASE" READY="$BASE" scripts/publish-release | grep -F 'differs from the approved tree'
-PR_HEAD="$MERGE" READY="$BASE" scripts/publish-release && exit 1
+if PR_HEAD="$MERGE" READY="$BASE" scripts/publish-release > result; then exit 1; fi
+grep -F '::error::Fetched head of merged PR' result
+GITHUB_EVENT_NAME=pull_request_review PR_NUMBER=42 TITLE='chore: release v0.6.1' REVIEWED_SHA="$BASE" scripts/publish-release | grep -F 'superseded release head'
 OPEN=yes READY="$BASE" scripts/publish-release
 test ! -e dispatch
 OPEN=yes GITHUB_EVENT_NAME=pull_request_review PR_NUMBER=42 TITLE='chore: release v0.6.1' REVIEWED_SHA="$PR_HEAD" scripts/publish-release
@@ -89,7 +92,8 @@ for source in "$BASE" "$MERGE"; do
 done
 git fetch -q origin --tags
 RUNS=1 READY="$BASE" scripts/publish-release
-RUNS=null READY="$BASE" scripts/publish-release && exit 1
+if RUNS=null READY="$BASE" scripts/publish-release > result; then exit 1; fi
+grep -F '::error::Invalid release workflow run count' result
 git tag -f v0.6.1 "$BASE"
 READY="$BASE" scripts/publish-release | grep -F 'already points elsewhere'
 test ! -e dispatch

@@ -11,16 +11,20 @@ if [[ "$GITHUB_EVENT_NAME" == status ]]; then
   REVIEWED_SHA=$(jq -er .head.sha <<<"$pr")
   TITLE=$(jq -er .title <<<"$pr")
 fi
-[[ "$TITLE" =~ ^chore:\ release\ v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+if [[ ! "$TITLE" =~ ^chore:\ release\ v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+  echo "::notice::PR #$PR_NUMBER does not have the generated release title."
+  if [[ "$GITHUB_EVENT_NAME" == status ]]; then exit 0; fi
+  exit 1
+fi
 version=${BASH_REMATCH[1]}
 # Reruns retain the original event, even after a successful merge.
 live=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
 if [[ "$(jq -r .head.sha <<<"$live")" != "$REVIEWED_SHA" ]]; then
-  if [[ "$(jq -r .merged <<<"$live")" == true ]]; then
+  if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
     echo "::error::Merged release PR #$PR_NUMBER differs from the reviewed head."
     exit 1
   fi
-  echo "Release head changed. Waiting for the new review."
+  echo "::notice::Ignoring a superseded release head."
   exit 0
 fi
 MERGED_SHA=$(jq -r 'select(.merged) | .merge_commit_sha' <<<"$live")
@@ -42,7 +46,10 @@ if [[ -n "$MERGED_SHA" ]]; then
       fi
       dispatched=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
         -f branch="v$version" -f head_sha="$MERGED_SHA" -F per_page=1 --jq .total_count)
-      [[ "$dispatched" =~ ^[0-9]+$ ]]
+      if [[ ! "$dispatched" =~ ^[0-9]+$ ]]; then
+        echo "::error::Invalid release workflow run count."
+        exit 1
+      fi
       if [[ "$dispatched" != 0 ]]; then exit 0; fi
     fi
   fi
@@ -51,11 +58,21 @@ elif [[ "$(jq -r .state <<<"$live")" != open ]]; then
 fi
 # Status and close events do not carry a review. Recheck the latest decision
 # on every path, including reruns and releases merged by a maintainer.
-review=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
-  --jq '.[] | select(.user.login == "gradiated-review[bot]" and .state != "COMMENTED") | [.commit_id,.state] | @tsv')
-if [[ "${review##*$'\n'}" != "$REVIEWED_SHA"$'\t'APPROVED ]]; then
+for delay in 0 2 5; do
+  if (( delay > 0 )); then sleep "$delay"; fi
+  review=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+    --jq '.[] | select(.user.login == "gradiated-review[bot]" and .state != "COMMENTED") | [.commit_id,.state] | @tsv')
+  decision=${review##*$'\n'}
+  if [[ "$decision" == "$REVIEWED_SHA"$'\t'APPROVED || "$GITHUB_EVENT_NAME" != pull_request_review ]]; then break; fi
+done
+if [[ "$decision" != "$REVIEWED_SHA"$'\t'APPROVED ]]; then
   if [[ -n "$MERGED_SHA" ]]; then
     echo "::warning::Merged PR #$PR_NUMBER lacks AI approval for $REVIEWED_SHA. Manual review required."
+  elif [[ "$GITHUB_EVENT_NAME" == pull_request_review ]]; then
+    echo "::error::Could not confirm the approval for $REVIEWED_SHA. Check the latest review before retrying."
+    exit 1
+  else
+    echo "::notice::Waiting for AI approval of $REVIEWED_SHA."
   fi
   exit 0
 fi
@@ -74,6 +91,7 @@ if [[ -n "$MERGED_SHA" && "$GITHUB_EVENT_NAME" == status ]]; then
   fi
 fi
 if [[ -z "$MERGED_SHA" && "$(git show -s --format=%P "$REVIEWED_SHA")" != "$(git rev-parse HEAD)" ]]; then
+  echo "::notice::Release base is stale. Main pushes and the daily schedule refresh the draft."
   if [[ "$GITHUB_EVENT_NAME" != status ]]; then gh workflow run draft-release.yml --ref main; fi
   exit 0
 fi
@@ -87,7 +105,7 @@ if [[ -n "${CLOUD_ACTOR:-}" ]]; then
     scripts/cloud-ready "$MERGED_SHA" || {
       code=$?
       if [[ "$code" == 2 ]]; then
-        echo "::warning::Merged PR #$PR_NUMBER is waiting for Grad Cloud. No tag published for v$version."
+        echo "::notice::Merged PR #$PR_NUMBER is waiting for Grad Cloud. No tag published for v$version."
         exit 0
       fi
       exit "$code"
