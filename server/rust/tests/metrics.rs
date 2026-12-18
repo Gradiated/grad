@@ -279,6 +279,7 @@ async fn exercise(url: String) {
             "database_unavailable",
             "internal_error",
             "worker_host_mismatch",
+            "shutting_down",
         ] {
             let line = format!("grad_http_errors_total{{code=\"{code}\"}} 0");
             assert!(

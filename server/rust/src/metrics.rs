@@ -540,9 +540,10 @@ static ERRORS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 /// Codes exported at 0 from the first scrape, so their first error counts:
 /// the TypeScript server's six, `store_unavailable` (which this server sends
-/// where that one sent `auth_unavailable` and `database_unavailable`), and
-/// the auth and fencing codes the dashboard reads.
-const SEEDED_ERROR_CODES: [&str; 13] = [
+/// where that one sent `auth_unavailable` and `database_unavailable`),
+/// `shutting_down`, `other`, and the auth and fencing codes the dashboard
+/// reads that this server sends.
+const SEEDED_ERROR_CODES: [&str; 15] = [
     "lease_lost",
     "queue_limit",
     "auth_unavailable",
@@ -556,10 +557,13 @@ const SEEDED_ERROR_CODES: [&str; 13] = [
     "gpu_memory_exceeds_token",
     "job_kind_forbidden",
     "workspace_suspended",
+    "shutting_down",
+    "other",
 ];
 
-/// Distinct codes counted before the rest count as `other`. Cloud passes
-/// product API codes through, so the vocabulary is not this server's alone.
+/// Distinct codes counted, besides the seeded ones, before the rest count as
+/// `other`. Cloud passes product API codes through, so the vocabulary is not
+/// this server's alone.
 const MAX_ERROR_CODES: usize = 256;
 
 /// Count one problem+json response.
@@ -570,15 +574,17 @@ pub(crate) fn count_error(code: &str) {
     );
 }
 
-/// A code outside the vocabulary's shape, or new once MAX_ERROR_CODES are
-/// counted, counts as `other`.
+/// A code outside the vocabulary's shape, or a new unseeded one once
+/// MAX_ERROR_CODES are counted, counts as `other`.
 fn count(errors: &mut BTreeMap<String, u64>, code: &str) {
     let known = code.len() <= 64
         && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && code
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    let room = errors.len() < MAX_ERROR_CODES || errors.contains_key(code);
+    let room = errors.len() < MAX_ERROR_CODES
+        || errors.contains_key(code)
+        || SEEDED_ERROR_CODES.contains(&code);
     let code = if known && room { code } else { "other" };
     match errors.get_mut(code) {
         Some(count) => *count += 1,
@@ -833,6 +839,16 @@ mod tests {
         count(&mut errors, "code_9");
         assert_eq!(errors.len(), MAX_ERROR_CODES);
         assert_eq!((errors["other"], errors["code_9"]), (7, 2));
+        // Seeded codes always count as themselves.
+        count(&mut errors, "lease_lost");
+        assert_eq!(
+            (errors.len(), errors["lease_lost"]),
+            (MAX_ERROR_CODES + 1, 1)
+        );
+
+        count_error("unit_test_count_error");
+        let counted = ERRORS.lock().unwrap().get("unit_test_count_error").copied();
+        assert_eq!(counted, Some(1));
     }
 
     #[test]
