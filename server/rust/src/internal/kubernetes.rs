@@ -530,22 +530,33 @@ mod tests {
     #[tokio::test]
     async fn each_review_counts_its_result_and_duration() {
         let reviewer = reviewer();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let api = api_server().await;
-        // Binding port 0 never hands out port 1, so no test listens there.
-        let unreachable = "http://127.0.0.1:1/";
-        let ask = |url: &str, token: &'static str| {
-            let url = url.to_owned();
-            let (reviewer, client) = (&reviewer, &client);
-            async move { reviewer.ask(client, &url, "own", token).await }
+        let client = |timeout| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(timeout)
+                .build()
+                .unwrap()
+        };
+        let api = (api_server().await, client(Duration::from_secs(10)));
+        // An API server that never answers, as when it is unreachable. Its port
+        // stays bound, so no other test is given it.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = (
+            format!("http://{}/", silent.local_addr().unwrap()),
+            client(Duration::from_millis(200)),
+        );
+        let ask = |(url, client): &(String, reqwest::Client), token: &'static str| {
+            let (reviewer, url, client) = (&reviewer, url.clone(), client.clone());
+            async move { reviewer.ask(&client, &url, "own", token).await }
         };
         let passed = reviewer.counted(|| ask(&api, "valid")).await;
         assert_eq!(key(passed).as_deref(), Some("k8s:default/grad-worker"));
         assert!(key(reviewer.counted(|| ask(&api, "forged")).await).is_none());
         assert!(reviewer
-            .counted(|| ask(unreachable, "valid"))
+            .counted(|| ask(&unreachable, "valid"))
             .await
             .is_err());
+        drop(silent);
         let reviews = counts(&reviewer);
         assert_eq!(
             results(&reviews),
