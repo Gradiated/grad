@@ -1,6 +1,6 @@
 # grad-server metrics
 
-The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. Use `max` to aggregate shared gauges across replicas. Job outcomes are counted by the replica that finished the job: use `sum` for them. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
+The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. Use `max` to aggregate shared gauges across replicas. Job outcomes, claims and run phases are counted by the replica that wrote them: use `sum` for them. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -9,6 +9,8 @@ The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshot
 | `grad_build_info` | gauge | `version` | Always 1; the server version. |
 | `grad_http_requests_in_flight` | gauge |  | HTTP requests being served. |
 | `grad_http_requests_total` | counter | `method`, `route`, `status_class` | HTTP requests by route template, method and status class (`501`, a capability this server lacks by design, is its own class). |
+| `grad_job_attempts_total` | counter | `kind` | Job attempts started (claims). |
+| `grad_job_claim_latency_seconds` | histogram | `kind` | Time from creating a job to its first claim. |
 | `grad_job_duration_seconds` | histogram | `kind`, `recipe_kind`, `status` | Time from creating a job to its terminal status, by kind, recipe and status. |
 | `grad_job_failures_total` | counter | `kind`, `recipe_kind`, `error_code` | Jobs that ended failed, by kind, recipe and error code (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error). |
 | `grad_job_fair_share_wait_seconds` | gauge | `kind` | Longest wait of a job next in its workspace's fair share (the oldest claimable job of a workspace below its running cap), by kind (0 when none). |
@@ -17,6 +19,7 @@ The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshot
 | `grad_jobs_open` | gauge | `kind` | Claimable queued plus leased jobs by kind. KEDA counts import, sync and dataset work for import workers. |
 | `grad_jobs_over_workspace_limit` | gauge | `kind` | Queued jobs that wait because their workspace is at its running cap (GRAD_MAX_RUNNING_PER_WORKSPACE_*), by kind; not counted in grad_jobs_open. |
 | `grad_queue_limit_rejections_total` | counter | `kind` | Creates refused with 429 queue_limit (GRAD_MAX_QUEUED_PER_WORKSPACE), by the kind of job refused. |
+| `grad_run_phase_duration_seconds` | histogram | `phase` | How long a run attempt spent in each phase: queued (waiting for a worker), starting (claim to the worker's first report), loading_model (data, weights and tokenization, until the first step), training, evaluating, checkpointing, uploading and completing. Observed when the phase ends: a claim ends `queued`, a worker's phase report or first step ends the phase before it, and completing, failing or cancelling the attempt ends its last phase. An interrupted attempt's last phase is not observed. |
 | `grad_source_consecutive_failures` | gauge | `provider` | The most consecutive failed syncs of any source, by provider. |
 | `grad_source_sync_lag_seconds` | gauge | `provider` | Longest time an active scheduled source has gone without a successful sync, by provider. |
 | `grad_sources` | gauge | `provider` | Sources by provider. |

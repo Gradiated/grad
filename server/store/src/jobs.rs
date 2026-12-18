@@ -10,7 +10,9 @@ use crate::{
     events::event,
     new_id,
     outcomes::{self, Failure, Finished},
-    text, DatasetRecords, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    DatasetRecords, Store, StoreError,
 };
 
 pub struct Claim {
@@ -297,12 +299,15 @@ impl Store {
         let changed = tx.query(
             &format!("UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
              WHERE workspace_id=$1 AND id=$2 AND kind='train' AND status IN ('queued','running')
-             AND coalesce(payload->>'executor','local')='local'{}", outcomes::returning()),
+             AND coalesce(payload->>'executor','local')='local'{},attempt", outcomes::returning()),
             &[&workspace,&id]).await?;
-        if !changed.is_empty() {
+        let mut timed = Timed::default();
+        if let Some(row) = changed.first() {
             crate::checkpoints::pin(&tx, id).await?;
+            timed = timing::end(&tx, id, row.try_get("attempt")?).await?;
         }
         outcomes::commit(tx, Finished::read(&changed, Failure::JobError)?).await?;
+        timed.record();
         drop(client);
         let run = self.run(workspace, id).await?;
         if run.as_ref().is_some_and(|r| r["status"] != "cancelled") {
@@ -341,6 +346,7 @@ impl Store {
                   r.max_cost_usd-(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000) END,
                 r.price_per_million_tokens,r.current_step,j.max_attempts",
             &[&worker_id, &id]).await?;
+        let mut timed = timing::claimed(&tx, &id).await?;
         let mut claim = Claim {
             id: row.try_get(0)?,
             workspace_id: row.try_get(1)?,
@@ -367,17 +373,19 @@ impl Store {
             )
             .await?;
         }
-        event(
-            &tx,
-            &claim.id,
-            claim.attempt,
-            "phase",
-            "starting@0",
-            0,
-            &json!({"phase":"starting"}),
-        )
-        .await?;
+        timed.add(
+            timing::enter(
+                &tx,
+                &claim.id,
+                claim.attempt,
+                "starting@0",
+                0,
+                &json!({"phase":"starting"}),
+            )
+            .await?,
+        );
         outcomes::commit(tx, expired).await?;
+        timed.record();
         drop(client);
         if claim.max_cost_usd == Some(0.) {
             self.stop_budget(&claim).await?;
@@ -446,11 +454,10 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        event(
+        let timed = timing::enter(
             &tx,
             &claim.id,
             claim.attempt,
-            "phase",
             "training",
             step,
             &json!({"phase":"training"}),
@@ -483,6 +490,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
+        timed.record();
         drop(client);
         self.notify(&claim.id).await;
         Ok(())
@@ -602,6 +610,7 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
+        let timed = timing::end(&tx, &claim.id, claim.attempt).await?;
         if let Some((blob, manifest, report)) = &bundle {
             if let Some(examples) = examples {
                 tx.execute("INSERT INTO grad_run_examples (run_id,examples) VALUES ($1,$2) ON CONFLICT(run_id) DO UPDATE SET examples=excluded.examples",&[&claim.id,examples]).await?;
@@ -628,6 +637,7 @@ impl Store {
             staged.publish()?;
         }
         outcomes::commit(tx, done).await?;
+        timed.record();
         drop(client);
         self.notify(&claim.id).await;
         Ok(())
