@@ -4,7 +4,7 @@ Read this before you run other Grad commands.
 
 ## Find things
 
-- Use `grad --help` to discover commands and `grad COMMAND --help` to inspect arguments, defaults and choices. Do not guess flags.
+- Use `grad --help` to discover commands and `grad COMMAND [SUBCOMMAND] --help` to inspect arguments, defaults and choices. Do not guess flags.
 - Search the built-in docs before the web. They match the installed version.
 - Use `grad docs list --json` to discover offline articles and `grad docs search resume checkpoint --json` to find sections. Pass a result's `topic` and `line` to `grad docs show TOPIC --section LINE --json` to read its Markdown in `data.markdown`.
 - `grad --help` does not list every command. Search the docs before you decide Grad cannot do something.
@@ -15,7 +15,7 @@ Read this before you run other Grad commands.
 2. Read the docs on recipes. Pick the one that fits the data you have.
 3. Check the data before you train on it. Grad can validate a file and show what will be trained.
 4. Plan every run before you start it. A plan is free. It reports data warnings and the estimated cost. Fix the warnings first.
-5. Set a cost cap on every paid run.
+5. Set a cost cap on every paid training run with `--max-cost-usd`.
 6. Judge a finished run by its held-out results. A run that finished is not proof of a good model.
 7. When results are poor, search the docs for troubleshooting before you change settings.
 
