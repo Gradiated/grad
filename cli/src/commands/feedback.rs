@@ -59,6 +59,9 @@ const ALLOWED_RELATED_COMMANDS: &[&str] = &[
     "datasets import hf",
     "datasets import benchmark",
     "datasets imports",
+    "datasets imports list",
+    "datasets imports get",
+    "datasets imports wait",
     "datasets download",
     "envs init",
     "envs from-git",
@@ -1814,6 +1817,10 @@ mod tests {
     #[test]
     fn normalizes_related_commands_to_allowlist() {
         assert_eq!(normalize_related_command("grad train"), "train");
+        for verb in ["list", "get", "wait"] {
+            let command = format!("datasets imports {verb}");
+            assert_eq!(normalize_related_command(&command), command);
+        }
         assert_eq!(
             normalize_related_command("  DATASETS   import   hf "),
             "datasets import hf"

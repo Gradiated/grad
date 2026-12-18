@@ -1170,8 +1170,8 @@ Examples:
 
 --format takes a file format (auto, jsonl, json, parquet) or a parser
 (grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
-braintrust, langsmith). The CLI streams the file and waits for the import
-worker to finish unless you pass --no-wait.")]
+braintrust, langsmith). The CLI streams the file without loading it all
+into memory. A trainer worker runs the import. The CLI waits unless you pass --no-wait.")]
     File(ImportArgs),
     /// Import a Hugging Face dataset (pulled by the trainer worker)
     #[command(after_help = "\
@@ -1789,6 +1789,10 @@ self-hosted server it opens grad's own web UI, signed in with this profile's key
         metadata: Option<String>,
     },
     /// Promote a checkpoint into a new immutable artifact
+    #[command(
+        after_help = "Pick a checkpoint id from `grad runs checkpoints RUN`, then run:
+  grad checkpoints promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
+    )]
     Promote {
         /// Checkpoint id
         checkpoint: String,

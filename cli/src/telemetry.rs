@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use crate::cli::{
     ArtifactsCmd, CheckpointsCmd, Command, ConfigCmd, DatasetImportCmd, DatasetsCmd, DocsCmd,
-    EnvsCmd, EvalsCmd, Global, IntegrationsCmd, KeysCmd, LegacyEvalCmd, LocalCmd, ModelsCmd,
-    RunSnapshotsCmd, RunsCmd, SourcesCmd, TelemetryCmd, ToolsCmd,
+    EnvsCmd, EvalsCmd, Global, ImportsCmd, IntegrationsCmd, KeysCmd, LegacyEvalCmd, LocalCmd,
+    ModelsCmd, RunSnapshotsCmd, RunsCmd, SourcesCmd, TelemetryCmd, ToolsCmd,
 };
 use crate::commands::Ctx;
 use crate::output::{
@@ -1235,8 +1235,12 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                     ..Default::default()
                 },
             },
-            DatasetsCmd::Imports { .. } => CommandMeta {
-                command: "datasets imports",
+            DatasetsCmd::Imports { action } => CommandMeta {
+                command: match action {
+                    ImportsCmd::List { .. } => "datasets imports list",
+                    ImportsCmd::Get { .. } => "datasets imports get",
+                    ImportsCmd::Wait { .. } => "datasets imports wait",
+                },
                 command_group: "data",
                 ..Default::default()
             },
@@ -1701,6 +1705,23 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_job_commands_record_the_verb_without_the_id() {
+        use clap::Parser;
+        for (args, expected) in [
+            ("list", "datasets imports list"),
+            ("get imp_1", "datasets imports get"),
+            ("wait imp_1", "datasets imports wait"),
+        ] {
+            let cmd = format!("grad datasets imports {args}");
+            let cli = crate::cli::Cli::try_parse_from(cmd.split_whitespace()).unwrap();
+            assert_eq!(
+                extract_command_meta(&cli.command, &cli.global).command,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn uuid_v4_format_is_valid() {
