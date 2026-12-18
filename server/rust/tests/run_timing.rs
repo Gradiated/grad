@@ -273,10 +273,32 @@ async fn exercise(url: String) {
             store.interrupt_training(run, &lease).await.unwrap();
         }
     }
+    // A worker that cancels its attempt ends the phase it was in.
+    let cancel = json!({"worker_id":"retry","worker_key":"retry","attempt":2,"status":"cancelled"});
+    store.interrupt_training(run, &cancel).await.unwrap();
+
+    // A run cancelled while queued and resumed later waits from the resume.
+    let run = store.create_run("a", &ds, &plan, None, None).await.unwrap();
+    let run = run["id"].as_str().unwrap();
+    pg.execute(
+        "UPDATE grad_jobs SET created_at=now()-interval '1 hour' WHERE id=$1",
+        &[&run],
+    )
+    .await
+    .unwrap();
+    backdate(run, "queued", 86400).await;
+    store.cancel_run("a", run).await.unwrap();
+    store.resume_training("a", run, None).await.unwrap();
+    let job = store
+        .claim_training(&worker("resumed", &gpu, false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job["id"].as_str(), Some(run));
 
     let text = scrape(&url, tmp.path()).await;
     for (kind, attempts, claims) in [
-        ("train", 4, 3),
+        ("train", 5, 4),
         ("trainer", 1, 1),
         ("import", 1, 1),
         ("sync", 1, 1),
@@ -301,29 +323,24 @@ async fn exercise(url: String) {
             &format!(r#"grad_job_claim_latency_seconds_bucket{{{tags},le="7200"}} {claims}"#),
         );
     }
-    // Each phase's count, and the buckets just below and at its duration.
-    for (phase, count, below, within) in [
-        ("queued", 4, "3600", "14400"),
-        ("starting", 2, "", ""),
-        ("loading_model", 1, "2.5", "5"),
-        ("training", 2, "10", "20"),
-        ("evaluating", 0, "", ""),
+    // Each phase's count, and cumulative buckets around its durations. The
+    // resumed run's wait is the one queued sample under an hour.
+    for (phase, count, buckets) in [
+        ("queued", 5, &[("0.5", 1), ("3600", 1), ("14400", 5)][..]),
+        ("starting", 3, &[]),
+        ("loading_model", 1, &[("2.5", 0), ("5", 1)]),
+        ("training", 2, &[("10", 0), ("20", 2)]),
+        ("evaluating", 0, &[]),
     ] {
         let tags = format!(r#"phase="{phase}""#);
         line(
             &text,
             &format!("grad_run_phase_duration_seconds_count{{{tags}}} {count}"),
         );
-        if !below.is_empty() {
+        for (le, n) in buckets {
             line(
                 &text,
-                &format!(r#"grad_run_phase_duration_seconds_bucket{{{tags},le="{below}"}} 0"#),
-            );
-            line(
-                &text,
-                &format!(
-                    r#"grad_run_phase_duration_seconds_bucket{{{tags},le="{within}"}} {count}"#
-                ),
+                &format!(r#"grad_run_phase_duration_seconds_bucket{{{tags},le="{le}"}} {n}"#),
             );
         }
     }

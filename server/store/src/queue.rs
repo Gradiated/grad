@@ -363,7 +363,8 @@ impl Store {
         let tx = client.transaction().await?;
         let row=tx.query_opt("SELECT j.status,r.max_cost_usd,(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000,
             r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
-                SELECT FROM grad_jobs e WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id)
+                SELECT FROM grad_jobs e WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id),
+            j.attempt,r.current_step
           FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2 FOR UPDATE",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
         let status: &str = row.get(0);
         if !matches!(status, "running" | "queued") {
@@ -378,6 +379,18 @@ impl Store {
             tx.execute("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
                 last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now() WHERE id=$1",&[&id]).await?;
             self.check_admission(&tx, ws, "train").await?;
+            // The next attempt's wait starts now. A run can be resumed more
+            // than once at the same attempt, so each resume has its own key.
+            event(
+                &tx,
+                id,
+                row.try_get(4)?,
+                "phase",
+                &new_id("resume"),
+                row.try_get(5)?,
+                &json!({"phase":"queued"}),
+            )
+            .await?;
         }
         tx.commit().await?;
         drop(client);
@@ -449,6 +462,7 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
+        let mut timed = Timed::default();
         let done = if request["status"] == "cancelled" {
             let cancelled = tx
                 .query(
@@ -461,6 +475,7 @@ impl Store {
                 )
                 .await?;
             crate::checkpoints::pin(&tx, id).await?;
+            timed = timing::end(&tx, id, integer(request, "attempt")?).await?;
             Finished::read(&cancelled, Failure::JobError)?
         } else {
             let reason = match request["reason"].as_str() {
@@ -471,7 +486,9 @@ impl Store {
             };
             interrupt(&tx, self.policy.max_preemptions, id, reason).await?
         };
-        outcomes::commit(tx, done).await
+        outcomes::commit(tx, done).await?;
+        timed.record();
+        Ok(())
     }
 }
 
