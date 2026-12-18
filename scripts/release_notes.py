@@ -1,5 +1,6 @@
 """Edit public Grad release notes. The model supplies prose, never links or Markdown structure."""
 
+import hashlib
 import json
 import os
 import re
@@ -89,7 +90,7 @@ def render(entries, changes):
     return "\n\n".join(f"### {name}\n\n{body}" for name, body in sections)
 
 
-def edit(changes):
+def editor_context(changes):
     context = []
     for number, title in changes.items():
         body = subprocess.check_output(
@@ -110,6 +111,10 @@ def edit(changes):
         context.append(
             {"number": number, "title": title, "description": summary.strip()[:1800]}
         )
+    return json.dumps(context)
+
+
+def edit(changes, context):
     base = (
         os.environ.get("INTERNAL_AI_GATEWAY_BASE_URL")
         or "http://internal-ai-gateway.tail186117.ts.net:8317"
@@ -127,7 +132,7 @@ def edit(changes):
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {"role": "system", "content": PROMPT},
-                    {"role": "user", "content": json.dumps(context)},
+                    {"role": "user", "content": context},
                 ],
             }
         ).encode(),
@@ -147,6 +152,9 @@ def edit(changes):
 
 
 if __name__ == "__main__":
-    notes = edit(sources(os.environ["NOTES"]))
+    changes = sources(os.environ["NOTES"])
+    context = editor_context(changes)
+    notes = edit(changes, context)
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+        print(f"context_hash={hashlib.sha256(context.encode()).hexdigest()}", file=output)
         print("notes<<END_NOTES", notes, "END_NOTES", sep="\n", file=output)

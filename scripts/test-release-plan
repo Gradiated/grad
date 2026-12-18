@@ -9,7 +9,8 @@ cat > "$tmp/gh" <<'MOCK'
 #!/usr/bin/env bash
 case "$*" in
   *"/pulls "*) jq -r "${!#}" <<< "${PULLS:-[]}" ;;
-  *"/runs "*) echo "${REQUESTS:-0}" ;;
+  *"/runs "*) echo "${REQUESTS:-}" ;;
+  *"/jobs "*) jq -r "${!#}" <<< "$JOBS" ;;
   *) exit 1 ;;
 esac
 MOCK
@@ -24,6 +25,9 @@ check ''
 GITHUB_EVENT_NAME=schedule check $'prepare=true\n'
 GITHUB_EVENT_NAME=workflow_dispatch check $'prepare=true\n'
 GITHUB_EVENT_NAME=workflow_run check ''
+export JOBS='{"jobs":[{"steps":[{"name":"Defer draft for version mismatch","conclusion":"skipped"}]}]}'
+GITHUB_EVENT_NAME=workflow_run REQUESTS=1 check ''
+JOBS=${JOBS/skipped/failure}
 GITHUB_EVENT_NAME=workflow_run REQUESTS=1 check $'prepare=true\n'
 LABELS='["patch"]' check $'prepare=true\n'
 LABELS='["minor"]' check $'prepare=true\n'

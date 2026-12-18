@@ -30,7 +30,7 @@ scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
 git config user.name 'github-actions[bot]'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 # Keep the reviewed date and wording when a daily retry has identical inputs.
-digest=$(printf '%s\0' "$(git rev-parse HEAD)" "$VERSION" "$RAW_NOTES" "$EDITED" | sha256sum | cut -d' ' -f1)
+digest=$(printf '%s\0' "$(git rev-parse HEAD)" "$VERSION" "$RAW_NOTES" "$EDITED" "$CONTEXT_HASH" | sha256sum | cut -d' ' -f1)
 if [[ -n "$pr" ]] && git rev-parse --verify --quiet "origin/$branch" >/dev/null &&
    [[ "$(git log -1 --format='%(trailers:key=Draft-Input,valueonly)' "origin/$branch")" == "$digest" ]]; then
   git show "origin/$branch:CHANGELOG.md" > CHANGELOG.md

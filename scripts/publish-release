@@ -5,6 +5,10 @@ set -euo pipefail
 version=${BASH_REMATCH[1]}
 git fetch origin "refs/pull/$PR_NUMBER/head"
 test "$(git rev-parse FETCH_HEAD)" = "$REVIEWED_SHA"
+# Reruns retain the original review event even after the squash merge succeeded.
+if [[ -z "$MERGED_SHA" ]]; then
+  MERGED_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq 'select(.merged) | .merge_commit_sha')
+fi
 if [[ -z "$MERGED_SHA" ]]; then
   # The release commit must be a single bump on top of current main.
   test "$(git show -s --format=%P "$REVIEWED_SHA")" = "$(git rev-parse HEAD)"

@@ -28,10 +28,12 @@ elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
   # Only resume requests made since the commit of the version just released.
   since=$(git log -1 --format=%ct "refs/tags/$TAG")
   for event in schedule workflow_dispatch; do
-    count=$(gh api --method GET "$repo/actions/workflows/draft-release.yml/runs" \
+    run=$(gh api --method GET "$repo/actions/workflows/draft-release.yml/runs" \
       -f branch=main -f event="$event" -f "created=>=$(date -u -d "@$since" +%FT%TZ)" \
-      -F per_page=1 --jq .total_count)
-    if (( count > 0 )); then
+      -F per_page=1 --jq '.workflow_runs[0].id // empty')
+    [[ -n "$run" ]] || continue
+    deferred=$(gh api "$repo/actions/runs/$run/jobs" --jq       'any(.jobs[].steps[]?; .name == "Defer draft for version mismatch" and .conclusion == "failure")')
+    if [[ "$deferred" == true ]]; then
       echo "prepare=true" >> "$GITHUB_OUTPUT"
       break
     fi
