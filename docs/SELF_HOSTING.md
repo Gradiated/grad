@@ -518,16 +518,15 @@ pg_dump -Fc "$DATABASE_URL" > grad.dump
 aws s3 sync s3://my-grad-artifacts s3://my-grad-backup/latest
 ```
 
-Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas). The block reads the chart version the release already runs, so the restore doesn't also upgrade:
+Restore by scaling `grad` to zero, restoring Postgres and S3, then upgrading via Helm (which runs migrations and restores replicas). The block reads the chart version the release already runs and installs that version's chart from its GitHub Release, which has every version, so the restore doesn't also upgrade:
 
 ```bash
 GRAD_VERSION=$(helm get metadata grad --namespace grad -o json | jq -r .version)
 kubectl -n grad scale deploy -l app.kubernetes.io/instance=grad --replicas 0
 pg_restore --no-owner --exit-on-error -d "$DATABASE_URL" grad.dump
 aws s3 sync s3://my-grad-backup/latest s3://my-grad-artifacts
-helm upgrade grad oci://registry-1.docker.io/gradiated/grad \
-  --version "${GRAD_VERSION:?could not read the installed chart version}" \
-  --namespace grad --reuse-values
+helm upgrade grad --namespace grad --reuse-values \
+  "https://github.com/Gradiated/grad/releases/download/v${GRAD_VERSION:?could not read the installed chart version}/grad-$GRAD_VERSION.tgz"
 ```
 
 Any job active at snapshot time resumes automatically from its latest checkpoint after its old lease expires, with no duplicate billing.
