@@ -176,12 +176,19 @@ pub fn render_root_help(cmd: &clap::Command, paint: crate::tui::inline::Paint) -
     }
 
     let _ = writeln!(out);
-    let _ = write!(
+    let _ = writeln!(
         out,
         "{}{}{}",
         paint.dim("Run "),
         paint.cyan("grad <command> --help"),
         paint.dim(" for details and examples.")
+    );
+    let _ = write!(
+        out,
+        "{}{}{}",
+        paint.dim("Coding agents: read "),
+        paint.cyan("grad docs agents"),
+        paint.dim(" first.")
     );
     out
 }

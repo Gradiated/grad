@@ -27,6 +27,7 @@ fn standard_help_is_the_discovery_entry_point() {
     let help = String::from_utf8(root.stdout).unwrap();
     assert!(help.contains("docs"));
     assert!(help.contains("Browse and search offline documentation"));
+    assert!(help.contains("Coding agents: read grad docs agents first."));
     assert!(!help
         .lines()
         .any(|line| line.trim_start().starts_with("commands ")));
