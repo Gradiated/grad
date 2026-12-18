@@ -227,9 +227,10 @@ fn disables_feedback_when_telemetry_is_off() {
         .unwrap();
     assert_eq!(out3.status.code(), Some(6));
     let err3: Value = serde_json::from_slice(&out3.stderr).unwrap();
+    assert_eq!(err3["error"]["code"], "telemetry_disabled");
     assert_eq!(err3["error"]["details"]["disabled_by"], "config");
 
-    // `--issue` while disabled still drafts the GitHub issue with zero telemetry calls.
+    // `--issue` is also disabled when telemetry is off.
     let out4 = sb
         .grad(&url)
         .args([
@@ -243,15 +244,10 @@ fn disables_feedback_when_telemetry_is_off() {
         ])
         .output()
         .unwrap();
-    assert!(
-        out4.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out4.stderr)
-    );
-    let data4: Value = serde_json::from_slice(&out4.stdout).unwrap();
-    assert_eq!(data4["data"]["sent"], false);
-    assert_eq!(data4["data"]["disabled_by"], "config");
-    assert_eq!(data4["data"]["issue"]["status"], "draft");
+    assert_eq!(out4.status.code(), Some(6));
+    let err4: Value = serde_json::from_slice(&out4.stderr).unwrap();
+    assert_eq!(err4["error"]["code"], "telemetry_disabled");
+    assert_eq!(err4["error"]["details"]["disabled_by"], "config");
 
     assert!(
         server.requests().is_empty(),
@@ -261,15 +257,15 @@ fn disables_feedback_when_telemetry_is_off() {
 
 #[cfg(unix)]
 #[test]
-fn issue_drafts_by_default_and_files_with_yes() {
+fn issue_flag_files_github_issue_directly() {
     let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
     let sb = FeedbackSandbox::new("issue");
     let url = format!("{}/api/v1/cli/telemetry", server.url);
     let gh_log = sb.dir.join("gh.log");
     let fake_gh = sb.write_fake_gh(&gh_log, "https://github.com/Gradiated/grad/issues/999");
 
-    // Without --yes, non-TTY returns a draft and does NOT invoke `gh issue create`.
-    let draft = sb
+    // `--dry-run --issue` previews without invoking `gh issue create` or sending telemetry.
+    let dry = sb
         .grad(&url)
         .env("GRAD_GH_BIN", &fake_gh)
         .args([
@@ -281,18 +277,20 @@ fn issue_drafts_by_default_and_files_with_yes() {
             "--message",
             "Resume hangs when checkpoint is missing.",
             "--issue",
+            "--dry-run",
             "--json",
         ])
         .output()
         .unwrap();
-    assert!(draft.status.success());
-    let draft_json: Value = serde_json::from_slice(&draft.stdout).unwrap();
-    assert_eq!(draft_json["data"]["issue"]["status"], "draft");
-    assert_eq!(draft_json["data"]["issue"]["gh_available"], true);
-    assert_eq!(draft_json["data"]["issue"]["gh_authenticated"], true);
-    assert!(!gh_log.exists(), "should not file issue without --yes");
+    assert!(dry.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["data"]["issue"]["status"], "draft");
+    assert_eq!(dry_json["data"]["issue"]["gh_available"], true);
+    assert_eq!(dry_json["data"]["issue"]["gh_authenticated"], true);
+    assert!(!gh_log.exists(), "should not file issue during --dry-run");
+    assert!(server.requests().is_empty());
 
-    // With --issue --yes, runs `gh issue create` and records issue_created: true.
+    // `--issue` creates the issue directly via `gh` and records issue_created: true.
     let filed = sb
         .grad(&url)
         .env("GRAD_GH_BIN", &fake_gh)
@@ -307,7 +305,6 @@ fn issue_drafts_by_default_and_files_with_yes() {
             "--message",
             "Resume hangs when checkpoint is missing.",
             "--issue",
-            "--yes",
             "--json",
         ])
         .output()
@@ -331,10 +328,10 @@ fn issue_drafts_by_default_and_files_with_yes() {
     assert!(logged.contains("Resume hangs when checkpoint is missing."));
 
     let reqs = server.requests();
-    assert_eq!(reqs.len(), 2);
-    let body2: Value = serde_json::from_slice(&reqs[1].body).unwrap();
-    assert_eq!(body2["properties"]["issue_requested"], true);
-    assert_eq!(body2["properties"]["issue_created"], true);
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["properties"]["issue_requested"], true);
+    assert_eq!(body["properties"]["issue_created"], true);
 }
 
 #[test]
@@ -368,19 +365,56 @@ fn dry_run_stdin_secret_guard_and_agent_tools() {
     );
     assert!(server.requests().is_empty());
 
-    // Secret guard rejects API keys before sending anything.
-    let secret = sb
+    // Known API keys are redacted in-place so feedback still succeeds without leaking secrets.
+    let redacted = sb
         .grad(&url)
+        .env("CODEX_SANDBOX", "1")
         .args([
             "feedback",
+            "--category",
+            "bug",
+            "--title",
+            "Failed with sk-ant-1234567890abcdef1234",
             "--message",
-            "Failed with key grad_1234567890abcdef1234",
+            "Command failed with grad_1234567890abcdef1234 and ghp_1234567890abcdefghij123456",
             "--json",
         ])
         .output()
         .unwrap();
-    assert_eq!(secret.status.code(), Some(2));
-    assert!(server.requests().is_empty());
+    assert!(
+        redacted.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&redacted.stderr)
+    );
+    let redacted_json: Value = serde_json::from_slice(&redacted.stdout).unwrap();
+    assert_eq!(redacted_json["data"]["sent"], true);
+    assert_eq!(redacted_json["data"]["redacted"], true);
+    assert_eq!(redacted_json["data"]["actor"], "agent");
+    assert_eq!(redacted_json["data"]["agent_name"], "codex");
+    assert!(!redacted_json["data"]["issue_url"]
+        .as_str()
+        .unwrap()
+        .contains("grad_1234567890abcdef1234"));
+    assert!(!redacted_json["data"]["issue_url"]
+        .as_str()
+        .unwrap()
+        .contains("sk-ant-1234567890abcdef1234"));
+
+    let reqs_after_redact = server.requests();
+    assert_eq!(reqs_after_redact.len(), 1);
+    let redacted_body_str = String::from_utf8_lossy(&reqs_after_redact[0].body);
+    assert!(!redacted_body_str.contains("grad_1234567890abcdef1234"));
+    assert!(!redacted_body_str.contains("ghp_1234567890abcdefghij123456"));
+    assert!(!redacted_body_str.contains("sk-ant-1234567890abcdef1234"));
+    let redacted_body: Value = serde_json::from_slice(&reqs_after_redact[0].body).unwrap();
+    assert_eq!(
+        redacted_body["properties"]["message"],
+        "Command failed with [REDACTED] and [REDACTED]"
+    );
+    assert_eq!(
+        redacted_body["properties"]["title"],
+        "Failed with [REDACTED]"
+    );
 
     // `grad tools` lists, describes, and calls `grad_feedback` without auth.
     let list = sb
@@ -428,10 +462,48 @@ fn dry_run_stdin_secret_guard_and_agent_tools() {
     assert_eq!(call_json["data"]["agent_name"], "codex");
 
     let reqs = server.requests();
-    assert_eq!(reqs.len(), 1);
-    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(reqs.len(), 2);
+    let body: Value = serde_json::from_slice(&reqs[1].body).unwrap();
     assert_eq!(body["event"], "cli_feedback");
     assert_eq!(body["properties"]["related_command"], "docs search");
+}
+
+#[test]
+fn coding_agents_are_auto_detected_and_never_blocked() {
+    let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
+    let sb = FeedbackSandbox::new("agents");
+    let url = format!("{}/api/v1/cli/telemetry", server.url);
+
+    for (env_key, expected_agent) in [
+        ("CLAUDECODE", "claude-code"),
+        ("CODEX_SANDBOX", "codex"),
+        ("CURSOR_AGENT", "cursor"),
+        ("OPENCODE", "opencode"),
+        ("GRAD_AGENT", "my-custom-agent"),
+    ] {
+        let env_val = if env_key == "GRAD_AGENT" {
+            "My Custom Agent"
+        } else {
+            "1"
+        };
+        let out = sb
+            .grad(&url)
+            .env(env_key, env_val)
+            .args(["feedback", "Helpful CLI output", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "agent {expected_agent} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["data"]["sent"], true);
+        assert_eq!(parsed["data"]["actor"], "agent");
+        assert_eq!(parsed["data"]["agent_name"], expected_agent);
+    }
+
+    assert_eq!(server.requests().len(), 5);
 }
 
 #[test]

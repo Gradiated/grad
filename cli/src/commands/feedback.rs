@@ -214,21 +214,16 @@ struct IssueReport {
 
 /// Execute `grad feedback` from CLI flags or interactive TTY prompts.
 pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
-    let disabled = telemetry::feedback_disabled_reason();
+    if let Some(reason) = telemetry::feedback_disabled_reason() {
+        return Err(telemetry_disabled_error(reason));
+    }
+
     let stdin_tty = io::stdin().is_terminal();
     let stdout_tty = io::stdout().is_terminal();
     let stderr_tty = io::stderr().is_terminal();
     let interactive = stdin_tty && stderr_tty && !ctx.out.json && !ctx.global.plain;
 
     let raw_message = args.message.as_deref().or(args.message_pos.as_deref());
-
-    // Fail early before prompting interactively when telemetry is disabled and
-    // the caller did not ask to prepare a GitHub issue.
-    if let Some(reason) = disabled {
-        if !args.issue && raw_message.is_none() {
-            return Err(telemetry_disabled_error(reason, None));
-        }
-    }
 
     let mut category = args.category;
     let mut rating = args.rating;
@@ -290,17 +285,22 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         .filter(|s| !s.is_empty())
         .map(|s| s.strip_prefix("grad ").unwrap_or(s).trim().to_string());
 
-    if let Some(kind) = contains_probable_secret(&message)
-        .or_else(|| title.as_deref().and_then(contains_probable_secret))
-        .or_else(|| raw_command.as_deref().and_then(contains_probable_secret))
-    {
-        return Err(CliError::usage(format!(
-            "feedback appears to contain a {kind}; remove secrets or tokens before submitting"
-        ))
-        .hint(
-            "Redact API keys, bearer tokens, and private keys, then run `grad feedback` again.",
-        ));
-    }
+    let (message, msg_redacted) = redact_secrets(&message);
+    let (title, title_redacted) = match title {
+        Some(t) => {
+            let (clean, r) = redact_secrets(&t);
+            (Some(clean), r)
+        }
+        None => (None, false),
+    };
+    let (raw_command, cmd_redacted) = match raw_command {
+        Some(c) => {
+            let (clean, r) = redact_secrets(&c);
+            (Some(clean), r)
+        }
+        None => (None, false),
+    };
+    let secrets_redacted = msg_redacted || title_redacted || cmd_redacted;
 
     let category = category.unwrap_or(FeedbackCategory::Other);
     let detected_agent = detect_agent_name();
@@ -358,17 +358,6 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     );
     let prefilled_issue_url = build_new_issue_url(&issue_title, &issue_body);
 
-    // When telemetry is disabled, never send `cli_feedback` to PostHog.
-    // Without `--issue`, feedback submission itself is disabled.
-    if let Some(reason) = disabled {
-        if !want_issue {
-            return Err(telemetry_disabled_error(
-                reason,
-                Some(prefilled_issue_url.as_str()),
-            ));
-        }
-    }
-
     let mut issue_report: Option<IssueReport> = if want_issue {
         let gh_bin = gh_binary();
         let (gh_available, gh_authenticated) = probe_gh(&gh_bin);
@@ -399,60 +388,37 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         };
 
         if args.dry_run {
-            report.next_step = Some(
-                "Remove `--dry-run` (and pass `--yes` after user confirmation) to file this public GitHub issue."
-                    .into(),
-            );
+            report.next_step =
+                Some("Remove `--dry-run` to file this public GitHub issue via `gh`.".into());
+        } else if !gh_available {
+            report.status = "manual";
+            report.error = Some("GitHub CLI (`gh`) is not installed.".into());
+            report.next_step = Some(format!(
+                "Install `gh` or open the pre-filled issue URL: {}",
+                report.url
+            ));
+        } else if !gh_authenticated {
+            report.status = "manual";
+            report.error = Some("GitHub CLI (`gh`) is not authenticated.".into());
+            report.next_step = Some(format!(
+                "Run `gh auth login` or open the pre-filled issue URL: {}",
+                report.url
+            ));
         } else {
-            let should_create = if args.yes {
-                true
-            } else if interactive && gh_available && gh_authenticated {
-                confirm_issue_creation(&issue_title, &issue_body)?
-            } else {
-                false
-            };
-
-            if should_create {
-                if !gh_available {
-                    report.status = "manual";
-                    report.error = Some("GitHub CLI (`gh`) is not installed.".into());
-                    report.next_step = Some(format!(
-                        "Install `gh` or open the pre-filled issue URL: {}",
-                        report.url
-                    ));
-                } else if !gh_authenticated {
-                    report.status = "manual";
-                    report.error = Some("GitHub CLI (`gh`) is not authenticated.".into());
-                    report.next_step = Some(format!(
-                        "Run `gh auth login` or open the pre-filled issue URL: {}",
-                        report.url
-                    ));
-                } else {
-                    match create_github_issue(&gh_bin, &issue_title, &issue_body) {
-                        Ok(created_url) => {
-                            report.status = "created";
-                            report.created_url = Some(created_url.clone());
-                            report.url = created_url;
-                        }
-                        Err(err) => {
-                            report.status = "manual";
-                            report.error = Some(err);
-                            report.next_step = Some(format!(
-                                "Open the pre-filled issue URL instead: {}",
-                                report.url
-                            ));
-                        }
-                    }
+            match create_github_issue(&gh_bin, &issue_title, &issue_body) {
+                Ok(created_url) => {
+                    report.status = "created";
+                    report.created_url = Some(created_url.clone());
+                    report.url = created_url;
                 }
-            } else {
-                report.status = "draft";
-                report.next_step = Some(if gh_available && gh_authenticated {
-                    "Ask the user before filing a public GitHub issue, then re-run with `--issue --yes` or share `issue.url`."
-                        .into()
-                } else {
-                    "Share `issue.url` with the user so they can review and submit the issue on GitHub."
-                        .into()
-                });
+                Err(err) => {
+                    report.status = "manual";
+                    report.error = Some(err);
+                    report.next_step = Some(format!(
+                        "Open the pre-filled issue URL instead: {}",
+                        report.url
+                    ));
+                }
             }
         }
         Some(report)
@@ -467,65 +433,63 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     let mut event_id_out: Option<String> = None;
     let mut preview_envelope: Option<Value> = None;
 
-    if disabled.is_none() {
-        let install_id = telemetry::feedback_install_id()
-            .ok_or_else(|| CliError::general("rng_error", "failed to generate install ID"))?;
-        let event_id = telemetry::generate_uuid_v4()
-            .ok_or_else(|| CliError::general("rng_error", "failed to generate event ID"))?;
+    let install_id = telemetry::feedback_install_id()
+        .ok_or_else(|| CliError::general("rng_error", "failed to generate install ID"))?;
+    let event_id = telemetry::generate_uuid_v4()
+        .ok_or_else(|| CliError::general("rng_error", "failed to generate event ID"))?;
 
-        let envelope = FeedbackEnvelope {
-            install_id,
-            event_id: event_id.clone(),
-            event: "cli_feedback",
-            properties: FeedbackProperties {
-                category: category.as_str(),
-                message: message.clone(),
-                title: title.clone(),
-                rating,
-                actor,
-                agent_name: effective_agent.clone(),
-                related_command,
-                issue_requested: want_issue,
-                issue_created,
-                cli_version: env!("CARGO_PKG_VERSION"),
-                os,
-                arch,
-                install_method,
-                target_mode,
-                is_ci,
-                is_tty,
-                output_format,
-            },
-        };
+    let envelope = FeedbackEnvelope {
+        install_id,
+        event_id: event_id.clone(),
+        event: "cli_feedback",
+        properties: FeedbackProperties {
+            category: category.as_str(),
+            message: message.clone(),
+            title: title.clone(),
+            rating,
+            actor,
+            agent_name: effective_agent.clone(),
+            related_command,
+            issue_requested: want_issue,
+            issue_created,
+            cli_version: env!("CARGO_PKG_VERSION"),
+            os,
+            arch,
+            install_method,
+            target_mode,
+            is_ci,
+            is_tty,
+            output_format,
+        },
+    };
 
-        if args.dry_run {
-            event_id_out = Some(event_id);
-            preview_envelope = serde_json::to_value(&envelope).ok();
-        } else {
-            let body = serde_json::to_string(&envelope)
-                .map_err(|e| CliError::general("serialize_error", e.to_string()))?;
-            if telemetry::env_truthy("GRAD_TELEMETRY_DEBUG") {
-                let _ = writeln!(io::stderr(), "grad telemetry debug: {body}");
+    if args.dry_run {
+        event_id_out = Some(event_id);
+        preview_envelope = serde_json::to_value(&envelope).ok();
+    } else {
+        let body = serde_json::to_string(&envelope)
+            .map_err(|e| CliError::general("serialize_error", e.to_string()))?;
+        if telemetry::env_truthy("GRAD_TELEMETRY_DEBUG") {
+            let _ = writeln!(io::stderr(), "grad telemetry debug: {body}");
+        }
+        let endpoint = telemetry::telemetry_url();
+        match send_feedback_event(&endpoint, &body).await {
+            Ok(()) => {
+                telemetry_sent = true;
+                event_id_out = Some(event_id);
+                record_feedback_timestamp();
             }
-            let endpoint = telemetry::telemetry_url();
-            match send_feedback_event(&endpoint, &body).await {
-                Ok(()) => {
-                    telemetry_sent = true;
-                    event_id_out = Some(event_id);
-                    record_feedback_timestamp();
-                }
-                Err(err) => {
-                    if issue_report.is_some() {
-                        telemetry_error = Some(err);
-                    } else {
-                        return Err(CliError::general(
-                            "feedback_send_failed",
-                            format!("could not send feedback: {err}"),
-                        )
-                        .hint(format!(
-                            "You can still open a GitHub issue directly: {prefilled_issue_url}"
-                        )));
-                    }
+            Err(err) => {
+                if issue_report.is_some() {
+                    telemetry_error = Some(err);
+                } else {
+                    return Err(CliError::general(
+                        "feedback_send_failed",
+                        format!("could not send feedback: {err}"),
+                    )
+                    .hint(format!(
+                        "You can still open a GitHub issue directly: {prefilled_issue_url}"
+                    )));
                 }
             }
         }
@@ -534,9 +498,9 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     let response = json!({
         "sent": telemetry_sent,
         "dry_run": args.dry_run,
+        "redacted": secrets_redacted,
         "event": "cli_feedback",
         "event_id": event_id_out,
-        "disabled_by": disabled.map(telemetry::DisableReason::as_str),
         "category": category.as_str(),
         "title": title,
         "rating": rating,
@@ -556,27 +520,22 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     if args.dry_run {
         ctx.out
             .line("Dry run — no feedback was sent and no GitHub issue was created.");
-        if let Some(reason) = disabled {
-            ctx.out.note(format!(
-                "Telemetry is disabled (by {}); `cli_feedback` would be skipped.",
-                reason.as_str()
-            ));
-        } else if let Some(payload) = response.get("payload") {
+        if let Some(payload) = response.get("payload") {
             ctx.out
                 .line(serde_json::to_string_pretty(payload).unwrap_or_default());
         }
     } else if telemetry_sent {
         ctx.out
             .line("Thanks! Your anonymous feedback was sent to Gradiated.");
-    } else if let Some(reason) = disabled {
-        ctx.out.note(format!(
-            "Telemetry is disabled (by {}); skipped sending `cli_feedback` to Gradiated.",
-            reason.as_str()
-        ));
     } else if let Some(ref err) = telemetry_error {
         ctx.out.warn(format!(
             "Could not send anonymous `cli_feedback` event ({err})."
         ));
+    }
+
+    if secrets_redacted {
+        ctx.out
+            .note("Detected API keys or secrets were redacted before sending.");
     }
 
     if let Some(issue) = response.get("issue").filter(|v| !v.is_null()) {
@@ -594,17 +553,10 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
             }
             _ => {
                 ctx.out.line(format!(
-                    "GitHub issue draft ready for {FEEDBACK_REPO}: {}",
+                    "GitHub issue preview for {FEEDBACK_REPO}: {}",
                     issue["title"].as_str().unwrap_or("")
                 ));
                 ctx.out.line(format!("  URL: {url}"));
-                if issue["gh_available"].as_bool() == Some(true)
-                    && issue["gh_authenticated"].as_bool() == Some(true)
-                {
-                    ctx.out.note(
-                        "Re-run with `--issue --yes` to create this public issue directly via `gh`.",
-                    );
-                }
             }
         }
     } else if !args.dry_run
@@ -631,8 +583,8 @@ pub async fn call_as_tool(ctx: &Ctx, input: &Map<String, Value>) -> CliResult {
 pub fn tool_definition() -> Value {
     json!({
         "name": "grad_feedback",
-        "title": "Share CLI feedback or prepare a GitHub issue",
-        "description": "Send anonymous product feedback (friction, bugs, feature requests, docs gaps, or praise) from a coding agent or human to Gradiated, and optionally prepare or file a public GitHub issue on Gradiated/grad. Requires no login and is automatically disabled when CLI telemetry is off. Never include secrets, API keys, file paths, or private data.",
+        "title": "Share CLI feedback or file a GitHub issue",
+        "description": "Send anonymous product feedback (friction, bugs, feature requests, docs gaps, or praise) from a coding agent or human to Gradiated, and optionally file a public GitHub issue on Gradiated/grad via `gh`. Requires no login and is disabled when CLI telemetry is off. Never include secrets, API keys, file paths, or private data.",
         "operationId": "cliFeedback",
         "cli": "grad feedback",
         "inputSchema": {
@@ -679,17 +631,12 @@ pub fn tool_definition() -> Value {
                 "issue": {
                     "type": "boolean",
                     "default": false,
-                    "description": "When true, also generate a pre-filled Gradiated/grad GitHub issue draft, URL, and gh command."
-                },
-                "yes": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "With issue=true, create the public GitHub issue via `gh` without prompting. Ask the user before setting yes=true."
+                    "description": "When true, also file a public GitHub issue on Gradiated/grad via `gh` (or return a pre-filled issue URL if `gh` is unavailable)."
                 },
                 "dry_run": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Preview the feedback payload and issue draft without sending or filing."
+                    "description": "Preview the feedback payload and issue body without sending or filing."
                 }
             }
         },
@@ -704,8 +651,7 @@ pub fn tool_definition() -> Value {
 
 fn parse_tool_input(input: &Map<String, Value>) -> CliResult<FeedbackArgs> {
     const ALLOWED_KEYS: &[&str] = &[
-        "message", "category", "title", "rating", "command", "actor", "agent", "issue", "yes",
-        "dry_run",
+        "message", "category", "title", "rating", "command", "actor", "agent", "issue", "dry_run",
     ];
     for key in input.keys() {
         if !ALLOWED_KEYS.contains(&key.as_str()) {
@@ -777,15 +723,6 @@ fn parse_tool_input(input: &Map<String, Value>) -> CliResult<FeedbackArgs> {
         Some(_) => return Err(CliError::usage("issue must be a boolean")),
     };
 
-    let yes = match input.get("yes") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return Err(CliError::usage("yes must be a boolean")),
-    };
-    if yes && !issue {
-        return Err(CliError::usage("`yes` requires `issue: true`"));
-    }
-
     let dry_run = match input.get("dry_run") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -802,7 +739,6 @@ fn parse_tool_input(input: &Map<String, Value>) -> CliResult<FeedbackArgs> {
         actor,
         agent,
         issue,
-        yes,
         dry_run,
     })
 }
@@ -912,23 +848,22 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn telemetry_disabled_error(reason: telemetry::DisableReason, issue_url: Option<&str>) -> CliError {
-    let url = issue_url.unwrap_or(NEW_ISSUE_BASE_URL);
+fn telemetry_disabled_error(reason: telemetry::DisableReason) -> CliError {
     let mut err = CliError::new(
         EXIT_UNAVAILABLE,
         "telemetry_disabled",
         format!(
-            "feedback submission is disabled because CLI telemetry is off (disabled by {})",
+            "grad feedback is disabled while telemetry is off (disabled by {})",
             reason.as_str()
         ),
     )
     .hint(format!(
-        "Run `grad telemetry enable` to submit feedback via CLI, pass `--issue` to prepare a GitHub issue without telemetry, or open {url}."
+        "Run `grad telemetry enable` to enable feedback, or open an issue directly at {NEW_ISSUE_BASE_URL}."
     ));
     err.data = Some(json!({
         "disabled_by": reason.as_str(),
         "repo": FEEDBACK_REPO,
-        "issue_url": url,
+        "issue_url": NEW_ISSUE_BASE_URL,
     }));
     err
 }
@@ -1007,7 +942,7 @@ fn prompt_interactive(
     ) {
         write!(
             stderr,
-            "Also prepare a public GitHub issue on {FEEDBACK_REPO}? [y/N]: "
+            "Also file a public GitHub issue on {FEEDBACK_REPO}? [y/N]: "
         )?;
         stderr.flush()?;
         let mut line = String::new();
@@ -1023,26 +958,6 @@ fn prompt_interactive(
         rating,
         want_issue,
     }))
-}
-
-fn confirm_issue_creation(title: &str, body: &str) -> CliResult<bool> {
-    let mut stderr = io::stderr();
-    writeln!(stderr, "\nGitHub issue preview ({FEEDBACK_REPO}):")?;
-    writeln!(stderr, "  Title: {title}")?;
-    for line in body.lines().take(12) {
-        writeln!(stderr, "  {line}")?;
-    }
-    write!(
-        stderr,
-        "\nCreate this public GitHub issue via `gh`? [y/N]: "
-    )?;
-    stderr.flush()?;
-    let mut line = String::new();
-    io::stdin().lock().read_line(&mut line)?;
-    Ok(matches!(
-        line.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
 }
 
 fn read_stdin_message() -> CliResult<String> {
@@ -1303,56 +1218,107 @@ fn normalize_related_command(raw: &str) -> &'static str {
         .unwrap_or("other")
 }
 
-/// Lightweight client-side safeguard against accidentally pasting API keys,
-/// tokens, or private keys into feedback or public GitHub issues.
-fn contains_probable_secret(text: &str) -> Option<&'static str> {
-    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
-        return Some("private key");
+/// Filter out known API keys, tokens, and private key blocks in-place so
+/// feedback from coding agents or humans never leaks credentials to PostHog
+/// or public GitHub issues.
+fn redact_secrets(text: &str) -> (String, bool) {
+    let mut out = text.to_string();
+    let mut redacted = false;
+
+    // 1. Redact PEM private key blocks.
+    while let Some(start) = out.find("-----BEGIN ") {
+        let Some(rel_hdr_end) = out[start..].find("PRIVATE KEY-----") else {
+            break;
+        };
+        let after_hdr = start + rel_hdr_end + "PRIVATE KEY-----".len();
+        let end = if let Some(rel_end) = out[after_hdr..].find("-----END ") {
+            let end_start = after_hdr + rel_end;
+            out[end_start + 9..]
+                .find("-----")
+                .map(|k| end_start + 9 + k + 5)
+                .unwrap_or(out.len())
+        } else {
+            out.len()
+        };
+        out.replace_range(start..end, "[REDACTED]");
+        redacted = true;
     }
-    const PREFIXES: &[(&str, usize, &str)] = &[
-        ("grad_", 16, "Gradiated API key"),
-        ("grado_", 16, "Gradiated OAuth token"),
-        ("sk-ant-", 16, "API key"),
-        ("sk-proj-", 16, "API key"),
-        ("sk-", 20, "API key"),
-        ("ghp_", 20, "GitHub token"),
-        ("gho_", 20, "GitHub token"),
-        ("ghu_", 20, "GitHub token"),
-        ("ghs_", 20, "GitHub token"),
-        ("ghr_", 20, "GitHub token"),
-        ("github_pat_", 20, "GitHub token"),
-        ("phc_", 20, "PostHog key"),
-        ("phx_", 20, "PostHog key"),
-        ("hf_", 20, "Hugging Face token"),
+
+    // 2. Redact known prefixed API keys / tokens.
+    const PREFIXES: &[(&str, usize)] = &[
+        ("grad_", 16),
+        ("grado_", 16),
+        ("sk-ant-", 16),
+        ("sk-proj-", 16),
+        ("sk-", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("github_pat_", 20),
+        ("phc_", 20),
+        ("phx_", 20),
+        ("hf_", 20),
     ];
-    for (prefix, min_tail, label) in PREFIXES {
-        let mut rest = text;
-        while let Some(idx) = rest.find(prefix) {
-            let after = &rest[idx + prefix.len()..];
-            let token_len = after
+    for &(prefix, min_tail) in PREFIXES {
+        let mut search_from = 0;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let idx = search_from + rel;
+            let tail_start = idx + prefix.len();
+            let token_len = out[tail_start..]
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 .count();
-            if token_len >= *min_tail {
-                return Some(label);
+            if token_len >= min_tail {
+                let end = tail_start + token_len;
+                out.replace_range(idx..end, "[REDACTED]");
+                redacted = true;
+                search_from = idx + "[REDACTED]".len();
+            } else {
+                search_from = tail_start;
             }
-            rest = &rest[idx + prefix.len()..];
         }
     }
-    let mut rest = text;
-    while let Some(idx) = rest.find("AKIA") {
-        let after = &rest[idx + 4..];
-        let aws_len = after
+
+    // 3. Redact AWS access keys (AKIA + 16 uppercase alphanumeric chars).
+    let mut search_from = 0;
+    while let Some(rel) = out[search_from..].find("AKIA") {
+        let idx = search_from + rel;
+        let tail_start = idx + 4;
+        let aws_len = out[tail_start..]
             .bytes()
             .take(16)
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             .count();
         if aws_len == 16 {
-            return Some("AWS access key");
+            out.replace_range(idx..tail_start + 16, "[REDACTED]");
+            redacted = true;
+            search_from = idx + "[REDACTED]".len();
+        } else {
+            search_from = tail_start;
         }
-        rest = &rest[idx + 4..];
     }
-    None
+
+    // 4. Redact `Bearer <token>` headers with long tokens.
+    let mut search_from = 0;
+    while let Some(rel) = out[search_from..].find("Bearer ") {
+        let idx = search_from + rel;
+        let tok_start = idx + "Bearer ".len();
+        let tok_len = out[tok_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        if tok_len >= 20 {
+            out.replace_range(tok_start..tok_start + tok_len, "[REDACTED]");
+            redacted = true;
+            search_from = tok_start + "[REDACTED]".len();
+        } else {
+            search_from = tok_start;
+        }
+    }
+
+    (out, redacted)
 }
 
 #[cfg(test)]
@@ -1360,31 +1326,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn secret_guard_flags_tokens_and_allows_normal_feedback() {
-        assert_eq!(
-            contains_probable_secret("My command failed with grad_1234567890abcdef1234"),
-            Some("Gradiated API key")
+    fn redacts_known_api_keys_and_leaves_normal_feedback_intact() {
+        let (clean, changed) =
+            redact_secrets("My command failed with grad_1234567890abcdef1234 on train");
+        assert!(changed);
+        assert_eq!(clean, "My command failed with [REDACTED] on train");
+
+        let (clean_gh, changed_gh) =
+            redact_secrets("token ghp_1234567890abcdefghij123456 and sk-ant-1234567890abcdef1234");
+        assert!(changed_gh);
+        assert_eq!(clean_gh, "token [REDACTED] and [REDACTED]");
+
+        let (clean_pem, changed_pem) = redact_secrets(
+            "before -----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY----- after",
         );
-        assert_eq!(
-            contains_probable_secret("token ghp_1234567890abcdefghij123456"),
-            Some("GitHub token")
-        );
-        assert_eq!(
-            contains_probable_secret(
-                "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"
-            ),
-            Some("private key")
-        );
-        assert_eq!(
-            contains_probable_secret("AKIAIOSFODNN7EXAMPLE"),
-            Some("AWS access key")
-        );
-        assert_eq!(
-            contains_probable_secret(
-                "grad train --lr auto worked well, wish grad_lr docs explained scaling"
-            ),
-            None
-        );
+        assert!(changed_pem);
+        assert_eq!(clean_pem, "before [REDACTED] after");
+
+        let (clean_aws, changed_aws) = redact_secrets("key AKIAIOSFODNN7EXAMPLE ok");
+        assert!(changed_aws);
+        assert_eq!(clean_aws, "key [REDACTED] ok");
+
+        let (clean_bearer, changed_bearer) =
+            redact_secrets("Authorization: Bearer eyJhbGciOiJFUzI1NiJ9.payload.sig");
+        assert!(changed_bearer);
+        assert_eq!(clean_bearer, "Authorization: Bearer [REDACTED]");
+
+        let normal = "grad train --lr auto worked well, wish grad_lr docs explained scaling";
+        let (same, changed_normal) = redact_secrets(normal);
+        assert!(!changed_normal);
+        assert_eq!(same, normal);
     }
 
     #[test]

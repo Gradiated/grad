@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Add `grad feedback` (and the `grad_feedback` agent tool) for humans and coding agents to submit anonymous `cli_feedback` events and draft or file `Gradiated/grad` GitHub issues (`--issue` / `--issue --yes`), automatically disabled when CLI telemetry is off.
+- Add `grad feedback` (and the `grad_feedback` agent tool) for humans and coding agents to submit anonymous `cli_feedback` events and file `Gradiated/grad` GitHub issues (`--issue`), disabled when CLI telemetry is off.
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
 - Document local/server data flows, trace capture, and private self-hosted judge routing.
 - TypeScript SDK: dataset pushes measure `maxBatchBytes` in UTF-8 bytes instead of UTF-16 code units.

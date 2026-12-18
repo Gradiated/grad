@@ -689,7 +689,7 @@ Set GRAD_TELEMETRY_DEBUG=1 to print each event payload to stderr.")]
         action: TelemetryCmd,
     },
 
-    /// Share feedback or prepare a GitHub issue (humans & agents)
+    /// Share feedback or file a GitHub issue (humans & agents)
     #[command(after_help = "\
 Examples:
   grad feedback                                                    # interactive prompt
@@ -697,15 +697,16 @@ Examples:
   grad feedback --category friction --command train --message \"...\" --json
   echo \"Detailed bug report\" | grad feedback --category bug --message -
   grad feedback --category bug --title \"Crash on resume\" --message \"...\" --issue
-  grad feedback --category bug --message \"...\" --issue --yes       # file via gh
 
 Sends an anonymous `cli_feedback` event to Gradiated (no login, no IP, no
-person profile). Disabled automatically when CLI telemetry is off
-(`grad telemetry disable`, DO_NOT_TRACK=1, or GRAD_TELEMETRY_DISABLED=1).
+person profile). Pass `--issue` to also file a GitHub issue on Gradiated/grad
+via `gh` (or print a pre-filled issue URL if `gh` is unavailable).
 
-Coding agents: use non-interactive flags with `--json`, never include secrets
-or private data, and ask the user before passing `--issue --yes` to file a
-public GitHub issue on Gradiated/grad.")]
+Disabled when CLI telemetry is off (`grad telemetry disable`, DO_NOT_TRACK=1,
+or GRAD_TELEMETRY_DISABLED=1).
+
+Coding agents: use non-interactive flags with `--json`, and never include
+secrets or private data.")]
     Feedback(FeedbackArgs),
 
     /// Internal detached worker that delivers one anonymous telemetry event
@@ -799,15 +800,11 @@ pub struct FeedbackArgs {
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
 
-    /// Prepare a public GitHub issue for Gradiated/grad (prints URL and `gh` command; files it with --yes or after confirmation)
+    /// Also file a public GitHub issue on Gradiated/grad via `gh` (or return a pre-filled URL if `gh` is unavailable)
     #[arg(long)]
     pub issue: bool,
 
-    /// With --issue, file the public GitHub issue via `gh` without prompting
-    #[arg(short = 'y', long, requires = "issue")]
-    pub yes: bool,
-
-    /// Preview the payload and issue draft without sending feedback or creating an issue
+    /// Preview the payload and issue body without sending feedback or creating an issue
     #[arg(long)]
     pub dry_run: bool,
 }

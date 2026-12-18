@@ -70,7 +70,7 @@ Each CLI invocation sends a single `cli_command` event to `https://api.gradiated
 
 When a human or coding agent runs `grad feedback` (or `grad tools call grad_feedback`), the CLI sends a single explicit `cli_feedback` event to the same `/api/v1/cli/telemetry` endpoint with the submitted `category`, `message`, optional `title`, `rating`, `actor` (`human` / `agent` / `unknown`), `agent_name`, allowlisted `related_command`, `issue_requested` / `issue_created`, and the same anonymous CLI environment fields (no IP address, no person profile, no login required).
 
-Disabling telemetry (`grad telemetry disable`, `DO_NOT_TRACK=1`, or `GRAD_TELEMETRY_DISABLED=1`) also disables `cli_feedback` submission and all interactive feedback prompts. You can also silence interactive prompts alone with `GRAD_NO_FEEDBACK_PROMPT=1`.
+Disabling telemetry (`grad telemetry disable`, `DO_NOT_TRACK=1`, or `GRAD_TELEMETRY_DISABLED=1`) disables `grad feedback` and all interactive feedback prompts. You can also silence interactive prompts alone with `GRAD_NO_FEEDBACK_PROMPT=1`.
 
 ## What is never collected
 
