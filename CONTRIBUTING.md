@@ -171,6 +171,11 @@ A few other generated files to watch out for:
 
 - `scripts/codegen/agent-tools.mjs` picks which public operations go into the shared CLI and MCP catalog (`sdks/rust/src/agent-tools.json`), covered by the same `generate-sdks.mjs` check. Maintainers can export the JSON for the hosted MCP with `node scripts/generate-sdks.mjs --agent-tools`.
 - If you add or change Prometheus metrics in `server/rust/src/metrics.rs`, update `docs/METRICS.md`.
+- `server/rust/tests/metrics.rs` checks that the chart's alerts (`server/helm/grad/templates/prometheusrule.yaml`), its KEDA query (`_helpers.tpl`) and the dashboard's PromQL (`deploy/grafana/grad.json`) read only `grad_` metrics that grad-server exports. It scrapes a test server with Cloud billing on, which writes every family, and skips the workers' `grad_trainer_*`. Like the other database-backed tests, it runs only with `GRAD_TEST_DATABASE_URL` set. When it fails, it names each missing metric and the alert, template or panel that reads it:
+  - If you renamed or dropped the metric, export it again under its old name, or update the alert or panel in the same PR.
+  - If a family can have no samples (like `grad_sources_paused` with no sources), write its `# TYPE` line on every scrape.
+  - If the metric isn't exported yet, add it to `NOT_EXPORTED` in the test, with the issue that restores it or the reason it's missing. The test also fails when a listed metric is exported, or when nothing reads it, so take it off the list then.
+  - The check doesn't cover label names.
 - If you edit anything under `docs/`, run `cargo run --locked -p grad-cli --example bundle-docs` and commit the updated JSON in `cli/docs/`. Maintainers refreshing website articles can pass `-- --website /path/to/gradiated/product/website/dist/docs`.
 
 ## Ground rules

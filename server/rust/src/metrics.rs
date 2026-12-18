@@ -456,6 +456,9 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
     let age = |seconds: Option<f64>| seconds.map_or(0., |s| (s + late).max(0.));
     let mut out = process_metrics(requests);
     let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
+    // Written with no samples too, so tests/metrics.rs sees every family the
+    // alerts and dashboard read. The source families below are too.
+    let _ = writeln!(out, "# TYPE grad_worker_phase gauge");
     for (name, k) in &sample.data.kinds {
         let _ = writeln!(out, "grad_jobs_open{{kind=\"{name}\"}} {}", k.open);
         for status in STATES {
@@ -512,6 +515,14 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
             "grad_workspace_jobs{{workspace=\"{}\",kind=\"{kind}\",status=\"{status}\"}} {count}",
             label(ws)
         );
+    }
+    for name in [
+        "grad_sources",
+        "grad_sources_paused",
+        "grad_source_consecutive_failures",
+        "grad_source_sync_lag_seconds",
+    ] {
+        let _ = writeln!(out, "# TYPE {name} gauge");
     }
     for source in &sample.data.sources {
         let tag = label(&source.provider);
@@ -1260,7 +1271,21 @@ mod tests {
                 ..Snapshot::default()
             },
         };
-        let text = format_metrics(&sample, &Requests::default(), sample.data.taken);
+        let requests = Requests::default();
+        let tags = ("GET".into(), "/health/ready".into(), "2xx".into());
+        requests.totals.lock().unwrap().insert(tags, (1, 0.01));
+        let text = format_metrics(&sample, &requests, sample.data.taken);
+        // A `# TYPE` line that drifted from its samples' name would hide a
+        // dropped metric from tests/metrics.rs.
+        for family in text.lines().filter_map(|l| l.strip_prefix("# TYPE ")) {
+            let name = family.split_once(' ').unwrap().0;
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with(&format!("{name}{{"))
+                        || l.starts_with(&format!("{name} "))),
+                "{name} has no samples in {text}"
+            );
+        }
         assert!(text.contains(r#"workspace="a\"b\nc""#));
         assert!(text.contains(r#"grad_worker_phase{kind="train",phase="training"} 1"#));
         assert!(text.contains(r#"grad_worker_tokens_per_second{kind="train"} 18"#));

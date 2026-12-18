@@ -1,13 +1,202 @@
 //! Exercise the real metrics listener and KEDA queue projection over PostgreSQL.
+use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     process::Command,
     time::{sleep, timeout},
 };
 use uuid::Uuid;
+
+const NOT_RESTORED: &str = "not restored, so the panels that read it stay empty";
+
+/// Metrics the chart's alerts or the dashboard read that grad-server does not
+/// export: the issue restoring each, or why it is missing. A histogram's entry
+/// covers its `_bucket`, `_sum` and `_count` series. See CONTRIBUTING.md.
+const NOT_EXPORTED: &[(&str, &str)] = &[
+    ("grad_job_attempts_total", "gradiated-internal#187"),
+    ("grad_job_claim_latency_seconds", "gradiated-internal#187"),
+    ("grad_run_phase_duration_seconds", "gradiated-internal#187"),
+    ("grad_http_errors_total", "gradiated-internal#188"),
+    ("grad_checkpoints_total", "gradiated-internal#189"),
+    ("grad_db_query_duration_seconds", "gradiated-internal#190"),
+    ("grad_db_query_errors_total", "gradiated-internal#190"),
+    (
+        "grad_storage_operation_duration_seconds",
+        "gradiated-internal#191",
+    ),
+    (
+        "grad_storage_operation_errors_total",
+        "gradiated-internal#191",
+    ),
+    ("grad_token_reviews_total", "gradiated-internal#192"),
+    (
+        "grad_token_review_duration_seconds",
+        "gradiated-internal#192",
+    ),
+    ("grad_token_reviews_in_flight", "gradiated-internal#192"),
+    ("grad_auth_cache_lookups_total", NOT_RESTORED),
+    ("grad_billed_cost_usd_total", NOT_RESTORED),
+    ("grad_billing_checks_total", NOT_RESTORED),
+    ("grad_checkpoint_upload_bytes_total", NOT_RESTORED),
+    ("grad_checkpoint_upload_duration_seconds", NOT_RESTORED),
+    ("grad_cloud_auth_lookups_total", NOT_RESTORED),
+    ("grad_dataset_part_bytes_total", NOT_RESTORED),
+    ("grad_db_pool_connections", NOT_RESTORED),
+    ("grad_eval_inference_errors_total", NOT_RESTORED),
+    ("grad_eval_judge_calls_total", NOT_RESTORED),
+    ("grad_eval_outputs_total", NOT_RESTORED),
+    ("grad_import_records_total", NOT_RESTORED),
+    ("grad_job_requeues_total", NOT_RESTORED),
+    ("grad_jobs_unfit", NOT_RESTORED),
+    ("grad_maintenance_step_duration_seconds", NOT_RESTORED),
+    ("grad_source_records_synced_total", NOT_RESTORED),
+    ("grad_source_score_updates_total", NOT_RESTORED),
+    ("grad_source_syncs_total", NOT_RESTORED),
+    ("grad_sse_dispatch_latency_seconds", NOT_RESTORED),
+    ("grad_sse_hub_fetches_total", NOT_RESTORED),
+    ("grad_sse_hub_listening", NOT_RESTORED),
+    ("grad_sse_hub_notifications_total", NOT_RESTORED),
+    ("grad_sse_streams", NOT_RESTORED),
+    ("grad_training_tokens_total", NOT_RESTORED),
+    (
+        "grad_worker_auth_total",
+        "not restored, so its panel stays empty; an alert's description names it",
+    ),
+    ("grad_worker_heartbeats_total", NOT_RESTORED),
+    (
+        "grad_http_request_duration_seconds_bucket",
+        "not restored: only _count and _sum are written, so the latency panels stay empty",
+    ),
+];
+
+/// The series a scrape exports: its samples, and every `# TYPE` family (a
+/// histogram's with its `_bucket`, `_sum` and `_count`).
+fn exported(scrape: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in scrape.lines().filter(|l| !l.is_empty()) {
+        if let Some(family) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = family.split_once(' ').unwrap();
+            names.insert(name.to_owned());
+            if kind == "histogram" {
+                names.extend(["_bucket", "_sum", "_count"].map(|s| format!("{name}{s}")));
+            }
+        } else if !line.starts_with('#') {
+            names.insert(line[..line.find(['{', ' ']).unwrap()].to_owned());
+        }
+    }
+    names
+}
+
+/// Every `grad_` name in the chart's alerts and KEDA query and in the
+/// dashboard's PromQL, except the workers' `grad_trainer_*`, with the alert,
+/// template or panel that reads it.
+fn referenced() -> BTreeMap<String, BTreeSet<String>> {
+    let metric = Regex::new(r"\bgrad_[a-z0-9_]+").unwrap();
+    let mut refs = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut read = |file: &str, place: &str, expr: &str| {
+        let names = metric
+            .find_iter(expr)
+            .map(|m| m.as_str())
+            .filter(|n| !n.starts_with("grad_trainer_"));
+        for name in names {
+            refs.entry(name.into())
+                .or_default()
+                .insert(format!("{file} ({place})"));
+        }
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (file, block) in [
+        (
+            "server/helm/grad/templates/prometheusrule.yaml",
+            r"- alert: (\w+)",
+        ),
+        (
+            "server/helm/grad/templates/_helpers.tpl",
+            r#"define "([^"]+)""#,
+        ),
+    ] {
+        let block = Regex::new(block).unwrap();
+        let mut place = "top".to_owned();
+        for line in std::fs::read_to_string(root.join(file)).unwrap().lines() {
+            if let Some(name) = block.captures(line) {
+                place = name[1].to_owned();
+            }
+            read(file, &place, line);
+        }
+    }
+    let file = "deploy/grafana/grad.json";
+    let dashboard: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(file)).unwrap()).unwrap();
+    let mut panels: Vec<&Value> = dashboard["panels"].as_array().unwrap().iter().collect();
+    while let Some(panel) = panels.pop() {
+        panels.extend(panel["panels"].as_array().into_iter().flatten());
+        for target in panel["targets"].as_array().into_iter().flatten() {
+            if target["datasource"]["type"] != "loki" {
+                let expr = target["expr"].as_str().unwrap();
+                read(file, &format!("panel {}", panel["title"]), expr);
+            }
+        }
+    }
+    for variable in dashboard["templating"]["list"].as_array().unwrap() {
+        let query = &variable["query"];
+        let query = query["query"].as_str().or(query.as_str()).unwrap_or("");
+        read(file, &format!("variable {}", variable["name"]), query);
+    }
+    for file in [
+        "prometheusrule.yaml",
+        "_helpers.tpl",
+        "deploy/grafana/grad.json",
+    ] {
+        let found = refs.values().flatten().any(|place| place.contains(file));
+        assert!(found, "found no grad_ metric in {file}");
+    }
+    refs
+}
+
+/// Fail on a metric an alert or panel reads but the scrape lacks, and on a
+/// `NOT_EXPORTED` entry that is exported now or that nothing reads.
+fn check_references(exported: &BTreeSet<String>) {
+    let covers = |entry: &str, name: &str| {
+        name == entry
+            || ["_bucket", "_sum", "_count"]
+                .iter()
+                .any(|s| name.strip_suffix(s) == Some(entry))
+    };
+    let refs = referenced();
+    let mut problems = Vec::new();
+    for (name, places) in &refs {
+        if !exported.contains(name) && !NOT_EXPORTED.iter().any(|(e, _)| covers(e, name)) {
+            let places = places.iter().cloned().collect::<Vec<_>>().join("\n    ");
+            problems.push(format!(
+                "{name} is not exported, but these read it:\n    {places}"
+            ));
+        }
+    }
+    for (entry, why) in NOT_EXPORTED {
+        if exported.iter().any(|name| covers(entry, name)) {
+            problems.push(format!(
+                "{entry} is exported now: remove it from NOT_EXPORTED ({why})"
+            ));
+        }
+        if !refs.keys().any(|name| covers(entry, name)) {
+            problems.push(format!(
+                "{entry} is read by no alert or panel: remove it from NOT_EXPORTED"
+            ));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "Alerts and dashboards must read only exported metrics (see CONTRIBUTING.md):\n{}",
+        problems.join("\n")
+    );
+}
 
 #[tokio::test]
 async fn metrics_listener() {
@@ -91,7 +280,7 @@ async fn exercise(url: String) {
         .unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let token = Uuid::new_v4().to_string();
-    for mode in ["public", "separate", "disabled"] {
+    for mode in ["separate", "public", "disabled"] {
         let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let private = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = public.local_addr().unwrap();
@@ -114,6 +303,18 @@ async fn exercise(url: String) {
                 .env("METRICS_TOKEN", &token)
                 .env("METRICS_PORT", internal.port().to_string())
                 .env("METRICS_WORKSPACE_LABEL", "1");
+            // Cloud billing writes its gauges with no billing service to reach.
+            let assertion = tmp.path().join("assertion");
+            std::fs::write(&assertion, "unused").unwrap();
+            let refused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed = format!("http://{}", refused.local_addr().unwrap());
+            command
+                .env("BILLING_MODE", "cloud")
+                .env("GRAD_CLOUD_TOKEN_URL", format!("{closed}/token"))
+                .env("GRAD_CLOUD_CLIENT_ASSERTION_FILE", &assertion)
+                .env("GRAD_CLOUD_JWT_ISSUER", "https://issuer.test")
+                .env("GRAD_CLOUD_BILLING_URL", &closed)
+                .env("GRAD_CLOUD_PRICES_URL", format!("{closed}/prices"));
         } else if mode == "disabled" {
             command.env("METRICS_ENABLED", "0");
         }
@@ -225,9 +426,17 @@ async fn exercise(url: String) {
             .unwrap()
             .contains("text/plain"));
         let text = res.text().await.unwrap();
+        if mode == "separate" {
+            // Cloud mode writes every family. Check it before the asserts
+            // below, so a dropped metric names the alerts and panels that read it.
+            check_references(&exported(&text));
+        }
         assert!(text.contains("grad_maintenance_last_tick_timestamp_seconds "));
         assert!(text.contains(r#"grad_maintenance_step_errors_total{step="jobs"} 0"#));
-        assert!(!text.contains("grad_price_list_age_seconds"));
+        assert_eq!(
+            text.contains("grad_price_list_age_seconds +Inf"),
+            mode == "separate"
+        );
         if let Some(proxy) = proxy {
             assert!(text.contains("grad_valkey_up 1"));
             timeout(Duration::from_secs(5), async {
