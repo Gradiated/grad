@@ -18,8 +18,28 @@ Read this before you run other Grad commands.
 5. Set a cost cap on every paid training run with `--max-cost-usd`.
 6. Judge a finished run by its held-out results. A run that finished is not proof of a good model.
 7. When results are poor, search the docs for troubleshooting before you change settings.
+8. If you hit friction, a confusing error, a doc mismatch, or a missing capability, send quick feedback with `grad feedback` (or prepare a GitHub issue with `grad feedback --issue`).
 
-When you act for a person, ask before you start a paid run, deploy a model or delete anything.
+When you act for a person, ask before you start a paid run, deploy a model, file a public GitHub issue, or delete anything.
+
+## Give feedback
+
+We actively want feedback from coding agents as well as humans. Whenever you hit a rough edge, unexpected error, missing flag/feature, stale docs, or finish a workflow with suggestions, run `grad feedback` non-interactively:
+
+```bash
+grad feedback \
+  --category friction \
+  --command "train" \
+  --rating 3 \
+  --message "What happened, what you expected, and what would have helped" \
+  --json
+```
+
+- Categories: `friction`, `bug`, `feature`, `docs`, `praise`, `other`. Optional: `--title TEXT`, `--rating 1..5`, `--command CMD`, `--agent NAME` (auto-detected for common coding agents), or `--message -` to read from stdin.
+- Also callable through the tools surface as `grad tools call grad_feedback --input -`.
+- Never include secrets, API keys, tokens, file paths, or private customer data.
+- To help file a public GitHub issue on `Gradiated/grad`, pass `--issue`. Without `--yes`, `grad feedback --issue --json` returns a pre-filled GitHub issue URL, formatted body, and `gh` command without creating anything. Ask the user before running `grad feedback ... --issue --yes` to create the issue via `gh`.
+- `grad feedback` sends an anonymous `cli_feedback` event with no login required, and is automatically disabled when CLI telemetry is off (`grad telemetry disable`, `DO_NOT_TRACK=1`, or `GRAD_TELEMETRY_DISABLED=1`).
 
 ## Output and scripting
 

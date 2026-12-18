@@ -495,6 +495,12 @@ pub async fn doctor(ctx: &Ctx) -> CliResult {
                 if fail == 1 { "" } else { "s" }
             ),
         );
+        if crate::telemetry::feedback_disabled_reason().is_none() {
+            err.hint = Some(
+                "Still stuck? Share feedback or draft a GitHub issue with `grad feedback --category bug --command doctor --issue`."
+                    .into(),
+            );
+        }
         err.data = Some(payload);
         return Err(err);
     }

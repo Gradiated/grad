@@ -226,6 +226,10 @@ impl From<SdkError> for CliError {
                 "Gradiated Cloud authentication is temporarily unavailable. Retry shortly or run `grad doctor`."
                     .to_string(),
             ),
+            SdkError::Server(_) if crate::telemetry::feedback_disabled_reason().is_none() => Some(
+                "Unexpected server error. Retry shortly, or report it with `grad feedback --category bug --message \"...\"` (add `--issue` to draft a GitHub issue)."
+                    .to_string(),
+            ),
             SdkError::NotFound(b) if b.code == "deploy_unavailable" => Some(
                 "Download the artifact with `grad artifacts download <REF> --output ./model` and serve it yourself."
                     .to_string(),

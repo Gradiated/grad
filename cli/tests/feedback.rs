@@ -1,0 +1,460 @@
+//! Integration tests for `grad feedback` and the local `grad_feedback` tool.
+
+#[path = "../../sdks/rust/tests/support/mock.rs"]
+mod mock;
+
+use assert_cmd::Command;
+use mock::{MockServer, Reply};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+struct FeedbackSandbox {
+    dir: PathBuf,
+}
+
+impl FeedbackSandbox {
+    fn new(tag: &str) -> Self {
+        let base = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join(format!(
+            "grad-feedback-{}-{}-{}",
+            tag,
+            std::process::id(),
+            &mock::sha256_hex(format!("{:?}", Instant::now()).as_bytes())[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.dir
+            .join("xdg")
+            .join("gradiated")
+            .join("telemetry.json")
+    }
+
+    fn grad(&self, telemetry_url: &str) -> Command {
+        let mut c = assert_cmd::cargo::cargo_bin_cmd!("grad");
+        c.current_dir(&self.dir)
+            .env("HOME", &self.dir)
+            .env("XDG_CONFIG_HOME", self.dir.join("xdg"))
+            .env("XDG_DATA_HOME", self.dir.join("data"))
+            .env("GRAD_TELEMETRY_URL", telemetry_url)
+            .env_remove("DO_NOT_TRACK")
+            .env_remove("GRAD_TELEMETRY_DISABLED")
+            .env_remove("GRAD_TELEMETRY_DEBUG")
+            .env_remove("GRAD_NO_FEEDBACK_PROMPT")
+            .env_remove("GRAD_AGENT")
+            .env_remove("GRAD_GH_BIN")
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .env_remove("CODEX_SANDBOX")
+            .env_remove("CODEX_CI")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CURSOR_AGENT")
+            .env_remove("CURSOR_TRACE_ID")
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("ANTIGRAVITY_CSRF_TOKEN")
+            .env_remove("OPENCODE")
+            .env_remove("WINDSURF_AGENT")
+            .env_remove("AIDER_MODEL")
+            .env_remove("CLINE_TASK_ID")
+            .env_remove("GITHUB_COPILOT")
+            .env_remove("GRADIATED_PROFILE")
+            .env_remove("GRADIATED_API_KEY")
+            .env_remove("GRADIATED_BASE_URL")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .timeout(Duration::from_secs(15));
+        c
+    }
+
+    #[cfg(unix)]
+    fn write_fake_gh(&self, log_path: &std::path::Path, created_url: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = self.dir.join("fake-gh");
+        let content = format!(
+            "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo \"gh version 2.60.0\"\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n\
+  echo \"Logged in to github.com\"\n\
+  exit 0\n\
+fi\n\
+if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"create\" ]; then\n\
+  printf '%s\\n' \"$*\" > \"{}\"\n\
+  cat >> \"{}\"\n\
+  echo \"{}\"\n\
+  exit 0\n\
+fi\n\
+exit 1\n",
+            log_path.display(),
+            log_path.display(),
+            created_url
+        );
+        std::fs::write(&script, content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+}
+
+impl Drop for FeedbackSandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn sends_cli_feedback_event_without_mutating_fresh_telemetry_state() {
+    let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
+    let sb = FeedbackSandbox::new("basic");
+    let url = format!("{}/api/v1/cli/telemetry", server.url);
+
+    let out = sb
+        .grad(&url)
+        .env("CLAUDECODE", "1")
+        .args([
+            "feedback",
+            "--category",
+            "friction",
+            "--title",
+            "Clarify auto lr fallback",
+            "--rating",
+            "4",
+            "--command",
+            "grad train",
+            "--message",
+            "Would love clearer guidance when auto lr falls back.",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !sb.state_path().exists(),
+        "explicit feedback should not silently create telemetry.json"
+    );
+
+    let json_out: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json_out["ok"], true);
+    assert_eq!(json_out["data"]["sent"], true);
+    assert_eq!(json_out["data"]["event"], "cli_feedback");
+    assert_eq!(json_out["data"]["actor"], "agent");
+    assert_eq!(json_out["data"]["agent_name"], "claude-code");
+    assert_eq!(json_out["data"]["related_command"], "train");
+    assert!(json_out["data"]["issue_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://github.com/Gradiated/grad/issues/new?"));
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["event"], "cli_feedback");
+    assert!(body["install_id"].is_string());
+    assert!(body["event_id"].is_string());
+    assert_eq!(body["properties"]["category"], "friction");
+    assert_eq!(
+        body["properties"]["message"],
+        "Would love clearer guidance when auto lr falls back."
+    );
+    assert_eq!(body["properties"]["title"], "Clarify auto lr fallback");
+    assert_eq!(body["properties"]["rating"], 4);
+    assert_eq!(body["properties"]["actor"], "agent");
+    assert_eq!(body["properties"]["agent_name"], "claude-code");
+    assert_eq!(body["properties"]["related_command"], "train");
+    assert_eq!(body["properties"]["issue_requested"], false);
+    assert_eq!(body["properties"]["output_format"], "json");
+}
+
+#[test]
+fn disables_feedback_when_telemetry_is_off() {
+    let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
+    let sb = FeedbackSandbox::new("disabled");
+    let url = format!("{}/api/v1/cli/telemetry", server.url);
+
+    // DO_NOT_TRACK=1
+    let out1 = sb
+        .grad(&url)
+        .env("DO_NOT_TRACK", "1")
+        .args(["feedback", "-m", "hello", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(6));
+    let err1: Value = serde_json::from_slice(&out1.stderr).unwrap();
+    assert_eq!(err1["error"]["code"], "telemetry_disabled");
+    assert_eq!(err1["error"]["details"]["disabled_by"], "DO_NOT_TRACK");
+
+    // GRAD_TELEMETRY_DISABLED=1
+    let out2 = sb
+        .grad(&url)
+        .env("GRAD_TELEMETRY_DISABLED", "1")
+        .args(["feedback", "-m", "hello", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(6));
+    let err2: Value = serde_json::from_slice(&out2.stderr).unwrap();
+    assert_eq!(
+        err2["error"]["details"]["disabled_by"],
+        "GRAD_TELEMETRY_DISABLED"
+    );
+
+    // Explicit `grad telemetry disable`
+    assert!(sb
+        .grad(&url)
+        .args(["telemetry", "disable"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let out3 = sb
+        .grad(&url)
+        .args(["feedback", "-m", "hello", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out3.status.code(), Some(6));
+    let err3: Value = serde_json::from_slice(&out3.stderr).unwrap();
+    assert_eq!(err3["error"]["details"]["disabled_by"], "config");
+
+    // `--issue` while disabled still drafts the GitHub issue with zero telemetry calls.
+    let out4 = sb
+        .grad(&url)
+        .args([
+            "feedback",
+            "--category",
+            "bug",
+            "--message",
+            "crash on export",
+            "--issue",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out4.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out4.stderr)
+    );
+    let data4: Value = serde_json::from_slice(&out4.stdout).unwrap();
+    assert_eq!(data4["data"]["sent"], false);
+    assert_eq!(data4["data"]["disabled_by"], "config");
+    assert_eq!(data4["data"]["issue"]["status"], "draft");
+
+    assert!(
+        server.requests().is_empty(),
+        "expected zero telemetry HTTP requests when telemetry is off"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn issue_drafts_by_default_and_files_with_yes() {
+    let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
+    let sb = FeedbackSandbox::new("issue");
+    let url = format!("{}/api/v1/cli/telemetry", server.url);
+    let gh_log = sb.dir.join("gh.log");
+    let fake_gh = sb.write_fake_gh(&gh_log, "https://github.com/Gradiated/grad/issues/999");
+
+    // Without --yes, non-TTY returns a draft and does NOT invoke `gh issue create`.
+    let draft = sb
+        .grad(&url)
+        .env("GRAD_GH_BIN", &fake_gh)
+        .args([
+            "feedback",
+            "--category",
+            "bug",
+            "--command",
+            "runs resume",
+            "--message",
+            "Resume hangs when checkpoint is missing.",
+            "--issue",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(draft.status.success());
+    let draft_json: Value = serde_json::from_slice(&draft.stdout).unwrap();
+    assert_eq!(draft_json["data"]["issue"]["status"], "draft");
+    assert_eq!(draft_json["data"]["issue"]["gh_available"], true);
+    assert_eq!(draft_json["data"]["issue"]["gh_authenticated"], true);
+    assert!(!gh_log.exists(), "should not file issue without --yes");
+
+    // With --issue --yes, runs `gh issue create` and records issue_created: true.
+    let filed = sb
+        .grad(&url)
+        .env("GRAD_GH_BIN", &fake_gh)
+        .args([
+            "feedback",
+            "--category",
+            "bug",
+            "--title",
+            "Resume hangs on missing checkpoint",
+            "--command",
+            "runs resume",
+            "--message",
+            "Resume hangs when checkpoint is missing.",
+            "--issue",
+            "--yes",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        filed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&filed.stderr)
+    );
+    let filed_json: Value = serde_json::from_slice(&filed.stdout).unwrap();
+    assert_eq!(filed_json["data"]["sent"], true);
+    assert_eq!(filed_json["data"]["issue"]["status"], "created");
+    assert_eq!(
+        filed_json["data"]["issue"]["created_url"],
+        "https://github.com/Gradiated/grad/issues/999"
+    );
+
+    let logged = std::fs::read_to_string(&gh_log).unwrap();
+    assert!(logged.contains("--repo Gradiated/grad"));
+    assert!(logged.contains("Resume hangs on missing checkpoint"));
+    assert!(logged.contains("Resume hangs when checkpoint is missing."));
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2);
+    let body2: Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert_eq!(body2["properties"]["issue_requested"], true);
+    assert_eq!(body2["properties"]["issue_created"], true);
+}
+
+#[test]
+fn dry_run_stdin_secret_guard_and_agent_tools() {
+    let server = MockServer::start(|_| Reply::json(202, json!({ "status": "accepted" })));
+    let sb = FeedbackSandbox::new("tools");
+    let url = format!("{}/api/v1/cli/telemetry", server.url);
+
+    // Dry run + stdin sends nothing.
+    let dry = sb
+        .grad(&url)
+        .args([
+            "feedback",
+            "--category",
+            "feature",
+            "--message",
+            "-",
+            "--dry-run",
+            "--json",
+        ])
+        .write_stdin("Add JSONL streaming export\n")
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["data"]["sent"], false);
+    assert_eq!(dry_json["data"]["dry_run"], true);
+    assert_eq!(
+        dry_json["data"]["payload"]["properties"]["message"],
+        "Add JSONL streaming export"
+    );
+    assert!(server.requests().is_empty());
+
+    // Secret guard rejects API keys before sending anything.
+    let secret = sb
+        .grad(&url)
+        .args([
+            "feedback",
+            "--message",
+            "Failed with key grad_1234567890abcdef1234",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(secret.status.code(), Some(2));
+    assert!(server.requests().is_empty());
+
+    // `grad tools` lists, describes, and calls `grad_feedback` without auth.
+    let list = sb
+        .grad(&url)
+        .args(["tools", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(list_json["data"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "grad_feedback" && t["cli"] == "grad feedback"));
+
+    let desc = sb
+        .grad(&url)
+        .args(["tools", "describe", "grad_feedback", "--json"])
+        .output()
+        .unwrap();
+    assert!(desc.status.success());
+    let desc_json: Value = serde_json::from_slice(&desc.stdout).unwrap();
+    assert_eq!(desc_json["data"]["name"], "grad_feedback");
+    assert_eq!(
+        desc_json["data"]["inputSchema"]["required"],
+        json!(["message"])
+    );
+
+    let call = sb
+        .grad(&url)
+        .args(["tools", "call", "grad_feedback", "--input", "-"])
+        .write_stdin(
+            r#"{"category":"docs","command":"docs search","agent":"codex","message":"Great offline docs!"}"#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        call.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&call.stderr)
+    );
+    let call_json: Value = serde_json::from_slice(&call.stdout).unwrap();
+    assert_eq!(call_json["data"]["sent"], true);
+    assert_eq!(call_json["data"]["actor"], "agent");
+    assert_eq!(call_json["data"]["agent_name"], "codex");
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 1);
+    let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["event"], "cli_feedback");
+    assert_eq!(body["properties"]["related_command"], "docs search");
+}
+
+#[test]
+fn help_and_agent_docs_promote_feedback() {
+    let sb = FeedbackSandbox::new("docs");
+    let url = "http://127.0.0.1:1/api/v1/cli/telemetry";
+
+    let help = sb.grad(url).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_str = String::from_utf8(help.stdout).unwrap();
+    assert!(help_str.contains("feedback"));
+    assert!(help_str.contains("Share feedback or report a bug"));
+
+    let agents = sb
+        .grad(url)
+        .args(["docs", "show", "agents", "--json"])
+        .output()
+        .unwrap();
+    assert!(agents.status.success());
+    let agents_json: Value = serde_json::from_slice(&agents.stdout).unwrap();
+    let md = agents_json["data"]["markdown"].as_str().unwrap();
+    assert!(md.contains("## Give feedback"));
+    assert!(md.contains("grad feedback"));
+    assert!(md.contains("grad_feedback"));
+    assert!(md.contains("--issue"));
+}

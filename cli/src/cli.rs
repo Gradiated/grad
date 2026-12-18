@@ -46,6 +46,7 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "ui",
             "docs",
             "doctor",
+            "feedback",
             "telemetry",
             "completion",
         ],
@@ -183,12 +184,19 @@ pub fn render_root_help(cmd: &clap::Command, paint: crate::tui::inline::Paint) -
         paint.cyan("grad <command> --help"),
         paint.dim(" for details and examples.")
     );
-    let _ = write!(
+    let _ = writeln!(
         out,
         "{}{}{}",
         paint.dim("Coding agents: read "),
         paint.cyan("grad docs agents"),
         paint.dim(" first.")
+    );
+    let _ = write!(
+        out,
+        "{}{}{}",
+        paint.dim("Share feedback or report a bug (humans & agents): "),
+        paint.cyan("grad feedback"),
+        paint.dim(" (add --issue for GitHub).")
     );
     out
 }
@@ -681,6 +689,25 @@ Set GRAD_TELEMETRY_DEBUG=1 to print each event payload to stderr.")]
         action: TelemetryCmd,
     },
 
+    /// Share feedback or prepare a GitHub issue (humans & agents)
+    #[command(after_help = "\
+Examples:
+  grad feedback                                                    # interactive prompt
+  grad feedback \"grad train --lr auto was super smooth\"            # quick note
+  grad feedback --category friction --command train --message \"...\" --json
+  echo \"Detailed bug report\" | grad feedback --category bug --message -
+  grad feedback --category bug --title \"Crash on resume\" --message \"...\" --issue
+  grad feedback --category bug --message \"...\" --issue --yes       # file via gh
+
+Sends an anonymous `cli_feedback` event to Gradiated (no login, no IP, no
+person profile). Disabled automatically when CLI telemetry is off
+(`grad telemetry disable`, DO_NOT_TRACK=1, or GRAD_TELEMETRY_DISABLED=1).
+
+Coding agents: use non-interactive flags with `--json`, never include secrets
+or private data, and ask the user before passing `--issue --yes` to file a
+public GitHub issue on Gradiated/grad.")]
+    Feedback(FeedbackArgs),
+
     /// Internal detached worker that delivers one anonymous telemetry event
     #[command(name = "__telemetry-send", hide = true)]
     InternalTelemetrySend,
@@ -694,6 +721,95 @@ pub enum TelemetryCmd {
     Enable,
     /// Disable anonymous CLI telemetry
     Disable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FeedbackCategory {
+    /// Rough edges, confusing UX, or workflow friction
+    Friction,
+    /// Broken behavior, crashes, or unexpected errors
+    Bug,
+    /// Missing capability or enhancement idea
+    Feature,
+    /// Missing, stale, or unclear documentation
+    Docs,
+    /// Something that worked well
+    Praise,
+    /// General feedback
+    Other,
+}
+
+impl FeedbackCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FeedbackCategory::Friction => "friction",
+            FeedbackCategory::Bug => "bug",
+            FeedbackCategory::Feature => "feature",
+            FeedbackCategory::Docs => "docs",
+            FeedbackCategory::Praise => "praise",
+            FeedbackCategory::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FeedbackActor {
+    /// Submitted by a person
+    Human,
+    /// Submitted by a coding agent or automated assistant
+    Agent,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct FeedbackArgs {
+    /// Feedback message (pass `-` to read from stdin; omit in a terminal for interactive prompts)
+    #[arg(value_name = "MESSAGE")]
+    pub message_pos: Option<String>,
+
+    /// Feedback message (pass `-` to read from stdin)
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "TEXT",
+        conflicts_with = "message_pos"
+    )]
+    pub message: Option<String>,
+
+    /// Feedback category
+    #[arg(short = 'c', long, value_enum)]
+    pub category: Option<FeedbackCategory>,
+
+    /// Short title (used in feedback and as the GitHub issue title)
+    #[arg(short = 't', long, value_name = "TEXT")]
+    pub title: Option<String>,
+
+    /// Optional experience rating from 1 (poor) to 5 (great)
+    #[arg(short = 'r', long, value_parser = clap::value_parser!(u8).range(1..=5))]
+    pub rating: Option<u8>,
+
+    /// Related `grad` command (for example, `train` or `datasets import hf`)
+    #[arg(long, value_name = "CMD")]
+    pub command: Option<String>,
+
+    /// Who is submitting feedback (auto-detected if omitted)
+    #[arg(long, value_enum)]
+    pub actor: Option<FeedbackActor>,
+
+    /// Coding agent name (for example, `claude-code`, `codex`, `cursor`; auto-detected when possible)
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
+
+    /// Prepare a public GitHub issue for Gradiated/grad (prints URL and `gh` command; files it with --yes or after confirmation)
+    #[arg(long)]
+    pub issue: bool,
+
+    /// With --issue, file the public GitHub issue via `gh` without prompting
+    #[arg(short = 'y', long, requires = "issue")]
+    pub yes: bool,
+
+    /// Preview the payload and issue draft without sending feedback or creating an issue
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]

@@ -154,6 +154,12 @@ pub struct TelemetrySession {
 }
 
 impl TelemetrySession {
+    /// True when this session will print the one-time telemetry notice rather
+    /// than sending an event.
+    pub fn shows_notice_only(&self) -> bool {
+        self.show_notice_only
+    }
+
     /// Initialize telemetry for this invocation. Returns `None` when disabled,
     /// when the command should not emit telemetry, or when non-interactive and
     /// the first-run notice has not yet been displayed.
@@ -808,7 +814,39 @@ fn save_state_atomic(path: &Path, state: &TelemetryState) -> std::io::Result<()>
     Ok(())
 }
 
-fn telemetry_url() -> String {
+/// Return the reason CLI telemetry (and therefore `cli_feedback`) is disabled,
+/// or `None` when telemetry is allowed.
+pub fn feedback_disabled_reason() -> Option<DisableReason> {
+    if let Some(reason) = env_disable_reason() {
+        return Some(reason);
+    }
+    let path = state_path()?;
+    if is_opted_out_file(&path) {
+        return Some(DisableReason::Config);
+    }
+    match load_state(&path) {
+        LoadedState::Existing(s) if !s.enabled => Some(DisableReason::Config),
+        LoadedState::UnreadableOrCorrupt => Some(DisableReason::CorruptState),
+        LoadedState::Existing(_) | LoadedState::NotFound => None,
+    }
+}
+
+/// Resolve the anonymous install ID for an explicit `cli_feedback` event.
+/// Reuses the persisted `install_id` when present, or generates an ephemeral
+/// UUIDv4 without creating or modifying `telemetry.json` (preserving the
+/// first-run interactive notice guarantee for passive `cli_command` events).
+pub fn feedback_install_id() -> Option<String> {
+    if let Some(path) = state_path() {
+        if let LoadedState::Existing(s) = load_state(&path) {
+            if is_valid_uuid(&s.install_id) {
+                return Some(s.install_id);
+            }
+        }
+    }
+    generate_uuid_v4()
+}
+
+pub(crate) fn telemetry_url() -> String {
     std::env::var("GRAD_TELEMETRY_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -826,7 +864,7 @@ fn env_disable_reason() -> Option<DisableReason> {
     None
 }
 
-fn env_truthy(name: &str) -> bool {
+pub(crate) fn env_truthy(name: &str) -> bool {
     std::env::var(name).ok().is_some_and(|v| {
         let trimmed = v.trim();
         !trimmed.is_empty()
@@ -837,7 +875,7 @@ fn env_truthy(name: &str) -> bool {
     })
 }
 
-fn detect_ci() -> bool {
+pub(crate) fn detect_ci() -> bool {
     const CI_VARS: &[&str] = &[
         "CI",
         "GITHUB_ACTIONS",
@@ -850,7 +888,7 @@ fn detect_ci() -> bool {
     CI_VARS.iter().any(|k| env_truthy(k))
 }
 
-fn current_os() -> &'static str {
+pub(crate) fn current_os() -> &'static str {
     match std::env::consts::OS {
         "macos" => "macos",
         "linux" => "linux",
@@ -859,7 +897,7 @@ fn current_os() -> &'static str {
     }
 }
 
-fn current_arch() -> &'static str {
+pub(crate) fn current_arch() -> &'static str {
     match std::env::consts::ARCH {
         "aarch64" => "aarch64",
         "x86_64" => "x86_64",
@@ -867,7 +905,7 @@ fn current_arch() -> &'static str {
     }
 }
 
-fn detect_install_method() -> &'static str {
+pub(crate) fn detect_install_method() -> &'static str {
     let Ok(exe) = std::env::current_exe() else {
         return "unknown";
     };
@@ -881,7 +919,7 @@ fn detect_install_method() -> &'static str {
     }
 }
 
-fn resolve_target_mode(global: &Global) -> &'static str {
+pub(crate) fn resolve_target_mode(global: &Global) -> &'static str {
     let resolved = match grad_sdk::config::resolve(&grad_sdk::config::ConfigInputs {
         base_url: global.base_url.clone(),
         profile: global.profile.clone(),
@@ -926,7 +964,7 @@ fn classify_error(err: &CliError) -> &'static str {
     }
 }
 
-fn generate_uuid_v4() -> Option<String> {
+pub(crate) fn generate_uuid_v4() -> Option<String> {
     let mut bytes = [0u8; 16];
     getrandom::getrandom(&mut bytes).ok()?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -1662,6 +1700,13 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "telemetry",
             skip_telemetry: matches!(action, TelemetryCmd::Disable | TelemetryCmd::Enable),
             target_mode_override: Some("none"),
+            ..Default::default()
+        },
+        Command::Feedback(_) => CommandMeta {
+            command: "feedback",
+            command_group: "feedback",
+            skip_telemetry: true,
+            target_mode_override: None,
             ..Default::default()
         },
         Command::InternalTelemetrySend => CommandMeta {
