@@ -74,10 +74,14 @@ Disabling telemetry (`grad telemetry disable`, `DO_NOT_TRACK=1`, or `GRAD_TELEME
 
 ## What is never collected
 
+Automatic `cli_command` telemetry never collects:
+
 - IP addresses (never sent by the CLI, and discarded at ingestion without creating person profiles)
 - User accounts, emails, organization/workspace IDs, API keys, or OAuth tokens
 - File paths, dataset names, model names, custom server URLs, prompts, or raw CLI arguments
 - Error messages or stack traces
+
+Explicit `grad feedback` submissions are opt-in per invocation and send only the feedback fields you submit (with known API keys and tokens redacted client-side) plus the anonymous CLI environment fields above — never IP addresses, accounts, or auth tokens.
 
 ## Performance & offline behavior
 

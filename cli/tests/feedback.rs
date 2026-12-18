@@ -77,16 +77,22 @@ impl FeedbackSandbox {
     }
 
     #[cfg(unix)]
-    fn write_fake_gh(&self, log_path: &std::path::Path, created_url: &str) -> PathBuf {
+    fn write_fake_gh(
+        &self,
+        log_path: &std::path::Path,
+        probe_log_path: &std::path::Path,
+        created_url: &str,
+    ) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let script = self.dir.join("fake-gh");
         let content = format!(
             "#!/bin/sh\n\
+printf '%s\\n' \"$*\" >> \"{}\"\n\
 if [ \"$1\" = \"--version\" ]; then\n\
   echo \"gh version 2.60.0\"\n\
   exit 0\n\
 fi\n\
-if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n\
+if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ] && [ \"$3\" = \"--hostname\" ] && [ \"$4\" = \"github.com\" ]; then\n\
   echo \"Logged in to github.com\"\n\
   exit 0\n\
 fi\n\
@@ -97,6 +103,7 @@ if [ \"$1\" = \"issue\" ] && [ \"$2\" = \"create\" ]; then\n\
   exit 0\n\
 fi\n\
 exit 1\n",
+            probe_log_path.display(),
             log_path.display(),
             log_path.display(),
             created_url
@@ -151,6 +158,21 @@ fn sends_cli_feedback_event_without_mutating_fresh_telemetry_state() {
         !sb.state_path().exists(),
         "explicit feedback should not silently create telemetry.json"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_dir = sb.dir.join("xdg").join("gradiated");
+        let prompted = cfg_dir.join("feedback.prompted");
+        assert!(prompted.exists());
+        assert_eq!(
+            std::fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&prompted).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     let json_out: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json_out["ok"], true);
@@ -274,9 +296,14 @@ fn issue_flag_files_github_issue_directly() {
     let sb = FeedbackSandbox::new("issue");
     let url = format!("{}/api/v1/cli/telemetry", server.url);
     let gh_log = sb.dir.join("gh.log");
-    let fake_gh = sb.write_fake_gh(&gh_log, "https://github.com/Gradiated/grad/issues/999");
+    let probe_log = sb.dir.join("gh-probe.log");
+    let fake_gh = sb.write_fake_gh(
+        &gh_log,
+        &probe_log,
+        "https://github.com/Gradiated/grad/issues/999",
+    );
 
-    // `--dry-run --issue` previews without invoking `gh issue create` or sending telemetry.
+    // `--dry-run --issue` previews without invoking `gh` (not even probing auth) or sending telemetry.
     let dry = sb
         .grad(&url)
         .env("GRAD_GH_BIN", &fake_gh)
@@ -285,7 +312,7 @@ fn issue_flag_files_github_issue_directly() {
             "--category",
             "bug",
             "--command",
-            "runs resume",
+            "datasets get secret-customer-dataset",
             "--message",
             "Resume hangs when checkpoint is missing.",
             "--issue",
@@ -297,9 +324,27 @@ fn issue_flag_files_github_issue_directly() {
     assert!(dry.status.success());
     let dry_json: Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(dry_json["data"]["issue"]["status"], "draft");
-    assert_eq!(dry_json["data"]["issue"]["gh_available"], true);
-    assert_eq!(dry_json["data"]["issue"]["gh_authenticated"], true);
+    assert!(dry_json["data"]["issue"]["gh_available"].is_null());
+    assert!(dry_json["data"]["issue"]["gh_authenticated"].is_null());
+    assert!(
+        !dry_json["data"]["issue"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("secret-customer-dataset"),
+        "raw --command must never leak into public GitHub issue body"
+    );
+    assert!(
+        !dry_json["data"]["issue_url"]
+            .as_str()
+            .unwrap()
+            .contains("secret-customer-dataset"),
+        "raw --command must never leak into issue_url"
+    );
     assert!(!gh_log.exists(), "should not file issue during --dry-run");
+    assert!(
+        !probe_log.exists(),
+        "should not probe gh during --dry-run --issue"
+    );
     assert!(server.requests().is_empty());
 
     // `--issue` creates the issue directly via `gh` and records issue_created: true.
@@ -333,9 +378,17 @@ fn issue_flag_files_github_issue_directly() {
     let filed_json: Value = serde_json::from_slice(&filed.stdout).unwrap();
     assert_eq!(filed_json["data"]["sent"], true);
     assert_eq!(filed_json["data"]["issue"]["status"], "created");
+    assert_eq!(filed_json["data"]["issue"]["gh_available"], true);
+    assert_eq!(filed_json["data"]["issue"]["gh_authenticated"], true);
     assert_eq!(
         filed_json["data"]["issue"]["created_url"],
         "https://github.com/Gradiated/grad/issues/999"
+    );
+
+    let probe_logged = std::fs::read_to_string(&probe_log).unwrap();
+    assert!(
+        probe_logged.contains("auth status --hostname github.com"),
+        "expected --hostname github.com in gh probe log: {probe_logged}"
     );
 
     let logged = std::fs::read_to_string(&gh_log).unwrap();
@@ -346,12 +399,45 @@ fn issue_flag_files_github_issue_directly() {
     assert!(logged.contains("Return a clear not-found error immediately."));
     assert!(logged.contains("## Steps to reproduce"));
     assert!(logged.contains("grad runs resume run_missing"));
+    assert!(logged.contains("- **Command:** `grad runs resume`"));
 
     let reqs = server.requests();
     assert_eq!(reqs.len(), 1);
     let body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
     assert_eq!(body["properties"]["issue_requested"], true);
     assert_eq!(body["properties"]["issue_created"], true);
+}
+
+#[test]
+fn issue_and_telemetry_both_failing_returns_nonzero_with_details_and_hint() {
+    let server = MockServer::start(|_| Reply::json(503, json!({ "error": "unavailable" })));
+    let sb = FeedbackSandbox::new("both-fail");
+    let url = format!("{}/api/v1/cli/telemetry", server.url);
+
+    let out = sb
+        .grad(&url)
+        .env("GRAD_GH_BIN", sb.dir.join("does-not-exist-gh"))
+        .args([
+            "feedback",
+            "--category",
+            "bug",
+            "--message",
+            "Everything failed to deliver.",
+            "--issue",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err_json: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["error"]["code"], "feedback_delivery_failed");
+    assert!(err_json["error"]["hint"]
+        .as_str()
+        .unwrap()
+        .contains("https://github.com/Gradiated/grad/issues/new?"));
+    assert_eq!(err_json["error"]["details"]["sent"], false);
+    assert_eq!(err_json["error"]["details"]["issue"]["status"], "manual");
 }
 
 #[test]
@@ -485,6 +571,40 @@ fn dry_run_stdin_secret_guard_and_agent_tools() {
         .output()
         .unwrap();
     assert_eq!(missing_cat_cli.status.code(), Some(2));
+
+    // `grad_feedback` tool rejects non-json `--format`.
+    let bad_format = sb
+        .grad(&url)
+        .args([
+            "tools",
+            "call",
+            "grad_feedback",
+            "--format",
+            "table",
+            "--input",
+            "-",
+        ])
+        .write_stdin(r#"{"category":"bug","message":"hi","dry_run":true}"#)
+        .output()
+        .unwrap();
+    assert_eq!(bad_format.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_format.stderr)
+        .contains("grad_feedback tool only supports --format json"));
+
+    // `grad_feedback` tool treats literal `"-"` message as text rather than re-reading stdin.
+    let dash_msg = sb
+        .grad(&url)
+        .args(["tools", "call", "grad_feedback", "--input", "-"])
+        .write_stdin(r#"{"category":"bug","message":"-","dry_run":true}"#)
+        .output()
+        .unwrap();
+    assert!(
+        dash_msg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dash_msg.stderr)
+    );
+    let dash_json: Value = serde_json::from_slice(&dash_msg.stdout).unwrap();
+    assert_eq!(dash_json["data"]["payload"]["properties"]["message"], "-");
 
     let call = sb
         .grad(&url)

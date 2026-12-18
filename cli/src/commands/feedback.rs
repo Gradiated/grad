@@ -24,7 +24,9 @@ pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_DETAIL_CHARS: usize = 2000;
 const MAX_STDIN_BYTES: u64 = 64 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
-const ISSUE_URL_BODY_LIMIT: usize = 3500;
+const MAX_ISSUE_URL_LEN: usize = 7500;
+const GH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const GH_CREATE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROMPT_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
 
 const ALLOWED_RELATED_COMMANDS: &[&str] = &[
@@ -206,8 +208,8 @@ struct IssueReport {
     title: String,
     body: String,
     url: String,
-    gh_available: bool,
-    gh_authenticated: bool,
+    gh_available: Option<bool>,
+    gh_authenticated: Option<bool>,
     gh_command: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     created_url: Option<String>,
@@ -219,6 +221,10 @@ struct IssueReport {
 
 /// Execute `grad feedback` from CLI flags or interactive TTY prompts.
 pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
+    run_feedback(ctx, args, true).await
+}
+
+async fn run_feedback(ctx: &Ctx, args: FeedbackArgs, allow_stdin: bool) -> CliResult {
     if let Some(reason) = telemetry::feedback_disabled_reason() {
         return Err(telemetry_disabled_error(reason));
     }
@@ -235,9 +241,10 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     let mut repro = args.repro;
     let mut rating = args.rating;
     let mut want_issue = args.issue;
+    let mut used_interactive_prompt = false;
 
     let message = match raw_message {
-        Some("-") => read_stdin_message()?,
+        Some("-") if allow_stdin => read_stdin_message()?,
         Some(text) => text.to_string(),
         None => {
             if !interactive {
@@ -259,6 +266,7 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
                 ctx.out.line("Feedback cancelled.");
                 return Ok(());
             };
+            used_interactive_prompt = true;
             category = Some(prompted.category);
             expected = prompted.expected;
             repro = prompted.repro;
@@ -331,12 +339,12 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         }
     }
 
-    let raw_command = args
+    let related_command = args
         .command
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.strip_prefix("grad ").unwrap_or(s).trim().to_string());
+        .map(normalize_related_command);
 
     let (message, msg_redacted) = redact_secrets(&message);
     let (title, title_redacted) = match title {
@@ -360,15 +368,7 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         }
         None => (None, false),
     };
-    let (raw_command, cmd_redacted) = match raw_command {
-        Some(c) => {
-            let (clean, r) = redact_secrets(&c);
-            (Some(clean), r)
-        }
-        None => (None, false),
-    };
-    let secrets_redacted =
-        msg_redacted || title_redacted || expected_redacted || repro_redacted || cmd_redacted;
+    let secrets_redacted = msg_redacted || title_redacted || expected_redacted || repro_redacted;
     let detected_agent = detect_agent_name();
     let explicit_agent = match args.agent.as_deref() {
         Some(raw) => match sanitize_agent_name(raw) {
@@ -381,27 +381,14 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         },
         None => None,
     };
-    let agent_name = explicit_agent.clone().or(detected_agent.clone());
-    let actor = match args.actor {
-        Some(FeedbackActor::Human) => "human",
-        Some(FeedbackActor::Agent) => "agent",
-        None => {
-            if explicit_agent.is_some() || detected_agent.is_some() {
-                "agent"
-            } else if stdin_tty && stdout_tty && !ctx.out.json {
-                "human"
-            } else {
-                "unknown"
-            }
-        }
-    };
-    let effective_agent = if actor == "human" && explicit_agent.is_none() {
-        None
-    } else {
-        agent_name
-    };
+    let (actor, effective_agent) = resolve_actor_and_agent(
+        args.actor,
+        explicit_agent,
+        detected_agent,
+        used_interactive_prompt,
+        stdin_tty && stdout_tty && !ctx.out.json,
+    );
 
-    let related_command = raw_command.as_deref().map(normalize_related_command);
     let os = telemetry::current_os();
     let arch = telemetry::current_arch();
     let install_method = telemetry::detect_install_method();
@@ -418,7 +405,7 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         repro.as_deref(),
         actor,
         effective_agent.as_deref(),
-        raw_command.as_deref(),
+        related_command,
         os,
         arch,
         install_method,
@@ -427,8 +414,6 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     let prefilled_issue_url = build_new_issue_url(&issue_title, &issue_body);
 
     let mut issue_report: Option<IssueReport> = if want_issue {
-        let gh_bin = gh_binary();
-        let (gh_available, gh_authenticated) = probe_gh(&gh_bin);
         let gh_command = vec![
             "gh".into(),
             "issue".into(),
@@ -447,8 +432,8 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
             title: issue_title.clone(),
             body: issue_body.clone(),
             url: prefilled_issue_url.clone(),
-            gh_available,
-            gh_authenticated,
+            gh_available: None,
+            gh_authenticated: None,
             gh_command,
             created_url: None,
             error: None,
@@ -458,34 +443,40 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         if args.dry_run {
             report.next_step =
                 Some("Remove `--dry-run` to file this public GitHub issue via `gh`.".into());
-        } else if !gh_available {
-            report.status = "manual";
-            report.error = Some("GitHub CLI (`gh`) is not installed.".into());
-            report.next_step = Some(format!(
-                "Install `gh` or open the pre-filled issue URL: {}",
-                report.url
-            ));
-        } else if !gh_authenticated {
-            report.status = "manual";
-            report.error = Some("GitHub CLI (`gh`) is not authenticated.".into());
-            report.next_step = Some(format!(
-                "Run `gh auth login` or open the pre-filled issue URL: {}",
-                report.url
-            ));
         } else {
-            match create_github_issue(&gh_bin, &issue_title, &issue_body) {
-                Ok(created_url) => {
-                    report.status = "created";
-                    report.created_url = Some(created_url.clone());
-                    report.url = created_url;
-                }
-                Err(err) => {
-                    report.status = "manual";
-                    report.error = Some(err);
-                    report.next_step = Some(format!(
-                        "Open the pre-filled issue URL instead: {}",
-                        report.url
-                    ));
+            let gh_bin = gh_binary();
+            let (gh_available, gh_authenticated) = probe_gh(&gh_bin).await;
+            report.gh_available = Some(gh_available);
+            report.gh_authenticated = Some(gh_authenticated);
+            if !gh_available {
+                report.status = "manual";
+                report.error = Some("GitHub CLI (`gh`) is not installed.".into());
+                report.next_step = Some(format!(
+                    "Install `gh` or open the pre-filled issue URL: {}",
+                    report.url
+                ));
+            } else if !gh_authenticated {
+                report.status = "manual";
+                report.error = Some("GitHub CLI (`gh`) is not authenticated.".into());
+                report.next_step = Some(format!(
+                    "Run `gh auth login` or open the pre-filled issue URL: {}",
+                    report.url
+                ));
+            } else {
+                match create_github_issue(&gh_bin, &issue_title, &issue_body).await {
+                    Ok(created_url) => {
+                        report.status = "created";
+                        report.created_url = Some(created_url.clone());
+                        report.url = created_url;
+                    }
+                    Err(err) => {
+                        report.status = "manual";
+                        report.error = Some(err);
+                        report.next_step = Some(format!(
+                            "Open the pre-filled issue URL instead: {}",
+                            report.url
+                        ));
+                    }
                 }
             }
         }
@@ -585,6 +576,24 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         "payload": preview_envelope,
     });
 
+    if want_issue && !args.dry_run && !telemetry_sent && issue_created != Some(true) {
+        let issue_err = response["issue"]["error"]
+            .as_str()
+            .unwrap_or("could not file GitHub issue");
+        let telem_err = telemetry_error
+            .as_deref()
+            .unwrap_or("unknown telemetry error");
+        let mut err = CliError::general(
+            "feedback_delivery_failed",
+            format!("could not send feedback ({telem_err}) or file GitHub issue ({issue_err})"),
+        )
+        .hint(format!(
+            "Open the pre-filled GitHub issue URL directly: {prefilled_issue_url}"
+        ));
+        err.data = Some(response);
+        return Err(err);
+    }
+
     if ctx.out.json {
         return ctx.out.done(&response);
     }
@@ -649,7 +658,7 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
 /// Execute the local `grad_feedback` tool exposed through `grad tools call`.
 pub async fn call_as_tool(ctx: &Ctx, input: &Map<String, Value>) -> CliResult {
     let args = parse_tool_input(input)?;
-    feedback(ctx, args).await
+    run_feedback(ctx, args, false).await
 }
 
 /// JSON description of the local `grad_feedback` tool for `grad tools list` and `describe`.
@@ -936,10 +945,12 @@ fn record_feedback_timestamp() {
 }
 
 fn write_prompt_timestamp(path: &std::path::Path, now: u64) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if telemetry::ensure_private_config_dir(path).is_err() {
+        return;
     }
-    let _ = std::fs::write(path, format!("{now}\n"));
+    if std::fs::write(path, format!("{now}\n")).is_ok() {
+        telemetry::tighten_file_mode(path);
+    }
 }
 
 fn unix_now_secs() -> u64 {
@@ -1103,17 +1114,19 @@ fn prompt_interactive(
 }
 
 fn read_stdin_message() -> CliResult<String> {
-    let mut buf = String::new();
-    io::stdin()
+    read_message_from_reader(io::stdin())
+}
+
+fn read_message_from_reader<R: Read>(reader: R) -> CliResult<String> {
+    let mut buf = Vec::new();
+    reader
         .take(MAX_STDIN_BYTES + 1)
-        .read_to_string(&mut buf)
+        .read_to_end(&mut buf)
         .map_err(|e| CliError::new(EXIT_USAGE, "io_error", format!("could not read stdin: {e}")))?;
     if buf.len() as u64 > MAX_STDIN_BYTES {
-        return Err(CliError::usage(format!(
-            "stdin feedback exceeds {MAX_MESSAGE_CHARS} characters"
-        )));
+        return Err(CliError::usage("stdin feedback exceeds 64 KiB"));
     }
-    Ok(buf)
+    String::from_utf8(buf).map_err(|_| CliError::usage("stdin feedback must be valid UTF-8"))
 }
 
 async fn send_feedback_event(endpoint: &str, body: &str) -> Result<(), String> {
@@ -1144,29 +1157,46 @@ fn gh_binary() -> String {
         .unwrap_or_else(|| "gh".into())
 }
 
-fn probe_gh(gh_bin: &str) -> (bool, bool) {
-    let available = std::process::Command::new(gh_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+async fn probe_gh(gh_bin: &str) -> (bool, bool) {
+    let deadline = tokio::time::Instant::now() + GH_PROBE_TIMEOUT;
+    let available = tokio::time::timeout_at(
+        deadline,
+        tokio::process::Command::new(gh_bin)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .is_some_and(|s| s.success());
     if !available {
         return (false, false);
     }
-    let authed = std::process::Command::new(gh_bin)
-        .args(["auth", "status"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+    let authed = tokio::time::timeout_at(
+        deadline,
+        tokio::process::Command::new(gh_bin)
+            .args(["auth", "status", "--hostname", "github.com"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .is_some_and(|s| s.success());
     (true, authed)
 }
 
-fn create_github_issue(gh_bin: &str, title: &str, body: &str) -> Result<String, String> {
-    let mut child = std::process::Command::new(gh_bin)
+async fn create_github_issue(gh_bin: &str, title: &str, body: &str) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut child = tokio::process::Command::new(gh_bin)
         .args([
             "issue",
             "create",
@@ -1180,18 +1210,34 @@ fn create_github_issue(gh_bin: &str, title: &str, body: &str) -> Result<String, 
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("failed to start `{gh_bin}`: {e}"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(body.as_bytes())
-            .map_err(|e| format!("failed to pass issue body to `{gh_bin}`: {e}"))?;
-    }
+    let body_bytes = body.as_bytes().to_vec();
+    let run = async move {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(&body_bytes).await {
+                if e.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(format!("failed to pass issue body to `{gh_bin}`: {e}"));
+                }
+            }
+            drop(stdin);
+        }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| format!("failed waiting for `{gh_bin}`: {e}"))
+    };
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for `{gh_bin}`: {e}"))?;
+    let output = tokio::time::timeout(GH_CREATE_TIMEOUT, run)
+        .await
+        .map_err(|_| {
+            format!(
+                "`gh issue create` timed out after {}s",
+                GH_CREATE_TIMEOUT.as_secs()
+            )
+        })??;
     if output.status.success() {
         let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if url.is_empty() {
@@ -1256,9 +1302,8 @@ fn format_issue_body(
     body.push_str("\n## Context\n");
     body.push_str(&format!("- **Category:** {}\n", category.as_str()));
     body.push_str(&format!("- **Submitted via:** {submitted_via}\n"));
-    if let Some(cmd) = related_command {
-        let safe_cmd = truncate_chars(cmd, 80);
-        body.push_str(&format!("- **Command:** `grad {safe_cmd}`\n"));
+    if let Some(cmd) = related_command.filter(|&c| c != "other") {
+        body.push_str(&format!("- **Command:** `grad {cmd}`\n"));
     }
     body.push_str(&format!(
         "- **grad version:** {}\n",
@@ -1270,13 +1315,109 @@ fn format_issue_body(
     body
 }
 
-fn build_new_issue_url(title: &str, body: &str) -> String {
-    let body_for_url = truncate_chars(body, ISSUE_URL_BODY_LIMIT);
+fn encode_issue_url(title: &str, body: &str) -> String {
     let mut url = url::Url::parse(NEW_ISSUE_BASE_URL).expect("valid static GitHub issue URL");
     url.query_pairs_mut()
         .append_pair("title", title)
-        .append_pair("body", &body_for_url);
+        .append_pair("body", body);
     url.to_string()
+}
+
+fn fit_prefix_for_issue_url(
+    title: &str,
+    prefix: &str,
+    ellipsis: &str,
+    suffix: &str,
+    max_len: usize,
+) -> Option<String> {
+    let empty_candidate = format!("{ellipsis}{suffix}");
+    if encode_issue_url(title, &empty_candidate).len() > max_len {
+        return None;
+    }
+    let boundaries: Vec<usize> = prefix
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(prefix.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let trimmed = prefix[..boundaries[mid]].trim_end();
+        let candidate = if trimmed.is_empty() {
+            format!("{ellipsis}{suffix}")
+        } else {
+            format!("{trimmed}{ellipsis}{suffix}")
+        };
+        if encode_issue_url(title, &candidate).len() <= max_len {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    let trimmed = prefix[..boundaries[best]].trim_end();
+    let final_body = if trimmed.is_empty() {
+        format!("{ellipsis}{suffix}")
+    } else {
+        format!("{trimmed}{ellipsis}{suffix}")
+    };
+    Some(encode_issue_url(title, &final_body))
+}
+
+fn build_new_issue_url(title: &str, body: &str) -> String {
+    let full = encode_issue_url(title, body);
+    if full.len() <= MAX_ISSUE_URL_LEN {
+        return full;
+    }
+
+    // Preserve the `## Context` section intact while trimming the body prefix
+    // to keep the final percent-encoded URL within `MAX_ISSUE_URL_LEN`.
+    if let Some(ctx_idx) = body.rfind("\n## Context\n") {
+        let prefix = &body[..ctx_idx];
+        let context_suffix = &body[ctx_idx..];
+        if let Some(url) =
+            fit_prefix_for_issue_url(title, prefix, "\n…\n", context_suffix, MAX_ISSUE_URL_LEN)
+        {
+            return url;
+        }
+        let ctx_only = encode_issue_url(title, context_suffix.trim_start_matches('\n'));
+        if ctx_only.len() <= MAX_ISSUE_URL_LEN {
+            return ctx_only;
+        }
+    }
+
+    if let Some(url) = fit_prefix_for_issue_url(title, body, "…", "", MAX_ISSUE_URL_LEN) {
+        return url;
+    }
+
+    // Degenerate case: title alone exceeds MAX_ISSUE_URL_LEN.
+    let boundaries: Vec<usize> = title
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain(std::iter::once(title.len()))
+        .collect();
+    let mut lo = 0usize;
+    let mut hi = boundaries.len() - 1;
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand_title = &title[..boundaries[mid]];
+        if encode_issue_url(cand_title, "").len() <= MAX_ISSUE_URL_LEN {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    encode_issue_url(&title[..boundaries[best]], "")
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1301,6 +1442,36 @@ fn parse_category(s: &str) -> Option<FeedbackCategory> {
         "other" => Some(FeedbackCategory::Other),
         _ => None,
     }
+}
+
+fn resolve_actor_and_agent(
+    explicit_actor: Option<FeedbackActor>,
+    explicit_agent: Option<String>,
+    detected_agent: Option<String>,
+    used_interactive_prompt: bool,
+    interactive_human_tty: bool,
+) -> (&'static str, Option<String>) {
+    let actor = match explicit_actor {
+        Some(FeedbackActor::Human) => "human",
+        Some(FeedbackActor::Agent) => "agent",
+        None => {
+            if used_interactive_prompt && explicit_agent.is_none() {
+                "human"
+            } else if explicit_agent.is_some() || detected_agent.is_some() {
+                "agent"
+            } else if interactive_human_tty {
+                "human"
+            } else {
+                "unknown"
+            }
+        }
+    };
+    let effective_agent = if actor == "human" && explicit_agent.is_none() {
+        None
+    } else {
+        explicit_agent.or(detected_agent)
+    };
+    (actor, effective_agent)
 }
 
 fn detect_agent_name() -> Option<String> {
@@ -1369,6 +1540,14 @@ fn normalize_related_command(raw: &str) -> &'static str {
         .unwrap_or("other")
 }
 
+fn has_word_boundary_before(s: &str, idx: usize) -> bool {
+    if idx == 0 {
+        return true;
+    }
+    let prev = s.as_bytes()[idx - 1];
+    !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-'))
+}
+
 /// Filter out known API keys, tokens, and private key blocks in-place so
 /// feedback from coding agents or humans never leaks credentials to PostHog
 /// or public GitHub issues.
@@ -1396,23 +1575,24 @@ fn redact_secrets(text: &str) -> (String, bool) {
     }
 
     // 2. Redact known prefixed API keys / tokens.
-    const PREFIXES: &[(&str, usize)] = &[
-        ("grad_", 16),
-        ("grado_", 16),
-        ("sk-ant-", 16),
-        ("sk-proj-", 16),
-        ("sk-", 20),
-        ("ghp_", 20),
-        ("gho_", 20),
-        ("ghu_", 20),
-        ("ghs_", 20),
-        ("ghr_", 20),
-        ("github_pat_", 20),
-        ("phc_", 20),
-        ("phx_", 20),
-        ("hf_", 20),
+    // Tuple: (prefix, min_tail_len, require_digit_in_tail)
+    const PREFIXES: &[(&str, usize, bool)] = &[
+        ("grad_", 16, true),
+        ("grado_", 16, true),
+        ("sk-ant-", 16, false),
+        ("sk-proj-", 16, false),
+        ("sk-", 20, true),
+        ("ghp_", 20, false),
+        ("gho_", 20, false),
+        ("ghu_", 20, false),
+        ("ghs_", 20, false),
+        ("ghr_", 20, false),
+        ("github_pat_", 20, false),
+        ("phc_", 20, false),
+        ("phx_", 20, false),
+        ("hf_", 20, true),
     ];
-    for &(prefix, min_tail) in PREFIXES {
+    for &(prefix, min_tail, require_digit) in PREFIXES {
         let mut search_from = 0;
         while let Some(rel) = out[search_from..].find(prefix) {
             let idx = search_from + rel;
@@ -1421,7 +1601,9 @@ fn redact_secrets(text: &str) -> (String, bool) {
                 .bytes()
                 .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 .count();
-            if token_len >= min_tail {
+            let tail = &out[tail_start..tail_start + token_len];
+            let has_digit = !require_digit || tail.bytes().any(|b| b.is_ascii_digit());
+            if has_word_boundary_before(&out, idx) && token_len >= min_tail && has_digit {
                 let end = tail_start + token_len;
                 out.replace_range(idx..end, "[REDACTED]");
                 redacted = true;
@@ -1442,7 +1624,7 @@ fn redact_secrets(text: &str) -> (String, bool) {
             .take(16)
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             .count();
-        if aws_len == 16 {
+        if has_word_boundary_before(&out, idx) && aws_len == 16 {
             out.replace_range(idx..tail_start + 16, "[REDACTED]");
             redacted = true;
             search_from = idx + "[REDACTED]".len();
@@ -1460,7 +1642,7 @@ fn redact_secrets(text: &str) -> (String, bool) {
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
             .count();
-        if tok_len >= 20 {
+        if has_word_boundary_before(&out, idx) && tok_len >= 20 {
             out.replace_range(tok_start..tok_start + tok_len, "[REDACTED]");
             redacted = true;
             search_from = tok_start + "[REDACTED]".len();
@@ -1507,6 +1689,17 @@ mod tests {
         let (same, changed_normal) = redact_secrets(normal);
         assert!(!changed_normal);
         assert_eq!(same, normal);
+
+        // Tool/identifier names and hyphenated words must never be falsely redacted.
+        let tool_msg = "grad_datasets_import_benchmark failed";
+        let (same_tool, changed_tool) = redact_secrets(tool_msg);
+        assert!(!changed_tool);
+        assert_eq!(same_tool, tool_msg);
+
+        let hyphen_msg = "risk-assessment-for-production";
+        let (same_hyphen, changed_hyphen) = redact_secrets(hyphen_msg);
+        assert!(!changed_hyphen);
+        assert_eq!(same_hyphen, hyphen_msg);
     }
 
     #[test]
@@ -1538,5 +1731,102 @@ mod tests {
         assert!(url.starts_with(NEW_ISSUE_BASE_URL));
         assert!(url.contains("title=%5Bbug%5D+crash+on+train"));
         assert!(url.contains("body=Line+1%0ALine+2"));
+    }
+
+    #[test]
+    fn issue_url_bounds_encoded_length_and_preserves_context_for_multibyte_text() {
+        let msg = "日本語エラー🔥".repeat(430); // 3010 chars, heavily multi-byte
+        assert!(msg.chars().count() >= 3000);
+        let body = format_issue_body(
+            FeedbackCategory::Bug,
+            &msg,
+            None,
+            None,
+            "human",
+            None,
+            Some("train"),
+            "linux",
+            "x86_64",
+            "binary",
+            "cloud",
+        );
+        let url = build_new_issue_url("[bug] 日本語テスト🔥", &body);
+        assert!(
+            url.len() <= MAX_ISSUE_URL_LEN,
+            "encoded URL length {} exceeded {}",
+            url.len(),
+            MAX_ISSUE_URL_LEN
+        );
+        assert!(url.contains("Context"), "Context dropped from URL: {url}");
+        assert!(
+            url.contains("grad+version"),
+            "grad version dropped from URL: {url}"
+        );
+    }
+
+    #[test]
+    fn interactive_prompt_defaults_actor_to_human_despite_ambient_ide_env() {
+        let (actor, agent) = resolve_actor_and_agent(None, None, Some("cursor".into()), true, true);
+        assert_eq!(actor, "human");
+        assert_eq!(agent, None);
+
+        // Explicit --agent still wins even with interactive prompt.
+        let (actor_exp, agent_exp) = resolve_actor_and_agent(
+            None,
+            Some("claude-code".into()),
+            Some("cursor".into()),
+            true,
+            true,
+        );
+        assert_eq!(actor_exp, "agent");
+        assert_eq!(agent_exp.as_deref(), Some("claude-code"));
+
+        // Non-interactive with ambient env still detects agent.
+        let (actor_non_interactive, agent_non_interactive) =
+            resolve_actor_and_agent(None, None, Some("claude-code".into()), false, false);
+        assert_eq!(actor_non_interactive, "agent");
+        assert_eq!(agent_non_interactive.as_deref(), Some("claude-code"));
+    }
+
+    #[test]
+    fn read_message_from_reader_checks_byte_limit_before_utf8_decoding() {
+        // Multi-byte UTF-8 input > 64 KiB whose 65537th byte splits a character.
+        let big = "あ".repeat((MAX_STDIN_BYTES as usize / 3) + 10);
+        assert!(big.len() as u64 > MAX_STDIN_BYTES);
+        let err = read_message_from_reader(big.as_bytes()).unwrap_err();
+        assert_eq!(err.exit, EXIT_USAGE);
+        assert!(
+            err.message.contains("stdin feedback exceeds 64 KiB"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        // Invalid UTF-8 within 64 KiB fails with UTF-8 usage error.
+        let invalid: &[u8] = &[0xff, 0xfe, 0xfd];
+        let err = read_message_from_reader(invalid).unwrap_err();
+        assert_eq!(err.exit, EXIT_USAGE);
+        assert!(
+            err.message.contains("UTF-8"),
+            "unexpected error: {}",
+            err.message
+        );
+
+        // Valid UTF-8 within limit succeeds.
+        let ok = read_message_from_reader("hello 世界".as_bytes()).unwrap();
+        assert_eq!(ok, "hello 世界");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_prompt_timestamp_uses_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("gradiated");
+        let file = dir.join("feedback.prompted");
+        write_prompt_timestamp(&file, 1_700_000_000);
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
     }
 }

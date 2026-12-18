@@ -107,6 +107,11 @@ pub async fn tools(ctx: &Ctx, action: ToolsCmd) -> CliResult {
             format,
         } => {
             if name == "grad_feedback" {
+                if !matches!(format, ToolFormat::Json) {
+                    return Err(CliError::usage(
+                        "grad_feedback tool only supports --format json",
+                    ));
+                }
                 let input = read_input(input.as_deref())?;
                 return crate::commands::feedback::call_as_tool(ctx, &input).await;
             }

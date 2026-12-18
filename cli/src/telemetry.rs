@@ -695,7 +695,7 @@ fn is_opted_out_file(state_path: &Path) -> bool {
     opt_out_sentinel_path(state_path).is_some_and(|p| p.exists())
 }
 
-fn ensure_private_config_dir(file_path: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_private_config_dir(file_path: &Path) -> std::io::Result<()> {
     let parent = file_path.parent().ok_or_else(|| {
         std::io::Error::new(ErrorKind::InvalidInput, "telemetry path has no parent")
     })?;
@@ -711,7 +711,7 @@ fn ensure_private_config_dir(file_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn tighten_file_mode(path: &Path) {
+pub(crate) fn tighten_file_mode(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -854,6 +854,10 @@ pub(crate) fn telemetry_url() -> String {
         .unwrap_or_else(|| DEFAULT_TELEMETRY_URL.to_string())
 }
 
+pub(crate) fn env_disabled() -> bool {
+    env_disable_reason().is_some()
+}
+
 fn env_disable_reason() -> Option<DisableReason> {
     if env_truthy("DO_NOT_TRACK") {
         return Some(DisableReason::DoNotTrack);
@@ -931,17 +935,23 @@ pub(crate) fn resolve_target_mode(global: &Global) -> &'static str {
     classify_target_url(&resolved.base_url)
 }
 
+pub(crate) fn is_gradiated_cloud_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "gradiated.com" || h.ends_with(".gradiated.com")
+}
+
 fn classify_target_url(url: &str) -> &'static str {
     if grad_sdk::config::is_loopback(url) {
         return "local";
     }
-    if let Ok(parsed) = url::Url::parse(url) {
-        if let Some(host) = parsed.host_str() {
-            let h = host.to_ascii_lowercase();
-            if h == "gradiated.com" || h.ends_with(".gradiated.com") {
-                return "cloud";
-            }
-        }
+    if is_gradiated_cloud_url(url) {
+        return "cloud";
     }
     "self_hosted"
 }
