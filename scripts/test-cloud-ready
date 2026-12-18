@@ -3,7 +3,7 @@ set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 script="$PWD/scripts/cloud-ready"
-export GITHUB_REPOSITORY=Gradiated/grad CLOUD_ACTOR=grad-cloud PATH="$tmp:$PATH"
+export GITHUB_REPOSITORY=Gradiated/grad GRAD_CLOUD_STATUS_ACTOR=grad-cloud PATH="$tmp:$PATH"
 cd "$tmp"
 git init -q
 git config user.name test
@@ -28,7 +28,7 @@ for status in $'other\tsuccess' $'grad-cloud\tfailure\ngrad-cloud\tsuccess' ''; 
   RESULT="$status" "$script" HEAD && exit 1
   [[ $? == 2 ]]
 done
-CLOUD_ACTOR=123 RESULT=$'00123\tsuccess' "$script" HEAD && exit 1
+GRAD_CLOUD_STATUS_ACTOR=123 RESULT=$'00123\tsuccess' "$script" HEAD && exit 1
 [[ $? == 2 ]]
 echo second >> server/rust/runtime
 git commit -qam change
@@ -37,7 +37,7 @@ RESULT='' "$script" HEAD && exit 1
 [[ $? == 2 ]]
 
 # Replay a status event after the PR has been merged but before tagging.
-export CLOUD_ACTOR GITHUB_EVENT_NAME=status PR_NUMBER='' TITLE='' REVIEWED_SHA=''
+export GRAD_CLOUD_STATUS_ACTOR GITHUB_EVENT_NAME=status PR_NUMBER='' TITLE='' REVIEWED_SHA=''
 export PR_HEAD MERGE BASE
 BASE=$(git rev-parse HEAD)
 echo version >> server/rust/runtime
@@ -86,6 +86,9 @@ READY="$BASE" scripts/publish-release
 test ! -e dispatch
 if git --git-dir=remote show-ref --verify --quiet refs/tags/v0.6.1; then exit 1; fi
 echo '__version__ = "0.6.1"' > "$sdk"
+if GRAD_CLOUD_STATUS_ACTOR='' READY="$BASE" scripts/publish-release > result; then exit 1; fi
+grep -F '::error::Missing GRAD_CLOUD_STATUS_ACTOR' result
+test ! -e dispatch
 READY=none scripts/publish-release | grep -F 'is waiting for Grad Cloud'
 DECISION=DISMISSED READY="$BASE" scripts/publish-release | grep -F 'lacks AI approval'
 MERGE="$BASE" READY="$BASE" scripts/publish-release | grep -F 'differs from the approved tree'

@@ -98,23 +98,21 @@ if [[ -z "$MERGED_SHA" && "$(git show -s --format=%P "$REVIEWED_SHA")" != "$(git
   if [[ "$GITHUB_EVENT_NAME" != status ]]; then gh workflow run draft-release.yml --ref main; fi
   exit 0
 fi
-if [[ -n "${CLOUD_ACTOR:-}" ]]; then
-  # Bot merges may never build the bump if tagging failed. Check the reviewed
-  # parent first. A human merge may already have deployed the bump itself.
-  scripts/cloud-ready "$REVIEWED_SHA^" || {
+# Bot merges may never build the bump if tagging failed. Check the reviewed
+# parent first. A human merge may already have deployed the bump itself.
+scripts/cloud-ready "$REVIEWED_SHA^" || {
+  code=$?
+  if [[ "$code" != 2 ]]; then exit "$code"; fi
+  if [[ -z "$MERGED_SHA" ]]; then exit 0; fi
+  scripts/cloud-ready "$MERGED_SHA" || {
     code=$?
-    if [[ "$code" != 2 ]]; then exit "$code"; fi
-    if [[ -z "$MERGED_SHA" ]]; then exit 0; fi
-    scripts/cloud-ready "$MERGED_SHA" || {
-      code=$?
-      if [[ "$code" == 2 ]]; then
-        echo "::notice::Merged PR #$PR_NUMBER is waiting for Grad Cloud. No tag published for v$version."
-        exit 0
-      fi
-      exit "$code"
-    }
+    if [[ "$code" == 2 ]]; then
+      echo "::notice::Merged PR #$PR_NUMBER is waiting for Grad Cloud. No tag published for v$version."
+      exit 0
+    fi
+    exit "$code"
   }
-fi
+}
 if [[ -z "$MERGED_SHA" ]]; then
   automatic=true
   latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Mirror RUNTIME in infrastructure/tools/deployment/grad_cloud.py.
 set -euo pipefail
+if [[ -z "${GRAD_CLOUD_STATUS_ACTOR:-}" ]]; then
+  echo "::error::Missing GRAD_CLOUD_STATUS_ACTOR. Cannot verify the Cloud status writer."
+  exit 1
+fi
 source_sha=$(git log -1 --first-parent --format=%H "$1" -- \
   server/api server/rust server/store server/ui server/trainer server/helm/grad \
   deploy/grafana auth/rust core spec/openapi.yaml Cargo.toml Cargo.lock \
@@ -8,7 +12,7 @@ source_sha=$(git log -1 --first-parent --format=%H "$1" -- \
 [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
 state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$source_sha/statuses?per_page=100" \
   --jq '.[] | select(.context == "grad-cloud/ready") | [.creator.login, .state] | @tsv' |
-  awk -F '\t' -v actor="$CLOUD_ACTOR" '("@" tolower($1)) == ("@" tolower(actor)) && !seen++ { print $2 }')
+  awk -F '\t' -v actor="$GRAD_CLOUD_STATUS_ACTOR" '("@" tolower($1)) == ("@" tolower(actor)) && !seen++ { print $2 }')
 if [[ "$state" != success ]]; then
   echo "Waiting for Grad Cloud to verify $source_sha"
   exit 2

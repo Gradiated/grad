@@ -171,7 +171,7 @@ jobs:
       queue: max
     if: >-
       (github.event_name == 'status' && github.event.context == 'grad-cloud/ready' &&
-       github.event.state == 'success' && vars.GRAD_CLOUD_STATUS_ACTOR != '' &&
+       github.event.state == 'success' &&
        github.event.sender.login == vars.GRAD_CLOUD_STATUS_ACTOR) ||
       (github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.head.ref == 'automation/next-release' &&
@@ -196,7 +196,7 @@ jobs:
       - name: Verify the generated changes, merge and publish
         env:
           GH_TOKEN: ${{ github.token }}
-          CLOUD_ACTOR: ${{ vars.GRAD_CLOUD_STATUS_ACTOR }}
+          GRAD_CLOUD_STATUS_ACTOR: ${{ vars.GRAD_CLOUD_STATUS_ACTOR }}
           TITLE: ${{ github.event.pull_request.title }}
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
