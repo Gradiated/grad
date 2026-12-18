@@ -76,14 +76,16 @@ After `grad login`, `grad keys create --name NAME [--expires-in 30d]`, `grad key
 
 | grad-server | Product API (`CLOUD_INTERNAL_API_URL`) |
 | --- | --- |
-| `GET /v1/keys`, `GET /v1/keys/{id}` | `GET /api/internal/v1/training/workspaces/{ws}/api-keys` (grad-server pages it newest first and finds `{id}` in it) |
-| `POST /v1/keys` (`name`, optional `expires_at`) | `POST …/api-keys` |
+| `GET /v1/keys` | `GET /api/internal/v1/training/workspaces/{ws}/api-keys` (grad-server follows `next_cursor` and pages the keys newest first) |
+| `GET /v1/keys/{id}` | `GET …/api-keys/{id}` |
+| `POST /v1/keys` (`name`, optional `expires_at`) | `POST …/api-keys`, with the request's `Idempotency-Key` |
 | `DELETE /v1/keys/{id}` | `DELETE …/api-keys/{id}` |
 
 - A key made this way is the console's key: it belongs to the member (`created_by`), has their role, shows in the console's key list, and works for inference and the product API too. Its `scopes` are empty and its `prefix` is `grad_`: the product keeps neither. A request with `scopes` gets `422`.
 - `expires_at` (from `--expires-in`) is optional; without it the key works until revoked, as in the console.
 - The secret appears only in the create response. The CLI prints it once (`data.secret` with `--json`) and never saves it.
-- Only a login can manage keys: an API key (or a legacy training JWT) gets `403 keys_need_login`, as the product API refuses keys that mint keys. Members may revoke only their own keys (`403`); a missing key, or one in another workspace, is `404 key_not_found`.
+- Only the member's own login (a `GRAD_CLOUD_USER_CLIENTS` client, with no `act` and the `training` scope) can manage keys: an API key, a legacy training JWT or an MCP agent's token gets `403 keys_need_login`, so nothing narrower than a login can mint a key with the member's full role.
+- The product stores the `Idempotency-Key` on the key. A create retried with the same one (say, after a slow product response) gets `409 idempotency_replay_unavailable` and makes no second key; the first key's secret is gone, so list the keys and revoke it if you do not have it. Members may revoke only their own keys (`403`); a missing key, or one in another workspace, is `404 key_not_found`.
 - Product API errors pass through with their status and code. Unreachable, or a product 401 or 5xx, is `503`.
 
 ### Access tokens (`grada_`) and roles
