@@ -11,9 +11,7 @@ use axum::{
 };
 use grad_store::{
     billing::UsageBacklog,
-    metrics::{
-        Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, KINDS, STATES,
-    },
+    metrics::{Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, STATES},
     Store,
 };
 use serde::Deserialize;
@@ -473,21 +471,57 @@ fn histogram(body: &mut String, name: &str, labels: &str, histogram: &Histogram)
 
 /// Every series the alerts and dashboards read starts at 0. Otherwise
 /// `increase()` misses the jobs that finish before a series' first scrape.
+/// The terminal statuses and error codes each kind can reach. Only train
+/// and eval jobs are cancelled or preempted, only artifact imports carry an
+/// artifact's code, and trainers never count failed attempts.
+const REACHABLE: [(&str, &[&str], &[&str]); 6] = [
+    (
+        "train",
+        &[
+            "completed",
+            "failed",
+            "cancelled",
+            "stopped_budget",
+            "stopped_balance",
+        ],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
+    ),
+    (
+        "eval",
+        &["completed", "failed", "cancelled"],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
+    ),
+    (
+        "import",
+        &["completed", "failed"],
+        &[
+            "attempts_exhausted",
+            "invalid_artifact",
+            "source_unavailable",
+            "job_error",
+        ],
+    ),
+    (
+        "sync",
+        &["completed", "failed"],
+        &["attempts_exhausted", "job_error"],
+    ),
+    (
+        "dataset",
+        &["completed", "failed"],
+        &["attempts_exhausted", "job_error"],
+    ),
+    ("trainer", &["completed", "failed"], &["job_error"]),
+];
+
+/// Every series the alerts and dashboards read starts at 0. Otherwise
+/// `increase()` misses the jobs that finish before a series' first scrape.
 fn with_zero_series(mut outcomes: JobOutcomes) -> JobOutcomes {
-    for kind in KINDS {
-        let (recipes, statuses): (&[&str], &[&str]) = if kind == "train" {
-            (
-                &grad_core::RECIPE_KINDS,
-                &[
-                    "completed",
-                    "failed",
-                    "cancelled",
-                    "stopped_budget",
-                    "stopped_balance",
-                ],
-            )
+    for (kind, statuses, codes) in REACHABLE {
+        let recipes: &[&str] = if kind == "train" {
+            &grad_core::RECIPE_KINDS
         } else {
-            (&["none"], &["completed", "failed", "cancelled"])
+            &["none"]
         };
         for recipe in recipes {
             for status in statuses {
@@ -496,10 +530,10 @@ fn with_zero_series(mut outcomes: JobOutcomes) -> JobOutcomes {
                     .entry((kind.into(), (*recipe).into(), (*status).into()))
                     .or_insert_with(|| Histogram::new(JOB_DURATION_BUCKETS));
             }
-            for code in JOB_ERROR_CODES {
+            for code in codes {
                 outcomes
                     .failures
-                    .entry((kind.into(), (*recipe).into(), code.into()))
+                    .entry((kind.into(), (*recipe).into(), (*code).into()))
                     .or_default();
             }
         }
@@ -527,7 +561,10 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
         body,
         "grad_job_failures_total",
         "counter",
-        "Jobs that ended failed, by kind, recipe and error code (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error).",
+        &format!(
+            "Jobs that ended failed, by kind, recipe and error code ({}).",
+            JOB_ERROR_CODES.join(", ")
+        ),
     );
     for ((kind, recipe, code), count) in &outcomes.failures {
         let _ = writeln!(
@@ -704,9 +741,18 @@ mod tests {
             durations: [(("train".into(), "sft".into(), "failed".into()), failed)].into(),
             failures: [(("train".into(), "sft".into(), "job_error".into()), 3)].into(),
         });
-        // Train: 9 recipes and 5 statuses. Five other kinds: 3 statuses.
-        assert_eq!(outcomes.durations.len(), 9 * 5 + 5 * 3);
-        assert_eq!(outcomes.failures.len(), (9 + 5) * JOB_ERROR_CODES.len());
+        // Train: 9 recipes, 5 statuses and 3 codes. Eval: 3 and 3.
+        // Import: 2 and 4. Sync and dataset: 2 and 2. Trainer: 2 and 1.
+        assert_eq!(outcomes.durations.len(), 9 * 5 + 3 + 2 * 4);
+        assert_eq!(outcomes.failures.len(), 9 * 3 + 3 + 4 + 2 + 2 + 1);
+        let mut kinds = REACHABLE.map(|(kind, _, _)| kind);
+        kinds.sort_unstable();
+        let mut all = grad_store::metrics::KINDS;
+        all.sort_unstable();
+        assert_eq!(kinds, all);
+        for (_, _, codes) in REACHABLE {
+            assert!(codes.iter().all(|c| JOB_ERROR_CODES.contains(c)));
+        }
         let mut body = String::new();
         job_metrics(&mut body, &outcomes);
         for line in [
@@ -715,6 +761,9 @@ mod tests {
             r#"grad_job_duration_seconds_bucket{kind="sync",recipe_kind="none",status="failed",le="+Inf"} 0"#,
             r#"grad_job_failures_total{kind="train",recipe_kind="sft",error_code="job_error"} 3"#,
             r#"grad_job_failures_total{kind="eval",recipe_kind="none",error_code="attempts_exhausted"} 0"#,
+            // The TypeScript server's help, word for word.
+            "# HELP grad_job_failures_total Jobs that ended failed, by kind, recipe and error code \
+             (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error).",
         ] {
             assert!(
                 body.lines().any(|l| l == line),
