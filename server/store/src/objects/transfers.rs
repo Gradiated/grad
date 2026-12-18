@@ -23,8 +23,7 @@ async fn execute(
 ) -> Result<Option<Row>, StoreError> {
     let tx = client.transaction().await?;
     let result = async {
-        tx.batch_execute("SET LOCAL statement_timeout = '1200ms'")
-            .await?;
+        tx.control("SET LOCAL statement_timeout = '1200ms'").await?;
         match op {
             Operation::Lookup => tx.query_opt(
                 "SELECT extract(epoch FROM expires_at)::bigint, payload_key
@@ -74,7 +73,7 @@ impl Store {
             let mut reusable = false;
             // Start the transport watchdog after scheduling. Leave room for
             // transaction setup and rollback around the 1.2s statement limit.
-            let result = tokio::time::timeout(
+            let result = crate::db::watchdog(
                 Duration::from_secs(3),
                 execute(&mut client, &key, op, &mut reusable),
             )

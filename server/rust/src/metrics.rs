@@ -320,7 +320,8 @@ fn label(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn format_metrics(sample: &Sample, requests: &Requests) -> String {
+/// What this process counts, served even when PostgreSQL is down.
+fn process_metrics(requests: &Requests) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -349,6 +350,11 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
             );
         }
     }
+    out
+}
+
+fn format_metrics(sample: &Sample, requests: &Requests) -> String {
+    let mut out = process_metrics(requests);
     let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
     let _ = writeln!(out, "# TYPE grad_queue_limit_rejections_total counter");
     for (name, k) in &sample.data.kinds {
@@ -566,11 +572,15 @@ fn price_metrics(body: &mut String, age: Option<Duration>) {
     }
 }
 
-async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCode> {
+async fn scrape(State(state): State<Arc<Metrics>>) -> Response {
     let (snapshot, valkey, backlog) =
         tokio::join!(state.sample(), state.store.valkey_healthy(), state.usage());
-    let snapshot = snapshot?;
-    let mut body = format_metrics(&snapshot, &state.requests);
+    // Without PostgreSQL the queue gauges are missing, but the failed queries
+    // this process counted still reach the database error alert.
+    let mut body = match &snapshot {
+        Ok(snapshot) => format_metrics(snapshot, &state.requests),
+        Err(_) => process_metrics(&state.requests),
+    };
     job_metrics(
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
@@ -633,14 +643,14 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
             u8::from(up)
         );
     }
-    Ok((
+    (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]

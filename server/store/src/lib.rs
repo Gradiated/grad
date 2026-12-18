@@ -37,7 +37,7 @@ mod page;
 mod runs;
 
 pub use datasets::DatasetRecords;
-use deadpool_postgres::{tokio_postgres, Client, Pool};
+use deadpool_postgres::{tokio_postgres, Client, Pool, PoolError, TimeoutType};
 pub use jobs::Claim;
 pub use page::RunQuery;
 use serde_json::Value;
@@ -171,15 +171,20 @@ impl Store {
         Ok(store)
     }
 
-    /// A session whose queries reach grad_db_query_* metrics. A failed
-    /// checkout counts as a failed query: in an outage no statement reaches
-    /// PostgreSQL to fail.
+    /// A session whose queries reach grad_db_query_* metrics. Failing to
+    /// connect counts as a failed query: in an outage no statement reaches
+    /// PostgreSQL to fail. Waiting too long for a busy pool doesn't.
     pub async fn db(&self) -> Result<db::Client, StoreError> {
         let start = std::time::Instant::now();
         match self.pool.get().await {
             Ok(client) => Ok(db::Client(client)),
-            Err(_) => {
-                metrics::record_query(start.elapsed(), true);
+            Err(error) => {
+                if matches!(
+                    error,
+                    PoolError::Backend(_) | PoolError::Timeout(TimeoutType::Create)
+                ) {
+                    metrics::record_query(start.elapsed(), true);
+                }
                 Err(StoreError::Unavailable)
             }
         }
@@ -222,7 +227,7 @@ impl Store {
                 // Install both limits in the BEGIN round trip. If the socket
                 // disappears before ROLLBACK, PostgreSQL releases idle locks.
                 client
-                    .batch_execute(
+                    .control(
                         "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '3s';
                      SET LOCAL statement_timeout = '2500ms'",
                     )
@@ -232,24 +237,24 @@ impl Store {
                     .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync));
                 let result = client.query_opt(&sql, &args).await;
                 // Preserve query errors even if cleanup also fails.
-                let cleanup = client.batch_execute("ROLLBACK").await;
+                let cleanup = client.control("ROLLBACK").await;
                 reusable = cleanup.is_ok();
                 let row = result?;
                 cleanup?;
                 Ok::<_, tokio_postgres::Error>(row)
             };
-            let result = tokio::time::timeout(deadline, lookup).await;
+            let result = db::watchdog(deadline, lookup).await;
             if !reusable {
                 client.discard();
             }
             match result {
-                Ok(Ok(row)) => Ok(row),
-                Ok(Err(err)) => {
+                Some(Ok(row)) => Ok(row),
+                Some(Err(err)) => {
                     let code = err.code().map_or("transport", |code| code.code());
                     eprintln!("Cloud auth lookup failed ({code})");
                     Err(StoreError::Unavailable)
                 }
-                Err(_) => {
+                None => {
                     eprintln!("Cloud auth lookup deadline exceeded");
                     Err(StoreError::Unavailable)
                 }

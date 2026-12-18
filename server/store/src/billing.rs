@@ -26,8 +26,7 @@ impl Store {
     pub async fn usage_backlog(&self) -> Result<UsageBacklog, StoreError> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        tx.batch_execute("SET LOCAL statement_timeout = '400ms'")
-            .await?;
+        tx.control("SET LOCAL statement_timeout = '400ms'").await?;
         let row = tx
             .query_one(
                 "WITH pending AS (

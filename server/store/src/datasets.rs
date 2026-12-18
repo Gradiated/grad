@@ -228,13 +228,12 @@ impl Store {
                 )
                 .await?;
                 tx.execute("INSERT INTO grad_dataset_versions(dataset_id,version,created_at) VALUES($1,$2,now())",&[&id,&version]).await?;
-                tx.batch_execute("SAVEPOINT enqueue_append").await?;
+                tx.control("SAVEPOINT enqueue_append").await?;
                 if let Err(e) = self.request_fold(tx, id, false).await {
-                    tx.batch_execute("ROLLBACK TO SAVEPOINT enqueue_append")
-                        .await?;
+                    tx.control("ROLLBACK TO SAVEPOINT enqueue_append").await?;
                     eprintln!("Could not queue fold for {id} ({e}). Maintenance retries it.");
                 }
-                tx.batch_execute("RELEASE SAVEPOINT enqueue_append").await?;
+                tx.control("RELEASE SAVEPOINT enqueue_append").await?;
             }
             self.objects()?.put(&key, bytes).await?;
         } else if let Some(hit) = previous.iter().find(|r| {
