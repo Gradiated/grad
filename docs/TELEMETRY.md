@@ -66,12 +66,22 @@ Each CLI invocation sends a single `cli_command` event to `https://api.gradiated
 - **Core properties**: canonical command name, command group, CLI version, OS, CPU architecture, install method (`homebrew`, `cargo`, `binary`, `unknown`), coarse target mode (`cloud`, `self_hosted`, `local`, `none`), CI/TTY/first-run booleans, output format (`human` or `json`), duration, exit code, outcome (`ok`, `error`, `interrupted`), and coarse error category.
 - **Optional command-specific properties**: strict allowlisted enums and booleans only (`auth_method` on `login`, `recipe`/`wait`/`has_max_cost`/`has_trainfile` on `train` and `runs`, `format` on `import`/`datasets`/`artifacts`, `provider` on `integrations`/`sources`/`datasets import hf`/`artifacts import`, `local_detach`/`local_build`/`local_dev_models`/`local_gpu` on `local up`, and `eval_mode` on `eval`/`evals`).
 
+### Explicit CLI feedback (`cli_feedback`)
+
+When a human or coding agent runs `grad feedback` (or `grad tools call grad_feedback`), the CLI sends a single explicit `cli_feedback` event to the same `/api/v1/cli/telemetry` endpoint with the submitted `category`, `message`, optional `title`, `expected`, `repro`, `rating`, `actor` (`human` / `agent` / `unknown`), `agent_name`, allowlisted `related_command`, `issue_requested` / `issue_created`, and the same anonymous CLI environment fields (no IP address, no person profile, no login required; known API keys and tokens are redacted client-side).
+
+Disabling telemetry (`grad telemetry disable`, `DO_NOT_TRACK=1`, or `GRAD_TELEMETRY_DISABLED=1`) disables `grad feedback` and all interactive feedback prompts. You can also silence interactive prompts alone with `GRAD_NO_FEEDBACK_PROMPT=1`.
+
 ## What is never collected
+
+Automatic `cli_command` telemetry never collects:
 
 - IP addresses (never sent by the CLI, and discarded at ingestion without creating person profiles)
 - User accounts, emails, organization/workspace IDs, API keys, or OAuth tokens
 - File paths, dataset names, model names, custom server URLs, prompts, or raw CLI arguments
 - Error messages or stack traces
+
+Explicit `grad feedback` submissions are opt-in per invocation and send only the feedback fields you submit (with known API keys and tokens redacted client-side) plus the anonymous CLI environment fields above — never IP addresses, accounts, or auth tokens.
 
 ## Performance & offline behavior
 

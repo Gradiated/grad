@@ -44,31 +44,56 @@ pub async fn tools(ctx: &Ctx, action: ToolsCmd) -> CliResult {
     match action {
         ToolsCmd::List => {
             let catalog = catalog();
-            out.table(
-                &["tool", "task", "cli"],
-                catalog
-                    .tools
-                    .iter()
-                    .map(|tool| {
-                        vec![
-                            tool.name.clone(),
-                            tool.title.clone(),
-                            tool.cli.clone().unwrap_or_default(),
-                        ]
+            let feedback_tool = crate::commands::feedback::tool_definition();
+            let mut rows: Vec<Vec<String>> = catalog
+                .tools
+                .iter()
+                .map(|tool| {
+                    vec![
+                        tool.name.clone(),
+                        tool.title.clone(),
+                        tool.cli.clone().unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            rows.push(vec![
+                feedback_tool["name"].as_str().unwrap_or_default().into(),
+                feedback_tool["title"].as_str().unwrap_or_default().into(),
+                feedback_tool["cli"].as_str().unwrap_or_default().into(),
+            ]);
+            out.table(&["tool", "task", "cli"], rows);
+            let mut tools_json: Vec<Value> = catalog
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "name": tool.name,
+                        "title": tool.title,
+                        "cli": tool.cli,
+                        "annotations": tool.annotations,
                     })
-                    .collect(),
-            );
+                })
+                .collect();
+            tools_json.push(json!({
+                "name": feedback_tool["name"],
+                "title": feedback_tool["title"],
+                "cli": feedback_tool["cli"],
+                "annotations": feedback_tool["annotations"],
+            }));
             out.done(&json!({
                 "version": catalog.version,
-                "tools": catalog.tools.iter().map(|tool| json!({
-                    "name": tool.name,
-                    "title": tool.title,
-                    "cli": tool.cli,
-                    "annotations": tool.annotations,
-                })).collect::<Vec<_>>(),
+                "tools": tools_json,
             }))
         }
         ToolsCmd::Describe { name } => {
+            if name == "grad_feedback" {
+                let def = crate::commands::feedback::tool_definition();
+                if out.json {
+                    return out.done(&def);
+                }
+                out.line(serde_json::to_string_pretty(&def).expect("serializable tool"));
+                return Ok(());
+            }
             let tool = tool(&name)?;
             if out.json {
                 return out.done(tool);
@@ -81,6 +106,15 @@ pub async fn tools(ctx: &Ctx, action: ToolsCmd) -> CliResult {
             input,
             format,
         } => {
+            if name == "grad_feedback" {
+                if !matches!(format, ToolFormat::Json) {
+                    return Err(CliError::usage(
+                        "grad_feedback tool only supports --format json",
+                    ));
+                }
+                let input = read_input(input.as_deref())?;
+                return crate::commands::feedback::call_as_tool(ctx, &input).await;
+            }
             let tool = tool(&name)?;
             let input = read_input(input.as_deref())?;
             tool.validate(&input)?;

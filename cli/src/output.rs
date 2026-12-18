@@ -226,6 +226,19 @@ impl From<SdkError> for CliError {
                 "Gradiated Cloud authentication is temporarily unavailable. Retry shortly or run `grad doctor`."
                     .to_string(),
             ),
+            SdkError::Server(b)
+                if crate::telemetry::is_gradiated_cloud_url(&b.url)
+                    && !matches!(
+                        b.code.as_str(),
+                        "database_unavailable" | "storage_unavailable" | "service_unavailable"
+                    )
+                    && crate::telemetry::feedback_disabled_reason().is_none() =>
+            {
+                Some(
+                    "Unexpected server error. We aim to fix reported issues promptly — run `grad feedback --category bug --message \"...\" --issue` (omit `--issue` if sensitive)."
+                        .to_string(),
+                )
+            }
             SdkError::NotFound(b) if b.code == "deploy_unavailable" => Some(
                 "Download the artifact with `grad artifacts download <REF> --output ./model` and serve it yourself."
                     .to_string(),
@@ -1024,5 +1037,70 @@ mod tests {
         assert!(!rendered_ansi.contains('\x1b'), "{rendered_ansi:?}");
         assert!(!rendered_ansi.contains('\r'), "{rendered_ansi:?}");
         assert!(rendered_ansi.contains("fake spoof"), "{rendered_ansi:?}");
+    }
+
+    #[test]
+    fn server_error_feedback_hint_scoped_to_gradiated_cloud_and_unexpected_codes() {
+        let mk_url = |url: &str, status: u16, code: &str| {
+            Box::new(grad_sdk::ApiErrorBody {
+                status,
+                code: code.into(),
+                title: "err".into(),
+                detail: "detail".into(),
+                request_id: None,
+                errors: None,
+                method: "POST".into(),
+                url: url.into(),
+                retry_after: None,
+                problem: None,
+            })
+        };
+
+        // Self-hosted and local servers never suggest reporting to Gradiated.
+        let local = CliError::from(SdkError::Server(mk_url(
+            "http://127.0.0.1:18787/v1/runs",
+            500,
+            "internal_error",
+        )));
+        assert!(local.hint.is_none());
+
+        let self_hosted = CliError::from(SdkError::Server(mk_url(
+            "https://grad.example.com/v1/runs",
+            500,
+            "internal_error",
+        )));
+        assert!(self_hosted.hint.is_none());
+
+        // Transient infrastructure codes on Cloud do not attach the feedback hint.
+        for code in [
+            "database_unavailable",
+            "storage_unavailable",
+            "service_unavailable",
+        ] {
+            let transient = CliError::from(SdkError::Server(mk_url(
+                "https://api.gradiated.com/v1/runs",
+                503,
+                code,
+            )));
+            assert!(
+                transient.hint.is_none(),
+                "expected no feedback hint for {code}"
+            );
+        }
+
+        // Unexpected 5xx on Gradiated Cloud attaches the feedback hint (unless telemetry is disabled).
+        let cloud_500 = CliError::from(SdkError::Server(mk_url(
+            "https://api.gradiated.com/v1/runs",
+            500,
+            "internal_error",
+        )));
+        if crate::telemetry::feedback_disabled_reason().is_none() {
+            assert!(cloud_500
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("grad feedback")));
+        } else {
+            assert!(cloud_500.hint.is_none());
+        }
     }
 }
