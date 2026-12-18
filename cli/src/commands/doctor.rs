@@ -497,7 +497,7 @@ pub async fn doctor(ctx: &Ctx) -> CliResult {
         );
         if crate::telemetry::feedback_disabled_reason().is_none() {
             err.hint = Some(
-                "Still stuck? Share feedback or file a GitHub issue with `grad feedback --category bug --command doctor --issue`."
+                "Still stuck? We aim to fix reported issues promptly — run `grad feedback --category bug --command doctor --issue` (omit `--issue` if sensitive)."
                     .into(),
             );
         }

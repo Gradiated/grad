@@ -21,6 +21,7 @@ pub const FEEDBACK_REPO: &str = "Gradiated/grad";
 pub const NEW_ISSUE_BASE_URL: &str = "https://github.com/Gradiated/grad/issues/new";
 pub const MAX_MESSAGE_CHARS: usize = 4000;
 pub const MAX_TITLE_CHARS: usize = 200;
+pub const MAX_DETAIL_CHARS: usize = 2000;
 const MAX_STDIN_BYTES: u64 = 64 * 1024;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const ISSUE_URL_BODY_LIMIT: usize = 3500;
@@ -175,6 +176,10 @@ struct FeedbackProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    expected: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repro: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     rating: Option<u8>,
     actor: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -226,6 +231,8 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     let raw_message = args.message.as_deref().or(args.message_pos.as_deref());
 
     let mut category = args.category;
+    let mut expected = args.expected;
+    let mut repro = args.repro;
     let mut rating = args.rating;
     let mut want_issue = args.issue;
 
@@ -238,17 +245,37 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
                     "a feedback message is required in non-interactive mode",
                 )
                 .hint(
-                    "Pass `--message \"...\"` (or `--message -` to read from stdin). Example: `grad feedback --category friction --command train --message \"...\" --json`.",
+                    "Pass `--category <bug|friction|feature|docs|praise|other>` and `--message \"...\"` (or `--message -` for stdin). Add `--issue` to file a GitHub issue unless the feedback is sensitive.",
                 ));
             }
-            let Some(prompted) = prompt_interactive(category, rating, want_issue)? else {
+            let Some(prompted) = prompt_interactive(
+                category,
+                expected.as_deref(),
+                repro.as_deref(),
+                rating,
+                want_issue,
+            )?
+            else {
                 ctx.out.line("Feedback cancelled.");
                 return Ok(());
             };
             category = Some(prompted.category);
+            expected = prompted.expected;
+            repro = prompted.repro;
             rating = prompted.rating;
             want_issue = prompted.want_issue;
             prompted.message
+        }
+    };
+
+    let category = match category {
+        Some(c) => c,
+        None => {
+            return Err(
+                CliError::usage("`--category` is required in non-interactive mode").hint(
+                    "Pass `--category <bug|friction|feature|docs|praise|other>` (for example, `grad feedback --category bug --command train --message \"...\" --issue`).",
+                ),
+            );
         }
     };
 
@@ -278,6 +305,32 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         }
     }
 
+    let expected = expected
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref e) = expected {
+        if e.chars().count() > MAX_DETAIL_CHARS {
+            return Err(CliError::usage(format!(
+                "`--expected` exceeds {MAX_DETAIL_CHARS} characters"
+            )));
+        }
+    }
+
+    let repro = repro
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref r) = repro {
+        if r.chars().count() > MAX_DETAIL_CHARS {
+            return Err(CliError::usage(format!(
+                "`--repro` exceeds {MAX_DETAIL_CHARS} characters"
+            )));
+        }
+    }
+
     let raw_command = args
         .command
         .as_deref()
@@ -293,6 +346,20 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         }
         None => (None, false),
     };
+    let (expected, expected_redacted) = match expected {
+        Some(e) => {
+            let (clean, r) = redact_secrets(&e);
+            (Some(clean), r)
+        }
+        None => (None, false),
+    };
+    let (repro, repro_redacted) = match repro {
+        Some(rp) => {
+            let (clean, r) = redact_secrets(&rp);
+            (Some(clean), r)
+        }
+        None => (None, false),
+    };
     let (raw_command, cmd_redacted) = match raw_command {
         Some(c) => {
             let (clean, r) = redact_secrets(&c);
@@ -300,9 +367,8 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         }
         None => (None, false),
     };
-    let secrets_redacted = msg_redacted || title_redacted || cmd_redacted;
-
-    let category = category.unwrap_or(FeedbackCategory::Other);
+    let secrets_redacted =
+        msg_redacted || title_redacted || expected_redacted || repro_redacted || cmd_redacted;
     let detected_agent = detect_agent_name();
     let explicit_agent = match args.agent.as_deref() {
         Some(raw) => match sanitize_agent_name(raw) {
@@ -348,6 +414,8 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
     let issue_body = format_issue_body(
         category,
         &message,
+        expected.as_deref(),
+        repro.as_deref(),
         actor,
         effective_agent.as_deref(),
         raw_command.as_deref(),
@@ -446,6 +514,8 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
             category: category.as_str(),
             message: message.clone(),
             title: title.clone(),
+            expected: expected.clone(),
+            repro: repro.clone(),
             rating,
             actor,
             agent_name: effective_agent.clone(),
@@ -503,6 +573,8 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
         "event_id": event_id_out,
         "category": category.as_str(),
         "title": title,
+        "expected": expected,
+        "repro": repro,
         "rating": rating,
         "actor": actor,
         "agent_name": effective_agent,
@@ -525,8 +597,9 @@ pub async fn feedback(ctx: &Ctx, args: FeedbackArgs) -> CliResult {
                 .line(serde_json::to_string_pretty(payload).unwrap_or_default());
         }
     } else if telemetry_sent {
-        ctx.out
-            .line("Thanks! Your anonymous feedback was sent to Gradiated.");
+        ctx.out.line(
+            "Thanks! Your feedback was sent to Gradiated — we aim to fix reported issues promptly.",
+        );
     } else if let Some(ref err) = telemetry_error {
         ctx.out.warn(format!(
             "Could not send anonymous `cli_feedback` event ({err})."
@@ -584,40 +657,49 @@ pub fn tool_definition() -> Value {
     json!({
         "name": "grad_feedback",
         "title": "Share CLI feedback or file a GitHub issue",
-        "description": "Send anonymous product feedback (friction, bugs, feature requests, docs gaps, or praise) from a coding agent or human to Gradiated, and optionally file a public GitHub issue on Gradiated/grad via `gh`. Requires no login and is disabled when CLI telemetry is off. Never include secrets, API keys, file paths, or private data.",
+        "description": "Report bugs, friction, feature requests, docs gaps, or praise from a coding agent or human to Gradiated. We read every submission and aim to fix reported issues promptly. Set `issue: true` to also file a public GitHub issue on Gradiated/grad via `gh` — this is recommended unless the feedback contains sensitive or private details. Include `command`, `title`, `expected`, and `repro` whenever relevant so we can reproduce and fix issues quickly. Known API keys are redacted automatically; requires no login and is disabled when CLI telemetry is off.",
         "operationId": "cliFeedback",
         "cli": "grad feedback",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["message"],
+            "required": ["category", "message"],
             "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["friction", "bug", "feature", "docs", "praise", "other"],
+                    "description": "Required feedback category."
+                },
                 "message": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_MESSAGE_CHARS,
-                    "description": "Feedback description: what happened, what you expected, and what would have helped. Never include secrets, API keys, or private data."
-                },
-                "category": {
-                    "type": "string",
-                    "enum": ["friction", "bug", "feature", "docs", "praise", "other"],
-                    "default": "other",
-                    "description": "Feedback category."
+                    "description": "Required: what you were trying to do and what happened (include exact error codes or behavior, without secrets or private data)."
                 },
                 "title": {
                     "type": "string",
                     "maxLength": MAX_TITLE_CHARS,
-                    "description": "Optional short summary (also used as the GitHub issue title)."
+                    "description": "Short one-line summary (also used as the GitHub issue title)."
+                },
+                "expected": {
+                    "type": "string",
+                    "maxLength": MAX_DETAIL_CHARS,
+                    "description": "What you expected to happen instead (strongly recommended for bugs and friction)."
+                },
+                "repro": {
+                    "type": "string",
+                    "maxLength": MAX_DETAIL_CHARS,
+                    "description": "Minimal command or steps to reproduce (strongly recommended for bugs)."
+                },
+                "command": {
+                    "type": "string",
+                    "description": "Related grad command, e.g. 'train' or 'datasets import hf'."
                 },
                 "rating": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 5,
                     "description": "Optional experience rating from 1 (poor) to 5 (great)."
-                },
-                "command": {
-                    "type": "string",
-                    "description": "Optional related grad command, e.g. 'train' or 'datasets import hf'."
                 },
                 "actor": {
                     "type": "string",
@@ -631,7 +713,7 @@ pub fn tool_definition() -> Value {
                 "issue": {
                     "type": "boolean",
                     "default": false,
-                    "description": "When true, also file a public GitHub issue on Gradiated/grad via `gh` (or return a pre-filled issue URL if `gh` is unavailable)."
+                    "description": "Set true to file a public GitHub issue on Gradiated/grad via `gh` (recommended unless feedback contains sensitive or private details)."
                 },
                 "dry_run": {
                     "type": "boolean",
@@ -651,7 +733,8 @@ pub fn tool_definition() -> Value {
 
 fn parse_tool_input(input: &Map<String, Value>) -> CliResult<FeedbackArgs> {
     const ALLOWED_KEYS: &[&str] = &[
-        "message", "category", "title", "rating", "command", "actor", "agent", "issue", "dry_run",
+        "message", "category", "title", "expected", "repro", "rating", "command", "actor", "agent",
+        "issue", "dry_run",
     ];
     for key in input.keys() {
         if !ALLOWED_KEYS.contains(&key.as_str()) {
@@ -668,7 +751,11 @@ fn parse_tool_input(input: &Map<String, Value>) -> CliResult<FeedbackArgs> {
         .ok_or_else(|| CliError::usage("missing required string argument: message"))?;
 
     let category = match input.get("category") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => {
+            return Err(CliError::usage(
+                "missing required string argument: category (one of: friction, bug, feature, docs, praise, other)",
+            ));
+        }
         Some(Value::String(s)) => Some(parse_category(s).ok_or_else(|| {
             CliError::usage(format!(
                 "invalid category '{s}'; expected one of: friction, bug, feature, docs, praise, other"
@@ -681,6 +768,18 @@ fn parse_tool_input(input: &Map<String, Value>) -> CliResult<FeedbackArgs> {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err(CliError::usage("title must be a string")),
+    };
+
+    let expected = match input.get("expected") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(CliError::usage("expected must be a string")),
+    };
+
+    let repro = match input.get("repro") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err(CliError::usage("repro must be a string")),
     };
 
     let rating = match input.get("rating") {
@@ -734,6 +833,8 @@ fn parse_tool_input(input: &Map<String, Value>) -> CliResult<FeedbackArgs> {
         message: Some(message),
         category,
         title,
+        expected,
+        repro,
         rating,
         command,
         actor,
@@ -814,9 +915,9 @@ pub fn maybe_solicit_feedback(
     }
 
     let line = if is_unexpected_err {
-        "Hit a snag or bug? Share feedback with `grad feedback --category bug` (add `--issue` for GitHub)."
+        "Hit a snag or bug? We aim to fix reported issues promptly — run `grad feedback --category bug --issue` (omit `--issue` if sensitive)."
     } else {
-        "How did that go? Share quick feedback with `grad feedback` (or `grad feedback --issue`)."
+        "How did that go? We aim to fix issues promptly — run `grad feedback` (add `--issue` unless sensitive)."
     };
     if writeln!(io::stderr(), "{line}").is_ok() {
         write_prompt_timestamp(&path, now);
@@ -871,18 +972,27 @@ fn telemetry_disabled_error(reason: telemetry::DisableReason) -> CliError {
 struct InteractiveAnswers {
     category: FeedbackCategory,
     message: String,
+    expected: Option<String>,
+    repro: Option<String>,
     rating: Option<u8>,
     want_issue: bool,
 }
 
 fn prompt_interactive(
     initial_category: Option<FeedbackCategory>,
+    initial_expected: Option<&str>,
+    initial_repro: Option<&str>,
     initial_rating: Option<u8>,
     initial_issue: bool,
 ) -> CliResult<Option<InteractiveAnswers>> {
     let mut stderr = io::stderr();
     let stdin = io::stdin();
     let mut reader = stdin.lock();
+
+    writeln!(
+        stderr,
+        "We read every report and aim to fix reported issues promptly."
+    )?;
 
     let category = if let Some(c) = initial_category {
         c
@@ -906,13 +1016,42 @@ fn prompt_interactive(
         }
     };
 
-    write!(stderr, "Feedback (empty to cancel): ")?;
+    write!(stderr, "What happened / feedback (empty to cancel): ")?;
     stderr.flush()?;
     let mut message = String::new();
     reader.read_line(&mut message)?;
     if message.trim().is_empty() {
         return Ok(None);
     }
+
+    let expected = if let Some(e) = initial_expected {
+        Some(e.to_string())
+    } else if matches!(category, FeedbackCategory::Bug | FeedbackCategory::Friction) {
+        write!(stderr, "What did you expect? (optional, Enter to skip): ")?;
+        stderr.flush()?;
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let trimmed = line.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    };
+
+    let repro = if let Some(r) = initial_repro {
+        Some(r.to_string())
+    } else if matches!(category, FeedbackCategory::Bug) {
+        write!(
+            stderr,
+            "Steps or command to reproduce? (optional, Enter to skip): "
+        )?;
+        stderr.flush()?;
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let trimmed = line.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    } else {
+        None
+    };
 
     let rating = if initial_rating.is_some() {
         initial_rating
@@ -942,12 +1081,13 @@ fn prompt_interactive(
     ) {
         write!(
             stderr,
-            "Also file a public GitHub issue on {FEEDBACK_REPO}? [y/N]: "
+            "File as a public GitHub issue on {FEEDBACK_REPO}? (recommended unless sensitive) [Y/n]: "
         )?;
         stderr.flush()?;
         let mut line = String::new();
         reader.read_line(&mut line)?;
-        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        let trimmed = line.trim().to_ascii_lowercase();
+        trimmed.is_empty() || matches!(trimmed.as_str(), "y" | "yes")
     } else {
         false
     };
@@ -955,6 +1095,8 @@ fn prompt_interactive(
     Ok(Some(InteractiveAnswers {
         category,
         message,
+        expected,
+        repro,
         rating,
         want_issue,
     }))
@@ -1090,6 +1232,8 @@ fn derive_issue_title(category: FeedbackCategory, title: Option<&str>, message: 
 fn format_issue_body(
     category: FeedbackCategory,
     message: &str,
+    expected: Option<&str>,
+    repro: Option<&str>,
     actor: &str,
     agent_name: Option<&str>,
     related_command: Option<&str>,
@@ -1102,7 +1246,14 @@ fn format_issue_body(
         Some(agent) => format!("`grad feedback` ({actor}: {agent})"),
         None => format!("`grad feedback` ({actor})"),
     };
-    let mut body = format!("## Feedback\n\n{message}\n\n## Context\n");
+    let mut body = format!("## What happened\n\n{message}\n");
+    if let Some(exp) = expected {
+        body.push_str(&format!("\n## Expected\n\n{exp}\n"));
+    }
+    if let Some(steps) = repro {
+        body.push_str(&format!("\n## Steps to reproduce\n\n{steps}\n"));
+    }
+    body.push_str("\n## Context\n");
     body.push_str(&format!("- **Category:** {}\n", category.as_str()));
     body.push_str(&format!("- **Submitted via:** {submitted_via}\n"));
     if let Some(cmd) = related_command {

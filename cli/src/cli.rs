@@ -194,9 +194,9 @@ pub fn render_root_help(cmd: &clap::Command, paint: crate::tui::inline::Paint) -
     let _ = write!(
         out,
         "{}{}{}",
-        paint.dim("Share feedback or report a bug (humans & agents): "),
-        paint.cyan("grad feedback"),
-        paint.dim(" (add --issue for GitHub).")
+        paint.dim("Hit a bug or friction? We aim to fix issues promptly — run "),
+        paint.cyan("grad feedback --issue"),
+        paint.dim(" (omit --issue if sensitive).")
     );
     out
 }
@@ -691,22 +691,28 @@ Set GRAD_TELEMETRY_DEBUG=1 to print each event payload to stderr.")]
 
     /// Share feedback or file a GitHub issue (humans & agents)
     #[command(after_help = "\
+We read every submission and aim to fix reported issues promptly.
+Pass `--issue` to file a public GitHub issue on Gradiated/grad — this is
+recommended unless your feedback contains sensitive or private details.
+
 Examples:
   grad feedback                                                    # interactive prompt
-  grad feedback \"grad train --lr auto was super smooth\"            # quick note
-  grad feedback --category friction --command train --message \"...\" --json
-  echo \"Detailed bug report\" | grad feedback --category bug --message -
-  grad feedback --category bug --title \"Crash on resume\" --message \"...\" --issue
+  grad feedback --category bug --command train --title \"Auto LR fallback unclear\" \\
+    --message \"Auto LR fell back without explaining why\" \\
+    --expected \"Show the chosen LR and fallback reason\" \\
+    --repro \"grad train --dataset demo --lr auto --dry-run\" \\
+    --issue
+  grad feedback --category friction --command deploy --message \"...\" --json
+  echo \"Detailed bug report\" | grad feedback --category bug --message - --issue
 
-Sends an anonymous `cli_feedback` event to Gradiated (no login, no IP, no
-person profile). Pass `--issue` to also file a GitHub issue on Gradiated/grad
-via `gh` (or print a pre-filled issue URL if `gh` is unavailable).
+In non-interactive mode, `--category` and a message are required. Include
+`--command`, `--expected`, and `--repro` when reporting bugs or friction so we
+can reproduce and fix them quickly.
 
-Disabled when CLI telemetry is off (`grad telemetry disable`, DO_NOT_TRACK=1,
-or GRAD_TELEMETRY_DISABLED=1).
-
-Coding agents: use non-interactive flags with `--json`, and never include
-secrets or private data.")]
+Sends a `cli_feedback` event to Gradiated (no login, no IP, no person profile)
+and redacts known API keys or tokens before sending. Disabled when CLI
+telemetry is off (`grad telemetry disable`, DO_NOT_TRACK=1, or
+GRAD_TELEMETRY_DISABLED=1).")]
     Feedback(FeedbackArgs),
 
     /// Internal detached worker that delivers one anonymous telemetry event
@@ -784,6 +790,14 @@ pub struct FeedbackArgs {
     #[arg(short = 't', long, value_name = "TEXT")]
     pub title: Option<String>,
 
+    /// What you expected to happen (helps us fix bugs and friction promptly)
+    #[arg(long, value_name = "TEXT")]
+    pub expected: Option<String>,
+
+    /// Minimal command or steps to reproduce (without secrets or private data)
+    #[arg(long, value_name = "TEXT")]
+    pub repro: Option<String>,
+
     /// Optional experience rating from 1 (poor) to 5 (great)
     #[arg(short = 'r', long, value_parser = clap::value_parser!(u8).range(1..=5))]
     pub rating: Option<u8>,
@@ -800,7 +814,7 @@ pub struct FeedbackArgs {
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
 
-    /// Also file a public GitHub issue on Gradiated/grad via `gh` (or return a pre-filled URL if `gh` is unavailable)
+    /// Also file a public GitHub issue on Gradiated/grad via `gh` (recommended unless feedback is sensitive)
     #[arg(long)]
     pub issue: bool,
 

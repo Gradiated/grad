@@ -128,6 +128,10 @@ fn sends_cli_feedback_event_without_mutating_fresh_telemetry_state() {
             "friction",
             "--title",
             "Clarify auto lr fallback",
+            "--expected",
+            "Print the fallback LR and why it was selected.",
+            "--repro",
+            "grad train --dataset demo --lr auto --dry-run",
             "--rating",
             "4",
             "--command",
@@ -172,6 +176,14 @@ fn sends_cli_feedback_event_without_mutating_fresh_telemetry_state() {
         "Would love clearer guidance when auto lr falls back."
     );
     assert_eq!(body["properties"]["title"], "Clarify auto lr fallback");
+    assert_eq!(
+        body["properties"]["expected"],
+        "Print the fallback LR and why it was selected."
+    );
+    assert_eq!(
+        body["properties"]["repro"],
+        "grad train --dataset demo --lr auto --dry-run"
+    );
     assert_eq!(body["properties"]["rating"], 4);
     assert_eq!(body["properties"]["actor"], "agent");
     assert_eq!(body["properties"]["agent_name"], "claude-code");
@@ -304,6 +316,10 @@ fn issue_flag_files_github_issue_directly() {
             "runs resume",
             "--message",
             "Resume hangs when checkpoint is missing.",
+            "--expected",
+            "Return a clear not-found error immediately.",
+            "--repro",
+            "grad runs resume run_missing",
             "--issue",
             "--json",
         ])
@@ -326,6 +342,10 @@ fn issue_flag_files_github_issue_directly() {
     assert!(logged.contains("--repo Gradiated/grad"));
     assert!(logged.contains("Resume hangs on missing checkpoint"));
     assert!(logged.contains("Resume hangs when checkpoint is missing."));
+    assert!(logged.contains("## Expected"));
+    assert!(logged.contains("Return a clear not-found error immediately."));
+    assert!(logged.contains("## Steps to reproduce"));
+    assert!(logged.contains("grad runs resume run_missing"));
 
     let reqs = server.requests();
     assert_eq!(reqs.len(), 1);
@@ -440,8 +460,31 @@ fn dry_run_stdin_secret_guard_and_agent_tools() {
     assert_eq!(desc_json["data"]["name"], "grad_feedback");
     assert_eq!(
         desc_json["data"]["inputSchema"]["required"],
-        json!(["message"])
+        json!(["category", "message"])
     );
+    assert!(desc_json["data"]["inputSchema"]["properties"]
+        .get("expected")
+        .is_some());
+    assert!(desc_json["data"]["inputSchema"]["properties"]
+        .get("repro")
+        .is_some());
+
+    // Missing required `category` in `grad_feedback` tool fails cleanly with exit 2.
+    let missing_cat_tool = sb
+        .grad(&url)
+        .args(["tools", "call", "grad_feedback", "--input", "-"])
+        .write_stdin(r#"{"message":"no category"}"#)
+        .output()
+        .unwrap();
+    assert_eq!(missing_cat_tool.status.code(), Some(2));
+
+    // Missing required `--category` in non-interactive CLI fails cleanly with exit 2.
+    let missing_cat_cli = sb
+        .grad(&url)
+        .args(["feedback", "--message", "no category", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_cat_cli.status.code(), Some(2));
 
     let call = sb
         .grad(&url)
@@ -489,7 +532,13 @@ fn coding_agents_are_auto_detected_and_never_blocked() {
         let out = sb
             .grad(&url)
             .env(env_key, env_val)
-            .args(["feedback", "Helpful CLI output", "--json"])
+            .args([
+                "feedback",
+                "--category",
+                "praise",
+                "Helpful CLI output",
+                "--json",
+            ])
             .output()
             .unwrap();
         assert!(
@@ -515,7 +564,16 @@ fn help_and_agent_docs_promote_feedback() {
     assert!(help.status.success());
     let help_str = String::from_utf8(help.stdout).unwrap();
     assert!(help_str.contains("feedback"));
-    assert!(help_str.contains("Share feedback or report a bug"));
+    assert!(help_str.contains("aim to fix issues promptly"));
+    assert!(help_str.contains("omit --issue if sensitive"));
+
+    let fb_help = sb.grad(url).args(["feedback", "--help"]).output().unwrap();
+    assert!(fb_help.status.success());
+    let fb_help_str = String::from_utf8(fb_help.stdout).unwrap();
+    assert!(fb_help_str.contains("aim to fix reported issues promptly"));
+    assert!(fb_help_str.contains("sensitive"));
+    assert!(fb_help_str.contains("--expected"));
+    assert!(fb_help_str.contains("--repro"));
 
     let agents = sb
         .grad(url)
@@ -526,7 +584,9 @@ fn help_and_agent_docs_promote_feedback() {
     let agents_json: Value = serde_json::from_slice(&agents.stdout).unwrap();
     let md = agents_json["data"]["markdown"].as_str().unwrap();
     assert!(md.contains("## Give feedback"));
-    assert!(md.contains("grad feedback"));
+    assert!(md.contains("aim to fix reported issues promptly"));
+    assert!(md.contains("Prefer `--issue` unless sensitive"));
     assert!(md.contains("grad_feedback"));
-    assert!(md.contains("--issue"));
+    assert!(md.contains("--expected"));
+    assert!(md.contains("--repro"));
 }
