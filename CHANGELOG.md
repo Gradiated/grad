@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-18
+
 - After `grad login` to Gradiated Cloud, `grad keys create`, `list`, `get` and `revoke` work with no browser, so agents and CI can get an API key from the terminal. A key made this way is a console key with your role, and shows in the console. `grad keys create --expires-in 30d` sets an expiry on Cloud. A retried create never makes a second key, and an agent's MCP token cannot manage keys. SDKs: `keys.create` takes no scopes for such a key and an optional expiry (`expires_at` in Python, `expiresAt` in TypeScript, `Keys.CreateUnscoped` and `Keys.CreateExpiring` in Go).
 - **Behavior change:** `grad keys create` no longer takes `--scopes`. Keys from the CLI have full workspace access (an `admin` key on a self-hosted server) until scoped keys come back. `POST /v1/keys` still accepts `scopes` on a self-hosted server and makes an `admin` key without them.
 - Add `grad feedback` (and the `grad_feedback` agent tool) for humans and coding agents to submit anonymous `cli_feedback` events and file `Gradiated/grad` GitHub issues (`--issue`), disabled when CLI telemetry is off.
