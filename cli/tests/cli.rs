@@ -554,7 +554,7 @@ fn help_is_concise_and_every_command_has_help() {
     for cmd in [
         vec!["login"],
         vec!["train"],
-        vec!["import"],
+        vec!["datasets", "import", "file"],
         vec!["eval"],
         vec!["local", "up"],
         vec!["artifacts", "download"],
@@ -633,14 +633,7 @@ fn completion_scripts_for_every_shell() {
 #[test]
 fn every_show_one_command_answers_to_get() {
     let sb = Sandbox::new("get-alias");
-    for group in [
-        "runs",
-        "artifacts",
-        "eval",
-        "imports",
-        "sources",
-        "datasets",
-    ] {
+    for group in ["runs", "artifacts", "eval", "sources", "datasets"] {
         let r = run(sb.grad(None), &[group, "get", "--help"]);
         expect(&r, 0);
     }
@@ -1920,7 +1913,13 @@ fn runs_commands() {
     assert!(r.stdout.contains("ckpt_1"));
     let r = run(
         sb.grad(u),
-        &["runs", "promote", "ckpt_1", "--name", "support-router"],
+        &[
+            "checkpoints",
+            "promote",
+            "ckpt_1",
+            "--name",
+            "support-router",
+        ],
     );
     expect(&r, 0);
     assert!(r.stdout.contains("support-router@2026-11-26-1"));
@@ -2062,7 +2061,14 @@ fn reimporting_the_same_file_says_nothing_new_was_added() {
     std::fs::write(sb.path("t.jsonl"), "{}\n").unwrap();
     let r = run(
         sb.grad(Some(&srv.url)),
-        &["import", "./t.jsonl", "--dataset", "support-prod"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./t.jsonl",
+            "--dataset",
+            "support-prod",
+        ],
     );
     expect(&r, 0);
     assert!(
@@ -2229,7 +2235,9 @@ fn import_uploads_streams_and_waits() {
     let r = run(
         sb.grad(Some(&srv.url)),
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--dataset",
             "support-prod",
@@ -2254,7 +2262,9 @@ fn import_uploads_streams_and_waits() {
     let r = run(
         sb.grad(Some(&srv.url)),
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--format",
             "otel",
@@ -2274,15 +2284,16 @@ fn import_uploads_streams_and_waits() {
     assert!(imp["source"].get("format").is_none());
     let r = run(
         sb.grad(Some(&srv.url)),
-        &["import", "./missing.jsonl", "--dataset", "x"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./missing.jsonl",
+            "--dataset",
+            "x",
+        ],
     );
     expect(&r, 2);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "list"]);
-    expect(&r, 0);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "status", "imp_1"]);
-    expect(&r, 0);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "wait", "imp_1"]);
-    expect(&r, 0);
     let r = run(sb.grad(Some(&srv.url)), &["datasets", "imports", "list"]);
     expect(&r, 0);
     let r = run(
@@ -2359,6 +2370,7 @@ fn datasets_commands() {
     let r = run(
         sb.grad(u),
         &[
+            "datasets",
             "render",
             "support-sft",
             "--model",
@@ -2369,7 +2381,10 @@ fn datasets_commands() {
     );
     expect(&r, 0);
     assert!(r.stdout.contains("TRAIN │ hello"), "{}", r.stdout);
-    let r = run(sb.grad(u), &["render", "support-sft", "--thinking", "off"]);
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "support-sft", "--thinking", "off"],
+    );
     expect(&r, 0);
     assert_eq!(
         srv.last("POST", "/v1/datasets/support-sft/render")
@@ -2377,7 +2392,10 @@ fn datasets_commands() {
             .json()["thinking"],
         "off"
     );
-    let r = run(sb.grad(u), &["render", "support-sft", "--limit", "99"]);
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "support-sft", "--limit", "99"],
+    );
     expect(&r, 2);
     let r = run(
         sb.grad(u),
@@ -3291,7 +3309,10 @@ fn source_repair_replay_and_feedback_counts() {
         json!({"full": false, "replay": true})
     );
 
-    let r = run(sb.grad(url), &["imports", "get", "imp_feedback"]);
+    let r = run(
+        sb.grad(url),
+        &["datasets", "imports", "get", "imp_feedback"],
+    );
     expect(&r, 0);
     assert!(r.stdout.contains("0 new, 1 updated (version 3)"));
     assert!(r.stdout.contains("0 traces, 1 scores"));
@@ -3432,7 +3453,7 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
     expect(&r, 0);
     let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
     assert!(warning.contains("repeat the same command"), "{warning}");
-    let r = run(sb.grad(url), &["imports", "get", "imp_d"]);
+    let r = run(sb.grad(url), &["datasets", "imports", "get", "imp_d"]);
     expect(&r, 0);
     assert!(
         r.stdout.contains("3 records wait for their trace content"),
@@ -5305,12 +5326,15 @@ fn parity_requests_match_the_shared_fixture() {
             | "/v1/runs/counts"
                 if case["method"] == "GET" =>
             {
-                let (group, verb) = match path {
-                    "/v1/evals" => ("eval", "list"),
-                    "/v1/runs/counts" => ("runs", "counts"),
-                    p => (&p[4..], "list"),
-                };
-                let mut a: Vec<String> = vec![group.into(), verb.into()];
+                let mut a: Vec<String> = match path {
+                    "/v1/evals" => vec!["eval", "list"],
+                    "/v1/imports" => vec!["datasets", "imports", "list"],
+                    "/v1/runs/counts" => vec!["runs", "counts"],
+                    p => vec![&p[4..], "list"],
+                }
+                .into_iter()
+                .map(String::from)
+                .collect();
                 for (key, flag) in [
                     ("status", "--status"),
                     ("q", "--search"),
@@ -6881,8 +6905,11 @@ fn standardized_verbs_commands_and_aliases() {
         "good-view"
     );
 
-    // 5. imports get, artifacts get / get-import / wait-import, sources create / get / delete, trainers get, usage summary, config get
-    expect(&run(sb.grad(u), &["imports", "get", "imp_1"]), 0);
+    // 5. datasets imports get, artifacts get / get-import / wait-import, sources create / get / delete, trainers get, usage summary, config get
+    expect(
+        &run(sb.grad(u), &["datasets", "imports", "get", "imp_1"]),
+        0,
+    );
     expect(&run(sb.grad(u), &["artifacts", "get", "art_1"]), 0);
     expect(
         &run(
@@ -7432,13 +7459,20 @@ fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
     expect(&r, 5);
     assert!(r.stderr.contains("run_1"), "{}", r.stderr);
 
-    // 3. Presigned S3 403 XML during `grad import` does NOT show the bogus API-key scope hint
+    // 3. Presigned S3 403 XML during `grad datasets import file` does NOT show the bogus API-key scope hint
     //    and does NOT exit with EXIT_AUTH (3).
     let file = sb.path("sample.jsonl");
     std::fs::write(&file, "{\"messages\":[]}\n").unwrap();
     let r = run(
         sb.grad(u),
-        &["import", file.to_str().unwrap(), "--dataset", "s3-test"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            file.to_str().unwrap(),
+            "--dataset",
+            "s3-test",
+        ],
     );
     expect(&r, 1);
     assert!(
@@ -7589,8 +7623,11 @@ fn cli_polish_render_usage_help_models_integrations_and_hf_config_hint() {
         help.stdout
     );
 
-    // 2. `grad render --preserve-thinking` sends preserve_thinking=true and prefixes TRAIN on EVERY line.
-    let r = run(sb.grad(u), &["render", "demo", "--preserve-thinking"]);
+    // 2. `grad datasets render --preserve-thinking` sends preserve_thinking=true and prefixes TRAIN on EVERY line.
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "demo", "--preserve-thinking"],
+    );
     expect(&r, 0);
     assert!(r.stdout.contains("TRAIN │ line one"), "{}", r.stdout);
     assert!(r.stdout.contains("TRAIN │ line two"), "{}", r.stdout);

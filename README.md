@@ -320,7 +320,7 @@ From a second terminal in the directory containing `demo.jsonl`, run
 
 ```bash
 export GRADIATED_PROFILE=local
-grad import ./demo.jsonl --dataset mini
+grad datasets import file ./demo.jsonl --dataset mini
 grad train --dataset mini --recipe sft --model test/tiny-qwen3 --name demo --wait
 grad ui
 grad artifacts export demo@latest --format peft_dir --output ./adapter

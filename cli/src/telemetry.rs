@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use crate::cli::{
     ArtifactsCmd, CheckpointsCmd, Command, ConfigCmd, DatasetImportCmd, DatasetsCmd, DocsCmd,
-    EnvsCmd, EvalsCmd, Global, ImportsCmd, IntegrationsCmd, KeysCmd, LegacyEvalCmd, LocalCmd,
-    ModelsCmd, RunSnapshotsCmd, RunsCmd, SourcesCmd, TelemetryCmd, ToolsCmd,
+    EnvsCmd, EvalsCmd, Global, IntegrationsCmd, KeysCmd, LegacyEvalCmd, LocalCmd, ModelsCmd,
+    RunSnapshotsCmd, RunsCmd, SourcesCmd, TelemetryCmd, ToolsCmd,
 };
 use crate::commands::Ctx;
 use crate::output::{
@@ -1262,28 +1262,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "envs",
             ..Default::default()
         },
-        Command::Import(a) => CommandMeta {
-            command: "import",
-            command_group: "data",
-            format: normalize_format(a.connector.as_deref().or(a.format.as_deref()))
-                .or(Some("auto")),
-            wait: Some(!a.wait.no_wait),
-            ..Default::default()
-        },
-        Command::Imports { action } => CommandMeta {
-            command: match action {
-                ImportsCmd::List { .. } => "imports list",
-                ImportsCmd::Get { .. } => "imports get",
-                ImportsCmd::Wait { .. } => "imports wait",
-            },
-            command_group: "data",
-            ..Default::default()
-        },
-        Command::Render(_) => CommandMeta {
-            command: "render",
-            command_group: "data",
-            ..Default::default()
-        },
         Command::Serve { .. } => CommandMeta {
             command: "serve",
             command_group: "train",
@@ -1383,11 +1361,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command: "runs resume",
                 command_group: "train",
                 wait: Some(*wait),
-                ..Default::default()
-            },
-            RunsCmd::Promote { .. } => CommandMeta {
-                command: "runs promote",
-                command_group: "train",
                 ..Default::default()
             },
             RunsCmd::Wait { .. } => CommandMeta {

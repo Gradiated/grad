@@ -62,9 +62,6 @@ const HIDDEN_ROOT_COMMANDS: &[&str] = &[
     "envs",
     "proxy",
     "tools",
-    "import",
-    "imports",
-    "render",
     "__telemetry-send",
 ];
 
@@ -374,32 +371,6 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         #[command(subcommand)]
         action: EnvsCmd,
     },
-
-    /// Upload traces into a dataset
-    #[command(
-        hide = true,
-        after_help = "\
-Examples:
-  grad import ./support_traces.jsonl --dataset support-prod
-  grad import ./traces.parquet --format otel --dataset support-prod --json
-
---format takes a file format (auto, jsonl, json, parquet) or a parser
-(grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
-braintrust, langsmith). The file is streamed, never loaded into memory.
-Imports run on a trainer worker; the command waits for it unless --no-wait."
-    )]
-    Import(ImportArgs),
-
-    /// List, inspect, and wait on dataset import jobs
-    #[command(hide = true)]
-    Imports {
-        #[command(subcommand)]
-        action: ImportsCmd,
-    },
-
-    /// Preview chat-template rendering and loss masks
-    #[command(hide = true)]
-    Render(RenderArgs),
 
     /// Plan or start a training run
     #[command(after_help = "\
@@ -1193,8 +1164,14 @@ A Parquet export of several files is written as a directory of part-NNNNN.parque
 pub enum DatasetImportCmd {
     /// Upload and import a local trace file (JSONL, JSON or Parquet)
     #[command(after_help = "\
-Example:
-  grad datasets import file ./support_traces.jsonl --dataset support-prod")]
+Examples:
+  grad datasets import file ./support_traces.jsonl --dataset support-prod
+  grad datasets import file ./traces.parquet --format otel --dataset support-prod --json
+
+--format takes a file format (auto, jsonl, json, parquet) or a parser
+(grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
+braintrust, langsmith). The CLI streams the file and waits for the import
+worker to finish unless you pass --no-wait.")]
     File(ImportArgs),
     /// Import a Hugging Face dataset (pulled by the trainer worker)
     #[command(after_help = "\
@@ -1735,19 +1712,6 @@ interactive trainers emit updated snapshots. The watch ends with a result or err
     Snapshots {
         #[command(subcommand)]
         action: RunSnapshotsCmd,
-    },
-    /// Promote a checkpoint into a new immutable artifact (canonical: `grad checkpoints promote`)
-    #[command(
-        hide = true,
-        after_help = "Example (pick a checkpoint id from `grad runs checkpoints RUN`):
-  grad checkpoints promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
-    )]
-    Promote {
-        /// Checkpoint id
-        checkpoint: String,
-        /// Artifact name (default: the run name)
-        #[arg(long)]
-        name: Option<String>,
     },
 }
 
@@ -3033,6 +2997,19 @@ pub struct EnvImportHarborArgs {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn removed_commands_are_unknown_even_with_help() {
+        for command in ["import", "imports", "render", "runs promote"] {
+            let args = format!("grad {command} --help");
+            let err = Cli::try_parse_from(args.split_whitespace()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{command}"
+            );
+        }
+    }
 
     fn walk(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
         for arg in cmd.get_arguments() {

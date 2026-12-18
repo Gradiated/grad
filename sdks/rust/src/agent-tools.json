@@ -947,7 +947,7 @@
       "title": "List dataset import jobs (newest first)",
       "description": "List dataset import jobs (newest first)",
       "operationId": "listImports",
-      "cli": "grad imports list",
+      "cli": "grad datasets imports list",
       "method": "get",
       "path": "/v1/imports",
       "inputSchema": {
@@ -1015,7 +1015,7 @@
       "title": "Get a dataset import job",
       "description": "Get a dataset import job",
       "operationId": "getImport",
-      "cli": "grad imports get",
+      "cli": "grad datasets imports get",
       "method": "get",
       "path": "/v1/imports/{id}",
       "inputSchema": {

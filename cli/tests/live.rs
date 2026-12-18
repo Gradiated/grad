@@ -284,12 +284,14 @@ fn live_self_hosted_quickstart() {
     );
     assert_eq!(o.code, 3, "{}", o.stderr);
 
-    // grad import (upload + import job run by the worker).
+    // grad datasets import file (upload + import job run by the worker).
     write_sft(&home.dir.join("support_traces.jsonl"), 40);
     let o = grad(
         &home,
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--dataset",
             "support-prod",
@@ -696,7 +698,14 @@ fn live_tui_follows_detaches_and_cancels_a_run() {
     write_sft(&home.dir.join("traces.jsonl"), 200);
     ok(&grad(
         &home,
-        &["import", "./traces.jsonl", "--dataset", "support-prod"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./traces.jsonl",
+            "--dataset",
+            "support-prod",
+        ],
         &env,
     ));
     let train = |name: &'static str, epochs: &'static str| {
@@ -868,7 +877,9 @@ fn live_router_quickstart_with_torch_worker() {
     ok(&grad(
         &home,
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--dataset",
             "support-prod",
@@ -966,7 +977,14 @@ fn live_router_quickstart_with_torch_worker() {
     .unwrap();
     ok(&grad(
         &home,
-        &["import", "./prefs.jsonl", "--dataset", "upload-prefs"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./prefs.jsonl",
+            "--dataset",
+            "upload-prefs",
+        ],
         &[],
     ));
     let o = grad(
@@ -1002,7 +1020,14 @@ fn live_router_quickstart_with_torch_worker() {
     std::fs::write(home.dir.join("prompts.jsonl"), prompts).unwrap();
     ok(&grad(
         &home,
-        &["import", "./prompts.jsonl", "--dataset", "support-prompts"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./prompts.jsonl",
+            "--dataset",
+            "support-prompts",
+        ],
         &[],
     ));
     std::fs::write(
@@ -1028,7 +1053,14 @@ fn live_router_quickstart_with_torch_worker() {
     std::fs::write(home.dir.join("pairs.jsonl"), pairs).unwrap();
     ok(&grad(
         &home,
-        &["import", "./pairs.jsonl", "--dataset", "sql-preferences"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./pairs.jsonl",
+            "--dataset",
+            "sql-preferences",
+        ],
         &[],
     ));
     let o = grad(
