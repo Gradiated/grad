@@ -350,6 +350,30 @@ export const pushRecords = async (
   }
 
   const iterator = source[Symbol.asyncIterator]();
+  return pushFromIterator(core, name, iterator, request, metadata, batchSize, maxBatchBytes).catch((error: unknown) => {
+    // Cleanup can depend on the caller handling the rejection (e.g. a tee'd stream).
+    void closeIterator(iterator);
+    throw error;
+  });
+};
+
+const closeIterator = async (iterator: AsyncIterator<DatasetRecord>): Promise<void> => {
+  try {
+    await iterator.return?.();
+  } catch {
+    // Preserve the original push error if cleanup fails.
+  }
+};
+
+const pushFromIterator = async (
+  core: Core,
+  name: string,
+  iterator: AsyncIterator<DatasetRecord>,
+  request: RequestOptions,
+  metadata: PushOptions["metadata"],
+  batchSize: number,
+  maxBatchBytes: number,
+): Promise<DatasetData> => {
   const firstBatch: DatasetRecord[] = [];
   let bytes = 0;
   let overflow: DatasetRecord | undefined;
@@ -432,10 +456,15 @@ export const pushRecords = async (
     request,
   );
   let batch: DatasetRecord[] = [overflow];
+  let batchNumber = 1;
   bytes = jsonSize(overflow);
   const flush = async () => {
     if (batch.length === 0) return;
-    result = await core.api.pushDatasetRecords(name, { records: batch }, request);
+    const batchRequest = request.idempotencyKey === undefined
+      ? request
+      : { ...request, idempotencyKey: `${request.idempotencyKey}:batch:${batchNumber}` };
+    result = await core.api.pushDatasetRecords(name, { records: batch }, batchRequest);
+    batchNumber++;
     batch = [];
     bytes = 0;
   };

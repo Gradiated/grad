@@ -1,0 +1,14 @@
+# Layer over server/docker-compose.yml on a Linux host with AMD CDI.
+services:
+  grad-trainer-gpu:
+    build:
+      target: rocm
+    deploy: !reset null
+    devices:
+      - "amd.com/gpu=${GRAD_AMD_DEVICE_INDEX:-0}"
+    group_add:
+      - "${GRAD_KFD_GID:?Set GRAD_KFD_GID from /dev/kfd}"
+      - "${GRAD_RENDER_GID:?Set GRAD_RENDER_GID from the selected render node}"
+    environment:
+      GRAD_TRAINER_DEVICE: rocm
+      GRAD_DEV_MODELS: "1"

@@ -1,5 +1,5 @@
 // Live: the docs' TypeScript snippets, nearly verbatim, against a real grad-server
-// (tests/harness/stack.ts, self-hosted, reference trainer worker).
+// (grad-test-stack, self-hosted, reference trainer worker).
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";

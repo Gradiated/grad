@@ -2,6 +2,7 @@ package grad
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -12,6 +13,7 @@ type waitConfig struct {
 	onStatus    func(status string)
 	onMetric    func(MetricPoint)
 	onEvent     func(RunEvent)
+	confirmDone func() bool
 	rubric      Rubric
 }
 
@@ -61,6 +63,8 @@ func newWaitConfig(opts []WaitOption) *waitConfig {
 	return w
 }
 
+var errPollTimeout = errors.New("grad: wait timeout elapsed")
+
 // poll calls step until it reports done, backing off between calls and tolerating
 // transient errors (connection failures, timeouts, 408/429/5xx). step returns the
 // current status for callbacks and timeout messages.
@@ -68,11 +72,44 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 	var deadline time.Time
 	if w.timeout > 0 {
 		deadline = c.now().Add(w.timeout)
+		if !c.customClock {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadlineCause(ctx, deadline, errPollTimeout)
+			defer cancel()
+		}
 	}
 	interval := w.minInterval
 	last := ""
+	timeout := func() error {
+		return &WaitTimeoutError{
+			GradError:  newError("wait_timeout", "timed out after %s waiting for %s (last status %q)", w.timeout, what, last),
+			LastStatus: last,
+		}
+	}
+	expired := func() bool {
+		if ctx.Err() != nil {
+			return context.Cause(ctx) == errPollTimeout
+		}
+		return !deadline.IsZero() && !c.now().Before(deadline)
+	}
 	for {
+		if expired() {
+			return timeout()
+		}
 		status, done, err := step(ctx)
+		if expired() {
+			// A definitive failure (e.g. an invalid local score) is still
+			// actionable even when the step ran past the deadline.
+			// A scorer may forward the deadline to a worker as cancellation.
+			canceled := context.Cause(ctx) == errPollTimeout && errors.Is(err, context.Canceled)
+			if err != nil && !isTransient(err) && !canceled && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errPollTimeout) {
+				return err
+			}
+			if status != "" {
+				last = status
+			}
+			return timeout()
+		}
 		if err != nil {
 			if !isTransient(err) || ctx.Err() != nil {
 				return err
@@ -82,7 +119,7 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 				w.onStatus(status)
 			}
 			last = status
-			if done {
+			if done && (w.confirmDone == nil || w.confirmDone()) {
 				return nil
 			}
 		}
@@ -93,13 +130,16 @@ func (c *Client) poll(ctx context.Context, w *waitConfig, what string, step func
 		if !deadline.IsZero() {
 			remaining := deadline.Sub(c.now())
 			if remaining <= 0 {
-				return &WaitTimeoutError{GradError: newError("wait_timeout", "timed out after %s waiting for %s (last status %q)", w.timeout, what, last), LastStatus: last}
+				return timeout()
 			}
 			if delay > remaining {
 				delay = remaining
 			}
 		}
 		if serr := c.sleep(ctx, delay); serr != nil {
+			if context.Cause(ctx) == errPollTimeout {
+				return timeout()
+			}
 			return &GradError{Code: "aborted", Message: "grad: stopped waiting for " + what + ": " + serr.Error(), Cause: serr}
 		}
 		interval = time.Duration(float64(interval) * 1.5)

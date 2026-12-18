@@ -20,7 +20,7 @@ import time
 import unittest
 from typing import Any
 
-from fixtures.live_server import API_DIR, LiveServer, http_json
+from fixtures.live_server import REPO, STACK, LiveServer, http_json
 
 TERMINAL = {"completed", "failed", "cancelled"}
 
@@ -42,11 +42,11 @@ class EvalChaosLiveTest(unittest.TestCase):
         log = (self.server.dir / f"eval-worker-{tag}.log").open("wb")
         self.addCleanup(log.close)
         proc = subprocess.Popen(
-            [os.environ.get("NODE", "node"), "--import", "tsx", "src/main.ts", "worker", "--kinds", "eval"],
-            cwd=API_DIR,
+            [os.environ.get("GRAD_TEST_NATIVE_SERVER", str(STACK.with_name("grad-server"))), "worker", "--kinds", "eval"],
+            cwd=REPO,
             env={
                 **os.environ,
-                "GRAD_SERVER_URL": self.server.info["worker_url"],
+                **self.server.worker_env,
                 "GRAD_WORKER_ID": f"chaos-eval-{tag}",
                 "GRAD_LEASE_SECONDS": "30",
                 "GRAD_POLL_INTERVAL_S": "0.2",

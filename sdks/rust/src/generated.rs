@@ -1062,6 +1062,8 @@ pub struct EvalEnvConfig {
     pub name: String,
     /// Maximum agent turns per rollout.
     pub max_turns: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
@@ -1486,7 +1488,7 @@ pub struct EvalRun {
     pub scored_dataset_version: Option<i64>,
     /// Why the eval failed; null otherwise.
     pub error: Option<String>,
-    /// While running: the eval's model calls are waiting for capacity (a serving pool at zero that has not woken yet), for a rate limit (a full eval lane), or for an inference endpoint that is down. The worker keeps its lease and retries; this is not counted as a failed attempt. null otherwise.
+    /// Reason model calls are delayed, or null. A queued eval waiting for an endpoint's Retry-After interval reports rate_limited until it becomes eligible for another attempt.
     pub waiting_reason: Option<EvalRunWaitingReason>,
     /// When the last client output was received in `env` mode; null otherwise.
     pub last_output_at: Option<String>,
@@ -2181,7 +2183,7 @@ pub struct PlanRunResponse {
     pub resolved_config: ResolvedRunConfig,
     /// The dataset version the run would pin.
     pub dataset_version: i64,
-    /// Records the recipe can train on (the rest are skipped; a warning says why).
+    /// Records eligible for the recipe. For SFT, this counts records with a trained target before truncation. Warnings identify uncertain estimates. The trainer checks the actual tokenized context.
     pub usable_records: i64,
     /// Records in the dataset version.
     pub total_records: i64,
@@ -2275,6 +2277,15 @@ pub struct PostEvalScoresResponse {
     pub pending_local_scores: i64,
 }
 
+string_enum! {
+    /// Reasoning effort level for chat templates that support it (e.g. `qwen3.8@1`: `low`, `medium`, `xhigh`; template default when omitted).
+    ReasoningEffort {
+        Low => "low",
+        Medium => "medium",
+        Xhigh => "xhigh",
+    }
+}
+
 /// Generated from the OpenAPI schema `RecipeEval`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -2329,6 +2340,7 @@ pub struct RecipeSpec {
     pub lr: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lr_scale: Option<f64>,
+    /// Examples per optimizer step. When omitted, SFT uses the largest multiple of 8 up to 128 that gives at least 100 steps over usable training examples across the requested epochs, or 8 if none does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2346,6 +2358,8 @@ pub struct RecipeSpec {
     /// Whether earlier assistant turns keep their reasoning in the prompt (default false; LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// Default per_example (LLM recipes only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reduction: Option<RecipeSpecReduction>,
@@ -2462,7 +2476,7 @@ pub struct RecipeSpec {
 
 impl RecipeSpec {
     /// Every property name in the schema.
-    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
+    pub const FIELDS: &'static [&'static str] = &["kind", "model", "adapter", "lr", "lr_scale", "batch_size", "epochs", "schedule", "warmup", "train_on", "thinking", "preserve_thinking", "reasoning_effort", "reduction", "select", "checkpoint_ttl_days", "beta", "candidates", "models", "max_quality_drop", "score_range", "context_text", "num_tokens", "temp", "teacher", "rollout", "optimizer", "eval_every", "loss", "pool", "matryoshka_dims", "query_prefix", "doc_prefix", "questions", "max_seq_len", "rubric", "pricing", "fallback", "max_new_tokens", "slot_token", "validator", "validator_pattern", "system_prompt", "group_size", "max_tokens", "temperature", "advantage", "kl_coef", "clip_low", "clip_high", "skip_zero_var", "max_steps", "evals", "loggers"];
 }
 
 string_enum! {
@@ -2568,6 +2582,8 @@ pub struct RenderDatasetRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
 }
 
@@ -2658,7 +2674,7 @@ pub struct RenderedDatum {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRunConfig {
-    /// The version of the rules that resolved the `auto` defaults (`auto@2`); a config keeps resolving the same way.
+    /// Version of the automatic defaults. New SFT plans use `auto@3`, including when the batch size is explicit. Other recipes use `auto@2`. Resumed runs keep their original rule.
     pub rule_version: String,
     pub dataset: String,
     /// The pinned dataset version.
@@ -2672,7 +2688,7 @@ pub struct ResolvedRunConfig {
     pub adapter: ResolvedRunConfigAdapter,
     /// The resolved learning rate.
     pub lr: f64,
-    /// Where `lr` came from: the calibrated rule (`auto@2: calibrated for ... at batch 128, sqrt batch scaling`) or the value you passed.
+    /// Where `lr` came from: the versioned calibration rule with square-root batch scaling or the value you passed.
     pub lr_source: String,
     /// Training examples per optimizer step.
     pub batch_size: i64,
@@ -2688,6 +2704,8 @@ pub struct ResolvedRunConfig {
     pub thinking: ResolvedRunConfigThinking,
     /// Whether earlier assistant turns keep their reasoning in the prompt.
     pub preserve_thinking: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// How the loss averages: per example, then across the batch, or per token.
     pub reduction: ResolvedRunConfigReduction,
     /// Which checkpoint becomes the artifact: the best by the held-out metric, or the last.

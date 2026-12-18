@@ -398,7 +398,13 @@ class JobWatcher(threading.Thread):
             folds = {r[0]: r[1:] for r in self.stack.psql(
                 "SELECT f.job_id, f.kind, f.version, f.bucket_bits, f.rows, f.records, f.bytes, "
                 "(SELECT count(*) FROM grad_dataset_fold_files ff WHERE ff.fold_id = f.id), d.name "
-                "FROM grad_dataset_folds f JOIN grad_datasets d ON d.id = f.dataset_id WHERE f.job_id IS NOT NULL")}
+                "FROM grad_dataset_folds f JOIN grad_datasets d ON d.id = f.dataset_id WHERE f.job_id IS NOT NULL "
+                "UNION ALL SELECT j.id, s.kind, s.version, s.bucket_bits, s.rows, s.records, s.bytes, s.files, d.name "
+                "FROM grad_jobs j JOIN grad_datasets d ON d.id = j.payload->>'dataset_id' "
+                "CROSS JOIN LATERAL jsonb_to_record(j.payload->'fold_stats') "
+                "AS s(kind text, version integer, bucket_bits integer, rows bigint, records bigint, bytes bigint, files bigint) "
+                "WHERE j.kind='dataset' AND j.status='completed' AND j.payload->>'op'='fold' "
+                "AND j.payload ? 'fold_stats' AND NOT (j.payload ? 'result')")}
         except Exception:  # noqa: BLE001
             folds = {}
         out = []

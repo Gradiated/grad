@@ -107,7 +107,10 @@ func TestRunsPlanCreateWait(t *testing.T) {
 	gb := 36.0
 	labeled.EstimatedDurationS, labeled.MinGPUMemoryGb = 843, &gb
 	text = labeled.String()
-	for _, want := range []string{"Params      context_text=<4 chars>, max_quality_drop=0.02, models=[\"a\",\"b\"]", "Labeling    1,200 model · 3 judge calls, ~$0.0040", "Teacher     big: ~25.0M tokens, ~$1,234.50", "Duration    ~14 min on one GPU · needs 36 GB of GPU memory"} {
+	if strings.Contains(text, "Device      ") {
+		t.Fatalf("managed plan unexpectedly shows a device:\n%s", text)
+	}
+	for _, want := range []string{"Params      context_text=<4 chars>, max_quality_drop=0.02, models=[\"a\",\"b\"]", "Labeling    1,200 model · 3 judge calls, ~$0.0040", "Teacher     big: ~25.0M tokens, ~$1,234.50", "Duration    ~14 min"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("plan readout lacks %q:\n%s", want, text)
 		}
@@ -472,5 +475,54 @@ func TestRunExamplesSendTheirFilters(t *testing.T) {
 	q := f.requests()[0].Query
 	if !strings.Contains(q, "pick=a") || !strings.Contains(q, "filter=disagree") {
 		t.Fatalf("query %q", q)
+	}
+}
+
+func TestRunWaitTimeoutCancelsAnInFlightPoll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	running := runFixture(t, "running")
+	id := running["id"].(string)
+	stalled := func(_ http.ResponseWriter, r *http.Request, _ []byte) {
+		<-r.Context().Done()
+	}
+	f := newFake(t, map[string]route{
+		"GET /v1/runs/" + id: sequence(jsonValue(200, running), jsonValue(200, running), stalled),
+	})
+	c, _ := f.client(grad.WithClock(nil), grad.WithSleep(nil))
+	_, err := c.Runs.Wait(ctx, id, grad.WithWaitTimeout(300*time.Millisecond), grad.WithPollInterval(time.Millisecond, time.Millisecond))
+	var timeout *grad.WaitTimeoutError
+	if !errors.As(err, &timeout) || timeout.LastStatus != "running" {
+		t.Fatalf("want WaitTimeoutError with last status running, got %v", err)
+	}
+	if n := f.count("GET", "/v1/runs/"+id); n != 3 {
+		t.Fatalf("expected initial lookup, observed status, and one interrupted poll, got %d requests", n)
+	}
+}
+
+func TestRunWaitContinuesAfterStatusCallbackResumesRun(t *testing.T) {
+	ctx := context.Background()
+	stopped := runFixture(t, "stopped_budget")
+	id := stopped["id"].(string)
+	done := runFixture(t, "completed")
+	done["artifact_id"] = nil
+	f := newFake(t, map[string]route{
+		"GET /v1/runs/" + id:              sequence(jsonValue(200, runFixture(t, "running")), jsonValue(200, stopped), jsonValue(200, done)),
+		"POST /v1/runs/" + id + "/resume": jsonValue(200, runFixture(t, "queued")),
+	})
+	c, _ := f.client()
+	r, err := c.Runs.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = r.Wait(ctx, grad.WithOnStatus(func(status string) {
+		if status == "stopped_budget" {
+			if err := r.Resume(ctx, grad.ResumeOptions{MaxCostUSD: 25}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}))
+	if err != nil || r.Status != grad.RunCompleted || f.count("POST", "/v1/runs/"+id+"/resume") != 1 {
+		t.Fatalf("wait after resume: %v, %v", r.Status, err)
 	}
 }

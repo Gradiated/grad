@@ -203,7 +203,11 @@ class MergeSync:
         self.cap = source.get("max_records")
         self.scope = source.get("source_id")
         # A changed policy rereads and remaps this source's stored records it meets again.
-        self.policy = content_hash({"filters": provider.spec.filters, "sample_rate": self.sample_rate})
+        policy = {"filters": provider.spec.filters, "sample_rate": self.sample_rate}
+        # Only zero thresholds need to invalidate probes written before zero was enforced.
+        if provider.spec.filters.get("min_score") == 0:
+            policy["zero_min_score"] = True
+        self.policy = content_hash(policy)
         self.stalled = False
         self.capped: list[str] = []
         # Records the capped retry admitted: a later page of this sync updates them, uncharged.

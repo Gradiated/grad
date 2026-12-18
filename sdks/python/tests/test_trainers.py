@@ -522,11 +522,21 @@ class Phase2(unittest.TestCase):
         self.assertEqual(second.prompt_tokens, [5, 6, 7, 8, 50, 51])
 
         snap.turn(TurnRequest(messages=[{"role": "user", "content": "q"}], max_tokens=8, thinking="off"))
-        snap.turn(TurnRequest(messages=msgs, tokens=[5, 6, 7, 8], max_tokens=8, thinking="on", preserve_thinking=True))
+        snap.turn(
+            TurnRequest(
+                messages=msgs,
+                tokens=[5, 6, 7, 8],
+                max_tokens=8,
+                thinking="on",
+                preserve_thinking=True,
+                reasoning_effort="low",
+            )
+        )
         bodies = list(server.lane_bodies.values())
         self.assertEqual(bodies[2]["prompts"][0]["thinking"], "off")
         self.assertEqual(bodies[3]["prompts"][0]["continue"]["thinking"], "on")
         self.assertIs(bodies[3]["prompts"][0]["continue"]["preserve_thinking"], True)
+        self.assertEqual(bodies[3]["prompts"][0]["continue"]["reasoning_effort"], "low")
 
     def test_a_trainer_policy_snapshots_samples_and_releases(self) -> None:
         trainer, server, sender = setup()
@@ -1327,15 +1337,17 @@ class ResultAndPollResilience(unittest.TestCase):
         self.assertEqual(sr.samples[0].message.content, "hello")
         self.assertEqual(grad.SampleResult().text, "")
 
-        # sample_stream forwards thinking= into chat prompts (parity with sample()).
+        # sample_stream forwards thinking= and reasoning_effort= into chat prompts (parity with sample()).
         with tr.sample_stream(
             [{"role": "user", "content": "hi"}],
             max_tokens=4,
             thinking="off",
+            reasoning_effort="low",
         ):
             pass
         sample_req = [s for s in sender.sent if s.method == "POST" and s.path.endswith("/sample")][-1].json
         self.assertEqual(sample_req["prompts"][0]["thinking"], "off")
+        self.assertEqual(sample_req["prompts"][0]["reasoning_effort"], "low")
         self.assertTrue(sample_req["stream"])
         self.assertEqual(logged[-1]["step"], 1)
         self.assertEqual(logged[-1]["metrics"], {"mean_reward": 0.85, "mean_turns": 1.5})

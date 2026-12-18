@@ -16,6 +16,7 @@ import tempfile
 import typing
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -259,10 +260,11 @@ class Datasets(_Resource):
         timeout: float | None = None,
         idempotency_key: str | None = None,
     ) -> Dataset:
-        all_chunks = [first_chunk, second_chunk, *rest_chunks]
+        chunk_sizes: list[int] = []
         with tempfile.TemporaryFile() as raw_fh:
             with gzip.GzipFile(fileobj=raw_fh, mode="wb") as gz_fh:
-                for chunk in all_chunks:
+                for chunk in chain((first_chunk, second_chunk), rest_chunks):
+                    chunk_sizes.append(len(chunk))
                     for rec in chunk:
                         gz_fh.write((json.dumps(rec, separators=(",", ":"), default=str) + "\n").encode("utf-8"))
             size_bytes = raw_fh.tell()
@@ -289,28 +291,31 @@ class Datasets(_Resource):
                 method=ticket.get("method") or "PUT",
                 timeout=max(self._client._transport.timeout, timeout or 0.0, 300.0),
             )
-        commit_body: dict[str, Any] = {"upload_id": ticket["upload_id"], "format": "jsonl.gz"}
-        if metadata is not None:
-            commit_body["metadata"] = dict(metadata)
-        try:
-            return Dataset.from_api(
-                self._wire.push_dataset_records(name, commit_body, idempotency_key=idempotency_key, timeout=timeout),
-                self._client,
-            )
-        except ValidationError as exc:
-            if exc.code != "unknown_field" or "upload_id" not in str(exc):
-                raise
-            # Older servers (< 0.2.0-alpha.12) do not accept staged upload_id commits;
-            # fall back to sequential chunked records push.
-            last_resp: Any = None
-            for idx, chunk in enumerate(all_chunks):
-                chunk_body: dict[str, Any] = {"records": chunk}
-                if metadata is not None and idx == len(all_chunks) - 1:
-                    chunk_body["metadata"] = dict(metadata)
-                chunk_idem = f"{idempotency_key}:chunk:{idx}" if idempotency_key else None
-                last_resp = self._wire.push_dataset_records(
-                    name, chunk_body, idempotency_key=chunk_idem, timeout=timeout
+            commit_body: dict[str, Any] = {"upload_id": ticket["upload_id"], "format": "jsonl.gz"}
+            if metadata is not None:
+                commit_body["metadata"] = dict(metadata)
+            try:
+                return Dataset.from_api(
+                    self._wire.push_dataset_records(name, commit_body, idempotency_key=idempotency_key, timeout=timeout),
+                    self._client,
                 )
+            except ValidationError as exc:
+                if exc.code != "unknown_field" or "upload_id" not in str(exc):
+                    raise
+
+            # Older servers need inline pushes. Replay the staged rows in their
+            # original chunks, reusing each chunk's idempotency key on retries.
+            raw_fh.seek(0)
+            last_resp: Any = None
+            with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
+                for idx, size in enumerate(chunk_sizes):
+                    chunk_body: dict[str, Any] = {"records": [json.loads(gz_fh.readline()) for _ in range(size)]}
+                    if metadata is not None and idx == len(chunk_sizes) - 1:
+                        chunk_body["metadata"] = dict(metadata)
+                    chunk_idem = f"{idempotency_key}:chunk:{idx}" if idempotency_key else None
+                    last_resp = self._wire.push_dataset_records(
+                        name, chunk_body, idempotency_key=chunk_idem, timeout=timeout
+                    )
             return Dataset.from_api(last_resp, self._client)
 
     def import_file(self, name: str, path: str | os.PathLike[str], *, connector: str = "auto", format: str = "auto") -> ImportJob:
@@ -674,9 +679,12 @@ class Datasets(_Resource):
         train_on: str | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
         limit: int | None = None,
     ) -> RenderPreview:
         """Preview chat-template rendering and which tokens are trained (``print()`` it)."""
+        from .recipes import _reasoning_effort
+
         body: dict[str, Any] = {}
         if model is not None:
             body["model"] = model_ref(model)
@@ -686,6 +694,8 @@ class Datasets(_Resource):
             body["thinking"] = _thinking(thinking)
         if preserve_thinking is not None:
             body["preserve_thinking"] = preserve_thinking
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = _reasoning_effort(reasoning_effort)
         if limit is not None:
             body["limit"] = limit
         return RenderPreview.from_api(self._wire.render_dataset(h.dataset_name(dataset), body), self._client)
@@ -1229,7 +1239,8 @@ class Runs(_Resource):
             data = page.get("data") or []
             for point in data:
                 yield MetricPoint.from_api(point, self._client)
-            nxt = trail.follow(page.get("next_cursor"), data)
+            # The server applies after_step after paging, so an empty page can have a successor.
+            nxt = trail.follow(page.get("next_cursor"), data, allow_empty=after_step is not None)
             if nxt is None:
                 return
             cursor = nxt
@@ -1670,6 +1681,7 @@ class Evals(_Resource):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> Eval:
         """Queue an eval; chain ``.wait()`` (which also runs local ``Scorer`` functions).
 
@@ -1699,12 +1711,13 @@ class Evals(_Resource):
                 self._client, env=env, models=models, dataset=dataset, tasks=tasks, name=name, baseline=baseline, baseline_eval=baseline_eval,
                 gate=gate, samples=samples, temperature=temperature, max_tokens=max_tokens, max_turns=max_turns, limit=limit,
                 dataset_version=dataset_version, max_concurrency=max_concurrency, timeout_s=timeout_s, seed=seed,
-                thinking=thinking, preserve_thinking=preserve_thinking, idempotency_key=idempotency_key,
+                thinking=thinking, preserve_thinking=preserve_thinking, reasoning_effort=reasoning_effort,
+                idempotency_key=idempotency_key,
             )
         if tasks is not None:
             raise ValueError("tasks= is for agent evals (env=); a single-turn eval runs on dataset=.")
-        if thinking is not None or preserve_thinking is not None:
-            raise ValueError("thinking= and preserve_thinking= are for agent evals (env=).")
+        if thinking is not None or preserve_thinking is not None or reasoning_effort is not None:
+            raise ValueError("thinking=, preserve_thinking= and reasoning_effort= are for agent evals (env=).")
         body, local = h.eval_body(**_eval_kwargs(locals()))
         if gate is not None:
             if baseline is None and baseline_eval is None:
@@ -1740,6 +1753,7 @@ class Evals(_Resource):
         seed: int | None = None,
         thinking: Any = None,
         preserve_thinking: bool | None = None,
+        reasoning_effort: Any = None,
     ) -> Eval:
         """Resume an agent eval by id; ``.wait()`` runs only the cells it has no output for."""
         from ._env_evals import resume_env_eval
@@ -1756,6 +1770,7 @@ class Evals(_Resource):
             seed=seed,
             thinking=thinking,
             preserve_thinking=preserve_thinking,
+            reasoning_effort=reasoning_effort,
         )
 
     def list(

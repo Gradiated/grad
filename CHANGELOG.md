@@ -7,7 +7,54 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Measure multilingual dataset batches in UTF-8 bytes.
+- TypeScript SDK: browser dataset pushes measure `maxBatchBytes` in UTF-8 bytes, so batches of non-ASCII text stay within it.
+- TypeScript SDK: a browser dataset push with an `idempotencyKey` no longer fails at its second batch.
+
+## [0.5.2] - 2026-12-17
+
+- **Behavior change:** `min_score: 0` now excludes missing and negative scores. Use `grad sources sync SOURCE_ID --full --wait` for traces the provider still returns. To refilter stored raw traces too, back up Grad edits first. Replay can overwrite edited scores and expected outputs. Check `grad sources get SOURCE_ID` for follow-up jobs and caps. Wait for syncs and the cooldown to finish before running `grad sources sync SOURCE_ID --replay --wait`.
+- **Behavior change:** when you don't set a batch size, SFT now picks a batch size of 8–128 to aim for at least 100 optimizer steps without adding epochs. Set `--batch-size` to override it.
+- Local training on Apple Metal uses gradient checkpointing and smaller micro-batches by default, and AMD ROCm GPUs use gradient checkpointing by default. `grad train --local` retries once from its newest checkpoint with half the `micro_batch_tokens` when it runs out of memory. Thanks to @benben ([#240](https://github.com/Gradiated/grad/pull/240)).
+- Python SDK: rejected token appends leave rollout token, weight and log-probability arrays aligned.
+- Go SDK: concurrent downloads to one JSONL or single-file Parquet path now stage each download independently.
+- ShareGPT imports keep message text when exports mix `from` and `role`, or `value` and `content`.
+- TypeScript SDK: paginators send their first request when you start iterating, not when you create them.
+- Go SDK: the run event cursor stays at the latest delivered event when a stream replays older events.
+- `grad deploy` now honors `--thinking on` and `--thinking off` in curl, Python and interactive chat. With `auto`, the serving template chooses the mode.
+- Python SDK: large dataset pushes stage one chunk at a time and replay staged chunks for older servers.
+- Python SDK: keep reading filtered run metrics across empty pages when `after_step` excludes all points on a page.
+- TypeScript SDK: a failed dataset push closes your record iterator.
+- Idle GPU workers compile Qwen3.5+ training kernels before they claim a job. A Qwen3.5+ job on a worker that finished it no longer waits about 2 min for them at its first step. While kernels compile, the run status says "Compiling GPU kernels" instead of "Preparing the first training step". Set `GRAD_KERNEL_PREWARM=0` to turn it off.
+- Go SDK: wait deadlines also apply while a polling request is in flight.
+- TypeScript SDK: accept byte-valid Unicode artifact paths and clean up failed archive staging.
+
+## [0.5.1] - 2026-12-17
+
+- `grad deploy` chat renews short-lived OAuth inference tokens automatically. Run `grad login` again to grant inference access if you signed in with an older CLI.
+
+- `grad train` and `grad runs plan` with a local file as `--dataset` offer to push it first in a terminal, and otherwise print the `grad datasets push` command to run, instead of a dataset name error. `grad train --local` with a dataset name says to leave out `--local`.
+- Helm users can set a deadline for the migration Job.
+
+- Helm migrations can use a separate PostgreSQL Secret from the API.
+
+- Warn when binary router evaluation folds are too small to resolve the requested quality tolerance.
+- GPU orchestrators can check replacement readiness and retire an idle training lease atomically. Retirement permanently closes that host and lease ID pair. Ordinary token revocation still permits rotation.
+
+- Sampling-only trainers can use vLLM without a second copy of the base model on NVIDIA GPUs. Thanks to @andyzzhao ([#184](https://github.com/Gradiated/grad/pull/184)).
+- Cloud replicas report `grad_price_list_confirmed 0` and a price age of `+Inf` until the first successful refresh. Billing backlog samples now flag missing data and counts above 10,000.
+- `grad local reset` keeps PostgreSQL binaries. Detached startup shows download progress.
+- On Apple silicon, `grad train --local --plan` previews Metal memory for local files without installing PyTorch.
+- Piped `grad docs list` output contains only the table.
+- Choose Qwen3.8 reasoning effort with `reasoning_effort` or the CLI flag `--reasoning-effort`. The default remains `xhigh`. Thanks to @andyzzhao ([#168](https://github.com/Gradiated/grad/pull/168)).
+
+## [0.5.0] - 2026-12-15
+
+- The Rust CLI and server ship with the dashboard and Valkey. Local training uses Python. No Docker or Node.js installation is needed.
+- Train directly from a file with `grad train --local`. Preview the plan, choose a device, resume from a checkpoint and export the result without a server or login.
+- Local workers can use Apple Metal, NVIDIA CUDA or AMD ROCm for training and interactive sessions.
+- `grad local` runs natively and installs PostgreSQL on first use. Use `grad local up -d` for background mode. Existing Compose volumes stay separate. See the [upgrade notes](docs/SELF_HOSTING.md#local-stack).
+- Configure shared Valkey for multi-replica stream replay and worker presence. PostgreSQL retains sessions and final results.
+- The internal TypeScript auth package has been retired. Services using it as a Git dependency should keep their previous pin until they migrate.
 
 ## [0.4.2] - 2026-12-14
 

@@ -1,4 +1,4 @@
-"""Deterministic train/eval split, identical to ``splitRecords`` in server/api/src/planner.ts."""
+"""Deterministic train/eval split, identical to the Rust planner in core/src/records.rs."""
 
 from __future__ import annotations
 

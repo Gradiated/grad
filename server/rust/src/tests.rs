@@ -1,0 +1,453 @@
+use std::fs;
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Method, Request, StatusCode},
+    response::Response,
+    Router,
+};
+use flate2::{write::GzEncoder, Compression};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+use super::*;
+
+struct Fixture {
+    app: Router,
+    tmp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with_origins("", "postgres://127.0.0.1:1/grad?sslmode=disable")
+    }
+
+    fn with_origins(origins: &str, url: &str) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let ui = tmp.path().join("ui");
+        fs::create_dir_all(ui.join("assets")).unwrap();
+        fs::write(ui.join("index.html"), "<main>Grad</main>").unwrap();
+        fs::write(ui.join("assets/entry.js"), "// demo").unwrap();
+        fs::write(ui.join("private"), "never served").unwrap();
+        let mut config = Config::new(url.into(), &hex::encode(Sha256::digest("fixture-key")))
+            .unwrap()
+            .with_storage_dir(tmp.path().to_owned());
+        let store = Store::connect_lazy(&config.database_url)
+            .unwrap()
+            .with_blob_dir(tmp.path());
+        config.ui_dir = Some(ui);
+        let (app, _) = router(store, config, origins, Default::default()).unwrap();
+        Self { app, tmp }
+    }
+
+    async fn send(&self, req: Request<Body>) -> Response {
+        self.app.clone().oneshot(req).await.unwrap()
+    }
+
+    async fn api(&self, path: &str, body: Value) -> Response {
+        let mut req = Request::builder()
+            .uri(path)
+            .header(header::AUTHORIZATION, "Bearer fixture-key");
+        if !body.is_null() {
+            req = req
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json");
+        }
+        self.send(
+            req.body(if body.is_null() {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            })
+            .unwrap(),
+        )
+        .await
+    }
+}
+
+async fn data(response: Response) -> Value {
+    serde_json::from_slice(&to_bytes(response.into_body(), 1024 * 1024).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn api_requires_an_unambiguous_bearer_and_propagates_request_ids() {
+    let fixture = Fixture::new();
+    for keys in [
+        vec![],
+        vec!["Basic no"],
+        vec!["Bearer first", "Bearer second"],
+    ] {
+        let mut req = Request::builder()
+            .uri("/v1/base-models")
+            .header("x-request-id", "test.req-1");
+        for key in keys {
+            req = req.header(header::AUTHORIZATION, key);
+        }
+        let response = fixture.send(req.body(Body::empty()).unwrap()).await;
+        assert_eq!(response.status(), 401);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/problem+json"
+        );
+        assert_eq!(response.headers()["x-request-id"], "test.req-1");
+        let body = data(response).await;
+        assert_eq!(body["request_id"], "test.req-1");
+        assert_eq!(body["code"], "unauthorized");
+    }
+    let models = data(fixture.api("/v1/base-models", Value::Null).await).await;
+    assert!(!models["data"].as_array().unwrap().is_empty());
+    assert!(!models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == "test/tiny-qwen3"));
+    let malformed = fixture.api("/v1/runs?limit=no", Value::Null).await;
+    assert_eq!(malformed.status(), 422);
+    assert_eq!(data(malformed).await["code"], "validation_error");
+    assert_eq!(
+        fixture
+            .api("/v1/runs?status=unknown", Value::Null)
+            .await
+            .status(),
+        422
+    );
+    assert_eq!(
+        fixture
+            .api("/v1/runs/missing/metrics?after_step=-2", Value::Null)
+            .await
+            .status(),
+        422
+    );
+    assert_eq!(fixture.api("/v1/unknown", Value::Null).await.status(), 501);
+    assert_eq!(
+        fixture
+            .api(
+                "/v1/datasets/abc/records",
+                json!({"records":[{"bad":"field"}]})
+            )
+            .await
+            .status(),
+        422
+    );
+    assert_eq!(
+        fixture
+            .api("/v1/datasets/abc/records", json!({"records":[]}))
+            .await
+            .status(),
+        422
+    );
+    assert_eq!(
+        fixture
+            .api("/v1/runs/plan", json!({"dataset":"../unsafe"}))
+            .await
+            .status(),
+        422
+    );
+    assert_eq!(fixture.api("/health/live", Value::Null).await.status(), 200);
+    assert_eq!(
+        fixture.api("/health/ready", Value::Null).await.status(),
+        503
+    );
+}
+
+#[tokio::test]
+async fn browser_fallback_preserves_asset_headers_and_never_masks_api_errors() {
+    let fixture = Fixture::new();
+    let nav = |url: &str| {
+        Request::builder()
+            .uri(url)
+            .header(header::ACCEPT, "text/html")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for path in [
+        "/",
+        "/runs",
+        "/runs?status=active",
+        "/settings",
+        "/datasets",
+        "/artifacts",
+    ] {
+        let response = fixture.send(nav(path)).await;
+        assert_eq!(response.status(), 200);
+        let body = to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body, "<main>Grad</main>");
+    }
+    for (url, accept, expected) in [
+        ("/", "*/*", 200),
+        ("/", "application/json", 404),
+        ("/runs", "*/*", 404),
+    ] {
+        let req = Request::builder()
+            .uri(url)
+            .header(header::ACCEPT, accept)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(fixture.send(req).await.status(), expected);
+    }
+    let res = fixture.send(nav("/runs/test")).await;
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "no-cache");
+    assert!(res.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    let entry = fixture.send(nav("/assets/entry.js")).await;
+    assert_eq!(
+        entry.headers()[header::CONTENT_TYPE],
+        "text/javascript; charset=utf-8"
+    );
+    assert!(entry.headers()[header::CACHE_CONTROL]
+        .to_str()
+        .unwrap()
+        .contains("immutable"));
+    let cached = Request::builder()
+        .uri("/assets/entry.js")
+        .header(header::IF_NONE_MATCH, entry.headers()[header::ETAG].clone())
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(fixture.send(cached).await.status(), 304);
+    for path in [
+        "/health/missing",
+        "/assets/missing.js",
+        "/internal/admin",
+        "/metrics",
+    ] {
+        assert_eq!(fixture.send(nav(path)).await.status(), 404);
+    }
+    assert_eq!(fixture.send(nav("/v1/no")).await.status(), 401);
+    assert_eq!(fixture.send(nav("/downloads/missing")).await.status(), 403);
+    assert_eq!(fixture.api("/private", Value::Null).await.status(), 404);
+}
+
+#[tokio::test]
+async fn upload_ticket_is_bound_to_the_authenticated_workspace_size_and_digest() {
+    let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+        return;
+    };
+    let admin = Store::connect(&url).await.unwrap();
+    let schema = format!("grad_uploads_{}", uuid::Uuid::new_v4().simple());
+    let client = admin.client().await.unwrap();
+    client
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    let outcome = tokio::spawn(exercise_upload(url, schema.clone())).await;
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    outcome.unwrap();
+}
+
+async fn exercise_upload(url: String, schema: String) {
+    let store = Store::connect(&url).await.unwrap();
+    let current: String = store
+        .client()
+        .await
+        .unwrap()
+        .query_one("SELECT current_schema()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(current, schema);
+    store.migrate().await.unwrap();
+    let fixture = Fixture::with_origins("https://console.example", &url);
+    // Issue a read grant with a separate pool, then redeem through the router.
+    let store = store.with_blob_dir(fixture.tmp.path());
+    store
+        .objects()
+        .unwrap()
+        .put("parts/test", b"data".to_vec())
+        .await
+        .unwrap();
+    let client = store.client().await.unwrap();
+    client
+        .execute(
+            "INSERT INTO grad_local_transfer_signers VALUES ($1,now()-interval '1 day')",
+            &[&&[0u8; 32][..]],
+        )
+        .await
+        .unwrap();
+    let token = uploads::test_read_link(&store, "parts/test").await;
+    let response = fixture
+        .send(
+            Request::get(format!("/objects/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 32).await.unwrap().as_ref(),
+        b"data"
+    );
+    client
+        .execute("DELETE FROM grad_local_transfer_signers", &[])
+        .await
+        .unwrap();
+    let revoked = fixture
+        .send(
+            Request::get(format!("/objects/{token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(revoked.status(), StatusCode::FORBIDDEN);
+    let contents = "{}\n";
+    let sha = hex::encode(Sha256::digest(contents));
+    let req = json!({"filename":"demo.jsonl","purpose":"dataset_import","size_bytes":contents.len(),"sha256":sha});
+    let ticket = data(fixture.api("/v1/uploads", req).await).await;
+    let url = ticket["url"].as_str().unwrap();
+    for (origin, permitted) in [
+        ("https://console.example", true),
+        ("https://other.example", false),
+    ] {
+        let preflight = Request::builder()
+            .method(Method::OPTIONS)
+            .uri(url)
+            .header(header::ORIGIN, origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PUT")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let response = fixture.send(preflight).await;
+        assert_eq!(
+            response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            permitted
+        );
+    }
+    let put = |url: &str, body: &'static str| Request::put(url).body(Body::from(body)).unwrap();
+    assert_eq!(
+        fixture
+            .send(put("/uploads/missing", contents))
+            .await
+            .status(),
+        403
+    );
+    for data in ["", "abc", "longer"] {
+        assert_eq!(fixture.send(put(url, data)).await.status(), 422);
+    }
+    assert_eq!(
+        fixture.send(put(url, contents)).await.status(),
+        StatusCode::OK
+    );
+    let uploads = uploads::Uploads::new(fixture.tmp.path().to_owned());
+    assert_eq!(
+        uploads.read("local", &sha, None).await.unwrap(),
+        vec![json!({})]
+    );
+    assert!(uploads.read("other", &sha, None).await.is_err());
+    assert!(uploads.read("local", "../foo", None).await.is_err());
+
+    use std::io::Write;
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(contents.as_bytes()).unwrap();
+    let bytes = gzip.finish().unwrap();
+    let compressed = hex::encode(Sha256::digest(&bytes));
+    let req = json!({"filename":"demo.jsonl.gz","purpose":"dataset_import","size_bytes":bytes.len(),"sha256":compressed});
+    let ticket = data(fixture.api("/v1/uploads", req).await).await;
+    let req = Request::put(ticket["url"].as_str().unwrap())
+        .body(Body::from(bytes))
+        .unwrap();
+    assert_eq!(fixture.send(req).await.status(), 200);
+    assert_eq!(
+        uploads.read("local", &compressed, None).await.unwrap(),
+        vec![json!({})]
+    );
+}
+
+#[tokio::test]
+async fn release_assets_are_served_without_a_ui_directory() {
+    // Standalone Rust development builds may omit the UI. Release builds and
+    // CI require the exact contents of the Vite output used at compile time.
+    let Some(dist) = option_env!("GRAD_UI_ASSETS") else {
+        return;
+    };
+    let config = Config::new(
+        "postgres://127.0.0.1:1/grad?sslmode=disable".into(),
+        &hex::encode(Sha256::digest("fixture-key")),
+    )
+    .unwrap();
+    let (app, _) = router(
+        Store::connect_lazy(&config.database_url).unwrap(),
+        config,
+        "",
+        Default::default(),
+    )
+    .unwrap();
+    let dist = std::path::Path::new(dist);
+    let html = fs::read_to_string(dist.join("index.html")).unwrap();
+    let script = html
+        .split("src=\"/assets/")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let asset = format!("/assets/{script}");
+    for uri in ["/", "/runs", asset.as_str()] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::ACCEPT, "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected = if uri == asset {
+            fs::read(dist.join("assets").join(script)).unwrap()
+        } else {
+            html.as_bytes().to_vec()
+        };
+        assert_eq!(
+            Sha256::digest(to_bytes(response.into_body(), usize::MAX).await.unwrap()),
+            Sha256::digest(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn published_contract_matches_the_native_routes() {
+    let fixture = Fixture::new();
+    let spec = data(fixture.api("/openapi.json", Value::Null).await).await;
+    assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+    let params = regex::Regex::new(r"\{[^}]+\}").unwrap();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.len() >= 108);
+    for (path, item) in paths {
+        let uri = params.replace_all(path, "example");
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri(uri.as_ref())
+            .header(header::AUTHORIZATION, "Bearer fixture-key")
+            .body(Body::empty())
+            .unwrap();
+        let res = fixture.send(req).await;
+        let allowed = res
+            .headers()
+            .get(header::ALLOW)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        for method in item
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|s| matches!(s.as_str(), "get" | "post" | "put" | "delete" | "patch"))
+        {
+            assert!(
+                allowed
+                    .split(',')
+                    .any(|m| m.trim().eq_ignore_ascii_case(method)),
+                "{method} {path}, got {} with Allow={allowed}",
+                res.status()
+            );
+        }
+    }
+}
