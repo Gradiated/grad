@@ -179,8 +179,15 @@ func TestKeysModels(t *testing.T) {
 	if body := f.last("POST", "/v1/keys").JSON(t); len(body["scopes"].([]any)) != 2 {
 		t.Fatalf("key body %v", body)
 	}
-	// No scopes and an expiry: neither "scopes" nor a null expires_at is sent.
-	if _, err := c.Keys.Create(ctx, "cloud"); err != nil {
+	// Create always sends its scopes, so an empty list cannot mean admin.
+	if _, err := c.Keys.Create(ctx, "empty"); err != nil {
+		t.Fatal(err)
+	}
+	if body := f.last("POST", "/v1/keys").JSON(t); body["scopes"] == nil || len(body["scopes"].([]any)) != 0 {
+		t.Fatalf("empty-scopes key body %v", body)
+	}
+	// Unscoped and expiring keys send neither "scopes" nor a null expires_at.
+	if _, err := c.Keys.CreateUnscoped(ctx, "cloud"); err != nil {
 		t.Fatal(err)
 	}
 	if body := f.last("POST", "/v1/keys").JSON(t); len(body) != 1 || body["name"] != "cloud" {

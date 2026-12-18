@@ -63,7 +63,8 @@ export class KeysResource {
    * `expiresAt` (RFC 3339) is Cloud-only.
    */
   create(input: { name: string; scopes?: ApiKeyScope[]; expiresAt?: string }, options?: RequestOptions): Promise<CreatedApiKey> {
-    return this.core.api.createApiKey(input, options);
+    // Only leaving `scopes` out asks for an unscoped key; `scopes: undefined` is an empty list (422).
+    return this.core.api.createApiKey("scopes" in input ? { ...input, scopes: input.scopes ?? [] } : input, options);
   }
 
   /** Fetches a workspace API key by id (metadata only). */

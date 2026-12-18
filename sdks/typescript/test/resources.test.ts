@@ -642,6 +642,11 @@ describe("models, keys, low-level api", () => {
     const created = await grad.keys.create({ name: "ci", scopes: ["runs:read"] });
     expect(created.secret).toContain("grad_");
     expect((await grad.keys.create({ name: "cloud", expiresAt: "2099-01-01T00:00:00Z" })).secret).toContain("grad_");
+    expect(server.lastBody("POST", "/v1/keys")).toEqual({ name: "cloud", expires_at: "2099-01-01T00:00:00Z" });
+    // An explicit `scopes: undefined` is an empty list (refused), never an unscoped admin key.
+    // @ts-expect-error exactOptionalPropertyTypes refuses this, but a JavaScript caller can still send it.
+    await grad.keys.create({ name: "empty", scopes: undefined });
+    expect(server.lastBody("POST", "/v1/keys")).toEqual({ name: "empty", scopes: [] });
     expect((await grad.keys.list()).data.length).toBeGreaterThan(0);
     expect((await grad.keys.revoke("key_1")).revokedAt).toBe("2026-11-27T05:00:00Z");
     expect(grad.api).toBeInstanceOf(ApiClient);
