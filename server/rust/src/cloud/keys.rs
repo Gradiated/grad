@@ -142,11 +142,15 @@ pub(crate) async fn create(
         .send(Method::POST, session.keys.clone(), Some(body), &forwarded)
         .await
     {
+        // The product's detail names the first key, so it can be revoked.
         Err(e) if e.status == StatusCode::CONFLICT && idempotency.is_some() => Err(Problem::new(
             StatusCode::CONFLICT,
             "idempotency_replay_unavailable",
             "Response not replayable",
-            "A key was already created with this Idempotency-Key, and its secret was shown only once. Run `grad keys list` and revoke it if you do not have the secret.",
+            format!(
+                "{} Revoke it with `grad keys revoke ID` if you do not have its secret.",
+                e.detail()
+            ),
         )),
         result => result,
     }

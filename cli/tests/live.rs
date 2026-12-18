@@ -1360,9 +1360,14 @@ async fn live_cloud_keys_through_a_login() {
     // A create retried with the same Idempotency-Key makes no second key.
     let retried =
         |key: &str| create(&admin, json!({"name":"retried"})).header("idempotency-key", key);
-    request(retried("retry-1"), 201).await;
+    let first = request(retried("retry-1"), 201).await;
     let replay = request(retried("retry-1"), 409).await;
     assert_eq!(replay["code"], "idempotency_replay_unavailable");
+    let first = first["key"]["id"].as_str().unwrap();
+    assert!(
+        replay["detail"].as_str().unwrap().contains(first),
+        "{replay}"
+    );
 
     let listed = request(http.get(&keys).bearer_auth(&admin), 200).await;
     assert_eq!(listed["data"][1], *key, "newest first, after `retried`");

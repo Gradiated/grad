@@ -118,18 +118,26 @@ pub(super) async fn handle(
                 ))
         }
         (&Method::POST, []) => {
-            let replayed = idempotency.is_some_and(|retry| {
-                keys.lock().unwrap().rows.iter().any(|(k, _, r)| {
-                    k["workspace_id"] == *workspace
-                        && k["created_by"] == user
-                        && r.as_deref() == Some(retry)
-                })
+            let replayed = idempotency.and_then(|retry| {
+                keys.lock()
+                    .unwrap()
+                    .rows
+                    .iter()
+                    .find(|(k, _, r)| {
+                        k["workspace_id"] == *workspace
+                            && k["created_by"] == user
+                            && r.as_deref() == Some(retry)
+                    })
+                    .map(|(k, ..)| k["id"].clone())
             });
-            if replayed {
+            if let Some(id) = replayed {
                 return Ok(problem(
                     409,
                     "conflict",
-                    "A key was already created with this Idempotency-Key.",
+                    &format!(
+                        "API key {} was already created with this Idempotency-Key.",
+                        id.as_str().unwrap_or_default()
+                    ),
                 ));
             }
             let extra = body
