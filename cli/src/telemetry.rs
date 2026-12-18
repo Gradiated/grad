@@ -854,10 +854,6 @@ pub(crate) fn telemetry_url() -> String {
         .unwrap_or_else(|| DEFAULT_TELEMETRY_URL.to_string())
 }
 
-pub(crate) fn env_disabled() -> bool {
-    env_disable_reason().is_some()
-}
-
 fn env_disable_reason() -> Option<DisableReason> {
     if env_truthy("DO_NOT_TRACK") {
         return Some(DisableReason::DoNotTrack);

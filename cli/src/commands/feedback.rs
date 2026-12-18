@@ -1544,8 +1544,19 @@ fn has_word_boundary_before(s: &str, idx: usize) -> bool {
     if idx == 0 {
         return true;
     }
-    let prev = s.as_bytes()[idx - 1];
-    !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-'))
+    let bytes = s.as_bytes();
+    let prev = bytes[idx - 1];
+    if !(prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-')) {
+        return true;
+    }
+    // Treat JSON-escaped whitespace (`\n`, `\r`, `\t`) and URL-encoded `=` (`%3D`) as boundaries.
+    if idx >= 2 && bytes[idx - 2] == b'\\' && matches!(prev, b'n' | b'r' | b't') {
+        return true;
+    }
+    if idx >= 3 && s[idx - 3..idx].eq_ignore_ascii_case("%3d") {
+        return true;
+    }
+    false
 }
 
 /// Filter out known API keys, tokens, and private key blocks in-place so
@@ -1575,27 +1586,30 @@ fn redact_secrets(text: &str) -> (String, bool) {
     }
 
     // 2. Redact known prefixed API keys / tokens.
-    // Tuple: (prefix, min_tail_len, require_digit_or_upper_in_tail, allow_dots_in_tail)
-    const PREFIXES: &[(&str, usize, bool, bool)] = &[
-        ("grad_", 16, true, false),
-        ("grado_", 16, true, true),
-        ("grada_", 16, false, true),
-        ("gradr_", 16, false, true),
-        ("gradwt_", 16, false, true),
-        ("sk-ant-", 16, false, false),
-        ("sk-proj-", 16, false, false),
-        ("sk-", 20, true, false),
-        ("ghp_", 20, false, false),
-        ("gho_", 20, false, false),
-        ("ghu_", 20, false, false),
-        ("ghs_", 20, false, false),
-        ("ghr_", 20, false, false),
-        ("github_pat_", 20, false, false),
-        ("phc_", 20, false, false),
-        ("phx_", 20, false, false),
-        ("hf_", 20, true, false),
+    // Tuple: (prefix, min_tail_len, require_boundary, require_digit_or_upper, allow_dots)
+    // High-entropy prefixes (`ghp_`, `github_pat_`, `grada_`, `sk-proj-`, etc.) match
+    // without a preceding boundary so JSON-escaped (`\nghp_...`) or URL-encoded
+    // (`%3Dsk-proj-...`) secrets are always scrubbed.
+    const PREFIXES: &[(&str, usize, bool, bool, bool)] = &[
+        ("grad_", 16, true, true, false),
+        ("grado_", 16, true, true, true),
+        ("grada_", 16, false, false, true),
+        ("gradr_", 16, false, false, true),
+        ("gradwt_", 16, false, false, true),
+        ("sk-ant-", 16, false, false, false),
+        ("sk-proj-", 16, false, false, false),
+        ("sk-", 20, true, true, false),
+        ("ghp_", 20, false, false, false),
+        ("gho_", 20, false, false, false),
+        ("ghu_", 20, false, false, false),
+        ("ghs_", 20, false, false, false),
+        ("ghr_", 20, false, false, false),
+        ("github_pat_", 20, false, false, false),
+        ("phc_", 20, false, false, false),
+        ("phx_", 20, false, false, false),
+        ("hf_", 20, true, true, false),
     ];
-    for &(prefix, min_tail, require_digit_or_upper, allow_dots) in PREFIXES {
+    for &(prefix, min_tail, require_boundary, require_digit_or_upper, allow_dots) in PREFIXES {
         let mut search_from = 0;
         while let Some(rel) = out[search_from..].find(prefix) {
             let idx = search_from + rel;
@@ -1613,7 +1627,8 @@ fn redact_secrets(text: &str) -> (String, bool) {
                 || tail
                     .bytes()
                     .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
-            if has_word_boundary_before(&out, idx) && token_len >= min_tail && has_entropy_char {
+            let boundary_ok = !require_boundary || has_word_boundary_before(&out, idx);
+            if boundary_ok && token_len >= min_tail && has_entropy_char {
                 let end = tail_start + token_len;
                 out.replace_range(idx..end, "[REDACTED]");
                 redacted = true;
@@ -1634,7 +1649,7 @@ fn redact_secrets(text: &str) -> (String, bool) {
             .take(16)
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             .count();
-        if has_word_boundary_before(&out, idx) && aws_len == 16 {
+        if aws_len == 16 {
             out.replace_range(idx..tail_start + 16, "[REDACTED]");
             redacted = true;
             search_from = idx + "[REDACTED]".len();
@@ -1665,7 +1680,7 @@ fn redact_secrets(text: &str) -> (String, bool) {
         }
     }
 
-    // 5. Redact bare 3-segment JWTs (`eyJ... . eyJ... . ...`).
+    // 5. Redact bare 3-segment JWTs (`eyJ... . eyJ... . ...`), preserving trailing sentence punctuation.
     let mut search_from = 0;
     while let Some(rel) = out[search_from..].find("eyJ") {
         let idx = search_from + rel;
@@ -1673,15 +1688,16 @@ fn redact_secrets(text: &str) -> (String, bool) {
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
             .count();
-        let candidate = &out[idx..idx + tok_len];
+        let candidate = out[idx..idx + tok_len].trim_end_matches('.');
         let mut parts = candidate.split('.');
         let is_jwt = matches!(
             (parts.next(), parts.next(), parts.next(), parts.next()),
             (Some(h), Some(p), Some(s), None)
                 if h.len() >= 10 && p.starts_with("eyJ") && p.len() >= 10 && s.len() >= 10
         );
-        if has_word_boundary_before(&out, idx) && is_jwt {
-            out.replace_range(idx..idx + tok_len, "[REDACTED]");
+        if is_jwt {
+            let trimmed_len = candidate.len();
+            out.replace_range(idx..idx + trimmed_len, "[REDACTED]");
             redacted = true;
             search_from = idx + "[REDACTED]".len();
         } else {
@@ -1740,6 +1756,24 @@ mod tests {
         assert_eq!(
             clean_oauth,
             "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+        );
+
+        // Sentence-ending JWT preserves the trailing period and still redacts the JWT.
+        let (clean_jwt_period, changed_jwt_period) =
+            redact_secrets(&format!("my token is {synthetic_jwt}."));
+        assert!(changed_jwt_period);
+        assert_eq!(clean_jwt_period, "my token is [REDACTED].");
+
+        // JSON-escaped and URL-encoded secrets are still redacted.
+        let synthetic_ghp = format!("{}{}", "ghp_", "1234567890abcdefghij123456");
+        let synthetic_sk_proj = format!("{}{}", "sk-proj-", "1234567890abcdef1234");
+        let escaped_input =
+            format!(r#""stderr":"boom\n{synthetic_ghp}" api_key%3D{synthetic_sk_proj}"#);
+        let (clean_escaped, changed_escaped) = redact_secrets(&escaped_input);
+        assert!(changed_escaped);
+        assert_eq!(
+            clean_escaped,
+            r#""stderr":"boom\n[REDACTED]" api_key%3D[REDACTED]"#
         );
 
         let normal = "grad train --lr auto worked well, wish grad_lr docs explained scaling";

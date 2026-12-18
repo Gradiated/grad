@@ -232,7 +232,7 @@ impl From<SdkError> for CliError {
                         b.code.as_str(),
                         "database_unavailable" | "storage_unavailable" | "service_unavailable"
                     )
-                    && !crate::telemetry::env_disabled() =>
+                    && crate::telemetry::feedback_disabled_reason().is_none() =>
             {
                 Some(
                     "Unexpected server error. We aim to fix reported issues promptly — run `grad feedback --category bug --message \"...\" --issue` (omit `--issue` if sensitive)."
@@ -1088,13 +1088,13 @@ mod tests {
             );
         }
 
-        // Unexpected 5xx on Gradiated Cloud attaches the feedback hint (unless env-disabled).
+        // Unexpected 5xx on Gradiated Cloud attaches the feedback hint (unless telemetry is disabled).
         let cloud_500 = CliError::from(SdkError::Server(mk_url(
             "https://api.gradiated.com/v1/runs",
             500,
             "internal_error",
         )));
-        if !crate::telemetry::env_disabled() {
+        if crate::telemetry::feedback_disabled_reason().is_none() {
             assert!(cloud_500
                 .hint
                 .as_deref()
