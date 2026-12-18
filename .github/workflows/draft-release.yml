@@ -2,7 +2,7 @@ name: Draft release
 
 on:
   schedule:
-    - cron: '17 15 * * *'
+    - cron: '0 9 * * *'
   workflow_dispatch:
   pull_request:
     branches: [main]
@@ -26,11 +26,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.base.outputs.sha }}
+      prepare: ${{ steps.plan.outputs.prepare }}
+      version: ${{ steps.draft.outputs.resolved_version }}
+      notes: ${{ steps.draft.outputs.body }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: main
           fetch-depth: 0
 
@@ -55,14 +61,78 @@ jobs:
           dry-run: true
           commitish: ${{ steps.base.outputs.sha }}
 
-      - name: Prepare or refresh the release PR
+      - name: Check timing and pending releases
+        id: plan
         if: steps.base.outputs.ready == 'true' && steps.draft.outputs.body != 'NO_CHANGES'
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.draft.outputs.resolved_version }}
-          NOTES: ${{ steps.draft.outputs.body }}
           LABELS: ${{ steps.draft.outputs.labels }}
-        run: scripts/draft-release
+        run: |
+          pr=$(gh pr list --base main --head automation/next-release --json number --jq '.[0].number // empty')
+          if [[ -n "$pr" || "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
+             jq -e 'any(.[]; . == "patch" or . == "minor")' <<<"$LABELS" >/dev/null; then
+            echo "prepare=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  edit:
+    needs: draft
+    if: needs.draft.outputs.prepare == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    environment:
+      name: ai-review-gate
+      deployment: false
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      notes: ${{ steps.editor.outputs.notes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.draft.outputs.sha }}
+          persist-credentials: false
+      - name: Join tailnet for Internal AI Gateway
+        uses: tailscale/github-action@99a8333667fff04fdd6cffb46dfd409f8329a7bf # v4.3.0
+        with:
+          oauth-client-id: ${{ vars.TAILSCALE_AI_REVIEW_CLIENT_ID }}
+          audience: ${{ vars.TAILSCALE_AI_REVIEW_AUDIENCE }}
+          tags: tag:ai-review
+          use-cache: false
+      - name: Write user-facing notes and verify PR coverage
+        id: editor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INTERNAL_AI_GATEWAY_API_KEY: ${{ secrets.INTERNAL_AI_GATEWAY_API_KEY }}
+          INTERNAL_AI_GATEWAY_BASE_URL: ${{ vars.INTERNAL_AI_GATEWAY_BASE_URL }}
+          NOTES: ${{ needs.draft.outputs.notes }}
+        run: python3 scripts/release_notes.py
+
+  propose:
+    needs: [draft, edit]
+    if: always() && !cancelled() && needs.draft.result == 'success' && needs.draft.outputs.prepare == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.draft.outputs.sha }}
+          fetch-depth: 0
+      - name: Prepare or refresh the release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.draft.outputs.version }}
+          NOTES: ${{ needs.edit.outputs.notes || needs.draft.outputs.notes }}
+          EDITED: ${{ needs.edit.outputs.notes != '' }}
+        run: |
+          if [[ "$EDITED" != true ]]; then
+            echo "::warning::Editor unavailable or invalid response. Review the linked PR titles before merging."
+          fi
+          scripts/draft-release
 
   publish:
     if: github.event_name == 'pull_request' && github.event.pull_request.merged && github.event.pull_request.head.ref == 'automation/next-release' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]'

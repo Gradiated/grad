@@ -4,10 +4,6 @@ set -euo pipefail
 
 branch=automation/next-release
 pr=$(gh pr list --base main --head "$branch" --json number --jq '.[0].number // empty')
-if [[ -z "$pr" && "$GITHUB_EVENT_NAME" != schedule && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
-  jq -e 'any(.[]; . == "patch" or . == "minor")' <<<"$LABELS" >/dev/null || exit 0
-fi
-
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ -n "$NOTES" && "$NOTES" != NO_CHANGES ]]
 title="chore: release v$VERSION"
@@ -24,6 +20,9 @@ lines.insert(index + 1, "\n" + os.environ["NOTES"].strip() + "\n")
 path.write_text("".join(lines))
 PY
 scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+if [[ "${EDITED:-true}" != true ]]; then
+  printf '\n> The changelog editor was unavailable. Review the linked titles before publishing.\n' >> "$RUNNER_TEMP/notes.md"
+fi
 git config user.name 'github-actions[bot]'
 git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 git commit -am "$title"
