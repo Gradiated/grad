@@ -99,7 +99,7 @@ class StubRunner:
             stop = callbacks.on_step(
                 {"step": step, "loss": 1.0 / step, "tokens": tokens, "cost_usd": 0.0}
             )
-            if stop == "checkpoint" and self.late_writer:
+            if stop == "checkpoint" and self.late_writer and step > 1:
                 ckpt = Path(workdir) / f"ckpt-{step - 1}"
                 write_lora(ckpt)
                 callbacks.on_checkpoint(
