@@ -39,7 +39,7 @@ impl Store {
         if !crate::internal::lock_claim(&tx, key).await? {
             return Ok(None);
         }
-        maintenance::expire_leases(&tx).await?;
+        let mut done = maintenance::expire_leases(&tx).await?;
         let id = if let Some(id) = crate::queue::held_job(&tx, "trainer", worker, key).await? {
             // Retry after a lost response. Keep the attempt, ready state and pending ops.
             tx.execute(
@@ -54,7 +54,7 @@ impl Store {
                 .candidate(&tx, crate::limits::Pool::Trainer(&request.capabilities))
                 .await?
             else {
-                tx.commit().await?;
+                outcomes::commit(tx, done).await?;
                 return Ok(None);
             };
             if tx
@@ -65,7 +65,7 @@ impl Store {
                 .await?
                 .is_none()
             {
-                tx.commit().await?;
+                outcomes::commit(tx, done).await?;
                 return Ok(None);
             }
             tx.execute(
@@ -84,16 +84,18 @@ impl Store {
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
         let job: Value = row.try_get(0)?;
         if row.try_get::<_, bool>(1)? {
-            finish(
-                &tx,
-                id,
-                Some("Starting checkpoint or artifact is unavailable."),
-            )
-            .await?;
-            tx.commit().await?;
+            done.add(
+                finish(
+                    &tx,
+                    id,
+                    Some("Starting checkpoint or artifact is unavailable."),
+                )
+                .await?,
+            );
+            outcomes::commit(tx, done).await?;
             return Ok(None);
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         Ok(Some(job))
     }
 
@@ -157,8 +159,8 @@ impl Store {
             ),
             _ => return Err(StoreError::Conflict),
         };
-        finish(&tx, id, error).await?;
-        tx.commit().await?;
+        let done = finish(&tx, id, error).await?;
+        outcomes::commit(tx, done).await?;
         drop(client);
         let trainer = self.trainer(&ws, id).await?;
         Ok(
@@ -182,15 +184,16 @@ impl Store {
         {
             return Err(StoreError::InvalidFilter);
         }
+        let mut done = Finished::default();
         if !busy && !t["close_seq"].is_null() {
-            finish(&tx, id, None).await?;
+            done = finish(&tx, id, None).await?;
         } else {
             tx.execute("UPDATE grad_trainer_ops SET status='queued',started_at=NULL,attempt=NULL WHERE trainer_id=$1 AND status='running'",&[&id]).await?;
             tx.execute("UPDATE grad_jobs SET status=$2,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,updated_at=now() WHERE id=$1",&[&id,&if busy {"queued"}else{"parked"}]).await?;
             tx.execute("UPDATE grad_trainers SET parked_at=now(),ready_ms=ready_ms+
                greatest(0,extract(epoch from now()-ready_at)*1000)::bigint,ready_at=NULL WHERE id=$1",&[&id]).await?;
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         Ok(json!({"parked":true}))
     }
 }

@@ -1,6 +1,6 @@
 # grad-server metrics
 
-The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. Use `max` to aggregate shared gauges across replicas. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
+The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. Use `max` to aggregate shared gauges across replicas. Job outcomes are counted by the replica that finished the job: use `sum` for them. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -9,6 +9,8 @@ The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshot
 | `grad_build_info` | gauge | `version` | Always 1; the server version. |
 | `grad_http_requests_in_flight` | gauge |  | HTTP requests being served. |
 | `grad_http_requests_total` | counter | `method`, `route`, `status_class` | HTTP requests by route template, method and status class (`501`, a capability this server lacks by design, is its own class). |
+| `grad_job_duration_seconds` | histogram | `kind`, `recipe_kind`, `status` | Time from creating a job to its terminal status, by kind, recipe and status. |
+| `grad_job_failures_total` | counter | `kind`, `recipe_kind`, `error_code` | Jobs that ended failed, by kind, recipe and error code (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error). |
 | `grad_job_fair_share_wait_seconds` | gauge | `kind` | Longest wait of a job next in its workspace's fair share (the oldest claimable job of a workspace below its running cap), by kind (0 when none). |
 | `grad_job_oldest_queued_age_seconds` | gauge | `kind` | Age of the oldest claimable queued job by kind (0 when none). |
 | `grad_jobs` | gauge | `kind`, `status` | Open jobs by kind (including dataset and sync) and status (queued, blocked, waiting_for_compute, running, awaiting_outputs, awaiting_scores). |

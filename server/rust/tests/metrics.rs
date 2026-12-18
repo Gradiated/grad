@@ -252,6 +252,9 @@ async fn exercise(url: String) {
             "grad_workers_online{kind=\"train\"} 1",
             "grad_jobs_open{kind=\"sync\"} 1",
             "grad_jobs_over_workspace_limit{kind=\"train\"} 1",
+            // Before any job finishes, the alerts' series exist at 0.
+            "grad_job_failures_total{kind=\"train\",recipe_kind=\"sft\",error_code=\"job_error\"} 0",
+            "grad_job_duration_seconds_count{kind=\"import\",recipe_kind=\"none\",status=\"failed\"} 0",
         ] {
             assert!(text.contains(line), "{line} missing from {text}");
         }

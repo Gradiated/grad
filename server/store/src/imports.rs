@@ -1,8 +1,12 @@
 //! The shared job queue is also used for remote dataset and artifact imports.
 //! Parts stay invisible until the owning attempt finalizes the new version.
 use crate::{
-    blobs::hash, new_id, page::Filter, queue::job_blob, text, workspace_key, RunQuery, Store,
-    StoreError,
+    blobs::hash,
+    new_id,
+    outcomes::{self, Failure, Finished},
+    page::Filter,
+    queue::job_blob,
+    text, workspace_key, RunQuery, Store, StoreError,
 };
 use serde_json::{json, Value};
 
@@ -186,9 +190,11 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let lease = req["lease_seconds"].as_i64().unwrap_or(120).clamp(10, 3600) as i32;
-        tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
+        let expired = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
               worker_key=NULL,worker_id=NULL,last_error='Import worker lease expired'
-            WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now()",&[]).await?;
+            WHERE kind='import' AND status='running' AND attempt>=max_attempts AND lease_expires_at<=now(){}",
+            outcomes::returning()),&[]).await?;
+        let mut done = Finished::read(&expired, Failure::AttemptsExhausted)?;
         let worker = text(req, "worker_id")?;
         let key = text(req, "worker_key")?;
         let held = crate::queue::held_job(&tx, "import", worker, key).await?;
@@ -197,7 +203,7 @@ impl Store {
             Some(id) => id,
             None => {
                 let Some(id) = self.candidate(&tx, crate::limits::Pool::Import).await? else {
-                    tx.commit().await?;
+                    outcomes::commit(tx, done).await?;
                     return Ok(None);
                 };
                 id
@@ -223,7 +229,7 @@ impl Store {
                 tx.execute("UPDATE grad_jobs SET payload=payload||jsonb_build_object('retry_at',now()+interval '30 seconds') WHERE id=$1",&[&id]).await?;
                 // Convert one historical part per poll. Release the queue lock
                 // and connection before doing any storage I/O.
-                tx.commit().await?;
+                outcomes::commit(tx, done).await?;
                 drop(client);
                 let ws:&str=row.try_get(0)?;
                 let payload:Value=row.try_get(1)?;
@@ -260,11 +266,13 @@ impl Store {
                     }
                 }
                 let error=if transient {"Could not read or store a legacy dataset part after retries."} else {LEGACY_ERROR};
-                tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
-                    worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&error]).await?;
+                let failed = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                    worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1{}",
+                    outcomes::returning()), &[&id,&error]).await?;
+                let failed = Finished::read(&failed, Failure::JobError)?;
                 crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
                     &json!({"error_code":"dataset_input","error":error}), "failed", self.policy.max_attempts).await?;
-                tx.commit().await?;
+                outcomes::commit(tx, failed).await?;
                 return Ok(None);
             }
         }
@@ -286,12 +294,14 @@ impl Store {
                 if head > row.try_get::<_,i32>(3)? {
                     if row.try_get::<_,bool>(4)? {
                         let error = "Dataset version still pending after the sync wait limit. Check the dataset fold worker and retry the sync.";
-                        tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
-                            worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1", &[&id,&error]).await?;
+                        let failed = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                            worker_key=NULL,worker_id=NULL,lease_expires_at=NULL,last_error=$2 WHERE id=$1{}",
+                            outcomes::returning()), &[&id,&error]).await?;
+                        done.add(Finished::read(&failed, Failure::JobError)?);
                         crate::sources::finish_sync(&tx, row.try_get(0)?, &id, &row.try_get(1)?,
                             &json!({"status":"abandoned","error_code":"source_dataset_busy","error":error}), "failed", self.policy.max_attempts).await?;
                     }
-                    tx.commit().await?;
+                    outcomes::commit(tx, done).await?;
                     return Ok(None);
                 }
                 pin = Some(head);
@@ -306,7 +316,7 @@ impl Store {
               lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
              WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload",
              &[&worker,&key,&lease,&id,&replay,&pin]).await?;
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         let id: &str = row.try_get(0)?;
         let ws: &str = row.try_get(1)?;
         let attempt: i32 = row.try_get(2)?;
@@ -554,9 +564,15 @@ impl Store {
             }
             _ => return Err(StoreError::InvalidRecord),
         }
-        tx.execute("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
-             updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1",
+        let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,payload=$3,last_error=$4,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
+             updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1{}", outcomes::returning()),
              &[&id,&status,&payload,&error]).await?;
+        let cause = if req["status"] == "abandoned" {
+            Failure::AttemptsExhausted
+        } else {
+            Failure::JobError
+        };
+        let finished = Finished::read(&finished, cause)?;
         let failure;
         let outcome = if status == "failed" && req["status"] == "completed" {
             failure = json!({"status":"failed","error":error,"error_code":"dataset_input"});
@@ -574,7 +590,7 @@ impl Store {
             self.policy.max_attempts,
         )
         .await?;
-        tx.commit().await?;
+        outcomes::commit(tx, finished).await?;
         drop(client);
         let public = self.import_record(ws, id, artifact).await?;
         let mut result = json!({"kind":"import","status":status,"run":null,"artifact":null,"import":null,"artifact_import":null});

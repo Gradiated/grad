@@ -2,7 +2,13 @@
 //! merges a dataset's parts (`dataset_jobs.run_fold`), one bounded chunk of
 //! versions at a time, so the API never holds a dataset in memory. A minor
 //! fold rewrites the delta; a major fold rewrites the base, bucket by bucket.
-use crate::{limits::Pool, new_id, queue::job_blob, text, Store, StoreError};
+use crate::{
+    limits::Pool,
+    new_id,
+    outcomes::{self, Failure, Finished},
+    queue::job_blob,
+    text, Store, StoreError,
+};
 use deadpool_postgres::tokio_postgres::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -364,14 +370,24 @@ pub(super) async fn supersede_covered(tx: &Transaction<'_>, dataset: &str) -> Re
 
 /// Closes the attempt. The worker's key stays, so only that worker's retried
 /// completion is answered (`closed_fold`), as in v0.4.2.
-async fn finish(tx: &Transaction<'_>, id: &str, status: &str, error: Option<&str>) -> Result<()> {
-    tx.execute(
-        "UPDATE grad_jobs SET status=$2,last_error=$3,worker_id=NULL,lease_expires_at=NULL,
-           updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1",
-        &[&id, &status, &error],
-    )
-    .await?;
-    Ok(())
+async fn finish(
+    tx: &Transaction<'_>,
+    id: &str,
+    status: &str,
+    error: Option<&str>,
+    cause: Failure,
+) -> Result<Finished> {
+    let rows = tx
+        .query(
+            &format!(
+                "UPDATE grad_jobs SET status=$2,last_error=$3,worker_id=NULL,lease_expires_at=NULL,
+           updated_at=now(),finished_at=CASE WHEN $2='queued' THEN NULL ELSE now() END WHERE id=$1{}",
+                outcomes::returning()
+            ),
+            &[&id, &status, &error],
+        )
+        .await?;
+    Finished::read(&rows, cause)
 }
 
 async fn lock(
@@ -619,14 +635,19 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let lease = req["lease_seconds"].as_i64().unwrap_or(120).clamp(10, 3600) as i32;
-        tx.execute(
-            "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
+        let expired = tx
+            .query(
+                &format!(
+                    "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
                worker_key=NULL,worker_id=NULL,last_error='Dataset worker lease expired'
              WHERE kind='dataset' AND payload->>'op'='fold' AND status='running' AND attempt>=max_attempts
-               AND lease_expires_at<=now()",
-            &[],
-        )
-        .await?;
+               AND lease_expires_at<=now(){}",
+                    outcomes::returning()
+                ),
+                &[],
+            )
+            .await?;
+        let mut done = Finished::read(&expired, Failure::AttemptsExhausted)?;
         let worker = text(req, "worker_id")?;
         let key = text(req, "worker_key")?;
         let held = crate::queue::held_job(&tx, "dataset", worker, key).await?;
@@ -635,7 +656,7 @@ impl Store {
             Some(id) => id,
             None => {
                 let Some(id) = self.candidate(&tx, Pool::Dataset).await? else {
-                    tx.commit().await?;
+                    outcomes::commit(tx, done).await?;
                     return Ok(None);
                 };
                 id
@@ -671,8 +692,8 @@ impl Store {
             Some(input) => input,
             None => {
                 let Some(mut input) = self.fold_input(&tx, &dataset).await? else {
-                    finish(&tx, &id, "completed", None).await?;
-                    tx.commit().await?;
+                    done.add(finish(&tx, &id, "completed", None, Failure::JobError).await?);
+                    outcomes::commit(tx, done).await?;
                     return Ok(None);
                 };
                 let (mode, bits) = fold_plan(&input, &SETTINGS);
@@ -687,7 +708,7 @@ impl Store {
                 input
             }
         };
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         let (mode, bits) = (input.mode.as_str(), input.bucket_bits);
         let base = input.base.as_ref();
         let spec = json!({
@@ -748,10 +769,12 @@ impl Store {
     /// Preparation failures have a separate per-job budget. Preserve worker
     /// attempts on hand-back, then let dataset recovery back off a failed job.
     pub async fn fold_unclaim(&self, id: &str, req: &Value) -> Result<()> {
-        self.client()
+        let rows = self
+            .client()
             .await?
-            .execute(
-                "UPDATE grad_jobs SET failed_attempts=failed_attempts+1,
+            .query(
+                &format!(
+                    "UPDATE grad_jobs SET failed_attempts=failed_attempts+1,
                last_error='Could not prepare dataset fold input links.',
                worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,updated_at=now(),
                status=CASE WHEN failed_attempts+1 >= $5 THEN 'failed' ELSE 'queued' END,
@@ -760,7 +783,9 @@ impl Store {
                payload=CASE WHEN failed_attempts+1 >= $5 THEN payload-'retry_at'
                  ELSE payload||jsonb_build_object('retry_at',now()+interval '1 minute') END
              WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold' AND status='running'
-               AND attempt=$2 AND worker_id=$3 AND worker_key=$4",
+               AND attempt=$2 AND worker_id=$3 AND worker_key=$4{}",
+                    outcomes::returning()
+                ),
                 &[
                     &id,
                     &small(req, "attempt")?,
@@ -770,6 +795,8 @@ impl Store {
                 ],
             )
             .await?;
+        // Its preparation attempts ran out.
+        Finished::read(&rows, Failure::AttemptsExhausted)?.record();
         Ok(())
     }
 
@@ -897,6 +924,7 @@ impl Store {
             .and_then(|f| serde_json::from_value::<FoldInput>(f.clone()).ok());
         let error = req["error"].as_str();
         let mut continuing = false;
+        let done;
         let status = match (status, input, result) {
             ("completed", Some(input), Some(result)) if !invalid => {
                 // The orphan sweep keeps a running attempt's uploads, and this
@@ -904,45 +932,50 @@ impl Store {
                 // so they need no lock of their own (one per file filled
                 // PostgreSQL's lock table).
                 let commit = tx.transaction().await?;
-                finish(&commit, id, "completed", None).await?;
+                let completed = finish(&commit, id, "completed", None, Failure::JobError).await?;
                 match commit_fold(&commit, &input, id, result, written).await {
                     Ok(applied) => {
                         if applied {
                             retire_checkpoints(&commit, &input.dataset_id, input.version).await?;
                         }
                         commit.commit().await?;
+                        done = completed;
                         // A backlog's next chunk starts at once.
                         continuing = applied && input.head > input.version;
                         "completed"
                     }
                     Err(e) if mismatch(&e) => {
+                        // The savepoint's rollback undoes the completion.
                         commit.rollback().await?;
-                        finish(&tx, id, "failed", Some(MISMATCH)).await?;
+                        drop(completed);
+                        done = finish(&tx, id, "failed", Some(MISMATCH), Failure::JobError).await?;
                         "failed"
                     }
                     Err(e) => return Err(e),
                 }
             }
             ("completed", Some(_), Some(_)) => {
-                finish(&tx, id, "failed", Some(MISMATCH)).await?;
+                done = finish(&tx, id, "failed", Some(MISMATCH), Failure::JobError).await?;
                 "failed"
             }
             ("completed", None, Some(_)) => {
-                finish(
+                done = finish(
                     &tx,
                     id,
                     "failed",
                     Some("Could not read the stored fold plan."),
+                    Failure::JobError,
                 )
                 .await?;
                 "failed"
             }
             ("completed", ..) => {
-                finish(
+                done = finish(
                     &tx,
                     id,
                     "failed",
                     Some("The fold completed without its result."),
+                    Failure::JobError,
                 )
                 .await?;
                 "failed"
@@ -953,15 +986,16 @@ impl Store {
                 } else {
                     "failed"
                 };
-                finish(&tx, id, next, error).await?;
+                done = finish(&tx, id, next, error, Failure::AttemptsExhausted).await?;
                 next
             }
             ("failed", ..) => {
-                finish(
+                done = finish(
                     &tx,
                     id,
                     "failed",
                     Some(error.unwrap_or("The dataset worker reported 'failed'.")),
+                    Failure::JobError,
                 )
                 .await?;
                 "failed"
@@ -979,7 +1013,7 @@ impl Store {
                 Err(e) => eprintln!("Could not queue the next fold of {dataset} ({e})."),
             }
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         Ok(fold_response(id, status))
     }
 

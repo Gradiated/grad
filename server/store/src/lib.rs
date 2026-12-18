@@ -16,6 +16,7 @@ mod placement;
 pub use limits::QueueLimits;
 pub use placement::{WorkerCapabilities, WorkerClaim};
 mod objects;
+mod outcomes;
 pub mod queue;
 mod segments;
 pub mod sources;
