@@ -1,11 +1,15 @@
 name: Helm chart
 
-# Packages server/helm/grad and pushes it to Docker Hub as an OCI artifact, next to the images:
+# Pushes a release's Helm chart to Docker Hub as an OCI artifact, next to the images:
 #   oci://registry-1.docker.io/gradiated/grad   (https://hub.docker.com/r/gradiated/grad)
 # Anyone can pull it without logging in. It uses the same DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
 # secrets as images.yml, so the token needs push access to the gradiated/grad repository.
-# release.yml calls this for every v* tag (environment `release`). To publish the chart of an
-# existing tag again, run it by hand on main with `tag` (environment `images`, main only).
+# It never repackages: it pushes the exact grad-X.Y.Z.tgz of the GitHub Release, so the
+# registry digest matches sha256sums.txt.
+#   - release.yml calls it with `version` (environment `release`) and pushes the `helm-chart`
+#     artifact of the same run.
+#   - Run it by hand on main with `tag` (environment `images`, main only) to publish the chart
+#     of an existing GitHub Release, checked against that release's sha256sums.txt.
 
 on:
   workflow_dispatch:
@@ -17,7 +21,7 @@ on:
   workflow_call:
     inputs:
       version:
-        description: Release version (X.Y.Z); the chart's version must match
+        description: Release version (X.Y.Z) of the helm-chart artifact in this run
         type: string
         required: true
       environment:
@@ -26,6 +30,11 @@ on:
         default: images
 
 permissions: {}
+
+# One push per chart version at a time, so a manual run can't race the release.
+concurrency:
+  group: chart-${{ inputs.version || inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -57,12 +66,13 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+      # Only for mise.toml's pinned helm version; nothing from the checkout is published.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # A manual run publishes the chart as it was at the tag, not as it is on main.
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
           persist-credentials: false
+          sparse-checkout: mise.toml
+          sparse-checkout-cone-mode: false
 
       - name: Install helm via mise
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
@@ -71,22 +81,38 @@ jobs:
           # No shared cache in jobs that hold publish credentials.
           cache: false
 
-      - name: Package and push to oci://registry-1.docker.io/gradiated
+      - name: Download the release's chart artifact
+        if: inputs.version != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: helm-chart
+          path: dist/
+
+      - name: Download the chart from the GitHub Release
+        if: inputs.version == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "grad-$VERSION.tgz" --pattern sha256sums.txt
+          (cd dist && grep -E "  grad-$VERSION\.tgz$" sha256sums.txt | sha256sum --check --strict)
+
+      - name: Push to oci://registry-1.docker.io/gradiated
         env:
           VERSION: ${{ steps.version.outputs.version }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          chart_version="$(helm show chart server/helm/grad | awk '$1 == "version:" {print $2}')"
+          chart="dist/grad-$VERSION.tgz"
+          chart_version="$(helm show chart "$chart" | awk '$1 == "version:" {print $2}')"
           if [ "$chart_version" != "$VERSION" ]; then
-            echo "::error::server/helm/grad is version $chart_version, expected $VERSION"
+            echo "::error::$chart is chart version $chart_version, expected $VERSION"
             exit 1
           fi
-          helm lint server/helm/grad --strict
-          helm package server/helm/grad --destination dist
           echo "$DOCKERHUB_TOKEN" | helm registry login registry-1.docker.io \
             --username "$DOCKERHUB_USERNAME" --password-stdin
-          helm push "dist/grad-$VERSION.tgz" oci://registry-1.docker.io/gradiated
+          helm push "$chart" oci://registry-1.docker.io/gradiated
           helm registry logout registry-1.docker.io
 
       - name: Check an anonymous pull
@@ -94,12 +120,14 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           # Fails if the Docker Hub repository is private, which would break self-hosters.
-          HELM_REGISTRY_CONFIG="$(mktemp -d)/config.json" \
-            helm pull oci://registry-1.docker.io/gradiated/grad --version "$VERSION" --destination "$RUNNER_TEMP"
-
-      - name: Upload the chart
-        if: inputs.version != ''
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: helm-chart
-          path: dist/grad-${{ steps.version.outputs.version }}.tgz
+          # Retries cover registry propagation after the push.
+          export HELM_REGISTRY_CONFIG="$RUNNER_TEMP/anonymous/config.json"
+          for attempt in 1 2 3 4 5; do
+            if helm pull oci://registry-1.docker.io/gradiated/grad --version "$VERSION" \
+              --destination "$RUNNER_TEMP/pulled"; then
+              cmp "dist/grad-$VERSION.tgz" "$RUNNER_TEMP/pulled/grad-$VERSION.tgz"
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1

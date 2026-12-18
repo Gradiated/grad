@@ -239,13 +239,11 @@ Start leased trainers with `GRAD_WORKER_ID=<host_id>`. Drain a leased worker wit
 
 For compatibility with existing deployments, a URL with no TLS options uses an unencrypted connection by default. For remote databases, set `sslmode=verify-full` in the URL or `PGSSLMODE=verify-full` in the environment. The URL takes precedence over `PGSSLMODE`. With `sslmode=prefer`, Grad accepts a server that does not offer TLS but rejects an invalid certificate when TLS is offered.
 
-Set `PGSSLROOTCERT` to a PEM CA bundle to enforce `sslmode=verify-full` (certificate chain + hostname check) across `DATABASE_URL`, `migrate`, and Cloud auth DB connections. For Amazon RDS/Aurora, mount the [AWS RDS global CA bundle](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) via Helm's `database.caBundle`:
+Set `PGSSLROOTCERT` to a PEM CA bundle to enforce `sslmode=verify-full` (certificate chain + hostname check) across `DATABASE_URL`, `migrate`, and Cloud auth DB connections. For Amazon RDS/Aurora, mount the [AWS RDS global CA bundle](https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem) via Helm's `database.caBundle`. Create the ConfigMap, then add `--set database.caBundle.configMap.name=rds-ca` (or the same key in your values file) to the [install command](#2-install-the-chart):
 
 ```bash
 curl -fsSLo global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem
 kubectl -n grad create configmap rds-ca --from-file=ca.pem=global-bundle.pem
-helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version "$GRAD_VERSION" \
-  --namespace grad --reuse-values --set database.caBundle.configMap.name=rds-ca
 ```
 
 Include `sslmode=verify-full` in `DATABASE_URL` as well so connections fail closed if the CA mount is missing.
@@ -407,7 +405,7 @@ helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version 
   --set evals.inferenceBaseUrl=https://vllm.internal.example.com/v1
 ```
 
-Always pass `--version`: without it Helm installs the newest chart, and the chart's version also picks the image tags. To install from a checkout instead, use `server/helm/grad` in place of the `oci://` reference and drop `--version`. Argo CD can use the chart as a Helm source with `repoURL: registry-1.docker.io/gradiated`, `chart: grad` and `targetRevision` set to the version.
+Always pass `--version`: without it Helm installs the newest chart, and the chart's version also picks the image tags. To install from a checkout instead, use `server/helm/grad` in place of the `oci://` reference and drop `--version`. For Argo CD, register `registry-1.docker.io/gradiated` as a Helm repository with `enableOCI: "true"` and no credentials, then use it as the source's `repoURL` with `chart: grad` and `targetRevision` set to the version.
 
 Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint scoped keys for CI and SDKs with `grad keys create`.
 

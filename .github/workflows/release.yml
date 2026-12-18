@@ -355,8 +355,41 @@ jobs:
     secrets: inherit
 
   helm:
-    name: Helm chart
+    name: Package the Helm chart
     needs: [prepare, python-build, cli-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install helm via mise
+        uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
+        with:
+          install_args: helm
+          cache: false
+
+      - name: Package
+        run: |
+          helm lint server/helm/grad --strict
+          helm package server/helm/grad --destination dist
+
+      - name: Upload the chart
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: helm-chart
+          path: dist/grad-${{ needs.prepare.outputs.version }}.tgz
+
+  # Pushes the .tgz packaged above, so the registry digest matches the GitHub Release's
+  # sha256sums.txt. A registry job like PyPI: a Docker Hub failure doesn't hold back the release.
+  helm-publish:
+    name: Publish the Helm chart to Docker Hub
+    needs: [prepare, helm]
     permissions:
       contents: read
     uses: ./.github/workflows/chart.yml
