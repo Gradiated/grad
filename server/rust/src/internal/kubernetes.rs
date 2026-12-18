@@ -9,12 +9,25 @@ use time::OffsetDateTime;
 use tokio::sync::{Mutex, OnceCell, Semaphore};
 
 const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
+/// A passed review is reused this long (seconds), so a deleted pod's token stops
+/// working within a minute while Kubernetes answers.
+const FRESH: i64 = 60;
+/// While reviews fail, a token that passed one this recently (seconds) keeps
+/// working, so a control-plane outage doesn't expire every running job's lease.
+const STALE: i64 = 15 * 60;
 type Accounts = HashMap<String, Vec<String>>;
+/// A passed review: reuse it until `fresh`; while reviews fail, until `stale`.
+#[derive(Clone)]
+struct Passed {
+    fresh: i64,
+    stale: i64,
+    worker: Worker,
+}
 
 pub(super) struct Reviewer {
     accounts: Accounts,
     client: OnceCell<reqwest::Client>,
-    cache: Mutex<HashMap<[u8; 32], (i64, Worker)>>,
+    cache: Mutex<HashMap<[u8; 32], Passed>>,
     capacity: Semaphore,
 }
 fn unavailable() -> Problem {
@@ -166,30 +179,59 @@ impl Reviewer {
         let Some(expiry) = self.expiry(token, now) else {
             return Ok(None);
         };
-        if let Some((_, worker)) = self
-            .cache
-            .lock()
-            .await
-            .get(&digest)
-            .filter(|(valid_until, _)| *valid_until > now)
-        {
-            return Ok(Some(worker.clone()));
+        let cached = self.cache.lock().await.get(&digest).cloned();
+        if let Some(hit) = cached.as_ref().filter(|hit| hit.fresh > now) {
+            return Ok(Some(hit.worker.clone()));
         }
-        let _permit = self.capacity.try_acquire().map_err(|_| unavailable())?;
-        let result = self.review(token).await?;
-        if let Some(worker) = &result {
-            if expiry <= OffsetDateTime::now_utc().unix_timestamp() {
+        let result = match self.capacity.try_acquire() {
+            Ok(_permit) => self.review(token).await,
+            Err(_) => Err(unavailable()),
+        };
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        self.settle(digest, expiry, now, cached, result).await
+    }
+
+    /// Records a review's outcome. A failed review falls back to a recent pass
+    /// (never past the token's `exp`); a rejection is never served from the cache.
+    async fn settle(
+        &self,
+        digest: [u8; 32],
+        expiry: i64,
+        now: i64,
+        cached: Option<Passed>,
+        result: Result<Option<Worker>>,
+    ) -> Result<Option<Worker>> {
+        let worker = match result {
+            Err(error) => {
+                return match cached.filter(|hit| hit.stale > now) {
+                    Some(hit) => Ok(Some(hit.worker)),
+                    None => Err(error),
+                }
+            }
+            Ok(None) => {
+                self.cache.lock().await.remove(&digest);
                 return Ok(None);
             }
-            let mut cache = self.cache.lock().await;
-            if cache.len() >= 4096 {
-                cache.retain(|_, (end, _)| *end > now);
-            }
-            if cache.len() < 4096 {
-                cache.insert(digest, (expiry.min(now + 60), worker.clone()));
-            }
+            Ok(Some(worker)) => worker,
+        };
+        if expiry <= now {
+            return Ok(None);
         }
-        Ok(result)
+        let mut cache = self.cache.lock().await;
+        if cache.len() >= 4096 {
+            cache.retain(|_, hit| hit.stale > now);
+        }
+        if cache.len() < 4096 {
+            cache.insert(
+                digest,
+                Passed {
+                    fresh: expiry.min(now + FRESH),
+                    stale: expiry.min(now + STALE),
+                    worker: worker.clone(),
+                },
+            );
+        }
+        Ok(Some(worker))
     }
 }
 
@@ -216,5 +258,71 @@ mod tests {
         );
         status["user"]["username"] = json!("system:serviceaccount:default:other");
         assert!(reviewer.principal(&status).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_recent_pass_outlasts_a_review_outage_but_never_a_rejection() {
+        let reviewer = Reviewer::new(r#"{"default/grad-worker":["eval"]}"#).unwrap();
+        let worker = || Worker {
+            grant_fingerprint: None,
+            key: "k8s:default/grad-worker/worker-42".into(),
+            kinds: vec!["eval".into()],
+            host: None,
+            gpu_memory_gb: None,
+        };
+        let cached = || reviewer.cache.lock();
+        let (digest, exp, t) = ([7; 32], 10_000, 1_000);
+        let key = |r: Result<Option<Worker>>| r.map(|w| w.map(|w| w.key));
+        // Never reviewed: an outage is a 503.
+        assert!(reviewer
+            .settle(digest, exp, t, None, Err(unavailable()))
+            .await
+            .is_err());
+        // A pass is reused for 60 s, and kept for 15 min as an outage fallback.
+        assert!(key(reviewer
+            .settle(digest, exp, t, None, Ok(Some(worker())))
+            .await)
+        .unwrap()
+        .is_some());
+        let hit = cached().await.get(&digest).cloned().unwrap();
+        assert_eq!((hit.fresh, hit.stale), (t + 60, t + 900));
+        // Past the 60 s reuse, the review fails: the recent pass still holds.
+        let outage = reviewer
+            .settle(digest, exp, t + 600, Some(hit.clone()), Err(unavailable()))
+            .await;
+        assert_eq!(
+            key(outage).unwrap().as_deref(),
+            Some("k8s:default/grad-worker/worker-42")
+        );
+        // Not past 15 minutes, and never past the token's exp.
+        assert!(reviewer
+            .settle(digest, exp, t + 900, Some(hit.clone()), Err(unavailable()))
+            .await
+            .is_err());
+        let near_exp = Passed {
+            stale: t + 100,
+            ..hit.clone()
+        };
+        assert!(reviewer
+            .settle(digest, exp, t + 100, Some(near_exp), Err(unavailable()))
+            .await
+            .is_err());
+        // A rejection is final and drops the fallback.
+        assert!(key(reviewer
+            .settle(digest, exp, t + 120, Some(hit.clone()), Ok(None))
+            .await)
+        .unwrap()
+        .is_none());
+        assert!(cached().await.get(&digest).is_none());
+        assert!(reviewer
+            .settle(digest, exp, t + 180, None, Err(unavailable()))
+            .await
+            .is_err());
+        // An expired token is never cached.
+        assert!(key(reviewer
+            .settle(digest, t, t, None, Ok(Some(worker())))
+            .await)
+        .unwrap()
+        .is_none());
     }
 }
