@@ -13,4 +13,4 @@
 - [ ] Tests cover the change.
 - [ ] `spec/openapi.yaml` and the SDK transports are regenerated, if the API changed.
 - [ ] All four SDKs and the CLI still match, if the change touches the public surface.
-- [ ] `CHANGELOG.md` has a line under `Unreleased`, if users will notice the change.
+- [ ] The PR title describes the change for the changelog. Maintainers can label it `patch` or `minor` to release promptly, or `skip-release` to omit the entry.

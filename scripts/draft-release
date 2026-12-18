@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Run only from a clean checkout of main in the Draft release workflow.
+set -euo pipefail
+
+branch=automation/next-release
+pr=$(gh pr list --base main --head "$branch" --json number --jq '.[0].number // empty')
+if [[ -z "$pr" && "$GITHUB_EVENT_NAME" != schedule && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+  jq -e 'any(.[]; . == "patch" or . == "minor")' <<<"$LABELS" >/dev/null || exit 0
+fi
+
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ -n "$NOTES" && "$NOTES" != NO_CHANGES ]]
+title="chore: release v$VERSION"
+scripts/bump-version "$VERSION"
+python3 - <<'PY'
+import os
+from pathlib import Path
+
+path = Path("CHANGELOG.md")
+lines = path.read_text().splitlines(keepends=True)
+header = f"## [{os.environ['VERSION']}] - "
+index = next(i for i, line in enumerate(lines) if line.startswith(header))
+lines.insert(index + 1, "\n" + os.environ["NOTES"].strip() + "\n")
+path.write_text("".join(lines))
+PY
+scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+git config user.name 'github-actions[bot]'
+git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+git commit -am "$title"
+if git rev-parse --verify --quiet "origin/$branch" >/dev/null &&
+   git diff --quiet "origin/$branch" HEAD && [[ -n "$pr" ]]; then
+  exit 0
+fi
+git push --force-with-lease origin "HEAD:refs/heads/$branch"
+if [[ -z "$pr" ]]; then
+  gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/notes.md"
+else
+  gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/notes.md"
+fi

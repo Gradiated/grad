@@ -184,7 +184,7 @@ We prefer [opening an issue](https://github.com/Gradiated/grad/issues) over a pu
 
 - Keep each PR focused on one change, with tests for what you added or fixed.
 - We generally use [Conventional Commits](https://www.conventionalcommits.org) (`fix(sdk-go): ...`, `feat(api): ...`, `docs: ...`). Common scopes are `api`, `trainer`, `ui`, `codegen`, `cli`, `helm`, `sdk-python`, `sdk-ts`, `sdk-go`, and `sdk-rust`.
-- If your change is something users will notice, add a short bullet under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md).
+- Write a short, user-facing PR title. Release Drafter turns it into a linked changelog entry. Reserve `## Unreleased` for extra context such as migration instructions.
 - Any new or updated GitHub Action in `.github/workflows/` needs to be pinned to a full commit SHA with a version comment (like `uses: actions/checkout@<sha> # v7.0.1`). Running `pinact run` with [pinact](https://github.com/suzuki-shunsuke/pinact) does this for you.
 
 If you're contributing from a fork, CI workflows wait for a maintainer to approve them before running, so don't worry if checks look paused at first. We'll kick them off as soon as we see the PR.
@@ -193,7 +193,22 @@ If you're contributing from a fork, CI workflows wait for a maintainer to approv
 
 *(Maintainers)*
 
-The published packages (server, trainer, Helm chart, all four SDKs, and the CLI) ship on the same version. To cut a release, say `0.4.0`:
+The published packages (server, trainer, Helm chart, all four SDKs, and the CLI) ship on the same version. [Draft release](https://github.com/Gradiated/grad/actions/workflows/draft-release.yml) prepares one release PR at 15:17 UTC daily when there are changes. Maintainers can also run it on `main` at any time.
+
+| Label at merge | Effect |
+| --- | --- |
+| None | Include in the next daily patch. |
+| `patch` | Prepare a patch immediately. |
+| `minor` | Prepare a minor immediately, even if a patch is pending. |
+| `skip-release` | Omit this PR from the notes and version calculation, even with other labels. Its code still ships. |
+
+Each push to `main` refreshes an open release PR. The bot rebuilds `automation/next-release` from `main`, so put corrections in the original PR title or on `main` and rerun Draft release. Release Drafter runs in dry-run mode so the existing publisher can attach assets and create the GitHub Release. If the previous version is still publishing, drafting retries when Release completes.
+
+Approve the bot's workflow runs if GitHub prompts, review the version and notes, then merge the up-to-date release PR **to publish**. The workflow checks the merged tree against the reviewed tree, pushes the tag and dispatches Release on that tag. If the trees differ, inspect intervening changes and correct the version or notes before tagging manually. If dispatch alone fails, run `gh workflow run release.yml --ref v0.4.0` with the actual tag. Never move a published tag.
+
+### Manual releases
+
+Keep major versions, prereleases and first-time crate publication manual. Close any pending bot PR and coordinate the cut before merging more changes. For example, to cut `0.4.0` manually:
 
 1. Bump the version everywhere and roll `## Unreleased` into the new section in `CHANGELOG.md`:
 
