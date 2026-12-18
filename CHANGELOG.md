@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.7.0] - 2026-12-18
+
+- Cloud: call the product's internal API only with service tokens ([#260](https://github.com/Gradiated/grad/pull/260))
+- build Grad images for chart and dashboard changes ([#259](https://github.com/Gradiated/grad/pull/259))
+- Remove legacy import, render and run promotion commands ([#255](https://github.com/Gradiated/grad/pull/255))
+
 - **Breaking (Cloud mode):** grad-server no longer reads `CLOUD_SERVICE_TOKEN` or `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`. Every call to the product's internal API, eval-only versions included (`evals:versions`), uses a service token from `GRAD_CLOUD_TOKEN_URL`, which `BILLING_MODE=cloud` now requires. It also requires `GRAD_CLOUD_INTERNAL_AUDIENCE` or `GRAD_CLOUD_JWT_ISSUER`. The Helm chart drops `secrets.cloudServiceToken`, the `cloud-service-token` Secret key and `cloud.serviceTokenChannels`; remove them from values files, or the schema rejects the upgrade. The chart now requires `cloud.tokenUrl` with `api.billingMode=cloud` or `cloud.internalApiUrl`.
 - **Breaking:** Use `grad datasets import file`, `grad datasets imports`, `grad datasets render` and `grad checkpoints promote`. The old `grad import`, `grad imports`, `grad render` and `grad runs promote` commands have been removed.
 

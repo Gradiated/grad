@@ -13,7 +13,7 @@ export interface ProblemUsedBy {
   runs: Array<{ id: string; name: string }>;
 }
 
-export const SDK_VERSION = "0.6.0";
+export const SDK_VERSION = "0.7.0";
 
 type Env = Record<string, string | undefined>;
 type ProcessLike = { version?: string; env?: Env; platform?: string };
