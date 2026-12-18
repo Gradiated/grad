@@ -72,6 +72,20 @@ case "$*" in
   *) exit 1 ;;
 esac
 MOCK
+# The real repository-wide check runs separately in CI. Exercise the
+# publisher's handling of invalid, superseded and matching SDK versions here.
+sdk=sdks/python/grad/_version.py
+echo '__version__ = "dev"' >> "$sdk"
+if READY="$BASE" scripts/publish-release > result; then exit 1; fi
+grep -F '::error::Expected one valid __version__' result
+: > "$sdk"
+if READY="$BASE" scripts/publish-release > result; then exit 1; fi
+grep -F '::error::Expected one valid __version__' result
+echo '__version__ = "0.6.0"' > "$sdk"
+READY="$BASE" scripts/publish-release
+test ! -e dispatch
+if git --git-dir=remote show-ref --verify --quiet refs/tags/v0.6.1; then exit 1; fi
+echo '__version__ = "0.6.1"' > "$sdk"
 READY=none scripts/publish-release | grep -F 'is waiting for Grad Cloud'
 DECISION=DISMISSED READY="$BASE" scripts/publish-release | grep -F 'lacks AI approval'
 MERGE="$BASE" READY="$BASE" scripts/publish-release | grep -F 'differs from the approved tree'
@@ -89,6 +103,7 @@ for source in "$BASE" "$MERGE"; do
   test "$(cat dispatch)" = release
   test "$(git --git-dir=remote rev-parse v0.6.1)" = "$MERGE"
   rm dispatch
+  echo '__version__ = "0.6.1"  # SDK release' > "$sdk"
 done
 git fetch -q origin --tags
 RUNS=1 READY="$BASE" scripts/publish-release
