@@ -226,7 +226,8 @@ impl Reviewer {
         self.ask(client, &url, own.trim(), token).await
     }
 
-    /// Sends one TokenReview to `url`, as grad-server's own service account `own`.
+    /// Sends one TokenReview to `url`, as grad-server's own service account
+    /// `own`, timed on grad_token_review_duration_seconds.
     async fn ask(
         &self,
         client: &reqwest::Client,
@@ -234,6 +235,15 @@ impl Reviewer {
         own: &str,
         token: &str,
     ) -> Result<Option<Worker>> {
+        let start = Instant::now();
+        let reply = Self::call(client, url, own, token).await;
+        lock(self.reviews)
+            .duration
+            .observe(start.elapsed().as_secs_f64());
+        Ok(self.principal(&reply?["status"]))
+    }
+
+    async fn call(client: &reqwest::Client, url: &str, own: &str, token: &str) -> Result<Value> {
         let mut response=client.post(url).bearer_auth(own).json(&json!({
             "apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":token,"audiences":["grad"]}
         })).send().await.map_err(|_|unavailable())?;
@@ -247,8 +257,7 @@ impl Reviewer {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        Ok(self.principal(&reply["status"]))
+        serde_json::from_slice(&bytes).map_err(|_| unavailable())
     }
 
     pub(super) async fn authenticate(
@@ -270,8 +279,8 @@ impl Reviewer {
         self.settle(digest, expiry, now, result).await
     }
 
-    /// Runs `review` and counts it on the grad_token_review* metrics. With 8
-    /// already in flight, it refuses (`saturated`) without calling Kubernetes.
+    /// Runs `review` and counts its result and time in flight. With 8 already
+    /// in flight, it refuses (`saturated`) without calling Kubernetes.
     async fn counted<F>(&self, review: impl FnOnce() -> F) -> Result<Option<Worker>>
     where
         F: Future<Output = Result<Option<Worker>>>,
@@ -282,18 +291,13 @@ impl Reviewer {
         };
         lock(self.reviews).in_flight += 1;
         let _in_flight = InFlight(self.reviews);
-        let start = Instant::now();
         let result = review().await;
         let outcome = match &result {
             Ok(Some(_)) => Outcome::Authenticated,
             Ok(None) => Outcome::Rejected,
             Err(_) => Outcome::Error,
         };
-        {
-            let mut reviews = lock(self.reviews);
-            reviews.duration.observe(start.elapsed().as_secs_f64());
-            reviews.results[outcome as usize] += 1;
-        }
+        lock(self.reviews).results[outcome as usize] += 1;
         result
     }
 
@@ -528,9 +532,8 @@ mod tests {
         let reviewer = reviewer();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let api = api_server().await;
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let unreachable = format!("http://{}/", closed.local_addr().unwrap());
-        drop(closed);
+        // Binding port 0 never hands out port 1, so no test listens there.
+        let unreachable = "http://127.0.0.1:1/";
         let ask = |url: &str, token: &'static str| {
             let url = url.to_owned();
             let (reviewer, client) = (&reviewer, &client);
@@ -540,7 +543,7 @@ mod tests {
         assert_eq!(key(passed).as_deref(), Some("k8s:default/grad-worker"));
         assert!(key(reviewer.counted(|| ask(&api, "forged")).await).is_none());
         assert!(reviewer
-            .counted(|| ask(&unreachable, "valid"))
+            .counted(|| ask(unreachable, "valid"))
             .await
             .is_err());
         let reviews = counts(&reviewer);
@@ -610,7 +613,8 @@ mod tests {
                 ("saturated", 1)
             ]
         );
-        assert_eq!((reviews.duration.count, reviews.in_flight), (7, 0));
+        // Only calls to Kubernetes are timed, and these reviews made none.
+        assert_eq!((reviews.duration.count, reviews.in_flight), (0, 0));
     }
 
     #[tokio::test]
