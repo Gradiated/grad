@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Exercise the release planner offline with GitHub API responses supplied by the test.
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export GITHUB_REPOSITORY=Gradiated/grad GITHUB_OUTPUT="$tmp/out" PATH="$tmp:$PATH"
+export GITHUB_EVENT_NAME=push LABELS='[]' NOTES='- Fix' TAG=v0.6.0
+cat > "$tmp/gh" <<'MOCK'
+#!/usr/bin/env bash
+case "$*" in
+  *"/pulls "*) jq -r "${!#}" <<< "${PULLS:-[]}" ;;
+  *"/runs "*) [[ "$*" == *"status=failure"* ]] || exit 1; echo "${REQUESTS:-}" ;;
+  *"/runs/2/jobs "*) echo false ;;
+  *"/jobs "*) jq -r "${!#}" <<< "$JOBS" ;;
+  *) exit 1 ;;
+esac
+MOCK
+printf '#!/bin/sh\necho 1700000000\n' > "$tmp/git"
+chmod +x "$tmp/gh" "$tmp/git"
+check() {
+  : > "$GITHUB_OUTPUT"
+  scripts/release-plan
+  diff -u <(printf '%s' "$1") "$GITHUB_OUTPUT"
+}
+check ''
+GITHUB_EVENT_NAME=schedule check $'prepare=true\n'
+GITHUB_EVENT_NAME=workflow_dispatch check $'prepare=true\n'
+GITHUB_EVENT_NAME=workflow_run check ''
+export JOBS='{"jobs":[{"steps":[{"name":"Defer draft for version mismatch","conclusion":"skipped"}]}]}'
+GITHUB_EVENT_NAME=workflow_run REQUESTS=1 check ''
+JOBS=${JOBS/skipped/failure}
+GITHUB_EVENT_NAME=workflow_run REQUESTS=1 check $'prepare=true\n'
+GITHUB_EVENT_NAME=workflow_run REQUESTS=$'2\n1' check $'prepare=true\n'
+LABELS='["patch"]' check $'prepare=true\n'
+LABELS='["minor"]' check $'prepare=true\n'
+if LABELS='patch' scripts/release-plan >"$tmp/error" 2>&1; then exit 1; fi
+grep -q 'JSON array of labels' "$tmp/error"
+export PULLS='[
+  {"number":1,"head":{"repo":{"full_name":"fork"}},"base":{"repo":{"full_name":"grad"}},"user":{"login":"github-actions[bot]"}},
+  {"number":2,"head":{"repo":{"full_name":"grad"}},"base":{"repo":{"full_name":"grad"}},"user":{"login":"someone"}},
+  {"number":3,"head":{"repo":{"full_name":"grad"}},"base":{"repo":{"full_name":"grad"}},"user":{"login":"github-actions[bot]"}}
+]'
+check $'pr=3\nprepare=true\n'
+NOTES=NO_CHANGES check $'pr=3\nclose=true\n'

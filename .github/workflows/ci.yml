@@ -773,6 +773,11 @@ jobs:
       - name: Every package has the same version
         run: scripts/bump-version --check
 
+      - name: Check release planning and changelog rendering
+        run: |
+          scripts/test-release-plan
+          python3 scripts/test_release_notes.py
+
   secrets:
     name: Secret Scan
     runs-on: ubuntu-latest
