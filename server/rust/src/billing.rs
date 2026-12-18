@@ -298,9 +298,11 @@ impl Billing {
                 "Cloud billing requires GRAD_CLOUD_GATEWAY_URL for evaluations.",
             ));
         }
-        if setting("GRAD_CLOUD_TOKEN_URL").is_none() {
+        if !setting("GRAD_CLOUD_TOKEN_URL").is_some_and(|s| cloud::base(&s).is_some())
+            || setting("GRAD_CLOUD_CLIENT_ASSERTION_FILE").is_none()
+        {
             return Err(ServerError::Configuration(
-                "Cloud billing requires GRAD_CLOUD_TOKEN_URL.",
+                "Cloud billing requires a valid GRAD_CLOUD_TOKEN_URL and GRAD_CLOUD_CLIENT_ASSERTION_FILE.",
             ));
         }
         let url = |key| {

@@ -173,6 +173,7 @@ grad-server requests a fresh client-credentials `grada_` token for each call to 
 | `billing_usage` | `POST /api/internal/v1/billing/usage-events` | `billing:usage` |
 | `integrations` | `/api/internal/v1/training/workspaces/{ws}/integrations…` | `integrations:resolve` |
 | `eval_versions` | `POST /api/internal/v1/training/eval-versions` | `evals:versions` |
+| `traces` | `POST /api/internal/v1/training/traces:pull` | `traces:pull` (the product does not grant it yet; `GRAD_CLOUD_TRACES_ENABLED` stays off) |
 
 There is no shared static token: an unreachable token endpoint makes the call fail with `503`.
 
@@ -199,9 +200,9 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 
 ## Integrations
 
-In Cloud mode (`AUTH_MODE=cloud`), integrations always live in the main Gradiated API: one `integrations` table, next to the workspace's GitHub and Slack ones, with credentials encrypted under its KMS key. grad never uses its own `grad_integrations` table on Cloud. If migration 0026 made rows there from old workspace secrets, grad ignores them and logs once at boot `N local integrations are ignored in Cloud mode` (a count only). The public `/v1/integrations` API is the same as self-hosted: grad proxies it to the main API, and the console calls the main API directly. Sources, imports and loggers store the integration's id, which grad treats as an opaque string (a UUID on Cloud, `int_…` self-hosted). Without `CLOUD_INTERNAL_API_URL` and `CLOUD_SERVICE_TOKEN`, integrations answer `503 integrations_unavailable`, and boot logs a warning.
+In Cloud mode (`AUTH_MODE=cloud`), integrations always live in the main Gradiated API: one `integrations` table, next to the workspace's GitHub and Slack ones, with credentials encrypted under its KMS key. grad never uses its own `grad_integrations` table on Cloud. If migration 0026 made rows there from old workspace secrets, grad ignores them and logs once at boot `N local integrations are ignored in Cloud mode` (a count only). The public `/v1/integrations` API is the same as self-hosted: grad proxies it to the main API, and the console calls the main API directly. Sources, imports and loggers store the integration's id, which grad treats as an opaque string (a UUID on Cloud, `int_…` self-hosted). Without `CLOUD_INTERNAL_API_URL` and the service-token settings (`GRAD_CLOUD_TOKEN_URL`, `GRAD_CLOUD_CLIENT_ASSERTION_FILE`), integration calls answer `503`.
 
-grad calls the main API with its service token under `/api/internal/v1/training/workspaces/{ws}/integrations`:
+grad calls the main API with an `integrations:resolve` service token under `/api/internal/v1/training/workspaces/{ws}/integrations`:
 
 | Route | Use |
 | --- | --- |

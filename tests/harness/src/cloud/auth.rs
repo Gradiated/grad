@@ -238,6 +238,7 @@ impl Issuer {
                         | "billing:prices"
                         | "integrations:resolve"
                         | "evals:versions"
+                        | "traces:pull"
                 ) {
                     return error("invalid_scope");
                 }

@@ -739,6 +739,7 @@ jobs:
               --set api.authMode=cloud \
               --set api.billingMode=cloud \
               --set cloud.internalApiUrl=https://api.gradiated.com \
+              --set cloud.tokenUrl=https://api.gradiated.com/api/auth/oauth2/token \
               --set workers.train.enabled=false
             echo ---
             # Cloud with grad-server's token client: a projected service-account token as its assertion.

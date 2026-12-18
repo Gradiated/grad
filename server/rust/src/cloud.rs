@@ -260,7 +260,7 @@ pub(crate) mod keys;
 mod legacy;
 mod transport;
 pub(crate) use deployments::routes;
-pub(crate) use transport::{channel, request};
+pub(crate) use transport::{channel, request, traces};
 pub(crate) fn is_session(headers: &HeaderMap) -> bool {
     token(headers).is_ok_and(|t| t.kind == TokenKind::Access)
 }

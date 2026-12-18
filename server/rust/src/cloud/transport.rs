@@ -39,7 +39,7 @@ pub(super) fn internal(path: &str) -> Result<Url> {
 
 pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<String> {
     let endpoint = base(&setting("GRAD_CLOUD_TOKEN_URL")?).ok_or_else(Problem::unavailable)?;
-    let resource = match env::var("GRAD_CLOUD_INTERNAL_AUDIENCE") {
+    let resource = match setting("GRAD_CLOUD_INTERNAL_AUDIENCE") {
         Ok(resource) => resource,
         Err(_) => format!(
             "{}/internal",
@@ -208,6 +208,7 @@ pub(crate) async fn channel(
         "billing_check" => "billing:check",
         "billing_usage" => "billing:usage",
         "eval_versions" => "evals:versions",
+        "traces" => "traces:pull",
         _ => return Err(Problem::unavailable()),
     };
     let credential = authorize(scope, None).await?;
@@ -218,4 +219,9 @@ pub(crate) async fn channel(
 
 pub(crate) async fn request(method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
     channel("integrations", method, internal(path)?.as_str(), body).await
+}
+
+pub(crate) async fn traces(body: &Value) -> Result<Value> {
+    let url = internal("/api/internal/v1/training/traces:pull")?;
+    channel("traces", Method::POST, url.as_str(), Some(body)).await
 }

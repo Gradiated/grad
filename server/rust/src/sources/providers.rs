@@ -505,12 +505,7 @@ async fn source_page(
         }
     }
     let body = json!({"workspace_id":ws,"filter":filter,"cursor":req["cursor"],"limit":500});
-    let v = crate::cloud::request(
-        reqwest::Method::POST,
-        "/api/internal/v1/training/traces:pull",
-        Some(&body),
-    )
-    .await?;
+    let v = crate::cloud::traces(&body).await?;
     if !v["records"].is_array() || !v["has_more"].is_boolean() {
         return Err(unavailable());
     }

@@ -217,6 +217,7 @@ fn authorized(path: &str, claims: Option<&Value>) -> bool {
         "/api/internal/v1/billing/check" => "billing:check",
         "/api/internal/v1/billing/usage-events" => "billing:usage",
         "/api/internal/v1/training/eval-versions" => "evals:versions",
+        "/api/internal/v1/training/traces:pull" => "traces:pull",
         _ if path.contains("/integrations/") => "integrations:resolve",
         _ => return false,
     };
