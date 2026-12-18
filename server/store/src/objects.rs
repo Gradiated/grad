@@ -129,9 +129,29 @@ fn unexpected<T>(result: &Result<T, StoreError>) -> bool {
         .is_err_and(|e| !matches!(e, StoreError::NotFound))
 }
 
+/// Why an observed call failed. A local file the call reads (`Local`) is not
+/// the store, so only `Store` failures count.
+enum Failure {
+    Store(StoreError),
+    Local(StoreError),
+}
+
+impl From<StoreError> for Failure {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl Failure {
+    fn local(e: std::io::Error) -> Self {
+        Self::Local(e.into())
+    }
+}
+
 /// One object storage call, observed on grad_storage_operation_duration_seconds
-/// when dropped (even unfinished) and counted on
-/// grad_storage_operation_errors_total when it failed.
+/// when dropped and counted on grad_storage_operation_errors_total unless it
+/// finished well. A call dropped unfinished counts: callers give up on a
+/// stalled store by timing it out.
 struct Call {
     op: &'static str,
     start: Instant,
@@ -143,7 +163,7 @@ impl Call {
         Self {
             op,
             start: Instant::now(),
-            failed: false,
+            failed: true,
         }
     }
 }
@@ -157,12 +177,12 @@ impl Drop for Call {
 
 async fn observe<T>(
     op: &'static str,
-    call: impl Future<Output = Result<T, StoreError>>,
+    call: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, StoreError> {
     let mut timer = Call::start(op);
     let result = call.await;
-    timer.failed = unexpected(&result);
-    result
+    timer.failed = matches!(&result, Err(Failure::Store(e)) if !matches!(e, StoreError::NotFound));
+    result.map_err(|(Failure::Store(e) | Failure::Local(e))| e)
 }
 
 /// Every object under some prefixes. Each page it waits for is one listOlder call.
@@ -434,7 +454,7 @@ impl Objects {
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let path = Self::path(key)?;
         observe("delete", async {
-            self.client()?.delete(&path).await.map_err(err)
+            Ok(self.client()?.delete(&path).await.map_err(err)?)
         })
         .await
     }
@@ -444,7 +464,7 @@ impl Objects {
     pub(crate) async fn head_meta(&self, key: &str) -> Result<ObjectMeta, StoreError> {
         let path = Self::path(key)?;
         observe("head", async {
-            self.client()?.head(&path).await.map_err(err)
+            Ok(self.client()?.head(&path).await.map_err(err)?)
         })
         .await
     }
@@ -456,7 +476,7 @@ async fn get_range(
     range: std::ops::Range<u64>,
 ) -> Result<bytes::Bytes, StoreError> {
     observe("getRange", async {
-        client.get_range(path, range).await.map_err(err)
+        Ok(client.get_range(path, range).await.map_err(err)?)
     })
     .await
 }
@@ -519,23 +539,20 @@ impl Objects {
             if size > S3_SINGLE_PUT_MAX_BYTES {
                 return Err(StoreError::InvalidRecord);
             }
-            let upload = self.put_file_s3_single(clients, path, file, size, sha256);
+            let digest = upload::digest(sha256)?;
+            let upload = self.put_file_s3_single(clients, path, file, size, digest);
             return observe("put", upload).await;
         }
         observe("put", self.put_file_multipart(path, file)).await
     }
 
-    async fn put_file_multipart(
-        &self,
-        path: Path,
-        file: &std::path::Path,
-    ) -> Result<(), StoreError> {
+    async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
-        let mut reader = tokio::fs::File::open(file).await?;
+        let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
         let mut writer = object_store::buffered::BufWriter::new(self.client()?, path);
         let mut buf = vec![0; 1024 * 1024];
         loop {
-            let count = reader.read(&mut buf).await?;
+            let count = reader.read(&mut buf).await.map_err(Failure::local)?;
             if count == 0 {
                 break;
             }
@@ -544,7 +561,10 @@ impl Objects {
                 .await
                 .map_err(err)?;
         }
-        tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
+        // Shutting the writer down completes the upload in the store.
+        tokio::io::AsyncWriteExt::shutdown(&mut writer)
+            .await
+            .map_err(|_| StoreError::Storage)?;
         Ok(())
     }
 
@@ -554,12 +574,12 @@ impl Objects {
         path: Path,
         file: &std::path::Path,
         size: u64,
-        sha256: &str,
-    ) -> Result<(), StoreError> {
+        digest: [u8; 32],
+    ) -> Result<(), Failure> {
         use std::time::Duration;
 
         let key = path.as_ref();
-        let upload = clients.sign_put(&path, sha256, size, false).await?;
+        let upload = clients.sign_put(&path, digest, size, false).await?;
         // Bound each attempt so a stalled connection cannot hang renew_while indefinitely.
         let attempt_timeout = Duration::from_secs(120 + size / (1024 * 1024));
         const MAX_ATTEMPTS: u32 = 6;
@@ -571,7 +591,7 @@ impl Objects {
                     .min(5_000);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            let handle = tokio::fs::File::open(file).await?;
+            let handle = tokio::fs::File::open(file).await.map_err(Failure::local)?;
             let stream = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
             let mut req = clients
                 .http
@@ -607,14 +627,14 @@ impl Objects {
                         continue;
                     }
                     eprintln!("S3 PUT {key} failed ({status}): {body}");
-                    return Err(StoreError::Storage);
+                    return Err(StoreError::Storage.into());
                 }
                 Ok(Err(error)) => {
                     if attempt + 1 < MAX_ATTEMPTS {
                         continue;
                     }
                     eprintln!("S3 PUT {key} failed: {error}");
-                    return Err(StoreError::Storage);
+                    return Err(StoreError::Storage.into());
                 }
                 Err(_) => {
                     if attempt + 1 < MAX_ATTEMPTS {
@@ -624,11 +644,11 @@ impl Objects {
                         "S3 PUT {key} timed out after {}s",
                         attempt_timeout.as_secs()
                     );
-                    return Err(StoreError::Storage);
+                    return Err(StoreError::Storage.into());
                 }
             }
         }
-        Err(StoreError::Storage)
+        Err(StoreError::Storage.into())
     }
     pub async fn signed_get(&self, key: &str) -> Result<Option<String>, StoreError> {
         self.signed_get_for(key, 3600).await
@@ -701,7 +721,7 @@ impl Objects {
     pub async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
         let (from, to) = (Self::path(from)?, Self::path(to)?);
         observe("copy", async {
-            self.client()?.copy(&from, &to).await.map_err(err)
+            Ok(self.client()?.copy(&from, &to).await.map_err(err)?)
         })
         .await
     }
@@ -710,6 +730,39 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_finished_store_failures_and_cancelled_calls_count() {
+        use std::time::Duration;
+        let count = |op: &str| {
+            let ops = crate::metrics::storage_ops();
+            let calls = ops.durations.get(op).map_or(0, |h| h.count);
+            (calls, ops.errors.get(op).copied().unwrap_or(0))
+        };
+        // Ops no real call uses, so parallel tests can't move them.
+        let _ = observe("test-ok", async { Ok(()) }).await;
+        let _ = observe::<()>("test-missing", async { Err(StoreError::NotFound.into()) }).await;
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let _ = observe::<()>("test-local", async { Err(Failure::local(gone)) }).await;
+        let _ = observe::<()>("test-store", async { Err(StoreError::Storage.into()) }).await;
+        let stalled = observe::<()>("test-stalled", std::future::pending());
+        assert!(tokio::time::timeout(Duration::from_millis(10), stalled)
+            .await
+            .is_err());
+        assert_eq!(count("test-ok"), (1, 0));
+        assert_eq!(count("test-missing"), (1, 0));
+        assert_eq!(count("test-local"), (1, 0));
+        assert_eq!(count("test-store"), (1, 1));
+        assert_eq!(count("test-stalled"), (1, 1));
+
+        // A source file that is gone is not a storage failure.
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Objects::local(dir.path().into());
+        let before = count("put").1;
+        let missing = dir.path().join("missing");
+        assert!(objects.put_file("ws/a/b", &missing).await.is_err());
+        assert_eq!(count("put").1, before);
+    }
     #[tokio::test]
     async fn presigned_links_use_the_callers_endpoint() {
         let b = AmazonS3Builder::new()

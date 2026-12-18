@@ -35,9 +35,20 @@ impl Objects {
             return Ok(None);
         };
         let path = Self::path(key)?;
-        let upload = clients.sign_put(&path, sha256, size, for_client);
-        observe("presignUpload", upload).await.map(Some)
+        let digest = digest(sha256)?;
+        observe("presignUpload", async {
+            Ok(clients.sign_put(&path, digest, size, for_client).await?)
+        })
+        .await
+        .map(Some)
     }
+}
+
+/// A hex SHA-256 as bytes, checked before any call is observed.
+pub(super) fn digest(sha256: &str) -> Result<[u8; 32], StoreError> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(sha256, &mut digest).map_err(|_| StoreError::InvalidRecord)?;
+    Ok(digest)
 }
 
 impl S3Clients {
@@ -45,7 +56,7 @@ impl S3Clients {
     pub(super) async fn sign_put(
         &self,
         path: &object_store::path::Path,
-        sha256: &str,
+        digest: [u8; 32],
         size: u64,
         for_client: bool,
     ) -> Result<SignedUpload, StoreError> {
@@ -54,8 +65,6 @@ impl S3Clients {
         } else {
             &self.internal
         };
-        let mut digest = [0; 32];
-        hex::decode_to_slice(sha256, &mut digest).map_err(|_| StoreError::InvalidRecord)?;
         let headers = BTreeMap::from([
             ("content-length", size.to_string()),
             ("x-amz-checksum-sha256", STANDARD.encode(digest)),
