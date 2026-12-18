@@ -1575,35 +1575,45 @@ fn redact_secrets(text: &str) -> (String, bool) {
     }
 
     // 2. Redact known prefixed API keys / tokens.
-    // Tuple: (prefix, min_tail_len, require_digit_in_tail)
-    const PREFIXES: &[(&str, usize, bool)] = &[
-        ("grad_", 16, true),
-        ("grado_", 16, true),
-        ("sk-ant-", 16, false),
-        ("sk-proj-", 16, false),
-        ("sk-", 20, true),
-        ("ghp_", 20, false),
-        ("gho_", 20, false),
-        ("ghu_", 20, false),
-        ("ghs_", 20, false),
-        ("ghr_", 20, false),
-        ("github_pat_", 20, false),
-        ("phc_", 20, false),
-        ("phx_", 20, false),
-        ("hf_", 20, true),
+    // Tuple: (prefix, min_tail_len, require_digit_or_upper_in_tail, allow_dots_in_tail)
+    const PREFIXES: &[(&str, usize, bool, bool)] = &[
+        ("grad_", 16, true, false),
+        ("grado_", 16, true, true),
+        ("grada_", 16, false, true),
+        ("gradr_", 16, false, true),
+        ("gradwt_", 16, false, true),
+        ("sk-ant-", 16, false, false),
+        ("sk-proj-", 16, false, false),
+        ("sk-", 20, true, false),
+        ("ghp_", 20, false, false),
+        ("gho_", 20, false, false),
+        ("ghu_", 20, false, false),
+        ("ghs_", 20, false, false),
+        ("ghr_", 20, false, false),
+        ("github_pat_", 20, false, false),
+        ("phc_", 20, false, false),
+        ("phx_", 20, false, false),
+        ("hf_", 20, true, false),
     ];
-    for &(prefix, min_tail, require_digit) in PREFIXES {
+    for &(prefix, min_tail, require_digit_or_upper, allow_dots) in PREFIXES {
         let mut search_from = 0;
         while let Some(rel) = out[search_from..].find(prefix) {
             let idx = search_from + rel;
             let tail_start = idx + prefix.len();
             let token_len = out[tail_start..]
                 .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-')
+                        || (allow_dots && *b == b'.')
+                })
                 .count();
             let tail = &out[tail_start..tail_start + token_len];
-            let has_digit = !require_digit || tail.bytes().any(|b| b.is_ascii_digit());
-            if has_word_boundary_before(&out, idx) && token_len >= min_tail && has_digit {
+            let has_entropy_char = !require_digit_or_upper
+                || tail
+                    .bytes()
+                    .any(|b| b.is_ascii_digit() || b.is_ascii_uppercase());
+            if has_word_boundary_before(&out, idx) && token_len >= min_tail && has_entropy_char {
                 let end = tail_start + token_len;
                 out.replace_range(idx..end, "[REDACTED]");
                 redacted = true;
@@ -1633,11 +1643,15 @@ fn redact_secrets(text: &str) -> (String, bool) {
         }
     }
 
-    // 4. Redact `Bearer <token>` headers with long tokens.
+    // 4. Redact case-insensitive `Bearer <token>` headers with long tokens.
     let mut search_from = 0;
-    while let Some(rel) = out[search_from..].find("Bearer ") {
+    while search_from < out.len() {
+        let lower_slice = out[search_from..].to_ascii_lowercase();
+        let Some(rel) = lower_slice.find("bearer ") else {
+            break;
+        };
         let idx = search_from + rel;
-        let tok_start = idx + "Bearer ".len();
+        let tok_start = idx + "bearer ".len();
         let tok_len = out[tok_start..]
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -1648,6 +1662,30 @@ fn redact_secrets(text: &str) -> (String, bool) {
             search_from = tok_start + "[REDACTED]".len();
         } else {
             search_from = tok_start;
+        }
+    }
+
+    // 5. Redact bare 3-segment JWTs (`eyJ... . eyJ... . ...`).
+    let mut search_from = 0;
+    while let Some(rel) = out[search_from..].find("eyJ") {
+        let idx = search_from + rel;
+        let tok_len = out[idx..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        let candidate = &out[idx..idx + tok_len];
+        let mut parts = candidate.split('.');
+        let is_jwt = matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(h), Some(p), Some(s), None)
+                if h.len() >= 10 && p.starts_with("eyJ") && p.len() >= 10 && s.len() >= 10
+        );
+        if has_word_boundary_before(&out, idx) && is_jwt {
+            out.replace_range(idx..idx + tok_len, "[REDACTED]");
+            redacted = true;
+            search_from = idx + "[REDACTED]".len();
+        } else {
+            search_from = idx + 3;
         }
     }
 
@@ -1681,9 +1719,28 @@ mod tests {
         assert_eq!(clean_aws, "key [REDACTED] ok");
 
         let (clean_bearer, changed_bearer) =
-            redact_secrets("Authorization: Bearer eyJhbGciOiJFUzI1NiJ9.payload.sig");
+            redact_secrets("Authorization: bearer eyJhbGciOiJFUzI1NiJ9.payload.sig");
         assert!(changed_bearer);
-        assert_eq!(clean_bearer, "Authorization: Bearer [REDACTED]");
+        assert_eq!(clean_bearer, "Authorization: bearer [REDACTED]");
+
+        let synthetic_jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJFUzI1NiJ9", "eyJzdWIiOiJ1c2VyIn0", "sig1234567890"
+        );
+        let digitless_grad = format!(
+            "{}{}",
+            "grad_", "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEfGhIjKlMnOpQ"
+        );
+        let digitless_hf = format!("{}{}", "hf_", "AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEf");
+        let oauth_input = format!(
+            "grada_eyJhbGciOiJFUzI1NiJ9.abc gradr_1234567890abcdef1234 gradwt_1234567890abcdef1234 {synthetic_jwt} {digitless_grad} {digitless_hf}"
+        );
+        let (clean_oauth, changed_oauth) = redact_secrets(&oauth_input);
+        assert!(changed_oauth);
+        assert_eq!(
+            clean_oauth,
+            "[REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+        );
 
         let normal = "grad train --lr auto worked well, wish grad_lr docs explained scaling";
         let (same, changed_normal) = redact_secrets(normal);
