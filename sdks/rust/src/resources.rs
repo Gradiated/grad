@@ -282,6 +282,21 @@ impl Keys<'_> {
         .await
     }
 
+    /// Create a key without scopes: an `admin` key on a self-hosted server,
+    /// or one with the caller's role on Gradiated Cloud (after `grad login`).
+    /// `expires_at` (RFC 3339) is for Cloud. The secret is only returned here.
+    pub async fn create_unscoped(
+        &self,
+        name: &str,
+        expires_at: Option<&str>,
+    ) -> Result<CreatedApiKey> {
+        let mut body = json!({ "name": name });
+        if let Some(at) = expires_at {
+            body["expires_at"] = json!(at);
+        }
+        get(self.c, Req::post("/v1/keys").json(body)).await
+    }
+
     pub async fn get(&self, id: &str) -> Result<ApiKey> {
         check_path_param("key id", id)?;
         get(self.c, Req::get(format!("/v1/keys/{}", seg(id)))).await

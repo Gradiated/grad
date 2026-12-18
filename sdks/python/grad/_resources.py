@@ -1607,9 +1607,19 @@ def _json(text: str) -> Any:
 class Keys(_Resource):
     """``client.keys``: scoped workspace API keys."""
 
-    def create(self, *, name: str, scopes: Sequence[str]) -> CreatedApiKey:
-        """Create a key; the returned ``secret`` is shown only once."""
-        return CreatedApiKey.from_api(self._wire.create_api_key({"name": h.check_slug(name, "key name"), "scopes": list(scopes)}), self._client)
+    def create(self, *, name: str, scopes: Sequence[str] | None = None, expires_at: str | None = None) -> CreatedApiKey:
+        """Create a key; the returned ``secret`` is shown only once.
+
+        Without ``scopes`` it is an ``admin`` key on a self-hosted server, or one
+        with your role on Gradiated Cloud (after ``grad login``). ``expires_at``
+        (RFC 3339) is Cloud-only.
+        """
+        body: dict[str, Any] = {"name": h.check_slug(name, "key name")}
+        if scopes is not None:
+            body["scopes"] = list(scopes)
+        if expires_at is not None:
+            body["expires_at"] = expires_at
+        return CreatedApiKey.from_api(self._wire.create_api_key(body), self._client)
 
     def get(self, key_id: str) -> ApiKey:
         """Get a workspace API key by id (metadata only)."""

@@ -116,6 +116,19 @@ impl Cloud {
                 _ => unauthorized(),
             })
     }
+    /// A member's own first-party login (grad or the console), not an MCP
+    /// agent's or any other delegated token.
+    fn is_direct(&self, p: &gradiated_auth::Principal) -> bool {
+        p.is_user()
+            && self.clients.contains(&p.client_id)
+            && p.act.is_none()
+            && p.has_scope("training")
+    }
+    /// Whether the request carries a direct login (see `is_direct`).
+    pub(crate) async fn is_login(&self, headers: &HeaderMap) -> Result<bool> {
+        let raw = token(headers)?;
+        Ok(raw.kind == TokenKind::Access && self.is_direct(&self.verify(raw.secret).await?))
+    }
     pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Principal> {
         let raw = token(headers)?;
         let (row, limit) = match raw.kind {
@@ -124,9 +137,7 @@ impl Cloud {
                 let (Subject::User(user), Some(ws), Some(org)) = (&p.subject, p.ws, p.org) else {
                     return Err(unauthorized());
                 };
-                let direct = self.clients.contains(&p.client_id)
-                    && p.act.is_none()
-                    && p.has_scope("training");
+                let direct = self.is_direct(&p);
                 let mcp = p.client_id == "service:mcp"
                     && p.act.as_deref() == Some("service:mcp")
                     && p.scopes == ["training:mcp"];
@@ -245,6 +256,7 @@ pub(crate) async fn service(
 }
 
 mod deployments;
+pub(crate) mod keys;
 mod legacy;
 mod transport;
 pub(crate) use deployments::routes;
@@ -337,6 +349,47 @@ mod tests {
                 assert!(config.is_ok());
             }
         }
+    }
+
+    #[test]
+    fn only_a_direct_login_is_a_login() {
+        let cloud = Cloud::read(&|key| match key {
+            "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+            "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+            "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            _ => None,
+        })
+        .unwrap();
+        let login = |client: &str, act: Option<&str>, scopes: &[&str]| gradiated_auth::Principal {
+            subject: Subject::User(uuid::Uuid::nil()),
+            client_id: client.into(),
+            org: Some(uuid::Uuid::nil()),
+            ws: Some(uuid::Uuid::nil()),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            act: act.map(str::to_owned),
+            jti: None,
+            iat: 0,
+            exp: 0,
+        };
+        assert!(cloud.is_direct(&login("grad-cli", None, &["training"])));
+        assert!(cloud.is_direct(&login(
+            "gradiated-console",
+            None,
+            &["training", "offline_access"]
+        )));
+        // An MCP agent's token, another client's, a delegated one, or one
+        // without the training scope cannot manage keys.
+        assert!(!cloud.is_direct(&login(
+            "service:mcp",
+            Some("service:mcp"),
+            &["training:mcp"]
+        )));
+        assert!(!cloud.is_direct(&login("third-party-app", None, &["training"])));
+        assert!(!cloud.is_direct(&login("grad-cli", Some("service:grad"), &["training"])));
+        assert!(!cloud.is_direct(&login("grad-cli", None, &["mcp"])));
+        let mut service = login("grad-cli", None, &["training"]);
+        service.subject = Subject::Service("service:grad".into());
+        assert!(!cloud.is_direct(&service));
     }
 
     #[test]

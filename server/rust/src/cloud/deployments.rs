@@ -130,7 +130,24 @@ async fn forward(
     Ok((status, Json(response)))
 }
 
-pub(super) fn product_error(status: StatusCode, data: Value) -> Problem {
+pub(super) fn product_error(
+    status: StatusCode,
+    data: Value,
+    kind: transport::ResponseKind,
+) -> Problem {
+    let (fallback, title, detail) = if kind == transport::ResponseKind::Keys {
+        (
+            "key_request_failed",
+            "Key request failed",
+            "Cloud declined this key request.",
+        )
+    } else {
+        (
+            "deploy_failed",
+            "Deploy failed",
+            "Cloud declined this deployment request.",
+        )
+    };
     if status == StatusCode::UNAUTHORIZED {
         return Problem::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -152,14 +169,12 @@ pub(super) fn product_error(status: StatusCode, data: Value) -> Problem {
                 && s.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         })
-        .unwrap_or("deploy_failed");
+        .unwrap_or(fallback);
     Problem::new(
         mapped,
         code,
-        data["title"].as_str().unwrap_or("Deploy failed"),
-        data["detail"]
-            .as_str()
-            .unwrap_or("Cloud declined this deployment request."),
+        data["title"].as_str().unwrap_or(title),
+        data["detail"].as_str().unwrap_or(detail),
     )
 }
 
@@ -171,11 +186,23 @@ mod tests {
     #[test]
     fn delegated_auth_is_distinct_from_user_login_and_billing() {
         for (input, expected) in [(401, 503), (402, 403), (404, 404), (429, 429), (500, 502)] {
-            let error = product_error(
-                StatusCode::from_u16(input).unwrap(),
-                json!({"code": "invalid/problem"}),
-            );
-            assert_eq!(error.status.as_u16(), expected);
+            for kind in [
+                transport::ResponseKind::Deployment,
+                transport::ResponseKind::Keys,
+            ] {
+                let error = product_error(
+                    StatusCode::from_u16(input).unwrap(),
+                    json!({"code": "invalid/problem"}),
+                    kind,
+                );
+                assert_eq!(error.status.as_u16(), expected);
+            }
         }
+        let keys = product_error(
+            StatusCode::NOT_FOUND,
+            json!({}),
+            transport::ResponseKind::Keys,
+        );
+        assert_eq!(keys.code(), "key_request_failed");
     }
 }

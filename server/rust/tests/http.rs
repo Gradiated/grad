@@ -809,4 +809,28 @@ async fn control(api: &Api) {
     assert_eq!(api.get("/v1/usage").await["data"], json!([]));
     data(api.request(Method::DELETE, &path), 200).await;
     data(limited("/v1/runs"), 401).await;
+
+    // No scopes (today's `grad keys create`) is an admin key; expiry is Cloud-only.
+    let admin = data(
+        api.request(Method::POST, "/v1/keys")
+            .json(&json!({"name":"full"})),
+        201,
+    )
+    .await;
+    assert_eq!(admin["key"]["scopes"], json!(["admin"]));
+    let full = admin["secret"].as_str().unwrap();
+    data(
+        api.client
+            .get(format!("{}/v1/keys", api.url))
+            .bearer_auth(full),
+        200,
+    )
+    .await;
+    for body in [
+        json!({"name":"empty","scopes":[]}),
+        json!({"name":"null","scopes":null}),
+        json!({"name":"expiring","expires_at":"2099-01-01T00:00:00Z"}),
+    ] {
+        data(api.request(Method::POST, "/v1/keys").json(&body), 422).await;
+    }
 }

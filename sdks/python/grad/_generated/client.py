@@ -33,6 +33,7 @@ ApiKey = TypedDict(
         "scopes": "list[ApiKeyScope]",
         "created_at": "str",
         "revoked_at": "str | None",
+        "expires_at": "NotRequired[str | None]",
     },
 )
 
@@ -325,7 +326,8 @@ CreateApiKeyRequest = TypedDict(
     "CreateApiKeyRequest",
     {
         "name": "str",
-        "scopes": "list[ApiKeyScope]",
+        "scopes": "NotRequired[list[ApiKeyScope]]",
+        "expires_at": "NotRequired[str | None]",
     },
 )
 
@@ -3266,7 +3268,7 @@ WaitTrainerOpsResponse = TypedDict(
 )
 
 SCHEMA_FIELDS: dict[str, frozenset[str]] = {
-    "ApiKey": frozenset({"created_at", "id", "name", "prefix", "revoked_at", "scopes", "workspace_id"}),
+    "ApiKey": frozenset({"created_at", "expires_at", "id", "name", "prefix", "revoked_at", "scopes", "workspace_id"}),
     "Artifact": frozenset({"base_model", "checkpoint_id", "console_url", "created_at", "eval_report", "format", "id", "manifest", "name", "provenance", "recipe_kind", "run_id", "sha256", "size_bytes", "version", "workspace_id"}),
     "ArtifactDownloadUrl": frozenset({"expires_at", "filename", "sha256", "size_bytes", "url"}),
     "ArtifactImport": frozenset({"artifact_id", "attempt", "base_model", "created_at", "error", "error_code", "format", "id", "name", "source", "status", "updated_at", "workspace_id"}),
@@ -3286,7 +3288,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CompleteTrainerJobRequest": frozenset({"attempt", "dataset_result", "error", "error_code", "eval_report", "examples", "fold", "format", "import_summary", "manifest", "reason", "retry_after_seconds", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
     "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status", "trainer"}),
     "CompletedEvent": frozenset({"attempt", "run", "run_id", "seq", "status", "timestamp", "type"}),
-    "CreateApiKeyRequest": frozenset({"name", "scopes"}),
+    "CreateApiKeyRequest": frozenset({"expires_at", "name", "scopes"}),
     "CreateArtifactImportRequest": frozenset({"base_model", "format", "name", "source"}),
     "CreateDatasetExportRequest": frozenset({"format", "include_raw", "version"}),
     "CreateDatasetRequest": frozenset({"metadata", "name"}),
@@ -3703,7 +3705,7 @@ class GeneratedApiClient:
         return cast("RunCounts", self._t.request("GET", "/v1/runs/counts", query={"q": q}, timeout=timeout))
 
     def create_api_key(self, body: CreateApiKeyRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> CreatedApiKey:
-        """Create a scoped workspace API key (trainer worker keys are platform config, not keys)."""
+        """Create a workspace API key (trainer worker keys are platform config, not keys)."""
         return cast("CreatedApiKey", self._t.request("POST", "/v1/keys", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def create_artifact_import(self, body: CreateArtifactImportRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> ArtifactImport:

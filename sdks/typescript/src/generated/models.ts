@@ -21,13 +21,15 @@ export interface ApiKey {
   workspaceId: string;
   /** Key name. */
   name: string;
-  /** The first 12 characters of the secret, to tell keys apart. */
+  /** The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no prefix). */
   prefix: string;
-  /** What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. */
+  /** What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Empty on Gradiated Cloud, where a key has its creator's role. */
   scopes: Array<ApiKeyScope>;
   createdAt: string;
   /** When the key was revoked; null while it works. */
   revokedAt: string | null;
+  /** Gradiated Cloud: when the key stops working; null if it does not expire. */
+  expiresAt?: string | null | undefined;
 }
 
 /** `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them. */
@@ -289,8 +291,10 @@ export interface CompletedEvent {
 export interface CreateApiKeyRequest {
   /** Key name. */
   name: string;
-  /** The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope. */
-  scopes: Array<ApiKeyScope>;
+  /** The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Omit for an `admin` key. Gradiated Cloud refuses scopes for now: its keys have their creator's role, like keys made in the console. */
+  scopes?: Array<ApiKeyScope> | undefined;
+  /** Gradiated Cloud only: when the key stops working (a future time). Omit for a key that works until revoked. A self-hosted server answers `422 key_expiry_unsupported`. */
+  expiresAt?: string | null | undefined;
 }
 
 export interface CreateArtifactImportRequest {

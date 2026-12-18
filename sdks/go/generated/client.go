@@ -197,7 +197,7 @@ func (c *Client) CountRuns(ctx context.Context, params *CountRunsParams, opts ..
 
 // CreateAPIKey calls POST /v1/keys.
 //
-// Create a scoped workspace API key (trainer worker keys are platform config, not keys).
+// Create a workspace API key (trainer worker keys are platform config, not keys).
 func (c *Client) CreateAPIKey(ctx context.Context, body *CreateAPIKeyRequest, opts ...RequestOption) (*CreatedAPIKey, error) {
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "CreateAPIKey: body is required"}
