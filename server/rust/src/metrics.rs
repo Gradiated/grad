@@ -539,27 +539,47 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
 static ERRORS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
 /// Codes exported at 0 from the first scrape, so their first error counts:
-/// the TypeScript server's list. This server still sends `store_unavailable`
-/// where that one sent `auth_unavailable` and `database_unavailable`.
-const SEEDED_ERROR_CODES: [&str; 6] = [
+/// the TypeScript server's six, `store_unavailable` (which this server sends
+/// where that one sent `auth_unavailable` and `database_unavailable`), and
+/// the auth and fencing codes the dashboard reads.
+const SEEDED_ERROR_CODES: [&str; 13] = [
     "lease_lost",
     "queue_limit",
     "auth_unavailable",
     "worker_auth_unavailable",
     "database_unavailable",
     "internal_error",
+    "store_unavailable",
+    "unauthorized",
+    "forbidden",
+    "worker_host_mismatch",
+    "gpu_memory_exceeds_token",
+    "job_kind_forbidden",
+    "workspace_suspended",
 ];
 
-/// Count one problem+json response. A code outside the vocabulary's shape
-/// counts as `other`, so a bad code cannot add series.
+/// Distinct codes counted before the rest count as `other`. Cloud passes
+/// product API codes through, so the vocabulary is not this server's alone.
+const MAX_ERROR_CODES: usize = 256;
+
+/// Count one problem+json response.
 pub(crate) fn count_error(code: &str) {
+    count(
+        &mut ERRORS.lock().unwrap_or_else(PoisonError::into_inner),
+        code,
+    );
+}
+
+/// A code outside the vocabulary's shape, or new once MAX_ERROR_CODES are
+/// counted, counts as `other`.
+fn count(errors: &mut BTreeMap<String, u64>, code: &str) {
     let known = code.len() <= 64
         && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && code
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-    let code = if known { code } else { "other" };
-    let mut errors = ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
+    let room = errors.len() < MAX_ERROR_CODES || errors.contains_key(code);
+    let code = if known && room { code } else { "other" };
     match errors.get_mut(code) {
         Some(count) => *count += 1,
         None => {
@@ -776,31 +796,43 @@ mod tests {
     #[test]
     fn error_codes_start_at_zero_and_unknown_codes_count_as_other() {
         let mut body = String::new();
-        error_metrics(&mut body, &[("queue_limit".into(), 2)].into());
+        let errors = [("queue_limit".into(), 2), ("validation_error".into(), 1)];
+        error_metrics(&mut body, &errors.into());
+        let lines: Vec<_> = body.lines().collect();
         assert_eq!(
-            body.lines().collect::<Vec<_>>(),
+            lines[..2],
             [
                 // The TypeScript server's help, word for word.
                 "# HELP grad_http_errors_total problem+json error responses by error code \
                  (queue_limit, lease_lost, auth_unavailable, ...).",
                 "# TYPE grad_http_errors_total counter",
-                r#"grad_http_errors_total{code="auth_unavailable"} 0"#,
-                r#"grad_http_errors_total{code="database_unavailable"} 0"#,
-                r#"grad_http_errors_total{code="internal_error"} 0"#,
-                r#"grad_http_errors_total{code="lease_lost"} 0"#,
-                r#"grad_http_errors_total{code="queue_limit"} 2"#,
-                r#"grad_http_errors_total{code="worker_auth_unavailable"} 0"#,
             ]
         );
-        let count = |code: &str| ERRORS.lock().unwrap().get(code).copied().unwrap_or(0);
-        let longest = format!("unit_test_{}", "z".repeat(54));
-        let other = count("other");
-        for code in ["Bad", "", "9lives", "a-b", "a\"}", &format!("{longest}z")] {
-            count_error(code);
+        assert_eq!(lines.len(), 2 + SEEDED_ERROR_CODES.len() + 1);
+        for line in [
+            r#"grad_http_errors_total{code="database_unavailable"} 0"#,
+            r#"grad_http_errors_total{code="store_unavailable"} 0"#,
+            r#"grad_http_errors_total{code="worker_host_mismatch"} 0"#,
+            r#"grad_http_errors_total{code="queue_limit"} 2"#,
+            r#"grad_http_errors_total{code="validation_error"} 1"#,
+        ] {
+            assert!(lines.contains(&line), "{line} missing from {body}");
         }
-        count_error(&longest);
-        assert_eq!(count("other"), other + 6);
-        assert_eq!(count(&longest), 1);
+
+        let mut errors = BTreeMap::new();
+        let longest = format!("code_{}", "z".repeat(59));
+        for code in ["Bad", "", "9lives", "a-b", "a\"}", &format!("{longest}z")] {
+            count(&mut errors, code);
+        }
+        count(&mut errors, &longest);
+        assert_eq!(errors, [("other".into(), 6), (longest, 1)].into());
+        for n in errors.len()..MAX_ERROR_CODES {
+            count(&mut errors, &format!("code_{n}"));
+        }
+        count(&mut errors, "one_too_many");
+        count(&mut errors, "code_9");
+        assert_eq!(errors.len(), MAX_ERROR_CODES);
+        assert_eq!((errors["other"], errors["code_9"]), (7, 2));
     }
 
     #[test]

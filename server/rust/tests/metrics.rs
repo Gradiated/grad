@@ -268,16 +268,30 @@ async fn exercise(url: String) {
             // Before any job finishes, the alerts' series exist at 0.
             "grad_job_failures_total{kind=\"train\",recipe_kind=\"sft\",error_code=\"job_error\"} 0",
             "grad_job_duration_seconds_count{kind=\"import\",recipe_kind=\"none\",status=\"failed\"} 0",
-            // Each problem+json response counts once, by its code.
-            "grad_http_errors_total{code=\"queue_limit\"} 1",
-            "grad_http_errors_total{code=\"validation_error\"} 1",
-            "grad_http_errors_total{code=\"lease_lost\"} 0",
-            "grad_http_errors_total{code=\"auth_unavailable\"} 0",
-            "grad_http_errors_total{code=\"worker_auth_unavailable\"} 0",
-            "grad_http_errors_total{code=\"database_unavailable\"} 0",
-            "grad_http_errors_total{code=\"internal_error\"} 0",
         ] {
             assert!(text.contains(line), "{line} missing from {text}");
+        }
+        // Each problem+json response counts once, by its code.
+        for code in [
+            "lease_lost",
+            "auth_unavailable",
+            "worker_auth_unavailable",
+            "database_unavailable",
+            "internal_error",
+            "worker_host_mismatch",
+        ] {
+            let line = format!("grad_http_errors_total{{code=\"{code}\"}} 0");
+            assert!(
+                text.lines().any(|l| l == line),
+                "{line} missing from {text}"
+            );
+        }
+        for code in ["queue_limit", "validation_error"] {
+            let line = format!("grad_http_errors_total{{code=\"{code}\"}} 1");
+            assert!(
+                text.lines().any(|l| l == line),
+                "{line} missing from {text}"
+            );
         }
         let age = text
             .lines()
