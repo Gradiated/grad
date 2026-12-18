@@ -232,7 +232,11 @@ async fn run_feedback(ctx: &Ctx, args: FeedbackArgs, allow_stdin: bool) -> CliRe
     let stdin_tty = io::stdin().is_terminal();
     let stdout_tty = io::stdout().is_terminal();
     let stderr_tty = io::stderr().is_terminal();
-    let interactive = stdin_tty && stderr_tty && !ctx.out.json && !ctx.global.plain;
+    let interactive = stdin_tty
+        && stderr_tty
+        && !ctx.out.json
+        && !ctx.global.plain
+        && !ctx.global.is_non_interactive();
 
     let raw_message = args.message.as_deref().or(args.message_pos.as_deref());
 
@@ -887,9 +891,15 @@ pub fn maybe_solicit_feedback(
     result: &CliResult,
     json: bool,
     plain: bool,
+    non_interactive: bool,
     notice_shown_this_run: bool,
 ) {
-    if json || plain || notice_shown_this_run || eligibility == PromptEligibility::Skip {
+    if json
+        || plain
+        || non_interactive
+        || notice_shown_this_run
+        || eligibility == PromptEligibility::Skip
+    {
         return;
     }
     if !io::stderr().is_terminal() {

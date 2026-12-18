@@ -253,11 +253,13 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     if let Some(session) = telemetry_session {
         session.finish(started.elapsed(), &result);
     }
+    let non_interactive = ctx.global.is_non_interactive();
     commands::feedback::maybe_solicit_feedback(
         feedback_eligibility,
         &result,
         json_errors,
         plain,
+        non_interactive,
         notice_shown_this_run,
     );
     exit_code
