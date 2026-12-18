@@ -983,15 +983,16 @@ class Imports(_Resource):
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
         while True:
-            try:
-                job = self.get(import_id)
-            except TRANSIENT:
-                job = None
-            if job is not None and job.status in TERMINAL_IMPORT_STATUSES:
-                if job.status == "failed":
-                    raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
-                if job.dataset_version is None or self._ready(job):
-                    return job
+            with self._client._transport.before(deadline):
+                try:
+                    job = self.get(import_id)
+                except TRANSIENT:
+                    job = None
+                if job is not None and job.status in TERMINAL_IMPORT_STATUSES:
+                    if job.status == "failed":
+                        raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
+                    if job.dataset_version is None or self._ready(job):
+                        return job
             if self._expired(deadline):
                 status = job.status if job is not None else "unknown"
                 raise WaitTimeoutError(f"Import {import_id} is still {status} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is a trainer worker running?).", resource=job)

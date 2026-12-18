@@ -27,6 +27,8 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import IO, Any
 
@@ -163,11 +165,21 @@ class Transport:
         self.retry = retry or RetryPolicy()
         self.clock = clock or Clock()
         self._default_headers = dict(default_headers or {})
+        self._deadline: ContextVar[float | None] = ContextVar("request_deadline", default=None)
         self.http = httpx.Client(
             transport=http_transport,
             follow_redirects=False,
             limits=httpx.Limits(keepalive_expiry=idle_keepalive(self.base_url)),
         )
+
+    @contextmanager
+    def before(self, deadline: float) -> Iterator[None]:
+        outer = self._deadline.get()
+        token = self._deadline.set(deadline if outer is None else min(outer, deadline))
+        try:
+            yield
+        finally:
+            self._deadline.reset(token)
 
     def close(self) -> None:
         """Close pooled connections."""
@@ -271,19 +283,29 @@ class Transport:
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         attempt = 0
+        deadline = self._deadline.get()
+
+        def pause(seconds: float) -> None:
+            if deadline is not None:
+                seconds = min(seconds, max(0.0, deadline - self.clock.monotonic()))
+            self.clock.sleep(seconds)
+
         while True:
+            remaining = timeout if deadline is None else deadline - self.clock.monotonic()
+            if remaining <= 0:
+                raise self.connection_error(method, url, httpx.ReadTimeout("Request deadline exceeded"))
             content: bytes | Iterator[bytes] | None = body
             if fileobj is not None:
                 if start is not None:
                     fileobj.seek(start)
                 content = _chunks(fileobj)
             replayable = fileobj is None or start is not None
-            request = self.http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(timeout))
+            request = self.http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(min(timeout, remaining)))
             try:
                 resp = self.http.send(request, stream=True)
             except httpx.TransportError as exc:
                 if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
-                    self.clock.sleep(self._backoff(attempt, None))
+                    pause(self._backoff(attempt, None))
                     attempt += 1
                     continue
                 raise self.connection_error(method, url, exc) from exc
@@ -301,7 +323,7 @@ class Transport:
                 and not (resp.status_code == 429 and _problem_code(data) == "queue_limit")
                 and self._retry_status(method, resp.status_code, attempt, keyed=keyed, retry_after=retry_after)
             ):
-                self.clock.sleep(self._backoff(attempt, retry_after))
+                pause(self._backoff(attempt, retry_after))
                 attempt += 1
                 continue
             raise self._api_error(method, url, resp, data)

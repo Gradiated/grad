@@ -1168,6 +1168,25 @@ class ParquetDatasetTests(unittest.TestCase):
         # An export's URLs last an hour: the second file's comes from a fresh GET.
         self.assertEqual(fetched, ["https://s3.test/a", "https://s3.test/b"])
 
+    def test_import_wait_caps_request_timeout_and_retry_backoff(self) -> None:
+        for path in ("/v1/imports/imp_1", "/v1/datasets/logs"):
+            with self.subTest(path=path):
+                client, _, clock = make_client({
+                    "GET /v1/imports/imp_1": json_reply(
+                        {"id": "imp_1", "dataset": "logs", "status": "completed", "dataset_version": 2}
+                    ),
+                    f"GET {path}": json_reply({}, status=503, **{"Retry-After": "1"}),
+                })
+                start = clock.monotonic()
+                http = client._transport.http
+                with mock.patch.object(http, "build_request", wraps=http.build_request) as build:
+                    with self.assertRaises(grad.WaitTimeoutError):
+                        client.imports.wait("imp_1", timeout=0.05)
+                polls = [c for c in build.call_args_list if c.args[1].endswith(path)]
+                self.assertEqual(len(polls), 1)
+                self.assertAlmostEqual(polls[0].kwargs["timeout"].read, 0.05)
+                self.assertAlmostEqual(clock.monotonic() - start, 0.05)
+
     def test_import_wait_includes_the_fold(self) -> None:
         job = {"id": "imp_1", "dataset": "logs", "status": "completed", "dataset_version": 2, "source": {}, "connector": "auto"}
         pending = {**DATASET, "name": "logs", "version": 2, "ready_version": 1}
