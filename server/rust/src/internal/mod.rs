@@ -5,6 +5,8 @@ mod kubernetes;
 mod leases;
 mod shared_run;
 
+pub(crate) use kubernetes::{token_reviews, TokenReviews};
+
 use crate::{
     auth::Worker,
     error::{Problem, Result},
