@@ -77,20 +77,37 @@ def is_sharegpt_conversations(value: Any) -> bool:
     )
 
 
+def _blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def normalize_sharegpt_messages(conversations: Any) -> list[dict[str, Any]]:
-    """Normalize ShareGPT ``[{from, value}]`` (or standard ``[{role, content}]``) turns to chat messages."""
+    """Normalize ShareGPT ``[{from, value}]``, ``[{role, content}]`` and mixed turns to chat messages.
+
+    Exporters mix the two field pairs, and tabular formats pad the unused ones with nulls or
+    empty strings, so each turn reads whichever field has text. Blank ``content`` beside a tool
+    call, refusal or numeric ``value`` is intentional and stays blank.
+    """
     if not isinstance(conversations, list):
         return coerce_messages(conversations)
     out: list[dict[str, Any]] = []
     for item in conversations:
         if not isinstance(item, dict):
             continue
-        if "role" in item:
-            out.append(message(item, "user"))
-        elif "from" in item or "value" in item:
-            raw_role = str(item.get("from", "user")).strip().lower()
-            role = _SHAREGPT_ROLES.get(raw_role, raw_role or "user")
-            out.append(message({**item, "role": role, "content": item.get("value", "")}, role))
+        content, value = item.get("content"), item.get("value")
+        number = isinstance(value, (int, float))  # beside a content field, a score or label
+        if not _blank(item.get("role")):
+            raw_role = str(item["role"]).strip()
+            explained = number or any(item.get(k) for k in ("tool_calls", "function_call", "refusal"))
+            use_value = _blank(content) and not ("content" in item and explained)
+        else:
+            raw_role = "user" if _blank(item.get("from")) else str(item["from"]).strip().lower()
+            use_value = _blank(content) or not number
+        role = _SHAREGPT_ROLES.get(raw_role.lower(), raw_role)
+        turn = {**item, "role": role}
+        if use_value and not _blank(value):
+            turn["content"] = value
+        out.append(message(turn, role))
     return out
 
 

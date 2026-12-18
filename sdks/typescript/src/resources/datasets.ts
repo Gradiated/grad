@@ -267,7 +267,8 @@ export class Dataset {
   }
 }
 
-const jsonSize = (value: unknown): number => JSON.stringify(value).length;
+const jsonEncoder = new TextEncoder();
+const jsonSize = (value: unknown): number => jsonEncoder.encode(JSON.stringify(value)).byteLength;
 
 async function* iterate<T>(source: Iterable<T> | AsyncIterable<T>): AsyncGenerator<T> {
   yield* source as AsyncIterable<T>;
@@ -455,10 +456,15 @@ const pushFromIterator = async (
     request,
   );
   let batch: DatasetRecord[] = [overflow];
+  let batchNumber = 1;
   bytes = jsonSize(overflow);
   const flush = async () => {
     if (batch.length === 0) return;
-    result = await core.api.pushDatasetRecords(name, { records: batch }, request);
+    const batchRequest = request.idempotencyKey === undefined
+      ? request
+      : { ...request, idempotencyKey: `${request.idempotencyKey}:batch:${batchNumber}` };
+    result = await core.api.pushDatasetRecords(name, { records: batch }, batchRequest);
+    batchNumber++;
     batch = [];
     bytes = 0;
   };

@@ -51,7 +51,7 @@ class TorchTask:
         with setup_step("model_load"):
             model = self.runtime.adapter.load(resolved, self.runtime.backend, packed=packed)
         if self.spec.micro_batch_tokens is None:
-            self.micro_batch_tokens = tc.default_micro_batch_tokens(model)
+            self.micro_batch_tokens = tc.default_micro_batch_tokens(model, self.device)
         return model
 
     def init_optimizer(self, module: torch.nn.Module) -> None:
