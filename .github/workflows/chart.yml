@@ -1,0 +1,135 @@
+name: Helm chart
+
+# Pushes a release's Helm chart to Docker Hub as an OCI artifact, next to the images:
+#   oci://registry-1.docker.io/gradiated/grad   (https://hub.docker.com/r/gradiated/grad)
+# Anyone can pull it without logging in. It uses the same DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
+# secrets as images.yml, so the token needs push access to the gradiated/grad repository.
+# It never repackages: it pushes the exact grad-X.Y.Z.tgz of the GitHub Release, so the
+# registry digest matches sha256sums.txt.
+#   - release.yml calls it with `version` (environment `release`) and pushes the `helm-chart`
+#     artifact of the same run.
+#   - Run it by hand on main with `tag` (environment `images`, main only) to publish the chart
+#     of an existing GitHub Release, checked against that release's sha256sums.txt.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose chart to publish (e.g. v0.5.2)
+        type: string
+        required: true
+  workflow_call:
+    inputs:
+      version:
+        description: Release version (X.Y.Z) of the helm-chart artifact in this run
+        type: string
+        required: true
+      environment:
+        description: Deployment environment that holds the Docker Hub secrets
+        type: string
+        default: images
+
+permissions: {}
+
+# One push per chart version at a time, so a manual run can't race the release.
+# Both forms key on the tag (vX.Y.Z).
+concurrency:
+  group: chart-${{ inputs.version && format('v{0}', inputs.version) || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish the Helm chart
+    # A manual run must start from main, where the `images` environment's secrets are readable.
+    if: inputs.version != '' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: ${{ inputs.environment || 'images' }}
+      url: https://hub.docker.com/r/gradiated/grad
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      CALL_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Pick the version
+        id: version
+        run: |
+          if [ -n "$CALL_VERSION" ]; then
+            version="$CALL_VERSION"
+          else
+            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::tag must look like v1.2.3, got '$TAG'"
+              exit 1
+            fi
+            version="${TAG#v}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Only for mise.toml's pinned helm version; nothing from the checkout is published.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: mise.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Install helm via mise
+        uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
+        with:
+          install_args: helm
+          # No shared cache in jobs that hold publish credentials.
+          cache: false
+
+      - name: Download the release's chart artifact
+        if: inputs.version != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: helm-chart
+          path: dist/
+
+      - name: Download the chart from the GitHub Release
+        if: inputs.version == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "grad-$VERSION.tgz" --pattern sha256sums.txt
+          (cd dist && grep -E "  grad-$VERSION\.tgz$" sha256sums.txt | sha256sum --check --strict)
+
+      - name: Push to oci://registry-1.docker.io/gradiated
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          chart="dist/grad-$VERSION.tgz"
+          chart_version="$(helm show chart "$chart" | awk '$1 == "version:" {print $2}')"
+          if [ "$chart_version" != "$VERSION" ]; then
+            echo "::error::$chart is chart version $chart_version, expected $VERSION"
+            exit 1
+          fi
+          echo "$DOCKERHUB_TOKEN" | helm registry login registry-1.docker.io \
+            --username "$DOCKERHUB_USERNAME" --password-stdin
+          helm push "$chart" oci://registry-1.docker.io/gradiated
+          helm registry logout registry-1.docker.io
+
+      - name: Check an anonymous pull
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # Fails if the Docker Hub repository is private, which would break self-hosters.
+          # Retries cover registry propagation after the push.
+          export HELM_REGISTRY_CONFIG="$RUNNER_TEMP/anonymous/config.json"
+          mkdir -p "$RUNNER_TEMP/anonymous" "$RUNNER_TEMP/pulled"
+          for attempt in 1 2 3 4 5; do
+            if helm pull oci://registry-1.docker.io/gradiated/grad --version "$VERSION" \
+              --destination "$RUNNER_TEMP/pulled"; then
+              cmp "dist/grad-$VERSION.tgz" "$RUNNER_TEMP/pulled/grad-$VERSION.tgz"
+              exit 0
+            fi
+            sleep $((attempt * 10))
+          done
+          exit 1
