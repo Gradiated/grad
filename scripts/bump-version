@@ -50,6 +50,8 @@ FIELDS = [
     # cargo only installs a pre-release when it is named.
     ("README.md", rf"(cargo install --locked grad-cli@)({SEMVER})(`)"),
     ("docs/SELF_HOSTING.md", rf"^(GRAD_VERSION=)({SEMVER})($)"),
+    # The CLI bundles SELF_HOSTING.md verbatim (bundle-docs --check in CI), newlines escaped as \n.
+    ("cli/docs/reference.generated.json", rf"(\\nGRAD_VERSION=)({SEMVER})(\\n)"),
 ]
 
 

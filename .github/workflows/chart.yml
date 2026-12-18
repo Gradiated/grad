@@ -122,6 +122,7 @@ jobs:
           # Fails if the Docker Hub repository is private, which would break self-hosters.
           # Retries cover registry propagation after the push.
           export HELM_REGISTRY_CONFIG="$RUNNER_TEMP/anonymous/config.json"
+          mkdir -p "$RUNNER_TEMP/anonymous" "$RUNNER_TEMP/pulled"
           for attempt in 1 2 3 4 5; do
             if helm pull oci://registry-1.docker.io/gradiated/grad --version "$VERSION" \
               --destination "$RUNNER_TEMP/pulled"; then
