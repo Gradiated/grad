@@ -1092,13 +1092,13 @@ fn prompt_interactive(
     ) {
         write!(
             stderr,
-            "File as a public GitHub issue on {FEEDBACK_REPO}? (recommended unless sensitive) [Y/n]: "
+            "File as a public GitHub issue on {FEEDBACK_REPO}? (recommended unless sensitive) [y/N]: "
         )?;
         stderr.flush()?;
         let mut line = String::new();
         reader.read_line(&mut line)?;
         let trimmed = line.trim().to_ascii_lowercase();
-        trimmed.is_empty() || matches!(trimmed.as_str(), "y" | "yes")
+        matches!(trimmed.as_str(), "y" | "yes")
     } else {
         false
     };
@@ -1553,7 +1553,7 @@ fn has_word_boundary_before(s: &str, idx: usize) -> bool {
     if idx >= 2 && bytes[idx - 2] == b'\\' && matches!(prev, b'n' | b'r' | b't') {
         return true;
     }
-    if idx >= 3 && s[idx - 3..idx].eq_ignore_ascii_case("%3d") {
+    if idx >= 3 && bytes[idx - 3..idx].eq_ignore_ascii_case(b"%3d") {
         return true;
     }
     false
@@ -1791,6 +1791,12 @@ mod tests {
         let (same_hyphen, changed_hyphen) = redact_secrets(hyphen_msg);
         assert!(!changed_hyphen);
         assert_eq!(same_hyphen, hyphen_msg);
+
+        // Multi-byte UTF-8 characters near prefix substrings must never panic.
+        let non_ascii = "のtask-runner failed and éxask-runner ok";
+        let (same_non_ascii, changed_non_ascii) = redact_secrets(non_ascii);
+        assert!(!changed_non_ascii);
+        assert_eq!(same_non_ascii, non_ascii);
     }
 
     #[test]
