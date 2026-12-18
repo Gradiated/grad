@@ -30,8 +30,17 @@ class LocalRun:
             if (prior / "artifact.grad.tar.gz").exists():
                 raise ValueError("This run has already finished.")
             saved = json.loads((prior / "plan.json").read_text())
-            if saved["resolved_config"] != plan["resolved_config"] or (prior / "records.sha256").read_text() != digest:
-                raise ValueError("Resume requires the original training configuration and records.")
+            before, after = saved["resolved_config"], plan["resolved_config"]
+            changed = sorted(key for key in before.keys() | after.keys()
+                             if key not in before or key not in after or before[key] != after[key])
+            records_changed = (prior / "records.sha256").read_text() != digest
+            if changed or records_changed:
+                details = []
+                if changed:
+                    details.append(f"Changed resolved settings: {', '.join(changed)}.")
+                if records_changed:
+                    details.append("Training records changed (content or order).")
+                raise ValueError("Resume requires the original training configuration and records. " + " ".join(details))
             try:
                 suffix = (prior / "latest").read_text().strip()
             except FileNotFoundError as error:
