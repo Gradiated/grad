@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+script="$PWD/scripts/cloud-ready"
+export GITHUB_REPOSITORY=Gradiated/grad CLOUD_ACTOR=grad-cloud PATH="$tmp:$PATH"
+cd "$tmp"
+git init -q
+git config user.name test
+git config user.email test@example.com
+mkdir -p server/rust
+echo first > server/rust/runtime
+git add .
+git commit -qm runtime
+export EXPECTED
+EXPECTED=$(git rev-parse HEAD)
+git commit -q --allow-empty -m docs
+cat > gh <<'MOCK'
+#!/usr/bin/env bash
+[[ "$*" == *"/$EXPECTED/statuses"* ]] || exit 1
+echo "$RESULT"
+MOCK
+chmod +x gh
+RESULT=$'grad-cloud\tsuccess' "$script" HEAD
+for status in $'other\tsuccess' $'grad-cloud\tfailure\ngrad-cloud\tsuccess' ''; do
+  if RESULT="$status" "$script" HEAD; then exit 1; fi
+done
+echo second >> server/rust/runtime
+git commit -qam change
+if RESULT=$'grad-cloud\tsuccess' "$script" HEAD; then exit 1; fi

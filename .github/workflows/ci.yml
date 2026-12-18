@@ -776,6 +776,7 @@ jobs:
       - name: Check release planning and changelog rendering
         run: |
           scripts/test-release-plan
+          scripts/test-cloud-ready
           python3 scripts/test_release_notes.py
 
   secrets:

@@ -1,12 +1,32 @@
 #!/usr/bin/env bash
 # Executed from main. Do not execute code from the release PR before merge.
 set -euo pipefail
+# A signed-in status writer wakes a release that was approved before Cloud caught up.
+if [[ "$GITHUB_EVENT_NAME" == status ]]; then
+  pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=Gradiated:automation/next-release" \
+    --jq '.[] | select(.user.login == "github-actions[bot]" and .head.repo.full_name == .base.repo.full_name)')
+  [[ -n "$pr" ]] || exit 0
+  PR_NUMBER=$(jq -er .number <<<"$pr")
+  REVIEWED_SHA=$(jq -er .head.sha <<<"$pr")
+  TITLE=$(jq -er .title <<<"$pr")
+  review=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" \
+    --jq '.[] | select(.user.login == "gradiated-review[bot]" and .state != "COMMENTED") | [.commit_id,.state] | @tsv')
+  [[ "${review##*$'\n'}" == "$REVIEWED_SHA"$'\t'APPROVED ]] || exit 0
+fi
 [[ "$TITLE" =~ ^chore:\ release\ v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
 version=${BASH_REMATCH[1]}
 automatic=false
 if [[ -z "$MERGED_SHA" ]]; then automatic=true; fi
 git fetch origin "refs/pull/$PR_NUMBER/head"
 test "$(git rev-parse FETCH_HEAD)" = "$REVIEWED_SHA"
+if [[ -n "${CLOUD_ACTOR:-}" ]]; then
+  scripts/cloud-ready "$REVIEWED_SHA^" || {
+    code=$?
+    # A subsequent ready status resumes the same approved PR.
+    if [[ "$code" == 2 && -z "$MERGED_SHA" ]]; then exit 0; fi
+    exit "$code"
+  }
+fi
 # Reruns retain the original review event even after the squash merge succeeded.
 if [[ -z "$MERGED_SHA" ]]; then
   MERGED_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq 'select(.merged) | .merge_commit_sha')
