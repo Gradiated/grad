@@ -252,6 +252,7 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
         None
     };
     if let Some(problem) = problem {
+        crate::metrics::count_error(problem.code());
         let mut rendered = problem.render(id.to_str().unwrap());
         for (name, value) in res.headers() {
             if *name == header::ALLOW

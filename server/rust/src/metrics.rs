@@ -25,7 +25,7 @@ use std::{
     fmt::Write,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -535,6 +535,53 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
     }
 }
 
+/// grad_http_errors_total: problem+json responses this process sent, by code.
+static ERRORS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// Codes exported at 0 from the first scrape, so their first error counts:
+/// the TypeScript server's list. This server still sends `store_unavailable`
+/// where that one sent `auth_unavailable` and `database_unavailable`.
+const SEEDED_ERROR_CODES: [&str; 6] = [
+    "lease_lost",
+    "queue_limit",
+    "auth_unavailable",
+    "worker_auth_unavailable",
+    "database_unavailable",
+    "internal_error",
+];
+
+/// Count one problem+json response. A code outside the vocabulary's shape
+/// counts as `other`, so a bad code cannot add series.
+pub(crate) fn count_error(code: &str) {
+    let known = code.len() <= 64
+        && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let code = if known { code } else { "other" };
+    let mut errors = ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
+    match errors.get_mut(code) {
+        Some(count) => *count += 1,
+        None => {
+            errors.insert(code.into(), 1);
+        }
+    }
+}
+
+fn error_metrics(body: &mut String, errors: &BTreeMap<String, u64>) {
+    family(
+        body,
+        "grad_http_errors_total",
+        "counter",
+        "problem+json error responses by error code (queue_limit, lease_lost, auth_unavailable, ...).",
+    );
+    let mut series: BTreeMap<&str, u64> = SEEDED_ERROR_CODES.iter().map(|c| (*c, 0)).collect();
+    series.extend(errors.iter().map(|(code, count)| (code.as_str(), *count)));
+    for (code, count) in series {
+        let _ = writeln!(body, "grad_http_errors_total{{code=\"{code}\"}} {count}");
+    }
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -552,6 +599,10 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
     job_metrics(
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
+    );
+    error_metrics(
+        &mut body,
+        &ERRORS.lock().unwrap_or_else(PoisonError::into_inner),
     );
     let health = &state.health;
     gauge(
@@ -720,6 +771,36 @@ mod tests {
                 "{line} missing from {body}"
             );
         }
+    }
+
+    #[test]
+    fn error_codes_start_at_zero_and_unknown_codes_count_as_other() {
+        let mut body = String::new();
+        error_metrics(&mut body, &[("queue_limit".into(), 2)].into());
+        assert_eq!(
+            body.lines().collect::<Vec<_>>(),
+            [
+                // The TypeScript server's help, word for word.
+                "# HELP grad_http_errors_total problem+json error responses by error code \
+                 (queue_limit, lease_lost, auth_unavailable, ...).",
+                "# TYPE grad_http_errors_total counter",
+                r#"grad_http_errors_total{code="auth_unavailable"} 0"#,
+                r#"grad_http_errors_total{code="database_unavailable"} 0"#,
+                r#"grad_http_errors_total{code="internal_error"} 0"#,
+                r#"grad_http_errors_total{code="lease_lost"} 0"#,
+                r#"grad_http_errors_total{code="queue_limit"} 2"#,
+                r#"grad_http_errors_total{code="worker_auth_unavailable"} 0"#,
+            ]
+        );
+        let count = |code: &str| ERRORS.lock().unwrap().get(code).copied().unwrap_or(0);
+        let longest = format!("unit_test_{}", "z".repeat(54));
+        let other = count("other");
+        for code in ["Bad", "", "9lives", "a-b", "a\"}", &format!("{longest}z")] {
+            count_error(code);
+        }
+        count_error(&longest);
+        assert_eq!(count("other"), other + 6);
+        assert_eq!(count(&longest), 1);
     }
 
     #[test]
