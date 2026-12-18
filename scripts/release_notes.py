@@ -69,6 +69,8 @@ def render(entries, changes):
             or not text.isprintable()
             or text.count("`") % 2
             or "``" in text
+            or "~~~" in prose
+            or "\\" in prose
             or re.search(r"[<>\[\]@]|#\d|://|www\.|!\(|\*\*", prose)
         ):
             raise ValueError("Unexpected markup in release notes")
@@ -138,7 +140,10 @@ def edit(changes):
         except urllib.error.HTTPError as error:
             if attempt == 2 or (error.code != 429 and error.code < 500):
                 raise
-            time.sleep(2**attempt)
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 2:
+                raise
+        time.sleep(2**attempt)
 
 
 if __name__ == "__main__":

@@ -27,7 +27,8 @@ GITHUB_EVENT_NAME=workflow_run check ''
 GITHUB_EVENT_NAME=workflow_run REQUESTS=1 check $'prepare=true\n'
 LABELS='["patch"]' check $'prepare=true\n'
 LABELS='["minor"]' check $'prepare=true\n'
-if LABELS='patch' scripts/release-plan 2>/dev/null; then exit 1; fi
+if LABELS='patch' scripts/release-plan >"$tmp/error" 2>&1; then exit 1; fi
+grep -q 'JSON array of labels' "$tmp/error"
 export PULLS='[
   {"number":1,"head":{"repo":{"full_name":"fork"}},"base":{"repo":{"full_name":"grad"}},"user":{"login":"github-actions[bot]"}},
   {"number":2,"head":{"repo":{"full_name":"grad"}},"base":{"repo":{"full_name":"grad"}},"user":{"login":"someone"}},

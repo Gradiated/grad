@@ -4,7 +4,7 @@ name-template: 'v$RESOLVED_VERSION'
 template: '$CHANGES'
 no-changes-template: 'NO_CHANGES'
 change-template: '- $CHANGE_TITLE ([$CHANGE_REFERENCE]($CHANGE_URL))'
-change-title-escapes: '\<*_&@#'
+change-title-escapes: '\<>*_&@#[]()!`~'
 replacers:
   - target: change-title
     search: '/^[a-zA-Z]+(?:\(([^)]+)\))?!: (.*)$/'

@@ -220,7 +220,7 @@ Keep major versions, prereleases and first-time crate publication manual. A prer
    scripts/bump-version 0.4.0
    ```
 
-   Clean up the changelog section if needed, open a PR (`chore: release v0.4.0`), and merge it into `main`.
+   Write the user-facing changes and migration steps in the new section, including links to the relevant PRs. Verify the section is nonempty with `scripts/bump-version --notes 0.4.0`, open a PR (`chore: release v0.4.0`), and merge it into `main`.
 
 2. For a crate's first release, publish it before tagging. Use a fresh Linux clone with LF line endings (`git clone -c core.autocrlf=false https://github.com/Gradiated/grad.git`) at the exact merged commit you will tag. Use the Rust toolchain pinned in `mise.toml`. Before copying any files, check that `git status --porcelain` is empty. Then copy the root `LICENSE` into the crate directory, as in the release workflow.
 

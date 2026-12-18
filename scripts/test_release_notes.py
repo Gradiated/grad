@@ -53,6 +53,8 @@ class ReleaseNotesTest(unittest.TestCase):
             "Ping @user",
             "<img>",
             "See #2",
+            "~~~ hidden links",
+            r"Escape \`[untrusted](url)`",
         ):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 render([{"section": "Fixes", "text": text, "prs": [1]}], {1: ""})
