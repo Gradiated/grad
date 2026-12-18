@@ -214,7 +214,7 @@ If approval is blocked, fix the findings and rerun Draft release. If an approved
 
 Cloud rolls forward from successful `main` builds independently of the daily release. Put `[cloud-manual]` in the squash title for a change that requires coordinated deployment. Use a conventional breaking-change title (for example `feat(api)!: remove the old flag`) for incompatible changes. The private deployment workflow requires a maintainer to promote those updates.
 
-Once the infrastructure status writer is configured and has reported success, set `GRAD_CLOUD_STATUS_ACTOR` to its exact GitHub login. The automated release waits for that account's `grad-cloud/ready` commit status on the most recent runtime change in the release PR's parent. Approval and Cloud readiness can arrive in either order. CLI-only changes reuse the existing runtime status. Leave this variable unset until the first verified deployment. The gate does not cover manually pushed tags.
+Once the infrastructure status writer is configured and has reported success, set `GRAD_CLOUD_STATUS_ACTOR` to its exact GitHub login. The automated release waits for that account's `grad-cloud/ready` commit status on the most recent runtime change in the release PR's parent. Approval and Cloud readiness can arrive in either order. If a release was merged early, a later ready status can resume the merged PR using its verified squash commit. A failed tagging attempt can also be rerun after the PR closes. CLI-only changes reuse the existing runtime status. Leave this variable unset until the first verified deployment. The gate does not cover manually pushed tags.
 
 ### Manual releases
 

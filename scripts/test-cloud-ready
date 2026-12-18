@@ -22,9 +22,51 @@ echo "$RESULT"
 MOCK
 chmod +x gh
 RESULT=$'grad-cloud\tsuccess' "$script" HEAD
+RESULT=$'other\tfailure\ngrad-cloud\tsuccess' "$script" HEAD
 for status in $'other\tsuccess' $'grad-cloud\tfailure\ngrad-cloud\tsuccess' ''; do
-  if RESULT="$status" "$script" HEAD; then exit 1; fi
+  RESULT="$status" "$script" HEAD && exit 1
+  [[ $? == 2 ]]
 done
 echo second >> server/rust/runtime
 git commit -qam change
-if RESULT=$'grad-cloud\tsuccess' "$script" HEAD; then exit 1; fi
+EXPECTED=$(git rev-parse HEAD)
+RESULT='' "$script" HEAD && exit 1
+[[ $? == 2 ]]
+
+# Replay a status event after the PR has been merged but before tagging.
+export CLOUD_ACTOR GITHUB_EVENT_NAME=status MERGED_SHA='' PR_NUMBER='' TITLE='' REVIEWED_SHA=''
+export PR_HEAD MERGE BASE
+BASE=$(git rev-parse HEAD)
+echo version >> server/rust/runtime
+git commit -qam version
+PR_HEAD=$(git rev-parse HEAD)
+MERGE=$(git commit-tree "$PR_HEAD^{tree}" -p "$BASE" -m squash)
+git checkout -q --detach "$MERGE"
+git init -q --bare remote
+git remote add origin "$tmp/remote"
+git push -q origin "$MERGE:refs/heads/main" "$PR_HEAD:refs/pull/42/head"
+mkdir scripts
+cp "$script" scripts/cloud-ready
+cp "$(dirname "$script")/publish-release" scripts/publish-release
+printf '#!/bin/sh\nexit 0\n' > scripts/bump-version
+chmod +x scripts/bump-version
+cat > gh <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *'pulls?state=all'*) echo "[{\"number\":42,\"title\":\"chore: release v0.6.1\",\"merged_at\":\"today\",\"head\":{\"sha\":\"$PR_HEAD\",\"repo\":{\"full_name\":\"$GITHUB_REPOSITORY\"}},\"base\":{\"repo\":{\"full_name\":\"$GITHUB_REPOSITORY\"}},\"user\":{\"login\":\"github-actions[bot]\"}}]" | jq -c "${!#}" ;;
+  *'/pulls/42') echo "{\"merged\":true,\"merge_commit_sha\":\"$MERGE\",\"head\":{\"sha\":\"$PR_HEAD\"}}" ;;
+  *'/statuses?'*) if [[ "$*" == *"/$READY/statuses"* ]]; then printf 'grad-cloud\tsuccess\n'; fi ;;
+  *'/release.yml/runs'*) echo 0 ;;
+  'workflow run release.yml --ref v0.6.1') echo release >> dispatch ;;
+  *) exit 1 ;;
+esac
+MOCK
+READY=none scripts/publish-release
+test ! -e dispatch
+for source in "$BASE" "$MERGE"; do
+  READY="$source" scripts/publish-release
+  test "$(cat dispatch)" = release
+  test "$(git --git-dir=remote rev-parse v0.6.1)" = "$MERGE"
+  rm dispatch
+done

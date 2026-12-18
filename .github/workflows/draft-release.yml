@@ -20,7 +20,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: draft-release-${{ github.event.pull_request.number || 'prepare' }}
+  group: draft-release-${{ github.event_name == 'status' && github.run_id || github.event.pull_request.number || 'prepare' }}
   queue: max
 
 jobs:
