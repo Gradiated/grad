@@ -7,6 +7,7 @@ The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshot
 | `grad_http_request_duration_seconds_count` | counter | `method`, `route`, `status_class` | Completed requests. |
 | `grad_http_request_duration_seconds_sum` | counter | `method`, `route`, `status_class` | Cumulative time serving requests. |
 | `grad_build_info` | gauge | `version` | Always 1; the server version. |
+| `grad_http_errors_total` | counter | `code` | problem+json error responses by error code (queue_limit, lease_lost, auth_unavailable, ...). |
 | `grad_http_requests_in_flight` | gauge |  | HTTP requests being served. |
 | `grad_http_requests_total` | counter | `method`, `route`, `status_class` | HTTP requests by route template, method and status class (`501`, a capability this server lacks by design, is its own class). |
 | `grad_job_duration_seconds` | histogram | `kind`, `recipe_kind`, `status` | Time from creating a job to its terminal status, by kind, recipe and status. |

@@ -149,6 +149,19 @@ async fn exercise(url: String) {
             refusal.json::<Value>().await.unwrap()["code"],
             "queue_limit"
         );
+        // The extractor refuses a malformed body before the handler runs.
+        let malformed = http
+            .post(format!("http://{addr}/v1/datasets/queued/imports"))
+            .header("content-type", "application/json")
+            .body(r#"{"source":"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), 422);
+        assert_eq!(
+            malformed.json::<Value>().await.unwrap()["code"],
+            "validation_error"
+        );
         let url = format!("http://{addr}/metrics");
         if mode != "public" {
             assert_eq!(http.get(&url).send().await.unwrap().status(), 404);
@@ -255,6 +268,14 @@ async fn exercise(url: String) {
             // Before any job finishes, the alerts' series exist at 0.
             "grad_job_failures_total{kind=\"train\",recipe_kind=\"sft\",error_code=\"job_error\"} 0",
             "grad_job_duration_seconds_count{kind=\"import\",recipe_kind=\"none\",status=\"failed\"} 0",
+            // Each problem+json response counts once, by its code.
+            "grad_http_errors_total{code=\"queue_limit\"} 1",
+            "grad_http_errors_total{code=\"validation_error\"} 1",
+            "grad_http_errors_total{code=\"lease_lost\"} 0",
+            "grad_http_errors_total{code=\"auth_unavailable\"} 0",
+            "grad_http_errors_total{code=\"worker_auth_unavailable\"} 0",
+            "grad_http_errors_total{code=\"database_unavailable\"} 0",
+            "grad_http_errors_total{code=\"internal_error\"} 0",
         ] {
             assert!(text.contains(line), "{line} missing from {text}");
         }
