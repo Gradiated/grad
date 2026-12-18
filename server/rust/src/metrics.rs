@@ -1189,7 +1189,10 @@ mod tests {
                 "# TYPE grad_checkpoints_total counter",
             ]
         );
-        assert_eq!(lines.len(), 2 + 9 * 2);
+        assert_eq!(
+            lines.len(),
+            2 + grad_core::RECIPE_KINDS.len() * CHECKPOINT_REASONS.len()
+        );
         for line in [
             r#"grad_checkpoints_total{recipe_kind="sft",reason="emergency"} 2"#,
             r#"grad_checkpoints_total{recipe_kind="sft",reason="periodic"} 0"#,

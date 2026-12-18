@@ -7,7 +7,7 @@ The Rust server exposes Prometheus text at `/metrics`. A queue and worker snapsh
 | `grad_http_request_duration_seconds_count` | counter | `method`, `route`, `status_class` | Completed requests. |
 | `grad_http_request_duration_seconds_sum` | counter | `method`, `route`, `status_class` | Cumulative time serving requests. |
 | `grad_build_info` | gauge | `version` | Always 1; the server version. |
-| `grad_checkpoints_total` | counter | `recipe_kind`, `reason` | Checkpoints registered, by recipe and reason (periodic, emergency). A checkpoint is `emergency` when the worker's registration metadata has `emergency: true` or `reason: "emergency"`; a retried registration is not counted again. |
+| `grad_checkpoints_total` | counter | `recipe_kind`, `reason` | Checkpoints registered, by recipe and reason (periodic, emergency). Only training runs' checkpoints count: interactive trainers' saved states don't, as in the TypeScript server. A checkpoint is `emergency` when the worker's registration metadata has `emergency: true` or `reason: "emergency"`; a retried registration is not counted again. |
 | `grad_http_errors_total` | counter | `code` | problem+json error responses by error code (queue_limit, lease_lost, auth_unavailable, ...). |
 | `grad_db_query_duration_seconds` | histogram |  | Postgres query duration. |
 | `grad_db_query_errors_total` | counter |  | Postgres queries that failed. |

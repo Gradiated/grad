@@ -206,7 +206,8 @@ pub(crate) async fn recorded<T>(work: impl Future<Output = T>) -> ((u64, u64, u6
     ((after_n - n, after_e - e, after_c - c), out)
 }
 
-/// As the TypeScript server's `observeCheckpoint`. The worker sends
+/// The TypeScript server's rule (`observeCheckpoint` in
+/// `server/api/src/telemetry/metrics.ts` at `c5de13fb^`). The worker sends
 /// `reason: "emergency"` for a save made before its compute goes away.
 pub(crate) fn checkpoint_reason(metadata: &serde_json::Value) -> &'static str {
     if metadata["emergency"] == true || metadata["reason"] == "emergency" {
