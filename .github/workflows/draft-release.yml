@@ -200,5 +200,4 @@ jobs:
           TITLE: ${{ github.event.pull_request.title }}
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          MERGED_SHA: ${{ github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || '' }}
         run: scripts/publish-release

@@ -8,7 +8,7 @@ source_sha=$(git log -1 --first-parent --format=%H "$1" -- \
 [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
 state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$source_sha/statuses?per_page=100" \
   --jq '.[] | select(.context == "grad-cloud/ready") | [.creator.login, .state] | @tsv' |
-  awk -F '\t' -v actor="$CLOUD_ACTOR" '$1 == actor && !seen++ { print $2 }')
+  awk -F '\t' -v actor="$CLOUD_ACTOR" '("@" $1) == ("@" actor) && !seen++ { print $2 }')
 if [[ "$state" != success ]]; then
   echo "Waiting for Grad Cloud to verify $source_sha"
   exit 2
