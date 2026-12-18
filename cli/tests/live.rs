@@ -573,36 +573,20 @@ fn live_self_hosted_quickstart() {
     assert_eq!(job["data"]["dataset"], "gsm8k-5", "{}", o.stdout);
     assert_eq!(job["data"]["source"]["benchmark"], "gsm8k", "{}", o.stdout);
 
-    // Scoped keys: a runs:read key cannot push data (exit 3).
-    let o = grad(
-        &home,
-        &[
-            "--json",
-            "keys",
-            "create",
-            "--name",
-            "ci",
-            "--scopes",
-            "runs:read",
-        ],
-        &[],
-    );
+    // `grad keys create` makes a full-access (admin) key; self-hosted keys
+    // do not expire.
+    let o = grad(&home, &["--json", "keys", "create", "--name", "ci"], &[]);
     ok(&o);
+    assert_eq!(o.json()["data"]["key"]["scopes"], json!(["admin"]));
     let secret = o.json()["data"]["secret"].as_str().unwrap().to_string();
+    ok(&grad(&home, &["--api-key", &secret, "runs", "list"], &[]));
     let o = grad(
         &home,
-        &[
-            "--api-key",
-            &secret,
-            "datasets",
-            "push",
-            "x",
-            "./support_traces.jsonl",
-        ],
+        &["keys", "create", "--name", "ci-2", "--expires-in", "1d"],
         &[],
     );
-    assert_eq!(o.code, 3, "{}", o.stderr);
-    ok(&grad(&home, &["--api-key", &secret, "runs", "list"], &[]));
+    assert_eq!(o.code, 5, "{}", o.stderr);
+    assert!(o.stderr.contains("do not expire"), "{}", o.stderr);
 
     // grad integrations add --from-env, then a source through it. The fake keys
     // point at this server, so the connection test fails (reported, exit 0).
@@ -1295,4 +1279,122 @@ async fn live_cloud_login_deployment_and_service_channels() {
         )
         .await;
     }
+}
+
+/// `/v1/keys` on Cloud: a login creates, lists and revokes the member's own
+/// product keys through grad-server, and the new key authenticates.
+#[tokio::test]
+async fn live_cloud_keys_through_a_login() {
+    let Some(stack) = start(&["--cloud"]) else {
+        return;
+    };
+    let api = stack.url();
+    let cloud = stack.info["cloud_url"].as_str().unwrap();
+    let ws = stack.info["workspace_id"].as_str().unwrap();
+    let http = reqwest::Client::new();
+    async fn request(builder: reqwest::RequestBuilder, expected: u16) -> Value {
+        let response = builder.send().await.unwrap();
+        let status = response.status();
+        let data = response.json::<Value>().await.unwrap();
+        assert_eq!(status.as_u16(), expected, "{data}");
+        data
+    }
+    let login = |role: &'static str| {
+        let req = http
+            .post(format!("{cloud}/_control/console-token"))
+            .json(&json!({"workspace_id":ws,"role":role}));
+        async move {
+            request(req, 200).await["token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let admin = login("admin").await;
+    let member = login("member").await;
+    let keys = format!("{api}/v1/keys");
+    let create = |token: &str, body: Value| http.post(&keys).bearer_auth(token).json(&body);
+
+    let created = request(create(&admin, json!({"name":"agent"})), 201).await;
+    let key = &created["key"];
+    let id = key["id"].as_str().unwrap();
+    assert_eq!(
+        key["scopes"],
+        json!([]),
+        "Cloud keys have the creator's role"
+    );
+    assert_eq!(key["prefix"], "grad_");
+    assert_eq!(key["expires_at"], Value::Null);
+    let secret = created["secret"].as_str().unwrap();
+    assert!(secret.starts_with("grad_"));
+    // The new key works on grad-server, with the admin's role.
+    let who = request(
+        http.get(format!("{api}/v1/whoami")).bearer_auth(secret),
+        200,
+    )
+    .await;
+    assert_eq!(who["workspace_id"], ws);
+    request(http.get(format!("{api}/v1/runs")).bearer_auth(secret), 200).await;
+    // ...but a key cannot manage keys on Cloud.
+    let refused = request(create(secret, json!({"name":"nested"})), 403).await;
+    assert_eq!(refused["code"], "keys_need_login");
+    request(http.get(&keys).bearer_auth(stack.key()), 403).await;
+
+    let listed = request(http.get(&keys).bearer_auth(&admin), 200).await;
+    assert_eq!(listed["data"][0], *key);
+    assert!(!listed.to_string().contains(secret));
+    let got = request(http.get(format!("{keys}/{id}")).bearer_auth(&admin), 200).await;
+    assert_eq!(got, *key);
+
+    // Expiry, refused scopes and bad ids.
+    let expiring = request(
+        create(
+            &admin,
+            json!({"name":"short","expires_at":"2099-01-01T00:00:00Z"}),
+        ),
+        201,
+    )
+    .await;
+    assert_eq!(expiring["key"]["expires_at"], "2099-01-01T00:00:00Z");
+    for body in [
+        json!({"name":"scoped","scopes":["runs:read"]}),
+        json!({"name":"past","expires_at":"2020-01-01T00:00:00Z"}),
+        json!({"name":"Not A Slug"}),
+    ] {
+        request(create(&admin, body), 422).await;
+    }
+    for path in ["not-a-uuid", "0195f000-0000-7000-8000-0000000000ff"] {
+        let missing = request(
+            http.delete(format!("{keys}/{path}")).bearer_auth(&admin),
+            404,
+        )
+        .await;
+        assert_eq!(missing["code"], "key_not_found");
+    }
+
+    // A member makes and revokes their own key, never the admin's.
+    let mine = request(create(&member, json!({"name":"mine"})), 201).await;
+    let mine = mine["key"]["id"].as_str().unwrap();
+    let foreign = request(
+        http.delete(format!("{keys}/{id}")).bearer_auth(&member),
+        403,
+    )
+    .await;
+    assert!(foreign["detail"].as_str().unwrap().contains("someone else"));
+    let revoked = request(
+        http.delete(format!("{keys}/{mine}")).bearer_auth(&member),
+        200,
+    )
+    .await;
+    assert!(revoked["revoked_at"].is_string());
+    request(http.delete(format!("{keys}/{id}")).bearer_auth(&admin), 200).await;
+
+    // A product API outage is a 503, not a silent failure.
+    request(
+        http.post(format!("{cloud}/_control/keys-down"))
+            .json(&json!({"down":true})),
+        200,
+    )
+    .await;
+    request(http.get(&keys).bearer_auth(&admin), 503).await;
 }

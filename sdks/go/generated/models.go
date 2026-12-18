@@ -11,13 +11,15 @@ type APIKey struct {
 	WorkspaceID string `json:"workspace_id"`
 	// Name Key name.
 	Name string `json:"name"`
-	// Prefix The first 12 characters of the secret, to tell keys apart.
+	// Prefix The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no prefix).
 	Prefix string `json:"prefix"`
-	// Scopes What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
+	// Scopes What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Empty on Gradiated Cloud, where a key has its creator's role.
 	Scopes    []APIKeyScope `json:"scopes"`
 	CreatedAt string        `json:"created_at"`
 	// RevokedAt When the key was revoked; null while it works.
 	RevokedAt *string `json:"revoked_at"`
+	// ExpiresAt Gradiated Cloud: when the key stops working; null if it does not expire.
+	ExpiresAt *string `json:"expires_at,omitempty"`
 }
 
 // APIKeyScope `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them.
@@ -515,8 +517,10 @@ type CountRunsParams struct {
 type CreateAPIKeyRequest struct {
 	// Name Key name.
 	Name string `json:"name"`
-	// Scopes The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
-	Scopes []APIKeyScope `json:"scopes"`
+	// Scopes The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Omit for an `admin` key. Gradiated Cloud refuses scopes for now: its keys have their creator's role, like keys made in the console.
+	Scopes []APIKeyScope `json:"scopes,omitzero"`
+	// ExpiresAt Gradiated Cloud only: when the key stops working (a future time). Omit for a key that works until revoked. A self-hosted server answers `422 key_expiry_unsupported`.
+	ExpiresAt *string `json:"expires_at,omitempty"`
 }
 
 // CreateArtifactImportRequest is generated from the OpenAPI schema.

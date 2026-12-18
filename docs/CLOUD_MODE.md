@@ -6,7 +6,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 
 | Setting | Needed for | What it does |
 | --- | --- | --- |
-| `AUTH_MODE=cloud` | auth | Validates API keys via a Cloud key lookup and `grada_` access tokens via JWKS and a membership lookup. Disables `/v1/keys`. |
+| `AUTH_MODE=cloud` | auth | Validates API keys via a Cloud key lookup and `grada_` access tokens via JWKS and a membership lookup. `/v1/keys` manages product API keys ([API keys from the CLI](#api-keys-from-the-cli)). |
 | `GRAD_CLOUD_AUTH_DATABASE_URL` | `AUTH_MODE=cloud` | Postgres URL for the product database. The `grad_auth_reader` role needs schema usage and `EXECUTE` on the two lookup functions below. Verified by `PGSSLROOTCERT` like `DATABASE_URL` ([Postgres TLS](SELF_HOSTING.md#postgres-tls)). |
 | `GRAD_CLOUD_AUTH_POOL_SIZE` | Optional | Maximum product auth connections per API process (1–10, default 10 when unset or blank). Set this in Helm with `api.env.GRAD_CLOUD_AUTH_POOL_SIZE: "1"`. Budget for all replicas, including surge and draining pods, against the shared role limit. Startup validates the size. Connections open lazily. Cloud lookups use transaction-local PostgreSQL limits of 2.5s per statement and 3s idle in a transaction. The client also enforces a 3s deadline for the whole transaction after checkout. Timeouts return 503. A disconnected request retains its slot until cleanup completes or the deadline expires. Only connections without confirmed cleanup are discarded. This leaves the main database pool unchanged. |
 | `GRAD_CLOUD_JWKS_URL` | `AUTH_MODE=cloud` | The product API's JWKS (`/api/auth/jwks`), which signs every Cloud token. |
@@ -15,7 +15,7 @@ Cloud mode configures `grad-server` as the training plane for Gradiated Cloud. E
 | `GRAD_CLOUD_USER_CLIENTS` | `AUTH_MODE=cloud` | The OAuth clients (`client_id`) whose user access tokens grad accepts, comma separated. Default: `grad-cli` and `gradiated-console`. A token from any other client, such as a third-party app with the `training` scope, gets 401. Helm `cloud.userClients`. |
 | `GRAD_CLOUD_LEGACY_USER_JWTS` | the cut-over | Default `true`: the public API also accepts today's bare training JWTs (`aud` `training`, `sub` `user:<id>`, the `role` claim; ES256, at most 10 minutes) from the console and existing `grad login`s, so grad-server can deploy before the product issues access tokens. Step 1b sets it `false` 10 minutes after the product API stops issuing them. |
 | `GRAD_CLOUD_LEGACY_SERVICE_JWTS` | the internal listener | Default `true`: the internal listener also accepts the product's bare service JWTs (`aud` `training`) beside `grada_` service tokens. Keep it `true`: the product still sends bare service JWTs today (`artifacts:pin`, `integrations:usage`, `integrations:rotated`) and issues no training-audience service tokens. Set `false` only once it sends client-credentials tokens on every call. |
-| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets client-credentials tokens there, one scope per request, on the internal resource: `billing:prices`, `billing:check`, `billing:usage` and `integrations:resolve`. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy`; deploy). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
+| `GRAD_CLOUD_TOKEN_URL` | service tokens | The product API's OAuth token endpoint, on its private in-cluster training listener, because the product accepts a service-account assertion only there: `http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token`. grad-server gets client-credentials tokens there, one scope per request, on the internal resource: `billing:prices`, `billing:check`, `billing:usage` and `integrations:resolve`. It also exchanges a first-party user's token (`grad-cli`, the console) there for a delegated one (`models:read`, `models:deploy` for deploy; `keys:manage` for `/v1/keys`). Set with `GRAD_CLOUD_CLIENT_ASSERTION_FILE`: a kubelet-projected, pod-bound token with audience `https://api.gradiated.com/api/auth/oauth2/token`. Helm `cloud.tokenUrl`. |
 | `GRAD_CLOUD_CLIENT_ID` | service tokens | grad-server's OAuth client, default `service:grad` (Helm `cloud.clientId`). |
 | `GRAD_CLOUD_CLIENT_ASSERTION_FILE` | service tokens | The projected service-account token grad-server authenticates with (audience: the token endpoint), re-read on every request because the kubelet rotates it. Helm mounts it with `cloud.tokenEndpointAudience`. No stored secret. |
 | `GRAD_CLOUD_INTERNAL_AUDIENCE` | service tokens | The product's internal routes' resource URI. Default: `GRAD_CLOUD_JWT_ISSUER` + `/internal`. |
@@ -69,6 +69,22 @@ SELECT api_key_id::text, org_id::text, org_slug, workspace_id::text,
 
 - Missing or expired rows return `401`; non-`active` status returns `403 workspace_suspended`.
 - Lookups cache for 5 s per replica (revocations apply within 5 s). During an auth DB outage, previously seen keys reuse their last answer for up to 5 min (never past `expires_at`); unseen keys fail closed with `503 auth_unavailable`.
+
+### API keys from the CLI
+
+After `grad login`, `grad keys create --name NAME [--expires-in 30d]`, `grad keys list`, `grad keys get ID` and `grad keys revoke ID` work on Cloud with no browser. The CLI calls grad-server's `/v1/keys` with its login token. grad-server exchanges that token for a delegated one with scope `keys:manage` (like deploy's `models:*`) and calls the product API's internal routes as the member:
+
+| grad-server | Product API (`CLOUD_INTERNAL_API_URL`) |
+| --- | --- |
+| `GET /v1/keys`, `GET /v1/keys/{id}` | `GET /api/internal/v1/training/workspaces/{ws}/api-keys` (grad-server pages it newest first and finds `{id}` in it) |
+| `POST /v1/keys` (`name`, optional `expires_at`) | `POST …/api-keys` |
+| `DELETE /v1/keys/{id}` | `DELETE …/api-keys/{id}` |
+
+- A key made this way is the console's key: it belongs to the member (`created_by`), has their role, shows in the console's key list, and works for inference and the product API too. Its `scopes` are empty and its `prefix` is `grad_`: the product keeps neither. A request with `scopes` gets `422`.
+- `expires_at` (from `--expires-in`) is optional; without it the key works until revoked, as in the console.
+- The secret appears only in the create response. The CLI prints it once (`data.secret` with `--json`) and never saves it.
+- Only a login can manage keys: an API key (or a legacy training JWT) gets `403 keys_need_login`, as the product API refuses keys that mint keys. Members may revoke only their own keys (`403`); a missing key, or one in another workspace, is `404 key_not_found`.
+- Product API errors pass through with their status and code. Unreachable, or a product 401 or 5xx, is `503`.
 
 ### Access tokens (`grada_`) and roles
 

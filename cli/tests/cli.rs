@@ -439,7 +439,7 @@ fn handler(r: &Recorded) -> Reply {
         ),
         ("POST", "/v1/keys") => Reply::json(
             201,
-            json!({"key": {"id": "key_1", "name": r.json()["name"], "prefix": "grad_ab", "scopes": r.json()["scopes"], "created_at": "2026-11-27T00:00:00Z"}, "secret": "grad_abcdefghijklmnop"}),
+            json!({"key": {"id": "key_1", "name": r.json()["name"], "prefix": "grad_ab", "scopes": ["admin"], "created_at": "2026-11-27T00:00:00Z", "expires_at": r.json()["expires_at"]}, "secret": "grad_abcdefghijklmnop"}),
         ),
         ("GET", "/v1/keys") => Reply::json(
             200,
@@ -948,10 +948,7 @@ fn api_errors_map_to_exit_codes_and_json_envelopes() {
     assert_eq!(me["data"]["workspace_id"], "ws_cli");
     assert_eq!(me["data"]["deployment_mode"], "cloud");
     assert!(me["data"].get("capabilities").is_none());
-    let r = run(
-        sb.grad(u),
-        &["keys", "create", "--name", "k", "--scopes", "admin"],
-    );
+    let r = run(sb.grad(u), &["keys", "create", "--name", "k"]);
     expect(&r, 3);
     let r = run(
         sb.grad(u),
@@ -3864,38 +3861,39 @@ fn artifact_upload_import_delete_and_keys() {
 
     let r = run(
         sb.grad(u),
-        &[
-            "--json",
-            "keys",
-            "create",
-            "--name",
-            "ci-nightly",
-            "--scopes",
-            "datasets:write,runs:write,artifacts:read",
-        ],
+        &["--json", "keys", "create", "--name", "ci-nightly"],
     );
     expect(&r, 0);
     snapshot("keys_create", &normalize(&r.json(), &srv.url, &sb.dir));
     assert_eq!(
-        srv.last("POST", "/v1/keys").unwrap().json()["scopes"],
-        json!(["datasets:write", "runs:write", "artifacts:read"])
+        srv.last("POST", "/v1/keys").unwrap().json(),
+        json!({"name": "ci-nightly"}),
+        "no scopes: the server makes a full-access key"
     );
     let r = run(
         sb.grad(u),
-        &[
-            "keys",
-            "create",
-            "--name",
-            "x",
-            "--scopes",
-            "artifacts:read",
-        ],
+        &["keys", "create", "--name", "x", "--expires-in", "30d"],
     );
     expect(&r, 0);
-    assert!(
-        r.stdout.contains("grad_abcdefghijklmnop"),
-        "the secret is shown once"
+    assert_eq!(
+        r.stdout.trim(),
+        "grad_abcdefghijklmnop",
+        "stdout is only the secret, shown once"
     );
+    assert!(r.stderr.contains("shown only once"), "{}", r.stderr);
+    let at = srv.last("POST", "/v1/keys").unwrap().json()["expires_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(at.ends_with('Z') && at.len() == 20, "{at}");
+    for bad in ["30", "0d", "1w", "1.5d", "d"] {
+        let r = run(
+            sb.grad(u),
+            &["keys", "create", "--name", "x", "--expires-in", bad],
+        );
+        expect(&r, 2);
+        assert!(r.stderr.contains("--expires-in"), "{}", r.stderr);
+    }
     let r = run(sb.grad(u), &["keys", "list"]);
     expect(&r, 0);
     assert!(r.stdout.contains("key_1"));
@@ -7449,7 +7447,7 @@ fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
         r.stderr
     );
     assert!(
-        !r.stderr.contains("grad keys create --scopes"),
+        !r.stderr.contains("grad keys create"),
         "must not emit API-key scope hint on S3 403: {}",
         r.stderr
     );

@@ -110,6 +110,7 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ResponseKind {
     Deployment,
+    Keys,
     Usage,
     Service,
 }
@@ -144,14 +145,14 @@ pub(super) async fn send(
         ));
     }
     if !status.is_success() {
-        if kind == ResponseKind::Deployment {
+        if matches!(kind, ResponseKind::Deployment | ResponseKind::Keys) {
             let retry = res
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse().ok());
             let data = res.json().await.unwrap_or_default();
-            return Err(super::deployments::product_error(status, data).retry_after(retry));
+            return Err(super::deployments::product_error(status, data, kind).retry_after(retry));
         }
         return Err(Problem::new(
             if status.is_client_error() {

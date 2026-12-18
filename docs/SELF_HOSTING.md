@@ -144,7 +144,7 @@ the compatibility, template and drain checks on rollback.
 ## Security controls
 
 - **Loopback local defaults:** `grad local up` binds all exposed ports strictly to `127.0.0.1`, keeps Postgres internal, enables `AUTH_MODE=api_key`, and generates random credentials.
-- **API keys & credential hygiene:** on self-hosted servers (`AUTH_MODE=api_key`), both the CLI and all four SDKs authenticate with workspace API keys (`grad login --base-url URL --api-key KEY` or `GRADIATED_BASE_URL` + `GRADIATED_API_KEY`; mint scoped keys with `grad keys create`). OAuth `grad login` sessions are for Gradiated Cloud and used by the CLI only (the SDKs accept API keys only). `grad login` and `grad local up` write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
+- **API keys & credential hygiene:** on self-hosted servers (`AUTH_MODE=api_key`), both the CLI and all four SDKs authenticate with workspace API keys (`grad login --base-url URL --api-key KEY` or `GRADIATED_BASE_URL` + `GRADIATED_API_KEY`; mint keys with `grad keys create`). OAuth `grad login` sessions are for Gradiated Cloud and used by the CLI only (the SDKs accept API keys only). `grad login` and `grad local up` write `$XDG_CONFIG_HOME/gradiated/config.json` with mode `0600` in a `0700` directory; `grad doctor` warns if permissions loosen.
 - **Unprivileged containers & isolated pools:** all images run non-root. In Helm, `workers.import` isolates integration credentials and source syncs from GPU pods, `NetworkPolicy` restricts ingress/egress, and `INTERNAL_PORT` separates internal routes from public traffic.
 - **No remote media fetches (SSRF protection):** multimodal inputs accept only inline base64 data URIs or workspace-scoped `POST /v1/media` uploads; `http(s)://` and `file://` URLs are rejected (`422 invalid_media_uri`).
 
@@ -403,7 +403,7 @@ helm upgrade --install grad server/helm/grad --namespace grad \
   --set evals.inferenceBaseUrl=https://vllm.internal.example.com/v1
 ```
 
-(Release charts are also published to `oci://ghcr.io/gradiated/charts/grad`.) Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint scoped keys for CI and SDKs with `grad keys create`.
+(Release charts are also published to `oci://ghcr.io/gradiated/charts/grad`.) Sign in from the CLI with `grad login --base-url https://grad.internal.example --api-key "$MY_ADMIN_KEY"` (when `secrets.create=true`, read the generated key from secret `<release>-grad`, key `admin-api-key`), then mint keys for CI and SDKs with `grad keys create`.
 
 ### Key production Helm options
 

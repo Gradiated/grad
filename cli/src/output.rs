@@ -129,7 +129,7 @@ impl From<SdkError> for CliError {
                 if b.code == "insufficient_scope" || b.code == "forbidden" =>
             {
                 Some(
-                    "Use a key with the scope this command needs (`grad keys create --scopes ...`)."
+                    "This key lacks a scope this command needs: use `grad login` or a full-access key (`grad keys create`)."
                         .to_string(),
                 )
             }

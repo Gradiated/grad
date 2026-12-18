@@ -375,12 +375,14 @@ components:
         prefix:
           type: string
           minLength: 1
-          description: The first 12 characters of the secret, to tell keys apart.
+          description: The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no
+            prefix).
         scopes:
           type: array
           items:
             $ref: "#/components/schemas/ApiKeyScope"
           description: What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
+            Empty on Gradiated Cloud, where a key has its creator's role.
         created_at:
           type: string
           format: date-time
@@ -390,6 +392,12 @@ components:
             - "null"
           format: date-time
           description: When the key was revoked; null while it works.
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: "Gradiated Cloud: when the key stops working; null if it does not expire."
       required:
         - id
         - workspace_id
@@ -433,11 +441,18 @@ components:
           items:
             $ref: "#/components/schemas/ApiKeyScope"
           minItems: 1
-          description: The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every
-            workspace scope.
+          description: "The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes
+            every workspace scope. Omit for an `admin` key. Gradiated Cloud refuses scopes for now: its keys have their
+            creator's role, like keys made in the console."
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: "Gradiated Cloud only: when the key stops working (a future time). Omit for a key that works until
+            revoked. A self-hosted server answers `422 key_expiry_unsupported`."
       required:
         - name
-        - scopes
       additionalProperties: false
     Dataset:
       type: object
@@ -12165,7 +12180,9 @@ paths:
   /v1/keys:
     post:
       operationId: createApiKey
-      summary: Create a scoped workspace API key (trainer worker keys are platform config, not keys)
+      summary: Create a workspace API key (trainer worker keys are platform config, not keys)
+      description: "Self-hosted: needs the `admin` scope. Gradiated Cloud: needs a login (`grad login`), not an API key; the
+        key is the caller's, has their role, and appears in the console."
       tags:
         - Keys
       parameters:

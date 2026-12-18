@@ -259,6 +259,7 @@ pub(crate) async fn service(
 }
 
 mod deployments;
+pub(crate) mod keys;
 mod legacy;
 mod transport;
 pub(crate) use deployments::routes;

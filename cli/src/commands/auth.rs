@@ -84,7 +84,7 @@ fn read_key(args: &LoginArgs, ctx: &Ctx, base_url: &str) -> CliResult<String> {
     }
     eprintln!("Logging in to {}", base_url);
     if base_url == DEFAULT_BASE_URL {
-        eprintln!("Create an API key in the Gradiated console (Settings -> API keys).");
+        eprintln!("Create an API key in the Gradiated console (Settings -> API keys), or run `grad login` without --api-key and then `grad keys create`.");
     }
     let _ = std::io::stderr().flush();
     let key = rpassword::prompt_password("API key: ")
@@ -674,7 +674,7 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
                             k.id.clone(),
                             k.name.clone(),
                             k.prefix.clone(),
-                            join(&k.scopes),
+                            scopes(&k.scopes),
                             when(&k.created_at),
                             k.revoked_at
                                 .as_deref()
@@ -692,7 +692,7 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
                 ("id", k.id.clone()),
                 ("name", k.name.clone()),
                 ("prefix", k.prefix.clone()),
-                ("scopes", join(&k.scopes)),
+                ("scopes", scopes(&k.scopes)),
                 ("created", when(&k.created_at)),
                 (
                     "revoked",
@@ -704,20 +704,17 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
             ]);
             out.done(&k)
         }
-        KeysCmd::Create { name, scopes } => {
-            let scopes: Vec<String> = scopes
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let created = c.keys().create(&name, &scopes).await?;
-            out.line(format!(
-                "✓ Created key {} ({})",
-                created.key.id,
-                join(&created.key.scopes)
+        KeysCmd::Create { name, expires_in } => {
+            let expires_at = expires_in.as_deref().map(expiry).transpose()?;
+            let created = c
+                .keys()
+                .create_unscoped(&name, expires_at.as_deref())
+                .await?;
+            out.note(format!(
+                "✓ Created key {}. Store the secret now: it is shown only once.",
+                created.key.id
             ));
-            out.line("  Secret (shown once, store it now):");
-            out.line(format!("  {}", created.secret));
+            out.line(&created.secret);
             out.done(&json!({ "key": created.key, "secret": created.secret }))
         }
         KeysCmd::Revoke { id } => {
@@ -726,6 +723,35 @@ pub async fn keys(ctx: &Ctx, action: KeysCmd) -> CliResult {
             out.done(&k)
         }
     }
+}
+
+/// Cloud keys have no scopes: they carry their creator's role.
+fn scopes<T: std::fmt::Display>(scopes: &[T]) -> String {
+    if scopes.is_empty() {
+        "creator's role".into()
+    } else {
+        join(scopes)
+    }
+}
+
+/// `--expires-in`: a whole number of hours (`12h`) or days (`30d`) from now.
+fn expiry(raw: &str) -> CliResult<String> {
+    let invalid = || {
+        CliError::usage(format!("invalid --expires-in '{raw}'"))
+            .hint("Use a whole number of hours or days, like 12h, 30d or 90d.")
+    };
+    let raw = raw.trim();
+    let unit = match raw.chars().last() {
+        Some('h') => 3600,
+        Some('d') => 86_400,
+        _ => return Err(invalid()),
+    };
+    let count: u64 = raw[..raw.len() - 1].parse().map_err(|_| invalid())?;
+    if count == 0 || count > 3650 * 24 {
+        return Err(invalid());
+    }
+    let at = std::time::SystemTime::now() + std::time::Duration::from_secs(count * unit);
+    Ok(oauth::format_rfc3339_utc(at))
 }
 
 /// Update a local profile and preserve its previous settings on a backend change.

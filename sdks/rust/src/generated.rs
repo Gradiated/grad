@@ -102,13 +102,16 @@ pub struct ApiKey {
     pub workspace_id: String,
     /// Key name.
     pub name: String,
-    /// The first 12 characters of the secret, to tell keys apart.
+    /// The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no prefix).
     pub prefix: String,
-    /// What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
+    /// What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Empty on Gradiated Cloud, where a key has its creator's role.
     pub scopes: Vec<ApiKeyScope>,
     pub created_at: String,
     /// When the key was revoked; null while it works.
     pub revoked_at: Option<String>,
+    /// Gradiated Cloud: when the key stops working; null if it does not expire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 string_enum! {

@@ -103,7 +103,7 @@ import type {
 /** Which wire keys are renamed to camelCase, per schema (user-keyed maps are left verbatim). */
 export const CODEC: CodecTable = {
   "AdapterSpec": { u: { o: { o: [["mergeOnExport", "merge_on_export", 0], ["trainMultimodalProjector", "train_multimodal_projector", 0], ["numTokens", "num_tokens", 0]] } } },
-  "ApiKey": { o: [["workspaceId", "workspace_id", 0], ["createdAt", "created_at", 0], ["revokedAt", "revoked_at", 0]] },
+  "ApiKey": { o: [["workspaceId", "workspace_id", 0], ["createdAt", "created_at", 0], ["revokedAt", "revoked_at", 0], ["expiresAt", "expires_at", 0]] },
   "Artifact": { o: [["workspaceId", "workspace_id", 0], ["runId", "run_id", 0], ["checkpointId", "checkpoint_id", 0], ["baseModel", "base_model", 0], ["recipeKind", "recipe_kind", 0], ["sizeBytes", "size_bytes", 0], ["provenance", "provenance", "ArtifactProvenance"], ["evalReport", "eval_report", "EvalReport"], ["createdAt", "created_at", 0], ["consoleUrl", "console_url", 0]] },
   "ArtifactDownloadUrl": { o: [["expiresAt", "expires_at", 0], ["sizeBytes", "size_bytes", 0]] },
   "ArtifactImport": { o: [["workspaceId", "workspace_id", 0], ["baseModel", "base_model", 0], ["source", "source", { o: [["uploadId", "upload_id", 0]] }], ["artifactId", "artifact_id", 0], ["errorCode", "error_code", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
@@ -118,6 +118,7 @@ export const CODEC: CodecTable = {
   "CispoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
   "ClientEvalOutputInput": { o: [["taskIndex", "task_index", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["expectedOutput", "expected_output", 0], ["trajectory", "trajectory", "EvalTrajectory"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
   "CompletedEvent": { o: [["runId", "run_id", 0], ["run", "run", "Run"]] },
+  "CreateApiKeyRequest": { o: [["expiresAt", "expires_at", 0]] },
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },
   "CreateDatasetExportRequest": { o: [["includeRaw", "include_raw", 0]] },
   "CreateEnvironmentRequest": { o: [["uploadId", "upload_id", 0], ["bundleTarGzB64", "bundle_tar_gz_b64", 0], ["defaultSpec", "default_spec", 0]] },
@@ -731,12 +732,12 @@ export class ApiClient {
   }
 
   /**
-   * Create a scoped workspace API key (trainer worker keys are platform config, not keys)
+   * Create a workspace API key (trainer worker keys are platform config, not keys)
    *
    * `POST /v1/keys`
    */
   async createApiKey(body: CreateApiKeyRequest, options?: RequestOptions): Promise<CreatedApiKey> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/keys`, json: body, idempotent: true }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/keys`, json: convertKeys(CODEC, "CreateApiKeyRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "CreatedApiKey", data, "decode") as CreatedApiKey;
   }
 

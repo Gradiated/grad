@@ -3,6 +3,7 @@
 mod auth;
 mod billing;
 mod deploy;
+mod keys;
 
 use crate::{Result, API_KEY, CLOUD_WORKSPACE_ID};
 use auth::{Directory, Issuer};
@@ -47,6 +48,7 @@ struct App {
     issuer: Issuer,
     ledger: Mutex<billing::Ledger>,
     deployments: Mutex<deploy::Deployments>,
+    keys: Mutex<keys::Keys>,
     traces: Mutex<HashMap<String, Vec<Value>>>,
     service_token: String,
     gateway_token: String,
@@ -120,6 +122,7 @@ pub async fn start(database_url: &str, inference_url: &str, scratch: &Path) -> R
         ledger: Mutex::default(),
         traces: Mutex::default(),
         deployments: Mutex::default(),
+        keys: Mutex::default(),
         gateway_token: gateway_token.clone(),
         gateway_url: format!("{}/chat/completions", inference_url.trim_end_matches('/')),
         client: reqwest::Client::new(),
@@ -169,7 +172,12 @@ async fn handle(
         _ if path.starts_with("/_control/") => app.control(path, workspace, &body).await,
         _ => {
             let claims = app.issuer.internal_claims(bearer);
-            if let Some(route) = path
+            let route = path
+                .strip_prefix("/api/internal/v1/training/workspaces/")
+                .map(|r| r.split('/').collect::<Vec<_>>());
+            if let Some(parts) = route.filter(|p| p.get(1) == Some(&"api-keys")) {
+                keys::handle(&app.keys, &app.directory, &method, &parts, claims, &body).await
+            } else if let Some(route) = path
                 .strip_prefix("/api/internal/v1/training/workspaces/")
                 .filter(|r| !r.contains("/integrations/"))
             {
@@ -254,6 +262,10 @@ impl App {
         let payload = match path {
             "/_control/keys" => {
                 self.directory.key(body).await?;
+                json!({})
+            }
+            "/_control/keys-down" => {
+                self.keys.lock().unwrap().down = body["down"] == true;
                 json!({})
             }
             "/_control/console-token" => {

@@ -2370,22 +2370,24 @@ pub enum KeysCmd {
         /// Key id
         id: String,
     },
-    /// Create a scoped key (the secret is shown once)
+    /// Create a key (the secret is shown once)
     #[command(after_help = "\
 Examples:
-  grad keys create --name ci-nightly --scopes datasets:write,runs:write,artifacts:read
-  grad keys create --name inference-cd --scopes artifacts:read
+  grad keys create --name ci-nightly
+  grad keys create --name eval-agent --expires-in 30d --json
 
-Scopes: admin, datasets:read, datasets:write, runs:read, runs:write,
-artifacts:read, artifacts:write, integrations:read, integrations:write,
-sources:read, sources:write")]
+The key has full workspace access: on a self-hosted server it is an admin key;
+on Gradiated Cloud it has your role, like a key made in the console, and works
+after `grad login` with no browser. The secret is printed once (`data.secret`
+with --json) and never saved. Revoke it with `grad keys revoke ID`.")]
     Create {
         /// Key name
         #[arg(long)]
         name: String,
-        /// Comma-separated scopes
-        #[arg(long, value_delimiter = ',', required = true)]
-        scopes: Vec<String>,
+        /// Expire the key after this long, like 12h, 30d or 90d (Gradiated
+        /// Cloud). Without it the key works until revoked.
+        #[arg(long, value_name = "DURATION")]
+        expires_in: Option<String>,
     },
     /// Revoke a key
     #[command(aliases = ["delete", "rm"])]

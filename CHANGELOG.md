@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- After `grad login` to Gradiated Cloud, `grad keys create`, `list`, `get` and `revoke` work with no browser, so agents and CI can get an API key from the terminal. A key made this way is a console key with your role, and shows in the console. `grad keys create --expires-in 30d` sets an expiry on Cloud.
+- **Behavior change:** `grad keys create` no longer takes `--scopes`. Keys from the CLI have full workspace access (an `admin` key on a self-hosted server) until scoped keys come back. `POST /v1/keys` still accepts `scopes` on a self-hosted server and makes an `admin` key without them.
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
 - Document local/server data flows, trace capture, and private self-hosted judge routing.
 - TypeScript SDK: dataset pushes measure `maxBatchBytes` in UTF-8 bytes instead of UTF-16 code units.
