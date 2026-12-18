@@ -162,13 +162,6 @@ spec:
             {{- $_ := required "cloud.tokenUrl is required with api.billingMode=cloud or cloud.internalApiUrl" .Values.cloud.tokenUrl }}
             {{- end }}
             {{- with .Values.cloud.tokenUrl }}
-            {{- $issuer := $.Values.cloud.jwtIssuer | default "" | toString | trim }}
-            {{- $audience := get $env "GRAD_CLOUD_INTERNAL_AUDIENCE" | default "" | toString | trim }}
-            {{- if and (eq $.Values.api.authMode "cloud") (not $issuer) }}
-            {{- fail "cloud.jwtIssuer is required with api.authMode=cloud" }}
-            {{- else if not (or $issuer $audience) }}
-            {{- fail "cloud.tokenUrl needs cloud.jwtIssuer or api.env.GRAD_CLOUD_INTERNAL_AUDIENCE" }}
-            {{- end }}
             - {name: GRAD_CLOUD_TOKEN_URL, value: {{ . | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
