@@ -11,7 +11,7 @@ use axum::{
 };
 use grad_store::{
     billing::UsageBacklog,
-    metrics::{Snapshot, STATES},
+    metrics::{Histogram, JobOutcomes, Snapshot, STATES},
     Store,
 };
 use serde::Deserialize;
@@ -444,6 +444,64 @@ fn gauge(body: &mut String, name: &str, value: impl std::fmt::Display) {
     let _ = writeln!(body, "# TYPE {name} gauge\n{name} {value}");
 }
 
+/// A family's `# HELP` and `# TYPE`, written even before its first sample.
+fn family(body: &mut String, name: &str, kind: &str, help: &str) {
+    let help = help.replace('\\', "\\\\").replace('\n', "\\n");
+    let _ = writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}");
+}
+
+/// A histogram's cumulative `_bucket` lines, `_sum` and `_count`.
+fn histogram(body: &mut String, name: &str, labels: &str, histogram: &Histogram) {
+    let sep = if labels.is_empty() { "" } else { "," };
+    let mut total = 0;
+    for (bound, count) in histogram.bounds.iter().zip(&histogram.buckets) {
+        total += count;
+        let _ = writeln!(body, "{name}_bucket{{{labels}{sep}le=\"{bound}\"}} {total}");
+    }
+    let count = histogram.count;
+    let _ = writeln!(body, "{name}_bucket{{{labels}{sep}le=\"+Inf\"}} {count}");
+    let labels = if labels.is_empty() {
+        String::new()
+    } else {
+        format!("{{{labels}}}")
+    };
+    let _ = writeln!(body, "{name}_sum{labels} {}", histogram.sum);
+    let _ = writeln!(body, "{name}_count{labels} {count}");
+}
+
+fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
+    family(
+        body,
+        "grad_job_duration_seconds",
+        "histogram",
+        "Time from creating a job to its terminal status, by kind, recipe and status.",
+    );
+    for ((kind, recipe, status), duration) in &outcomes.durations {
+        let labels = format!(
+            "kind=\"{}\",recipe_kind=\"{}\",status=\"{}\"",
+            label(kind),
+            label(recipe),
+            label(status)
+        );
+        histogram(body, "grad_job_duration_seconds", &labels, duration);
+    }
+    family(
+        body,
+        "grad_job_failures_total",
+        "counter",
+        "Jobs that ended failed, by kind, recipe and error code (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error).",
+    );
+    for ((kind, recipe, code), count) in &outcomes.failures {
+        let _ = writeln!(
+            body,
+            "grad_job_failures_total{{kind=\"{}\",recipe_kind=\"{}\",error_code=\"{}\"}} {count}",
+            label(kind),
+            label(recipe),
+            label(code)
+        );
+    }
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -458,6 +516,7 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
         tokio::join!(state.sample(), state.store.valkey_healthy(), state.usage());
     let snapshot = snapshot?;
     let mut body = format_metrics(&snapshot, &state.requests);
+    job_metrics(&mut body, &grad_store::metrics::job_outcomes());
     let health = &state.health;
     gauge(
         &mut body,
@@ -539,6 +598,61 @@ mod tests {
         price_metrics(&mut body, Some(Duration::ZERO));
         assert!(body.contains("grad_price_list_confirmed 1\n"));
         assert!(body.contains("grad_price_list_age_seconds 0\n"));
+    }
+
+    #[test]
+    fn job_outcomes_write_their_families_and_cumulative_buckets() {
+        let mut body = String::new();
+        job_metrics(&mut body, &JobOutcomes::default());
+        assert_eq!(
+            body.lines()
+                .filter(|l| !l.starts_with("# HELP "))
+                .collect::<Vec<_>>(),
+            [
+                "# TYPE grad_job_duration_seconds histogram",
+                "# TYPE grad_job_failures_total counter"
+            ]
+        );
+        let mut duration = Histogram::new(grad_store::metrics::JOB_DURATION_BUCKETS);
+        for seconds in [5., 45., 200_000.] {
+            duration.observe(seconds);
+        }
+        let key = |last: &str| ("train".into(), "sft".into(), last.into());
+        let outcomes = JobOutcomes {
+            durations: [(key("failed"), duration)].into(),
+            failures: [(key("job_error"), 2)].into(),
+        };
+        body.clear();
+        job_metrics(&mut body, &outcomes);
+        let tags = r#"kind="train",recipe_kind="sft",status="failed""#;
+        for line in [
+            format!(r#"grad_job_duration_seconds_bucket{{{tags},le="10"}} 1"#),
+            format!(r#"grad_job_duration_seconds_bucket{{{tags},le="30"}} 1"#),
+            format!(r#"grad_job_duration_seconds_bucket{{{tags},le="60"}} 2"#),
+            format!(r#"grad_job_duration_seconds_bucket{{{tags},le="172800"}} 2"#),
+            format!(r#"grad_job_duration_seconds_bucket{{{tags},le="+Inf"}} 3"#),
+            format!("grad_job_duration_seconds_sum{{{tags}}} 200050"),
+            format!("grad_job_duration_seconds_count{{{tags}}} 3"),
+            r#"grad_job_failures_total{kind="train",recipe_kind="sft",error_code="job_error"} 2"#
+                .into(),
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+        let mut plain = String::new();
+        histogram(
+            &mut plain,
+            "grad_example_seconds",
+            "",
+            &Histogram::new(&[1.]),
+        );
+        assert_eq!(
+            plain,
+            "grad_example_seconds_bucket{le=\"1\"} 0\ngrad_example_seconds_bucket{le=\"+Inf\"} 0\n\
+             grad_example_seconds_sum 0\ngrad_example_seconds_count 0\n"
+        );
     }
 
     #[test]

@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
+
 ## [0.7.0] - 2026-12-18
 
 - Cloud: call the product's internal API only with service tokens ([#260](https://github.com/Gradiated/grad/pull/260))

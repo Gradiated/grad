@@ -448,11 +448,13 @@ impl Store {
             .ok_or(StoreError::NotFound)?;
         let mut payload = import.clone();
         payload["dataset_id"] = dataset["id"].clone();
-        self.client().await?.execute(
-            "INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
-             VALUES ($1,$2,'import',$3,1,1,$4,now(),now(),now()) ON CONFLICT (id) DO NOTHING",
+        // The server imported it inline: it is finished as it is created.
+        let saved = self.client().await?.query(
+            &format!("INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+             VALUES ($1,$2,'import',$3,1,1,$4,now(),now(),now()) ON CONFLICT (id) DO NOTHING{}", crate::outcomes::returning()),
             &[&text(import,"id")?, &workspace,&text(import,"status")?,&payload]
         ).await?;
+        crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
         Ok(())
     }
 
@@ -755,8 +757,9 @@ impl Store {
             "version":ds.version,"format":format,"include_raw":include_raw},
             "result":{"files":[{"key":key,"rows":rows,"bytes":data.len()}]}});
         self.objects()?.put(&key, data).await?;
-        self.client().await?.execute("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
-            VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now())",&[&id,&ws,&payload]).await?;
+        let saved = self.client().await?.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+            VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now()){}", crate::outcomes::returning()),&[&id,&ws,&payload]).await?;
+        crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
         self.export(ws, &ds.name, &id)
             .await?
             .ok_or(StoreError::NotFound)

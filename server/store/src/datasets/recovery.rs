@@ -1,7 +1,10 @@
 //! Pending versions wait for a worker's fold job (`folds.rs`). Queue one for
 //! each dataset that has none, as v0.4.2's maintenance tick did. Only versions
 //! that hold a part no fold reads (JSONL) are still merged here.
-use crate::{segments, Store, StoreError};
+use crate::{
+    outcomes::{self, Failure, Finished},
+    segments, Store, StoreError,
+};
 
 impl Store {
     pub async fn recover_pending_datasets(&self) -> Result<(), StoreError> {
@@ -9,15 +12,19 @@ impl Store {
         let client = self.client().await?;
         // A fold whose last attempt's lease expired fails here, not only when a
         // worker next polls, so its back-off starts and a new fold can follow.
-        client
-            .execute(
-                "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
+        let expired = client
+            .query(
+                &format!(
+                    "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
                    worker_key=NULL,worker_id=NULL,last_error='Dataset worker lease expired'
                  WHERE kind='dataset' AND payload->>'op'='fold' AND status='running'
-                   AND attempt>=max_attempts AND lease_expires_at<=now()",
+                   AND attempt>=max_attempts AND lease_expires_at<=now(){}",
+                    outcomes::returning()
+                ),
                 &[],
             )
             .await?;
+        Finished::read(&expired, Failure::AttemptsExhausted)?.record();
         // Datasets a fold can be queued for now, 100 a pass, taken in turn
         // from where the last pass stopped: ones that keep failing can't hold
         // back the rest. request_fold checks the same conditions.
@@ -124,17 +131,19 @@ impl Store {
             drop(client);
             return self.recover_dataset(id).await;
         }
+        let mut done = Finished::default();
         if self.fold_input(&tx, id).await?.is_none() {
-            tx.execute(
-                "UPDATE grad_jobs SET status='completed',finished_at=now(),updated_at=now(),worker_id=NULL,
+            let completed = tx.query(
+                &format!("UPDATE grad_jobs SET status='completed',finished_at=now(),updated_at=now(),worker_id=NULL,
                    lease_expires_at=NULL,last_error=NULL
-                 WHERE id=$1 AND kind='dataset' AND (status='queued' OR (status='running' AND lease_expires_at<=now()))",
+                 WHERE id=$1 AND kind='dataset' AND (status='queued' OR (status='running' AND lease_expires_at<=now())){}",
+                 outcomes::returning()),
                 &[&job],
             )
             .await?;
+            done = Finished::read(&completed, Failure::JobError)?;
         }
-        tx.commit().await?;
-        Ok(())
+        outcomes::commit(tx, done).await
     }
 
     async fn fold_pending(&self, id: &str) -> Result<(), StoreError> {
@@ -157,12 +166,13 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let failed = tx.query(
-            "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+            &format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                 worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
                 last_error='Dataset operation interrupted by a server upgrade. Retry the request.'
              WHERE kind='dataset' AND payload->>'op' IN ('filter','export')
                AND (status='queued' OR (status='running' AND coalesce(lease_expires_at<=now(),true)))
-             RETURNING workspace_id,payload->>'dataset_id',payload->>'op'", &[]).await?;
+             RETURNING workspace_id,payload->>'dataset_id',payload->>'op',{}", outcomes::columns("grad_jobs")), &[]).await?;
+        let done = Finished::read(&failed, Failure::JobError)?;
         for job in failed {
             if job.try_get::<_, &str>(2)? != "filter" {
                 continue;
@@ -182,8 +192,7 @@ impl Store {
                       AND j.kind IN ('import','dataset') AND j.status IN ('queued','running'))",
                 &[&job.try_get::<_,&str>(0)?,&job.try_get::<_,Option<&str>>(1)?]).await?;
         }
-        tx.commit().await?;
-        Ok(())
+        outcomes::commit(tx, done).await
     }
 
     /// Merges a dataset's pending JSONL versions in memory, as 0.5.0 did.
@@ -251,15 +260,20 @@ impl Store {
             .await?;
         }
         super::folds::supersede_covered(&tx, id).await?;
+        let mut done = Finished::default();
         if let Some(job) = fold {
-            tx.execute(
-                "UPDATE grad_jobs SET status='completed',finished_at=now(),updated_at=now(),
-                 worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,last_error=NULL WHERE id=$1",
-                &[&job.try_get::<_, &str>("id")?],
-            )
-            .await?;
+            let completed = tx
+                .query(
+                    &format!(
+                        "UPDATE grad_jobs SET status='completed',finished_at=now(),updated_at=now(),
+                 worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,last_error=NULL WHERE id=$1{}",
+                        outcomes::returning()
+                    ),
+                    &[&job.try_get::<_, &str>("id")?],
+                )
+                .await?;
+            done = Finished::read(&completed, Failure::JobError)?;
         }
-        tx.commit().await?;
-        Ok(())
+        outcomes::commit(tx, done).await
     }
 }

@@ -5,7 +5,12 @@ use serde_json::{json, Value};
 use std::{future::Future, path::Path, time::Duration};
 
 use crate::{
-    artifacts, blobs::hash, events::event, new_id, text, DatasetRecords, Store, StoreError,
+    artifacts,
+    blobs::hash,
+    events::event,
+    new_id,
+    outcomes::{self, Failure, Finished},
+    text, DatasetRecords, Store, StoreError,
 };
 
 pub struct Claim {
@@ -289,15 +294,15 @@ impl Store {
     pub async fn cancel_run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        let changed = tx.execute(
-            "UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
+        let changed = tx.query(
+            &format!("UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
              WHERE workspace_id=$1 AND id=$2 AND kind='train' AND status IN ('queued','running')
-             AND coalesce(payload->>'executor','local')='local'",
+             AND coalesce(payload->>'executor','local')='local'{}", outcomes::returning()),
             &[&workspace,&id]).await?;
-        if changed != 0 {
+        if !changed.is_empty() {
             crate::checkpoints::pin(&tx, id).await?;
         }
-        tx.commit().await?;
+        outcomes::commit(tx, Finished::read(&changed, Failure::JobError)?).await?;
         drop(client);
         let run = self.run(workspace, id).await?;
         if run.as_ref().is_some_and(|r| r["status"] != "cancelled") {
@@ -318,11 +323,13 @@ impl Store {
     pub async fn claim_run(&self, worker_id: &str) -> Result<Option<Claim>, StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
-        tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,
+        let expired = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,
                 lease_expires_at=NULL,last_error='Training worker lease expired'
-            WHERE kind='train' AND payload->>'executor'='local' AND status='running' AND lease_expires_at<=now() AND attempt>=max_attempts", &[]).await?;
+            WHERE kind='train' AND payload->>'executor'='local' AND status='running' AND lease_expires_at<=now() AND attempt>=max_attempts{}",
+            outcomes::returning()), &[]).await?;
+        let expired = Finished::read(&expired, Failure::AttemptsExhausted)?;
         let Some(id) = self.candidate(&tx, crate::limits::Pool::LocalTrain).await? else {
-            tx.commit().await?;
+            outcomes::commit(tx, expired).await?;
             return Ok(None);
         };
         let row = tx.query_one(
@@ -370,7 +377,7 @@ impl Store {
             &json!({"phase":"starting"}),
         )
         .await?;
-        tx.commit().await?;
+        outcomes::commit(tx, expired).await?;
         drop(client);
         if claim.max_cost_usd == Some(0.) {
             self.stop_budget(&claim).await?;
@@ -611,15 +618,16 @@ impl Store {
             .await?;
         }
         tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
-        tx.execute("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1",
-            &[&claim.id,&status,&error]).await?;
+        let done = tx.query(&format!("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1{}",
+            outcomes::returning()), &[&claim.id,&status,&error]).await?;
+        let done = Finished::read(&done, Failure::JobError)?;
         crate::checkpoints::pin(&tx, &claim.id).await?;
         if let Some((staged, _, _)) =
             bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
         {
             staged.publish()?;
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         drop(client);
         self.notify(&claim.id).await;
         Ok(())
