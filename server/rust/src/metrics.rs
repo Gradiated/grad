@@ -564,7 +564,6 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
     );
-    gauge(&mut body, "grad_jobs_unfit", 0);
     let health = &state.health;
     gauge(
         &mut body,
