@@ -109,7 +109,7 @@ pub(crate) async fn end(tx: &Transaction<'_>, id: &str, attempt: i32) -> Result<
 /// The phase `attempt` of run `id` was in before event `before`, with its
 /// seconds since the first of the run's latest events for that phase. The
 /// server writes a `queued` phase with the attempt before the one it waits
-/// for, and again on each resume: a wait is timed from its latest.
+/// for, and again on each resume: a wait is timed from the latest one.
 async fn current(
     tx: &Transaction<'_>,
     id: &str,
@@ -119,15 +119,15 @@ async fn current(
     let Some(row) = tx
         .query_opt(
             "WITH latest AS (
-                SELECT seq,attempt,payload->>'phase' AS phase FROM grad_job_events
+                SELECT seq,attempt,payload->>'phase' AS phase,created_at FROM grad_job_events
                 WHERE job_id=$1 AND type='phase' AND seq<$2 ORDER BY seq DESC LIMIT 1
             )
             SELECT l.phase,l.attempt,greatest(0,extract(epoch FROM now()-CASE WHEN l.phase='queued'
-                THEN max(e.created_at) ELSE min(e.created_at) END))::float8
+                THEN l.created_at ELSE min(e.created_at) END))::float8
             FROM latest l JOIN grad_job_events e ON e.job_id=$1 AND e.type='phase' AND e.seq<=l.seq
               AND e.seq>coalesce((SELECT max(d.seq) FROM grad_job_events d WHERE d.job_id=$1 AND d.type='phase'
                 AND d.seq<l.seq AND (d.attempt,d.payload->>'phase') IS DISTINCT FROM (l.attempt,l.phase)),0)
-            GROUP BY l.phase,l.attempt",
+            GROUP BY l.phase,l.attempt,l.created_at",
             &[&id, &before],
         )
         .await?

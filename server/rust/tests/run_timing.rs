@@ -1,7 +1,7 @@
 //! Claims and run phases reach /metrics. One test per binary: they are
 //! counted per process, so the counts below are exact.
 use grad_server::{migrate, serve_on, Config};
-use grad_store::{Store, WorkerCapabilities, WorkerClaim};
+use grad_store::{JobPolicy, Store, WorkerCapabilities, WorkerClaim};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -296,9 +296,35 @@ async fn exercise(url: String) {
         .unwrap();
     assert_eq!(job["id"].as_str(), Some(run));
 
+    // Event retention keeps a waiting run's phases: its wait is still timed.
+    let run = store.create_run("a", &ds, &plan, None, None).await.unwrap();
+    let run = run["id"].as_str().unwrap();
+    pg.execute(
+        "UPDATE grad_jobs SET created_at=now()-interval '1 hour' WHERE id=$1",
+        &[&run],
+    )
+    .await
+    .unwrap();
+    backdate(run, "queued", 2 * 86400).await;
+    store
+        .clone()
+        .with_job_policy(JobPolicy {
+            event_days: 1,
+            ..JobPolicy::default()
+        })
+        .maintain_jobs()
+        .await
+        .unwrap();
+    let job = store
+        .claim_training(&worker("pruned", &gpu, false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job["id"].as_str(), Some(run));
+
     let text = scrape(&url, tmp.path()).await;
     for (kind, attempts, claims) in [
-        ("train", 5, 4),
+        ("train", 6, 5),
         ("trainer", 1, 1),
         ("import", 1, 1),
         ("sync", 1, 1),
@@ -324,9 +350,10 @@ async fn exercise(url: String) {
         );
     }
     // Each phase's count, and cumulative buckets around its durations. The
-    // resumed run's wait is the one queued sample under an hour.
+    // resumed run's wait is the one queued sample under an hour, and the
+    // retained one the one over the last bound.
     for (phase, count, buckets) in [
-        ("queued", 5, &[("0.5", 1), ("3600", 1), ("14400", 5)][..]),
+        ("queued", 6, &[("3600", 1), ("14400", 5), ("+Inf", 6)][..]),
         ("starting", 3, &[]),
         ("loading_model", 1, &[("2.5", 0), ("5", 1)]),
         ("training", 2, &[("10", 0), ("20", 2)]),

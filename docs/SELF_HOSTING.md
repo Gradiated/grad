@@ -190,7 +190,7 @@ the compatibility, template and drain checks on rollback.
 | `SOURCE_RECONCILIATION_SECONDS` | `3600` | How far back scheduled reconciliation rereads timestamp-based sources. Set `0` to disable these rereads. Providers with change cursors use their own checkpoints. |
 | `MAINTENANCE_INTERVAL_MS` | `15000` | Interval between background checks for expired leases, checkpoints, and unreferenced objects. |
 | `SHUTDOWN_DRAIN_SECONDS` | `0` | Grace window on SIGTERM where `/health/ready` returns 503 while in-flight requests finish (Helm: `5`). |
-| `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. |
+| `JOB_EVENT_RETENTION_DAYS` | `90` | Days to retain run metrics and job events. An unfinished job keeps its phase events until it finishes. |
 | `ORPHAN_BLOB_DAYS` | `7` | Days before unreferenced job blobs and staged uploads are deleted. |
 | `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `/metrics` and KEDA queue depth at `/metrics/queue`. |
 | `METRICS_PORT` | the API port | Optional separate listener port for `/metrics` and `/metrics/queue`. |

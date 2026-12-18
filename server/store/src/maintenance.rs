@@ -36,11 +36,15 @@ impl Store {
         let tx = client.transaction().await?;
         let done = self.recover_training_leases(&tx).await?;
         crate::outcomes::commit(tx, done).await?;
+        // An unfinished job keeps its phases: its current one is timed from
+        // its first event, and the API shows it.
         client
             .execute(
                 "DELETE FROM grad_job_events WHERE seq IN (
-                SELECT seq FROM grad_job_events WHERE created_at < now() - make_interval(days => $1)
-                ORDER BY created_at LIMIT 5000 FOR UPDATE SKIP LOCKED
+                SELECT e.seq FROM grad_job_events e WHERE e.created_at < now() - make_interval(days => $1)
+                  AND NOT (e.type='phase' AND EXISTS (
+                    SELECT FROM grad_jobs j WHERE j.id=e.job_id AND j.finished_at IS NULL))
+                ORDER BY e.created_at LIMIT 5000 FOR UPDATE OF e SKIP LOCKED
             )",
                 &[&self.policy.event_days],
             )
