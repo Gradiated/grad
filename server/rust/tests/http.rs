@@ -828,6 +828,7 @@ async fn control(api: &Api) {
     .await;
     for body in [
         json!({"name":"empty","scopes":[]}),
+        json!({"name":"null","scopes":null}),
         json!({"name":"expiring","expires_at":"2099-01-01T00:00:00Z"}),
     ] {
         data(api.request(Method::POST, "/v1/keys").json(&body), 422).await;

@@ -28,10 +28,18 @@ pub(crate) fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 struct Issue {
     name: String,
-    /// Self-hosted: omitted grants `admin`. Cloud keys have their creator's role.
-    scopes: Option<Vec<String>>,
+    /// Self-hosted: omitted grants `admin`; `null` is refused, never `admin`.
+    /// Cloud keys have their creator's role.
+    #[serde(default, deserialize_with = "present")]
+    scopes: Option<Option<Vec<String>>>,
     /// Cloud only: an RFC 3339 time in the future.
     expires_at: Option<String>,
+}
+/// A field that is present, even as `null` (`Some(None)`); absent is `None`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 const SCOPES: &[&str] = &[
     "admin",
@@ -70,7 +78,10 @@ async fn issue(
             "Keys on a self-hosted server do not expire. Revoke the key when you no longer need it.",
         ));
     }
-    let requested = input.scopes.unwrap_or_else(|| vec!["admin".into()]);
+    let requested = match input.scopes {
+        None => vec!["admin".into()],
+        Some(scopes) => scopes.unwrap_or_default(),
+    };
     if requested.is_empty() || requested.iter().any(|k| !SCOPES.contains(&k.as_str())) {
         return Err(Problem::invalid("Expected one or more workspace scopes."));
     }
