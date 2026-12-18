@@ -9,7 +9,8 @@ cat > "$tmp/gh" <<'MOCK'
 #!/usr/bin/env bash
 case "$*" in
   *"/pulls "*) jq -r "${!#}" <<< "${PULLS:-[]}" ;;
-  *"/runs "*) echo "${REQUESTS:-}" ;;
+  *"/runs "*) [[ "$*" == *"status=failure"* ]] || exit 1; echo "${REQUESTS:-}" ;;
+  *"/runs/2/jobs "*) echo false ;;
   *"/jobs "*) jq -r "${!#}" <<< "$JOBS" ;;
   *) exit 1 ;;
 esac
@@ -29,6 +30,7 @@ export JOBS='{"jobs":[{"steps":[{"name":"Defer draft for version mismatch","conc
 GITHUB_EVENT_NAME=workflow_run REQUESTS=1 check ''
 JOBS=${JOBS/skipped/failure}
 GITHUB_EVENT_NAME=workflow_run REQUESTS=1 check $'prepare=true\n'
+GITHUB_EVENT_NAME=workflow_run REQUESTS=$'2\n1' check $'prepare=true\n'
 LABELS='["patch"]' check $'prepare=true\n'
 LABELS='["minor"]' check $'prepare=true\n'
 if LABELS='patch' scripts/release-plan >"$tmp/error" 2>&1; then exit 1; fi

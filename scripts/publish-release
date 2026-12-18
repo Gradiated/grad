@@ -45,7 +45,16 @@ git diff --exit-code "$REVIEWED_SHA" "$MERGED_SHA"
 git merge-base --is-ancestor "$MERGED_SHA" origin/main
 git push origin "$MERGED_SHA:refs/tags/v$version"
 # A merge or tag push with GITHUB_TOKEN does not fire another workflow.
-gh workflow run release.yml --ref "v$version"
+# Approval and close events serialize by PR number. A retry may find a tag
+# without a run if the original dispatch failed, or an already running publisher.
+runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs" \
+  -f branch="v$version" -f head_sha="$MERGED_SHA" -F per_page=1 --jq .total_count)
+[[ "$runs" =~ ^[0-9]+$ ]]
+if [[ "$runs" == 0 ]]; then
+  gh workflow run release.yml --ref "v$version"
+else
+  echo "::notice::Release already dispatched for v$version. Retry failed jobs in that run."
+fi
 # Restore normal main builds after a bot merge, independently of release checks.
 if [[ "$automatic" == true ]]; then
   gh workflow run images.yml --ref main -f gpu=true
