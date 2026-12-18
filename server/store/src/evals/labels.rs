@@ -23,7 +23,7 @@ impl Store {
     /// Keep each candidate's answer in the same prompt group and preserve the
     /// serving cost separately from judge charges for router calibration.
     pub(crate) async fn label_records(&self, ws: &str, eval_id: &str) -> Result<Vec<Value>> {
-        let rows=self.client().await?.query(
+        let rows=self.db().await?.query(
             r#"SELECT jsonb_build_object('id',o.id,'group_id',o.eval_id||':'||o.task_index,
                   'messages',o.input||jsonb_build_array(jsonb_build_object('role','assistant','content',o.output)),
                   'metadata',jsonb_build_object('model',o.model),'scores',jsonb_build_object('rubric',o.score))

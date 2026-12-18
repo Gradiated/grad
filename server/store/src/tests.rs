@@ -1456,7 +1456,7 @@ async fn expanded_delta_compacts_before_leasing_the_next_version() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client.batch_execute("INSERT INTO grad_datasets(id,workspace_id,name,version,ready_version,record_count,created_at,updated_at)
         VALUES('ds_a','a','wide',2,1,1,now(),now());
         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
@@ -2465,7 +2465,7 @@ async fn retirement_waits_for_inflight_claims_and_blocks_stale_requests() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client.batch_execute("INSERT INTO grad_worker_tokens(token_sha256,created_by,host_id,lease_id,kinds,expires_at,created_at)
         VALUES(repeat('a',64),'orchestrator:pool','host','lease',ARRAY['train','trainer'],now()+interval '1 hour',now())").await.unwrap();
     // DELETE must see a grant that was being issued when it arrived.
@@ -3361,7 +3361,7 @@ fn bounded_pool_size() {
     }
 }
 
-async fn request_fold(s: &Store, client: &mut deadpool_postgres::Client, id: &str) -> bool {
+async fn request_fold(s: &Store, client: &mut crate::db::Client, id: &str) -> bool {
     let tx = client.transaction().await.unwrap();
     let queued = s.request_fold(&tx, id, false).await.unwrap();
     tx.commit().await.unwrap();
@@ -3382,7 +3382,7 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
             .await
             .unwrap();
     }
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     // Version 1 was merged inside the server (no fold); version 2 waits for one.
     client
         .batch_execute(&format!(
@@ -3600,7 +3600,7 @@ async fn folds_catch_up_inline_versions_in_bounded_chunks() {
     }
     // Versions 1-3 were merged inline (no fold files), and each part stands
     // for 10M rows; version 4 waits for a fold.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_parts SET rows=10000000 WHERE dataset_id='{id}';
@@ -3706,7 +3706,7 @@ async fn a_fold_result_that_isnt_its_plan_fails_the_attempt() {
     // Version 3 resyncs with a reset part that has no file, and waits for a
     // fold; versions 1 and 2 stay ready inline. A pending row below a ready
     // version (from a backfill) is covered by it.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_datasets SET version=3 WHERE id='{id}';
@@ -3797,7 +3797,7 @@ async fn a_fold_overtaken_by_an_inline_publish_keeps_its_read_plan() {
         .await
         .unwrap();
     }
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
@@ -3862,7 +3862,7 @@ async fn local_folds_accept_more_than_256_inputs_and_need_their_uploads() {
     let ds = s.create_dataset("a", "many", &json!({})).await.unwrap();
     let id = ds["id"].as_str().unwrap().to_owned();
     // 600 pending versions of one part each, on local storage.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_datasets SET version=600 WHERE id='{id}';
@@ -3907,7 +3907,7 @@ async fn folds_take_turns_with_imports_and_survive_a_deleted_dataset() {
     s.append_records("a", "gone", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
@@ -3959,7 +3959,7 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     // Rows per part, by version; the limit is 16M rows a chunk.
     for (name, versions, expected) in [
         ("fits", vec![vec![1], vec![1, 1], vec![1]], 3),
@@ -4022,7 +4022,7 @@ async fn fold_preparation_failures_are_bounded_and_recover_after_backoff() {
     s.append_records("a", "deltas", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
@@ -4096,7 +4096,7 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
     s.append_records("a", "deltas", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
@@ -4200,7 +4200,7 @@ async fn a_published_version_is_never_folded_again() {
         .await
         .unwrap();
     // The dataset publishes version 1, but its row says pending.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .execute(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL WHERE dataset_id=$1",
@@ -4237,7 +4237,7 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     s.append_records("a", "replay", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;

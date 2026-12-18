@@ -12,7 +12,7 @@ use axum::{
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
+        Histogram, JobOutcomes, Queries, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
         REACHABLE_OUTCOMES, STATES,
     },
     Store,
@@ -535,6 +535,28 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
     }
 }
 
+fn query_metrics(body: &mut String, queries: &Queries) {
+    family(
+        body,
+        "grad_db_query_duration_seconds",
+        "histogram",
+        "Postgres query duration.",
+    );
+    histogram(
+        body,
+        "grad_db_query_duration_seconds",
+        "",
+        &queries.duration,
+    );
+    family(
+        body,
+        "grad_db_query_errors_total",
+        "counter",
+        "Postgres queries that failed.",
+    );
+    let _ = writeln!(body, "grad_db_query_errors_total {}", queries.errors);
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -553,6 +575,7 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
     );
+    query_metrics(&mut body, &grad_store::metrics::queries());
     let health = &state.health;
     gauge(
         &mut body,
@@ -714,6 +737,40 @@ mod tests {
             // The TypeScript server's help, word for word.
             "# HELP grad_job_failures_total Jobs that ended failed, by kind, recipe and error code \
              (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error).",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_metrics_keep_the_typescript_families() {
+        let mut duration = Histogram::new(grad_store::metrics::QUERY_DURATION_BUCKETS);
+        for seconds in [0.003, 0.2, 40.] {
+            duration.observe(seconds);
+        }
+        let mut body = String::new();
+        query_metrics(
+            &mut body,
+            &Queries {
+                duration,
+                errors: 2,
+            },
+        );
+        for line in [
+            "# HELP grad_db_query_duration_seconds Postgres query duration.",
+            "# TYPE grad_db_query_duration_seconds histogram",
+            r#"grad_db_query_duration_seconds_bucket{le="0.005"} 1"#,
+            r#"grad_db_query_duration_seconds_bucket{le="0.1"} 1"#,
+            r#"grad_db_query_duration_seconds_bucket{le="0.25"} 2"#,
+            r#"grad_db_query_duration_seconds_bucket{le="30"} 2"#,
+            r#"grad_db_query_duration_seconds_bucket{le="+Inf"} 3"#,
+            "grad_db_query_duration_seconds_count 3",
+            "# HELP grad_db_query_errors_total Postgres queries that failed.",
+            "# TYPE grad_db_query_errors_total counter",
+            "grad_db_query_errors_total 2",
         ] {
             assert!(
                 body.lines().any(|l| l == line),

@@ -8,6 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
+- grad-server exports `grad_db_query_duration_seconds` and `grad_db_query_errors_total` again, so the database error alert and the dashboard's Postgres query panel work.
 
 ## [0.7.0] - 2026-12-18
 

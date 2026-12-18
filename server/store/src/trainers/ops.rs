@@ -88,7 +88,7 @@ impl Store {
         } else {
             "train"
         };
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let t = lock(&tx, ws, id).await?;
         expire(&tx, id).await?;
@@ -178,7 +178,7 @@ impl Store {
 
     pub async fn trainer_op(&self, ws: &str, id: &str, op: &str) -> Result<Value> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(&format!("{OP} AND o.id=$3"), &[&ws, &id, &op])
             .await?
@@ -198,7 +198,7 @@ impl Store {
         let before = cursor
             .map(|c| decode_cursor(c).and_then(|v| v[0].as_i64().ok_or(StoreError::InvalidCursor)))
             .transpose()?;
-        let client = self.client().await?;
+        let client = self.db().await?;
         let rows = if let Some(ids) = ids {
             client.query(&format!("{OP} AND o.id=ANY($3) AND o.status IN ('done','failed') ORDER BY o.queue_order"),&[&ws,&id,&ids]).await?
         } else if let Some(seq) = after {
@@ -228,7 +228,7 @@ impl Store {
         id: &str,
         release: Option<i32>,
     ) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         lock(&tx, ws, id).await?;
         expire(&tx, id).await?;

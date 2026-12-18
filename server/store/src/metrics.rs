@@ -1,10 +1,11 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
-//! Job outcomes are counted in this process as jobs finish, per replica.
+//! Job outcomes and queries are counted in this process, per replica.
 use crate::{Store, StoreError};
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, PoisonError},
+    sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
 };
 
 /// Every grad_job_failures_total `error_code`.
@@ -118,6 +119,39 @@ pub(crate) fn record(f: impl FnOnce(&mut JobOutcomes)) {
     f(&mut OUTCOMES.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
+/// grad_db_query_duration_seconds buckets, from 5 ms to 30 s.
+pub const QUERY_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30.,
+];
+
+/// grad_db_query_duration_seconds and grad_db_query_errors_total.
+#[derive(Clone, Debug)]
+pub struct Queries {
+    pub duration: Histogram,
+    pub errors: u64,
+}
+
+static QUERIES: LazyLock<Mutex<Queries>> = LazyLock::new(|| {
+    Mutex::new(Queries {
+        duration: Histogram::new(QUERY_DURATION_BUCKETS),
+        errors: 0,
+    })
+});
+
+/// The PostgreSQL queries this process has sent since it started.
+pub fn queries() -> Queries {
+    QUERIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn record_query(elapsed: Duration, failed: bool) {
+    let mut queries = QUERIES.lock().unwrap_or_else(PoisonError::into_inner);
+    queries.duration.observe(elapsed.as_secs_f64());
+    queries.errors += u64::from(failed);
+}
+
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
 pub const STATES: [&str; 7] = [
     "queued",
@@ -164,7 +198,7 @@ pub struct Snapshot {
 
 impl Store {
     pub async fn metrics_snapshot(&self, by_workspace: bool) -> Result<Snapshot, StoreError> {
-        let client = self.client().await?;
+        let client = self.db().await?;
         let mut snapshot = Snapshot::default();
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());

@@ -1,5 +1,5 @@
-use crate::{Store, StoreError};
-use deadpool_postgres::{tokio_postgres::Row, Client};
+use crate::{db::Client, Store, StoreError};
+use deadpool_postgres::tokio_postgres::Row;
 use std::time::Duration;
 
 pub struct TransferSigner {
@@ -67,7 +67,7 @@ impl Store {
             .acquire_owned()
             .await
             .map_err(|_| StoreError::Unavailable)?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let key = public_key.to_vec();
         let task = tokio::spawn(async move {
             let _permit = permit;
@@ -81,7 +81,7 @@ impl Store {
             .await;
             if !reusable {
                 // Transport timeout or incomplete transaction cleanup.
-                drop(Client::take(client));
+                client.discard();
             }
             result.unwrap_or(Err(StoreError::Unavailable))
         });

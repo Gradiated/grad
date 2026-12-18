@@ -29,6 +29,7 @@ mod artifacts;
 mod blobs;
 mod connection;
 mod datasets;
+pub mod db;
 mod events;
 mod jobs;
 mod migrations;
@@ -170,6 +171,22 @@ impl Store {
         Ok(store)
     }
 
+    /// A session whose queries reach grad_db_query_* metrics. A failed
+    /// checkout counts as a failed query: in an outage no statement reaches
+    /// PostgreSQL to fail.
+    pub async fn db(&self) -> Result<db::Client, StoreError> {
+        let start = std::time::Instant::now();
+        match self.pool.get().await {
+            Ok(client) => Ok(db::Client(client)),
+            Err(_) => {
+                metrics::record_query(start.elapsed(), true);
+                Err(StoreError::Unavailable)
+            }
+        }
+    }
+
+    /// A session outside the query metrics, for migrations, which detach it
+    /// from the pool. Everything else uses [`Store::db`].
     pub async fn client(&self) -> Result<Client, StoreError> {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
     }
@@ -198,7 +215,7 @@ impl Store {
     where
         T: tokio_postgres::types::ToSql + Sync + Send + 'static,
     {
-        let client = self.client().await?;
+        let client = self.db().await?;
         tokio::spawn(async move {
             let mut reusable = false;
             let lookup = async {
@@ -223,7 +240,7 @@ impl Store {
             };
             let result = tokio::time::timeout(deadline, lookup).await;
             if !reusable {
-                drop(Client::take(client));
+                client.discard();
             }
             match result {
                 Ok(Ok(row)) => Ok(row),
@@ -245,7 +262,7 @@ impl Store {
     /// Readiness follows durable storage. A Valkey outage degrades live
     /// streams and notifications, but PostgreSQL-backed routes can still serve.
     pub async fn health(&self) -> Result<(), StoreError> {
-        self.client().await?.simple_query("SELECT 1").await?;
+        self.db().await?.simple_query("SELECT 1").await?;
         Ok(())
     }
 
@@ -258,7 +275,7 @@ impl Store {
     }
 
     pub async fn key_by_hash(&self, hex_sha256: &str) -> Result<Option<WorkspaceKey>, StoreError> {
-        let row = self.client().await?.query_opt(
+        let row = self.db().await?.query_opt(
             "SELECT name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
             &[&hex_sha256],
         ).await?;

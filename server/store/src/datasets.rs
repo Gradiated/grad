@@ -1,9 +1,9 @@
 mod folds;
 pub(crate) use folds::import_fits;
 mod recovery;
+use crate::db::Transaction;
 use crate::{blobs::hash, segments, workspace_key};
 use crate::{new_id, text, RunQuery, Store, StoreError};
-use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
 
 pub struct DatasetRecords {
@@ -28,7 +28,7 @@ impl Store {
             "{DATASET} AND workspace_id=$1 AND (id=$2 OR name=$2) ORDER BY (id=$2) DESC LIMIT 1"
         );
         Ok(self
-            .client()
+            .db()
             .await?
             .query_opt(&sql, &[&workspace, &reference])
             .await?
@@ -63,7 +63,7 @@ impl Store {
     ) -> Result<(Value, bool), StoreError> {
         let id = new_id("ds");
         let (key, fingerprint) = request.unzip();
-        let client = self.client().await?;
+        let client = self.db().await?;
         let created=client.execute("INSERT INTO grad_datasets(id,workspace_id,name,metadata,idempotency_key,request_hash,created_at,updated_at)
             VALUES($1,$2,$3,$4,$5,$6,now(),now()) ON CONFLICT DO NOTHING",&[&id,&workspace,&name,&metadata,&key,&fingerprint]).await?;
         let replayed = created == 0;
@@ -101,7 +101,7 @@ impl Store {
             .await?
             .ok_or(StoreError::NotFound)?;
         let id = text(&dataset, "id")?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let result = self
             .append_in(&tx, workspace, id, records, idempotency_key)
@@ -417,7 +417,7 @@ impl Store {
         if version > ready {
             return Ok(None);
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if preview {
             Self::check_read_size(&tx, &id, version as i32).await?;
@@ -449,7 +449,7 @@ impl Store {
         let mut payload = import.clone();
         payload["dataset_id"] = dataset["id"].clone();
         // The server imported it inline: it is finished as it is created.
-        let saved = self.client().await?.query(
+        let saved = self.db().await?.query(
             &format!("INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
              VALUES ($1,$2,'import',$3,1,1,$4,now(),now(),now()) ON CONFLICT (id) DO NOTHING{}", crate::outcomes::returning()),
             &[&text(import,"id")?, &workspace,&text(import,"status")?,&payload]
@@ -460,7 +460,7 @@ impl Store {
 
     pub async fn import(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
         // Only serve the public projection of this store's own synchronous imports.
-        let row = self.client().await?.query_opt(
+        let row = self.db().await?.query_opt(
             "SELECT payload - 'dataset_id' FROM grad_jobs WHERE workspace_id=$1 AND id=$2 AND kind='import'
              AND payload->>'id'=id AND payload->>'workspace_id'=workspace_id", &[&workspace,&id]
         ).await?;
@@ -488,7 +488,7 @@ impl Store {
         version: u64,
     ) -> Result<Option<Value>, StoreError> {
         let version = i32::try_from(version).map_err(|_| StoreError::NotFound)?;
-        let plan=self.client().await?.query_opt(
+        let plan=self.db().await?.query_opt(
             "SELECT jsonb_build_object(
                 'format','grad.dataset/2','version',v.version,'record_count',v.record_count,
                 'bucket_bits',coalesce(b.bucket_bits,d.bucket_bits),
@@ -565,7 +565,7 @@ impl Store {
         )
     }
     pub async fn delete_dataset(&self, ws: &str, name: &str) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let Some(row) = tx
             .query_opt(
@@ -608,7 +608,7 @@ impl Store {
         }
         let limit = q.limit.min(200) as usize;
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 include_str!("versions.sql"),
@@ -633,7 +633,7 @@ impl Store {
         view: &Value,
         records: &[Value],
     ) -> Result<(bool, Value), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let id = new_id("ds");
         let n=tx.execute("INSERT INTO grad_datasets(id,workspace_id,name,metadata,created_at,updated_at)
@@ -680,7 +680,7 @@ impl Store {
         key: &str,
         digest: &str,
     ) -> Result<Option<Value>, StoreError> {
-        let row=self.client().await?.query_opt(&format!(
+        let row=self.db().await?.query_opt(&format!(
             "SELECT p.request_hash, ({DATASET} AND j.id=p.dataset_id)
              FROM grad_dataset_parts p JOIN grad_datasets d ON d.id=p.dataset_id
              WHERE d.workspace_id=$1 AND d.name=$2 AND p.idempotency_key=$3 AND p.request_hash IS NOT NULL"),
@@ -702,7 +702,7 @@ impl Store {
         metadata: Value,
         identity: (Option<&str>, Option<&str>),
     ) -> Result<(Value, bool), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let id:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,$4,now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=EXCLUDED.name RETURNING id",
@@ -757,7 +757,7 @@ impl Store {
             "version":ds.version,"format":format,"include_raw":include_raw},
             "result":{"files":[{"key":key,"rows":rows,"bytes":data.len()}]}});
         self.objects()?.put(&key, data).await?;
-        let saved = self.client().await?.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
+        let saved = self.db().await?.query(&format!("INSERT INTO grad_jobs(id,workspace_id,kind,status,attempt,max_attempts,payload,created_at,updated_at,finished_at)
             VALUES($1,$2,'dataset','completed',1,1,$3,now(),now(),now()){}", crate::outcomes::returning()),&[&id,&ws,&payload]).await?;
         crate::outcomes::Finished::read(&saved, crate::outcomes::Failure::JobError)?.record();
         self.export(ws, &ds.name, &id)
@@ -770,7 +770,7 @@ impl Store {
         name: &str,
         id: &str,
     ) -> Result<Option<Value>, StoreError> {
-        let row=self.client().await?.query_opt("SELECT jsonb_build_object('id',j.id,'dataset',d.name,'version',j.payload->'params'->'version',
+        let row=self.db().await?.query_opt("SELECT jsonb_build_object('id',j.id,'dataset',d.name,'version',j.payload->'params'->'version',
             'format',j.payload->'params'->'format','include_raw',coalesce(j.payload->'params'->'include_raw','false'),
             'status',j.status,'files',coalesce(j.payload->'result'->'files','[]'),'error',j.last_error,
             'created_at',j.created_at,'finished_at',j.finished_at)
