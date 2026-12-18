@@ -47,6 +47,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 grad-sdk = { path = "../../sdks/rust" }
+grad-test-stack = { path = "../../tests/harness" }
 tokio-postgres = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tower = { version = "0.5", features = ["util"] }

@@ -1798,6 +1798,7 @@ dependencies = [
  "grad-runtime",
  "grad-sdk",
  "grad-store",
+ "grad-test-stack",
  "gradiated-auth",
  "hex",
  "http-body-util",

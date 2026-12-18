@@ -2,13 +2,21 @@ mod transfers;
 mod upload;
 pub use upload::SignedUpload;
 
-use crate::{Store, StoreError};
+use crate::{metrics::STORAGE_OPS, Store, StoreError};
+use futures_util::{stream::BoxStream, Stream, StreamExt};
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
     path::Path,
-    ObjectStore,
+    ObjectMeta, ObjectStore,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Instant,
+};
 
 #[derive(Clone)]
 pub enum Objects {
@@ -112,11 +120,88 @@ fn err(e: object_store::Error) -> StoreError {
         _ => StoreError::Storage,
     }
 }
+
+/// A missing object is an answer, not a storage failure. Nothing here asks
+/// the store to refuse an existing key, so "already exists" never arises.
+fn unexpected<T>(result: &Result<T, StoreError>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|e| !matches!(e, StoreError::NotFound))
+}
+
+/// One object storage call, observed on grad_storage_operation_duration_seconds
+/// when dropped (even unfinished) and counted on
+/// grad_storage_operation_errors_total when it failed.
+struct Call {
+    op: &'static str,
+    start: Instant,
+    failed: bool,
+}
+
+impl Call {
+    fn start(op: &'static str) -> Self {
+        Self {
+            op,
+            start: Instant::now(),
+            failed: false,
+        }
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        let seconds = self.start.elapsed().as_secs_f64();
+        crate::metrics::observe_storage(self.op, seconds, self.failed);
+    }
+}
+
+async fn observe<T>(
+    op: &'static str,
+    call: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    let mut timer = Call::start(op);
+    let result = call.await;
+    timer.failed = unexpected(&result);
+    result
+}
+
+/// Every object under some prefixes. Each page it waits for is one listOlder call.
+pub(crate) struct Listing {
+    entries: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    page: Option<Call>,
+}
+
+impl Stream for Listing {
+    type Item = Result<ObjectMeta, StoreError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = this
+            .entries
+            .poll_next_unpin(cx)
+            .map(|entry| entry.map(|e| e.map_err(err)));
+        match &poll {
+            Poll::Pending => {
+                this.page.get_or_insert_with(|| Call::start("listOlder"));
+            }
+            // An entry already fetched with its page is no call of its own.
+            Poll::Ready(entry) => {
+                let failed = entry.as_ref().is_some_and(unexpected);
+                let page = this.page.take();
+                if let Some(mut call) = page.or_else(|| failed.then(|| Call::start("listOlder"))) {
+                    call.failed = failed;
+                }
+            }
+        }
+        poll
+    }
+}
 impl Objects {
     pub fn local(root: PathBuf) -> Self {
         Self::Local(root)
     }
-    pub(crate) fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
+    /// Only this module calls the bucket, so every call is observed.
+    fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
         match self {
             Self::S3(s) => Ok(s.internal.clone()),
             Self::Local(dir) => {
@@ -132,6 +217,25 @@ impl Objects {
             return Err(StoreError::InvalidRecord);
         }
         Path::parse(key).map_err(|_| StoreError::InvalidRecord)
+    }
+    /// The grad_storage_operation_* ops this backend can call: a directory
+    /// has no presigners.
+    pub fn ops(&self) -> impl Iterator<Item = &'static str> {
+        let s3 = matches!(self, Self::S3(_));
+        STORAGE_OPS
+            .into_iter()
+            .filter(move |op| s3 || !op.starts_with("presign"))
+    }
+    pub(crate) fn list(&self, prefixes: &[&str]) -> Result<Listing, StoreError> {
+        let client = self.client()?;
+        let pages: Vec<_> = prefixes
+            .iter()
+            .map(|prefix| client.list(Some(&Path::from(*prefix))))
+            .collect();
+        Ok(Listing {
+            entries: futures_util::stream::iter(pages).flatten().boxed(),
+            page: None,
+        })
     }
     /// The upload checksum covers bytes, not whether DuckDB can read them.
     /// Never hold a PostgreSQL connection while downloading or decoding.
@@ -276,7 +380,7 @@ impl Objects {
         let client = self.client()?;
         let path = Self::path(key)?;
         let start = size.saturating_sub(64 * 1024);
-        let tail = client.get_range(&path, start..size).await.map_err(err)?;
+        let tail = get_range(&*client, &path, start..size).await?;
         if tail.len() < 12 || !tail.ends_with(b"PAR1") {
             return Err(StoreError::InvalidRecord);
         }
@@ -289,7 +393,7 @@ impl Objects {
         let header = if start == 0 {
             tail.slice(..4)
         } else {
-            client.get_range(&path, 0..4).await.map_err(err)?
+            get_range(&*client, &path, 0..4).await?
         };
         if header.as_ref() != b"PAR1" {
             return Err(StoreError::InvalidRecord);
@@ -297,10 +401,7 @@ impl Objects {
         let footer = if len <= end as u64 {
             tail.slice(end - len as usize..end)
         } else {
-            client
-                .get_range(&path, size - 8 - len..size - 8)
-                .await
-                .map_err(err)?
+            get_range(&*client, &path, size - 8 - len..size - 8).await?
         };
         let metadata = ParquetMetaDataReader::decode_metadata(&footer)
             .map_err(|_| StoreError::InvalidRecord)?;
@@ -315,34 +416,49 @@ impl Objects {
         Ok(())
     }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
-        Ok(self
-            .client()?
-            .get(&Self::path(key)?)
-            .await
-            .map_err(err)?
-            .bytes()
-            .await
-            .map_err(err)?
-            .to_vec())
+        let path = Self::path(key)?;
+        observe("get", async {
+            let object = self.client()?.get(&path).await.map_err(err)?;
+            Ok(object.bytes().await.map_err(err)?.to_vec())
+        })
+        .await
     }
     pub async fn put(&self, key: &str, data: Vec<u8>) -> Result<(), StoreError> {
-        self.client()?
-            .put(&Self::path(key)?, data.into())
-            .await
-            .map_err(err)?;
-        Ok(())
+        let path = Self::path(key)?;
+        observe("put", async {
+            self.client()?.put(&path, data.into()).await.map_err(err)?;
+            Ok(())
+        })
+        .await
     }
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        self.client()?.delete(&Self::path(key)?).await.map_err(err)
+        let path = Self::path(key)?;
+        observe("delete", async {
+            self.client()?.delete(&path).await.map_err(err)
+        })
+        .await
     }
     pub async fn head(&self, key: &str) -> Result<u64, StoreError> {
-        Ok(self
-            .client()?
-            .head(&Self::path(key)?)
-            .await
-            .map_err(err)?
-            .size)
+        Ok(self.head_meta(key).await?.size)
     }
+    pub(crate) async fn head_meta(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        let path = Self::path(key)?;
+        observe("head", async {
+            self.client()?.head(&path).await.map_err(err)
+        })
+        .await
+    }
+}
+
+async fn get_range(
+    client: &dyn ObjectStore,
+    path: &Path,
+    range: std::ops::Range<u64>,
+) -> Result<bytes::Bytes, StoreError> {
+    observe("getRange", async {
+        client.get_range(path, range).await.map_err(err)
+    })
+    .await
 }
 
 /// Keep object names compatible with the original encodeURIComponent layout.
@@ -369,12 +485,11 @@ impl Objects {
         impl futures_util::Stream<Item = Result<bytes::Bytes, object_store::Error>> + Send + 'static,
         StoreError,
     > {
-        Ok(self
-            .client()?
-            .get(&Self::path(key)?)
-            .await
-            .map_err(err)?
-            .into_stream())
+        let path = Self::path(key)?;
+        observe("getStream", async {
+            Ok(self.client()?.get(&path).await.map_err(err)?.into_stream())
+        })
+        .await
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
         if matches!(self, Self::S3(_)) {
@@ -385,7 +500,8 @@ impl Objects {
             let (size, sha256) = hash_file(file).await?;
             return self.put_file_verified(key, file, size, &sha256).await;
         }
-        self.put_file_multipart(key, file).await
+        let path = Self::path(key)?;
+        observe("put", self.put_file_multipart(path, file)).await
     }
 
     pub async fn put_file_verified(
@@ -398,25 +514,25 @@ impl Objects {
         // S3 only stores a FULL_OBJECT SHA-256 checksum on single-part PutObject
         // (up to 5 GiB). Multipart uploads via BufWriter omit SHA-256 or store
         // COMPOSITE, which Cloud's HeadObject checksum verification rejects.
+        let path = Self::path(key)?;
         if let Self::S3(clients) = self {
             if size > S3_SINGLE_PUT_MAX_BYTES {
                 return Err(StoreError::InvalidRecord);
             }
-            return self
-                .put_file_s3_single(clients, key, file, size, sha256)
-                .await;
+            let upload = self.put_file_s3_single(clients, path, file, size, sha256);
+            return observe("put", upload).await;
         }
-        self.put_file_multipart(key, file).await
+        observe("put", self.put_file_multipart(path, file)).await
     }
 
     async fn put_file_multipart(
         &self,
-        key: &str,
+        path: Path,
         file: &std::path::Path,
     ) -> Result<(), StoreError> {
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await?;
-        let mut writer = object_store::buffered::BufWriter::new(self.client()?, Self::path(key)?);
+        let mut writer = object_store::buffered::BufWriter::new(self.client()?, path);
         let mut buf = vec![0; 1024 * 1024];
         loop {
             let count = reader.read(&mut buf).await?;
@@ -435,17 +551,15 @@ impl Objects {
     async fn put_file_s3_single(
         &self,
         clients: &S3Clients,
-        key: &str,
+        path: Path,
         file: &std::path::Path,
         size: u64,
         sha256: &str,
     ) -> Result<(), StoreError> {
         use std::time::Duration;
 
-        let upload = self
-            .signed_put(key, sha256, size, false)
-            .await?
-            .ok_or(StoreError::Storage)?;
+        let key = path.as_ref();
+        let upload = clients.sign_put(&path, sha256, size, false).await?;
         // Bound each attempt so a stalled connection cannot hang renew_while indefinitely.
         let attempt_timeout = Duration::from_secs(120 + size / (1024 * 1024));
         const MAX_ATTEMPTS: u32 = 6;
@@ -482,7 +596,7 @@ impl Objects {
                         eprintln!(
                             "S3 PUT {key} returned 501 Not Implemented; falling back to multipart upload."
                         );
-                        return self.put_file_multipart(key, file).await;
+                        return self.put_file_multipart(path, file).await;
                     }
                     let retryable = status.is_server_error()
                         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -537,15 +651,16 @@ impl Objects {
         seconds: u64,
     ) -> Result<Option<String>, StoreError> {
         use object_store::signer::Signer;
-        let url = client
-            .signed_url(
-                http::Method::GET,
-                &Self::path(key)?,
-                std::time::Duration::from_secs(seconds),
-            )
-            .await
-            .map_err(err)?;
-        Ok(Some(url.to_string()))
+        let path = Self::path(key)?;
+        let ttl = std::time::Duration::from_secs(seconds);
+        observe("presignDownload", async {
+            let url = client
+                .signed_url(http::Method::GET, &path, ttl)
+                .await
+                .map_err(err)?;
+            Ok(Some(url.to_string()))
+        })
+        .await
     }
 }
 
@@ -584,10 +699,11 @@ async fn hash_file(path: &std::path::Path) -> Result<(u64, String), StoreError> 
 
 impl Objects {
     pub async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
-        self.client()?
-            .copy(&Self::path(from)?, &Self::path(to)?)
-            .await
-            .map_err(err)
+        let (from, to) = (Self::path(from)?, Self::path(to)?);
+        observe("copy", async {
+            self.client()?.copy(&from, &to).await.map_err(err)
+        })
+        .await
     }
 }
 
