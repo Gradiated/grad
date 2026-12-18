@@ -9,6 +9,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
 - grad-server exports `grad_http_errors_total` again, so the dashboard's error-by-code panels work.
+- A draining grad-server replica's readiness check answers `503 shutting_down` again, instead of `store_unavailable`.
 
 ## [0.7.0] - 2026-12-18
 

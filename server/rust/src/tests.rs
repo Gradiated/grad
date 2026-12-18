@@ -15,6 +15,7 @@ use super::*;
 
 struct Fixture {
     app: Router,
+    draining: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tmp: tempfile::TempDir,
 }
 
@@ -37,8 +38,9 @@ impl Fixture {
             .unwrap()
             .with_blob_dir(tmp.path());
         config.ui_dir = Some(ui);
+        let draining = config.draining.clone();
         let (app, _) = router(store, config, origins, Default::default()).unwrap();
-        Self { app, tmp }
+        Self { app, draining, tmp }
     }
 
     async fn send(&self, req: Request<Body>) -> Response {
@@ -145,10 +147,16 @@ async fn api_requires_an_unambiguous_bearer_and_propagates_request_ids() {
         422
     );
     assert_eq!(fixture.api("/health/live", Value::Null).await.status(), 200);
-    assert_eq!(
-        fixture.api("/health/ready", Value::Null).await.status(),
-        503
-    );
+    let ready = fixture.api("/health/ready", Value::Null).await;
+    assert_eq!(ready.status(), 503);
+    assert_eq!(data(ready).await["code"], "store_unavailable");
+    // A draining replica says so, apart from a store outage.
+    fixture
+        .draining
+        .store(true, std::sync::atomic::Ordering::Release);
+    let ready = fixture.api("/health/ready", Value::Null).await;
+    assert_eq!(ready.status(), 503);
+    assert_eq!(data(ready).await["code"], "shutting_down");
 }
 
 #[tokio::test]
