@@ -23,7 +23,7 @@ use gradiated_auth::{parse_bearer, Bearer, TokenKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 use subtle::ConstantTimeEq;
 
 #[derive(Deserialize)]
@@ -56,7 +56,7 @@ pub(crate) struct WorkerAuth {
 enum Mode {
     Static,
     Lease,
-    Kubernetes(Box<kubernetes::Reviewer>),
+    Kubernetes(Arc<kubernetes::Reviewer>),
 }
 
 pub(super) fn token(headers: &HeaderMap) -> Result<&str> {
@@ -94,7 +94,7 @@ impl WorkerAuth {
             modes.push(match mode {
                 "static" => Mode::Static,
                 "lease" => Mode::Lease,
-                "kubernetes" => Mode::Kubernetes(Box::new(kubernetes::Reviewer::new(
+                "kubernetes" => Mode::Kubernetes(Arc::new(kubernetes::Reviewer::new(
                     &std::env::var("GRAD_WORKER_K8S_SERVICE_ACCOUNTS")
                         .map_err(|_| invalid_config())?,
                 )?)),
