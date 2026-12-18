@@ -21,6 +21,8 @@ on:
       - main
     paths:
       - server/api/**
+      - server/helm/grad/**
+      - deploy/grafana/**
       - auth/rust/**
       - server/rust/**
       - tests/harness/**
