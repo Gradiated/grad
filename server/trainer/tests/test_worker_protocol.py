@@ -379,6 +379,7 @@ class WorkerProtocolTests(unittest.TestCase):
         checkpoint = srv.bodies("checkpoints")
         self.assertEqual([c["step"] for c in checkpoint], [progress[-1]])
         self.assertEqual(progress[-1], progress[0] + len(progress) - 1)
+        self.assertEqual(checkpoint[0]["metadata"]["reason"], "emergency")
         complete = srv.bodies("complete")[0]
         self.assertEqual((complete["status"], complete["reason"]), ("abandoned", "compute_reclaimed"))
         self.assertEqual(complete["tokens_processed"], 100 * len(progress))
