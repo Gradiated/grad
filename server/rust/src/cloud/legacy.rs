@@ -1,4 +1,4 @@
-//! Compatibility for pre-access-token logins and service callers during rollout.
+//! Compatibility for internal service callers.
 use super::{unauthorized, Cloud, Problem, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use gradiated_auth::KeyLookup;
@@ -9,8 +9,6 @@ use serde_json::Value;
 pub(super) struct Claims {
     pub sub: String,
     pub ws: String,
-    pub org: Option<String>,
-    pub role: Option<String>,
     pub scopes: Option<Vec<String>>,
     iss: String,
     aud: Value,

@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Grad Cloud no longer accepts bare user JWTs, even with `GRAD_CLOUD_LEGACY_USER_JWTS=true`. If an older session returns 401, run `grad login` again or refresh the console. [#236](https://github.com/Gradiated/grad/pull/236)
 - Kubernetes worker tokens that passed review in the last 15 minutes keep working while Kubernetes can't review them, so a control-plane outage no longer expires running jobs' leases.
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
 - Document local/server data flows, trace capture, and private self-hosted judge routing.
