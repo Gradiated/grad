@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- TypeScript SDK: dataset pushes measure `maxBatchBytes` in UTF-8 bytes instead of UTF-16 code units.
 - TypeScript SDK: a browser dataset push with an `idempotencyKey` no longer fails at its second batch.
 
 ## [0.5.2] - 2026-12-17
