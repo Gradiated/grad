@@ -15,12 +15,10 @@ const FRESH: i64 = 60;
 /// While reviews fail, a token that passed one this recently (seconds) keeps
 /// working, so a control-plane outage doesn't expire every running job's lease.
 const STALE: i64 = 15 * 60;
-/// After a failed review falls back to a recent pass, the pass is served without
-/// another review attempt for this long (seconds), so an outage doesn't cost
-/// every request a full review timeout.
-const RETRY: i64 = 10;
-/// At most this many passes are cached; when full, the oldest pass makes room.
-const CAPACITY: usize = 4096;
+/// At most this many passes are cached. A pass lives up to STALE, so this holds
+/// about as many tokens per minute as 4096 did with a 60 s cache. When it is full
+/// of live passes, a new pass is not cached (a live pass is never evicted).
+const CAPACITY: usize = 16 * 4096;
 type Accounts = HashMap<String, Vec<String>>;
 /// A passed review: reuse it until `fresh`; while reviews fail, until `stale`.
 #[derive(Clone)]
@@ -210,12 +208,9 @@ impl Reviewer {
     ) -> Result<Option<Worker>> {
         let worker = match result {
             Err(error) => {
-                let mut cache = self.cache.lock().await;
-                return match cache.get_mut(&digest).filter(|hit| hit.stale > now) {
-                    Some(hit) => {
-                        hit.fresh = hit.fresh.max((now + RETRY).min(hit.stale));
-                        Ok(Some(hit.worker.clone()))
-                    }
+                let cache = self.cache.lock().await;
+                return match cache.get(&digest).filter(|hit| hit.stale > now) {
+                    Some(hit) => Ok(Some(hit.worker.clone())),
                     None => Err(error),
                 };
             }
@@ -232,13 +227,7 @@ impl Reviewer {
         if cache.len() >= CAPACITY && !cache.contains_key(&digest) {
             cache.retain(|_, hit| hit.stale > now);
             if cache.len() >= CAPACITY {
-                let oldest = cache
-                    .iter()
-                    .min_by_key(|(_, hit)| hit.stale)
-                    .map(|(k, _)| *k);
-                if let Some(oldest) = oldest {
-                    cache.remove(&oldest);
-                }
+                return Ok(Some(worker));
             }
         }
         cache.insert(
@@ -308,8 +297,7 @@ mod tests {
         assert!(key(reviewer.settle(digest, exp, t, Ok(Some(worker()))).await).is_some());
         let passed = hit().await.unwrap();
         assert_eq!((passed.fresh, passed.stale), (t + 60, t + 900));
-        // Past the 60 s reuse, the review fails: the recent pass still holds, and
-        // is served without another review attempt for 10 s.
+        // Past the 60 s reuse, the review fails: the recent pass still holds.
         let outage = reviewer
             .settle(digest, exp, t + 600, Err(unavailable()))
             .await;
@@ -317,13 +305,8 @@ mod tests {
             key(outage).as_deref(),
             Some("k8s:default/grad-worker/worker-42")
         );
-        assert_eq!(hit().await.unwrap().fresh, t + 610);
-        // The retry pause never runs past the fallback window.
-        reviewer
-            .settle(digest, exp, t + 895, Err(unavailable()))
-            .await
-            .unwrap();
-        assert_eq!(hit().await.unwrap().fresh, t + 900);
+        // The fallback doesn't extend the 60 s reuse: the next request reviews again.
+        assert_eq!(hit().await.unwrap().fresh, t + 60);
         // Not past 15 minutes, and never past the token's exp.
         assert!(reviewer
             .settle(digest, exp, t + 900, Err(unavailable()))
@@ -364,7 +347,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_full_cache_makes_room_by_dropping_the_oldest_pass() {
+    async fn a_full_cache_keeps_its_live_passes_and_drops_expired_ones() {
         let reviewer = reviewer();
         let (exp, t) = (100_000, 1_000);
         let digest = |n: usize| {
@@ -372,31 +355,41 @@ mod tests {
             d[..8].copy_from_slice(&(n as u64).to_le_bytes());
             d
         };
-        // Fill the cache with passes still inside their fallback window, the
-        // first one oldest.
+        // Fill the cache: the first pass is old, the rest are recent.
         for n in 0..CAPACITY {
+            let at = if n == 0 { t } else { t + 600 };
             reviewer
-                .settle(digest(n), exp, t + n.min(1) as i64, Ok(Some(worker())))
+                .settle(digest(n), exp, at, Ok(Some(worker())))
                 .await
                 .unwrap();
         }
-        let now = t + 2;
-        // Refreshing a cached pass evicts nothing.
+        // Full of live passes: a new pass still authenticates but isn't cached,
+        // and no live pass is evicted.
+        let now = t + 601;
+        assert!(key(reviewer
+            .settle(digest(CAPACITY), exp, now, Ok(Some(worker())))
+            .await)
+        .is_some());
+        assert_eq!(reviewer.cache.lock().await.len(), CAPACITY);
+        assert!(!reviewer.cache.lock().await.contains_key(&digest(CAPACITY)));
+        // Refreshing a cached pass still works when full.
         reviewer
             .settle(digest(1), exp, now, Ok(Some(worker())))
             .await
             .unwrap();
-        assert_eq!(reviewer.cache.lock().await.len(), CAPACITY);
-        assert!(reviewer.cache.lock().await.contains_key(&digest(0)));
-        // A new pass is still cached, in place of the oldest.
+        assert_eq!(
+            reviewer.cache.lock().await.get(&digest(1)).unwrap().fresh,
+            now + 60
+        );
+        // Once the oldest pass is past its 15 minutes, it makes room.
+        let later = t + 900;
         reviewer
-            .settle(digest(CAPACITY), exp, now, Ok(Some(worker())))
+            .settle(digest(CAPACITY), exp, later, Ok(Some(worker())))
             .await
             .unwrap();
         let cache = reviewer.cache.lock().await;
-        assert_eq!(cache.len(), CAPACITY);
         assert!(cache.contains_key(&digest(CAPACITY)));
         assert!(!cache.contains_key(&digest(0)));
-        assert!(cache.contains_key(&digest(1)));
+        assert_eq!(cache.len(), CAPACITY);
     }
 }
