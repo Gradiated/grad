@@ -5,6 +5,11 @@ if [[ -z "${GRAD_CLOUD_STATUS_ACTOR:-}" ]]; then
   echo "::error::Missing GRAD_CLOUD_STATUS_ACTOR. Cannot verify the Cloud status writer."
   exit 1
 fi
+# The workflow also matches the configured login without trimming on status events.
+if [[ "$GRAD_CLOUD_STATUS_ACTOR" == *[[:space:]]* ]]; then
+  echo "::error::Remove whitespace from GRAD_CLOUD_STATUS_ACTOR before retrying."
+  exit 1
+fi
 source_sha=$(git log -1 --first-parent --format=%H "$1" -- \
   server/api server/rust server/store server/ui server/trainer server/helm/grad \
   deploy/grafana auth/rust core spec/openapi.yaml Cargo.toml Cargo.lock \

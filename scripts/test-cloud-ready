@@ -21,6 +21,10 @@ cat > gh <<'MOCK'
 echo "$RESULT"
 MOCK
 chmod +x gh
+for actor in '' ' ' ' grad-cloud' 'grad-cloud ' $'grad\tcloud'; do
+  GRAD_CLOUD_STATUS_ACTOR="$actor" RESULT=$'grad-cloud\tsuccess' "$script" HEAD && exit 1
+  [[ $? == 1 ]]
+done
 RESULT=$'grad-cloud\tsuccess' "$script" HEAD
 RESULT=$'Grad-Cloud\tsuccess' "$script" HEAD
 RESULT=$'other\tfailure\ngrad-cloud\tsuccess' "$script" HEAD
