@@ -11,7 +11,10 @@ use axum::{
 };
 use grad_store::{
     billing::UsageBacklog,
-    metrics::{Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, STATES},
+    metrics::{
+        Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
+        REACHABLE_OUTCOMES, STATES,
+    },
     Store,
 };
 use serde::Deserialize;
@@ -471,53 +474,8 @@ fn histogram(body: &mut String, name: &str, labels: &str, histogram: &Histogram)
 
 /// Every series the alerts and dashboards read starts at 0. Otherwise
 /// `increase()` misses the jobs that finish before a series' first scrape.
-/// The terminal statuses and error codes each kind can reach. Only train
-/// and eval jobs are cancelled or preempted, only artifact imports carry an
-/// artifact's code, and trainers never count failed attempts.
-const REACHABLE: [(&str, &[&str], &[&str]); 6] = [
-    (
-        "train",
-        &[
-            "completed",
-            "failed",
-            "cancelled",
-            "stopped_budget",
-            "stopped_balance",
-        ],
-        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
-    ),
-    (
-        "eval",
-        &["completed", "failed", "cancelled"],
-        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
-    ),
-    (
-        "import",
-        &["completed", "failed"],
-        &[
-            "attempts_exhausted",
-            "invalid_artifact",
-            "source_unavailable",
-            "job_error",
-        ],
-    ),
-    (
-        "sync",
-        &["completed", "failed"],
-        &["attempts_exhausted", "job_error"],
-    ),
-    (
-        "dataset",
-        &["completed", "failed"],
-        &["attempts_exhausted", "job_error"],
-    ),
-    ("trainer", &["completed", "failed"], &["job_error"]),
-];
-
-/// Every series the alerts and dashboards read starts at 0. Otherwise
-/// `increase()` misses the jobs that finish before a series' first scrape.
 fn with_zero_series(mut outcomes: JobOutcomes) -> JobOutcomes {
-    for (kind, statuses, codes) in REACHABLE {
+    for (kind, statuses, codes) in REACHABLE_OUTCOMES {
         let recipes: &[&str] = if kind == "train" {
             &grad_core::RECIPE_KINDS
         } else {
@@ -745,14 +703,6 @@ mod tests {
         // Import: 2 and 4. Sync and dataset: 2 and 2. Trainer: 2 and 1.
         assert_eq!(outcomes.durations.len(), 9 * 5 + 3 + 2 * 4);
         assert_eq!(outcomes.failures.len(), 9 * 3 + 3 + 4 + 2 + 2 + 1);
-        let mut kinds = REACHABLE.map(|(kind, _, _)| kind);
-        kinds.sort_unstable();
-        let mut all = grad_store::metrics::KINDS;
-        all.sort_unstable();
-        assert_eq!(kinds, all);
-        for (_, _, codes) in REACHABLE {
-            assert!(codes.iter().all(|c| JOB_ERROR_CODES.contains(c)));
-        }
         let mut body = String::new();
         job_metrics(&mut body, &outcomes);
         for line in [

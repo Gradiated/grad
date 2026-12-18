@@ -16,6 +16,50 @@ pub const JOB_ERROR_CODES: [&str; 5] = [
     "job_error",
 ];
 
+/// (kind, terminal statuses, error codes) for every series a kind can reach,
+/// exported at 0 before its first job finishes. Only train and eval jobs are
+/// cancelled or preempted, only artifact imports carry an artifact's code,
+/// and trainers never count failed attempts.
+pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
+    (
+        "train",
+        &[
+            "completed",
+            "failed",
+            "cancelled",
+            "stopped_budget",
+            "stopped_balance",
+        ],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
+    ),
+    (
+        "eval",
+        &["completed", "failed", "cancelled"],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
+    ),
+    (
+        "import",
+        &["completed", "failed"],
+        &[
+            "attempts_exhausted",
+            "invalid_artifact",
+            "source_unavailable",
+            "job_error",
+        ],
+    ),
+    (
+        "sync",
+        &["completed", "failed"],
+        &["attempts_exhausted", "job_error"],
+    ),
+    (
+        "dataset",
+        &["completed", "failed"],
+        &["attempts_exhausted", "job_error"],
+    ),
+    ("trainer", &["completed", "failed"], &["job_error"]),
+];
+
 /// grad_job_duration_seconds buckets, from minutes of setup to two days.
 pub const JOB_DURATION_BUCKETS: &[f64] = &[
     10., 30., 60., 300., 600., 1800., 3600., 7200., 14400., 28800., 86400., 172800.,

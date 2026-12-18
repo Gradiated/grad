@@ -1,6 +1,7 @@
 //! A statement that may finish jobs returns `columns` for each row it writes.
 //! Its caller records them once the transaction commits, so a rolled-back
-//! finish is never counted.
+//! finish is never counted. A status or error code a kind newly reaches also
+//! goes in `metrics::REACHABLE_OUTCOMES`, so its series starts at 0.
 use crate::{metrics, StoreError};
 use deadpool_postgres::{tokio_postgres::Row, Transaction};
 
@@ -149,6 +150,18 @@ mod tests {
         ] {
             assert_eq!(error_code(artifact, exhausted, failure), code);
             assert!(metrics::JOB_ERROR_CODES.contains(&code));
+        }
+    }
+
+    #[test]
+    fn reachable_outcomes_cover_every_kind_with_known_codes() {
+        let mut kinds = metrics::REACHABLE_OUTCOMES.map(|(kind, _, _)| kind);
+        kinds.sort_unstable();
+        let mut all = metrics::KINDS;
+        all.sort_unstable();
+        assert_eq!(kinds, all);
+        for (_, _, codes) in metrics::REACHABLE_OUTCOMES {
+            assert!(codes.iter().all(|c| metrics::JOB_ERROR_CODES.contains(c)));
         }
     }
 }
