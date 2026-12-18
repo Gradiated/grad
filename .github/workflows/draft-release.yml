@@ -4,6 +4,8 @@ on:
   schedule:
     - cron: '0 9 * * *'
   workflow_dispatch:
+  pull_request_review:
+    types: [submitted]
   pull_request:
     branches: [main]
     types: [closed]
@@ -18,19 +20,22 @@ permissions: {}
 
 concurrency:
   group: draft-release-${{ github.event.pull_request.number || 'prepare' }}
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   draft:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_review' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
       sha: ${{ steps.base.outputs.sha }}
       prepare: ${{ steps.plan.outputs.prepare }}
+      close: ${{ steps.plan.outputs.close }}
+      pr: ${{ steps.plan.outputs.pr }}
       version: ${{ steps.draft.outputs.resolved_version }}
       notes: ${{ steps.draft.outputs.body }}
     steps:
@@ -45,12 +50,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) || {
+            echo "::error::Cannot read the latest stable release. Check access or publish the first stable version manually."
+            exit 1
+          }
+          scripts/bump-version --check
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if scripts/bump-version --check "${tag#v}"; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
             echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           else
-            echo "Version on main differs from $tag. Check the previous release."
+            echo "::warning::Version on main differs from $tag. Check the previous tag and Release run. Drafting retries on completion."
+            if [[ "$GITHUB_EVENT_NAME" != push ]]; then exit 1; fi
           fi
 
       # The tag workflow owns the real GitHub Release and its binary attachments.
@@ -63,16 +74,26 @@ jobs:
 
       - name: Check timing and pending releases
         id: plan
-        if: steps.base.outputs.ready == 'true' && steps.draft.outputs.body != 'NO_CHANGES'
+        if: steps.base.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.base.outputs.tag }}
           LABELS: ${{ steps.draft.outputs.labels }}
-        run: |
-          pr=$(gh pr list --base main --head automation/next-release --json number --jq '.[0].number // empty')
-          if [[ -n "$pr" || "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
-             jq -e 'any(.[]; . == "patch" or . == "minor")' <<<"$LABELS" >/dev/null; then
-            echo "prepare=true" >> "$GITHUB_OUTPUT"
-          fi
+          NOTES: ${{ steps.draft.outputs.body }}
+        run: scripts/release-plan
+
+  close-empty:
+    needs: draft
+    if: needs.draft.outputs.close == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Close the obsolete release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.draft.outputs.pr }}
+        run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$PR" -f state=closed --silent
 
   edit:
     needs: draft
@@ -116,6 +137,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: write
       pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,7 +147,9 @@ jobs:
       - name: Prepare or refresh the release PR
         env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.draft.outputs.pr }}
           VERSION: ${{ needs.draft.outputs.version }}
+          RAW_NOTES: ${{ needs.draft.outputs.notes }}
           NOTES: ${{ needs.edit.outputs.notes || needs.draft.outputs.notes }}
           EDITED: ${{ needs.edit.outputs.notes != '' }}
         run: |
@@ -135,32 +159,31 @@ jobs:
           scripts/draft-release
 
   publish:
-    if: github.event_name == 'pull_request' && github.event.pull_request.merged && github.event.pull_request.head.ref == 'automation/next-release' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'github-actions[bot]'
+    if: >-
+      github.event.pull_request.base.ref == 'main' &&
+      github.event.pull_request.head.ref == 'automation/next-release' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'github-actions[bot]' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.merged) ||
+       (github.event_name == 'pull_request_review' && github.event.review.state == 'approved' &&
+        github.event.review.user.login == 'gradiated-review[bot]' &&
+        github.event.review.commit_id == github.event.pull_request.head.sha))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
+      pull-requests: write
       actions: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: main
           fetch-depth: 0
-      - name: Tag the approved merge and start the publisher
+      - name: Verify the generated changes, merge and publish
         env:
           GH_TOKEN: ${{ github.token }}
           TITLE: ${{ github.event.pull_request.title }}
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          [[ "$TITLE" =~ ^chore:\ release\ v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
-          version=${BASH_REMATCH[1]}
-          git fetch origin "refs/pull/$PR_NUMBER/head"
-          test "$(git rev-parse FETCH_HEAD)" = "$REVIEWED_SHA"
-          git diff --exit-code "$REVIEWED_SHA" HEAD
-          scripts/bump-version --check "$version"
-          scripts/bump-version --notes "$version"
-          git push origin "HEAD:refs/tags/v$version"
-          # A push with GITHUB_TOKEN does not fire another push workflow.
-          gh workflow run release.yml --ref "v$version"
+          MERGED_SHA: ${{ github.event.pull_request.merged && github.event.pull_request.merge_commit_sha || '' }}
+        run: scripts/publish-release

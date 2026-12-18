@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Executed from main. Do not execute code from the release PR before merge.
+set -euo pipefail
+[[ "$TITLE" =~ ^chore:\ release\ v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+version=${BASH_REMATCH[1]}
+git fetch origin "refs/pull/$PR_NUMBER/head"
+test "$(git rev-parse FETCH_HEAD)" = "$REVIEWED_SHA"
+if [[ -z "$MERGED_SHA" ]]; then
+  # The release commit must be a single bump on top of current main.
+  test "$(git show -s --format=%P "$REVIEWED_SHA")" = "$(git rev-parse HEAD)"
+  latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+  scripts/bump-version --check "${latest#v}"
+  [[ "$latest" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+  major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+  [[ "$version" == "$major.$minor.$((patch + 1))" || "$version" == "$major.$((minor + 1)).0" ]]
+  scripts/bump-version "$version"
+  git diff --exit-code "$REVIEWED_SHA" -- . ':!CHANGELOG.md'
+  git show "$REVIEWED_SHA:CHANGELOG.md" > CHANGELOG.md
+  scripts/bump-version --notes "$version"
+  # GitHub enforces branch rules and rejects a different head or unresolved threads.
+  MERGED_SHA=$(gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/merge" \
+    -f sha="$REVIEWED_SHA" -f merge_method=squash -f commit_title="$TITLE (#$PR_NUMBER)" \
+    --jq 'select(.merged) | .sha')
+  [[ "$MERGED_SHA" =~ ^[0-9a-f]{40}$ ]]
+  git fetch origin main:refs/remotes/origin/main
+else
+  git restore --source="$MERGED_SHA" -- .
+  scripts/bump-version --check "$version"
+  scripts/bump-version --notes "$version"
+fi
+git diff --exit-code "$REVIEWED_SHA" "$MERGED_SHA"
+git merge-base --is-ancestor "$MERGED_SHA" origin/main
+git push origin "$MERGED_SHA:refs/tags/v$version"
+# A merge or tag push with GITHUB_TOKEN does not fire another workflow.
+gh workflow run release.yml --ref "v$version"

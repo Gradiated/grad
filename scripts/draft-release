@@ -3,7 +3,11 @@
 set -euo pipefail
 
 branch=automation/next-release
-pr=$(gh pr list --base main --head "$branch" --json number --jq '.[0].number // empty')
+pr=${PR:-}
+if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+  echo "::error::main advanced during drafting. Rerun Draft release on main."
+  exit 1
+fi
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 [[ -n "$NOTES" && "$NOTES" != NO_CHANGES ]]
 title="chore: release v$VERSION"
@@ -15,24 +19,34 @@ from pathlib import Path
 path = Path("CHANGELOG.md")
 lines = path.read_text().splitlines(keepends=True)
 header = f"## [{os.environ['VERSION']}] - "
-index = next(i for i, line in enumerate(lines) if line.startswith(header))
+index = next((i for i, line in enumerate(lines) if line.startswith(header)), None)
+if index is None:
+    raise SystemExit(f"Missing {header}in CHANGELOG.md. Check the ## Unreleased heading.")
 lines.insert(index + 1, "\n" + os.environ["NOTES"].strip() + "\n")
 path.write_text("".join(lines))
 PY
 scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+git config user.name 'github-actions[bot]'
+git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+# Keep the reviewed date and wording when a daily retry has identical inputs.
+digest=$(printf '%s\0' "$(git rev-parse HEAD)" "$VERSION" "$RAW_NOTES" "$EDITED" | sha256sum | cut -d' ' -f1)
+if [[ -n "$pr" ]] && git rev-parse --verify --quiet "origin/$branch" >/dev/null &&
+   [[ "$(git log -1 --format='%(trailers:key=Draft-Input,valueonly)' "origin/$branch")" == "$digest" ]]; then
+  git show "origin/$branch:CHANGELOG.md" > CHANGELOG.md
+  scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+else
+  git commit -am "$title" -m "Draft-Input: $digest"
+  git push --force-with-lease origin "HEAD:refs/heads/$branch"
+fi
 if [[ "${EDITED:-true}" != true ]]; then
   printf '\n> The changelog editor was unavailable. Review the linked titles before publishing.\n' >> "$RUNNER_TEMP/notes.md"
 fi
-git config user.name 'github-actions[bot]'
-git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-git commit -am "$title"
-if git rev-parse --verify --quiet "origin/$branch" >/dev/null &&
-   git diff --quiet "origin/$branch" HEAD && [[ -n "$pr" ]]; then
-  exit 0
-fi
-git push --force-with-lease origin "HEAD:refs/heads/$branch"
 if [[ -z "$pr" ]]; then
-  gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/notes.md"
+  url=$(gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/notes.md")
+  pr=${url##*/}
 else
   gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/notes.md"
 fi
+# GITHUB_TOKEN-generated PR events can require approval. Dispatch the review directly.
+[[ "$pr" =~ ^[0-9]+$ ]]
+gh workflow run ai-review-gate.yml --ref main -f pr="$pr"
