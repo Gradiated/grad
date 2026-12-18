@@ -1,6 +1,6 @@
 use crate::{
     auth::Principal,
-    cloud::keys::{self as cloud_keys, Call},
+    cloud::{keys as cloud_keys, Cloud},
     common::{check_slug, cursor, idempotency, position},
     error::{Problem, Result},
     AppState,
@@ -57,8 +57,8 @@ async fn issue(
     headers: HeaderMap,
     Json(input): Json<Issue>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if state.cloud.is_some() {
-        return cloud_issue(&headers, &user, input).await;
+    if let Some(cloud) = &state.cloud {
+        return cloud_issue(cloud, &headers, &user, input).await;
     }
     let ws = user.require("admin")?;
     check_slug(&input.name)?;
@@ -113,11 +113,13 @@ async fn issue(
 }
 
 async fn cloud_issue(
+    cloud: &Cloud,
     headers: &HeaderMap,
     user: &Principal,
     input: Issue,
 ) -> Result<(StatusCode, Json<Value>)> {
     check_slug(&input.name)?;
+    let retry = idempotency(headers)?;
     if input.scopes.is_some() {
         return Err(Problem::invalid(
             "Cloud keys have their creator's role: omit scopes.",
@@ -131,7 +133,7 @@ async fn cloud_issue(
         }
     }
     let body = json!({"name": input.name, "expires_at": input.expires_at});
-    let created = cloud_keys::call(headers, user, Call::Create(&body)).await?;
+    let created = cloud_keys::create(cloud, headers, user, &body, retry).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"key": cloud_keys::key(&created["api_key"]), "secret": created["secret"]})),
@@ -145,24 +147,21 @@ async fn get_key(
     id: &str,
     revoke: bool,
 ) -> Result<Json<Value>> {
-    if state.cloud.is_some() {
+    if let Some(cloud) = &state.cloud {
         let missing = || Problem::missing("key", "key_not_found", id);
         if !cloud_keys::is_id(id) {
             return Err(missing());
         }
-        if revoke {
-            return match cloud_keys::call(headers, user, Call::Revoke(id)).await {
-                Ok(key) => Ok(Json(cloud_keys::key(&key))),
-                Err(e) if e.status == StatusCode::NOT_FOUND => Err(missing()),
-                Err(e) => Err(e),
-            };
-        }
-        let listed = cloud_keys::call(headers, user, Call::List).await?;
-        return listed["data"]
-            .as_array()
-            .and_then(|keys| keys.iter().find(|k| k["id"] == id))
-            .map(|k| Json(cloud_keys::key(k)))
-            .ok_or_else(missing);
+        let found = if revoke {
+            cloud_keys::revoke(cloud, headers, user, id).await
+        } else {
+            cloud_keys::get(cloud, headers, user, id).await
+        };
+        return match found {
+            Ok(key) => Ok(Json(cloud_keys::key(&key))),
+            Err(e) if e.status == StatusCode::NOT_FOUND => Err(missing()),
+            Err(e) => Err(e),
+        };
     }
     state
         .store
@@ -273,13 +272,9 @@ async fn keys(
     Query(filter): Query<Filter>,
 ) -> Result<Json<Value>> {
     let (n, offset) = filter.page()?;
-    if state.cloud.is_some() {
-        // The product lists every key, oldest first; grad pages newest first.
-        let listed = cloud_keys::call(&headers, &user, Call::List).await?;
-        let keys = listed["data"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+    if let Some(cloud) = &state.cloud {
+        // The product lists keys oldest first; grad pages newest first.
+        let keys = cloud_keys::list(cloud, &headers, &user).await?;
         return Ok(page(
             keys.iter()
                 .rev()

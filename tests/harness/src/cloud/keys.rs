@@ -9,10 +9,13 @@ use std::sync::Mutex;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 
+/// Keys per list page, small so grad-server must follow `next_cursor`.
+const PAGE: usize = 2;
+
 #[derive(Default)]
 pub(super) struct Keys {
-    /// Each key's record and secret, oldest first.
-    rows: Vec<(Value, String)>,
+    /// Each key's record, secret and Idempotency-Key, oldest first.
+    rows: Vec<(Value, String, Option<String>)>,
     /// Answer 503, as a product API outage would.
     pub down: bool,
 }
@@ -25,14 +28,27 @@ fn problem(status: u16, code: &str, detail: &str) -> Reply {
     )
 }
 
+pub(super) struct Request<'a> {
+    pub method: &'a Method,
+    pub path: &'a [&'a str],
+    pub query: Option<&'a str>,
+    pub idempotency: Option<&'a str>,
+    pub body: &'a Value,
+}
+
 pub(super) async fn handle(
     keys: &Mutex<Keys>,
     directory: &Directory,
-    method: &Method,
-    path: &[&str],
+    request: Request<'_>,
     claims: Option<Value>,
-    body: &Value,
 ) -> Result<Reply> {
+    let Request {
+        method,
+        path,
+        query,
+        idempotency,
+        body,
+    } = request;
     let Some(claims) = claims else {
         return Ok(problem(401, "unauthenticated", "fake: no delegated token"));
     };
@@ -72,16 +88,50 @@ pub(super) async fn handle(
     let now = OffsetDateTime::now_utc().format(&Rfc3339)?;
     match (method, tail) {
         (&Method::GET, []) => {
+            let start: usize = query
+                .and_then(|q| q.strip_prefix("cursor="))
+                .map_or(Ok(0), str::parse)
+                .map_err(|_| "fake: bad cursor")?;
             let rows = keys.lock().unwrap();
-            let data: Vec<_> = rows
+            let all: Vec<_> = rows
                 .rows
                 .iter()
-                .filter(|(k, _)| k["workspace_id"] == *workspace)
-                .map(|(k, _)| k.clone())
+                .filter(|(k, ..)| k["workspace_id"] == *workspace)
+                .map(|(k, ..)| k.clone())
                 .collect();
-            Ok(reply(200, json!({"data":data,"next_cursor":null})))
+            let end = (start + PAGE).min(all.len());
+            let next = (end < all.len()).then(|| end.to_string());
+            Ok(reply(
+                200,
+                json!({"data":all.get(start..end).unwrap_or_default(),"next_cursor":next}),
+            ))
+        }
+        (&Method::GET, [id]) => {
+            let rows = keys.lock().unwrap();
+            Ok(rows
+                .rows
+                .iter()
+                .find(|(k, ..)| k["id"] == *id && k["workspace_id"] == *workspace)
+                .map_or_else(
+                    || problem(404, "not_found", "The API key was not found."),
+                    |(k, ..)| reply(200, k.clone()),
+                ))
         }
         (&Method::POST, []) => {
+            let replayed = idempotency.is_some_and(|retry| {
+                keys.lock().unwrap().rows.iter().any(|(k, _, r)| {
+                    k["workspace_id"] == *workspace
+                        && k["created_by"] == user
+                        && r.as_deref() == Some(retry)
+                })
+            });
+            if replayed {
+                return Ok(problem(
+                    409,
+                    "conflict",
+                    "A key was already created with this Idempotency-Key.",
+                ));
+            }
             let extra = body
                 .as_object()
                 .is_none_or(|o| o.keys().any(|k| k != "name" && k != "expires_at"));
@@ -98,10 +148,11 @@ pub(super) async fn handle(
             let record = json!({"id":Uuid::new_v4().to_string(),"organization_id":ORG_ID,
                 "workspace_id":workspace,"name":body["name"],"expires_at":body["expires_at"],
                 "revoked_at":null,"created_by":user,"created_at":now,"updated_at":now});
-            keys.lock()
-                .unwrap()
-                .rows
-                .push((record.clone(), secret.clone()));
+            keys.lock().unwrap().rows.push((
+                record.clone(),
+                secret.clone(),
+                idempotency.map(str::to_owned),
+            ));
             Ok(reply(201, json!({"api_key":record,"secret":secret})))
         }
         (&Method::DELETE, [id]) => {
@@ -110,9 +161,9 @@ pub(super) async fn handle(
                 .unwrap()
                 .rows
                 .iter()
-                .find(|(k, _)| k["id"] == *id && k["workspace_id"] == *workspace)
+                .find(|(k, ..)| k["id"] == *id && k["workspace_id"] == *workspace)
                 .cloned();
-            let Some((record, secret)) = found else {
+            let Some((record, secret, _)) = found else {
                 return Ok(problem(404, "not_found", "The API key was not found."));
             };
             if role != "admin" && record["created_by"] != user {
@@ -132,7 +183,7 @@ pub(super) async fn handle(
             let row = rows
                 .rows
                 .iter_mut()
-                .find(|(k, _)| k["id"] == *id)
+                .find(|(k, ..)| k["id"] == *id)
                 .ok_or("fixture key vanished")?;
             row.0["revoked_at"] = json!(now);
             row.0["updated_at"] = json!(now);

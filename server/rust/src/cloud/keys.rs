@@ -1,54 +1,155 @@
 //! `/v1/keys` on Cloud: the logged-in member's product API keys, through a
 //! delegated `keys:manage` token, as deploys use `models:*`.
-use super::{token, transport, TokenKind};
+use super::{token, transport, Cloud};
 use crate::{
     auth::Principal,
     error::{Problem, Result},
 };
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::HeaderMap;
+use axum::http::{Method, StatusCode};
+use reqwest::Url;
 use serde_json::{json, Value};
 
-pub(crate) enum Call<'a> {
-    List,
-    Create(&'a Value),
-    Revoke(&'a str),
+/// More pages than any workspace has keys for: a cursor that never ends is a
+/// product bug, not a list to keep reading.
+const MAX_PAGES: usize = 100;
+
+fn need_login() -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "keys_need_login",
+        "Log in to manage keys",
+        "On Gradiated Cloud, API keys are created, listed and revoked with a login (`grad login`) or in the console, not with an API key or an agent's (MCP) token.",
+    )
 }
 
-pub(crate) async fn call(headers: &HeaderMap, user: &Principal, call: Call<'_>) -> Result<Value> {
-    let raw = token(headers)?;
-    if raw.kind != TokenKind::Access {
-        return Err(Problem::new(
-            StatusCode::FORBIDDEN,
-            "keys_need_login",
-            "Log in to manage keys",
-            "On Gradiated Cloud, API keys are created, listed and revoked with a login (`grad login`) or in the console, not with an API key.",
-        ));
+/// The member's own login, exchanged for `keys:manage`. A key, an MCP token
+/// or any other delegated token cannot mint keys with the member's full role.
+struct Session {
+    secret: String,
+    keys: Url,
+}
+
+impl Session {
+    async fn open(cloud: &Cloud, headers: &HeaderMap, user: &Principal) -> Result<Self> {
+        if !cloud.is_login(headers).await? {
+            return Err(need_login());
+        }
+        let mut keys = transport::internal("/api/internal/v1/training/workspaces")?;
+        keys.path_segments_mut()
+            .map_err(|_| Problem::internal())?
+            .push(&user.workspace)
+            .push("api-keys");
+        let secret = transport::authorize("keys:manage", Some(token(headers)?.secret)).await?;
+        Ok(Self { secret, keys })
     }
-    let mut url = transport::internal("/api/internal/v1/training/workspaces")?;
-    url.path_segments_mut()
-        .map_err(|_| Problem::internal())?
-        .push(&user.workspace)
-        .push("api-keys")
-        .extend(match call {
-            Call::Revoke(id) => Some(id),
-            _ => None,
-        });
-    let (method, body) = match call {
-        Call::List => (Method::GET, None),
-        Call::Create(body) => (Method::POST, Some(body)),
-        Call::Revoke(_) => (Method::DELETE, None),
-    };
-    let secret = transport::authorize("keys:manage", Some(raw.secret)).await?;
-    let (_, data) = transport::send(
-        method,
-        url,
-        &secret,
-        body,
-        15,
-        transport::ResponseKind::Keys,
-    )
-    .await?;
-    Ok(data)
+
+    fn key(&self, id: &str) -> Result<Url> {
+        let mut url = self.keys.clone();
+        url.path_segments_mut()
+            .map_err(|_| Problem::internal())?
+            .push(id);
+        Ok(url)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        let (_, data) = transport::send_with(
+            method,
+            url,
+            &self.secret,
+            body,
+            15,
+            transport::ResponseKind::Keys,
+            headers,
+        )
+        .await?;
+        Ok(data)
+    }
+}
+
+/// Every key the member's list shows, oldest first, across the product's pages.
+pub(crate) async fn list(
+    cloud: &Cloud,
+    headers: &HeaderMap,
+    user: &Principal,
+) -> Result<Vec<Value>> {
+    let session = Session::open(cloud, headers, user).await?;
+    let mut keys = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_PAGES {
+        let mut url = session.keys.clone();
+        if let Some(cursor) = &cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        let page = session.send(Method::GET, url, None, &[]).await?;
+        keys.extend(page["data"].as_array().cloned().unwrap_or_default());
+        match page["next_cursor"].as_str() {
+            Some(next) if !next.is_empty() => cursor = Some(next.to_owned()),
+            _ => return Ok(keys),
+        }
+    }
+    Err(Problem::new(
+        StatusCode::BAD_GATEWAY,
+        "key_request_failed",
+        "Key request failed",
+        "Cloud returned more pages of keys than expected.",
+    ))
+}
+
+pub(crate) async fn get(
+    cloud: &Cloud,
+    headers: &HeaderMap,
+    user: &Principal,
+    id: &str,
+) -> Result<Value> {
+    let session = Session::open(cloud, headers, user).await?;
+    session.send(Method::GET, session.key(id)?, None, &[]).await
+}
+
+pub(crate) async fn revoke(
+    cloud: &Cloud,
+    headers: &HeaderMap,
+    user: &Principal,
+    id: &str,
+) -> Result<Value> {
+    let session = Session::open(cloud, headers, user).await?;
+    session
+        .send(Method::DELETE, session.key(id)?, None, &[])
+        .await
+}
+
+/// The product stores the Idempotency-Key on the key: a retry of a create
+/// whose response was lost is a 409, never a second key.
+pub(crate) async fn create(
+    cloud: &Cloud,
+    headers: &HeaderMap,
+    user: &Principal,
+    body: &Value,
+    idempotency: Option<&str>,
+) -> Result<Value> {
+    let session = Session::open(cloud, headers, user).await?;
+    let forwarded: Vec<_> = idempotency
+        .map(|key| ("idempotency-key", key))
+        .into_iter()
+        .collect();
+    match session
+        .send(Method::POST, session.keys.clone(), Some(body), &forwarded)
+        .await
+    {
+        Err(e) if e.status == StatusCode::CONFLICT && idempotency.is_some() => Err(Problem::new(
+            StatusCode::CONFLICT,
+            "idempotency_replay_unavailable",
+            "Response not replayable",
+            "A key was already created with this Idempotency-Key, and its secret was shown only once. Run `grad keys list` and revoke it if you do not have the secret.",
+        )),
+        result => result,
+    }
 }
 
 /// A product API key in grad's `ApiKey` shape. Cloud keys carry their

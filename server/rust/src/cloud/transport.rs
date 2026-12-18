@@ -123,10 +123,25 @@ pub(super) async fn send(
     timeout: u64,
     kind: ResponseKind,
 ) -> Result<(StatusCode, Value)> {
+    send_with(method, url, secret, body, timeout, kind, &[]).await
+}
+
+pub(super) async fn send_with(
+    method: Method,
+    url: Url,
+    secret: &str,
+    body: Option<&Value>,
+    timeout: u64,
+    kind: ResponseKind,
+    headers: &[(&str, &str)],
+) -> Result<(StatusCode, Value)> {
     let mut req = client()?
         .request(method, url)
         .bearer_auth(secret)
         .timeout(Duration::from_secs(timeout));
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
     if let Some(data) = body {
         req = req.json(data);
     }

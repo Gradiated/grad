@@ -1339,9 +1339,33 @@ async fn live_cloud_keys_through_a_login() {
     let refused = request(create(secret, json!({"name":"nested"})), 403).await;
     assert_eq!(refused["code"], "keys_need_login");
     request(http.get(&keys).bearer_auth(stack.key()), 403).await;
+    // An MCP agent's token works on grad-server but cannot mint a full-role key.
+    let mcp = request(
+        http.post(format!("{cloud}/_control/console-token"))
+            .json(&json!({"workspace_id":ws,"role":"admin","mcp":true})),
+        200,
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    request(http.get(format!("{api}/v1/runs")).bearer_auth(&mcp), 200).await;
+    for refused in [
+        request(create(&mcp, json!({"name":"agent-made"})), 403).await,
+        request(http.get(&keys).bearer_auth(&mcp), 403).await,
+    ] {
+        assert_eq!(refused["code"], "keys_need_login");
+    }
+
+    // A create retried with the same Idempotency-Key makes no second key.
+    let retried =
+        |key: &str| create(&admin, json!({"name":"retried"})).header("idempotency-key", key);
+    request(retried("retry-1"), 201).await;
+    let replay = request(retried("retry-1"), 409).await;
+    assert_eq!(replay["code"], "idempotency_replay_unavailable");
 
     let listed = request(http.get(&keys).bearer_auth(&admin), 200).await;
-    assert_eq!(listed["data"][0], *key);
+    assert_eq!(listed["data"][1], *key, "newest first, after `retried`");
     assert!(!listed.to_string().contains(secret));
     let got = request(http.get(format!("{keys}/{id}")).bearer_auth(&admin), 200).await;
     assert_eq!(got, *key);
@@ -1364,13 +1388,18 @@ async fn live_cloud_keys_through_a_login() {
         request(create(&admin, body), 422).await;
     }
     for path in ["not-a-uuid", "0195f000-0000-7000-8000-0000000000ff"] {
-        let missing = request(
-            http.delete(format!("{keys}/{path}")).bearer_auth(&admin),
-            404,
-        )
-        .await;
-        assert_eq!(missing["code"], "key_not_found");
+        for req in [
+            http.delete(format!("{keys}/{path}")),
+            http.get(format!("{keys}/{path}")),
+        ] {
+            let missing = request(req.bearer_auth(&admin), 404).await;
+            assert_eq!(missing["code"], "key_not_found");
+        }
     }
+    // Three keys now span two product pages (the fake pages by two).
+    let listed = request(http.get(&keys).bearer_auth(&admin), 200).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 3, "{listed}");
+    assert_eq!(listed["data"][2], *key);
 
     // A member makes and revokes their own key, never the admin's.
     let mine = request(create(&member, json!({"name":"mine"})), 201).await;

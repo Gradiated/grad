@@ -176,7 +176,14 @@ async fn handle(
                 .strip_prefix("/api/internal/v1/training/workspaces/")
                 .map(|r| r.split('/').collect::<Vec<_>>());
             if let Some(parts) = route.filter(|p| p.get(1) == Some(&"api-keys")) {
-                keys::handle(&app.keys, &app.directory, &method, &parts, claims, &body).await
+                let request = keys::Request {
+                    method: &method,
+                    path: &parts,
+                    query: uri.query(),
+                    idempotency: headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+                    body: &body,
+                };
+                keys::handle(&app.keys, &app.directory, request, claims).await
             } else if let Some(route) = path
                 .strip_prefix("/api/internal/v1/training/workspaces/")
                 .filter(|r| !r.contains("/integrations/"))
@@ -275,11 +282,16 @@ impl App {
                     "admin"
                 };
                 let user = self.directory.member(workspace, role).await?;
-                let token = self.issuer.access(
-                    "gradiated-console",
-                    "training",
-                    json!({"sub":user,"ws":workspace,"org":ORG_ID}),
-                )?;
+                let claims = json!({"sub":user,"ws":workspace,"org":ORG_ID});
+                // An MCP agent's token for the same member (`"mcp": true`).
+                let token = if body["mcp"] == true {
+                    let mut claims = claims;
+                    claims["act"] = json!({"sub":"service:mcp"});
+                    self.issuer.access("service:mcp", "training:mcp", claims)?
+                } else {
+                    self.issuer
+                        .access("gradiated-console", "training", claims)?
+                };
                 json!({"token":token})
             }
             "/_control/service-access-token" => {
