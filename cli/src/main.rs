@@ -35,7 +35,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Papers { action } => library::papers(ctx, action).await,
         Command::Benchmarks {
             action: cli::BenchmarksCmd::Pull(a),
-        } => library::pull(ctx, "benchmarks", a),
+        } => library::pull(ctx, library::Resource::Benchmark, a),
         Command::Envs { action } => envs::envs(ctx, action).await,
         Command::Serve { bundle, port } => {
             direct::run(
@@ -292,7 +292,6 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let mut hangup = signal(SignalKind::hangup())?;
     let command = dispatch(cli, ctx);
     tokio::pin!(command);
     loop {
@@ -300,7 +299,6 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             result = &mut command => return result,
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
-            _ = hangup.recv() => Signal::TERM,
         };
         if ctx.shutdown.send(signal).is_err() {
             if signal == Signal::TERM {

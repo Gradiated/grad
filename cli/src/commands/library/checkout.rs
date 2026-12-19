@@ -176,7 +176,7 @@ impl Library {
         Ok(())
     }
 
-    fn checkout(&self, name: &str, root: &Path) -> CliResult {
+    fn checkout(&self, name: &str, root: &Path) -> CliResult<Paper> {
         let paper = self.paper(name)?;
         self.copy("papers/_shared/", root)?;
         self.copy(&format!("papers/{name}/"), root)?;
@@ -195,7 +195,7 @@ impl Library {
             fs::write(root.join(file), self.read(file)?)?;
         }
         fs::write(readme, text.replace("../../", "./"))?;
-        Ok(())
+        Ok(paper)
     }
 }
 
@@ -241,7 +241,24 @@ fn hashes(root: &Path, dir: &Path, result: &mut BTreeMap<String, String>) -> Cli
     Ok(())
 }
 
-pub fn pull(ctx: &Ctx, kind: &str, a: LibraryPull) -> CliResult {
+#[derive(Clone, Copy)]
+pub enum Resource {
+    Paper,
+    Environment,
+    Benchmark,
+}
+
+impl Resource {
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Paper => "papers",
+            Self::Environment => "environments",
+            Self::Benchmark => "benchmarks",
+        }
+    }
+}
+
+pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
     let name = a.name.strip_prefix("grad/").unwrap_or(&a.name);
     validate_slug(name)?;
     let dest = a.out.unwrap_or_else(|| PathBuf::from(name));
@@ -258,21 +275,26 @@ pub fn pull(ctx: &Ctx, kind: &str, a: LibraryPull) -> CliResult {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let temp = tempfile::tempdir_in(parent)?;
-    let next = if kind == "papers" {
-        lib.checkout(name, temp.path())?;
-        "grad train --plan".to_string()
-    } else {
-        lib.copy(&format!("{kind}/{name}/"), temp.path())?;
-        if kind == "benchmarks" {
-            format!("grad datasets import benchmark {name}")
-        } else {
-            "See README.md".to_string()
+    let source = format!("{}/{name}", kind.directory());
+    let (paper, next) = match kind {
+        Resource::Paper => (
+            Some(lib.checkout(name, temp.path())?),
+            "grad train --plan".to_string(),
+        ),
+        Resource::Environment | Resource::Benchmark => {
+            lib.copy(&format!("{source}/"), temp.path())?;
+            let next = if matches!(kind, Resource::Benchmark) {
+                format!("grad datasets import benchmark {name}")
+            } else {
+                "See README.md".to_string()
+            };
+            (None, next)
         }
     };
     let mut files = BTreeMap::new();
     hashes(temp.path(), temp.path(), &mut files)?;
     let lock = Lock {
-        source: format!("{kind}/{name}"),
+        source,
         revision: lib.revision.clone(),
         files,
     };
@@ -281,12 +303,26 @@ pub fn pull(ctx: &Ctx, kind: &str, a: LibraryPull) -> CliResult {
         serde_json::to_string_pretty(&lock).unwrap() + "\n",
     )?;
     fs::rename(temp.path(), &dest)?;
+    ctx.out.line(format!("{name} · grad@{:.8}", lib.revision));
+    let mut result = json!({"path":dest,"name":name,"revision":lib.revision,"next":next});
+    if let Some(paper) = paper {
+        ctx.out.line(format!(
+            "  train.py · {} on {}",
+            paper.variants.join(" / "),
+            paper.model
+        ));
+        ctx.out
+            .line(format!("  environments/{}", paper.environment));
+        for benchmark in &paper.benchmarks {
+            ctx.out.line(format!("  benchmarks/{benchmark}"));
+        }
+        ctx.out
+            .line("  Edit paper.toml to change the experiment. No compute started.\n");
+        result["paper"] = json!(paper);
+    }
     ctx.out.line(format!(
-        "{}  ·  grad@{}\n  cd {}\n  {next}",
-        name,
-        &lib.revision[..8],
+        "  cd {}\n  {next}",
         crate::commands::deploy::shell_quote(&dest.to_string_lossy())
     ));
-    ctx.out
-        .done(&json!({"path":dest,"name":name,"revision":lib.revision,"next":next}))
+    ctx.out.done(&result)
 }

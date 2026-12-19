@@ -6316,22 +6316,28 @@ fn benchmark_execution_uses_the_planning_client_even_with_a_selected_profile() {
     .unwrap();
     std::fs::create_dir_all(sb.config_path().parent().unwrap()).unwrap();
     std::fs::write(sb.config_path(),json!({"profiles":{"other":{"base_url":"https://example.invalid","api_key":"grad_other_test"}}}).to_string()).unwrap();
-    let fake = sb.path("fake-python");
+    // Stand in for uv to verify the default launcher without downloading an SDK.
+    let fake = sb.path("uv");
     std::fs::write(
         &fake,
         r#"#!/bin/sh
-test "$1" = "-I" && test "$2" = "-c" && test -z "$GRADIATED_PROFILE" || exit 1
+set -eu
+test ! -f benchmark.toml
+test -z "${GRADIATED_PROFILE:-}"
+case "$*" in *--no-config*--isolated*--no-env-file*"python -I -c"*) ;; *) exit 1;; esac
 data=$(cat)
 case "$data" in *'"api_key":"grad_override_test"'*) ;; *) exit 2;; esac
 case "$data" in *'"base_url":"'"$EXPECTED_URL"'"'*) ;; *) exit 3;; esac
-touch passed
+touch "$PASSED"
 echo '{}'
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut cmd = sb.grad(None);
-    cmd.env("GRAD_PYTHON", fake)
+    cmd.env_remove("GRAD_PYTHON")
+        .env("PATH", format!("{}:/usr/bin:/bin", sb.dir.display()))
+        .env("PASSED", sb.path("passed"))
         .env("EXPECTED_URL", &srv.url)
         .env("GRADIATED_PROFILE", "other");
     let result = run(

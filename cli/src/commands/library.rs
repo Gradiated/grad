@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 mod checkout;
 mod driver;
 pub(super) mod latest;
-pub use checkout::pull;
+pub use checkout::{pull, Resource};
 pub(super) use driver::{run_python, Driver};
 
 use super::{envs::validate_slug, Ctx};
@@ -127,7 +127,7 @@ pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
                 })?)?;
             execute(ctx, "check.py", paper.torch, json!({"paper":paper})).await
         }
-        PapersCmd::Fork(a) => pull(ctx, "papers", a),
+        PapersCmd::Fork(a) => pull(ctx, Resource::Paper, a),
         PapersCmd::List(src) => checkout::list(ctx, src),
     }
 }

@@ -1721,6 +1721,7 @@ dependencies = [
  "grad-runtime",
  "grad-sdk",
  "hex",
+ "libc",
  "ratatui",
  "regex",
  "reqwest",

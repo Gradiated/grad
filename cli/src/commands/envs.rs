@@ -142,7 +142,7 @@ async fn pull(ctx: &Ctx, a: EnvPullArgs) -> CliResult {
     if a.reference.starts_with("grad/") {
         return super::library::pull(
             ctx,
-            "environments",
+            super::library::Resource::Environment,
             crate::cli::LibraryPull {
                 name: a.reference,
                 out: a.out,

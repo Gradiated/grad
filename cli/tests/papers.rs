@@ -45,6 +45,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         let slug = paper["name"].as_str().unwrap();
         let args = ["papers", "fork", slug, "--source", source];
         let result = run(home.path(), &args);
+        assert_eq!(result["paper"], *paper);
         let root = home.path().join(slug);
         let lock: Value =
             serde_json::from_slice(&fs::read(root.join("grad.lock")).unwrap()).unwrap();
