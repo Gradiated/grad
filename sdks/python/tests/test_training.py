@@ -71,6 +71,37 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "finite"):
             tr.group_ppo([group], lambda rows: [float("nan"), 0.0])
 
+    def test_tied_fractional_rewards_have_exactly_zero_credit(self):
+        self.assertEqual(tr.centered([0.1] * 3), [0.0] * 3)
+        group = [SimpleNamespace(failed=False, reward=0.1) for _ in range(3)]
+        self.assertEqual(tr.group_ppo([group]), ([], None))
+
+    def test_context_reset_does_not_increase_rollout_weight(self):
+        single = self.env.rollout_groups.return_value[0][0]
+        split = grad.Trajectory(
+            reward=0.0,
+            finish_reason="done",
+            segments=[
+                single.segments[0],
+                grad.TokenSegment(
+                    tokens=[0, 1, 2],
+                    weights=[0.0, 1.0, 1.0],
+                    sampling_logprobs=[0.0, -0.1, -0.2],
+                ),
+            ],
+        )
+        ties = [SimpleNamespace(failed=False, reward=0.1) for _ in range(3)]
+        batch, loss = tr.group_ppo([ties, [split, single]])
+        self.assertEqual(loss.scale, 0.5)
+        self.assertEqual([sum(d.weights) for d in batch], [1 / 3, 2 / 3, 1.0])
+        self.assertEqual(batch[1].weights, [0.0, 1 / 3, 1 / 3])
+
+        responses = [grad.Datum.from_trajectory(t, 1.0) for t in (split, single)]
+        self.assertEqual(tr.normalized_ppo(responses, budget=4).scale, 0.5)
+        self.assertEqual(
+            [sum(d.weights) for row in responses for d in row], [0.25, 0.5, 0.25]
+        )
+
     def test_supervised_and_preference_records(self):
         tr.supervise(
             self.trainer, self.tasks, 1, lambda t: [(t.prompt, t.expected_output)]

@@ -38,6 +38,19 @@ impl Driver<'_> {
     }
 }
 
+fn benchmark_api_key(config: &grad_sdk::ResolvedConfig) -> CliResult<&str> {
+    let key = config.api_key.as_deref();
+    grad_sdk::config::refuse_login_tokens(key)?;
+    // The SDK resolves an explicit --api-key '' to None with source Argument.
+    if key.is_none()
+        && config.api_key_source != grad_sdk::ConfigSource::Argument
+        && !grad_sdk::config::is_loopback(&config.base_url)
+    {
+        return Err(CliError::usage("Sampler evaluations need a Grad API key. Set GRADIATED_API_KEY or use a saved API-key profile before --wait."));
+    }
+    Ok(key.unwrap_or_default())
+}
+
 pub(crate) async fn run_python(
     ctx: &Ctx,
     driver: Driver<'_>,
@@ -60,15 +73,8 @@ pub(crate) async fn run_python(
         Driver::Benchmark(client) => {
             // Use the exact client selection that planned the eval. Pass it only
             // over stdin to the isolated, bundled evaluator, never to paper code.
-            let key = client.resolved_config().api_key.as_deref();
-            grad_sdk::config::refuse_login_tokens(key)?;
-            if key.is_none_or(|key| key.trim().is_empty())
-                && !grad_sdk::config::is_loopback(client.base_url())
-            {
-                return Err(CliError::usage("Sampler evaluations need a Grad API key. Set GRADIATED_API_KEY or use a saved API-key profile before --wait."));
-            }
             plan["base_url"] = client.base_url().into();
-            plan["api_key"] = key.unwrap_or_default().into();
+            plan["api_key"] = benchmark_api_key(client.resolved_config())?.into();
             cmd.env_remove("GRADIATED_PROFILE").args([
                 "-I",
                 "-c",
@@ -190,4 +196,38 @@ async fn wait_for_driver(
         let _ = kill_process_group(pid, Signal::KILL);
     }
     Err(CliError::silent_exit(code))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(url: &str, key: Option<&str>) -> grad_sdk::ResolvedConfig {
+        grad_sdk::config::resolve(&grad_sdk::ConfigInputs {
+            base_url: Some(url.into()),
+            api_key: key.map(str::to_owned),
+            ignore_env: true,
+            ignore_file: true,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn benchmark_respects_explicit_no_auth_on_remote_servers() {
+        let remote = "https://grad.example.test";
+        assert_eq!(benchmark_api_key(&resolve(remote, Some(""))).unwrap(), "");
+        assert!(benchmark_api_key(&resolve(remote, None)).is_err());
+        assert_eq!(
+            benchmark_api_key(&resolve("http://127.0.0.1:8000", None)).unwrap(),
+            ""
+        );
+        assert_eq!(
+            benchmark_api_key(&resolve(remote, Some("test-key"))).unwrap(),
+            "test-key"
+        );
+        for key in ["grada_test", "gradr_test"] {
+            assert!(benchmark_api_key(&resolve(remote, Some(key))).is_err());
+        }
+    }
 }

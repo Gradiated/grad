@@ -37,22 +37,35 @@ DEFAULT_SAMPLING = Sampling()
 
 
 def normalized_ppo(
-    batch: Sequence[grad.Datum], *, budget: int | None = None
+    batch: Sequence[grad.Datum] | Sequence[Sequence[grad.Datum]],
+    *,
+    budget: int | None = None,
 ) -> LossSpec:
-    """Mean over responses. A fixed budget removes the per-response length divisor."""
+    """Normalize in place, averaging over rollouts.
+
+    Pass one datum per response or, for context resets, one list of segments
+    per response. A fixed budget replaces the per-response length divisor.
+    """
     if not batch:
         raise ValueError("Provide a non-empty batch")
-    for datum in batch:
-        divisor = budget if budget is not None else sum(datum.weights)
-        if divisor <= 0:
+    for response in batch:
+        segments = (response,) if isinstance(response, grad.Datum) else response
+        divisor = (
+            budget if budget is not None else sum(sum(d.weights) for d in segments)
+        )
+        if not segments or divisor <= 0:
             raise ValueError("Completion has no trainable tokens")
-        datum.weights = [w / divisor for w in datum.weights]
+        for datum in segments:
+            datum.weights = [w / divisor for w in datum.weights]
     # Explicit scale prevents the trainer from renormalizing the token weights.
     return losses.PPO(scale=1 / len(batch))
 
 
 def centered(values: Sequence[float]) -> list[float]:
     """Subtract the mean while preserving the original reward scale."""
+    # Even fmean([0.1] * 3) can differ from 0.1 by one rounding step.
+    if len(values) and math.isfinite(values[0]) and all(v == values[0] for v in values):
+        return [0.0] * len(values)
     mean = fmean(values)
     return [value - mean for value in values]
 
@@ -67,7 +80,7 @@ def group_ppo(
     trajectories to experiment with lengths, tool calls or a different baseline.
     Groups with fewer than two usable responses and zero-credit rows are skipped.
     """
-    batch = []
+    responses = []
     for group in groups:
         valid = [t for t in group if not t.failed]
         if len(valid) < 2:
@@ -81,8 +94,9 @@ def group_ppo(
             if not math.isfinite(value):
                 raise ValueError("Advantages must be finite")
             if value:
-                batch.extend(grad.Datum.from_trajectory(trajectory, value))
-    return batch, normalized_ppo(batch) if batch else None
+                responses.append(grad.Datum.from_trajectory(trajectory, value))
+    loss = normalized_ppo(responses) if responses else None
+    return [datum for response in responses for datum in response], loss
 
 
 def log(trainer: grad.Trainer, step: int, metrics: dict[str, float]) -> None:
