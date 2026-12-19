@@ -17,6 +17,12 @@ async fn storage_calls_count_by_op() {
         eprintln!("skipping the test bucket: GRAD_SKIP_LIVE=1");
         return;
     }
+    // The test server reads S3_BUCKET like any other, and its maintenance
+    // sweep would delete that bucket's objects the test schema doesn't know.
+    assert!(
+        std::env::var("S3_BUCKET").map_or(true, |b| b.trim().is_empty()),
+        "unset S3_BUCKET: the test server would sweep that bucket"
+    );
     let bucket = grad_test_stack::bucket()
         .await
         .expect("start the test bucket (needs Docker)");
@@ -72,8 +78,8 @@ async fn exercise(url: String, s3: grad_test_stack::Bucket) {
         Err(StoreError::NotFound)
     ));
 
-    // The server stores objects in a directory. Its scrape shows this
-    // process's calls, and starts the ops a directory has at 0.
+    // Without S3_BUCKET the server stores objects in a directory. Its scrape
+    // shows this process's calls, and starts the ops a directory has at 0.
     let tmp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
