@@ -8,13 +8,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 mod checkout;
 mod driver;
+mod inputs;
 pub(super) mod latest;
 pub use checkout::{pull, Resource};
 pub(super) use driver::{run_python, Driver};
+pub(super) use inputs::task_digest;
 
 use super::{envs::validate_slug, Ctx};
 use crate::{
@@ -262,182 +263,6 @@ pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
     }
 }
 
-// A plain Harbor task runs in a sandbox. OpenFrontier packages may also
-// declare a Python adapter for in-process, per-example training.
-fn environment_inputs(root: &Path) -> CliResult<(&'static str, Vec<PathBuf>)> {
-    let adapter = [root.join("environment.py"), root.join("tasks.jsonl")];
-    let manifest = root.join("task.toml");
-    if !manifest.exists() && !root.join("instruction.md").exists() && adapter[0].is_file() {
-        return Ok(("python", adapter.into()));
-    }
-
-    let (tasks, _) = super::envs_verify::validate_directory_native(root)?;
-    let mut files = Vec::new();
-    let mut runtime = "harbor-sandbox";
-    for task in tasks {
-        if !task.has_tests || !task.path.join("task.toml").is_file() {
-            return Err(CliError::usage(
-                "A Harbor paper task needs task.toml, instruction.md and tests/test.sh",
-            ));
-        }
-        let config: toml::Value = toml::from_str(&fs::read_to_string(task.path.join("task.toml"))?)
-            .map_err(|e| CliError::usage(format!("task.toml: {e}")))?;
-        if task.path == root {
-            if let Some(value) = config
-                .get("metadata")
-                .and_then(|v| v.get("openfrontier"))
-                .and_then(|v| v.get("runtime"))
-            {
-                match value.as_str() {
-                    Some("python") => {
-                        runtime = "harbor-python";
-                        files.extend_from_slice(&adapter);
-                    }
-                    Some("sandbox") => {}
-                    _ => {
-                        return Err(CliError::usage(
-                            "OpenFrontier runtime must be python or sandbox",
-                        ))
-                    }
-                }
-            }
-        }
-        collect_task_inputs(&task, &mut files)?;
-    }
-    Ok((runtime, files))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TaskInput {
-    Archive,
-    ComposeProject,
-}
-
-fn collect_task_inputs(
-    task: &super::envs_verify::ParsedTask,
-    files: &mut Vec<PathBuf>,
-) -> CliResult<()> {
-    // The Harbor loader reads these directly, including shared metadata links.
-    files.push(task.path.join("task.toml"));
-    files.push(task.path.join("instruction.md"));
-    let environment = task.path.join("environment");
-    if let Some(build) = task.dockerfile.as_ref().or(task.compose_file.as_ref()) {
-        // resolve_dockerfile_context uses the resolved file's parent for COPY.
-        if build.is_symlink()
-            && build.canonicalize()?.parent() != Some(environment.canonicalize()?.as_path())
-        {
-            return Err(CliError::usage(format!(
-                "{} changes the build context. Link the whole environment directory so the plan includes all build inputs.",
-                build.display()
-            )));
-        }
-    }
-    let mode = if task.compose_file.is_some() {
-        TaskInput::ComposeProject
-    } else {
-        TaskInput::Archive
-    };
-    collect_files(&environment, mode, files)?;
-    collect_files(&task.tests_dir, TaskInput::Archive, files)?;
-    collect_files(&task.solution_dir, TaskInput::Archive, files)
-}
-
-fn ignored_archive_directory(entry: &walkdir::DirEntry) -> bool {
-    // Match os.walk in grad.sandboxes.base. A dangling symlink is a file,
-    // even if its name would be ignored for a directory.
-    matches!(
-        entry.file_name().to_str(),
-        Some(
-            ".git"
-                | "__pycache__"
-                | ".venv"
-                | ".pytest_cache"
-                | ".mypy_cache"
-                | ".aws"
-                | ".ssh"
-                | "node_modules"
-        )
-    ) && entry.path().is_dir()
-}
-
-fn collect_files(path: &Path, mode: TaskInput, files: &mut Vec<PathBuf>) -> CliResult<()> {
-    if !path.try_exists()? && !path.is_symlink() {
-        return Ok(());
-    }
-    if !path.is_dir() {
-        return Err(CliError::usage(format!(
-            "Expected a directory at {}",
-            path.display()
-        )));
-    }
-    let root = path.canonicalize()?;
-    // Local Compose mounts project paths directly. Even node_modules can be
-    // an input. An archive instead resolves its root and skips directory links.
-    let compose = mode == TaskInput::ComposeProject;
-    let entries = walkdir::WalkDir::new(path)
-        .min_depth(1)
-        .follow_links(compose)
-        .into_iter()
-        .filter_entry(|e| compose || !ignored_archive_directory(e));
-    for entry in entries {
-        let entry = entry.map_err(|e| CliError::usage(format!("Cannot read task bundle: {e}")))?;
-        let file = entry.path();
-        if entry.path_is_symlink() {
-            let target = file
-                .canonicalize()
-                .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", file.display())))?;
-            if !target.starts_with(&root) {
-                return Err(CliError::usage(format!(
-                    "{} links outside {}. Copy the file into the bundle or link the whole directory.",
-                    file.display(), path.display()
-                )));
-            }
-            if !compose && target.is_dir() {
-                return Err(CliError::usage(format!(
-                    "Directory symlink {} cannot be included in the sandbox upload. Copy the directory into the task or link the whole upload root.",
-                    file.display()
-                )));
-            }
-        }
-        if entry.file_type().is_dir() {
-            continue;
-        }
-        if !file.is_file() {
-            return Err(CliError::usage(format!(
-                "Expected a regular file at {}",
-                file.display()
-            )));
-        }
-        files.push(entry.into_path());
-    }
-    Ok(())
-}
-
-/// Identify local tasks, including verifier and sandbox edits, independently of checkout location.
-pub(super) fn task_digest(
-    root: &Path,
-    tasks: &[super::envs_verify::ParsedTask],
-) -> CliResult<String> {
-    let mut files = Vec::new();
-    for task in tasks {
-        collect_task_inputs(task, &mut files)?;
-    }
-    files.sort();
-    let mut hash = Sha256::new();
-    for path in files {
-        let relative = path.strip_prefix(root).expect("collected under root");
-        let text = relative
-            .to_str()
-            .ok_or_else(|| CliError::usage("Use UTF-8 task paths"))?;
-        hash.update(text.replace(std::path::MAIN_SEPARATOR, "/").as_bytes());
-        hash.update([0]);
-        let mut file_hash = Sha256::new();
-        std::io::copy(&mut fs::File::open(path)?, &mut file_hash)?;
-        hash.update(file_hash.finalize());
-    }
-    Ok(hex::encode(hash.finalize()))
-}
-
 pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     let mut other = a.spec.clone();
     let model = other.model.take();
@@ -473,9 +298,9 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     }
     p.validate()?;
     let experiment = a.experiment.as_deref().unwrap_or("default");
-    let (runtime, mut environment_files) = match &p.environment {
-        Some(name) => environment_inputs(&Path::new("environments").join(name))?,
-        None => ("dataset", Vec::new()),
+    let (runtime, mut sources) = match &p.environment {
+        Some(name) => inputs::environment_inputs(&Path::new("environments").join(name))?,
+        None => ("dataset", inputs::Inputs::default()),
     };
     if let Some(name) = &p.dataset {
         if runtime == "harbor-sandbox" {
@@ -483,40 +308,25 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
                 "A sandbox package supplies its own tasks. Remove dataset from paper.toml.",
             ));
         }
-        environment_files.push(Path::new("datasets").join(name).join("train.jsonl"));
+        sources.file(Path::new("datasets").join(name).join("train.jsonl"));
     }
-    let mut inputs = BTreeMap::new();
-    let files = [
-        PathBuf::from("paper.toml"),
-        PathBuf::from("train.py"),
-        PathBuf::from("paper_runtime.py"),
-        PathBuf::from("requirements.txt"),
-    ];
-    let helpers = ["post_training.py", "training.py", "experiments.py"].map(PathBuf::from);
-    for f in files
-        .into_iter()
-        .chain(environment_files)
-        .chain(helpers.into_iter().filter(|p| p.exists()))
-        .chain(
-            p.benchmarks
-                .iter()
-                .map(|name| Path::new("benchmarks").join(name).join("benchmark.toml")),
-        )
-    {
-        if !f.is_file() {
-            return Err(CliError::usage(format!(
-                "Missing {}. Check paper.toml or fork again.",
-                f.display()
-            )));
+    for name in [
+        "paper.toml",
+        "train.py",
+        "paper_runtime.py",
+        "requirements.txt",
+    ] {
+        sources.file(name.into());
+    }
+    for helper in ["post_training.py", "training.py", "experiments.py"] {
+        if Path::new(helper).exists() {
+            sources.file(helper.into());
         }
-        let mut file = fs::File::open(&f)?;
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
-        inputs.insert(
-            f.to_string_lossy().replace('\\', "/"),
-            hex::encode(hash.finalize()),
-        );
     }
+    for name in &p.benchmarks {
+        sources.file(Path::new("benchmarks").join(name).join("benchmark.toml"));
+    }
+    let inputs = sources.hashes()?;
     let lock = checkout::Lock::read()?;
     let revision = lock.as_ref().map(|l| l.revision.as_str());
     let changed = lock.as_ref().map(|l| l.changed_files(&inputs));

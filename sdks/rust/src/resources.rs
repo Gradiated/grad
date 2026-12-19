@@ -2779,6 +2779,37 @@ fn is_sensitive_env_file(name: &str) -> bool {
 const MAX_ENV_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENV_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default exclusions and local Docker ignore rules for one sandbox archive.
+#[derive(Debug, Clone)]
+pub struct ArchiveExclusions(DockerIgnore);
+
+impl ArchiveExclusions {
+    /// Read the rules at the root of the directory being uploaded.
+    pub fn from_root(root: &Path) -> Self {
+        Self(DockerIgnore::from_file(&root.join(".dockerignore")))
+    }
+
+    /// Check a path relative to the upload root before following a file link.
+    /// Keep directories traversable if a negation could re-include a child.
+    pub fn excludes(&self, relative: &Path, is_dir: bool) -> bool {
+        let name = relative.file_name().unwrap_or_default().to_string_lossy();
+        if is_dir {
+            if ENV_SKIP_DIRS.contains(&name.as_ref()) {
+                return true;
+            }
+            if self.0.has_negations() {
+                return false;
+            }
+        } else if is_sensitive_env_file(&name) {
+            return true;
+        }
+        let path = relative
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        self.0.is_ignored(&path, is_dir)
+    }
+}
+
 /// Parsed `.dockerignore` rule set supporting comments, `!` negation, `*`, `?`, and `**`.
 #[derive(Debug, Clone, Default)]
 struct DockerIgnore {

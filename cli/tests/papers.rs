@@ -712,6 +712,7 @@ fn harbor_metadata_links_and_compose_mounts_are_local_inputs() {
         r#"services:
   main:
     image: alpine
+    env_file: ../settings.env
     volumes:
       - ./fixtures-link:/fixtures:ro
       - ./node_modules:/deps:ro
@@ -720,11 +721,23 @@ fn harbor_metadata_links_and_compose_mounts_are_local_inputs() {
     .unwrap();
     for name in ["fixtures", "other", "node_modules"] {
         fs::create_dir(env.join(name)).unwrap();
-        fs::write(env.join(name).join("input"), name).unwrap();
+        fs::write(env.join(name).join("input"), "identical").unwrap();
     }
+    let settings = task.join("settings.env");
+    fs::write(&settings, "MODE=one").unwrap();
     let link = env.join("fixtures-link");
     symlink("fixtures", &link).unwrap();
+    let before = digest();
+    fs::create_dir_all(env.join(".venv/bin")).unwrap();
+    symlink(
+        std::env::current_exe().unwrap(),
+        env.join(".venv/bin/python3"),
+    )
+    .unwrap();
+    assert_eq!(before, digest(), "an unmounted virtualenv is irrelevant");
+    fs::write(&settings, "MODE=two").unwrap();
     let original = digest();
+    assert_ne!(before, original);
     fs::remove_file(&link).unwrap();
     symlink("other", &link).unwrap();
     let retargeted = digest();
@@ -737,6 +750,63 @@ fn harbor_metadata_links_and_compose_mounts_are_local_inputs() {
     fs::remove_file(&link).unwrap();
     symlink(".", &link).unwrap();
     assert_error(root, &args, "fixtures-link");
+}
+
+#[test]
+fn paper_compose_inputs_use_checkout_paths_and_track_task_settings() {
+    let home = fork_dr_grpo();
+    let root = home.path().join("dr-grpo");
+    let task = root.join("environments/math-reasoning");
+    let env = task.join("environment");
+    fs::create_dir_all(&env).unwrap();
+    fs::create_dir_all(task.join("tests")).unwrap();
+    fs::write(task.join("task.toml"), "schema_version='1.4'").unwrap();
+    fs::write(task.join("instruction.md"), "Fix me").unwrap();
+    fs::write(task.join("tests/test.sh"), "exit 1").unwrap();
+    fs::write(env.join("Dockerfile"), "FROM scratch").unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    build: .
+    env_file:
+      - path: ../settings.env
+      - path: ../optional.env
+        required: false
+"#,
+    )
+    .unwrap();
+    fs::write(task.join("settings.env"), "MODE=one").unwrap();
+    let inputs = || run(&root, &["train", "--plan"])["input_sha256"].take();
+    let first = inputs();
+    assert!(first["environments/math-reasoning/environment/Dockerfile"].is_string());
+    let key = "environments/math-reasoning/settings.env";
+    assert!(first[key].is_string());
+    fs::write(task.join("settings.env"), "MODE=two").unwrap();
+    assert_ne!(first[key], inputs()[key]);
+}
+
+#[cfg(unix)]
+#[test]
+fn harbor_archive_exclusions_apply_before_link_validation() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let tests = root.join("tasks/one/tests");
+    let ignore = tests.join(".dockerignore");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    fs::write(&ignore, ".venv\n**/*.tmp\n").unwrap();
+    let expected = digest();
+    symlink("../../../missing", tests.join(".venv")).unwrap();
+    symlink("../../../missing", tests.join("cache.tmp")).unwrap();
+    symlink("../../../missing", tests.join("unused.pem")).unwrap();
+    assert_eq!(expected, digest());
+    fs::write(&ignore, ".venv\n**/*.tmp\n!cache.tmp\n").unwrap();
+    assert_error(root, &args, "cache.tmp");
+    fs::write(&ignore, ".venv/\n**/*.tmp\n").unwrap();
+    assert_error(root, &args, ".venv");
 }
 
 #[test]
