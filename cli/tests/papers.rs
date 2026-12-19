@@ -113,3 +113,98 @@ fn independent_pulls_do_not_require_a_paper() {
         );
     }
 }
+
+#[test]
+#[cfg(unix)]
+fn paper_driver_unwinds_when_cli_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    run(
+        dir.path(),
+        &[
+            "papers",
+            "fork",
+            "dr-grpo",
+            "--source",
+            source.to_str().unwrap(),
+        ],
+    );
+    let root = dir.path().join("dr-grpo");
+    fs::write(
+        root.join("check.py"),
+        r#"
+import json, sys, time
+from pathlib import Path
+assert json.load(sys.stdin)["paper"]["name"] == "dr-grpo"
+try:
+    Path("started").touch()
+    time.sleep(20)
+finally:
+    Path("closed").touch()
+"#,
+    )
+    .unwrap();
+    let mut cli = Command::new(assert_cmd::cargo::cargo_bin!("grad"))
+        .current_dir(&root)
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("GRAD_TELEMETRY_DISABLED", "1")
+        .env("GRAD_PYTHON", "python3")
+        .env_remove("GRADIATED_API_KEY")
+        .stderr(std::process::Stdio::null())
+        .args(["papers", "check"])
+        .spawn()
+        .unwrap();
+    let appeared = |file: &str| {
+        (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            root.join(file).exists()
+        })
+    };
+    let started = appeared("started");
+    cli.kill().unwrap();
+    cli.wait().unwrap();
+    assert!(started, "Python never read the plan");
+    assert!(
+        appeared("closed"),
+        "driver did not unwind after losing its parent"
+    );
+}
+
+#[test]
+fn benchmark_resolves_artifacts_before_opening_samplers() {
+    let output = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(
+            r#"
+import runpy, sys
+from types import SimpleNamespace
+sys.modules["grad"] = SimpleNamespace(validators=None)
+resolve = runpy.run_path(sys.argv[1])["resolve_model"]
+artifact = SimpleNamespace(base_model="org/model")
+client = SimpleNamespace(artifacts=SimpleNamespace(get=lambda ref: artifact))
+assert resolve(client, "org/model") == "org/model"
+assert resolve(client, "adapter@latest") is artifact
+assert resolve(client, "art_example") is artifact
+for base in (None, "", " "):
+    artifact.base_model = base
+    try:
+        resolve(client, "adapter@1")
+    except ValueError as exc:
+        assert "adapter@1" in str(exc) and "base model" in str(exc)
+    else:
+        raise AssertionError("accepted an artifact with no base model")
+"#,
+        )
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/commands/benchmark.py"
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

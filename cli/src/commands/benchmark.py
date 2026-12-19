@@ -42,6 +42,18 @@ def environment(dataset):
     )
 
 
+def resolve_model(client, ref):
+    if "@" not in ref and not ref.startswith("art_"):
+        return ref
+    artifact = client.artifacts.get(ref)
+    if not (artifact.base_model or "").strip():
+        raise ValueError(
+            f"Cannot evaluate {ref}: the artifact has no base model. "
+            "Choose a catalog model or an artifact with a recorded base model."
+        )
+    return artifact
+
+
 def evaluate(config):
     request = config["request"]
     refs = request.pop("models")
@@ -51,7 +63,7 @@ def evaluate(config):
         )
         env = environment(client.datasets.get(request["dataset"]))
         # Reuse a single sampler for adapters on the same base, including on one GPU.
-        models = [client.artifacts.get(ref) if "@" in ref else ref for ref in refs]
+        models = [resolve_model(client, ref) for ref in refs]
         bases = {m if isinstance(m, str) else m.base_model for m in models}
         samplers = {}
         for base in sorted(bases):

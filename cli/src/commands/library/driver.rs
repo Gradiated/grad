@@ -63,15 +63,22 @@ pub(crate) async fn run_python(
             grad_sdk::config::refuse_login_tokens(key)?;
             plan["base_url"] = client.base_url().into();
             plan["api_key"] = key.unwrap_or_default().into();
-            cmd.env_remove("GRADIATED_PROFILE")
-                .args(["-I", "-c", include_str!("../benchmark.py")]);
+            cmd.env_remove("GRADIATED_PROFILE").args([
+                "-I",
+                "-c",
+                concat!(
+                    include_str!("supervise.py"),
+                    "\n",
+                    include_str!("../benchmark.py")
+                ),
+            ]);
             "benchmark.py"
         }
         Driver::Paper { script, .. } => {
             if let Some(profile) = &ctx.global.profile {
                 cmd.env("GRADIATED_PROFILE", profile);
             }
-            cmd.arg(script);
+            cmd.args(["-c", include_str!("supervise.py"), script]);
             script
         }
     };
@@ -91,12 +98,11 @@ pub(crate) async fn run_python(
                 "Cannot start Python driver: {e}. Install uv or set GRAD_PYTHON to a Python with grad-sdk."
             ))
         })?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(plan.to_string().as_bytes())
-        .await?;
+    // One JSON line, then keep the pipe open until the driver exits. If the
+    // CLI disappears unexpectedly Python sees EOF and can close paid sessions.
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(plan.to_string().as_bytes()).await?;
+    input.write_all(b"\n").await?;
     #[cfg(not(unix))]
     let output = {
         // Keep the command subscribed until Python finishes handling Ctrl+C.

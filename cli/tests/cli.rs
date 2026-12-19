@@ -6325,7 +6325,7 @@ set -eu
 test ! -f benchmark.toml
 test -z "${GRADIATED_PROFILE:-}"
 case "$*" in *--no-config*--isolated*--no-env-file*"python -I -c"*) ;; *) exit 1;; esac
-data=$(cat)
+IFS= read -r data
 case "$data" in *'"api_key":"grad_override_test"'*) ;; *) exit 2;; esac
 case "$data" in *'"base_url":"'"$EXPECTED_URL"'"'*) ;; *) exit 3;; esac
 touch "$PASSED"
