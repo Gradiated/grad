@@ -408,6 +408,7 @@ class WorkerProtocolTests(unittest.TestCase):
         last = srv.bodies("progress")[-1]["metric"]["step"]
         saved = [(c["step"], c["metadata"]["reason"]) for c in srv.bodies("checkpoints")]
         self.assertEqual(saved[-2:], [(last - 1, "periodic"), (last, "emergency")])
+        self.assertEqual({reason for _, reason in saved[:-1]}, {"periodic"}, saved)
         self.assertEqual(out["result"]["status"], "abandoned")
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:

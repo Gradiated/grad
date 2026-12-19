@@ -123,11 +123,12 @@ class StubRunner:
             if step in self.checkpoint_steps:
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
-                periodic = (step, 0.5, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST})
+                metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
                 if self.late_writer:
-                    pending = periodic
+                    # The real loop's shape. Without it, reason is left out: the worker's fallback.
+                    pending = (step, 0.5, ckpt, {**metadata, "reason": "periodic"})
                 else:
-                    callbacks.on_checkpoint(*periodic)
+                    callbacks.on_checkpoint(step, 0.5, ckpt, metadata)
         if pending is not None:
             callbacks.on_checkpoint(*pending)
         self.exports += 1
