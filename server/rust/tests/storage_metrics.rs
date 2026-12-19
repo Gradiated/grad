@@ -36,26 +36,44 @@ async fn storage_calls_count_by_op() {
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
     let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
-    migrate(&url).await.unwrap();
+    // Every step that can fail runs in a task, so the schema is always dropped.
+    let result = match tokio::spawn(start(url)).await {
+        Ok((addr, server, _storage)) => {
+            let result = tokio::spawn(exercise(addr, bucket.s3.clone())).await;
+            // Stop the server before its schema goes, whether or not the test passed.
+            server.abort();
+            let _ = server.await;
+            result
+        }
+        Err(e) => Err(e),
+    };
+    db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    result.unwrap();
+}
 
-    // Without S3_BUCKET the server stores objects in a directory. Its scrape
-    // shows this process's calls, and starts the ops a directory has at 0.
-    let tmp = tempfile::tempdir().unwrap();
+/// Without S3_BUCKET the server stores objects in a directory. Its scrape
+/// shows this process's calls, and starts the ops a directory has at 0.
+async fn start(
+    url: String,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<()>,
+    tempfile::TempDir,
+) {
+    migrate(&url).await.unwrap();
+    let storage = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let key = Uuid::new_v4().to_string();
     let config = Config::new(url, &hex::encode(Sha256::digest(&key)))
         .unwrap()
-        .with_storage_dir(tmp.path().to_owned());
-    let server = tokio::spawn(serve_on(listener, config));
-    let result = tokio::spawn(exercise(addr, bucket.s3.clone())).await;
-    // Stop the server before its schema goes, whether or not the test passed.
-    server.abort();
-    let _ = server.await;
-    db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .unwrap();
-    result.unwrap();
+        .with_storage_dir(storage.path().to_owned());
+    let server = tokio::spawn(async move {
+        let _ = serve_on(listener, config).await;
+    });
+    (addr, server, storage)
 }
 
 async fn exercise(addr: std::net::SocketAddr, s3: grad_test_stack::Bucket) {
