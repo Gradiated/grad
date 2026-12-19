@@ -162,7 +162,10 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
                 } else {
                     rule = Some(format!("{} {}", &found[2], value.trim()));
                 }
-            } else if column.is_some_and(|c| indent > c || line.trim().is_empty()) {
+            } else if column.is_some_and(|c| {
+                // A Helm directive inside the expression doesn't end it.
+                indent > c || line.trim().is_empty() || line.trim_start().starts_with("{{")
+            }) {
                 if !line.trim_start().starts_with('#') {
                     expr.push(line);
                 }
@@ -217,6 +220,9 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         }
     }
     for variable in dashboard["templating"]["list"].as_array().unwrap() {
+        if skipped(&variable["datasource"]) {
+            continue;
+        }
         let query = &variable["query"];
         let query = query["query"].as_str().or(query.as_str()).unwrap_or("");
         read(file, &format!("variable {}", variable["name"]), query);
