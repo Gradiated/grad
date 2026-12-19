@@ -190,6 +190,81 @@ pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
     }
 }
 
+// A plain Harbor task runs in a sandbox. OpenFrontier packages may also
+// declare a Python adapter for in-process, per-example training.
+fn environment_inputs(root: &Path) -> CliResult<(&'static str, Vec<PathBuf>)> {
+    let adapter = [root.join("environment.py"), root.join("tasks.jsonl")];
+    let manifest = root.join("task.toml");
+    if !manifest.exists() && !root.join("instruction.md").exists() && adapter[0].is_file() {
+        return Ok(("python", adapter.into()));
+    }
+
+    let (tasks, _) = super::envs_verify::validate_directory_native(root)?;
+    let mut files = Vec::new();
+    let mut runtime = "harbor-sandbox";
+    for task in tasks {
+        if !task.has_tests || !task.path.join("task.toml").is_file() {
+            return Err(CliError::usage(
+                "A Harbor paper task needs task.toml, instruction.md and tests/test.sh",
+            ));
+        }
+        let config: toml::Value = toml::from_str(&fs::read_to_string(task.path.join("task.toml"))?)
+            .map_err(|e| CliError::usage(format!("task.toml: {e}")))?;
+        if task.path == root {
+            if let Some(value) = config
+                .get("metadata")
+                .and_then(|v| v.get("openfrontier"))
+                .and_then(|v| v.get("runtime"))
+            {
+                match value.as_str() {
+                    Some("python") => {
+                        runtime = "harbor-python";
+                        files.extend_from_slice(&adapter);
+                    }
+                    Some("sandbox") => {}
+                    _ => {
+                        return Err(CliError::usage(
+                            "OpenFrontier runtime must be python or sandbox",
+                        ))
+                    }
+                }
+            }
+        }
+        files.push(task.path.join("task.toml"));
+        files.push(task.path.join("instruction.md"));
+        for name in ["environment", "tests", "solution"] {
+            let path = task.path.join(name);
+            if path.exists() {
+                collect_bundle_files(&path, &mut files)?;
+            }
+        }
+    }
+    Ok((runtime, files))
+}
+
+fn collect_bundle_files(path: &Path, files: &mut Vec<PathBuf>) -> CliResult<()> {
+    let kind = path.symlink_metadata()?.file_type();
+    if kind.is_file() {
+        files.push(path.to_owned());
+    } else if kind.is_dir() {
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if !matches!(
+                entry.file_name().to_str(),
+                Some(".git" | "__pycache__" | ".venv")
+            ) {
+                collect_bundle_files(&entry.path(), files)?;
+            }
+        }
+    } else {
+        return Err(CliError::usage(format!(
+            "Expected a regular file or directory at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     let mut other = a.spec.clone();
     let model = other.model.take();
@@ -226,18 +301,18 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     p.validate()?;
     let experiment = a.experiment.as_deref().unwrap_or("default");
     let env = Path::new("environments").join(&p.environment);
+    let (runtime, environment_files) = environment_inputs(&env)?;
     let mut inputs = BTreeMap::new();
     let files = [
         PathBuf::from("paper.toml"),
         PathBuf::from("train.py"),
         PathBuf::from("paper_runtime.py"),
         PathBuf::from("requirements.txt"),
-        env.join("environment.py"),
-        env.join("tasks.jsonl"),
     ];
     let helpers = ["post_training.py", "training.py", "experiments.py"].map(PathBuf::from);
     for f in files
         .into_iter()
+        .chain(environment_files)
         .chain(helpers.into_iter().filter(|p| p.exists()))
         .chain(
             p.benchmarks
@@ -277,7 +352,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     });
     let plan = json!({
         "paper": p, "experiment":experiment,"target": target, "protocols": protocols,
-        "driver": "train.py", "estimated_cost_usd": null, "local_teacher": local_teacher,
+        "driver": "train.py", "environment_runtime": runtime, "estimated_cost_usd": null, "local_teacher": local_teacher,
         "revision":revision, "input_sha256":inputs, "changed_files":changed,
     });
     if a.plan {
@@ -319,7 +394,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             ctx.out.line(format!("Source: {:.8} · {details}", rev));
         }
         ctx.out.line(format!(
-            "Environment: {} · group size {} · seed {}",
+            "Environment: {} · {runtime} · group size {} · seed {}",
             p.environment, p.group_size, p.seed
         ));
         if !p.benchmarks.is_empty() {

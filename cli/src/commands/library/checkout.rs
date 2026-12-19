@@ -68,7 +68,7 @@ struct Library {
     _temp: tempfile::TempDir,
     root: PathBuf,
     revision: String,
-    files: BTreeMap<String, String>,
+    files: BTreeMap<String, (String, bool)>,
 }
 
 impl Library {
@@ -114,7 +114,10 @@ impl Library {
                     .strip_prefix("100644 blob ")
                     .or_else(|| meta.strip_prefix("100755 blob "))
                 {
-                    files.insert(path.to_owned(), id.to_owned());
+                    files.insert(
+                        path.to_owned(),
+                        (id.to_owned(), meta.starts_with("100755 ")),
+                    );
                 }
             }
         }
@@ -127,7 +130,7 @@ impl Library {
     }
 
     fn read(&self, path: &str) -> CliResult<Vec<u8>> {
-        let id = self
+        let (id, _) = self
             .files
             .get(path)
             .ok_or_else(|| CliError::usage(format!("Missing {path} in OpenFrontier")))?;
@@ -152,7 +155,7 @@ impl Library {
 
     fn copy(&self, prefix: &str, to: &Path) -> CliResult<()> {
         let mut found = false;
-        for path in self.files.keys().filter(|s| s.starts_with(prefix)) {
+        for (path, (_, executable)) in self.files.iter().filter(|(s, _)| s.starts_with(prefix)) {
             let rel = &path[prefix.len()..];
             if rel.contains('\\')
                 || rel.split('/').any(|p| {
@@ -167,7 +170,17 @@ impl Library {
             }
             let dest = to.join(rel);
             fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, self.read(path)?)?;
+            fs::write(&dest, self.read(path)?)?;
+            // Harbor verifiers and reference solutions can be executable scripts.
+            if *executable {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut permissions = fs::metadata(&dest)?.permissions();
+                    permissions.set_mode(permissions.mode() | 0o100);
+                    fs::set_permissions(&dest, permissions)?;
+                }
+            }
             found = true;
         }
         if !found {
@@ -292,6 +305,15 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             lib.copy(&format!("{source}/"), temp.path())?;
             let next = if matches!(kind, Resource::Benchmark) {
                 format!("grad datasets import benchmark {name}")
+            } else if temp.path().join("task.toml").is_file() {
+                let packer = "papers/_shared/pack_harbor.py";
+                if temp.path().join("tasks.jsonl").is_file()
+                    && lib.files.contains_key(packer)
+                    && !temp.path().join("pack_harbor.py").exists()
+                {
+                    fs::write(temp.path().join("pack_harbor.py"), lib.read(packer)?)?;
+                }
+                "grad envs verify .".to_string()
             } else {
                 "See README.md".to_string()
             };

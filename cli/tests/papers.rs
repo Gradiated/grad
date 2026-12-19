@@ -220,6 +220,50 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
 }
 
 #[test]
+fn harbor_plan_tracks_verifier_and_switches_to_native_sandbox() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = source_repo();
+    run(
+        home.path(),
+        &[
+            "papers",
+            "fork",
+            "dr-grpo",
+            "--source",
+            repo.path().to_str().unwrap(),
+        ],
+    );
+    let root = home.path().join("dr-grpo");
+    let env = root.join("environments/math-reasoning");
+    let plan = || run(&root, &["train", "--plan"]);
+    let manifest = env.join("task.toml");
+    for name in ["tests", "environment"] {
+        fs::create_dir_all(env.join(name)).unwrap();
+    }
+    fs::write(&manifest, "[metadata.openfrontier]\nruntime='python'").unwrap();
+    fs::write(env.join("instruction.md"), "Write a file.").unwrap();
+    fs::write(env.join("environment/Dockerfile"), "FROM python:3.12-slim").unwrap();
+    fs::write(env.join("tests/test.sh"), "exit 1").unwrap();
+    let fast = plan();
+    assert_eq!(fast["environment_runtime"], "harbor-python");
+    assert!(fast["input_sha256"]["environments/math-reasoning/tasks.jsonl"].is_string());
+    fs::write(&manifest, "version='1.0'").unwrap();
+    fs::remove_file(env.join("environment.py")).unwrap();
+    fs::remove_file(env.join("tasks.jsonl")).unwrap();
+    let sandbox = plan();
+    assert_eq!(sandbox["environment_runtime"], "harbor-sandbox");
+    let script = "environments/math-reasoning/tests/test.sh";
+    assert!(sandbox["input_sha256"][script].is_string());
+    fs::write(root.join(script), "exit 0").unwrap();
+    assert_ne!(
+        plan()["input_sha256"][script],
+        sandbox["input_sha256"][script]
+    );
+    fs::remove_file(root.join(script)).unwrap();
+    assert!(!invoke(&root, &["train", "--plan"]).status.success());
+}
+
+#[test]
 fn independent_pulls_do_not_require_a_paper() {
     let home = tempfile::tempdir().unwrap();
     let repo = source_repo();
