@@ -138,7 +138,7 @@ async fn write(
     let Some(seq) = mark(tx, id, attempt, key, step, payload).await? else {
         return Ok(None);
     };
-    let left = current(tx, id, attempt, seq)
+    let left = current(tx, id, attempt, seq, false)
         .await?
         .filter(|(phase, _)| payload["phase"].as_str() != Some(phase));
     Ok(Some(Timed {
@@ -151,7 +151,24 @@ async fn write(
 pub(crate) async fn end(tx: &Transaction<'_>, id: &str, attempt: i32) -> Result<Timed, StoreError> {
     Ok(Timed {
         claims: Vec::new(),
-        phases: current(tx, id, attempt, i64::MAX)
+        phases: current(tx, id, attempt, i64::MAX, false)
+            .await?
+            .into_iter()
+            .collect(),
+    })
+}
+
+/// Time the phase a run's `attempt` ends in, if its lease is live when it
+/// ends. A worker whose lease ran out stopped at an unknown time, as for an
+/// interrupted attempt: its last phase isn't timed.
+pub(crate) async fn end_live(
+    tx: &Transaction<'_>,
+    id: &str,
+    attempt: i32,
+) -> Result<Timed, StoreError> {
+    Ok(Timed {
+        claims: Vec::new(),
+        phases: current(tx, id, attempt, i64::MAX, true)
             .await?
             .into_iter()
             .collect(),
@@ -160,29 +177,33 @@ pub(crate) async fn end(tx: &Transaction<'_>, id: &str, attempt: i32) -> Result<
 
 /// The phase `attempt` of run `id` was in before event `before`, with its
 /// seconds from the first of the run's latest events for that phase until
-/// `before` (now, when it doesn't exist). The server writes a `queued` phase
-/// with the attempt before the one it waits for, and again on each resume: a
-/// wait is timed from the latest one.
+/// `before` (now, when it doesn't exist). With `leased`, only if the job's
+/// lease is live at that end. The server writes a `queued` phase with the
+/// attempt before the one it waits for, and again on each resume: a wait is
+/// timed from the latest one.
 async fn current(
     tx: &Transaction<'_>,
     id: &str,
     attempt: i32,
     before: i64,
+    leased: bool,
 ) -> Result<Option<(String, f64)>, StoreError> {
     let Some(row) = tx
         .query_opt(
-            "WITH latest AS (
+            "WITH ended AS MATERIALIZED (
+                SELECT coalesce((SELECT created_at FROM grad_job_events WHERE seq=$2),clock_timestamp()) AS at
+            ), latest AS (
                 SELECT seq,attempt,payload->>'phase' AS phase,created_at FROM grad_job_events
                 WHERE job_id=$1 AND type='phase' AND seq<$2 ORDER BY seq DESC LIMIT 1
             )
-            SELECT l.phase,l.attempt,greatest(0,extract(epoch FROM coalesce(
-                (SELECT created_at FROM grad_job_events WHERE seq=$2),clock_timestamp())
+            SELECT l.phase,l.attempt,greatest(0,extract(epoch FROM ended.at
                 -CASE WHEN l.phase='queued' THEN l.created_at ELSE min(e.created_at) END))::float8
-            FROM latest l JOIN grad_job_events e ON e.job_id=$1 AND e.type='phase' AND e.seq<=l.seq
+            FROM ended, latest l JOIN grad_job_events e ON e.job_id=$1 AND e.type='phase' AND e.seq<=l.seq
               AND e.seq>coalesce((SELECT max(d.seq) FROM grad_job_events d WHERE d.job_id=$1 AND d.type='phase'
                 AND d.seq<l.seq AND (d.attempt,d.payload->>'phase') IS DISTINCT FROM (l.attempt,l.phase)),0)
-            GROUP BY l.phase,l.attempt,l.created_at",
-            &[&id, &before],
+            WHERE NOT $3 OR EXISTS (SELECT FROM grad_jobs j WHERE j.id=$1 AND j.lease_expires_at>ended.at)
+            GROUP BY l.phase,l.attempt,l.created_at,ended.at",
+            &[&id, &before, &leased],
         )
         .await?
     else {

@@ -367,7 +367,9 @@ async fn exercise(url: String) {
     let state = store.run("a", &run).await.unwrap().unwrap();
     assert_eq!(state["phase"], "training");
 
-    // A cancel after the worker's lease ran out doesn't time its last phase.
+    // A cancel doesn't time the last phase of a worker whose lease ran out,
+    // even when the lease was live as the cancel began and ran out while it
+    // waited for the job's row.
     let run = queued_run(&store, &pg, &ds, &plan).await;
     let claim = store.claim_run("expired").await.unwrap().unwrap();
     assert_eq!(claim.id, run);
@@ -375,13 +377,51 @@ async fn exercise(url: String) {
         .metric(&claim, &json!({"step":1,"tokens":10}))
         .await
         .unwrap();
+    let (holder, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
     pg.execute(
-        "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+        "UPDATE grad_jobs SET lease_expires_at=clock_timestamp()+interval '1 second' WHERE id=$1",
         &[&run],
     )
     .await
     .unwrap();
-    store.cancel_run("a", &run).await.unwrap();
+    holder
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM grad_jobs WHERE id='{run}' FOR UPDATE;"
+        ))
+        .await
+        .unwrap();
+    let name = format!("cancel_{}", Uuid::new_v4().simple());
+    let canceller = Store::connect(&format!("{url}&application_name={name}"))
+        .await
+        .unwrap();
+    let cancelled = {
+        let run = run.clone();
+        tokio::spawn(async move { canceller.cancel_run("a", &run).await.unwrap() })
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = pg
+                .query_one(
+                    "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name=$1
+                       AND wait_event_type='Lock'),
+                     (SELECT lease_expires_at<clock_timestamp() FROM grad_jobs WHERE id=$2)",
+                    &[&name, &run],
+                )
+                .await
+                .unwrap();
+            if row.get::<_, bool>(0) && row.get::<_, bool>(1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cancel waits for the row until the lease runs out");
+    holder.batch_execute("COMMIT").await.unwrap();
+    cancelled.await.unwrap();
 
     // A claim that fails the run's base artifact still ended its wait.
     let run = queued_run(&store, &pg, &ds, &plan).await;

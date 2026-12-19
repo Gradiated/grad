@@ -290,17 +290,12 @@ impl Store {
         let changed = tx.query(
             &format!("UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
              WHERE workspace_id=$1 AND id=$2 AND kind='train' AND status IN ('queued','running')
-             AND coalesce(payload->>'executor','local')='local'{},attempt,
-             coalesce(lease_expires_at>now(),false) AS leased", outcomes::returning()),
+             AND coalesce(payload->>'executor','local')='local'{},attempt", outcomes::returning()),
             &[&workspace,&id]).await?;
         let mut timed = Timed::default();
         if let Some(row) = changed.first() {
             crate::checkpoints::pin(&tx, id).await?;
-            // A worker whose lease ran out stopped at an unknown time, as
-            // for an interrupted attempt: its last phase isn't timed.
-            if row.try_get("leased")? {
-                timed = timing::end(&tx, id, row.try_get("attempt")?).await?;
-            }
+            timed = timing::end_live(&tx, id, row.try_get("attempt")?).await?;
         }
         outcomes::commit(tx, Finished::read(&changed, Failure::JobError)?).await?;
         timed.record();

@@ -4328,15 +4328,37 @@ async fn phase_events_are_stamped_when_written_not_when_their_transaction_starts
     )
     .await
     .unwrap();
-    let store = s.clone();
+    // The claim runs on a connection of its own, named, to see it wait.
+    let name = new_id("claim");
+    let mut url = Url::parse(&std::env::var("GRAD_TEST_DATABASE_URL").unwrap()).unwrap();
+    url.query_pairs_mut()
+        .append_pair("options", &format!("-csearch_path={}", db.schema))
+        .append_pair("application_name", &name);
+    let store = Store::connect(url.as_str()).await.unwrap();
     let claim = tokio::spawn(async move {
         let req = json!({"worker_id":"w","worker_key":"k","lease_seconds":120});
         let claim = store.worker_claim(&req).unwrap();
         store.claim_training(&claim).await.unwrap().unwrap()["id"].clone()
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let watcher = s.client().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !watcher
+            .query_one(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity WHERE application_name=$1
+                   AND wait_event_type='Lock' AND wait_event='advisory')",
+                &[&name],
+            )
+            .await
+            .unwrap()
+            .get::<_, bool>(0)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the claim waits for the claim lock");
+    drop(watcher);
     s.resume_training("a", &resumed, None).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let released: Value = lock
         .query_one("SELECT to_jsonb(clock_timestamp())", &[])
         .await
