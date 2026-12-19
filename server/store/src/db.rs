@@ -34,7 +34,7 @@ tokio::task_local! {
 /// Bounds `work` for a database that stops answering, such as a stalled
 /// connection that never reaches its statement_timeout. The statement or
 /// checkout in flight when it fires is a failed query.
-pub async fn watchdog<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn watchdog<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
     let cut = Arc::new(AtomicBool::new(false));
     let mut work = std::pin::pin!(CUT_OFF.scope(cut.clone(), work));
     let done = tokio::time::timeout(limit, work.as_mut()).await.ok();

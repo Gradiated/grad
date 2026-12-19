@@ -1,6 +1,6 @@
 # grad-server metrics
 
-The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. While PostgreSQL is down or takes longer than 5 seconds, `/metrics` leaves them out and still serves what the process counted, `grad_db_query_errors_total` among them. Use `max` to aggregate shared gauges across replicas. Job outcomes are counted by the replica that finished the job, and Postgres queries by the replica that sent them: use `sum` for both. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
+The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. While PostgreSQL is down or takes longer than 8 seconds, `/metrics` leaves them out and still serves what the process counted, `grad_db_query_errors_total` among them. Use `max` to aggregate shared gauges across replicas. Job outcomes are counted by the replica that finished the job, and Postgres queries by the replica that sent them: use `sum` for both. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |

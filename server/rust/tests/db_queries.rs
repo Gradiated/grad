@@ -45,6 +45,23 @@ fn value(text: &str, series: &str) -> f64 {
         .unwrap_or_else(|| panic!("{series} missing from {text}"))
 }
 
+/// Scrapes until `done` holds and returns that body. Every scrape answers 200.
+async fn scrape_until(http: &reqwest::Client, url: &str, done: impl Fn(&str) -> bool) -> String {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let res = http.get(url).send().await.unwrap();
+            assert_eq!(res.status(), 200);
+            let text = res.text().await.unwrap();
+            if done(&text) {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
 /// Forwards connections to PostgreSQL. Setting the flag stalls them: every
 /// socket stays open and nothing is answered. Dropping the handle closes them,
 /// also when the test fails, so its schema can be dropped.
@@ -93,8 +110,9 @@ async fn exercise(url: String) {
         .unwrap()
         .with_storage_dir(tmp.path().to_owned());
     let server = AbortOnDropHandle::new(tokio::spawn(serve_on(listener, config)));
+    // Longer than a scrape's snapshot budget.
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
     let metrics = format!("http://{addr}/metrics");
@@ -155,35 +173,32 @@ async fn exercise(url: String) {
     assert!(down.db().await.is_err());
     assert_eq!(errors().await, 3.);
 
-    // Stall the server's own connections: open, but never answered. Once its
-    // cached queue snapshot expires, /metrics still answers within the
-    // snapshot budget, with the snapshot it gave up on counted.
-    stall.store(true, Ordering::Relaxed);
-    let until_degraded = || async {
-        tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                let res = http.get(&metrics).send().await.unwrap();
-                assert_eq!(res.status(), 200);
-                let text = res.text().await.unwrap();
-                if !text.contains("grad_jobs_open") {
-                    break value(&text, "grad_db_query_errors_total");
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        })
+    // A slow snapshot isn't a failure. Hold a lock it needs past the scrape's
+    // budget: that scrape goes without the queue gauges, the snapshot still
+    // finishes, and a later scrape serves it.
+    let mut locker = store.db().await.unwrap();
+    let lock = locker.transaction().await.unwrap();
+    lock.batch_execute("LOCK TABLE grad_jobs IN ACCESS EXCLUSIVE MODE")
         .await
-        .unwrap()
-    };
-    let stalled = until_degraded().await;
-    assert!(stalled > 3., "{stalled}");
-    // Close them: queries fail at once, and so do new connections.
+        .unwrap();
+    // Let the cached snapshot expire.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let slow = scrape().await;
+    assert!(!slow.contains("grad_jobs_open"), "{slow}");
+    lock.commit().await.unwrap();
+    let served = scrape_until(&http, &metrics, |text| text.contains("grad_jobs_open")).await;
+    assert_eq!(value(&served, "grad_db_query_errors_total"), 3.);
+
+    // Stall the server's own connections: open, but never answered. Once its
+    // cached snapshot expires, /metrics still answers within the budget.
+    stall.store(true, Ordering::Relaxed);
+    let stalled = scrape_until(&http, &metrics, |text| !text.contains("grad_jobs_open")).await;
+    let stalled = value(&stalled, "grad_db_query_errors_total");
+    // Close them: the stalled queries fail, and so do new connections.
     drop(link);
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while value(&scrape().await, "grad_db_query_errors_total") <= stalled {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
+    scrape_until(&http, &metrics, |text| {
+        value(text, "grad_db_query_errors_total") > stalled
     })
-    .await
-    .unwrap();
+    .await;
     drop(server);
 }
