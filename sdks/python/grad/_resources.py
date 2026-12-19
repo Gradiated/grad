@@ -118,6 +118,12 @@ class _Resource:
     def _expired(self, deadline: float | None) -> bool:
         return deadline is not None and self._clock.monotonic() >= deadline
 
+    def _remaining(self, deadline: float | None) -> float | None:
+        """Seconds left before ``deadline``, to use as one request's timeout (``None``: no deadline)."""
+        if deadline is None:
+            return None
+        return max(0.0, deadline - self._clock.monotonic())
+
     def _sleep(self, seconds: float, deadline: float | None) -> None:
         if deadline is not None:
             seconds = max(0.0, min(seconds, deadline - self._clock.monotonic()))
@@ -983,8 +989,16 @@ class Imports(_Resource):
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
         while True:
+            # The status request itself must fit in what is left of the budget, and must not retry:
+            # this loop is the retry, and a retry would spend the caller's deadline (issue #247).
             try:
-                job = self.get(import_id)
+                status_body = self._client._transport.request(
+                    "GET",
+                    f"/v1/imports/{quote_path_param(import_id, 'id')}",
+                    timeout=self._remaining(deadline),
+                    retries=0,
+                )
+                job = ImportJob.from_api(status_body, self._client)
             except TRANSIENT:
                 job = None
             if job is not None and job.status in TERMINAL_IMPORT_STATUSES:
