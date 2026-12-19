@@ -350,6 +350,9 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
         }
     }
     let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
+    // Written with no samples too, so tests/metrics.rs sees every family the
+    // alerts and dashboard read. The source families below are too.
+    let _ = writeln!(out, "# TYPE grad_worker_phase gauge");
     let _ = writeln!(out, "# TYPE grad_queue_limit_rejections_total counter");
     for (name, k) in &sample.data.kinds {
         if matches!(name.as_str(), "train" | "trainer" | "eval" | "import") {
@@ -415,6 +418,14 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
             label(ws)
         );
     }
+    for name in [
+        "grad_sources",
+        "grad_sources_paused",
+        "grad_source_consecutive_failures",
+        "grad_source_sync_lag_seconds",
+    ] {
+        let _ = writeln!(out, "# TYPE {name} gauge");
+    }
     for source in &sample.data.sources {
         let tag = label(&source.provider);
         let _ = writeln!(out, "grad_sources{{provider=\"{tag}\"}} {}", source.count);
@@ -444,7 +455,15 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
 }
 
 fn gauge(body: &mut String, name: &str, value: impl std::fmt::Display) {
-    let _ = writeln!(body, "# TYPE {name} gauge\n{name} {value}");
+    maybe_gauge(body, name, Some(value));
+}
+
+/// A gauge's `# TYPE` line on every scrape, and its sample when it has one.
+fn maybe_gauge(body: &mut String, name: &str, value: Option<impl std::fmt::Display>) {
+    let _ = writeln!(body, "# TYPE {name} gauge");
+    if let Some(value) = value {
+        let _ = writeln!(body, "{name} {value}");
+    }
 }
 
 /// A family's `# HELP` and `# TYPE`, written even before its first sample.
@@ -583,15 +602,22 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
             "grad_usage_backlog_sample_complete",
             u8::from(backlog.is_some_and(UsageBacklog::complete)),
         );
-        if let Some(usage) = backlog {
-            gauge(
-                &mut body,
-                "grad_usage_export_lag_seconds",
-                usage.oldest_seconds,
-            );
-            gauge(&mut body, "grad_usage_export_pending_rows", usage.pending);
-            gauge(&mut body, "grad_usage_parked_rows", usage.parked);
-        }
+        // A failed sample omits these samples, not their families.
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_lag_seconds",
+            backlog.map(|u| u.oldest_seconds),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_pending_rows",
+            backlog.map(|u| u.pending),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_parked_rows",
+            backlog.map(|u| u.parked),
+        );
     }
     if let Some(up) = valkey {
         gauge(
@@ -770,7 +796,21 @@ mod tests {
                 ..Snapshot::default()
             },
         };
-        let text = format_metrics(&sample, &Requests::default());
+        let requests = Requests::default();
+        let tags = ("GET".into(), "/health/ready".into(), "2xx".into());
+        requests.totals.lock().unwrap().insert(tags, (1, 0.01));
+        let text = format_metrics(&sample, &requests);
+        // A `# TYPE` line that drifted from its samples' name would hide a
+        // dropped metric from tests/metrics.rs.
+        for family in text.lines().filter_map(|l| l.strip_prefix("# TYPE ")) {
+            let name = family.split_once(' ').unwrap().0;
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with(&format!("{name}{{"))
+                        || l.starts_with(&format!("{name} "))),
+                "{name} has no samples in {text}"
+            );
+        }
         assert!(text.contains(r#"workspace="a\"b\nc""#));
         assert!(text.contains(r#"grad_worker_phase{kind="train",phase="training"} 1"#));
         assert!(text.contains(r#"grad_worker_tokens_per_second{kind="train"} 18"#));
