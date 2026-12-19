@@ -1,7 +1,10 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
 //! Job outcomes and queries are counted in this process, per replica.
-use crate::{db::Transaction, Store, StoreError};
+use crate::{
+    db::{Client, Transaction},
+    Store, StoreError,
+};
 use deadpool_postgres::tokio_postgres::Error as PgError;
 use std::{
     collections::BTreeMap,
@@ -206,52 +209,66 @@ pub struct Snapshot {
     pub unfolded_age: f64,
 }
 
-/// A queue snapshot gets 30 s in all, the TypeScript server's
-/// statement_timeout, and PostgreSQL enforces it: each statement may run for
-/// what is left, and a transaction left idle ends after 5 s, so the snapshot's
-/// locks never outlast it. A statement still unanswered 5 s past what was left
-/// is on a connection that stopped answering: it counts as failed and its
-/// session is closed instead of pooled.
+/// A queue snapshot gets 30 s in all after its checkout, the TypeScript
+/// server's statement_timeout, and PostgreSQL enforces it: each query's
+/// statement_timeout is what is left when it starts, and a transaction left
+/// idle ends after 5 s, so the snapshot's locks don't outlast it. A statement
+/// still unanswered 5 s past what was left is on a connection that stopped
+/// answering: it counts as failed and its session is closed, not pooled.
 struct Budget(Instant);
 
 impl Budget {
-    fn left_ms(&self) -> u128 {
-        self.0
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .max(1)
+    fn start() -> Self {
+        Self(Instant::now() + Duration::from_secs(30))
+    }
+
+    fn left(&self) -> Duration {
+        self.0.saturating_duration_since(Instant::now())
     }
 
     async fn answered<T>(
         &self,
         statement: impl Future<Output = Result<T, PgError>>,
     ) -> Result<T, StoreError> {
-        let limit = self.0.saturating_duration_since(Instant::now()) + Duration::from_secs(5);
-        Ok(crate::db::watchdog(limit, statement)
-            .await
-            .ok_or(StoreError::Unavailable)??)
+        Ok(
+            crate::db::watchdog(self.left() + Duration::from_secs(5), statement)
+                .await
+                .ok_or(StoreError::Unavailable)??,
+        )
     }
 
-    /// Runs `statement` with what is left of the budget as its timeout.
+    async fn begin<'a>(&self, session: &'a mut Client) -> Result<Transaction<'a>, StoreError> {
+        let tx = self.answered(session.transaction()).await?;
+        self.answered(tx.control("SET LOCAL idle_in_transaction_session_timeout = '5s'"))
+            .await?;
+        Ok(tx)
+    }
+
+    /// Runs a query with what is left of the budget as its timeout. A spent
+    /// budget sends nothing: running out of time is no database failure.
     async fn run<T>(
         &self,
         tx: &Transaction<'_>,
-        statement: impl Future<Output = Result<T, PgError>>,
+        query: impl Future<Output = Result<T, PgError>>,
     ) -> Result<T, StoreError> {
-        let timeout = format!("SET LOCAL statement_timeout = {}", self.left_ms());
-        self.answered(tx.control(&timeout)).await?;
-        self.answered(statement).await
+        let left = self.left();
+        if left.is_zero() {
+            return Err(StoreError::Unavailable);
+        }
+        let timeout = format!("SET LOCAL statement_timeout = {}", left.as_millis().max(1));
+        // Polled in order, the timeout goes out ahead of the query, in the
+        // same round trip.
+        let ((), rows) =
+            tokio::try_join!(self.answered(tx.control(&timeout)), self.answered(query))?;
+        Ok(rows)
     }
 }
 
 impl Store {
     pub async fn metrics_snapshot(&self, by_workspace: bool) -> Result<Snapshot, StoreError> {
-        let budget = Budget(Instant::now() + Duration::from_secs(30));
         let mut session = self.db().await?;
-        let client = budget.answered(session.transaction()).await?;
-        budget
-            .answered(client.control("SET LOCAL idle_in_transaction_session_timeout = '5s'"))
-            .await?;
+        let budget = Budget::start();
+        let client = budget.begin(&mut session).await?;
         let mut snapshot = Snapshot::default();
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
@@ -374,5 +391,43 @@ impl Store {
         }))
         .await;
         Ok(snapshot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The snapshot's limits as PostgreSQL sees them, and a spent budget that
+    /// sends nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_snapshot_budget_reaches_postgres() {
+        let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+            return;
+        };
+        let store = Store::connect_lazy(&url).unwrap();
+        let mut session = store.db().await.unwrap();
+        let budget = Budget::start();
+        let tx = budget.begin(&mut session).await.unwrap();
+        let show = "SHOW idle_in_transaction_session_timeout";
+        let idle: String = budget
+            .run(&tx, tx.query_one(show, &[]))
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(idle, "5s");
+        let left =
+            "SELECT extract(epoch FROM current_setting('statement_timeout')::interval)::float8";
+        let left: f64 = budget
+            .run(&tx, tx.query_one(left, &[]))
+            .await
+            .unwrap()
+            .get(0);
+        assert!(left > 25. && left <= 30., "{left}");
+        let spent = Budget(Instant::now());
+        let before = RECORDED.get();
+        let skipped = spent.run(&tx, tx.query_one("SELECT 1", &[])).await;
+        assert!(matches!(skipped, Err(StoreError::Unavailable)));
+        assert_eq!(RECORDED.get(), before);
     }
 }
