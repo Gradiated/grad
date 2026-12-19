@@ -77,8 +77,18 @@ pub const RUN_PHASE_BUCKETS: &[f64] = &[
     0.5, 1., 2.5, 5., 10., 20., 30., 60., 120., 300., 600., 1800., 3600., 14400.,
 ];
 
-/// Every grad_run_phase_duration_seconds `phase`: the queue, the claim, the
-/// phases a worker reports (ReportTrainerEventRequest) and local training.
+/// The phases a worker may report (ReportTrainerEventRequest's enum).
+pub const WORKER_PHASES: [&str; 6] = [
+    "loading_model",
+    "training",
+    "evaluating",
+    "checkpointing",
+    "uploading",
+    "completing",
+];
+
+/// Every grad_run_phase_duration_seconds `phase`: the server's queue and
+/// claim, then the phases a worker reports.
 pub const RUN_PHASES: [&str; 8] = [
     "queued",
     "starting",

@@ -815,6 +815,12 @@ mod tests {
     }
 
     #[test]
+    fn run_phases_are_the_servers_then_the_workers() {
+        assert_eq!(RUN_PHASES[..2], ["queued", "starting"]);
+        assert_eq!(RUN_PHASES[2..], grad_store::metrics::WORKER_PHASES);
+    }
+
+    #[test]
     fn settings_validate_ports_and_flags() {
         let settings = Settings::read(|_| None).unwrap().unwrap();
         assert!(settings.port.is_none() && settings.token.is_none() && !settings.by_workspace);

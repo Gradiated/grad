@@ -280,8 +280,8 @@ async fn exercise(url: String) {
     backdate(&local.id, "training", 10).await;
     store.cancel_run("a", &local.id).await.unwrap();
 
-    // A requeued attempt's wait is timed when the next attempt claims it. As
-    // in the TypeScript server, the phase it was interrupted in is not.
+    // A requeued attempt's wait is timed when the next attempt claims it. The
+    // worker reports its interruption, which ends the phase it was in.
     let run = queued_run(&store, &pg, &ds, &plan).await;
     for attempt in [1, 2] {
         backdate(&run, "queued", 3600).await;
@@ -474,7 +474,7 @@ async fn exercise(url: String) {
     // is the one training sample under 10 s.
     for (phase, count, buckets) in [
         ("queued", 8, &[("3600", 1), ("14400", 7), ("+Inf", 8)][..]),
-        ("starting", 6, &[]),
+        ("starting", 7, &[]),
         ("loading_model", 1, &[("2.5", 0), ("5", 1)]),
         ("training", 3, &[("10", 1), ("20", 3)]),
         ("checkpointing", 1, &[("2.5", 0), ("5", 1)]),

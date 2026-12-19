@@ -254,6 +254,18 @@ async fn event(
     if job_kind(&id)? != "train" {
         return Err(Problem::invalid("Only training jobs can report events."));
     }
+    // A phase outside the protocol's would be stored and shown as the run's,
+    // and could pose as one the server writes (queued, starting).
+    if req["type"] == "phase"
+        && !req["phase"]
+            .as_str()
+            .is_some_and(|phase| grad_store::metrics::WORKER_PHASES.contains(&phase))
+    {
+        return Err(Problem::invalid(format!(
+            "A phase report expects one of: {}.",
+            grad_store::metrics::WORKER_PHASES.join(", ")
+        )));
+    }
     s.store.training_event(&id, &req).await?;
     Ok(StatusCode::NO_CONTENT)
 }

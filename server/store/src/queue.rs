@@ -448,6 +448,7 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
+        let timed = timing::end(&tx, id, integer(request, "attempt")?).await?;
         let done = interrupt(
             &tx,
             self.policy.max_preemptions,
@@ -455,14 +456,18 @@ impl Store {
             Interruption::Preparation,
         )
         .await?;
-        outcomes::commit(tx, done).await
+        outcomes::commit(tx, done).await?;
+        timed.record();
+        Ok(())
     }
 
     pub async fn interrupt_training(&self, id: &str, request: &Value) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
-        let mut timed = Timed::default();
+        // The worker reports how its attempt ended: its last phase ends now.
+        // Only a lost lease, with no end time, goes untimed.
+        let timed = timing::end(&tx, id, integer(request, "attempt")?).await?;
         let done = if request["status"] == "cancelled" {
             let cancelled = tx
                 .query(
@@ -475,7 +480,6 @@ impl Store {
                 )
                 .await?;
             crate::checkpoints::pin(&tx, id).await?;
-            timed = timing::end(&tx, id, integer(request, "attempt")?).await?;
             Finished::read(&cancelled, Failure::JobError)?
         } else {
             let reason = match request["reason"].as_str() {
