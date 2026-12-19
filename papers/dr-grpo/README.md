@@ -13,13 +13,14 @@ Design preview. The link opens the local Gradiated console mock. The paper comma
 ```sh
 grad papers fork dr-grpo
 cd dr-grpo
-grad train --local --plan
 grad train --local
 ```
 
-The fork would fetch the latest paper code, the math environment and both benchmark definitions into an editable directory. Record the exact source commit in the checkout so a rerun uses the same inputs. No account or hosted environment is needed.
+The fork would fetch the latest paper code, the math environment and both benchmark definitions into an editable directory. Grad would record the source commit for reruns. No account or hosted environment is needed.
 
-The plan would inspect the device and show the model, dependencies and data required without training. On the first run, prepare an isolated Python environment and cache weights and datasets locally. Start with GRPO and Dr. GRPO for 16 steps each on one seed. This short run checks the pipeline. Inspect the metrics and saved weights under `.grad/runs/`.
+On the first run, Grad would check the GPU, set up an isolated Python environment and cache weights and datasets locally. To preview the setup and downloads before training, run `grad train --local --plan`.
+
+The quick test compares GRPO and Dr. GRPO for 16 steps each on one seed. Use it to check the pipeline. Inspect the metrics and saved weights under `.grad/runs/`, edit `project.toml` and rerun to compare changes.
 
 To test each change separately, preview the longer comparison first. The Figure 8 profile runs all four variants at 240 steps with three seeds each. It is a small-model adaptation.
 
