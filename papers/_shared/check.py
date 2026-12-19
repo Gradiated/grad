@@ -60,7 +60,9 @@ class Fixture:
         answer = task.expected_output if good else "999999"
         reply = "\\boxed{" + answer + "}"
         first = not any(m["role"] == "assistant" for m in req.messages)
-        if "goal" in task.metadata:
+        if any(key in task.metadata for key in ("goal", "question")) or (
+            not first and "query" in task.metadata
+        ):
             reply = answer
         elif first and "query" in task.metadata:
             reply = "SEARCH " + task.metadata["query"]

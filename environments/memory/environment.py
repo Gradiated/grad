@@ -42,7 +42,8 @@ class Notebook(Environment):
     def evaluate(self, handle, trajectory):
         answer = handle["task"].expected_output.casefold()
         return float(
-            answer in handle["note"].casefold() and answer in trajectory.text.casefold()
+            answer in handle["note"].casefold()
+            and answer == trajectory.text.strip().rstrip(".").casefold()
         )
 
 

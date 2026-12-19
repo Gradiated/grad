@@ -69,11 +69,17 @@ def parameters(train, config, runs=None):
     """Bind all calls before opening a trainer. Catch misspellings before spending."""
     if runs is None:
         if Path("experiments.py").is_file():
-            from experiments import variants
+            import experiments
 
-            runs = {name: variants[name] for name in config["variants"]}
+            variants = getattr(experiments, "variants", {config["name"]: {}})
         else:
-            runs = {config["name"]: {}}
+            variants = {config["name"]: {}}
+        missing = [name for name in config["variants"] if name not in variants]
+        if missing:
+            raise ValueError(
+                f"Define {', '.join(missing)} in experiments.py's variants"
+            )
+        runs = {name: variants[name] for name in config["variants"]}
     if not runs or list(runs) != config["variants"]:
         raise ValueError("Define each selected run in experiments.py")
     signature = inspect.signature(train)

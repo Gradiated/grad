@@ -1,10 +1,21 @@
 """Composable trainer operations. Import from grad.training or edit the snapshot in a paper fork."""
 
+from __future__ import annotations
+
 import sys
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from importlib import import_module
+from typing import Any, Literal, TypeVar
 
 import grad
 from grad import losses, optim
+from grad.specs import LossSpec
+
+T = TypeVar("T")
+Groups = list[list[grad.Trajectory]]
+Examples = Iterable[tuple[str, str]]
+PairObjective = Callable[[Any, Any, Any], Any]
 
 
 @dataclass(frozen=True)
@@ -15,14 +26,22 @@ class Sampling:
     max_tokens: int = 256
     seed: int = 11
 
+    def __post_init__(self) -> None:
+        if self.group_size < 1 or self.max_tokens < 1:
+            raise ValueError("group_size and max_tokens must be positive")
+
 
 DEFAULT_SAMPLING = Sampling()
 
 
-def normalized_ppo(batch, *, budget=None):
+def normalized_ppo(
+    batch: Sequence[grad.Datum], *, budget: int | None = None
+) -> LossSpec:
     """Mean over responses. A fixed budget removes the per-response length divisor."""
+    if not batch:
+        raise ValueError("Provide a non-empty batch")
     for datum in batch:
-        divisor = budget or sum(datum.weights)
+        divisor = budget if budget is not None else sum(datum.weights)
         if divisor <= 0:
             raise ValueError("Completion has no trainable tokens")
         datum.weights = [w / divisor for w in datum.weights]
@@ -30,7 +49,7 @@ def normalized_ppo(batch, *, budget=None):
     return losses.PPO(scale=1 / len(batch))
 
 
-def log(trainer, step, metrics):
+def log(trainer: grad.Trainer, step: int, metrics: dict[str, float]) -> None:
     trainer.log_metrics(metrics, step=step)
     display = (
         "reward",
@@ -48,8 +67,10 @@ def log(trainer, step, metrics):
     )
 
 
-def task_batch(tasks, index):
+def task_batch(tasks: list[T], index: int) -> list[T]:
     # Rotate through a partial final batch without losing or duplicating a task.
+    if not tasks:
+        raise ValueError("Provide at least one task")
     start = index * 4 % len(tasks)
     return (tasks[start : start + 4] + tasks[: max(0, start + 4 - len(tasks))])[
         : len(tasks)
@@ -57,25 +78,27 @@ def task_batch(tasks, index):
 
 
 def rl(
-    trainer,
-    env,
-    tasks,
-    steps,
-    sampling,
-    objective,
+    trainer: grad.Trainer,
+    env: grad.Environment[Any],
+    tasks: list[grad.Task],
+    steps: int,
+    sampling: Sampling,
+    objective: Callable[[Groups], tuple[Sequence[grad.Datum], Any]],
     *,
-    dynamic=False,
-    updates_per_batch=1,
-    revisit=False,
-):
+    dynamic: bool = False,
+    updates_per_batch: int = 1,
+    revisit: bool = False,
+) -> None:
     """Reuse the original sampling logprobs across updates, bounded by the step budget."""
+    if not tasks or updates_per_batch < 1:
+        raise ValueError("Provide tasks and a positive number of updates per batch")
     updates = 0
     for step in range(0, steps, updates_per_batch):
         index = step // updates_per_batch
         if revisit:
             # Give a learned critic another rollout on the same prefixes.
             index //= 2
-        options = {
+        options: dict[str, Any] = {
             "group_size": sampling.group_size,
             "max_tokens": sampling.max_tokens,
             "temperature": 1.0,
@@ -133,7 +156,13 @@ def rl(
         )
 
 
-def distill(trainer, tasks, steps, sampling, distiller):
+def distill(
+    trainer: grad.Trainer,
+    tasks: list[grad.Task],
+    steps: int,
+    sampling: Sampling,
+    distiller: grad.OnPolicyDistiller,
+) -> None:
     for step in range(steps):
         result = distiller.step(
             [t.prompt for t in task_batch(tasks, step)],
@@ -148,7 +177,9 @@ def distill(trainer, tasks, steps, sampling, distiller):
         log(trainer, result.optim_step.step, result.metrics)
 
 
-def chat(prompt, answer):
+def chat(prompt: str | None, answer: str) -> dict[str, Any]:
+    if prompt is None:
+        raise ValueError("A chat needs a text prompt")
     return {
         "messages": [
             {"role": "user", "content": prompt},
@@ -158,7 +189,13 @@ def chat(prompt, answer):
     }
 
 
-def update(trainer, batch, loss, objective="sft", **metrics):
+def update(
+    trainer: grad.Trainer,
+    batch: Sequence[Any],
+    loss: Any,
+    objective: Literal["sft", "rl", "dpo", "distill"] = "sft",
+    **metrics: float,
+) -> None:
     if not batch:
         raise ValueError(
             "No training examples survived selection. Check the tasks and filter."
@@ -168,7 +205,12 @@ def update(trainer, batch, loss, objective="sft", **metrics):
     log(trainer, step.step, {"loss": fb.loss, **metrics})
 
 
-def supervise(trainer, tasks, steps, examples):
+def supervise(
+    trainer: grad.Trainer,
+    tasks: list[grad.Task],
+    steps: int,
+    examples: Callable[[grad.Task], Examples],
+) -> None:
     """examples(task) yields the prompt/target pairs to teach for this task."""
     if not tasks:
         raise ValueError("No tasks survived selection. Check the filter.")
@@ -180,13 +222,19 @@ def supervise(trainer, tasks, steps, examples):
 class PairLoss(grad.losses.CustomLoss):
     """Apply a paper's scalar objective to adjacent chosen and rejected answers."""
 
-    def __init__(self, objective, reference, *, normalize_ratios=False):
+    def __init__(
+        self,
+        objective: PairObjective,
+        reference: bool,
+        *,
+        normalize_ratios: bool = False,
+    ) -> None:
         self.normalize_ratios = normalize_ratios
         self.objective = objective
         self.include_ref_logprobs = reference
 
-    def compute(self, data, out):
-        import torch
+    def compute(self, data: Any, out: Any) -> Any:
+        torch = import_module("torch")
 
         if len(data) % 2:
             raise ValueError("Expected pairs of answers")
@@ -208,7 +256,14 @@ class PairLoss(grad.losses.CustomLoss):
         return self.objective(scores, mean, ratios).mean()
 
 
-def preferences(trainer, tasks, steps, objective, *, reference=False):
+def preferences(
+    trainer: grad.Trainer,
+    tasks: list[grad.Task],
+    steps: int,
+    objective: PairObjective,
+    *,
+    reference: bool = False,
+) -> None:
     if not tasks:
         raise ValueError("No tasks survived selection. Check the filter.")
     for i in range(steps):
@@ -221,7 +276,13 @@ def preferences(trainer, tasks, steps, objective, *, reference=False):
         update(trainer, records, PairLoss(objective, reference), "dpo")
 
 
-def rollouts(trainer, env, tasks, sampling, i):
+def rollouts(
+    trainer: grad.Trainer,
+    env: grad.Environment[Any],
+    tasks: list[grad.Task],
+    sampling: Sampling,
+    i: int,
+) -> Groups:
     return env.rollout_groups(
         trainer,
         tasks=task_batch(tasks, i),
@@ -233,7 +294,14 @@ def rollouts(trainer, env, tasks, sampling, i):
     )
 
 
-def self_train(trainer, env, tasks, steps, sampling, select):
+def self_train(
+    trainer: grad.Trainer,
+    env: grad.Environment[Any],
+    tasks: list[grad.Task],
+    steps: int,
+    sampling: Sampling,
+    select: Callable[[list[grad.Trajectory]], Iterable[grad.Trajectory]],
+) -> None:
     """Regenerate from the current policy and fit the selected completions."""
     updates = 0
     if not tasks:
@@ -262,7 +330,9 @@ def self_train(trainer, env, tasks, steps, sampling, select):
         )
 
 
-def generate(trainer, prompts, sampling, seed):
+def generate(
+    trainer: grad.Trainer, prompts: Sequence[str], sampling: Sampling, seed: int
+) -> list[str]:
     """Sample a single answer per chat. Never teach truncated generations."""
     samples = (
         trainer.sample(
@@ -275,6 +345,8 @@ def generate(trainer, prompts, sampling, seed):
         .result()
         .results
     )
+    if any(not s.samples for s in samples):
+        raise ValueError("Sampler returned no candidates")
     answers = [s.samples[0] for s in samples]
     if len(answers) != len(prompts) or any(
         not a.text.strip() or a.finish_reason == "length" for a in answers
@@ -285,11 +357,19 @@ def generate(trainer, prompts, sampling, seed):
     return [a.text.strip() for a in answers]
 
 
-def synthesize(trainer, tasks, steps, sampling, build):
+def synthesize(
+    trainer: grad.Trainer,
+    tasks: list[grad.Task],
+    steps: int,
+    sampling: Sampling,
+    build: Callable[
+        [list[grad.Task], Callable[[Sequence[str], int], list[str]]], Examples
+    ],
+) -> None:
     """One generation round followed by one supervised update."""
     for i in range(steps):
 
-        def ask(prompts, stage, *, step=i):
+        def ask(prompts: Sequence[str], stage: int, *, step: int = i) -> list[str]:
             return generate(
                 trainer, prompts, sampling, sampling.seed + 10 * step + stage
             )
@@ -298,7 +378,9 @@ def synthesize(trainer, tasks, steps, sampling, build):
         update(trainer, [chat(q, a) for q, a in examples], grad.losses.CrossEntropy())
 
 
-def answer_scores(trainer, chats, *, weights="current"):
+def answer_scores(
+    trainer: grad.Trainer, chats: Sequence[dict[str, Any]], *, weights: str = "current"
+) -> list[float]:
     """Mean log probability of each answer, excluding prompt and padding."""
     rendered = trainer.render(chats).result().data
     scores = trainer.forward(rendered, weights=weights).result().logprobs

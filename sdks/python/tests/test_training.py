@@ -1,0 +1,135 @@
+"""Public training helpers compose with the existing Trainer API."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import grad
+from grad import training as tr
+
+
+def trainer():
+    fake = Mock()
+    fake.forward_backward.return_value.result.return_value.loss = 0.1
+    fake.optim_step.return_value.result.return_value.step = 1
+    return fake
+
+
+class TrainingTests(unittest.TestCase):
+    def setUp(self):
+        self.trainer = trainer()
+        self.tasks = [
+            grad.Task(
+                prompt="Name a color",
+                expected_output="blue",
+                metadata={"rejected": "apple"},
+            )
+        ]
+        self.env = Mock()
+        self.env.rollout_groups.return_value = [
+            [
+                grad.Trajectory(
+                    reward=1.0,
+                    finish_reason="done",
+                    segments=[
+                        grad.TokenSegment(
+                            tokens=[0, 1],
+                            weights=[0.0, 1.0],
+                            sampling_logprobs=[0.0, -0.1],
+                        )
+                    ],
+                )
+            ]
+        ]
+        self.sampling = tr.Sampling(group_size=2)
+
+    def test_batch_and_weight_normalization(self):
+        self.assertEqual(tr.task_batch(list(range(5)), 1), [4, 0, 1, 2])
+        with self.assertRaises(ValueError):
+            tr.task_batch([], 0)
+        with self.assertRaises(ValueError):
+            tr.normalized_ppo([])
+        d = grad.Datum(tokens=[1, 2, 3], weights=[0, 1, 1])
+        self.assertEqual(tr.normalized_ppo([d], budget=4).scale, 1)
+        self.assertEqual(d.weights, [0, 0.25, 0.25])
+        with self.assertRaises(ValueError):
+            tr.normalized_ppo([d], budget=0)
+        with self.assertRaises(ValueError):
+            tr.Sampling(group_size=0)
+
+    def test_supervised_and_preference_records(self):
+        tr.supervise(
+            self.trainer, self.tasks, 1, lambda t: [(t.prompt, t.expected_output)]
+        )
+        data = self.trainer.forward_backward.call_args.args[0]
+        self.assertEqual(data, [tr.chat("Name a color", "blue")])
+        tr.preferences(
+            self.trainer,
+            self.tasks,
+            1,
+            lambda total, mean, ratio: ratio,
+            reference=True,
+        )
+        args = self.trainer.forward_backward.call_args
+        self.assertTrue(args.kwargs["loss"].include_ref_logprobs)
+        self.assertEqual(args.args[0][1], tr.chat("Name a color", "apple"))
+        with self.assertRaises(ValueError):
+            tr.update(self.trainer, [], grad.losses.CrossEntropy())
+
+    def test_score_ignores_prompt(self):
+        self.trainer.render.return_value.result.return_value.data = [
+            grad.Datum(tokens=[0, 1, 2], weights=[0, 0, 1])
+        ]
+        self.trainer.forward.return_value.result.return_value.logprobs = [[0, -9, -0.5]]
+        self.assertEqual(tr.answer_scores(self.trainer, [tr.chat("q", "a")]), [-0.5])
+
+    def test_rl_uses_partial_final_batch(self):
+        def objective(groups):
+            return grad.Datum.from_trajectory(groups[0][0], 1.0), grad.losses.PPO()
+
+        tr.rl(
+            self.trainer,
+            self.env,
+            self.tasks,
+            3,
+            self.sampling,
+            objective,
+            updates_per_batch=2,
+        )
+        self.assertEqual(self.trainer.optim_step.call_count, 3)
+        self.assertEqual(self.env.rollout_groups.call_count, 2)
+        self.env.sample_varied_groups.return_value = []
+        with self.assertRaisesRegex(ValueError, "No trainable groups"):
+            tr.rl(
+                self.trainer,
+                self.env,
+                self.tasks,
+                1,
+                self.sampling,
+                objective,
+                dynamic=True,
+            )
+
+    def test_self_training_excludes_truncations(self):
+        tr.self_train(self.trainer, self.env, self.tasks, 1, self.sampling, lambda g: g)
+        self.env.rollout_groups.return_value[0][0].finish_reason = "length"
+        with self.assertRaisesRegex(ValueError, "No eligible"):
+            tr.self_train(
+                self.trainer, self.env, self.tasks, 1, self.sampling, lambda g: g
+            )
+        self.trainer.optim_step.assert_called_once()
+
+    def test_synthesis(self):
+        sample = SimpleNamespace(text="blue", finish_reason="stop")
+        self.trainer.sample.return_value.result.return_value.results = [
+            SimpleNamespace(samples=[sample])
+        ]
+
+        def build(tasks, ask):
+            return [(tasks[0].prompt, ask([tasks[0].prompt], 1)[0])]
+
+        tr.synthesize(self.trainer, self.tasks, 2, self.sampling, build)
+        self.assertEqual(self.trainer.sample.call_args.kwargs["seed"], 22)
+        sample.finish_reason = "length"
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            tr.generate(self.trainer, ["q"], self.sampling, 1)

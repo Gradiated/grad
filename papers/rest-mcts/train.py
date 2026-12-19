@@ -1,3 +1,5 @@
+from math import log, sqrt
+
 import grad
 
 if __package__:
@@ -33,9 +35,13 @@ def train(trainer, tasks, *, env, steps=4, sampling=DEFAULT_SAMPLING):
             def estimate(prefix, task=t, seed=sampling.seed + 100 * i):
                 return value(trainer, env, task, prefix, sampling, seed)
 
-            from math import log, sqrt
-
-            branches = [t.metadata[k].split(". ")[0] for k in ("rationale", "rejected")]
+            # Keep the choice of operation, but withhold the final number.
+            branches = [
+                t.metadata[k].rsplit("=", 1)[0].strip()
+                for k in ("rationale", "rejected")
+            ]
+            if branches[0] == branches[1]:
+                raise ValueError("Provide two distinct reasoning branches")
             visits = [1, 1]
             totals = [estimate(b) for b in branches]
             for j in range(4):
@@ -49,6 +55,7 @@ def train(trainer, tasks, *, env, steps=4, sampling=DEFAULT_SAMPLING):
                 totals[arm] += estimate(
                     branches[arm], seed=sampling.seed + 100 * i + j + 1
                 )
+            # Prefer the supplied reference when success rates tie.
             best = max(range(2), key=lambda a: totals[a] / visits[a])
             if totals[best] > 0:
                 data.append(chat(t.prompt, branches[best]))

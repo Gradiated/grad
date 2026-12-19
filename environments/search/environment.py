@@ -39,14 +39,14 @@ class Search(Environment):
             return len(set(query) & set(t.metadata["document"].lower().split()))
 
         best = max(self.tasks, key=score)
-        handle["hit"] = score(best) > 0 and best.id == handle["task"].id
         return Observation(
             text=best.metadata["document"] if score(best) else "No result"
         )
 
     def evaluate(self, handle, trajectory):
         return float(
-            handle["task"].expected_output.casefold() in trajectory.text.casefold()
+            handle["task"].expected_output.casefold()
+            == trajectory.text.strip().rstrip(".").casefold()
         )
 
 

@@ -161,6 +161,22 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
 - **RL environments & distillation:** pair a trainer with `grad.environments.Tools`, `grad.MCP`, `grad.ContextCompactor`, `snap.endpoint()` (`TrainerEndpoint`), and `grad.distillation` (`OnPolicyDistiller`, `PromptDistiller`, `SelfDistiller`). See [docs/ENVIRONMENTS.md](../../docs/ENVIRONMENTS.md) and [`examples/README.md`](../../examples/README.md).
 - **Context manager cleanup:** exiting the `with` block drains queued ops, saves the final checkpoint (`trainer.last_checkpoint`), and releases the GPU; exiting on an exception aborts pending ops.
 
+### Compose a training loop
+
+[grad.training](grad/training.py) works with an open trainer and ordinary Python functions. For example, change the examples a task produces without changing how Grad batches them or updates the model.
+
+```python
+from grad.training import supervise
+
+def examples(task):
+    yield task.prompt, task.expected_output
+
+def train(trainer, tasks, *, steps=4):
+    supervise(trainer, tasks, steps, examples)
+```
+
+For more control, call `rollouts` and `update` inside your own loop. Subclass `grad.Environment` for stateful interactions or `grad.losses.CustomLoss` for a new differentiable loss. A [paper fork](../../papers/README.md) includes an editable copy of these helpers in `training.py`.
+
 ### Custom losses (`grad-sdk[torch]`)
 
 Subclass `losses.CustomLoss` to compute any differentiable PyTorch loss over per-token log-probs locally - no user code runs on GPU workers:

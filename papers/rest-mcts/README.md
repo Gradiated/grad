@@ -16,7 +16,7 @@ A promising first step can look bad after one unlucky continuation. An explorati
 
 ## What the fork runs
 
-A small tree with two supplied first steps uses an upper confidence bound for selection. It distills the best measured branch with a verified continuation opportunity. There is no separate learned value network.
+Start with two ways to finish a calculation. An upper confidence bound picks which one to try again. Train on the branch with the higher success rate, breaking ties in favor of the reference. At least one continuation has to be correct.
 
 **Try this.** Change the exploration coefficient and count visits to each branch.
 
