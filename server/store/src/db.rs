@@ -8,9 +8,8 @@
 //! and the `SET LOCAL`s of `control`) are not queries. Unlike it, one that
 //! fails is a failed query. A query whose caller goes away is observed for as
 //! long as it ran, and is a failed query only if a [`watchdog`] gave up on it:
-//! a client that disconnects is no database error. Its session goes back to
-//! the pool, except after a watchdog, when the connection has stopped
-//! answering and is closed.
+//! a client that disconnects is no database error. Either way its statement
+//! is cancelled and its session closed.
 use deadpool_postgres::{
     tokio_postgres::{types::ToSql, Error, Row, SimpleQueryMessage, ToStatement},
     Pool, PoolError,
@@ -23,12 +22,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub struct Client {
     session: Option<deadpool_postgres::Client>,
-    /// Set when a watchdog gave up on one of its statements: the connection
-    /// stopped answering, so it is closed instead of pooled.
+    /// Set when a statement is dropped before it finishes. The backend may
+    /// still be running it, so it is cancelled and the session closed instead
+    /// of pooled: nothing waits behind it, and nothing it prepared lingers.
     abandoned: AtomicBool,
+    tls: MakeRustlsConnect,
 }
 
 pub struct Transaction<'a> {
@@ -80,11 +82,10 @@ impl InFlight<'_> {
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if !self.done {
-            let cut = CUT_OFF.try_with(|cut| cut.load(Ordering::Relaxed)) == Ok(true);
-            if let Some(session) = self.session.filter(|_| cut) {
+            if let Some(session) = self.session {
                 session.store(true, Ordering::Relaxed);
             }
-            self.record(cut);
+            self.record(CUT_OFF.try_with(|cut| cut.load(Ordering::Relaxed)) == Ok(true));
         }
     }
 }
@@ -107,13 +108,17 @@ async fn timed<T, E>(
 
 /// Every checkout failure is a failed query, as in the TypeScript server,
 /// whose pool also failed a query that waited too long for a connection.
-pub(crate) async fn checkout(pool: &Pool) -> Result<Client, PoolError> {
+pub(crate) async fn checkout(pool: &Pool, tls: &MakeRustlsConnect) -> Result<Client, PoolError> {
     let session = timed(Kind::Control, None, pool.get()).await?;
     Ok(Client {
         session: Some(session),
         abandoned: AtomicBool::new(false),
+        tls: tls.clone(),
     })
 }
+
+/// How long an abandoned session's cancel request may take.
+const CANCEL_LIMIT: Duration = Duration::from_secs(5);
 
 const SESSION: &str = "a client keeps its session until it drops";
 
@@ -180,7 +185,9 @@ impl Client {
     }
 
     pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
-        let Self { session, abandoned } = self;
+        let Self {
+            session, abandoned, ..
+        } = self;
         let session = session.as_mut().expect(SESSION);
         timed(Kind::Control, Some(abandoned), session.transaction())
             .await
@@ -195,9 +202,16 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take().filter(|_| *self.abandoned.get_mut()) {
-            drop(deadpool_postgres::Client::take(session));
+        let Some(session) = self.session.take().filter(|_| *self.abandoned.get_mut()) else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (cancel, tls) = (session.cancel_token(), self.tls.clone());
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(CANCEL_LIMIT, cancel.cancel_query(tls)).await;
+            });
         }
+        drop(deadpool_postgres::Client::take(session));
     }
 }
 
@@ -302,22 +316,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_watchdog_abandons_a_session() {
+    async fn a_statement_dropped_mid_flight_abandons_its_session() {
         let session = AtomicBool::new(false);
         timed(Kind::Query, Some(&session), async { Ok::<_, ()>(()) })
             .await
             .unwrap();
-        let gone = tokio::time::timeout(
-            Duration::ZERO,
-            timed(Kind::Query, Some(&session), pending::<Result<(), ()>>()),
-        );
-        assert!(gone.await.is_err());
         assert!(!session.load(Ordering::Relaxed));
-        let cut = watchdog(
+        let gone = tokio::time::timeout(
             Duration::ZERO,
             timed(Kind::Control, Some(&session), pending::<Result<(), ()>>()),
         );
-        assert!(cut.await.is_none());
+        assert!(gone.await.is_err());
         assert!(session.load(Ordering::Relaxed));
     }
 }

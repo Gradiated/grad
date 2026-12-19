@@ -43,6 +43,7 @@ pub use page::RunQuery;
 use serde_json::Value;
 use std::path::PathBuf;
 use thiserror::Error;
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 /// No connection strings, SQL parameter values or server error details in diagnostics.
 #[derive(Debug, Error)]
@@ -104,6 +105,7 @@ impl From<tokio_postgres::Error> for StoreError {
 #[derive(Clone)]
 pub struct Store {
     pool: Pool,
+    tls: MakeRustlsConnect,
     signer_slots: std::sync::Arc<tokio::sync::Semaphore>,
     policy: JobPolicy,
     limits: QueueLimits,
@@ -138,12 +140,13 @@ impl Store {
         Self::from_pool(connection::pool(url, max_size)?)
     }
 
-    fn from_pool(pool: Pool) -> Result<Self, StoreError> {
+    fn from_pool((pool, tls): (Pool, MakeRustlsConnect)) -> Result<Self, StoreError> {
         // Leave capacity for health checks and ordinary requests even when
         // all transfer queries are waiting on stalled database connections.
         let slots = pool.status().max_size.saturating_sub(2).max(1);
         Ok(Self {
             pool,
+            tls,
             signer_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(slots)),
             policy: JobPolicy::default(),
             limits: QueueLimits::default(),
@@ -173,7 +176,7 @@ impl Store {
 
     /// A session whose queries reach grad_db_query_* metrics.
     pub async fn db(&self) -> Result<db::Client, StoreError> {
-        db::checkout(&self.pool)
+        db::checkout(&self.pool, &self.tls)
             .await
             .map_err(|_| StoreError::Unavailable)
     }
