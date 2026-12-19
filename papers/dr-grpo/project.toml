@@ -1,0 +1,29 @@
+# Proposed project layout. Paths resolve from the root of this checkout.
+model = "Qwen3.5-2B"
+dataset = "MATH train"
+environment = "environments/math-reasoning"
+benchmarks = ["benchmarks/math500"]
+optional_benchmarks = ["benchmarks/gsm8k"]
+steps = 240
+max_tokens = 1024
+seeds = [11, 22, 33]
+
+[[variant]]
+name = "GRPO"
+divisor = "Response length"
+standardize = true
+
+[[variant]]
+name = "Fixed length only"
+divisor = "Token budget"
+standardize = true
+
+[[variant]]
+name = "Center only"
+divisor = "Response length"
+standardize = false
+
+[[variant]]
+name = "Dr. GRPO"
+divisor = "Token budget"
+standardize = false
