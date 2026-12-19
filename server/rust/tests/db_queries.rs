@@ -4,8 +4,15 @@
 use grad_server::{serve_on, Config};
 use grad_store::Store;
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -38,8 +45,10 @@ fn value(text: &str, series: &str) -> f64 {
         .unwrap_or_else(|| panic!("{series} missing from {text}"))
 }
 
-/// Forwards connections to PostgreSQL until aborted, which closes them all.
-async fn proxy(url: &str) -> (String, tokio::task::JoinHandle<()>) {
+/// Forwards connections to PostgreSQL. Setting the flag stalls them: every
+/// socket stays open and nothing is answered. Dropping the handle closes them,
+/// also when the test fails, so its schema can be dropped.
+async fn proxy(url: &str) -> (String, Arc<AtomicBool>, AbortOnDropHandle<()>) {
     let mut url = reqwest::Url::parse(url).unwrap();
     let upstream = (
         url.host_str().unwrap().to_owned(),
@@ -49,18 +58,29 @@ async fn proxy(url: &str) -> (String, tokio::task::JoinHandle<()>) {
     url.set_host(Some("127.0.0.1")).unwrap();
     url.set_port(Some(listener.local_addr().unwrap().port()))
         .unwrap();
+    let stall = Arc::new(AtomicBool::new(false));
+    let stalled = stall.clone();
     let task = tokio::spawn(async move {
         let mut links = tokio::task::JoinSet::new();
         loop {
             let (mut client, _) = listener.accept().await.unwrap();
-            let upstream = upstream.clone();
+            let (upstream, stalled) = (upstream.clone(), stalled.clone());
             links.spawn(async move {
+                let stall = async {
+                    while !stalled.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                };
                 let mut server = TcpStream::connect(upstream).await.unwrap();
-                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                    () = stall => (),
+                }
+                std::future::pending::<()>().await;
             });
         }
     });
-    (url.into(), task)
+    (url.into(), stall, AbortOnDropHandle::new(task))
 }
 
 async fn exercise(url: String) {
@@ -68,11 +88,11 @@ async fn exercise(url: String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let key = Uuid::new_v4().to_string();
-    let (proxied, link) = proxy(&url).await;
+    let (proxied, stall, link) = proxy(&url).await;
     let config = Config::new(proxied, &hex::encode(Sha256::digest(&key)))
         .unwrap()
         .with_storage_dir(tmp.path().to_owned());
-    let server = tokio::spawn(serve_on(listener, config));
+    let server = AbortOnDropHandle::new(tokio::spawn(serve_on(listener, config)));
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()
@@ -135,23 +155,35 @@ async fn exercise(url: String) {
     assert!(down.db().await.is_err());
     assert_eq!(errors().await, 3.);
 
-    // Cut the server's own connections. Once its cached queue snapshot
-    // expires, /metrics still answers, with the failures it counted.
-    link.abort();
-    let _ = link.await;
-    let outage = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let res = http.get(&metrics).send().await.unwrap();
-            assert_eq!(res.status(), 200);
-            let text = res.text().await.unwrap();
-            if !text.contains("grad_jobs_open") {
-                break text;
+    // Stall the server's own connections: open, but never answered. Once its
+    // cached queue snapshot expires, /metrics still answers within the
+    // snapshot budget, with the snapshot it gave up on counted.
+    stall.store(true, Ordering::Relaxed);
+    let until_degraded = || async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let res = http.get(&metrics).send().await.unwrap();
+                assert_eq!(res.status(), 200);
+                let text = res.text().await.unwrap();
+                if !text.contains("grad_jobs_open") {
+                    break value(&text, "grad_db_query_errors_total");
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
+        })
+        .await
+        .unwrap()
+    };
+    let stalled = until_degraded().await;
+    assert!(stalled > 3., "{stalled}");
+    // Close them: queries fail at once, and so do new connections.
+    drop(link);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while value(&scrape().await, "grad_db_query_errors_total") <= stalled {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
     .await
     .unwrap();
-    assert!(value(&outage, "grad_db_query_errors_total") > 3.);
-    server.abort();
+    drop(server);
 }

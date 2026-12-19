@@ -150,6 +150,14 @@ pub(crate) fn record_query(elapsed: Duration, failed: bool) {
     let mut queries = QUERIES.lock().unwrap_or_else(PoisonError::into_inner);
     queries.duration.observe(elapsed.as_secs_f64());
     queries.errors += u64::from(failed);
+    #[cfg(test)]
+    RECORDED.with(|n| n.set((n.get().0 + 1, n.get().1 + u64::from(failed))));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Queries and failures this thread recorded, for exact unit tests.
+    pub(crate) static RECORDED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];

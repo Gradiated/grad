@@ -572,14 +572,21 @@ fn price_metrics(body: &mut String, age: Option<Duration>) {
     }
 }
 
+/// How long a scrape waits for the queue snapshot: Prometheus gives up at
+/// 10 s by default, and the slowest prod scrape took 3.1 s.
+const SNAPSHOT_BUDGET: Duration = Duration::from_secs(5);
+
 async fn scrape(State(state): State<Arc<Metrics>>) -> Response {
-    let (snapshot, valkey, backlog) =
-        tokio::join!(state.sample(), state.store.valkey_healthy(), state.usage());
+    let (snapshot, valkey, backlog) = tokio::join!(
+        grad_store::db::watchdog(SNAPSHOT_BUDGET, state.sample()),
+        state.store.valkey_healthy(),
+        state.usage()
+    );
     // Without PostgreSQL the queue gauges are missing, but the failed queries
     // this process counted still reach the database error alert.
     let mut body = match &snapshot {
-        Ok(snapshot) => format_metrics(snapshot, &state.requests),
-        Err(_) => process_metrics(&state.requests),
+        Some(Ok(snapshot)) => format_metrics(snapshot, &state.requests),
+        _ => process_metrics(&state.requests),
     };
     job_metrics(
         &mut body,

@@ -37,7 +37,7 @@ mod page;
 mod runs;
 
 pub use datasets::DatasetRecords;
-use deadpool_postgres::{tokio_postgres, Client, Pool, PoolError, TimeoutType};
+use deadpool_postgres::{tokio_postgres, Client, Pool};
 pub use jobs::Claim;
 pub use page::RunQuery;
 use serde_json::Value;
@@ -171,23 +171,11 @@ impl Store {
         Ok(store)
     }
 
-    /// A session whose queries reach grad_db_query_* metrics. Failing to
-    /// connect counts as a failed query: in an outage no statement reaches
-    /// PostgreSQL to fail. Waiting too long for a busy pool doesn't.
+    /// A session whose queries reach grad_db_query_* metrics.
     pub async fn db(&self) -> Result<db::Client, StoreError> {
-        let start = std::time::Instant::now();
-        match self.pool.get().await {
-            Ok(client) => Ok(db::Client(client)),
-            Err(error) => {
-                if matches!(
-                    error,
-                    PoolError::Backend(_) | PoolError::Timeout(TimeoutType::Create)
-                ) {
-                    metrics::record_query(start.elapsed(), true);
-                }
-                Err(StoreError::Unavailable)
-            }
-        }
+        db::checkout(&self.pool)
+            .await
+            .map_err(|_| StoreError::Unavailable)
     }
 
     /// A session outside the query metrics, for migrations, which detach it
