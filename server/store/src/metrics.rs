@@ -256,11 +256,10 @@ impl Budget {
             return Err(StoreError::Unavailable);
         }
         let timeout = format!("SET LOCAL statement_timeout = {}", left.as_millis().max(1));
-        // Polled in order, the timeout goes out ahead of the query, in the
-        // same round trip.
-        let ((), rows) =
-            tokio::try_join!(self.answered(tx.control(&timeout)), self.answered(query))?;
-        Ok(rows)
+        // One small round trip per query. Sent together, either one failing
+        // would drop the other outside its watchdog and misrecord it.
+        self.answered(tx.control(&timeout)).await?;
+        self.answered(query).await
     }
 }
 
