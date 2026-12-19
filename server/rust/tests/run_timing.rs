@@ -366,6 +366,20 @@ async fn exercise(url: String) {
         .unwrap();
     let state = store.run("a", &run).await.unwrap().unwrap();
     assert_eq!(state["phase"], "training");
+    // Once the attempt trains, only the worker's reports change its phase:
+    // neither a retried step nor a later one ends its checkpoint.
+    store
+        .training_event(&run, &report(&lease, "checkpointing", 1))
+        .await
+        .unwrap();
+    for step in [1, 2] {
+        store
+            .metric(&claim, &json!({"step":step,"tokens":20 * step}))
+            .await
+            .unwrap();
+    }
+    let state = store.run("a", &run).await.unwrap().unwrap();
+    assert_eq!(state["phase"], "checkpointing");
 
     // A cancel doesn't time the last phase of a worker whose lease ran out,
     // even when the lease was live as the cancel began and ran out while it
@@ -470,13 +484,13 @@ async fn exercise(url: String) {
     }
     // Each phase's count, and cumulative buckets around its durations. The
     // resumed run's wait is the one queued sample under an hour, and the
-    // retained one the one over the last bound. Training after the checkpoint
-    // is the one training sample under 10 s.
+    // retained one the one over the last bound. Training after a checkpoint,
+    // and training ended by the evaluated run's checkpoint, are under 10 s.
     for (phase, count, buckets) in [
         ("queued", 8, &[("3600", 1), ("14400", 7), ("+Inf", 8)][..]),
         ("starting", 7, &[]),
         ("loading_model", 1, &[("2.5", 0), ("5", 1)]),
-        ("training", 3, &[("10", 1), ("20", 3)]),
+        ("training", 4, &[("10", 2), ("20", 4)]),
         ("checkpointing", 1, &[("2.5", 0), ("5", 1)]),
         ("evaluating", 1, &[("2.5", 0), ("5", 1)]),
     ] {

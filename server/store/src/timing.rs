@@ -89,20 +89,25 @@ pub(crate) async fn enter(
         .unwrap_or_default())
 }
 
-/// The run's latest phase and the step it began at.
-pub(crate) async fn latest(
+/// Whether `step` is the first training step of run `id`'s `attempt`: the
+/// attempt hasn't entered training, and its latest phase began at an earlier
+/// step (a step during an evaluation at that step doesn't end it).
+pub(crate) async fn first_step(
     tx: &Transaction<'_>,
     id: &str,
-) -> Result<Option<(String, i32)>, StoreError> {
+    attempt: i32,
+    step: i32,
+) -> Result<bool, StoreError> {
     let row = tx
-        .query_opt(
-            "SELECT coalesce(payload->>'phase',''),step FROM grad_job_events
-             WHERE job_id=$1 AND type='phase' ORDER BY seq DESC LIMIT 1",
-            &[&id],
+        .query_one(
+            "SELECT NOT EXISTS (SELECT FROM grad_job_events WHERE job_id=$1 AND attempt=$2
+                AND type='phase' AND payload->>'phase'='training')
+              AND coalesce((SELECT step<$3 FROM grad_job_events WHERE job_id=$1 AND type='phase'
+                ORDER BY seq DESC LIMIT 1),false)",
+            &[&id, &attempt, &step],
         )
         .await?;
-    row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
-        .transpose()
+    Ok(row.try_get(0)?)
 }
 
 /// Write a run's phase event, stamped now, and time nothing: the start of a

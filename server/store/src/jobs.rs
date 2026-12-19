@@ -445,25 +445,6 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        // A step past the step the run's latest phase began at starts
-        // training: a worker needn't report it. A late step can't end a later
-        // phase, such as an evaluation at its step or a model reload.
-        let trains = timing::latest(&tx, &claim.id)
-            .await?
-            .is_some_and(|(phase, at)| phase != "training" && step > at);
-        let timed = if trains {
-            timing::enter(
-                &tx,
-                &claim.id,
-                claim.attempt,
-                &format!("training@{step}"),
-                step,
-                &json!({"phase":"training"}),
-            )
-            .await?
-        } else {
-            Timed::default()
-        };
         let seq = event(
             &tx,
             &claim.id,
@@ -474,6 +455,23 @@ impl Store {
             metric,
         )
         .await?;
+        // An attempt's first new step starts training: a worker needn't
+        // report it. After that, the worker's reports decide, so a retried or
+        // late step can't end a later phase.
+        let timed =
+            if seq.is_some() && timing::first_step(&tx, &claim.id, claim.attempt, step).await? {
+                timing::enter(
+                    &tx,
+                    &claim.id,
+                    claim.attempt,
+                    &format!("training@{step}"),
+                    step,
+                    &json!({"phase":"training"}),
+                )
+                .await?
+            } else {
+                Timed::default()
+            };
         if let Some(seq) = seq {
             let mut metric = metric.clone();
             metric["seq"] = seq.into();
