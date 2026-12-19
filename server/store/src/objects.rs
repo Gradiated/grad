@@ -148,14 +148,21 @@ impl Failure {
     }
 }
 
+/// The store client ends each request within 30 seconds, object_store's
+/// default timeout, and retries failed ones. A call still running past that
+/// is retrying a failing store.
+const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// One object storage call, observed on grad_storage_operation_duration_seconds
-/// when dropped and counted on grad_storage_operation_errors_total unless it
-/// finished well. A call dropped unfinished counts: callers give up on a
-/// stalled store by timing it out.
+/// when dropped and counted on grad_storage_operation_errors_total when it
+/// failed.
 struct Call {
     op: &'static str,
     start: Instant,
-    failed: bool,
+    /// Whether it failed, once it finishes.
+    failed: Option<bool>,
+    /// Whether its requests are each bounded by the store client's timeout.
+    bounded: bool,
 }
 
 impl Call {
@@ -163,15 +170,29 @@ impl Call {
         Self {
             op,
             start: Instant::now(),
-            failed: true,
+            failed: None,
+            bounded: true,
         }
     }
+    fn failure(op: &'static str) -> Self {
+        let mut call = Self::start(op);
+        call.failed = Some(true);
+        call
+    }
+}
+
+/// A call dropped unfinished counts only once it has stalled: a caller that
+/// gives up sooner (a client disconnects, a lease is lost) says nothing about
+/// the store. An unbounded call times out its own attempts and reports them.
+fn counts(failed: Option<bool>, bounded: bool, elapsed: std::time::Duration) -> bool {
+    failed.unwrap_or(bounded && elapsed > STALLED)
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        crate::metrics::observe_storage(self.op, self.start.elapsed().as_secs_f64());
-        if self.failed {
+        let elapsed = self.start.elapsed();
+        crate::metrics::observe_storage(self.op, elapsed.as_secs_f64());
+        if counts(self.failed, self.bounded, elapsed) {
             crate::metrics::count_storage_error(self.op);
         }
     }
@@ -181,9 +202,26 @@ async fn observe<T>(
     op: &'static str,
     call: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, StoreError> {
+    finish(Call::start(op), call).await
+}
+
+/// An upload of a local file, whose attempts carry their own timeouts.
+async fn observe_upload(
+    op: &'static str,
+    call: impl Future<Output = Result<(), Failure>>,
+) -> Result<(), StoreError> {
     let mut timer = Call::start(op);
+    timer.bounded = false;
+    finish(timer, call).await
+}
+
+async fn finish<T>(
+    mut timer: Call,
+    call: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, StoreError> {
     let result = call.await;
-    timer.failed = matches!(&result, Err(Failure::Store(e)) if !matches!(e, StoreError::NotFound));
+    let failed = matches!(&result, Err(Failure::Store(e)) if !matches!(e, StoreError::NotFound));
+    timer.failed = Some(failed);
     result.map_err(|(Failure::Store(e) | Failure::Local(e))| e)
 }
 
@@ -225,9 +263,10 @@ impl Stream for Pages {
             // An entry already fetched with its page is no call of its own.
             Poll::Ready(entry) => {
                 let failed = entry.as_ref().is_some_and(unexpected);
-                let page = this.page.take();
-                if let Some(mut call) = page.or_else(|| failed.then(|| Call::start(this.op))) {
-                    call.failed = failed;
+                match this.page.take() {
+                    Some(mut call) => call.failed = Some(failed),
+                    None if failed => drop(Call::failure(this.op)),
+                    None => (),
                 }
             }
         }
@@ -300,7 +339,7 @@ impl Objects {
         // A storage directory that can't be opened fails the listing it serves.
         let client = self
             .client()
-            .inspect_err(|_| drop(Call::start("listOlder")))?;
+            .inspect_err(|_| drop(Call::failure("listOlder")))?;
         let lists = prefixes
             .iter()
             .map(|prefix| client.list(Some(&Path::from(*prefix))));
@@ -576,7 +615,7 @@ impl Objects {
             return self.put_file_verified(key, file, size, &sha256).await;
         }
         let path = Self::path(key)?;
-        observe("put", self.put_file_multipart(path, file)).await
+        observe_upload("put", self.put_file_multipart(path, file)).await
     }
 
     pub async fn put_file_verified(
@@ -596,9 +635,9 @@ impl Objects {
             }
             let digest = upload::digest(sha256)?;
             let upload = self.put_file_s3_single(clients, path, file, size, digest);
-            return observe("put", upload).await;
+            return observe_upload("put", upload).await;
         }
-        observe("put", self.put_file_multipart(path, file)).await
+        observe_upload("put", self.put_file_multipart(path, file)).await
     }
 
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
@@ -787,7 +826,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn only_finished_store_failures_and_cancelled_calls_count() {
+    async fn store_failures_and_stalled_calls_count() {
         use std::time::Duration;
         let count = |op: &str| {
             let ops = crate::metrics::storage_ops();
@@ -800,15 +839,22 @@ mod tests {
         let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
         let _ = observe::<()>("test-local", async { Err(Failure::local(gone)) }).await;
         let _ = observe::<()>("test-store", async { Err(StoreError::Storage.into()) }).await;
-        let stalled = observe::<()>("test-stalled", std::future::pending());
-        assert!(tokio::time::timeout(Duration::from_millis(10), stalled)
+        let cancelled = observe::<()>("test-cancelled", std::future::pending());
+        assert!(tokio::time::timeout(Duration::from_millis(10), cancelled)
             .await
             .is_err());
         assert_eq!(count("test-ok"), (1, 0));
         assert_eq!(count("test-missing"), (1, 0));
         assert_eq!(count("test-local"), (1, 0));
         assert_eq!(count("test-store"), (1, 1));
-        assert_eq!(count("test-stalled"), (1, 1));
+        assert_eq!(count("test-cancelled"), (1, 0));
+        // Dropped unfinished, a call counts only once it has stalled, and an
+        // upload never does: it times out its own attempts.
+        let (quick, slow) = (Duration::from_secs(5), Duration::from_secs(31));
+        assert!(!counts(None, true, quick));
+        assert!(counts(None, true, slow));
+        assert!(!counts(None, false, slow));
+        assert!(counts(Some(true), false, quick) && !counts(Some(false), true, slow));
 
         // A source file that is gone is not a storage failure.
         let dir = tempfile::tempdir().unwrap();
