@@ -133,7 +133,8 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
-    // An alert's `expr`, on its line or as the block indented below it.
+    // An alert's `expr`: its line and every line indented below its key, which
+    // covers any block header (`|`, `>-`, a trailing comment) and plain scalars.
     let file = "server/helm/grad/templates/prometheusrule.yaml";
     let (mut alert, mut block) = (String::new(), None);
     for line in source(file).lines() {
@@ -142,7 +143,7 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
             alert = name.trim().to_owned();
         }
         if let Some(expr) = line.trim_start().strip_prefix("expr:") {
-            block = matches!(expr.trim(), "|" | "|-" | ">" | ">-").then_some(indent);
+            block = Some(indent);
             read(file, &alert, expr);
         } else if block.is_some_and(|key| indent > key || line.trim().is_empty()) {
             read(file, &alert, line);
