@@ -1,2 +1,0 @@
-# Pin the SDK used by this version of the paper driver.
-grad-sdk==0.7.0

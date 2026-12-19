@@ -1,4 +1,4 @@
-//! A real offline checkout, with the current repository as the Git source.
+//! A real offline checkout, with a small OpenFrontier fixture or a local clone.
 use serde_json::Value;
 use std::{
     fs,
@@ -30,14 +30,98 @@ fn run(dir: &Path, args: &[&str]) -> Value {
     serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].take()
 }
 
+// Clone locally when testing against the full public catalog. CI stays offline.
+fn source_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .current_dir(dir.path())
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    if let Ok(source) = std::env::var("OPENFRONTIER_TEST_REPO") {
+        git(&[
+            "clone",
+            "-q",
+            "--local",
+            "--no-hardlinks",
+            "--",
+            &source,
+            ".",
+        ]);
+        return dir;
+    }
+    let write = |file: &str, body: &str| {
+        let path = dir.path().join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    write(
+        "papers/dr-grpo/paper.toml",
+        r#"
+name = "dr-grpo"
+model = "qwen/qwen3.5-2b"
+environment = "math-reasoning"
+benchmarks = ["math500"]
+variants = ["grpo", "dr-grpo"]
+steps = 4
+group_size = 4
+max_tokens = 256
+seed = 11
+max_cost_usd = 2.0
+[experiments.ablation]
+variants = ["grpo", "fixed-length", "center-only", "dr-grpo"]
+[experiments.long-answers]
+variants = ["grpo", "dr-grpo"]
+max_tokens = 1024
+benchmarks = ["gsm8k"]
+"#,
+    );
+    write(
+        "papers/dr-grpo/README.md",
+        "../../docs/assets/fork-with-grad.svg",
+    );
+    write("docs/assets/fork-with-grad.svg", "<svg/>");
+    for name in ["train.py", "experiments.py"] {
+        write(&format!("papers/dr-grpo/{name}"), "# example");
+    }
+    for name in [
+        "training.py",
+        "paper_runtime.py",
+        "check.py",
+        "requirements.txt",
+    ] {
+        write(&format!("papers/_shared/{name}"), "# shared");
+    }
+    write("environments/math-reasoning/environment.py", "");
+    write("environments/math-reasoning/tasks.jsonl", "{}");
+    for name in ["math500", "gsm8k"] {
+        write(
+            &format!("benchmarks/{name}/benchmark.toml"),
+            &format!("dataset='{name}'\nsamples=1\ntemperature=0.0\nmax_tokens=512"),
+        );
+    }
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "Fixture",
+    ]);
+    dir
+}
+
 #[test]
 fn every_paper_forks_and_plans_without_credentials_or_python() {
     let home = tempfile::tempdir().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let repo = source_repo();
+    let source = repo.path().to_str().unwrap();
     let list = run(home.path(), &["papers", "list", "--source", source]);
     let papers = list["papers"].as_array().unwrap();
     let expected = fs::read_dir(Path::new(source).join("papers"))
@@ -45,7 +129,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         .filter_map(|dir| dir.ok())
         .filter(|dir| dir.path().join("paper.toml").is_file())
         .count();
-    assert!(expected >= 104);
+    assert!(expected > 0);
     assert_eq!(
         papers.len(),
         expected,
@@ -65,7 +149,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         assert!(root.join("check.py").is_file());
         assert_eq!(
             fs::read(root.join("training.py")).unwrap(),
-            include_bytes!("../../sdks/python/grad/training.py").as_slice()
+            fs::read(repo.path().join("papers/_shared/training.py")).unwrap()
         );
         assert!(root.join("requirements.txt").is_file());
         if slug == "dr-grpo" {
@@ -138,11 +222,8 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
 #[test]
 fn independent_pulls_do_not_require_a_paper() {
     let home = tempfile::tempdir().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_str()
-        .unwrap();
+    let repo = source_repo();
+    let source = repo.path().to_str().unwrap();
     for (kind, name, file) in [
         ("envs", "grad/math-reasoning", "environment.py"),
         ("benchmarks", "grad/gsm8k", "benchmark.toml"),
@@ -166,7 +247,8 @@ fn independent_pulls_do_not_require_a_paper() {
 #[cfg(unix)]
 fn paper_driver_unwinds_when_cli_is_killed() {
     let dir = tempfile::tempdir().unwrap();
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let repo = source_repo();
+    let source = repo.path();
     run(
         dir.path(),
         &[

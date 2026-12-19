@@ -134,7 +134,7 @@ class SelfHostedLiveTests(_LiveCase):
         # The SDK README's Python blocks, run as written (the quickstart uses the dev model).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
-        self.assertEqual(len(blocks), 8)
+        self.assertEqual(len(blocks), 9)
         # Direct training has its own CPU smoke test. The server quickstart follows it.
         local_example = blocks.pop(0)
         self.assertIn("local.train(", local_example)

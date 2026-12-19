@@ -85,7 +85,7 @@ impl Library {
                     "--depth=1",
                     "--no-tags",
                     "--no-checkout",
-                    "https://github.com/Gradiated/grad.git",
+                    "https://github.com/Gradiated/OpenFrontier.git",
                     ".",
                 ],
             )?;
@@ -105,7 +105,6 @@ impl Library {
                 "benchmarks",
                 "environments",
                 "docs/assets",
-                "sdks/python/grad/training.py",
             ],
         )?;
         let mut files = BTreeMap::new();
@@ -131,7 +130,7 @@ impl Library {
         let id = self
             .files
             .get(path)
-            .ok_or_else(|| CliError::usage(format!("Missing {path} in Grad library")))?;
+            .ok_or_else(|| CliError::usage(format!("Missing {path} in OpenFrontier")))?;
         git(&self.root, &["cat-file", "blob", id])
     }
 
@@ -172,7 +171,7 @@ impl Library {
             found = true;
         }
         if !found {
-            return Err(CliError::usage(format!("Missing {prefix} in Grad library")));
+            return Err(CliError::usage(format!("Missing {prefix} in OpenFrontier")));
         }
         Ok(())
     }
@@ -180,10 +179,6 @@ impl Library {
     fn checkout(&self, name: &str, root: &Path) -> CliResult<Paper> {
         let paper = self.paper(name)?;
         self.copy("papers/_shared/", root)?;
-        let helpers = "sdks/python/grad/training.py";
-        if self.files.contains_key(helpers) {
-            fs::write(root.join("training.py"), self.read(helpers)?)?;
-        }
         self.copy(&format!("papers/{name}/"), root)?;
         let mut paths = std::collections::BTreeSet::new();
         for selected in
@@ -315,7 +310,8 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
         serde_json::to_string_pretty(&lock).unwrap() + "\n",
     )?;
     fs::rename(temp.path(), &dest)?;
-    ctx.out.line(format!("{name} · grad@{:.8}", lib.revision));
+    ctx.out
+        .line(format!("{name} · OpenFrontier@{:.8}", lib.revision));
     let mut result = json!({"path":dest,"name":name,"revision":lib.revision,"next":next});
     if let Some(paper) = paper {
         ctx.out.line(format!(

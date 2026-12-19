@@ -366,7 +366,7 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: DatasetsCmd,
     },
 
-    /// List or fork editable training examples from the Grad library
+    /// List or fork editable training examples from OpenFrontier
     Papers {
         #[command(subcommand)]
         action: PapersCmd,
@@ -2830,7 +2830,7 @@ pub enum BenchmarksCmd {
 
 #[derive(Args, Debug)]
 pub struct LibrarySource {
-    /// Read HEAD of a local Grad Git checkout instead of the public default branch
+    /// Read HEAD of a local OpenFrontier Git checkout instead of the public default branch
     #[arg(long, value_name = "DIR")]
     pub source: Option<PathBuf>,
 }

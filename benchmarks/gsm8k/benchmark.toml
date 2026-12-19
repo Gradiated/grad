@@ -1,6 +1,0 @@
-# Imported by grad datasets import benchmark gsm8k. Inherits its pinned grader.
-dataset = "gsm8k"
-samples = 1
-temperature = 0.0
-max_tokens = 1024
-sampler_max_cost_usd = 2.0

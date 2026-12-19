@@ -175,7 +175,7 @@ def train(trainer, tasks, *, steps=4):
     supervise(trainer, tasks, steps, examples)
 ```
 
-For more control, call `rollouts` and `update` inside your own loop. Subclass `grad.Environment` for stateful interactions or `grad.losses.CustomLoss` for a new differentiable loss. A [paper fork](../../papers/README.md) includes an editable copy of these helpers in `training.py`.
+For more control, call `rollouts` and `update` inside your own loop. Subclass `grad.Environment` for stateful interactions or `grad.losses.CustomLoss` for a new differentiable loss. A [paper fork](https://github.com/Gradiated/OpenFrontier/tree/main/papers) includes an editable copy of these helpers in `training.py`.
 
 ### Custom losses (`grad-sdk[torch]`)
 

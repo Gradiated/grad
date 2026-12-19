@@ -1,5 +1,0 @@
-.grad/
-.venv/
-__pycache__/
-.env
-train.jsonl

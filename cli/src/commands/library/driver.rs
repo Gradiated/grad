@@ -44,7 +44,10 @@ pub(crate) async fn run_python(
     mut plan: serde_json::Value,
 ) -> CliResult<serde_json::Value> {
     let scratch;
-    let mut cmd = if let Some(py) = std::env::var_os("GRAD_PYTHON") {
+    let interpreter = std::env::var_os("GRAD_PYTHON");
+    #[cfg(unix)]
+    let via_uv = interpreter.is_none();
+    let mut cmd = if let Some(py) = interpreter {
         tokio::process::Command::new(py)
     } else {
         let mut cmd = driver.uv_command(plan["local_teacher"].is_string());
@@ -110,7 +113,7 @@ pub(crate) async fn run_python(
         child.wait_with_output().await?
     };
     #[cfg(unix)]
-    let output = wait_for_driver(child, shutdown, hangup).await?;
+    let output = wait_for_driver(child, shutdown, hangup, via_uv).await?;
     if !output.status.success() {
         return Err(CliError::general(
             if matches!(driver, Driver::Benchmark(_)) {
@@ -157,8 +160,9 @@ async fn wait_for_driver(
     child: tokio::process::Child,
     mut shutdown: tokio::sync::broadcast::Receiver<rustix::process::Signal>,
     hangup: Option<tokio::signal::unix::Signal>,
+    via_uv: bool,
 ) -> CliResult<std::process::Output> {
-    use rustix::process::{kill_process_group, Pid, Signal};
+    use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 
     let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
     let wait = child.wait_with_output();
@@ -173,9 +177,12 @@ async fn wait_for_driver(
             }
         } => 129,
     };
-    // uv and Python share a process group separate from the terminal. Give
-    // Python a chance to release any trainer or sampler before forcing exit.
-    let _ = kill_process_group(pid, Signal::INT);
+    // uv forwards SIGINT. A second interrupt could cut short trainer cleanup.
+    if via_uv {
+        let _ = kill_process(pid, Signal::INT);
+    } else {
+        let _ = kill_process_group(pid, Signal::INT);
+    }
     if tokio::time::timeout(std::time::Duration::from_secs(30), &mut wait)
         .await
         .is_err()
