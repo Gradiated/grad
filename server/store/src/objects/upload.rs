@@ -1,4 +1,4 @@
-use super::{err, Objects, S3Clients, StoreError};
+use super::{err, observe, Objects, S3Clients, StoreError};
 use aws_credential_types::Credentials;
 use aws_sigv4::{
     http_request::{
@@ -36,7 +36,7 @@ impl Objects {
         };
         let path = Self::path(key)?;
         let digest = digest(sha256)?;
-        self.observe("presignUpload", async {
+        observe("presignUpload", async {
             Ok(clients.sign_put(&path, digest, size, for_client).await?)
         })
         .await

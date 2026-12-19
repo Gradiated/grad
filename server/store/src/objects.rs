@@ -148,10 +148,23 @@ impl Failure {
     }
 }
 
-/// The store client ends each request within 30 seconds, object_store's
-/// default timeout, and retries failed ones. A call still running past that
-/// is retrying a failing store.
-const STALLED: std::time::Duration = std::time::Duration::from_secs(30);
+tokio::task_local! {
+    /// When the caller gives up on the storage calls it makes.
+    static DEADLINE: Instant;
+}
+
+/// Runs `work` until `deadline`. A storage call still running then counts as
+/// failed: the store was too slow for its caller.
+async fn within<T>(
+    deadline: Instant,
+    work: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    let timed = tokio::time::timeout_at(deadline.into(), work);
+    DEADLINE
+        .scope(deadline, timed)
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+}
 
 /// One object storage call, observed on grad_storage_operation_duration_seconds
 /// when dropped and counted on grad_storage_operation_errors_total when it
@@ -161,34 +174,33 @@ struct Call {
     start: Instant,
     /// Whether it failed, once it finishes.
     failed: Option<bool>,
-    /// Whether its requests are each bounded by the store client's timeout.
-    bounded: bool,
+    deadline: Option<Instant>,
     /// Failed on a local file before it reached the store: not observed.
     local: bool,
 }
 
 impl Call {
-    fn start(op: &'static str, bounded: bool) -> Self {
+    fn start(op: &'static str) -> Self {
         Self {
             op,
             start: Instant::now(),
             failed: None,
-            bounded,
+            deadline: DEADLINE.try_with(|d| *d).ok(),
             local: false,
         }
     }
     fn failure(op: &'static str) -> Self {
-        let mut call = Self::start(op, false);
+        let mut call = Self::start(op);
         call.failed = Some(true);
         call
     }
 }
 
-/// A call dropped unfinished counts only once it has stalled: a caller that
-/// gives up sooner (a client disconnects, a lease is lost) says nothing about
-/// the store. An unbounded call times out its own attempts and reports them.
-fn counts(failed: Option<bool>, bounded: bool, elapsed: std::time::Duration) -> bool {
-    failed.unwrap_or(bounded && elapsed > STALLED)
+/// A call dropped unfinished counts only once its caller's deadline passed.
+/// A caller that drops it for its own reasons (a client disconnects, a lease
+/// is lost) says nothing about the store.
+fn counts(failed: Option<bool>, deadline: Option<Instant>, now: Instant) -> bool {
+    failed.unwrap_or_else(|| deadline.is_some_and(|d| now >= d))
 }
 
 impl Drop for Call {
@@ -196,20 +208,18 @@ impl Drop for Call {
         if self.local {
             return;
         }
-        let elapsed = self.start.elapsed();
-        crate::metrics::observe_storage(self.op, elapsed.as_secs_f64());
-        if counts(self.failed, self.bounded, elapsed) {
+        crate::metrics::observe_storage(self.op, self.start.elapsed().as_secs_f64());
+        if counts(self.failed, self.deadline, Instant::now()) {
             crate::metrics::count_storage_error(self.op);
         }
     }
 }
 
-/// An upload of a local file, whose attempts carry their own timeouts.
-async fn observe_upload(
+async fn observe<T>(
     op: &'static str,
-    call: impl Future<Output = Result<(), Failure>>,
-) -> Result<(), StoreError> {
-    finish(Call::start(op, false), call).await
+    call: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, StoreError> {
+    finish(Call::start(op), call).await
 }
 
 async fn finish<T>(
@@ -229,7 +239,6 @@ pub(crate) type Listing = BoxStream<'static, Result<ObjectMeta, StoreError>>;
 /// One prefix's listing. Each page it waits for, its empty last one too, is one call.
 struct Pages {
     op: &'static str,
-    bounded: bool,
     entries: BoxStream<'static, object_store::Result<ObjectMeta>>,
     page: Option<Call>,
 }
@@ -237,11 +246,9 @@ struct Pages {
 fn pages(
     lists: Vec<BoxStream<'static, object_store::Result<ObjectMeta>>>,
     op: &'static str,
-    bounded: bool,
 ) -> Listing {
     let pages = lists.into_iter().map(move |entries| Pages {
         op,
-        bounded,
         entries,
         page: None,
     });
@@ -259,8 +266,7 @@ impl Stream for Pages {
             .map(|entry| entry.map(|e| e.map_err(err)));
         match &poll {
             Poll::Pending => {
-                let (op, bounded) = (this.op, this.bounded);
-                this.page.get_or_insert_with(|| Call::start(op, bounded));
+                this.page.get_or_insert_with(|| Call::start(this.op));
             }
             // An entry already fetched with its page is no call of its own.
             Poll::Ready(entry) => {
@@ -280,7 +286,32 @@ impl Stream for Pages {
 struct Body {
     op: &'static str,
     bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
-    failed: bool,
+    /// Failed or read to the end.
+    settled: bool,
+    deadline: Option<Instant>,
+}
+
+impl Body {
+    fn new(
+        op: &'static str,
+        bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
+    ) -> Self {
+        Self {
+            op,
+            bytes,
+            settled: false,
+            deadline: DEADLINE.try_with(|d| *d).ok(),
+        }
+    }
+}
+
+/// Dropped mid-read once its caller's deadline passed, the store was too slow.
+impl Drop for Body {
+    fn drop(&mut self) {
+        if !self.settled && counts(None, self.deadline, Instant::now()) {
+            crate::metrics::count_storage_error(self.op);
+        }
+    }
 }
 
 impl Stream for Body {
@@ -289,9 +320,13 @@ impl Stream for Body {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let poll = this.bytes.poll_next_unpin(cx);
-        if matches!(poll, Poll::Ready(Some(Err(_)))) && !this.failed {
-            this.failed = true;
-            crate::metrics::count_storage_error(this.op);
+        match &poll {
+            Poll::Ready(Some(Err(_))) if !this.settled => {
+                this.settled = true;
+                crate::metrics::count_storage_error(this.op);
+            }
+            Poll::Ready(None) => this.settled = true,
+            _ => (),
         }
         poll
     }
@@ -337,17 +372,6 @@ impl Objects {
             .into_iter()
             .filter(move |op| s3 || !op.starts_with("presign"))
     }
-    /// Only the S3 client times out its requests; a directory has no such bound.
-    fn bounded(&self) -> bool {
-        matches!(self, Self::S3(_))
-    }
-    async fn observe<T>(
-        &self,
-        op: &'static str,
-        call: impl Future<Output = Result<T, Failure>>,
-    ) -> Result<T, StoreError> {
-        finish(Call::start(op, self.bounded()), call).await
-    }
     pub(crate) fn list(&self, prefixes: &[&str]) -> Result<Listing, StoreError> {
         // A storage directory that can't be opened fails the listing it serves.
         let client = self
@@ -356,7 +380,7 @@ impl Objects {
         let lists = prefixes
             .iter()
             .map(|prefix| client.list(Some(&Path::from(*prefix))));
-        Ok(pages(lists.collect(), "listOlder", self.bounded()))
+        Ok(pages(lists.collect(), "listOlder"))
     }
     /// The upload checksum covers bytes, not whether DuckDB can read them.
     /// Never hold a PostgreSQL connection while downloading or decoding.
@@ -373,12 +397,12 @@ impl Objects {
             .await
             .map_err(|_| StoreError::Unavailable)?
             .map_err(|_| StoreError::Unavailable)?;
-        tokio::time::timeout(Duration::from_secs(60 + size / 524_288), async {
+        let deadline = Instant::now() + Duration::from_secs(60 + size / 524_288);
+        within(deadline, async {
             self.check_import_part(key, size, rows).await?;
             self.decode_upload(key, digest, rows, permit).await
         })
         .await
-        .map_err(|_| StoreError::Unavailable)?
     }
 
     async fn decode_upload(
@@ -537,7 +561,7 @@ impl Objects {
     }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
         let path = Self::path(key)?;
-        self.observe("get", async {
+        observe("get", async {
             let object = self.client()?.get(&path).await.map_err(err)?;
             Ok(object.bytes().await.map_err(err)?.to_vec())
         })
@@ -545,7 +569,7 @@ impl Objects {
     }
     pub async fn put(&self, key: &str, data: Vec<u8>) -> Result<(), StoreError> {
         let path = Self::path(key)?;
-        self.observe("put", async {
+        observe("put", async {
             self.client()?.put(&path, data.into()).await.map_err(err)?;
             Ok(())
         })
@@ -553,7 +577,7 @@ impl Objects {
     }
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let path = Self::path(key)?;
-        self.observe("delete", async {
+        observe("delete", async {
             Ok(self.client()?.delete(&path).await.map_err(err)?)
         })
         .await
@@ -563,7 +587,7 @@ impl Objects {
     }
     pub(crate) async fn head_meta(&self, key: &str) -> Result<ObjectMeta, StoreError> {
         let path = Self::path(key)?;
-        self.observe("head", async {
+        observe("head", async {
             Ok(self.client()?.head(&path).await.map_err(err)?)
         })
         .await
@@ -576,7 +600,7 @@ impl Objects {
         path: &Path,
         range: std::ops::Range<u64>,
     ) -> Result<bytes::Bytes, StoreError> {
-        self.observe("getRange", async {
+        observe("getRange", async {
             Ok(self.client()?.get_range(path, range).await.map_err(err)?)
         })
         .await
@@ -608,16 +632,11 @@ impl Objects {
         StoreError,
     > {
         let path = Self::path(key)?;
-        let bytes = self
-            .observe("getStream", async {
-                Ok(self.client()?.get(&path).await.map_err(err)?.into_stream())
-            })
-            .await?;
-        Ok(Body {
-            op: "getStream",
-            bytes,
-            failed: false,
+        let bytes = observe("getStream", async {
+            Ok(self.client()?.get(&path).await.map_err(err)?.into_stream())
         })
+        .await?;
+        Ok(Body::new("getStream", bytes))
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
         if matches!(self, Self::S3(_)) {
@@ -629,7 +648,7 @@ impl Objects {
             return self.put_file_verified(key, file, size, &sha256).await;
         }
         let path = Self::path(key)?;
-        observe_upload("put", self.put_file_multipart(path, file)).await
+        observe("put", self.put_file_multipart(path, file)).await
     }
 
     pub async fn put_file_verified(
@@ -649,9 +668,9 @@ impl Objects {
             }
             let digest = upload::digest(sha256)?;
             let upload = self.put_file_s3_single(clients, path, file, size, digest);
-            return observe_upload("put", upload).await;
+            return observe("put", upload).await;
         }
-        observe_upload("put", self.put_file_multipart(path, file)).await
+        observe("put", self.put_file_multipart(path, file)).await
     }
 
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
@@ -788,7 +807,7 @@ impl Objects {
         use object_store::signer::Signer;
         let path = Self::path(key)?;
         let ttl = std::time::Duration::from_secs(seconds);
-        self.observe("presignDownload", async {
+        observe("presignDownload", async {
             let url = client
                 .signed_url(http::Method::GET, &path, ttl)
                 .await
@@ -835,7 +854,7 @@ async fn hash_file(path: &std::path::Path) -> Result<(u64, String), StoreError> 
 impl Objects {
     pub async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
         let (from, to) = (Self::path(from)?, Self::path(to)?);
-        self.observe("copy", async {
+        observe("copy", async {
             Ok(self.client()?.copy(&from, &to).await.map_err(err)?)
         })
         .await
@@ -847,7 +866,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn store_failures_and_stalled_calls_count() {
+    async fn store_failures_and_timed_out_calls_count() {
         use std::time::Duration;
         let count = |op: &str| {
             let ops = crate::metrics::storage_ops();
@@ -855,35 +874,46 @@ mod tests {
             (calls, ops.errors.get(op).copied().unwrap_or(0))
         };
         // Ops no real call uses, so parallel tests can't move them.
-        let dir = tempfile::tempdir().unwrap();
-        let objects = Objects::local(dir.path().into());
-        let _ = objects.observe("test-ok", async { Ok(()) }).await;
-        let missing =
-            objects.observe::<()>("test-missing", async { Err(StoreError::NotFound.into()) });
-        let _ = missing.await;
+        let _ = observe("test-ok", async { Ok(()) }).await;
+        let _ = observe::<()>("test-missing", async { Err(StoreError::NotFound.into()) }).await;
         let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
-        let _ = objects
-            .observe::<()>("test-local", async { Err(Failure::local(gone)) })
-            .await;
-        let failed = objects.observe::<()>("test-store", async { Err(StoreError::Storage.into()) });
-        let _ = failed.await;
-        let cancelled = objects.observe::<()>("test-cancelled", std::future::pending());
+        let _ = observe::<()>("test-local", async { Err(Failure::local(gone)) }).await;
+        let _ = observe::<()>("test-store", async { Err(StoreError::Storage.into()) }).await;
+        // A caller that gives up for its own reasons says nothing about the store.
+        let cancelled = observe::<()>("test-cancelled", std::future::pending());
         assert!(tokio::time::timeout(Duration::from_millis(10), cancelled)
             .await
             .is_err());
+        // A call still running at its caller's deadline was too slow.
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let slow = observe::<()>("test-deadline", std::future::pending());
+        let timed_out = within(deadline, slow);
+        assert!(matches!(timed_out.await, Err(StoreError::Unavailable)));
+        let reading = within(deadline + Duration::from_millis(10), async {
+            Ok(Body::new(
+                "test-reading",
+                futures_util::stream::pending().boxed(),
+            ))
+        });
+        let body = reading.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(body);
         assert_eq!(count("test-ok"), (1, 0));
         assert_eq!(count("test-missing"), (1, 0));
         assert_eq!(count("test-local"), (0, 0));
         assert_eq!(count("test-store"), (1, 1));
         assert_eq!(count("test-cancelled"), (1, 0));
-        // Dropped unfinished, a call counts only once it has stalled. Uploads
-        // time out their own attempts, and a directory has no request bound.
-        let (quick, slow) = (Duration::from_secs(5), Duration::from_secs(31));
-        assert!(!counts(None, true, quick));
-        assert!(counts(None, true, slow));
-        assert!(!counts(None, false, slow) && !objects.bounded());
-        assert!(counts(Some(true), false, quick) && !counts(Some(false), true, slow));
+        assert_eq!(count("test-deadline"), (1, 1));
+        assert_eq!(count("test-reading"), (0, 1));
+        let now = Instant::now();
+        let (past, later) = (now - Duration::from_secs(1), now + Duration::from_secs(1));
+        assert!(!counts(None, None, now) && !counts(None, Some(later), now));
+        assert!(counts(None, Some(past), now) && counts(Some(true), None, now));
+        assert!(!counts(Some(false), Some(past), now));
 
+        // A source file that is gone is not a storage failure.
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Objects::local(dir.path().into());
         // A source file that is gone is not a storage failure.
         let missing = dir.path().join("missing");
         let path = Objects::path("ws/a/b").unwrap();
@@ -896,20 +926,19 @@ mod tests {
                 .filter_map(|()| async { None })
                 .boxed()
         };
-        let listing = pages(vec![empty(), empty(), empty()], "test-list", true);
+        let listing = pages(vec![empty(), empty(), empty()], "test-list");
         assert_eq!(listing.collect::<Vec<_>>().await.len(), 0);
         assert_eq!(count("test-list"), (3, 0));
 
         // A read error counts once; the call's duration was observed on open.
-        let broken = Body {
-            op: "test-body",
-            bytes: futures_util::stream::iter((0..3).map(|i| match i {
+        let broken = Body::new(
+            "test-body",
+            futures_util::stream::iter((0..3).map(|i| match i {
                 0 => Ok(bytes::Bytes::from_static(b"x")),
                 _ => Err(object_store::Error::NotImplemented),
             }))
             .boxed(),
-            failed: false,
-        };
+        );
         assert_eq!(broken.collect::<Vec<_>>().await.len(), 3);
         assert_eq!(count("test-body"), (0, 1));
     }
@@ -938,7 +967,6 @@ mod tests {
         let clients = S3Clients::new(b, Some("http://127.0.0.1:18786".into())).unwrap();
         let objects = Objects::S3(Arc::new(clients));
         assert_eq!(objects.ops().collect::<Vec<_>>(), STORAGE_OPS);
-        assert!(objects.bounded());
         let key = "ws/team/data.parquet";
         let worker = objects.signed_get(key).await.unwrap().unwrap();
         let user = objects.public_get(key, 900).await.unwrap().unwrap();
