@@ -302,7 +302,8 @@ impl Reviewer {
     /// Runs `review` on its own task, counts it, then records its outcome in
     /// the cache. The task finishes even if the request is dropped first, so
     /// every review is counted and cached. With 8 already in flight, it
-    /// refuses (`saturated`) without calling Kubernetes.
+    /// refuses (`saturated`) without calling Kubernetes; like any failed
+    /// review, that falls back to a recent pass.
     async fn verify(
         self: &Arc<Self>,
         digest: [u8; 32],
@@ -311,7 +312,8 @@ impl Reviewer {
     ) -> Result<Option<Worker>> {
         let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
             lock(self.reviews).results[Outcome::Saturated as usize] += 1;
-            return Err(unavailable());
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            return self.settle(digest, expiry, now, Err(unavailable())).await;
         };
         let (reviewer, in_flight) = (self.clone(), InFlight::enter(self.reviews, permit));
         let task = tokio::spawn(async move {
@@ -330,7 +332,10 @@ impl Reviewer {
             Ok(result) => result,
             // A panic still fails the request; it never takes the outage fallback.
             Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(_) => Err(unavailable()),
+            Err(_) => {
+                let now = OffsetDateTime::now_utc().unix_timestamp();
+                self.settle(digest, expiry, now, Err(unavailable())).await
+            }
         }
     }
 
@@ -578,13 +583,19 @@ mod tests {
                 .unwrap()
         };
         let api = (api_server().await, client(Duration::from_secs(10)));
-        // An API server that never answers, as when it is unreachable. Its port
-        // stays bound, so no other test is given it.
+        // An API server that accepts connections but never answers, as when it
+        // is unreachable. Its port stays bound, so no other test is given it.
         let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let unreachable = (
             format!("http://{}/", silent.local_addr().unwrap()),
             client(Duration::from_millis(200)),
         );
+        let silent = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((connection, _)) = silent.accept().await {
+                open.push(connection);
+            }
+        });
         let ask = |(url, client): &(String, reqwest::Client), token: &'static str| {
             let (reviewer, url, client) = (reviewer.clone(), url.clone(), client.clone());
             async move { reviewer.ask(&client, &url, "own", token).await }
@@ -596,7 +607,7 @@ mod tests {
         assert!(key(forged).is_none());
         let failed = reviewer.verify(digest(3), exp, ask(&unreachable, "valid"));
         assert!(failed.await.is_err());
-        drop(silent);
+        silent.abort();
         // A review that panics is an error, and the panic still fails its request.
         let panicked = tokio::spawn({
             let reviewer = reviewer.clone();
@@ -648,14 +659,24 @@ mod tests {
             })
         };
         until(|r| r.in_flight == 8).await.unwrap();
-        let ninth = reviewer
-            .verify(digest(8), exp, async {
+        let ninth = |n| {
+            reviewer.verify(digest(n), exp, async {
                 unreachable!("a saturated review must not call Kubernetes")
             })
-            .await;
-        assert_eq!(ninth.err().unwrap().code(), "worker_auth_unavailable");
+        };
+        assert_eq!(
+            ninth(8).await.err().unwrap().code(),
+            "worker_auth_unavailable"
+        );
+        // A token that passed 2 minutes ago still works while reviews are refused.
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        reviewer
+            .settle(digest(9), exp, now - 120, Ok(Some(worker())))
+            .await
+            .unwrap();
+        assert!(key(ninth(9).await).is_some());
         let reviews = counts(&reviewer);
-        assert_eq!(results(&reviews)[3], ("saturated", 1));
+        assert_eq!(results(&reviews)[3], ("saturated", 2));
         assert_eq!(reviews.in_flight, 8);
         // Drop one request mid-review: its review still runs to its answer,
         // is counted and caches its pass.
@@ -681,7 +702,7 @@ mod tests {
                 ("authenticated", 8),
                 ("rejected", 0),
                 ("error", 0),
-                ("saturated", 1)
+                ("saturated", 2)
             ]
         );
         // These reviews made no call to Kubernetes, so none is timed.
