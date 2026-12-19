@@ -315,6 +315,19 @@ async fn exercise(url: String) {
         .unwrap()
         .unwrap();
     assert_eq!(job["id"].as_str(), Some(run.as_str()));
+    // A step posted before a model reload, arriving after it, doesn't end it.
+    let lease = json!({"worker_id":"resumed","worker_key":"resumed","attempt":1});
+    store
+        .training_event(&run, &report(&lease, "loading_model", 0))
+        .await
+        .unwrap();
+    let claim = store.training_lease(&run, &lease).await.unwrap();
+    store
+        .metric(&claim, &json!({"step":0,"tokens":10}))
+        .await
+        .unwrap();
+    let state = store.run("a", &run).await.unwrap().unwrap();
+    assert_eq!(state["phase"], "loading_model");
 
     // Event retention keeps a waiting run's phases: its wait is still timed.
     let run = queued_run(&store, &pg, &ds, &plan).await;
@@ -421,7 +434,7 @@ async fn exercise(url: String) {
     // is the one training sample under 10 s.
     for (phase, count, buckets) in [
         ("queued", 8, &[("3600", 1), ("14400", 7), ("+Inf", 8)][..]),
-        ("starting", 5, &[]),
+        ("starting", 6, &[]),
         ("loading_model", 1, &[("2.5", 0), ("5", 1)]),
         ("training", 3, &[("10", 1), ("20", 3)]),
         ("checkpointing", 1, &[("2.5", 0), ("5", 1)]),

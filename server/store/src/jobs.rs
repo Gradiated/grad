@@ -450,15 +450,12 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        // A step ends setup, and starts training after any phase the worker
-        // reported at an earlier step: a worker needn't report training. A
-        // step during an evaluation at the same step doesn't end it.
+        // A step past the step the run's latest phase began at starts
+        // training: a worker needn't report it. A late step can't end a later
+        // phase, such as an evaluation at its step or a model reload.
         let trains = timing::latest(&tx, &claim.id)
             .await?
-            .is_some_and(|(phase, at)| {
-                matches!(phase.as_str(), "starting" | "loading_model")
-                    || (phase != "training" && step > at)
-            });
+            .is_some_and(|(phase, at)| phase != "training" && step > at);
         let timed = if trains {
             timing::enter(
                 &tx,
