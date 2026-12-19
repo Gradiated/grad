@@ -20,6 +20,7 @@ RECIPES = [
     "rl_math.py",
     "rl_tools_calculator.py",
     "rl_mcp_agent.py",
+    "rl_mcp_http_agent.py",
     "on_policy_distillation.py",
     "preference_dpo.py",
     "proxy_coding_agent.py",
