@@ -687,7 +687,7 @@ async fn harbor_eval(
         ));
     }
     let count = a.limit.map_or(tasks.len(), |n| tasks.len().min(n as usize));
-    let digest = super::library::task_digest(root)?;
+    let digest = super::library::task_digest(root, &tasks)?;
     let harbor = json!({"root":root.canonicalize()?, "max_turns": turns, "tools":tools, "tasks_sha256":digest});
     if a.plan {
         ctx.out.line(format!(

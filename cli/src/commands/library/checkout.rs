@@ -84,7 +84,7 @@ struct Library {
     _temp: tempfile::TempDir,
     root: PathBuf,
     revision: String,
-    files: BTreeMap<String, Entry>,
+    files: BTreeMap<Vec<u8>, Entry>,
 }
 
 impl Library {
@@ -125,12 +125,15 @@ impl Library {
             ],
         )?;
         let mut files = BTreeMap::new();
-        let tree = std::str::from_utf8(&tree)
-            .map_err(|_| CliError::usage("Use UTF-8 paths in the library"))?;
-        for row in tree.split_terminator('\0') {
-            let (meta, path) = row
-                .split_once('\t')
+        // Git paths are bytes. Decode a path only after selecting its package.
+        for row in tree.split(|&byte| byte == 0).filter(|row| !row.is_empty()) {
+            let tab = row
+                .iter()
+                .position(|&b| b == b'\t')
                 .ok_or_else(|| CliError::usage("Invalid Git tree entry"))?;
+            let meta = std::str::from_utf8(&row[..tab])
+                .map_err(|_| CliError::usage("Invalid Git tree metadata"))?;
+            let path = &row[tab + 1..];
             // Only reject unsupported entries when their package is selected.
             let entry = if let Some(id) = meta
                 .strip_prefix("100644 blob ")
@@ -157,9 +160,15 @@ impl Library {
         })
     }
 
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .keys()
+            .filter_map(|path| std::str::from_utf8(path).ok())
+    }
+
     fn file(&self, path: &str) -> CliResult<(&str, bool)> {
         self.files
-            .get(path)
+            .get(path.as_bytes())
             .ok_or_else(|| CliError::usage(format!("Missing {path} in OpenFrontier")))?
             .file(path)
     }
@@ -170,7 +179,7 @@ impl Library {
     }
 
     fn check_directory(&self, path: &str) -> CliResult<()> {
-        if let Some(entry) = self.files.get(path) {
+        if let Some(entry) = self.files.get(path.as_bytes()) {
             entry.file(path)?;
             return Err(CliError::usage(format!("Expected a directory at {path}")));
         }
@@ -180,7 +189,7 @@ impl Library {
     fn paper(&self, name: &str) -> CliResult<Paper> {
         self.check_directory(&format!("papers/{name}"))?;
         let path = format!("papers/{name}/paper.toml");
-        if !self.files.contains_key(&path) {
+        if !self.files.contains_key(path.as_bytes()) {
             return Err(CliError::usage(format!(
                 "Unknown paper '{name}'. Run grad papers list."
             )));
@@ -226,7 +235,16 @@ impl Library {
     fn copy(&self, prefix: &str, to: &Path) -> CliResult<()> {
         self.check_directory(prefix.trim_end_matches('/'))?;
         let mut found = false;
-        for path in self.files.keys().filter(|s| s.starts_with(prefix)) {
+        for raw in self
+            .files
+            .keys()
+            .filter(|s| s.starts_with(prefix.as_bytes()))
+        {
+            let path = std::str::from_utf8(raw).map_err(|_| {
+                CliError::usage(format!(
+                    "Non-UTF-8 path in {prefix}. Rename it before pulling."
+                ))
+            })?;
             let rel = &path[prefix.len()..];
             self.write_file(path, rel, to)?;
             found = true;
@@ -264,9 +282,10 @@ impl Library {
             return Ok(paper);
         }
         let text = fs::read_to_string(&readme)?;
-        for file in self.files.keys().filter(|s| {
-            s.starts_with("docs/assets/") && s.ends_with(".svg") && text.contains(s.as_str())
-        }) {
+        for file in self
+            .paths()
+            .filter(|s| s.starts_with("docs/assets/") && s.ends_with(".svg") && text.contains(*s))
+        {
             self.write_file(file, file, root)?;
         }
         fs::write(readme, text.replace("../../", "./"))?;
@@ -277,7 +296,7 @@ impl Library {
 pub(super) fn list(ctx: &Ctx, src: LibrarySource) -> CliResult {
     let lib = Library::open(src)?;
     let mut list = Vec::new();
-    for path in lib.files.keys() {
+    for path in lib.paths() {
         if let Some(name) = path
             .strip_prefix("papers/")
             .and_then(|s| s.strip_suffix("/paper.toml"))
@@ -383,7 +402,7 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             } else if staging.join("task.toml").is_file() {
                 let packer = "papers/_shared/pack_harbor.py";
                 if staging.join("tasks.jsonl").is_file()
-                    && lib.files.contains_key(packer)
+                    && lib.files.contains_key(packer.as_bytes())
                     && !staging.join("pack_harbor.py").exists()
                 {
                     fs::write(staging.join("pack_harbor.py"), lib.read(packer)?)?;

@@ -21,6 +21,15 @@ fn invoke(dir: &Path, args: &[&str]) -> Output {
     grad(dir).arg("--json").args(args).output().unwrap()
 }
 
+fn assert_error(dir: &Path, args: &[&str], expected: &str) {
+    let output = invoke(dir, args);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && error.contains(expected),
+        "{args:?}: {error}"
+    );
+}
+
 fn run(dir: &Path, args: &[&str]) -> Value {
     let output = invoke(dir, args);
     assert!(
@@ -239,18 +248,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
 
 #[test]
 fn harbor_plan_tracks_verifier_and_switches_to_native_sandbox() {
-    let home = tempfile::tempdir().unwrap();
-    let repo = source_repo();
-    run(
-        home.path(),
-        &[
-            "papers",
-            "fork",
-            "dr-grpo",
-            "--source",
-            repo.path().to_str().unwrap(),
-        ],
-    );
+    let home = fork_dr_grpo();
     let root = home.path().join("dr-grpo");
     let env = root.join("environments/math-reasoning");
     let plan = || run(&root, &["train", "--plan"]);
@@ -270,6 +268,15 @@ fn harbor_plan_tracks_verifier_and_switches_to_native_sandbox() {
     fs::remove_file(env.join("tasks.jsonl")).unwrap();
     #[cfg(unix)]
     {
+        use std::os::unix::fs::symlink;
+        let fixtures = env.join("tests/fixtures");
+        fs::create_dir_all(env.join("tests/data")).unwrap();
+        symlink("data", &fixtures).unwrap();
+        for args in [vec!["train", "--plan"], vec!["train"]] {
+            assert_error(&root, &args, "tests/fixtures");
+        }
+        fs::remove_file(fixtures).unwrap();
+        symlink("missing", env.join("tests/.venv")).unwrap();
         let shared = root.join("shared");
         fs::rename(env.join("environment"), &shared).unwrap();
         std::os::unix::fs::symlink("../../shared", env.join("environment")).unwrap();
@@ -321,6 +328,52 @@ fn unsupported_git_entries_only_block_the_selected_package() {
         assert!(error.contains(entry) && error.contains(path), "{error}");
         assert!(!dir.join(name.trim_start_matches("grad/")).exists());
     }
+}
+
+#[test]
+fn non_utf8_git_paths_only_block_their_own_package() {
+    use std::{io::Write, process::Stdio};
+
+    let repo = source_repo();
+    let source = repo.path().to_str().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    // Insert raw Git paths even on filesystems that require Unicode filenames.
+    let blob = git(repo.path(), &["rev-parse", "HEAD:papers/dr-grpo/train.py"]);
+    let mut child = Command::new("git")
+        .current_dir(repo.path())
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for suffix in [b"\xff".as_slice(), "\u{fffd}".as_bytes()] {
+        write!(input, "100644 {blob}\tbenchmarks/gsm8k/bad-").unwrap();
+        input.write_all(suffix).unwrap();
+        input.write_all(b"\0").unwrap();
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    commit(repo.path());
+    let list = run(dir, &["papers", "list", "--source", source]);
+    assert!(list["papers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "dr-grpo"));
+    run(dir, &["benchmarks", "pull", "math500", "--source", source]);
+    assert_error(
+        dir,
+        &["benchmarks", "pull", "gsm8k", "--source", source],
+        "Non-UTF-8 path in benchmarks/gsm8k/",
+    );
+    assert!(!dir.join("gsm8k").exists());
+    assert_error(
+        dir,
+        &["papers", "fork", "dr-grpo", "--source", source],
+        "Non-UTF-8 path in benchmarks/gsm8k/",
+    );
+    assert!(!dir.join("dr-grpo").exists());
 }
 
 fn fork_dr_grpo() -> tempfile::TempDir {
@@ -570,18 +623,50 @@ fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
     assert_eq!(&coding["harbor"]["tasks_sha256"], digest);
     #[cfg(unix)]
     {
-        let file = path.join("tasks/one/environment/Dockerfile");
-        let shared = path.join("Dockerfile");
-        fs::rename(&file, &shared).unwrap();
-        std::os::unix::fs::symlink("../../../Dockerfile", &file).unwrap();
+        use std::os::unix::fs::symlink;
+        let task = path.join("tasks/one");
+        let fixtures = task.join("tests/fixtures");
+        fs::create_dir(task.join("tests/data")).unwrap();
+        symlink("data", &fixtures).unwrap();
+        assert_error(path, &args, "tests/fixtures");
+        let mut wait = args;
+        wait[5] = "--wait";
+        assert_error(path, &wait, "tests/fixtures");
+        fs::remove_file(fixtures).unwrap();
+        symlink("missing", task.join("tests/.venv")).unwrap();
+        symlink("missing", task.join(".git")).unwrap();
         assert_eq!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
-        fs::write(&shared, "FROM alpine").unwrap();
-        assert_ne!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
-        let cycle = path.join("tasks/one/environment/cycle");
-        std::os::unix::fs::symlink("..", &cycle).unwrap();
-        assert!(!invoke(path, &args).status.success());
+
+        let env = task.join("environment");
+        let file = env.join("Dockerfile");
+        let shared = path.join("shared");
+        fs::rename(&env, &shared).unwrap();
+        fs::create_dir(&env).unwrap();
+        symlink("../../../shared/Dockerfile", &file).unwrap();
+        assert_error(path, &args, "build context");
+        fs::remove_file(&file).unwrap();
+        fs::remove_dir(&env).unwrap();
+        symlink("../../shared", &env).unwrap();
+        assert_eq!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
+        let copied = shared.join("copied.txt");
+        fs::write(&copied, "one").unwrap();
+        let before = run(path, &args);
+        fs::write(&copied, "two").unwrap();
+        assert_ne!(
+            run(path, &args)["harbor"]["tasks_sha256"],
+            before["harbor"]["tasks_sha256"]
+        );
+        fs::remove_file(copied).unwrap();
+        let cycle = env.join("cycle");
+        symlink("..", &cycle).unwrap();
+        assert_error(path, &args, "cycle");
         fs::remove_file(cycle).unwrap();
-        fs::write(&shared, "FROM scratch").unwrap();
+        let linked = path.join("linked-task");
+        fs::rename(&task, &linked).unwrap();
+        symlink("../linked-task", &task).unwrap();
+        fs::remove_file(&env).unwrap();
+        symlink("../shared", &env).unwrap();
+        assert_eq!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
     }
     fs::write(path.join("tasks/one/tests/test.sh"), "exit 0").unwrap();
     assert_ne!(&run(path, &args)["harbor"]["tasks_sha256"], digest);

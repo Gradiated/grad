@@ -304,47 +304,124 @@ fn environment_inputs(root: &Path) -> CliResult<(&'static str, Vec<PathBuf>)> {
         }
         files.push(task.path.join("task.toml"));
         files.push(task.path.join("instruction.md"));
-        for name in ["environment", "tests", "solution"] {
-            let path = task.path.join(name);
-            if path.try_exists()? || path.is_symlink() {
-                collect_bundle_files(&path, &mut files)?;
-            }
-        }
+        collect_uploads(&task, &mut files)?;
     }
     Ok((runtime, files))
 }
 
-fn collect_bundle_files(path: &Path, files: &mut Vec<PathBuf>) -> CliResult<()> {
-    // Keep the logical path in the digest, but hash the bytes the task uses.
-    // WalkDir follows shared directories and detects links to an ancestor.
+// The SDK resolves each upload root, then packs its contents without following
+// directory links. Traverse each upload separately, even in a multi-task suite.
+fn collect_uploads(
+    task: &super::envs_verify::ParsedTask,
+    files: &mut Vec<PathBuf>,
+) -> CliResult<BTreeSet<PathBuf>> {
+    let environment = task.path.join("environment");
+    if let Some(build) = task.dockerfile.as_ref().or(task.compose_file.as_ref()) {
+        // resolve_dockerfile_context uses the resolved file's parent for COPY.
+        if build.is_symlink()
+            && build.canonicalize()?.parent() != Some(environment.canonicalize()?.as_path())
+        {
+            return Err(CliError::usage(format!(
+                "{} changes the build context. Link the whole environment directory so the plan includes all build inputs.",
+                build.display()
+            )));
+        }
+    }
+    let mut roots = BTreeSet::new();
+    for path in [
+        environment,
+        task.tests_dir.clone(),
+        task.solution_dir.clone(),
+    ] {
+        if path.try_exists()? || path.is_symlink() {
+            if !path.is_dir() {
+                return Err(CliError::usage(format!(
+                    "Expected a directory at {}",
+                    path.display()
+                )));
+            }
+            collect_files(&path, files, &BTreeSet::new())?;
+            roots.insert(path);
+        }
+    }
+    Ok(roots)
+}
+
+fn collect_files(
+    path: &Path,
+    files: &mut Vec<PathBuf>,
+    exclude: &BTreeSet<PathBuf>,
+) -> CliResult<()> {
+    // Defer link resolution until after filtering. An ignored cache or virtual
+    // environment may be a dangling symlink on another developer's machine.
     let entries = walkdir::WalkDir::new(path)
-        .follow_links(true)
+        .min_depth(1)
         .into_iter()
         .filter_entry(|e| {
-            e.depth() == 0
-                || !matches!(
+            !exclude.contains(e.path())
+                && !matches!(
                     e.file_name().to_str(),
-                    Some(".git" | "__pycache__" | ".venv")
+                    Some(
+                        ".git"
+                            | "__pycache__"
+                            | ".venv"
+                            | ".pytest_cache"
+                            | ".mypy_cache"
+                            | ".aws"
+                            | ".ssh"
+                            | "node_modules"
+                    )
                 )
         });
     for entry in entries {
         let entry = entry.map_err(|e| CliError::usage(format!("Cannot read task bundle: {e}")))?;
-        if entry.file_type().is_file() {
-            files.push(entry.into_path());
-        } else if !entry.file_type().is_dir() {
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let file = entry.path();
+        if entry.file_type().is_symlink() {
+            let target = file
+                .canonicalize()
+                .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", file.display())))?;
+            if target.is_dir() {
+                return Err(CliError::usage(format!(
+                    "Directory symlink {} cannot be included in the sandbox upload. Copy the directory into the task or link the whole upload root.",
+                    file.display()
+                )));
+            }
+            if !target.starts_with(path.canonicalize()?) {
+                return Err(CliError::usage(format!(
+                    "{} links outside {}. Copy the file into the bundle or link the whole directory.",
+                    file.display(), path.display()
+                )));
+            }
+        }
+        if !file.is_file() {
             return Err(CliError::usage(format!(
-                "Expected a regular file or directory at {}",
-                entry.path().display()
+                "Expected a regular file at {}",
+                file.display()
             )));
         }
+        files.push(entry.into_path());
     }
     Ok(())
 }
 
 /// Identify local tasks, including verifier and sandbox edits, independently of checkout location.
-pub(super) fn task_digest(root: &Path) -> CliResult<String> {
+pub(super) fn task_digest(
+    root: &Path,
+    tasks: &[super::envs_verify::ParsedTask],
+) -> CliResult<String> {
     let mut files = Vec::new();
-    collect_bundle_files(root, &mut files)?;
+    let mut task_roots = BTreeSet::new();
+    for task in tasks {
+        let uploads = collect_uploads(task, &mut files)?;
+        collect_files(&task.path, &mut files, &uploads)?;
+        task_roots.insert(task.path.clone());
+    }
+    if !task_roots.contains(root) {
+        collect_files(root, &mut files, &task_roots)?;
+    }
     files.sort();
     let mut hash = Sha256::new();
     for path in files {
