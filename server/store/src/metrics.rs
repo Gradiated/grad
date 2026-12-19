@@ -1,6 +1,7 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
-//! Job outcomes are counted in this process as jobs finish, per replica.
+//! Job outcomes, claims and run phases are counted in this process as they
+//! happen, per replica.
 use crate::{Store, StoreError};
 use std::{
     collections::BTreeMap,
@@ -65,6 +66,40 @@ pub const JOB_DURATION_BUCKETS: &[f64] = &[
     10., 30., 60., 300., 600., 1800., 3600., 7200., 14400., 28800., 86400., 172800.,
 ];
 
+/// grad_job_claim_latency_seconds buckets: waiting for a worker.
+pub const CLAIM_LATENCY_BUCKETS: &[f64] = &[
+    1., 5., 15., 30., 60., 120., 300., 600., 1800., 3600., 7200., 21600., 86400.,
+];
+
+/// grad_run_phase_duration_seconds buckets, from seconds of setup to hours
+/// of training.
+pub const RUN_PHASE_BUCKETS: &[f64] = &[
+    0.5, 1., 2.5, 5., 10., 20., 30., 60., 120., 300., 600., 1800., 3600., 14400.,
+];
+
+/// The phases a worker may report (ReportTrainerEventRequest's enum).
+pub const WORKER_PHASES: [&str; 6] = [
+    "loading_model",
+    "training",
+    "evaluating",
+    "checkpointing",
+    "uploading",
+    "completing",
+];
+
+/// Every grad_run_phase_duration_seconds `phase`: the server's queue and
+/// claim, then the phases a worker reports.
+pub const RUN_PHASES: [&str; 8] = [
+    "queued",
+    "starting",
+    "loading_model",
+    "training",
+    "evaluating",
+    "checkpointing",
+    "uploading",
+    "completing",
+];
+
 /// A Prometheus histogram: observations per bucket (not cumulative), with
 /// those above the last bound counted only in `count`.
 #[derive(Clone, Debug)]
@@ -116,6 +151,32 @@ pub fn job_outcomes() -> JobOutcomes {
 
 pub(crate) fn record(f: impl FnOnce(&mut JobOutcomes)) {
     f(&mut OUTCOMES.lock().unwrap_or_else(PoisonError::into_inner));
+}
+
+/// Claims by kind, and run phases by phase.
+#[derive(Clone, Debug, Default)]
+pub struct JobTimings {
+    pub attempts: BTreeMap<String, u64>,
+    pub claim_latency: BTreeMap<String, Histogram>,
+    pub phases: BTreeMap<String, Histogram>,
+}
+
+static TIMINGS: Mutex<JobTimings> = Mutex::new(JobTimings {
+    attempts: BTreeMap::new(),
+    claim_latency: BTreeMap::new(),
+    phases: BTreeMap::new(),
+});
+
+/// The claims and run phases this process has timed since it started.
+pub fn job_timings() -> JobTimings {
+    TIMINGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn time(f: impl FnOnce(&mut JobTimings)) {
+    f(&mut TIMINGS.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];

@@ -4,7 +4,9 @@ use crate::{
     new_id,
     objects::workspace_key,
     outcomes::{self, Failure, Finished},
-    text, Claim, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    Claim, Store, StoreError,
 };
 use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
@@ -136,6 +138,11 @@ impl Store {
             )
             .await?;
         let mut job: Value = row.try_get(0)?;
+        let mut timed = if replay {
+            Timed::default()
+        } else {
+            timing::claimed(&tx, &id).await?
+        };
         // Validate the immutable base against the same snapshot as the lease,
         // including on a replay. A broken pin cannot be repaired by retrying.
         let base = &job["run"]["resolved_config"]["base_artifact"];
@@ -153,7 +160,9 @@ impl Store {
                     )
                     .await?;
                 done.add(Finished::read(&failed, Failure::JobError)?);
+                timed.add(timing::end(&tx, &id, integer(&job, "attempt")?).await?);
                 outcomes::commit(tx, done).await?;
+                timed.record();
                 return Ok(None);
             };
             let ws = text(&job["run"], "workspace_id")?;
@@ -179,17 +188,19 @@ impl Store {
                    "max_attempts":max_attempts,"message":message}),
         )
         .await?;
-        event(
-            &tx,
-            &id,
-            attempt,
-            "phase",
-            "starting",
-            resume.unwrap_or(0) as i32,
-            &json!({"phase":"starting","gpu":request.gpu}),
-        )
-        .await?;
+        timed.add(
+            timing::enter(
+                &tx,
+                &id,
+                attempt,
+                "starting",
+                resume.unwrap_or(0) as i32,
+                &json!({"phase":"starting","gpu":request.gpu}),
+            )
+            .await?,
+        );
         outcomes::commit(tx, done).await?;
+        timed.record();
         Ok(Some(job))
     }
 
@@ -329,17 +340,15 @@ impl Store {
             ),
             _ => return Err(StoreError::InvalidFilter),
         };
-        event(
-            &tx,
-            id,
-            integer(req, "attempt")?,
-            kind,
-            &key,
-            step,
-            &payload,
-        )
-        .await?;
+        let attempt = integer(req, "attempt")?;
+        let timed = if kind == "phase" {
+            timing::enter(&tx, id, attempt, &key, step, &payload).await?
+        } else {
+            event(&tx, id, attempt, kind, &key, step, &payload).await?;
+            Timed::default()
+        };
         tx.commit().await?;
+        timed.record();
         drop(client);
         self.notify(id).await;
         Ok(())
@@ -355,7 +364,8 @@ impl Store {
         let tx = client.transaction().await?;
         let row=tx.query_opt("SELECT j.status,r.max_cost_usd,(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000,
             r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
-                SELECT FROM grad_jobs e WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id)
+                SELECT FROM grad_jobs e WHERE e.id=r.resolved_config->>'label_eval_id' AND e.status='completed' AND e.workspace_id=j.workspace_id),
+            j.attempt,r.current_step
           FROM grad_jobs j JOIN grad_runs r USING(id) WHERE j.workspace_id=$1 AND j.id=$2 FOR UPDATE",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
         let status: &str = row.get(0);
         if !matches!(status, "running" | "queued") {
@@ -370,6 +380,17 @@ impl Store {
             tx.execute("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
                 last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now() WHERE id=$1",&[&id]).await?;
             self.check_admission(&tx, ws, "train").await?;
+            // The next attempt's wait starts now. A run can be resumed more
+            // than once at the same attempt, so each resume has its own key.
+            timing::mark(
+                &tx,
+                id,
+                row.try_get(4)?,
+                &new_id("resume"),
+                row.try_get(5)?,
+                &json!({"phase":"queued"}),
+            )
+            .await?;
         }
         tx.commit().await?;
         drop(client);
@@ -427,6 +448,7 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
+        let timed = timing::end(&tx, id, integer(request, "attempt")?).await?;
         let done = interrupt(
             &tx,
             self.policy.max_preemptions,
@@ -434,13 +456,18 @@ impl Store {
             Interruption::Preparation,
         )
         .await?;
-        outcomes::commit(tx, done).await
+        outcomes::commit(tx, done).await?;
+        timed.record();
+        Ok(())
     }
 
     pub async fn interrupt_training(&self, id: &str, request: &Value) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
+        // The worker reports how its attempt ended: its last phase ends now.
+        // Only a lost lease, with no end time, goes untimed.
+        let timed = timing::end(&tx, id, integer(request, "attempt")?).await?;
         let done = if request["status"] == "cancelled" {
             let cancelled = tx
                 .query(
@@ -463,7 +490,9 @@ impl Store {
             };
             interrupt(&tx, self.policy.max_preemptions, id, reason).await?
         };
-        outcomes::commit(tx, done).await
+        outcomes::commit(tx, done).await?;
+        timed.record();
+        Ok(())
     }
 }
 
@@ -550,16 +579,7 @@ async fn interrupt(
         payload["message"] = json!(format!("{message} No attempts remain."));
         event(tx, id, attempt, "attempt", "gave_up", step, &payload).await?;
     } else {
-        event(
-            tx,
-            id,
-            attempt,
-            "phase",
-            "queued",
-            step,
-            &json!({"phase":"queued"}),
-        )
-        .await?;
+        timing::mark(tx, id, attempt, "queued", step, &json!({"phase":"queued"})).await?;
     }
     Ok(done)
 }

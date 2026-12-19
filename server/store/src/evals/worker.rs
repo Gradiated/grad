@@ -1,5 +1,8 @@
 use super::{Guard, Lease, Result, Store, StoreError};
-use crate::outcomes::{self, Failure, Finished};
+use crate::{
+    outcomes::{self, Failure, Finished},
+    timing,
+};
 use serde_json::{json, Value};
 
 impl Store {
@@ -60,7 +63,9 @@ impl Store {
             lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
             WHERE id=$4 RETURNING attempt",&[&worker,&key,&seconds,&id]).await?;
         let attempt = row.try_get(0)?;
+        let timed = timing::claimed(&tx, &id).await?;
         outcomes::commit(tx, done).await?;
+        timed.record();
         drop(client);
         self.eval_for_worker(
             &id,

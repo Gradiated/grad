@@ -7,7 +7,9 @@ use crate::{
     new_id,
     outcomes::{self, Failure, Finished},
     queue::job_blob,
-    text, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    Store, StoreError,
 };
 use deadpool_postgres::tokio_postgres::Transaction;
 use serde::{Deserialize, Serialize};
@@ -670,6 +672,11 @@ impl Store {
                 &[&worker, &key, &lease, &id, &replay],
             )
             .await?;
+        let timed = if replay {
+            Timed::default()
+        } else {
+            timing::claimed(&tx, &id).await?
+        };
         let ws: String = row.try_get(0)?;
         let attempt: i32 = row.try_get(1)?;
         let deadline: Value = row.try_get(2)?;
@@ -694,6 +701,7 @@ impl Store {
                 let Some(mut input) = self.fold_input(&tx, &dataset).await? else {
                     done.add(finish(&tx, &id, "completed", None, Failure::JobError).await?);
                     outcomes::commit(tx, done).await?;
+                    timed.record();
                     return Ok(None);
                 };
                 let (mode, bits) = fold_plan(&input, &SETTINGS);
@@ -709,6 +717,7 @@ impl Store {
             }
         };
         outcomes::commit(tx, done).await?;
+        timed.record();
         let (mode, bits) = (input.mode.as_str(), input.bucket_bits);
         let base = input.base.as_ref();
         let spec = json!({

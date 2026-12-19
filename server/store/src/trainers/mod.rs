@@ -16,7 +16,9 @@ use crate::{
     blobs::hash,
     new_id,
     outcomes::{self, Failure, Finished},
-    text, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    Store, StoreError,
 };
 
 type Result<T> = std::result::Result<T, StoreError>;

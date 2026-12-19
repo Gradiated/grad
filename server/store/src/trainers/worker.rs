@@ -40,7 +40,9 @@ impl Store {
             return Ok(None);
         }
         let mut done = maintenance::expire_leases(&tx).await?;
-        let id = if let Some(id) = crate::queue::held_job(&tx, "trainer", worker, key).await? {
+        let (id, timed) = if let Some(id) =
+            crate::queue::held_job(&tx, "trainer", worker, key).await?
+        {
             // Retry after a lost response. Keep the attempt, ready state and pending ops.
             tx.execute(
                 "UPDATE grad_jobs SET lease_seconds=$2,
@@ -48,7 +50,7 @@ impl Store {
                 &[&id, &seconds],
             )
             .await?;
-            id
+            (id, Timed::default())
         } else {
             let Some(id) = self
                 .candidate(&tx, crate::limits::Pool::Trainer(&request.capabilities))
@@ -78,7 +80,8 @@ impl Store {
                 &[&id],
             )
             .await?;
-            id
+            let timed = timing::claimed(&tx, &id).await?;
+            (id, timed)
         };
         let id = id.as_str();
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
@@ -93,9 +96,11 @@ impl Store {
                 .await?,
             );
             outcomes::commit(tx, done).await?;
+            timed.record();
             return Ok(None);
         }
         outcomes::commit(tx, done).await?;
+        timed.record();
         Ok(Some(job))
     }
 

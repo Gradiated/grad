@@ -12,8 +12,8 @@ use axum::{
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
-        REACHABLE_OUTCOMES, STATES,
+        Histogram, JobOutcomes, JobTimings, Snapshot, CLAIM_LATENCY_BUCKETS, JOB_DURATION_BUCKETS,
+        JOB_ERROR_CODES, KINDS, REACHABLE_OUTCOMES, RUN_PHASES, RUN_PHASE_BUCKETS, STATES,
     },
     Store,
 };
@@ -535,6 +535,64 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
     }
 }
 
+/// Every kind and run phase starts at 0, so a replica exports
+/// grad_job_attempts_total before its first claim and `rate()` sees it.
+fn with_zero_timings(mut timings: JobTimings) -> JobTimings {
+    for kind in KINDS {
+        timings.attempts.entry(kind.into()).or_default();
+        timings
+            .claim_latency
+            .entry(kind.into())
+            .or_insert_with(|| Histogram::new(CLAIM_LATENCY_BUCKETS));
+    }
+    for phase in RUN_PHASES {
+        timings
+            .phases
+            .entry(phase.into())
+            .or_insert_with(|| Histogram::new(RUN_PHASE_BUCKETS));
+    }
+    timings
+}
+
+fn timing_metrics(body: &mut String, timings: &JobTimings) {
+    family(
+        body,
+        "grad_job_claim_latency_seconds",
+        "histogram",
+        "Time from creating a job to its first claim.",
+    );
+    for (kind, latency) in &timings.claim_latency {
+        let labels = format!("kind=\"{}\"", label(kind));
+        histogram(body, "grad_job_claim_latency_seconds", &labels, latency);
+    }
+    family(
+        body,
+        "grad_run_phase_duration_seconds",
+        "histogram",
+        "How long a run attempt spent in each phase: queued and waiting_for_compute (waiting for a worker), \
+         starting (claim to the worker's first report), loading_model (data, weights and tokenization: claim to \
+         the first step), training, evaluating, checkpointing, uploading, completing and stopping (a cancel \
+         waiting on its worker). Observed when the phase ends.",
+    );
+    for (phase, duration) in &timings.phases {
+        let labels = format!("phase=\"{}\"", label(phase));
+        histogram(body, "grad_run_phase_duration_seconds", &labels, duration);
+    }
+    family(
+        body,
+        "grad_job_attempts_total",
+        "counter",
+        "Job attempts started (claims).",
+    );
+    for (kind, count) in &timings.attempts {
+        let _ = writeln!(
+            body,
+            "grad_job_attempts_total{{kind=\"{}\"}} {count}",
+            label(kind)
+        );
+    }
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -552,6 +610,10 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
     job_metrics(
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
+    );
+    timing_metrics(
+        &mut body,
+        &with_zero_timings(grad_store::metrics::job_timings()),
     );
     let health = &state.health;
     gauge(
@@ -720,6 +782,42 @@ mod tests {
                 "{line} missing from {body}"
             );
         }
+    }
+
+    #[test]
+    fn timings_start_at_zero_with_the_typescript_help() {
+        let mut body = String::new();
+        timing_metrics(&mut body, &with_zero_timings(JobTimings::default()));
+        // Per kind: 13 bounds, +Inf, _sum and _count, then the counter. Per
+        // phase: 14 bounds, +Inf, _sum and _count. Each family: HELP and TYPE.
+        assert_eq!(body.lines().count(), 6 * 17 + 8 * 17 + 3 * 2);
+        for kind in KINDS {
+            let line = format!(r#"grad_job_attempts_total{{kind="{kind}"}} 0"#);
+            assert!(body.lines().any(|l| l == line), "{line} missing");
+        }
+        for line in [
+            r#"grad_job_claim_latency_seconds_bucket{kind="sync",le="86400"} 0"#,
+            r#"grad_run_phase_duration_seconds_bucket{phase="queued",le="0.5"} 0"#,
+            // The TypeScript server's help, word for word.
+            "# HELP grad_job_claim_latency_seconds Time from creating a job to its first claim.",
+            "# HELP grad_run_phase_duration_seconds How long a run attempt spent in each phase: \
+             queued and waiting_for_compute (waiting for a worker), starting (claim to the worker's \
+             first report), loading_model (data, weights and tokenization: claim to the first step), \
+             training, evaluating, checkpointing, uploading, completing and stopping (a cancel \
+             waiting on its worker). Observed when the phase ends.",
+            "# HELP grad_job_attempts_total Job attempts started (claims).",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_phases_are_the_servers_then_the_workers() {
+        assert_eq!(RUN_PHASES[..2], ["queued", "starting"]);
+        assert_eq!(RUN_PHASES[2..], grad_store::metrics::WORKER_PHASES);
     }
 
     #[test]

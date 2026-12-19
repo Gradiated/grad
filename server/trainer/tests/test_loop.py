@@ -239,7 +239,7 @@ class LoopTests(TempDirCase):
         self.assertEqual(rec.checkpoints[-1][1], None)  # no eval at the emergency step
         self.assertEqual(
             rec.phases,
-            [("training", 0), ("evaluating", 2), ("training", 2), ("checkpointing", 2), ("training", 2), ("checkpointing", 3)],
+            [("training", 0), ("evaluating", 2), ("checkpointing", 2), ("training", 2), ("checkpointing", 3)],
         )
 
     def test_no_eval_data_reports_null_and_selects_last(self) -> None:

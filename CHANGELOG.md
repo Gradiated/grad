@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- A resumed run shows the `queued` phase again until a worker claims it.
+- grad-server exports `grad_job_attempts_total`, `grad_job_claim_latency_seconds` and `grad_run_phase_duration_seconds` again, so the dashboard shows how long runs wait for a worker and where a claimed GPU's time goes.
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
 
 ## [0.7.0] - 2026-12-18

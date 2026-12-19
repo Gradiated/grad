@@ -902,6 +902,15 @@ async fn promote_run_checkpoint(api: &Api, url: &str) {
         .worker("/trainer-jobs/claim", json!({"kinds":["train"]}), 200)
         .await;
     assert_eq!(claim["job"]["run"]["id"], id);
+    // Only the protocol's phases are stored: not one the server writes.
+    let events = format!("{w}/events");
+    let phase = |phase: &str| json!({"type":"phase","phase":phase,"step":0});
+    let refused = api.worker(&events, phase("queued"), 422).await;
+    assert!(refused["detail"]
+        .as_str()
+        .unwrap()
+        .contains("loading_model"));
+    api.worker(&events, phase("loading_model"), 204).await;
     let digest = upload(api, &w, 1, "checkpoint", "sample weights").await;
     let saved = api
         .worker(

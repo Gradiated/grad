@@ -6,7 +6,9 @@ use crate::{
     outcomes::{self, Failure, Finished},
     page::Filter,
     queue::job_blob,
-    text, workspace_key, RunQuery, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    workspace_key, RunQuery, Store, StoreError,
 };
 use serde_json::{json, Value};
 
@@ -316,7 +318,13 @@ impl Store {
               lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
              WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload",
              &[&worker,&key,&lease,&id,&replay,&pin]).await?;
+        let timed = if replay {
+            Timed::default()
+        } else {
+            timing::claimed(&tx, &id).await?
+        };
         outcomes::commit(tx, done).await?;
+        timed.record();
         let id: &str = row.try_get(0)?;
         let ws: &str = row.try_get(1)?;
         let attempt: i32 = row.try_get(2)?;
