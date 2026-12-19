@@ -57,6 +57,20 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tr.Sampling(group_size=0)
 
+    def test_group_credit(self):
+        self.assertEqual(tr.centered([1.0, 0.0]), [0.5, -0.5])
+        group = [
+            SimpleNamespace(failed=False, reward=1.0),
+            SimpleNamespace(failed=True, reward=-1.0),
+            SimpleNamespace(failed=False, reward=1.0),
+        ]
+        self.assertEqual(tr.group_ppo([group]), ([], None))
+        self.assertEqual(tr.group_ppo([group[:2]]), ([], None))
+        with self.assertRaises(ValueError):
+            tr.group_ppo([group], lambda rows: [0.0])
+        with self.assertRaisesRegex(ValueError, "finite"):
+            tr.group_ppo([group], lambda rows: [float("nan"), 0.0])
+
     def test_supervised_and_preference_records(self):
         tr.supervise(
             self.trainer, self.tasks, 1, lambda t: [(t.prompt, t.expected_output)]

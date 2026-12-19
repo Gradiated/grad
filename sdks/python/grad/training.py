@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import sys
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from importlib import import_module
+from statistics import fmean
 from typing import Any, Literal, TypeVar
 
 import grad
@@ -47,6 +49,40 @@ def normalized_ppo(
         datum.weights = [w / divisor for w in datum.weights]
     # Explicit scale prevents the trainer from renormalizing the token weights.
     return losses.PPO(scale=1 / len(batch))
+
+
+def centered(values: Sequence[float]) -> list[float]:
+    """Subtract the mean while preserving the original reward scale."""
+    mean = fmean(values)
+    return [value - mean for value in values]
+
+
+def group_ppo(
+    groups: Groups,
+    credit: Callable[[list[grad.Trajectory]], Sequence[float]] | None = None,
+) -> tuple[list[grad.Datum], LossSpec | None]:
+    """Assign one advantage per successful rollout, then normalize per response.
+
+    The default centers rewards within each prompt. Pass a function of the
+    trajectories to experiment with lengths, tool calls or a different baseline.
+    Groups with fewer than two usable responses and zero-credit rows are skipped.
+    """
+    batch = []
+    for group in groups:
+        valid = [t for t in group if not t.failed]
+        if len(valid) < 2:
+            continue
+        values = (
+            credit(valid)
+            if credit is not None
+            else centered([0.0 if t.reward is None else t.reward for t in valid])
+        )
+        for trajectory, value in zip(valid, values, strict=True):
+            if not math.isfinite(value):
+                raise ValueError("Advantages must be finite")
+            if value:
+                batch.extend(grad.Datum.from_trajectory(trajectory, value))
+    return batch, normalized_ppo(batch) if batch else None
 
 
 def log(trainer: grad.Trainer, step: int, metrics: dict[str, float]) -> None:

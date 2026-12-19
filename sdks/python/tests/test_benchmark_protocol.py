@@ -33,12 +33,12 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_invalid_combinations(self):
         for opts in (
-            dict(dataset="a", tasks=[]),
-            dict(tasks=[]),
-            dict(env=grad.Environment()),
-            dict(dataset="a", solver=str),
-            dict(dataset="a", dataset_version=0),
-            dict(dataset="a", env=grad.Environment(), rubric="label"),
+            {"dataset": "a", "tasks": []},
+            {"tasks": []},
+            {"env": grad.Environment()},
+            {"dataset": "a", "solver": str},
+            {"dataset": "a", "dataset_version": 0},
+            {"dataset": "a", "env": grad.Environment(), "rubric": "label"},
         ):
             with self.assertRaises(ValueError):
                 grad.Benchmark("bad", **opts)
