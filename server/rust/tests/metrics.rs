@@ -145,6 +145,34 @@ fn render(root: &Path, templates: &[&str]) -> Vec<Value> {
         .collect()
 }
 
+/// PromQL without its `#` comments, which run to the end of a line outside a
+/// string. Strings keep their text.
+fn without_comments(promql: &str) -> String {
+    let (mut out, mut quote, mut escaped, mut comment) = (String::new(), None, false, false);
+    for c in promql.chars() {
+        if comment {
+            comment = c != '\n';
+        } else if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && q != '`' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+        } else if c == '#' {
+            comment = true;
+            continue;
+        } else if matches!(c, '"' | '\'' | '`') {
+            quote = Some(c);
+        }
+        if !comment {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Every `grad_` series in the PromQL of the chart's rendered alerts, recording
 /// rules and KEDA queries and of the dashboard, except the workers'
 /// `grad_trainer_*`, with the rule, ScaledObject or panel that reads it.
@@ -152,8 +180,9 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
     let mut refs = BTreeMap::<String, BTreeSet<String>>::new();
     let mut read = |file: &str, place: &str, expr: &str| {
+        let expr = without_comments(expr);
         let names = metric
-            .find_iter(expr)
+            .find_iter(&expr)
             .map(|m| m.as_str())
             .filter(|n| !n.starts_with("grad_trainer_"));
         for name in names {
@@ -174,12 +203,12 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
             .find(|k| rule[k].is_string());
         let key = key.unwrap_or_else(|| panic!("{file}: a rule with no alert or record: {rule}"));
         let place = format!("{key} {}", rule[key].as_str().unwrap());
-        let expr = rule["expr"].as_str();
-        read(
-            file,
-            &place,
-            expr.unwrap_or_else(|| panic!("{place} has no expr")),
-        );
+        // The operator also takes an integer expr, such as a watchdog's `1`.
+        match &rule["expr"] {
+            Value::String(expr) => read(file, &place, expr),
+            Value::Number(n) if n.is_i64() || n.is_u64() => {}
+            _ => panic!("{place} has no expr"),
+        }
     }
     let file = "server/helm/grad/templates/keda-scaledobject.yaml";
     for scaler in render(&root, &["templates/keda-scaledobject.yaml"]) {
@@ -197,14 +226,33 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     let dashboard: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(file)).unwrap()).unwrap();
     // A datasource's type, or the one its `${DS_*}` input implies.
-    let kind = |datasource: &Value| -> Option<String> {
-        if let Some(kind) = datasource["type"].as_str() {
-            return Some(kind.to_owned());
+    // The dashboard's import inputs and datasource variables, by plugin.
+    let mut sources = BTreeMap::new();
+    for input in dashboard["__inputs"].as_array().into_iter().flatten() {
+        sources.insert(input["name"].as_str(), input["pluginId"].as_str());
+    }
+    for variable in dashboard["templating"]["list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if variable["type"] == "datasource" {
+            sources.insert(variable["name"].as_str(), variable["query"].as_str());
         }
-        match datasource["uid"].as_str().or(datasource.as_str())? {
-            "${DS_PROMETHEUS}" => Some("prometheus".into()),
-            "${DS_LOKI}" => Some("loki".into()),
-            _ => None,
+    }
+    // A datasource's type, or the plugin its `${name}` or `$name` selects. A
+    // Mixed panel's says nothing about its targets.
+    let kind = |datasource: &Value| -> Option<String> {
+        let uid = datasource["uid"].as_str().or(datasource.as_str());
+        match datasource["type"].as_str() {
+            Some("datasource") if uid == Some("-- Mixed --") => None,
+            Some(kind) => Some(kind.to_owned()),
+            None => {
+                let uid = uid?;
+                let name = uid.strip_prefix("${").and_then(|u| u.strip_suffix('}'));
+                let plugin = sources.get(&Some(name.or(uid.strip_prefix('$'))?));
+                plugin.copied().flatten().map(str::to_owned)
+            }
         }
     };
     // Prometheus queries count. Loki, Grafana expressions and other sources
@@ -280,6 +328,14 @@ fn check_references(exported: &BTreeSet<String>) {
         "Alerts and dashboards must read only exported metrics (see CONTRIBUTING.md):\n{}",
         problems.join("\n")
     );
+}
+
+#[test]
+fn promql_comments_are_not_reads() {
+    let promql =
+        "max(grad_a) # was grad_b\nsum(grad_c{path=\"/#\"}) # grad_d\n`#` 'it\\'s #' # grad_e";
+    let kept = "max(grad_a) \nsum(grad_c{path=\"/#\"}) \n`#` 'it\\'s #' ";
+    assert_eq!(without_comments(promql), kept);
 }
 
 #[tokio::test]
