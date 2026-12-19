@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use time::OffsetDateTime;
-use tokio::sync::{Mutex, OnceCell, Semaphore};
+use tokio::sync::{Mutex, OnceCell, OwnedSemaphorePermit, Semaphore};
 
 const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 /// A passed review is reused this long (seconds), so a deleted pod's token stops
@@ -91,22 +91,23 @@ fn lock(reviews: &Reviews) -> std::sync::MutexGuard<'_, TokenReviews> {
     reviews.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A review in flight. When it ends, its result, duration and the in-flight
-/// gauge change together, so a scrape never sees one without the others. A
-/// review that ends without an answer (a panic) counts as `error`.
+/// A review in flight, holding one of the 8 permits. When it ends, its result
+/// and the in-flight gauge change together, and only then is the permit freed,
+/// so the gauge never reads above 8. A review that ends without an answer (a
+/// panic) counts as `error`.
 struct InFlight {
     reviews: &'static Reviews,
-    start: Instant,
     outcome: Outcome,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl InFlight {
-    fn enter(reviews: &'static Reviews) -> Self {
+    fn enter(reviews: &'static Reviews, permit: OwnedSemaphorePermit) -> Self {
         lock(reviews).in_flight += 1;
         Self {
             reviews,
-            start: Instant::now(),
             outcome: Outcome::Error,
+            _permit: permit,
         }
     }
 }
@@ -115,7 +116,6 @@ impl Drop for InFlight {
     fn drop(&mut self) {
         let mut reviews = lock(self.reviews);
         reviews.in_flight -= 1;
-        reviews.duration.observe(self.start.elapsed().as_secs_f64());
         reviews.results[self.outcome as usize] += 1;
     }
 }
@@ -246,7 +246,8 @@ impl Reviewer {
         self.ask(client, &url, own.trim(), token).await
     }
 
-    /// Sends one TokenReview to `url`, as grad-server's own service account `own`.
+    /// Sends one TokenReview to `url`, as grad-server's own service account
+    /// `own`. Only this call to Kubernetes is timed.
     async fn ask(
         &self,
         client: &reqwest::Client,
@@ -254,6 +255,15 @@ impl Reviewer {
         own: &str,
         token: &str,
     ) -> Result<Option<Worker>> {
+        let start = Instant::now();
+        let reply = Self::call(client, url, own, token).await;
+        lock(self.reviews)
+            .duration
+            .observe(start.elapsed().as_secs_f64());
+        Ok(self.principal(&reply?["status"]))
+    }
+
+    async fn call(client: &reqwest::Client, url: &str, own: &str, token: &str) -> Result<Value> {
         let mut response=client.post(url).bearer_auth(own).json(&json!({
             "apiVersion":"authentication.k8s.io/v1","kind":"TokenReview","spec":{"token":token,"audiences":["grad"]}
         })).send().await.map_err(|_|unavailable())?;
@@ -267,8 +277,7 @@ impl Reviewer {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let reply: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-        Ok(self.principal(&reply["status"]))
+        serde_json::from_slice(&bytes).map_err(|_| unavailable())
     }
 
     pub(super) async fn authenticate(
@@ -286,39 +295,43 @@ impl Reviewer {
             }
         }
         let (reviewer, token) = (self.clone(), token.to_owned());
-        let result = self
-            .counted(async move { reviewer.review(&token).await })
-            .await;
-        let now = OffsetDateTime::now_utc().unix_timestamp();
-        self.settle(digest, expiry, now, result).await
+        self.verify(digest, expiry, async move { reviewer.review(&token).await })
+            .await
     }
 
-    /// Runs `review` on its own task and counts it on the grad_token_review*
-    /// metrics. The task finishes even if the request is dropped first, so
-    /// every review is counted with its answer and full duration. With 8
-    /// already in flight, it refuses (`saturated`) without calling Kubernetes.
-    async fn counted(
-        &self,
+    /// Runs `review` on its own task, counts it, then records its outcome in
+    /// the cache. The task finishes even if the request is dropped first, so
+    /// every review is counted and cached. With 8 already in flight, it
+    /// refuses (`saturated`) without calling Kubernetes.
+    async fn verify(
+        self: &Arc<Self>,
+        digest: [u8; 32],
+        expiry: i64,
         review: impl Future<Output = Result<Option<Worker>>> + Send + 'static,
     ) -> Result<Option<Worker>> {
         let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
             lock(self.reviews).results[Outcome::Saturated as usize] += 1;
             return Err(unavailable());
         };
-        let in_flight = InFlight::enter(self.reviews);
-        tokio::spawn(async move {
-            // Move the whole guard in, not just the field it sets.
-            let (mut in_flight, _permit) = (in_flight, permit);
+        let (reviewer, in_flight) = (self.clone(), InFlight::enter(self.reviews, permit));
+        let task = tokio::spawn(async move {
+            let mut in_flight = in_flight;
             let result = review.await;
             in_flight.outcome = match &result {
                 Ok(Some(_)) => Outcome::Authenticated,
                 Ok(None) => Outcome::Rejected,
                 Err(_) => Outcome::Error,
             };
-            result
-        })
-        .await
-        .unwrap_or_else(|_| Err(unavailable()))
+            drop(in_flight);
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            reviewer.settle(digest, expiry, now, result).await
+        });
+        match task.await {
+            Ok(result) => result,
+            // A panic still fails the request; it never takes the outage fallback.
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => Err(unavailable()),
+        }
     }
 
     /// Records a review's outcome. A failed review falls back to a recent pass
@@ -547,6 +560,13 @@ mod tests {
         url
     }
 
+    fn digest(n: u8) -> [u8; 32] {
+        [n; 32]
+    }
+    fn in_an_hour() -> i64 {
+        OffsetDateTime::now_utc().unix_timestamp() + 3600
+    }
+
     #[tokio::test]
     async fn each_review_counts_its_result_and_duration() {
         let reviewer = Arc::new(reviewer());
@@ -569,16 +589,24 @@ mod tests {
             let (reviewer, url, client) = (reviewer.clone(), url.clone(), client.clone());
             async move { reviewer.ask(&client, &url, "own", token).await }
         };
-        let passed = reviewer.counted(ask(&api, "valid")).await;
+        let exp = in_an_hour();
+        let passed = reviewer.verify(digest(1), exp, ask(&api, "valid")).await;
         assert_eq!(key(passed).as_deref(), Some("k8s:default/grad-worker"));
-        assert!(key(reviewer.counted(ask(&api, "forged")).await).is_none());
-        assert!(reviewer.counted(ask(&unreachable, "valid")).await.is_err());
+        let forged = reviewer.verify(digest(2), exp, ask(&api, "forged")).await;
+        assert!(key(forged).is_none());
+        let failed = reviewer.verify(digest(3), exp, ask(&unreachable, "valid"));
+        assert!(failed.await.is_err());
         drop(silent);
-        // A review that ends without an answer is an error too.
-        assert!(reviewer
-            .counted(async { panic!("a review that panics") })
-            .await
-            .is_err());
+        // A review that panics is an error, and the panic still fails its request.
+        let panicked = tokio::spawn({
+            let reviewer = reviewer.clone();
+            async move {
+                reviewer
+                    .verify(digest(4), exp, async { panic!("a review that panics") })
+                    .await
+            }
+        });
+        assert!(panicked.await.err().unwrap().is_panic());
         let reviews = counts(&reviewer);
         assert_eq!(
             results(&reviews),
@@ -589,21 +617,23 @@ mod tests {
                 ("saturated", 0)
             ]
         );
-        assert_eq!((reviews.duration.count, reviews.in_flight), (4, 0));
+        // Only the three calls to Kubernetes are timed.
+        assert_eq!((reviews.duration.count, reviews.in_flight), (3, 0));
     }
 
     #[tokio::test]
     async fn a_ninth_review_while_8_are_in_flight_is_saturated() {
         let reviewer = Arc::new(reviewer());
         let gate = Arc::new(Semaphore::new(0));
+        let exp = in_an_hour();
         let mut held: Vec<_> = (0..8)
-            .map(|_| {
+            .map(|n| {
                 let (reviewer, gate) = (reviewer.clone(), gate.clone());
                 tokio::spawn(async move {
                     reviewer
-                        .counted(async move {
+                        .verify(digest(n), exp, async move {
                             gate.acquire().await.unwrap().forget();
-                            Ok(None)
+                            Ok(Some(worker()))
                         })
                         .await
                 })
@@ -619,36 +649,43 @@ mod tests {
         };
         until(|r| r.in_flight == 8).await.unwrap();
         let ninth = reviewer
-            .counted(async { unreachable!("a saturated review must not call Kubernetes") })
+            .verify(digest(8), exp, async {
+                unreachable!("a saturated review must not call Kubernetes")
+            })
             .await;
         assert_eq!(ninth.err().unwrap().code(), "worker_auth_unavailable");
         let reviews = counts(&reviewer);
         assert_eq!(results(&reviews)[3], ("saturated", 1));
-        assert_eq!((reviews.duration.count, reviews.in_flight), (0, 8));
-        // A review whose request is dropped still runs to its answer.
+        assert_eq!(reviews.in_flight, 8);
+        // Drop one request mid-review: its review still runs to its answer,
+        // is counted and caches its pass.
         let dropped = held.remove(0);
         dropped.abort();
         assert!(dropped.await.err().unwrap().is_cancelled());
-        for _ in 0..100 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(counts(&reviewer).in_flight, 8);
         gate.add_permits(8);
         for review in held {
-            assert!(key(review.await.unwrap()).is_none());
+            assert!(key(review.await.unwrap()).is_some());
         }
         until(|r| r.in_flight == 0).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !reviewer.cache.lock().await.contains_key(&digest(0)) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let reviews = counts(&reviewer);
         assert_eq!(
             results(&reviews),
             [
-                ("authenticated", 0),
-                ("rejected", 8),
+                ("authenticated", 8),
+                ("rejected", 0),
                 ("error", 0),
                 ("saturated", 1)
             ]
         );
-        assert_eq!(reviews.duration.count, 8);
+        // These reviews made no call to Kubernetes, so none is timed.
+        assert_eq!(reviews.duration.count, 0);
     }
 
     #[tokio::test]
