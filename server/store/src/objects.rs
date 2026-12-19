@@ -281,7 +281,8 @@ impl Stream for Pages {
         poll
     }
 }
-/// An object's bytes. The first read error counts once as a failed call; the
+/// An object's bytes. The first read error, unless the object is gone, counts
+/// once as a failed call. object_store has already retried it by then. The
 /// call's duration stays the time to open, as the TypeScript server's did.
 struct Body {
     op: &'static str,
@@ -321,9 +322,11 @@ impl Stream for Body {
         let this = self.get_mut();
         let poll = this.bytes.poll_next_unpin(cx);
         match &poll {
-            Poll::Ready(Some(Err(_))) if !this.settled => {
+            Poll::Ready(Some(Err(e))) if !this.settled => {
                 this.settled = true;
-                crate::metrics::count_storage_error(this.op);
+                if !matches!(e, object_store::Error::NotFound { .. }) {
+                    crate::metrics::count_storage_error(this.op);
+                }
             }
             Poll::Ready(None) => this.settled = true,
             _ => (),
@@ -941,6 +944,16 @@ mod tests {
         );
         assert_eq!(broken.collect::<Vec<_>>().await.len(), 3);
         assert_eq!(count("test-body"), (0, 1));
+        let gone = object_store::Error::NotFound {
+            path: "ws/a/b".into(),
+            source: "deleted".into(),
+        };
+        let deleted = Body::new(
+            "test-deleted",
+            futures_util::stream::iter([Err(gone)]).boxed(),
+        );
+        assert_eq!(deleted.collect::<Vec<_>>().await.len(), 1);
+        assert_eq!(count("test-deleted"), (0, 0));
     }
 
     #[tokio::test]

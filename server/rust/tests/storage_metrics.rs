@@ -35,19 +35,30 @@ async fn storage_calls_count_by_op() {
         .await
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
-    let result = tokio::spawn(exercise(
-        format!("{url}{sep}options=-csearch_path%3D{schema}"),
-        bucket.s3.clone(),
-    ))
-    .await;
+    let url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+    migrate(&url).await.unwrap();
+
+    // Without S3_BUCKET the server stores objects in a directory. Its scrape
+    // shows this process's calls, and starts the ops a directory has at 0.
+    let tmp = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let key = Uuid::new_v4().to_string();
+    let config = Config::new(url, &hex::encode(Sha256::digest(&key)))
+        .unwrap()
+        .with_storage_dir(tmp.path().to_owned());
+    let server = tokio::spawn(serve_on(listener, config));
+    let result = tokio::spawn(exercise(addr, bucket.s3.clone())).await;
+    // Stop the server before its schema goes, whether or not the test passed.
+    server.abort();
+    let _ = server.await;
     db.batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();
     result.unwrap();
 }
 
-async fn exercise(url: String, s3: grad_test_stack::Bucket) {
-    migrate(&url).await.unwrap();
+async fn exercise(addr: std::net::SocketAddr, s3: grad_test_stack::Bucket) {
     let bucket = |secret: &str| {
         let builder = AmazonS3Builder::new()
             .with_bucket_name(s3.bucket)
@@ -78,16 +89,6 @@ async fn exercise(url: String, s3: grad_test_stack::Bucket) {
         Err(StoreError::NotFound)
     ));
 
-    // Without S3_BUCKET the server stores objects in a directory. Its scrape
-    // shows this process's calls, and starts the ops a directory has at 0.
-    let tmp = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let key = Uuid::new_v4().to_string();
-    let config = Config::new(url.clone(), &hex::encode(Sha256::digest(&key)))
-        .unwrap()
-        .with_storage_dir(tmp.path().to_owned());
-    let server = tokio::spawn(serve_on(listener, config));
     let scrape = || async {
         let http = reqwest::Client::new();
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -148,5 +149,4 @@ async fn exercise(url: String, s3: grad_test_stack::Bucket) {
             "{line} missing from {text}"
         );
     }
-    server.abort();
 }
