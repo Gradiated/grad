@@ -2,11 +2,11 @@
 
 
 def evaluation(dataset, version, models):
-    return dict(
-        dataset=dataset,
-        dataset_version=version,
-        models=models,
-        samples=1,
-        temperature=0.0,
-        max_tokens=1024,
-    )
+    return {
+        "dataset": dataset,
+        "dataset_version": version,
+        "models": models,
+        "samples": 1,
+        "temperature": 0.0,
+        "max_tokens": 1024,
+    }
