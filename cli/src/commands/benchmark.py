@@ -9,6 +9,25 @@ import grad
 from grad import validators
 
 
+# Same answer syntax and precedence as grad_trainer.validators.choice_matches.
+_CHOICE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:[Aa]nswer|ANSWER)(?:\s+is)?\**+\s*+[:：]?\**+\s*+(?:\(([A-Pa-p])\)|\**([A-HJ-P]|I(?!\s+[a-z]|['’]))\b)"
+    ),
+    re.compile(r"^\s*\(?([A-Pa-p])[).:\s]*$"),
+    re.compile(r"^\s*\(?([A-P])[).:]"),
+)
+
+
+def choice(trajectory):
+    expected = (trajectory.expected_output or "").strip().upper()
+    for pattern in _CHOICE_PATTERNS:
+        match = pattern.search(trajectory.text)
+        if match:
+            return (match.group(1) or match.group(2)).upper() == expected
+    return False
+
+
 def last_number(text):
     # Match the trainer's final_number validator, including thousands separators.
     numbers = re.findall(
@@ -27,12 +46,14 @@ def final_number(trajectory):
 def environment(dataset):
     checks = {
         "math_equivalence": validators.MathEquivalence(),
+        "choice": choice,
+        "ifeval": validators.IFEval(),
         "final_number": final_number,
     }
     items = dataset.metadata.get("rubric", [])
     if len(items) != 1 or items[0].get("validator") not in checks:
         raise ValueError(
-            "Sampler benchmarks require a math_equivalence or final_number dataset. Check the benchmark import."
+            "Sampler benchmarks require a math_equivalence, final_number, choice or ifeval dataset. Check the benchmark import."
         )
     item = items[0]
     return grad.Environment(

@@ -40,7 +40,17 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         .unwrap();
     let list = run(home.path(), &["papers", "list", "--source", source]);
     let papers = list["papers"].as_array().unwrap();
-    assert!(papers.len() >= 10);
+    let expected = fs::read_dir(Path::new(source).join("papers"))
+        .unwrap()
+        .filter_map(|dir| dir.ok())
+        .filter(|dir| dir.path().join("paper.toml").is_file())
+        .count();
+    assert!(expected >= 59);
+    assert_eq!(
+        papers.len(),
+        expected,
+        "an invalid manifest disappeared from grad papers list"
+    );
     for paper in papers {
         let slug = paper["name"].as_str().unwrap();
         let args = ["papers", "fork", slug, "--source", source];
@@ -55,6 +65,20 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         assert!(root.join("check.py").is_file());
         assert!(root.join("requirements.txt").is_file());
         if slug == "dr-grpo" {
+            let ablation = run(&root, &["train", "--experiment", "ablation", "--plan"]);
+            assert_eq!(ablation["experiment"], "ablation");
+            assert_eq!(
+                ablation["paper"]["variants"],
+                serde_json::json!(["grpo", "fixed-length", "center-only", "dr-grpo"])
+            );
+            let long = run(&root, &["train", "--plan", "--experiment", "long-answers"]);
+            assert_eq!(long["paper"]["max_tokens"], 1024);
+            assert_eq!(long["protocols"][0]["dataset"], "gsm8k");
+            assert!(
+                !invoke(&root, &["train", "--experiment", "missing", "--plan"])
+                    .status
+                    .success()
+            );
             let managed = invoke(&root, &["runs", "create"]);
             assert!(!managed.status.success());
             let err = String::from_utf8_lossy(&managed.stderr);

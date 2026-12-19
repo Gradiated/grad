@@ -22,7 +22,20 @@ use crate::{
     output::{CliError, CliResult},
 };
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Experiment {
+    variants: Vec<String>,
+    model: Option<String>,
+    environment: Option<String>,
+    benchmarks: Option<Vec<String>>,
+    steps: Option<u32>,
+    seed: Option<u32>,
+    group_size: Option<u32>,
+    max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Paper {
     name: String,
@@ -38,12 +51,56 @@ struct Paper {
     max_cost_usd: f64,
     #[serde(default)]
     torch: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    experiments: BTreeMap<String, Experiment>,
 }
 
 impl Paper {
     fn parse(source: &str) -> CliResult<Self> {
         let p: Self =
             toml::from_str(source).map_err(|e| CliError::usage(format!("paper.toml: {e}")))?;
+        p.validate()?;
+        for name in p.experiments.keys() {
+            validate_slug(name)?;
+            if name == "default" {
+                return Err(CliError::usage(
+                    "default is reserved for the main experiment",
+                ));
+            }
+            p.clone().select(Some(name))?;
+        }
+        Ok(p)
+    }
+
+    fn select(mut self, name: Option<&str>) -> CliResult<Self> {
+        let Some(name) = name.filter(|s| *s != "default") else {
+            return Ok(self);
+        };
+        let e = self.experiments.get(name).ok_or_else(|| {
+            CliError::usage(format!(
+                "Unknown experiment {name}. Run grad train --plan to see the choices."
+            ))
+        })?;
+        self.variants.clone_from(&e.variants);
+        if let Some(model) = &e.model {
+            self.model.clone_from(model);
+        }
+        if let Some(env) = &e.environment {
+            self.environment.clone_from(env);
+        }
+        if let Some(benchmarks) = &e.benchmarks {
+            self.benchmarks.clone_from(benchmarks);
+        }
+        self.steps = e.steps.unwrap_or(self.steps);
+        self.group_size = e.group_size.unwrap_or(self.group_size);
+        self.seed = e.seed.unwrap_or(self.seed);
+        self.max_tokens = e.max_tokens.unwrap_or(self.max_tokens);
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn validate(&self) -> CliResult<()> {
+        let p = self;
         for name in [&p.name, &p.environment]
             .into_iter()
             .chain(&p.benchmarks)
@@ -63,7 +120,7 @@ impl Paper {
         {
             return Err(CliError::usage("paper.toml needs non-empty model names, unique variants, positive group_size and positive steps, max_tokens and max_cost_usd"));
         }
-        Ok(p)
+        Ok(())
     }
 }
 
@@ -120,11 +177,12 @@ pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Opt
 
 pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
     match cmd {
-        PapersCmd::Check => {
+        PapersCmd::Check { experiment } => {
             let paper =
                 Paper::parse(&fs::read_to_string("paper.toml").map_err(|_| {
                     CliError::usage("Run grad papers check inside a paper checkout.")
                 })?)?;
+            let paper = paper.select(experiment.as_deref())?;
             execute(ctx, "check.py", paper.torch, json!({"paper":paper})).await
         }
         PapersCmd::Fork(a) => pull(ctx, Resource::Paper, a),
@@ -146,7 +204,8 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             "Edit paper.toml for paper runs. Use --file or --dataset for a regular recipe.",
         ));
     }
-    let p = Paper::parse(&fs::read_to_string("paper.toml")?)?;
+    let p = Paper::parse(&fs::read_to_string("paper.toml")?)?.select(a.experiment.as_deref())?;
+    let experiment = a.experiment.as_deref().unwrap_or("default");
     let env = Path::new("environments").join(&p.environment);
     let mut inputs = BTreeMap::new();
     let files = [
@@ -157,11 +216,16 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         env.join("environment.py"),
         env.join("tasks.jsonl"),
     ];
-    for f in files.into_iter().chain(
-        p.benchmarks
-            .iter()
-            .map(|name| Path::new("benchmarks").join(name).join("benchmark.toml")),
-    ) {
+    let helpers = ["post_training.py"].map(PathBuf::from);
+    for f in files
+        .into_iter()
+        .chain(helpers.into_iter().filter(|p| p.exists()))
+        .chain(
+            p.benchmarks
+                .iter()
+                .map(|name| Path::new("benchmarks").join(name).join("benchmark.toml")),
+        )
+    {
         if !f.is_file() {
             return Err(CliError::usage(format!(
                 "Missing {}. Check paper.toml or fork again.",
@@ -193,11 +257,23 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             .to_owned()
     });
     let plan = json!({
-        "paper": p, "target": target, "protocols": protocols,
+        "paper": p, "experiment":experiment,"target": target, "protocols": protocols,
         "driver": "train.py", "estimated_cost_usd": null, "local_teacher": local_teacher,
         "revision":revision, "input_sha256":inputs, "changed_files":changed,
     });
     if a.plan {
+        if !p.experiments.is_empty() {
+            ctx.out.line(format!(
+                "Experiment: {experiment} · {} runs",
+                p.variants.len()
+            ));
+            for (name, e) in &p.experiments {
+                ctx.out.line(format!(
+                    "  grad train --experiment {name} --plan   ({})",
+                    e.variants.join(" / ")
+                ));
+            }
+        }
         let local_flag = if a.direct { " --local" } else { "" };
         ctx.out.line(format!("{} · {} · {target}", p.name, p.model));
         ctx.out.line(format!(

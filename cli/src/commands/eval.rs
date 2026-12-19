@@ -577,7 +577,11 @@ async fn sampler_eval(
     });
     let plan = c.evals().plan(&preview).await.map_err(|err| {
         let error = CliError::from(err);
-        if error.code == "dataset_not_found" && matches!(req.dataset.as_str(), "math500" | "gsm8k")
+        if error.code == "dataset_not_found"
+            && serde_json::from_value::<grad_sdk::generated::ImportSourceBenchmark>(json!(
+                req.dataset
+            ))
+            .is_ok()
         {
             error.hint(format!(
                 "Import it once in the same workspace with grad datasets import benchmark {}.",

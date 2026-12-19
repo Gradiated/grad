@@ -1,0 +1,10 @@
+name = "super-natural-instructions"
+model = "qwen/qwen3.5-2b"
+environment = "instructions"
+benchmarks = ["boolq", "arc_easy", "ifeval"]
+variants = ["super-natural-instructions"]
+steps = 4
+group_size = 1
+max_tokens = 256
+seed = 11
+max_cost_usd = 2.0

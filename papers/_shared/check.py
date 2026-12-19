@@ -20,7 +20,7 @@ from grad.trainers import (
     SampleResult,
 )
 from paper_runtime import load_environment
-from train import train
+import train
 
 
 def resolved(value):
@@ -49,7 +49,11 @@ class Fixture:
         }
 
     def turn(self, req):
-        answer = self.answers[req.messages[-1]["content"]]
+        answer = self.answers[
+            req.messages[-1]["content"]
+            .split(" The answer is ")[0]
+            .split("\nFirst answer:")[0]
+        ]
         good = ((req.seed or 0) // 1000) % 2 == 0
         reply = "\\boxed{" + (answer if good else "999999") + "}"
         tokens = [4, 5] if good else [6, 7, 8, 9]
@@ -97,22 +101,43 @@ class Fixture:
         )
 
     def forward_backward(self, data, loss, **kw):
-        assert data and all(
-            len(d.tokens) == len(d.weights) == len(d.advantages) for d in data
-        )
-        assert any(any(d.advantages) for d in data), "No advantage signal"
+        assert data
+        if isinstance(data[0], dict):
+            assert all(
+                d["train_on"] == "last" and d["messages"][-1]["content"] for d in data
+            )
+            data = self.render(data).result().data
+        elif getattr(loss, "kind", None) == "cross_entropy":
+            assert all(sum(d.weights) > 0 for d in data)
+        else:
+            assert all(
+                len(d.tokens) == len(d.weights) == len(d.advantages) for d in data
+            )
+            assert any(any(d.advantages) for d in data), "No advantage signal"
         if isinstance(loss, grad.losses.CustomLoss):
             import torch
 
-            lp = [torch.tensor(d.sampling_logprobs, requires_grad=True) for d in data]
+            lp = [
+                torch.tensor(
+                    d.sampling_logprobs
+                    if d.sampling_logprobs is not None
+                    else [0.0] + [-0.5] * (len(d.tokens) - 1),
+                    requires_grad=True,
+                )
+                for d in data
+            ]
             value = loss.compute(
                 data,
                 SimpleNamespace(
-                    logprobs=lp, mask=lambda i: torch.tensor(data[i].weights)
+                    logprobs=lp,
+                    ref_logprobs=[t.detach().clone() for t in lp],
+                    mask=lambda i: torch.tensor(data[i].weights),
                 ),
             )
             value.backward()
-            assert all(torch.isfinite(x.grad).all() for x in lp)
+            assert torch.isfinite(value)
+            assert all(x.grad is None or torch.isfinite(x.grad).all() for x in lp)
+            assert any(x.grad is not None and x.grad.abs().sum() > 0 for x in lp)
         return resolved(
             ForwardBackwardResult(
                 loss=0.1, weight_sum=sum(sum(d.weights) for d in data)
@@ -135,12 +160,13 @@ def check(config):
     ):
         raise SystemExit(1)
     env, tasks = load_environment(config["environment"])
-    config.update(steps=1, max_tokens=64, seed=42)
+    steps = getattr(train, "CHECK_STEPS", 1)
+    config.update(steps=steps, max_tokens=64, seed=42)
     for variant in config["variants"]:
         trainer = Fixture(tasks)
         teacher = grad.TrainerTeacher(trainer) if config["teacher"] else None
-        train(trainer, env, tasks, config, variant, teacher)
-        assert trainer.updates == 1, "Expected one optimizer update"
+        train.train(trainer, env, tasks, config, variant, teacher)
+        assert trainer.updates == steps, f"Expected {steps} optimizer updates"
     return {"checked": config["variants"], "synthetic": True}
 
 

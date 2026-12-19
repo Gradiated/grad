@@ -1,0 +1,50 @@
+<sub>2022 &nbsp; / &nbsp; INSTRUCTION TUNING</sub>
+
+# Scaling Instruction-Finetuned Language Models
+
+Hyung Won Chung et al.
+
+<p>
+  <a href="https://console.gradiated.com/papers/flan-t5/fork"><img src="../../docs/assets/fork-with-grad.svg" alt="Fork with Grad"></a>
+  <a href="https://arxiv.org/abs/2210.11416"><img src="../../docs/assets/flan-t5-arxiv.svg" alt="arXiv 2210.11416"></a>
+  <a href="#quickstart"><img src="../../docs/assets/quickstart.svg" alt="Quickstart"></a>
+</p>
+
+## Does teaching explanations hurt short answers?
+
+One copy of a problem asks for a number. The other asks for the calculation. The target changes with the request. Mixing the two lets you test whether the same model can explain on demand and stay terse otherwise.
+
+The run isolates the mixture of direct and worked answers on a causal model. It leaves out the original sweep over task counts and model sizes.
+
+**Try this.** Drop the direct targets and measure how often the model explains when you ask for a number alone.
+
+## Quickstart
+
+```sh
+brew install gradiated/tap/grad
+grad papers fork flan-t5 && cd flan-t5
+grad train --plan
+```
+
+Open [train.py](train.py) to change the method and [paper.toml](paper.toml) to set the budget. The [worked-math environment](../../environments/worked-math/) starts with synthetic examples. Install [uv](https://docs.astral.sh/uv/) and run `grad papers check` to test an update without a GPU.
+
+To try real training data, inspect [the pinned openai/gsm8k split](https://huggingface.co/datasets/openai/gsm8k/tree/740312add88f781978c0658806c59bc2815b9866) and its terms. Prepare a small sample from `train`. Review `train.jsonl` before replacing [tasks.jsonl](../../environments/worked-math/tasks.jsonl).
+
+```sh
+uv run prepare.py gsm8k --limit 128
+cp -i train.jsonl environments/worked-math/tasks.jsonl
+grad train --plan
+```
+
+Run `grad train` with a Grad SDK key to train in the cloud. For a local GPU use `grad local up -d`, `grad train --local --plan`, then `grad train --local`. The driver saves the plan and export references under `.grad/runs/`. Keep the terminal open.
+
+## Compare runs
+
+[gsm8k](../../benchmarks/gsm8k/), [math500](../../benchmarks/math500/)
+
+These are small-model transfer checks. They use Grad’s decoding settings and graders. They cannot establish the paper’s reported scores. Import the benchmark once per workspace, then preview the same questions for every export. Replace `--plan` with `--wait` to run the evaluation.
+
+```sh
+grad datasets import benchmark gsm8k
+grad eval --latest --limit 8 --plan
+```

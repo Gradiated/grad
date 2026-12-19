@@ -30,6 +30,21 @@ In [Figure 8](https://arxiv.org/pdf/2503.20783#page=15), the two variants that u
 
 **Does that hold for a 2B model?** Compare GRPO and Dr. GRPO on the same [MATH500](../../benchmarks/math500/) problems. Look for shorter mistakes without a drop in accuracy.
 
+## Which change matters?
+
+The default comparison trains two models from the same starting weights. The four-run ablation changes one term at a time. If the two middle runs move in different directions, the headline comparison alone would hide it.
+
+| Run | Divide by reward spread | Divide by answer length |
+| --- | --- | --- |
+| GRPO | Yes | Yes |
+| Fixed length | Yes | No |
+| Center only | No | Yes |
+| Dr. GRPO | No | No |
+
+Inside the fork, run `grad train --experiment ablation --plan` to preview all four. Remove `--plan` to train. Later, `grad eval --latest --experiment ablation --limit 8 --plan` selects those exports even if you have run another experiment since.
+
+For a second question, try `grad train --experiment long-answers --plan`. Does length bias get worse when the model has 1,024 tokens to spend?
+
 ## Quickstart
 
 Install [uv](https://docs.astral.sh/uv/) for the isolated Python driver. Forking uses Git. Planning needs neither an account nor a GPU.

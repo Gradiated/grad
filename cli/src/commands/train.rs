@@ -664,6 +664,9 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
 }
 
 async fn run_recipe(ctx: &Ctx, a: TrainArgs) -> CliResult {
+    if a.experiment.is_some() {
+        return Err(CliError::usage("Use --experiment with grad train inside a paper checkout, without --file or --dataset."));
+    }
     if a.direct {
         let request = build_request(&a.spec)?;
         let d = &request.dataset;

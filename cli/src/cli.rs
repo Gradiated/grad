@@ -1461,6 +1461,9 @@ pub struct RunSpecArgs {
 #[derive(Args, Debug, Default)]
 #[command(allow_negative_numbers = true)]
 pub struct TrainArgs {
+    /// Select a named comparison from paper.toml
+    #[arg(long)]
+    pub experiment: Option<String>,
     /// Train synchronously on a local JSONL file or hf:// dataset without a server
     #[arg(long, visible_alias = "local", conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout", "cloud"])]
     pub direct: bool,
@@ -1919,6 +1922,9 @@ pub struct EvalPlanArgs {
     /// Compare this paper's last complete training run (preview unless --wait)
     #[arg(long, conflicts_with = "models")]
     pub latest: bool,
+    /// Use the most recent complete exports of this named paper experiment
+    #[arg(long, requires = "latest")]
+    pub experiment: Option<String>,
     /// Benchmark name in this fork, directory or benchmark.toml
     #[arg(long, value_name = "PATH")]
     pub benchmark: Option<PathBuf>,
@@ -1966,6 +1972,7 @@ impl From<EvalPlanArgs> for EvalRunArgs {
             name: p.name,
             models: p.models,
             latest: p.latest,
+            experiment: p.experiment,
             dataset: p.dataset,
             benchmark: p.benchmark,
             plan: true,
@@ -1996,6 +2003,9 @@ pub struct EvalRunArgs {
     /// Compare this paper's last complete training run (preview unless --wait)
     #[arg(long, conflicts_with_all = ["models", "env"])]
     pub latest: bool,
+    /// Use the most recent complete exports of this named paper experiment
+    #[arg(long, requires = "latest")]
+    pub experiment: Option<String>,
     /// Benchmark name in this fork, directory or benchmark.toml (use grad benchmarks pull)
     #[arg(long, value_name = "PATH", conflicts_with = "env")]
     pub benchmark: Option<PathBuf>,
@@ -2801,7 +2811,11 @@ pub struct PageArgs {
 #[derive(Subcommand, Debug)]
 pub enum PapersCmd {
     /// Run check.py in this fork with synthetic responses (executes local code)
-    Check,
+    Check {
+        /// Check the variants and inputs of one named experiment
+        #[arg(long)]
+        experiment: Option<String>,
+    },
     /// List available examples and their dependencies
     List(LibrarySource),
     /// Copy an example, its environment and benchmark definitions into an editable directory

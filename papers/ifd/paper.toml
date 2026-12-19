@@ -1,0 +1,10 @@
+name = "ifd"
+model = "qwen/qwen3.5-2b"
+environment = "instructions"
+benchmarks = ["ifeval", "truthfulqa_mc1", "mmlu"]
+variants = ["ifd"]
+steps = 4
+group_size = 1
+max_tokens = 256
+seed = 11
+max_cost_usd = 2.0

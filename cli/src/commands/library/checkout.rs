@@ -180,10 +180,17 @@ impl Library {
         let paper = self.paper(name)?;
         self.copy("papers/_shared/", root)?;
         self.copy(&format!("papers/{name}/"), root)?;
-        for (kind, slug) in std::iter::once(("environments", &paper.environment))
-            .chain(paper.benchmarks.iter().map(|b| ("benchmarks", b)))
+        let mut paths = std::collections::BTreeSet::new();
+        for selected in
+            std::iter::once(None).chain(paper.experiments.keys().map(|name| Some(name.as_str())))
         {
-            let path = format!("{kind}/{slug}");
+            let config = paper.clone().select(selected)?;
+            paths.insert(format!("environments/{}", config.environment));
+            for benchmark in config.benchmarks {
+                paths.insert(format!("benchmarks/{benchmark}"));
+            }
+        }
+        for path in paths {
             self.copy(&format!("{path}/"), &root.join(path))?;
         }
         let readme = root.join("README.md");

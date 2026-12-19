@@ -1,0 +1,13 @@
+# HELLASWAG
+
+[Source and revision](https://huggingface.co/datasets/Rowan/hellaswag/tree/218ec52e09a7e7462a5400043bb9a69a41d06b76) · default · validation
+
+Score the generated answer letter against the correct option. This measures zero-shot generation accuracy. It can differ from likelihood-based or few-shot scores. Grad pins the import and validator in the server's benchmark registry. Keep this split out of training.
+
+```sh
+grad benchmarks pull grad/hellaswag
+grad datasets import benchmark hellaswag
+grad eval --models qwen/qwen3.5-2b --benchmark hellaswag --limit 8 --plan
+```
+
+Replace `--plan` with `--wait` to run. Remove the limit for the full split.

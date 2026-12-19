@@ -11,22 +11,32 @@ struct Latest {
     base_url: String,
     workspace_id: String,
     models: Vec<String>,
+    experiment: Option<String>,
 }
 
 pub(crate) async fn select(ctx: &Ctx, a: &mut EvalRunArgs) -> CliResult<grad_sdk::Client> {
     let source = fs::read_to_string("paper.toml")
         .map_err(|_| CliError::usage("Run grad eval --latest inside a paper checkout."))?;
     let paper = Paper::parse(&source)?;
-    let raw = fs::read(".grad/latest.json").map_err(|e| {
+    let file = if let Some(name) = &a.experiment {
+        paper.clone().select(Some(name))?;
+        format!(".grad/latest-{name}.json")
+    } else {
+        ".grad/latest.json".to_string()
+    };
+    let raw = fs::read(&file).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CliError::usage("No completed comparison here yet. Run grad train or pass --models and --benchmark.")
         } else {
-            CliError::usage(format!(".grad/latest.json: {e}"))
+            CliError::usage(format!("{file}: {e}"))
         }
     })?;
-    let latest: Latest = serde_json::from_slice(&raw)
-        .map_err(|e| CliError::usage(format!(".grad/latest.json: {e}")))?;
-    if latest.paper != paper.name
+    let latest: Latest =
+        serde_json::from_slice(&raw).map_err(|e| CliError::usage(format!("{file}: {e}")))?;
+    let selected = latest.experiment.as_deref().unwrap_or("default");
+    let paper = paper.select(Some(selected))?;
+    if a.experiment.as_deref().is_some_and(|s| s != selected)
+        || latest.paper != paper.name
         || latest.models.is_empty()
         || latest.models.iter().any(|m| m.trim().is_empty())
     {

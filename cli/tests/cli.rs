@@ -6286,6 +6286,25 @@ max_cost_usd=2.0"#,
         assert_eq!(data["request"]["models"], models);
         assert_eq!(data["request"]["dataset"], dataset);
     }
+    let named = sb.path(".grad/latest-ablation.json");
+    let file = sb.path("paper.toml");
+    let source = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{source}\n[experiments.ablation]\nvariants=['a','b']\nbenchmarks=['gsm8k']"),
+    )
+    .unwrap();
+    let command = ["eval", "--latest", "--experiment", "ablation", "--json"];
+    assert_eq!(run(sb.grad(Some(&srv.url)), &command).code, 2);
+    std::fs::write(&named, latest.to_string()).unwrap();
+    assert_ne!(run(sb.grad(Some(&srv.url)), &command).code, 0);
+    latest["experiment"] = json!("ablation");
+    latest["models"] = json!(["a@2", "b@3"]);
+    std::fs::write(named, latest.to_string()).unwrap();
+    let result = run(sb.grad(Some(&srv.url)), &command);
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    assert_eq!(result.json()["data"]["request"]["models"], latest["models"]);
+    assert_eq!(result.json()["data"]["request"]["dataset"], "gsm8k");
     assert_ne!(
         run(
             sb.grad(Some(&srv.url)),

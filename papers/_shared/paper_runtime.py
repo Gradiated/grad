@@ -189,6 +189,7 @@ def run(train, variants):
     """Read the exact plan supplied by grad train. Emit a single, machine-readable result."""
     plan = json.load(sys.stdin)
     config = plan["paper"]
+    experiment = plan.get("experiment", "default")
     if not set(config["variants"]) <= set(variants):
         raise ValueError(f"Unknown variant. Choose from {variants}")
     env, tasks = load_environment(config["environment"])
@@ -260,26 +261,51 @@ def run(train, variants):
                 print(f"Exported {artifact}", file=sys.stderr)
     # Promote only complete comparisons. A failed export leaves the last one usable.
     latest = {
+        "experiment": experiment,
         "paper": config["name"],
         "workspace_id": workspace_id,
         "base_url": client.base_url,
         "models": [output["artifact"] for output in outputs.values()],
         "path": str(folder),
     }
-    marker = folder / "latest.json"
-    marker.write_text(json.dumps(latest, indent=2))
-    marker.replace(".grad/latest.json")
+    for filename in (f"latest-{experiment}.json", "latest.json"):
+        marker = folder / "latest.json"
+        marker.write_text(json.dumps(latest, indent=2))
+        marker.replace(Path(".grad") / filename)
 
     result = {"runs": outputs, "path": str(folder)}
     if config["benchmarks"]:
         selected = "local" if local else os.environ.get("GRADIATED_PROFILE")
         profile = ["--profile", selected] if selected else []
         dataset = plan["protocols"][0]["dataset"]
-        if dataset in ("math500", "gsm8k"):
+        if dataset in (
+            "gsm8k",
+            "mmlu",
+            "mmlu_pro",
+            "arc_challenge",
+            "arc_easy",
+            "hellaswag",
+            "winogrande",
+            "truthfulqa_mc1",
+            "boolq",
+            "openbookqa",
+            "commonsense_qa",
+            "math500",
+            "ifeval",
+        ):
             result["import_once"] = shlex.join(
                 ["grad", *profile, "datasets", "import", "benchmark", dataset]
             )
         result["eval_plan"] = shlex.join(
-            ["grad", *profile, "eval", "--latest", "--limit", "8", "--plan"]
+            [
+                "grad",
+                *profile,
+                "eval",
+                "--latest",
+                *(["--experiment", experiment] if experiment != "default" else []),
+                "--limit",
+                "8",
+                "--plan",
+            ]
         )
     print(json.dumps(result))

@@ -1,6 +1,6 @@
 # Fork a paper
 
-Start with a working training loop and change one thing. Each example isolates a post-training idea on a small model. The 16 synthetic math questions are for testing the loop. Replace them before drawing conclusions about the method. These examples do not reproduce the published scores.
+Start with a working training loop and change one thing. Each example isolates a post-training idea on a small model. Each fork starts with a few synthetic examples. Replace them before drawing conclusions about the method. These examples do not reproduce the published scores.
 
 ```sh
 brew install gradiated/tap/grad
@@ -8,12 +8,47 @@ grad papers list
 grad papers fork dr-grpo && cd dr-grpo && grad train --plan
 ```
 
-Git fetches the latest Grad tree. Planning reads local files without signing in or running Python. Review the code, then run `grad papers check` with [uv](https://docs.astral.sh/uv/) installed. It exercises the update with synthetic responses and the Python SDK. The fork’s `requirements.txt` pins the published SDK used to test that revision. GSPO also loads PyTorch.
+Git fetches the latest Grad tree. Planning reads local files without signing in or running Python. Review the code, then run `grad papers check` with [uv](https://docs.astral.sh/uv/) installed. It exercises the update with synthetic responses and the Python SDK. The fork’s `requirements.txt` pins the published SDK used to test that revision. Examples marked `torch = true` use PyTorch for the loss.
+
+## One paper, several experiments
+
+The [citation index](CITATIONS.md) links to the methods and explains which studies need more infrastructure. Each paper is a folder. An experiment picks the settings and variants to compare. Each variant trains independently and exports its own checkpoint.
+
+Inside the Dr. GRPO fork, try these in order.
+
+```sh
+grad train --plan
+grad train --experiment ablation --plan
+grad papers check --experiment ablation
+grad train --experiment ablation
+grad datasets import benchmark math500
+grad eval --latest --experiment ablation --limit 8 --plan
+```
+
+The first plan compares two runs. The second isolates both changes in four runs. For a different question try `--experiment long-answers`. The top-level budget covers the whole selected experiment, including any teacher. Training runs sequentially. Results appear in `.grad/runs/`. Grad updates the per-experiment and overall latest references only after all variants export. Use `--experiment default` to retrieve the main comparison.
+
+To add a comparison, append a section such as this to Dr. GRPO’s `paper.toml`. Names in `variants` must exist in the training code. All remaining settings inherit from the paper. You can override the model, environment, benchmarks, step count, group size, token limit and seed. The fork pulls dependencies for every experiment.
+
+```toml
+[experiments.only-length]
+variants = ["grpo", "fixed-length"]
+max_tokens = 512
+seed = 42
+```
+
+## Bring real data
+
+Each fork includes `uv run prepare.py --help` for public training splits pinned to a revision. The paper README recommends a compatible source where available. Review its terms, inspect the converted rows, then replace the environment’s tasks. Grad hashes the exact training file at plan time. Use a held-out evaluation split and record the dataset version, decoding settings, input hashes, seeds and checkpoints.
 
 ## Pick an experiment
 
 | Paper | What to change |
 | --- | --- |
+| [DPO](dpo/) | Change how strongly a preference pair moves the model away from its starting weights. |
+| [FLAN](flan/) | Hold out a whole task family and compare prompt wordings. |
+| [STaR](star/) | Let the student retry a missed problem after seeing the answer. |
+| [SimPO](simpo/) | Vary the gap between the scores of two responses. |
+| [Constitutional AI](constitutional-ai/) | Change a principle and inspect how the model revises its own drafts. |
 | [Dr. GRPO](dr-grpo/) | Separate the length divisor from reward standardization across four variants. |
 | [GRPO](grpo/) | Change how many answers compete within a question. |
 | [DAPO](dapo/) | Vary asymmetric clipping while resampling groups with uniform rewards. |

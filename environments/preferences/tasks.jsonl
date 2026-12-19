@@ -1,0 +1,16 @@
+{"prompt": "Return the first month of the year in lowercase.", "answer": "january", "category": "format", "rejected": "January", "score": 3}
+{"prompt": "Write the number 23 in Roman numerals.", "answer": "XXIII", "category": "conversion", "rejected": "XXII", "score": 5}
+{"prompt": "Translate the word moon into Spanish.", "answer": "luna", "category": "translation", "rejected": "sol", "score": 4.5}
+{"prompt": "Sort these values in ascending order, separated by spaces: 4 11 2.", "answer": "2 4 11", "category": "ordering", "rejected": "11 4 2", "score": 4}
+{"prompt": "Which is a mammal, a whale or a tuna? One word.", "answer": "whale", "category": "classification", "rejected": "tuna", "score": 3}
+{"prompt": "Extract just the year from 17 May 1986.", "answer": "1986", "category": "extraction", "rejected": "17", "score": 5}
+{"prompt": "Write the plural of goose.", "answer": "geese", "category": "grammar", "rejected": "gooses", "score": 4.5}
+{"prompt": "How many sides does a hexagon have? Use a digit.", "answer": "6", "category": "counting", "rejected": "5", "score": 4}
+{"prompt": "Reverse the letters in train.", "answer": "niart", "category": "ordering", "rejected": "naitr", "score": 3}
+{"prompt": "Give a synonym for rapid. One word.", "answer": "fast", "category": "vocabulary", "rejected": "slow", "score": 5}
+{"prompt": "Convert 2 km to meters. Digits only.", "answer": "2000", "category": "conversion", "rejected": "200", "score": 4.5}
+{"prompt": "Output the last three letters of umbrella.", "answer": "lla", "category": "extraction", "rejected": "umb", "score": 4}
+{"prompt": "Identify the verb in \"Birds sing loudly.\"", "answer": "sing", "category": "grammar", "rejected": "Birds", "score": 3}
+{"prompt": "Classify iron as a metal or gas.", "answer": "metal", "category": "classification", "rejected": "gas", "score": 5}
+{"prompt": "Write the German word for water.", "answer": "Wasser", "category": "translation", "rejected": "Feuer", "score": 4.5}
+{"prompt": "What is the opposite of north?", "answer": "south", "category": "vocabulary", "rejected": "east", "score": 4}

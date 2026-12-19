@@ -1,0 +1,8 @@
+{"prompt": "Translate to French: I am hungry.", "answer": "J’ai faim.", "rejected": "J’ai froid."}
+{"prompt": "Translate to French: The sky is blue.", "answer": "Le ciel est bleu.", "rejected": "Le ciel est vert."}
+{"prompt": "Translate to French: Good evening.", "answer": "Bonsoir.", "rejected": "Bonjour."}
+{"prompt": "Translate to French: The door is open.", "answer": "La porte est ouverte.", "rejected": "La porte est fermée."}
+{"prompt": "Translate to French: Three apples.", "answer": "Trois pommes.", "rejected": "Deux pommes."}
+{"prompt": "Translate to French: The book is red.", "answer": "Le livre est rouge.", "rejected": "Le livre est bleu."}
+{"prompt": "Translate to French: I love tea.", "answer": "J’aime le thé.", "rejected": "Je déteste le thé."}
+{"prompt": "Translate to French: It is raining.", "answer": "Il pleut.", "rejected": "Il neige."}
