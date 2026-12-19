@@ -55,6 +55,8 @@ def rl(trainer, env, tasks, config, objective, *, dynamic=False, updates_per_bat
             "group_size": config["group_size"],
             "max_tokens": config["max_tokens"],
             "temperature": 1.0,
+            # Keep the short example budget available for the visible answer.
+            "thinking": "off",
             "seed": config["seed"] + step,
         }
         if dynamic:
@@ -69,9 +71,15 @@ def rl(trainer, env, tasks, config, objective, *, dynamic=False, updates_per_bat
                 trainer, tasks=tasks[start : start + 4], **options
             )
         if not groups:
+            print(f"Batch {step + 1}: no varied groups", file=sys.stderr)
             continue
         batch, loss = objective(groups)
         if not batch:
+            capped = sum(t.finish_reason == "length" for group in groups for t in group)
+            print(
+                f"Batch {step + 1}: no mixed rewards ({capped} answers hit max_tokens)",
+                file=sys.stderr,
+            )
             continue
         for _ in range(min(updates_per_batch, config["steps"] - step)):
             fb = trainer.forward_backward(batch, loss=loss).result()
@@ -93,7 +101,7 @@ def rl(trainer, env, tasks, config, objective, *, dynamic=False, updates_per_bat
             log(trainer, result.step, metrics)
     if not updates:
         raise ValueError(
-            "No trainable groups. Check rewards, task difficulty and group_size."
+            "No trainable groups. Check the reward, try harder or easier questions, or raise max_tokens if answers were truncated."
         )
 
 
@@ -102,7 +110,11 @@ def distill(trainer, tasks, config, distiller):
         start = (step * 4) % len(tasks)
         result = distiller.step(
             [t.prompt for t in tasks[start : start + 4]],
-            sample={"max_tokens": config["max_tokens"], "seed": config["seed"] + step},
+            sample={
+                "thinking": "off",
+                "max_tokens": config["max_tokens"],
+                "seed": config["seed"] + step,
+            },
             optim=optim.AdamW(lr="auto", objective="rl"),
         )
         log(trainer, result.optim_step.step, result.metrics)
@@ -188,7 +200,10 @@ def run(train, variants):
                 max_cost_usd=cap,
             ) as trainer:
                 print(f"{variant} · {trainer.id}", file=sys.stderr)
-                trainer.wait_ready()
+                if trainer.console_url:
+                    print(trainer.console_url, file=sys.stderr)
+                trainer.wait_ready(timeout_s=600)
+                print("Trainer ready. Sampling answers…", file=sys.stderr)
                 train(trainer, env, tasks, config, variant, teacher)
                 artifact = trainer.export(name=name).result().ref
                 outputs[variant] = {"trainer": trainer.id, "artifact": artifact}

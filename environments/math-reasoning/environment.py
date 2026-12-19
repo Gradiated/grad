@@ -11,7 +11,7 @@ def score(trajectory):
 def build(tasks):
     return Environment(
         tasks=tasks,
-        system_prompt=r"Solve the problem. Put the final answer in \boxed{...}.",
+        system_prompt=r"Give one short calculation and put the final answer in \boxed{...}.",
         rubric=Rubric([Scorer("math", fn=score)]),
         max_turns=1,
         version="math-reasoning-v1",

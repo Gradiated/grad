@@ -15,7 +15,7 @@ if __name__ == "__main__":
     ):
         trainer.wait_ready()
         groups = env.sample_varied_groups(
-            trainer, group_size=4, max_tokens=256, target_groups=2
+            trainer, thinking="off", group_size=4, max_tokens=256, target_groups=2
         )
         batch = grad.with_advantages(groups, grad.advantages.GroupStd())
         if not batch:
