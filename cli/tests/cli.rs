@@ -3695,7 +3695,13 @@ fn artifacts_download_omits_unspecified_serving_settings() {
         &["artifacts", "download", "legacy", "--output", "adapter"],
     );
     expect(&r, 0);
-    assert!(r.stdout.contains("vllm serve legacy/base --enable-lora"));
+    assert!(r
+        .stdout
+        .contains("vllm serve legacy/base \\\n    --enable-lora"));
+    assert!(r
+        .stdout
+        .trim_end()
+        .ends_with("--lora-modules legacy=adapter"));
     assert!(!r.stdout.contains("--default-chat-template-kwargs"));
 }
 
@@ -3769,19 +3775,18 @@ fn artifacts_download_extracts_a_verified_peft_directory() {
         expect(&exported, 0);
         assert!(exported.stdout.contains("export  adapter"));
     }
-    assert!(r.stdout.contains(&format!(
-        "vllm serve Qwen/Qwen3-8B --revision {} --enable-lora",
-        "a".repeat(40)
-    )));
-    assert!(r.stdout.lines().any(|line| line.contains("vllm serve")
-        && line.ends_with(r#" --default-chat-template-kwargs '{"enable_thinking":false}'"#)));
-    assert!(!r.stdout.contains("Trained with thinking off"));
-    // vLLM refuses an adapter above --max-lora-rank (default 16): the hint carries its rank.
-    assert!(
-        r.stdout
-            .contains("--enable-lora --max-lora-rank 64 --lora-modules fast-diff-merge="),
-        "{}",
-        r.stdout
+    let (_, command) = r.stdout.split_once("\nServe it:\n").unwrap();
+    assert_eq!(
+        command.trim_end(),
+        format!(
+            r#"  vllm serve Qwen/Qwen3-8B \
+    --revision {} \
+    --enable-lora \
+    --max-lora-rank 64 \
+    --lora-modules fast-diff-merge=./fast-diff-merge \
+    --default-chat-template-kwargs '{{"enable_thinking":false}}'"#,
+            "a".repeat(40)
+        )
     );
     // Second time: refuses the non-empty directory (exit 2) unless --force.
     let r = run(
