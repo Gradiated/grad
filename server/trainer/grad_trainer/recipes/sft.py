@@ -35,6 +35,85 @@ from .data import record_id, record_messages
 # batch's Python token lists stay a few MB.
 ENCODE_BATCH = 256
 
+_PUBLIC_STAT_KEYS = (
+    "skipped_no_messages",
+    "skipped_no_trained_tokens",
+    "skipped_media_truncated",
+    "truncated",
+)
+
+
+def _empty_encode_stats() -> dict[str, int]:
+    return {
+        "skipped_no_messages": 0,
+        "skipped_no_trained_tokens": 0,
+        "skipped_truncated_no_trained_tokens": 0,
+        "skipped_media_truncated": 0,
+        "truncated": 0,
+    }
+
+
+def _no_train_examples_message(
+    train_records: int,
+    stats: dict[str, int],
+    *,
+    max_len: int,
+    train_on: str,
+) -> str:
+    """Format an actionable, content-free error when all training split records are skipped."""
+    prefix = "SFT needs at least one training record with a trained assistant turn."
+    if train_records == 0:
+        return (
+            f"{prefix} Training split has 0 records (max_seq_len={max_len}, train_on='{train_on}'). "
+            "Provide training records with user and assistant turns or lower eval_fraction."
+        )
+
+    no_messages = stats["skipped_no_messages"]
+    no_trained = stats["skipped_no_trained_tokens"]
+    truncated_no_trained = stats["skipped_truncated_no_trained_tokens"]
+    untruncated_no_trained = no_trained - truncated_no_trained
+    media_truncated = stats["skipped_media_truncated"]
+    truncated = stats["truncated"]
+
+    counts = [
+        f"skipped_no_messages={no_messages}",
+        f"skipped_no_trained_tokens={no_trained}",
+        f"truncated={truncated}",
+    ]
+    if media_truncated:
+        counts.append(f"skipped_media_truncated={media_truncated}")
+
+    missing_turns = no_messages + untruncated_no_trained
+    truncation_skips = truncated_no_trained + media_truncated
+
+    reasons: list[str] = []
+    guidance: list[str] = []
+    if truncation_skips:
+        reasons.append(
+            f"{truncation_skips} record(s) may have lost all trained tokens to truncation at max_seq_len={max_len}"
+        )
+        guidance.append(
+            f"increase max_seq_len above {max_len} or shorten prompts/inputs so assistant turns fit within the sequence limit"
+        )
+    if missing_turns:
+        if truncation_skips:
+            reasons.append(f"{missing_turns} record(s) had missing prompt or trained assistant turns")
+        else:
+            reasons.append(
+                f"all {missing_turns} record(s) had missing prompt or trained assistant turns (not caused by truncation)"
+            )
+        guidance.append(
+            f"ensure training records include prompt and non-empty assistant turns matching train_on='{train_on}'"
+        )
+
+    summary = (
+        f"Training split tokenization skipped all {train_records} records "
+        f"(max_seq_len={max_len}, train_on='{train_on}'; {', '.join(counts)})."
+    )
+    cause = f" Likely cause: {'; '.join(reasons)}."
+    recovery = f" To fix: {'; or '.join(guidance)}."
+    return f"{prefix} {summary}{cause}{recovery}"
+
 
 class SFTTask(TorchTask):
     kind = "sft"
@@ -75,34 +154,41 @@ class SFTTask(TorchTask):
         self.merge = bool(spec.adapter.get("merge_on_export", False))
         if self.merge:
             tc.check_merged_export_fits(self.lm)
-        self.stats = {
-            "skipped_no_messages": 0,
-            "skipped_no_trained_tokens": 0,
-            "skipped_media_truncated": 0,
-            "truncated": 0,
-        }
+        self.stats = {key: 0 for key in _PUBLIC_STAT_KEYS}
         self.observed_modalities: set[str] = {"text"}
         with setup_step("tokenize"):
-            self.train_examples, self.train_media = self._encode(train)
-            self.eval_examples, self.eval_media = self._encode(held_out)
-        if not self.train_examples:
-            raise RecipeDataError("SFT needs at least one training record with a trained assistant turn.")
+            self.train_examples, self.train_media, train_stats = self._encode(train)
+            if not self.train_examples:
+                raise RecipeDataError(
+                    _no_train_examples_message(
+                        len(train),
+                        train_stats,
+                        max_len=self.max_len,
+                        train_on=self.spec.train_on,
+                    )
+                )
+            self.eval_examples, self.eval_media, eval_stats = self._encode(held_out)
+        for key in _PUBLIC_STAT_KEYS:
+            self.stats[key] = train_stats[key] + eval_stats[key]
         self.artifact_format = "peft_lora"
 
     def _encode(
         self, records: list[dict[str, Any]]
-    ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[MediaItem, ...]]]:
+    ) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[tuple[MediaItem, ...]], dict[str, int]]:
         out: list[tuple[np.ndarray, np.ndarray]] = []
         media_out: list[tuple[MediaItem, ...]] = []
+        stats = _empty_encode_stats()
         text_batch = []
 
         def flush_text() -> None:
             if not text_batch:
                 return
-            for tok in self.tokenize_batch(text_batch, self.max_len):
-                self.stats["truncated"] += int(tok.truncated)
+            for chat, tok in zip(text_batch, self.tokenize_batch(text_batch, self.max_len)):
+                stats["truncated"] += int(tok.truncated)
                 if not tok.trained[1:].any():
-                    self.stats["skipped_no_trained_tokens"] += 1
+                    stats["skipped_no_trained_tokens"] += 1
+                    if tok.truncated and bool(chat.trained_text):
+                        stats["skipped_truncated_no_trained_tokens"] += 1
                     continue
                 out.append((tok.input_ids, tok.trained))
                 media_out.append(())
@@ -111,7 +197,7 @@ class SFTTask(TorchTask):
         for index, rec in enumerate(records):
             messages = record_messages(rec)
             if not messages:
-                self.stats["skipped_no_messages"] += 1
+                stats["skipped_no_messages"] += 1
             else:
                 chat = self.render(messages, record_id(rec, index), tools=rec.get("tools"))
                 if chat.media:
@@ -119,11 +205,13 @@ class SFTTask(TorchTask):
                     try:
                         tok = tokenize_multimodal(chat, self.engine.processor, self.tokenizer, max_len=self.max_len)
                     except MediaTruncationError:
-                        self.stats["skipped_media_truncated"] += 1
+                        stats["skipped_media_truncated"] += 1
                         continue
-                    self.stats["truncated"] += int(tok.truncated)
+                    stats["truncated"] += int(tok.truncated)
                     if not tok.trained[1:].any():
-                        self.stats["skipped_no_trained_tokens"] += 1
+                        stats["skipped_no_trained_tokens"] += 1
+                        if tok.truncated and bool(chat.trained_text):
+                            stats["skipped_truncated_no_trained_tokens"] += 1
                         continue
                     for m in tok.media:
                         self.observed_modalities.add(m.kind)
@@ -133,7 +221,7 @@ class SFTTask(TorchTask):
                     text_batch.append(chat)
             if len(text_batch) == ENCODE_BATCH or index == len(records) - 1:
                 flush_text()
-        return out, media_out
+        return out, media_out, stats
 
     def num_train_items(self) -> int:
         return len(self.train_examples)

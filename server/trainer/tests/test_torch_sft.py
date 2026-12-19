@@ -288,6 +288,113 @@ class SFTTests(TorchCase):
         with self.assertRaisesRegex(RecipeConfigError, "prefix_kv"):
             run_recipe("sft", {**CONFIG, "adapter": {"kind": "prefix_kv"}}, RECORDS, self.tmpdir())
 
+    def test_no_usable_train_examples_explains_truncation_vs_missing_turns(self) -> None:
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.sft import SFTTask, _no_train_examples_message
+
+        secret_prompt = "CONFIDENTIAL_PROMPT_MARKER " * 40
+        secret_answer = "CONFIDENTIAL_ANSWER_MARKER"
+
+        # 1. All training examples lost to truncation; held_out counts must not leak into the train split message.
+        trunc_train = [
+            {
+                "id": "t0",
+                "messages": [
+                    {"role": "user", "content": secret_prompt},
+                    {"role": "assistant", "content": secret_answer},
+                ],
+            }
+        ]
+        held_out = [{"id": "e0"}, {"id": "e1"}]
+        spec = parse_train_spec("sft", {**CONFIG, "max_seq_len": 16, "split": {"eval_fraction": 0.0}})
+        with self.assertRaises(RecipeDataError) as caught:
+            SFTTask(spec, trunc_train, held_out, self.tmpdir())
+        msg = str(caught.exception)
+        self.assertIn("at least one training record", msg)
+        self.assertIn("skipped all 1 records", msg)
+        self.assertIn("max_seq_len=16", msg)
+        self.assertIn("skipped_no_messages=0", msg)
+        self.assertIn("skipped_no_trained_tokens=1", msg)
+        self.assertIn("truncated=1", msg)
+        self.assertIn("truncation", msg)
+        self.assertIn("increase max_seq_len", msg)
+        self.assertNotIn("not caused by truncation", msg)
+        self.assertNotIn(secret_prompt[:20], msg)
+        self.assertNotIn(secret_answer, msg)
+
+        # 2. All training examples skipped due to missing turns (not truncation).
+        missing_train = [
+            {"id": "m0", "messages": [{"role": "user", "content": secret_prompt[:30]}]},
+            {"id": "m1"},
+        ]
+        spec_full = parse_train_spec("sft", {**CONFIG, "max_seq_len": 128, "split": {"eval_fraction": 0.0}})
+        with self.assertRaises(RecipeDataError) as caught:
+            SFTTask(spec_full, missing_train, held_out, self.tmpdir())
+        msg = str(caught.exception)
+        self.assertIn("skipped all 2 records", msg)
+        self.assertIn("max_seq_len=128", msg)
+        self.assertIn("skipped_no_messages=1", msg)
+        self.assertIn("skipped_no_trained_tokens=1", msg)
+        self.assertIn("truncated=0", msg)
+        self.assertIn("not caused by truncation", msg)
+        self.assertNotIn("increase max_seq_len", msg)
+        self.assertNotIn(secret_prompt[:20], msg)
+
+        # 3. Mixed training split: both missing turns and truncation are distinguished.
+        mixed_train = [
+            {
+                "id": "x0",
+                "messages": [
+                    {"role": "user", "content": secret_prompt},
+                    {"role": "assistant", "content": secret_answer},
+                ],
+            },
+            {"id": "x1"},
+        ]
+        with self.assertRaises(RecipeDataError) as caught:
+            SFTTask(spec, mixed_train, [], self.tmpdir())
+        msg = str(caught.exception)
+        self.assertIn("skipped all 2 records", msg)
+        self.assertIn("skipped_no_messages=1", msg)
+        self.assertIn("skipped_no_trained_tokens=1", msg)
+        self.assertIn("truncated=1", msg)
+        self.assertIn("1 record(s) may have lost all trained tokens to truncation", msg)
+        self.assertIn("1 record(s) had missing prompt or trained assistant turns", msg)
+        self.assertIn("increase max_seq_len", msg)
+        self.assertIn("train_on='last'", msg)
+        self.assertNotIn(secret_prompt[:20], msg)
+        self.assertNotIn(secret_answer, msg)
+
+        # 4. Empty training split and multimodal media-truncation formatting.
+        empty_msg = _no_train_examples_message(
+            0,
+            {
+                "skipped_no_messages": 0,
+                "skipped_no_trained_tokens": 0,
+                "skipped_truncated_no_trained_tokens": 0,
+                "skipped_media_truncated": 0,
+                "truncated": 0,
+            },
+            max_len=64,
+            train_on="last",
+        )
+        self.assertIn("0 records", empty_msg)
+        self.assertIn("max_seq_len=64", empty_msg)
+        media_msg = _no_train_examples_message(
+            2,
+            {
+                "skipped_no_messages": 0,
+                "skipped_no_trained_tokens": 0,
+                "skipped_truncated_no_trained_tokens": 0,
+                "skipped_media_truncated": 2,
+                "truncated": 0,
+            },
+            max_len=32,
+            train_on="last",
+        )
+        self.assertIn("skipped_media_truncated=2", media_msg)
+        self.assertIn("increase max_seq_len above 32", media_msg)
+
 
 class GradientCheckpointingTests(TorchCase):
     """Regression: checkpointing was a silent no-op because the model stayed in eval mode,
