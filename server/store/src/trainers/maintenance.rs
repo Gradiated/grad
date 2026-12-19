@@ -22,7 +22,7 @@ pub(super) async fn expire_leases(tx: &Transaction<'_>) -> Result<Finished> {
 /// User operations and worker mutations lock the trainer before its operations.
 impl Store {
     pub async fn maintain_trainers(&self) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let mut done = expire_leases(&tx).await?;
         let trainers=tx.query("SELECT t.id,j.status,t.close_seq IS NOT NULL,

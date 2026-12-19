@@ -9,10 +9,11 @@ use axum::{
     routing::get,
     Json, Router,
 };
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
+        Histogram, JobOutcomes, Queries, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
         REACHABLE_OUTCOMES, STATES,
     },
     Store,
@@ -25,7 +26,7 @@ use std::{
     fmt::Write,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -121,8 +122,32 @@ struct Metrics {
     _probe_task: tokio_util::task::AbortOnDropHandle<()>,
     settings: Settings,
     store: Store,
-    last: tokio::sync::Mutex<Option<Arc<Sample>>>,
+    snapshots: Mutex<Snapshots>,
     requests: Requests,
+}
+
+type Refresh = Shared<BoxFuture<'static, Result<Arc<Sample>, StatusCode>>>;
+
+/// The latest queue snapshot and the one refresh in flight, if any.
+#[derive(Default)]
+struct Snapshots {
+    last: Option<Arc<Sample>>,
+    refresh: Option<Refresh>,
+}
+
+/// A snapshot younger than this is served without a refresh.
+const FRESH: Duration = Duration::from_secs(5);
+
+/// Ends the refresh in flight, also if it panics.
+struct Settle<'a>(&'a Mutex<Snapshots>);
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refresh = None;
+    }
 }
 
 impl Metrics {
@@ -156,14 +181,30 @@ impl Metrics {
         .flatten()
     }
 
-    async fn sample(&self) -> Result<Arc<Sample>, StatusCode> {
-        let mut guard = self.last.lock().await;
-        if let Some(sample) = guard
-            .as_ref()
-            .filter(|s| s.at.elapsed() < Duration::from_secs(5))
-        {
+    /// A fresh snapshot, or the refresh in flight, starting one if none is.
+    /// It runs on its own task: a caller that stops waiting cancels none of
+    /// its queries, and what it finds serves the callers after it.
+    fn refresh(self: &Arc<Self>) -> Result<Arc<Sample>, Refresh> {
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sample) = snapshots.last.as_ref().filter(|s| s.at.elapsed() < FRESH) {
             return Ok(sample.clone());
         }
+        let refresh = snapshots.refresh.get_or_insert_with(|| {
+            let task = tokio::spawn(self.clone().snapshot());
+            async move { task.await.unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR)) }
+                .boxed()
+                .shared()
+        });
+        Err(refresh.clone())
+    }
+
+    async fn snapshot(self: Arc<Self>) -> Result<Arc<Sample>, StatusCode> {
+        let _settle = Settle(&self.snapshots);
+        // A refresh ends within its checkout, the snapshot's 30 s budget and
+        // 5 s more for a connection that stopped answering.
         let data = self
             .store
             .metrics_snapshot(self.settings.by_workspace)
@@ -176,8 +217,27 @@ impl Metrics {
             timestamp,
             data,
         });
-        *guard = Some(sample.clone());
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last = Some(sample.clone());
         Ok(sample)
+    }
+
+    async fn sample(self: &Arc<Self>) -> Result<Arc<Sample>, StatusCode> {
+        match self.refresh() {
+            Ok(sample) => Ok(sample),
+            Err(refresh) => refresh.await,
+        }
+    }
+
+    /// The last snapshot, if younger than `age`.
+    fn last(&self, age: Duration) -> Option<Arc<Sample>> {
+        let snapshots = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        snapshots.last.clone().filter(|s| s.at.elapsed() < age)
     }
 }
 
@@ -202,7 +262,7 @@ pub(crate) fn attach(
         probe,
         settings,
         store,
-        last: Default::default(),
+        snapshots: Default::default(),
         requests: Default::default(),
     });
     let app = app.layer(middleware::from_fn_with_state(state.clone(), observe));
@@ -320,7 +380,8 @@ fn label(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn format_metrics(sample: &Sample, requests: &Requests) -> String {
+/// What this process counts, served even when PostgreSQL is down.
+fn process_metrics(requests: &Requests) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -349,6 +410,11 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
             );
         }
     }
+    out
+}
+
+fn format_metrics(sample: &Sample, requests: &Requests) -> String {
+    let mut out = process_metrics(requests);
     let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
     let _ = writeln!(out, "# TYPE grad_queue_limit_rejections_total counter");
     for (name, k) in &sample.data.kinds {
@@ -535,6 +601,28 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
     }
 }
 
+fn query_metrics(body: &mut String, queries: &Queries) {
+    family(
+        body,
+        "grad_db_query_duration_seconds",
+        "histogram",
+        "Postgres query duration.",
+    );
+    histogram(
+        body,
+        "grad_db_query_duration_seconds",
+        "",
+        &queries.duration,
+    );
+    family(
+        body,
+        "grad_db_query_errors_total",
+        "counter",
+        "Postgres queries that failed.",
+    );
+    let _ = writeln!(body, "grad_db_query_errors_total {}", queries.errors);
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -544,15 +632,37 @@ fn price_metrics(body: &mut String, age: Option<Duration>) {
     }
 }
 
-async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCode> {
+/// How long a scrape waits for the queue snapshot: Prometheus gives up at
+/// 10 s by default, and the slowest prod scrape took 3.1 s.
+const SNAPSHOT_BUDGET: Duration = Duration::from_secs(8);
+/// While a refresh runs past the budget, the last snapshot is served if it is
+/// younger than this, so slow snapshots still reach every scrape.
+const STALE_LIMIT: Duration = Duration::from_secs(120);
+
+async fn scrape(State(state): State<Arc<Metrics>>) -> Response {
+    let snapshot = async {
+        let refresh = match state.refresh() {
+            Ok(sample) => return Some(sample),
+            Err(refresh) => refresh,
+        };
+        match tokio::time::timeout(SNAPSHOT_BUDGET, refresh).await {
+            Ok(result) => result.ok(),
+            Err(_) => state.last(STALE_LIMIT),
+        }
+    };
     let (snapshot, valkey, backlog) =
-        tokio::join!(state.sample(), state.store.valkey_healthy(), state.usage());
-    let snapshot = snapshot?;
-    let mut body = format_metrics(&snapshot, &state.requests);
+        tokio::join!(snapshot, state.store.valkey_healthy(), state.usage());
+    // Without PostgreSQL the queue gauges are missing, but the failed queries
+    // this process counted still reach the database error alert.
+    let mut body = match &snapshot {
+        Some(snapshot) => format_metrics(snapshot, &state.requests),
+        None => process_metrics(&state.requests),
+    };
     job_metrics(
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
     );
+    query_metrics(&mut body, &grad_store::metrics::queries());
     let health = &state.health;
     gauge(
         &mut body,
@@ -610,14 +720,14 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
             u8::from(up)
         );
     }
-    Ok((
+    (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]
@@ -714,6 +824,40 @@ mod tests {
             // The TypeScript server's help, word for word.
             "# HELP grad_job_failures_total Jobs that ended failed, by kind, recipe and error code \
              (attempts_exhausted, preemptions_exhausted, invalid_artifact, source_unavailable, job_error).",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_metrics_keep_the_typescript_families() {
+        let mut duration = Histogram::new(grad_store::metrics::QUERY_DURATION_BUCKETS);
+        for seconds in [0.003, 0.2, 40.] {
+            duration.observe(seconds);
+        }
+        let mut body = String::new();
+        query_metrics(
+            &mut body,
+            &Queries {
+                duration,
+                errors: 2,
+            },
+        );
+        for line in [
+            "# HELP grad_db_query_duration_seconds Postgres query duration.",
+            "# TYPE grad_db_query_duration_seconds histogram",
+            r#"grad_db_query_duration_seconds_bucket{le="0.005"} 1"#,
+            r#"grad_db_query_duration_seconds_bucket{le="0.1"} 1"#,
+            r#"grad_db_query_duration_seconds_bucket{le="0.25"} 2"#,
+            r#"grad_db_query_duration_seconds_bucket{le="30"} 2"#,
+            r#"grad_db_query_duration_seconds_bucket{le="+Inf"} 3"#,
+            "grad_db_query_duration_seconds_count 3",
+            "# HELP grad_db_query_errors_total Postgres queries that failed.",
+            "# TYPE grad_db_query_errors_total counter",
+            "grad_db_query_errors_total 2",
         ] {
             assert!(
                 body.lines().any(|l| l == line),

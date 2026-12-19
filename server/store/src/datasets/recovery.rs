@@ -9,7 +9,7 @@ use crate::{
 impl Store {
     pub async fn recover_pending_datasets(&self) -> Result<(), StoreError> {
         self.retire_legacy_scans().await?;
-        let client = self.client().await?;
+        let client = self.db().await?;
         // A fold whose last attempt's lease expired fails here, not only when a
         // worker next polls, so its back-off starts and a new fold can follow.
         let expired = client
@@ -111,7 +111,7 @@ impl Store {
     }
 
     async fn settle_unclaimed(&self, job: &str, id: &str) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         // The job first, as a claim locks it: a worker claiming it meanwhile
         // takes it, and this pass leaves it alone.
@@ -147,7 +147,7 @@ impl Store {
     }
 
     async fn fold_pending(&self, id: &str) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let queued = self.request_fold(&tx, id, false).await?;
         let blocked = !queued && self.fold_blocked(&tx, id).await?;
@@ -163,7 +163,7 @@ impl Store {
     /// still finish its lease during a rolling upgrade. Once it expires,
     /// make the failure visible and free only empty filter placeholders.
     async fn retire_legacy_scans(&self) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let failed = tx.query(
             &format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
@@ -197,7 +197,7 @@ impl Store {
 
     /// Merges a dataset's pending JSONL versions in memory, as 0.5.0 did.
     async fn recover_dataset(&self, id: &str) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let fold = tx
             .query_opt(

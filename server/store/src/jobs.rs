@@ -1,6 +1,6 @@
 //! Local training jobs. Every mutation after claim fences by both worker and
 //! attempt. The worker never holds a database transaction while running Python.
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
 use serde_json::{json, Value};
 use std::{future::Future, path::Path, time::Duration};
 
@@ -141,7 +141,7 @@ impl Store {
             pinned["model"] = json!(model.trim().to_lowercase());
         }
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT r.dataset_version, r.resolved_config->>'rule_version'
@@ -169,7 +169,7 @@ impl Store {
         key: &str,
         fingerprint: &str,
     ) -> Result<Option<Value>, StoreError> {
-        let row = self.client().await?.query_opt(
+        let row = self.db().await?.query_opt(
             "SELECT id,kind,request_hash FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2",
             &[&workspace, &key],
         ).await?;
@@ -215,7 +215,7 @@ impl Store {
             .as_f64()
             .ok_or(StoreError::InvalidRecord)?;
         let memory = plan["min_gpu_memory_gb"].as_f64();
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let id = new_id("run");
         let inserted = tx.execute(
@@ -292,7 +292,7 @@ impl Store {
     }
 
     pub async fn cancel_run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let changed = tx.query(
             &format!("UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
@@ -321,7 +321,7 @@ impl Store {
     }
 
     pub async fn claim_run(&self, worker_id: &str) -> Result<Option<Claim>, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let expired = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,
                 lease_expires_at=NULL,last_error='Training worker lease expired'
@@ -427,7 +427,7 @@ impl Store {
     }
 
     pub async fn heartbeat(&self, claim: &Claim) -> Result<bool, StoreError> {
-        let count = self.client().await?.execute("UPDATE grad_jobs SET lease_expires_at=now()+interval '120 seconds',updated_at=now()
+        let count = self.db().await?.execute("UPDATE grad_jobs SET lease_expires_at=now()+interval '120 seconds',updated_at=now()
             WHERE id=$1 AND workspace_id=$2 AND worker_id=$3 AND attempt=$4 AND status='running' AND lease_expires_at>now()",
             &[&claim.id,&claim.workspace_id,&claim.worker_id,&claim.attempt]).await?;
         Ok(count == 1)
@@ -443,7 +443,7 @@ impl Store {
             .as_i64()
             .or_else(|| metric["tokens_processed"].as_i64())
             .unwrap_or_default();
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
         event(
@@ -494,7 +494,7 @@ impl Store {
         if tokens < 0 {
             return Err(StoreError::InvalidRecord);
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
         tx.execute(
@@ -599,7 +599,7 @@ impl Store {
             .await?;
             staged.meta.key = key;
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
         if let Some((blob, manifest, report)) = &bundle {

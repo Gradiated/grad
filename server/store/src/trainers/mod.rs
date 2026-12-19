@@ -9,7 +9,7 @@ mod session;
 pub use session::{Conversation, Grant};
 mod worker;
 
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
 use serde_json::{json, Value};
 
 use crate::{
@@ -88,7 +88,7 @@ impl Store {
             "{} AND j.workspace_id=$1 AND j.id=$2",
             include_str!("../trainer.sql")
         );
-        let client = self.client().await?;
+        let client = self.db().await?;
         let mut trainer: Value = client
             .query_opt(&sql, &[&ws, &id])
             .await?
@@ -111,7 +111,7 @@ impl Store {
 
     pub async fn trainer_checkpoint(&self, ws: &str, id: &str) -> Result<Value> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT jsonb_build_object('model',base_model,'adapter',manifest->'adapter',
@@ -134,7 +134,7 @@ impl Store {
         input: &Value,
         key: Option<&str>,
     ) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let mut id = new_id("trn");
         let digest = hash(input.to_string());
@@ -170,7 +170,7 @@ impl Store {
         metrics: &Value,
         at: Option<&str>,
     ) -> Result<Value> {
-        let row=self.client().await?.query_opt("INSERT INTO grad_trainer_metrics(trainer_id,step,metrics,timestamp)
+        let row=self.db().await?.query_opt("INSERT INTO grad_trainer_metrics(trainer_id,step,metrics,timestamp)
             SELECT t.id,$3,$4,coalesce($5::text::timestamptz,now()) FROM grad_trainers t JOIN grad_jobs j USING(id)
             WHERE t.id=$2 AND j.workspace_id=$1 RETURNING jsonb_build_object('step',step,'metrics',metrics,'timestamp',timestamp)",
             &[&ws,&id,&step,metrics,&at]).await?.ok_or(StoreError::NotFound)?;
@@ -178,7 +178,7 @@ impl Store {
     }
 
     pub async fn close_trainer(&self, ws: &str, id: &str, abort: bool) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let t = lock(&tx, ws, id).await?;
         let mut done = Finished::default();
