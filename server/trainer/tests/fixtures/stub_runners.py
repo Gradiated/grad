@@ -55,8 +55,8 @@ class StubRunner:
         late_writer: bool = False,
     ) -> None:
         self.examples = examples or []
-        # On a "checkpoint" stop, first hand over the previous step's periodic checkpoint,
-        # as the loop's background writer does when it is still busy as the notice lands.
+        # Hand each periodic checkpoint over only after the next step's on_step, as the
+        # loop's background writer can when it is still busy.
         self.late_writer = late_writer
         self.steps = steps
         self.checkpoint_at = checkpoint_at  # "on_stop": checkpoint the step a stop lands on
@@ -93,21 +93,16 @@ class StubRunner:
         status = self.status
         if callbacks.on_phase:
             callbacks.on_phase("training", start - 1)
+        pending: tuple[Any, ...] | None = None  # a periodic checkpoint not yet handed over
         for step in range(start, start + self.steps):
             time.sleep(self.step_sleep)
             tokens += 100
             stop = callbacks.on_step(
                 {"step": step, "loss": 1.0 / step, "tokens": tokens, "cost_usd": 0.0}
             )
-            if stop == "checkpoint" and self.late_writer and step > start:
-                ckpt = Path(workdir) / f"ckpt-{step - 1}"
-                write_lora(ckpt)
-                callbacks.on_checkpoint(
-                    step - 1,
-                    0.5,
-                    ckpt,
-                    {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": "periodic"},
-                )
+            if pending is not None:
+                callbacks.on_checkpoint(*pending)
+                pending = None
             if stop == "checkpoint" or (stop and self.checkpoint_at == "on_stop"):
                 if callbacks.on_phase:
                     callbacks.on_phase("checkpointing", step)
@@ -126,9 +121,18 @@ class StubRunner:
             if step in self.checkpoint_steps:
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
-                callbacks.on_checkpoint(
-                    step, 0.5, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
+                periodic = (
+                    step,
+                    0.5,
+                    ckpt,
+                    {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": "periodic"},
                 )
+                if self.late_writer:
+                    pending = periodic
+                else:
+                    callbacks.on_checkpoint(*periodic)
+        if pending is not None:
+            callbacks.on_checkpoint(*pending)
         self.exports += 1
         out = Path(workdir) / "artifact"
         write_lora(out)
