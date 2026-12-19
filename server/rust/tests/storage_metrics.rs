@@ -1,8 +1,8 @@
 //! Object storage calls against a real bucket reach /metrics. One test per
-//! binary: storage calls are counted per process, and the server reads its
-//! bucket from the process environment.
+//! binary: storage calls are counted per process, so the counts are exact.
 use grad_server::{migrate, serve_on, Config};
-use grad_store::{Store, StoreError};
+use grad_store::{Objects, StoreError};
+use object_store::aws::AmazonS3Builder;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -13,6 +13,10 @@ async fn storage_calls_count_by_op() {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
+    if std::env::var("GRAD_SKIP_LIVE").as_deref() == Ok("1") {
+        eprintln!("skipping the test bucket: GRAD_SKIP_LIVE=1");
+        return;
+    }
     let bucket = grad_test_stack::bucket()
         .await
         .expect("start the test bucket (needs Docker)");
@@ -38,21 +42,18 @@ async fn storage_calls_count_by_op() {
 
 async fn exercise(url: String, s3: grad_test_stack::Bucket) {
     migrate(&url).await.unwrap();
-    for (name, value) in [
-        ("S3_BUCKET", s3.bucket),
-        ("S3_ENDPOINT", &s3.endpoint),
-        ("S3_REGION", s3.region),
-        ("AWS_ACCESS_KEY_ID", &s3.access_key_id),
-        ("AWS_SECRET_ACCESS_KEY", &s3.secret_access_key),
-    ] {
-        std::env::set_var(name, value);
-    }
-    std::env::remove_var("S3_PUBLIC_ENDPOINT");
-    std::env::remove_var("AWS_SESSION_TOKEN");
-    let bucket = |url: &str| Store::connect_lazy(url).unwrap().with_object_env().unwrap();
+    let bucket = |secret: &str| {
+        let builder = AmazonS3Builder::new()
+            .with_bucket_name(s3.bucket)
+            .with_region(s3.region)
+            .with_endpoint(&s3.endpoint)
+            .with_allow_http(true)
+            .with_access_key_id(&s3.access_key_id)
+            .with_secret_access_key(secret);
+        Objects::s3(builder, None).unwrap()
+    };
 
-    let store = bucket(&url);
-    let objects = store.objects().unwrap();
+    let objects = bucket(&s3.secret_access_key);
     objects
         .put("ws/metrics/a", b"hello".to_vec())
         .await
@@ -71,7 +72,8 @@ async fn exercise(url: String, s3: grad_test_stack::Bucket) {
         Err(StoreError::NotFound)
     ));
 
-    // The server reads the bucket from the environment before it answers.
+    // The server stores objects in a directory. Its scrape shows this
+    // process's calls, and starts the ops a directory has at 0.
     let tmp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -115,8 +117,8 @@ async fn exercise(url: String, s3: grad_test_stack::Bucket) {
             );
         }
     }
-    // A missing key is an answer, and every op the bucket has starts at 0.
-    for op in ["head", "get", "copy", "presignUpload"] {
+    // A missing key is an answer.
+    for op in ["head", "get", "copy"] {
         let line = format!(r#"grad_storage_operation_errors_total{{op="{op}"}} 0"#);
         assert!(
             text.lines().any(|l| l == line),
@@ -124,10 +126,9 @@ async fn exercise(url: String, s3: grad_test_stack::Bucket) {
         );
     }
 
-    std::env::set_var("AWS_SECRET_ACCESS_KEY", "not-the-secret");
-    let wrong = bucket(&url);
+    let wrong = bucket("not-the-secret");
     assert!(matches!(
-        wrong.objects().unwrap().get("ws/metrics/a").await,
+        wrong.get("ws/metrics/a").await,
         Err(StoreError::Storage)
     ));
     let text = scrape().await;

@@ -158,15 +158,19 @@ pub fn storage_ops() -> StorageOps {
         .clone()
 }
 
-pub(crate) fn observe_storage(op: &'static str, seconds: f64, failed: bool) {
-    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
-    ops.durations
+pub(crate) fn observe_storage(op: &'static str, seconds: f64) {
+    STORAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .durations
         .entry(op)
         .or_insert_with(|| Histogram::new(STORAGE_DURATION_BUCKETS))
         .observe(seconds);
-    if failed {
-        *ops.errors.entry(op).or_default() += 1;
-    }
+}
+
+pub(crate) fn count_storage_error(op: &'static str) {
+    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    *ops.errors.entry(op).or_default() += 1;
 }
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];

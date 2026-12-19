@@ -1803,6 +1803,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "httpdate",
+ "object_store",
  "percent-encoding",
  "regex",
  "reqwest",

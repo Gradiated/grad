@@ -200,8 +200,10 @@ async fn bucket_container(root: &Path) -> Result<(Container, Bucket)> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
     }
+    // Unique per bucket, so one process can start several.
+    let name = format!("gradr8-s3-{}", &Uuid::new_v4().simple().to_string()[..8]);
     let (seaweed, addr) = start(
-        "gradr8-s3",
+        &name,
         8333,
         &[
             "--tmpfs",

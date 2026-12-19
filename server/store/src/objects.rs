@@ -107,8 +107,8 @@ impl Store {
                         .with_allow_http(endpoint.starts_with("http://"))
                         .with_endpoint(endpoint);
                 }
-                let clients = S3Clients::new(builder, std::env::var("S3_PUBLIC_ENDPOINT").ok())?;
-                self.objects = Some(Objects::S3(Arc::new(clients)));
+                let public = std::env::var("S3_PUBLIC_ENDPOINT").ok();
+                self.objects = Some(Objects::s3(builder, public)?);
             }
         }
         Ok(self)
@@ -170,8 +170,10 @@ impl Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        let seconds = self.start.elapsed().as_secs_f64();
-        crate::metrics::observe_storage(self.op, seconds, self.failed);
+        crate::metrics::observe_storage(self.op, self.start.elapsed().as_secs_f64());
+        if self.failed {
+            crate::metrics::count_storage_error(self.op);
+        }
     }
 }
 
@@ -185,13 +187,29 @@ async fn observe<T>(
     result.map_err(|(Failure::Store(e) | Failure::Local(e))| e)
 }
 
-/// Every object under some prefixes. Each page it waits for is one listOlder call.
-pub(crate) struct Listing {
+/// Every object under some prefixes.
+pub(crate) type Listing = BoxStream<'static, Result<ObjectMeta, StoreError>>;
+
+/// One prefix's listing. Each page it waits for, its empty last one too, is one call.
+struct Pages {
+    op: &'static str,
     entries: BoxStream<'static, object_store::Result<ObjectMeta>>,
     page: Option<Call>,
 }
 
-impl Stream for Listing {
+fn pages(
+    lists: Vec<BoxStream<'static, object_store::Result<ObjectMeta>>>,
+    op: &'static str,
+) -> Listing {
+    let pages = lists.into_iter().map(move |entries| Pages {
+        op,
+        entries,
+        page: None,
+    });
+    futures_util::stream::iter(pages).flatten().boxed()
+}
+
+impl Stream for Pages {
     type Item = Result<ObjectMeta, StoreError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -202,13 +220,13 @@ impl Stream for Listing {
             .map(|entry| entry.map(|e| e.map_err(err)));
         match &poll {
             Poll::Pending => {
-                this.page.get_or_insert_with(|| Call::start("listOlder"));
+                this.page.get_or_insert_with(|| Call::start(this.op));
             }
             // An entry already fetched with its page is no call of its own.
             Poll::Ready(entry) => {
                 let failed = entry.as_ref().is_some_and(unexpected);
                 let page = this.page.take();
-                if let Some(mut call) = page.or_else(|| failed.then(|| Call::start("listOlder"))) {
+                if let Some(mut call) = page.or_else(|| failed.then(|| Call::start(this.op))) {
                     call.failed = failed;
                 }
             }
@@ -216,9 +234,41 @@ impl Stream for Listing {
         poll
     }
 }
+/// An object's bytes. The first read error counts once as a failed call; the
+/// call's duration stays the time to open, as the TypeScript server's did.
+struct Body {
+    op: &'static str,
+    bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
+    failed: bool,
+}
+
+impl Stream for Body {
+    type Item = object_store::Result<bytes::Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = this.bytes.poll_next_unpin(cx);
+        if matches!(poll, Poll::Ready(Some(Err(_)))) && !this.failed {
+            this.failed = true;
+            crate::metrics::count_storage_error(this.op);
+        }
+        poll
+    }
+}
+
 impl Objects {
     pub fn local(root: PathBuf) -> Self {
         Self::Local(root)
+    }
+    /// An S3 bucket; `public_endpoint` signs the links clients follow.
+    pub fn s3(
+        builder: AmazonS3Builder,
+        public_endpoint: Option<String>,
+    ) -> Result<Self, StoreError> {
+        Ok(Self::S3(Arc::new(S3Clients::new(
+            builder,
+            public_endpoint,
+        )?)))
     }
     /// Only this module calls the bucket, so every call is observed.
     fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
@@ -247,15 +297,14 @@ impl Objects {
             .filter(move |op| s3 || !op.starts_with("presign"))
     }
     pub(crate) fn list(&self, prefixes: &[&str]) -> Result<Listing, StoreError> {
-        let client = self.client()?;
-        let pages: Vec<_> = prefixes
+        // A storage directory that can't be opened fails the listing it serves.
+        let client = self
+            .client()
+            .inspect_err(|_| drop(Call::start("listOlder")))?;
+        let lists = prefixes
             .iter()
-            .map(|prefix| client.list(Some(&Path::from(*prefix))))
-            .collect();
-        Ok(Listing {
-            entries: futures_util::stream::iter(pages).flatten().boxed(),
-            page: None,
-        })
+            .map(|prefix| client.list(Some(&Path::from(*prefix))));
+        Ok(pages(lists.collect(), "listOlder"))
     }
     /// The upload checksum covers bytes, not whether DuckDB can read them.
     /// Never hold a PostgreSQL connection while downloading or decoding.
@@ -397,10 +446,9 @@ impl Objects {
         rows: i64,
     ) -> Result<(), StoreError> {
         use parquet::file::metadata::ParquetMetaDataReader;
-        let client = self.client()?;
         let path = Self::path(key)?;
         let start = size.saturating_sub(64 * 1024);
-        let tail = get_range(&*client, &path, start..size).await?;
+        let tail = self.get_range(&path, start..size).await?;
         if tail.len() < 12 || !tail.ends_with(b"PAR1") {
             return Err(StoreError::InvalidRecord);
         }
@@ -413,7 +461,7 @@ impl Objects {
         let header = if start == 0 {
             tail.slice(..4)
         } else {
-            get_range(&*client, &path, 0..4).await?
+            self.get_range(&path, 0..4).await?
         };
         if header.as_ref() != b"PAR1" {
             return Err(StoreError::InvalidRecord);
@@ -421,7 +469,7 @@ impl Objects {
         let footer = if len <= end as u64 {
             tail.slice(end - len as usize..end)
         } else {
-            get_range(&*client, &path, size - 8 - len..size - 8).await?
+            self.get_range(&path, size - 8 - len..size - 8).await?
         };
         let metadata = ParquetMetaDataReader::decode_metadata(&footer)
             .map_err(|_| StoreError::InvalidRecord)?;
@@ -470,15 +518,17 @@ impl Objects {
     }
 }
 
-async fn get_range(
-    client: &dyn ObjectStore,
-    path: &Path,
-    range: std::ops::Range<u64>,
-) -> Result<bytes::Bytes, StoreError> {
-    observe("getRange", async {
-        Ok(client.get_range(path, range).await.map_err(err)?)
-    })
-    .await
+impl Objects {
+    async fn get_range(
+        &self,
+        path: &Path,
+        range: std::ops::Range<u64>,
+    ) -> Result<bytes::Bytes, StoreError> {
+        observe("getRange", async {
+            Ok(self.client()?.get_range(path, range).await.map_err(err)?)
+        })
+        .await
+    }
 }
 
 /// Keep object names compatible with the original encodeURIComponent layout.
@@ -506,10 +556,15 @@ impl Objects {
         StoreError,
     > {
         let path = Self::path(key)?;
-        observe("getStream", async {
+        let bytes = observe("getStream", async {
             Ok(self.client()?.get(&path).await.map_err(err)?.into_stream())
         })
-        .await
+        .await?;
+        Ok(Body {
+            op: "getStream",
+            bytes,
+            failed: false,
+        })
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
         if matches!(self, Self::S3(_)) {
@@ -762,6 +817,42 @@ mod tests {
         let missing = dir.path().join("missing");
         assert!(objects.put_file("ws/a/b", &missing).await.is_err());
         assert_eq!(count("put").1, before);
+
+        // Each prefix's listing is its own call, even an empty one.
+        let empty = || {
+            futures_util::stream::once(tokio::task::yield_now())
+                .filter_map(|()| async { None })
+                .boxed()
+        };
+        let listing = pages(vec![empty(), empty(), empty()], "test-list");
+        assert_eq!(listing.collect::<Vec<_>>().await.len(), 0);
+        assert_eq!(count("test-list"), (3, 0));
+
+        // A read error counts once; the call's duration was observed on open.
+        let broken = Body {
+            op: "test-body",
+            bytes: futures_util::stream::iter((0..3).map(|i| match i {
+                0 => Ok(bytes::Bytes::from_static(b"x")),
+                _ => Err(object_store::Error::NotImplemented),
+            }))
+            .boxed(),
+            failed: false,
+        };
+        assert_eq!(broken.collect::<Vec<_>>().await.len(), 3);
+        assert_eq!(count("test-body"), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_storage_directory_that_cannot_open_fails_every_op() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let objects = Objects::local(file.path().into());
+        assert_eq!(objects.ops().count(), 8);
+        let errors = |op| crate::metrics::storage_ops().errors.get(op).copied();
+        let (list, range) = (errors("listOlder"), errors("getRange"));
+        assert!(objects.list(&["ws"]).is_err());
+        assert!(objects.check_import_part("ws/a/b", 100, 1).await.is_err());
+        assert_eq!(errors("listOlder"), Some(list.unwrap_or(0) + 1));
+        assert_eq!(errors("getRange"), Some(range.unwrap_or(0) + 1));
     }
     #[tokio::test]
     async fn presigned_links_use_the_callers_endpoint() {
@@ -774,6 +865,7 @@ mod tests {
             .with_endpoint("http://internal.test:8333");
         let clients = S3Clients::new(b, Some("http://127.0.0.1:18786".into())).unwrap();
         let objects = Objects::S3(Arc::new(clients));
+        assert_eq!(objects.ops().collect::<Vec<_>>(), STORAGE_OPS);
         let key = "ws/team/data.parquet";
         let worker = objects.signed_get(key).await.unwrap().unwrap();
         let user = objects.public_get(key, 900).await.unwrap().unwrap();
