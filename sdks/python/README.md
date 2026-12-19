@@ -264,3 +264,5 @@ with grad.Grad() as client:
 For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. Pass `solver` to construct a policy for each model, or pass ready policies to `run`. Keep the process running through `wait()` for local scoring.
 
 `grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.
+
+For sampler evaluations on Grad Cloud, supply a workspace API key through the environment or an API-key profile. A browser login alone cannot authenticate the Python driver. The CLI uses uv by default. To use your own interpreter, point `GRAD_PYTHON` to a virtual environment’s Python executable with `grad-sdk` installed. Benchmark code runs in Python isolated mode, which excludes user site packages and `PYTHONPATH`.

@@ -154,34 +154,39 @@ impl Library {
         Ok(p)
     }
 
+    fn write_file(&self, path: &str, rel: &str, to: &Path, executable: bool) -> CliResult<()> {
+        if rel.contains('\\')
+            || rel.split('/').any(|p| {
+                p.is_empty()
+                    || p == ".."
+                    || p == "."
+                    || p.eq_ignore_ascii_case(".git")
+                    || p.contains(':')
+            })
+        {
+            return Err(CliError::usage("Invalid path in library"));
+        }
+        let dest = to.join(rel);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::write(&dest, self.read(path)?)?;
+        // Harbor verifiers and reference solutions can be executable scripts.
+        if executable {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut permissions = fs::metadata(&dest)?.permissions();
+                permissions.set_mode(permissions.mode() | 0o100);
+                fs::set_permissions(&dest, permissions)?;
+            }
+        }
+        Ok(())
+    }
+
     fn copy(&self, prefix: &str, to: &Path) -> CliResult<()> {
         let mut found = false;
         for (path, (_, executable)) in self.files.iter().filter(|(s, _)| s.starts_with(prefix)) {
             let rel = &path[prefix.len()..];
-            if rel.contains('\\')
-                || rel.split('/').any(|p| {
-                    p.is_empty()
-                        || p == ".."
-                        || p == "."
-                        || p.eq_ignore_ascii_case(".git")
-                        || p.contains(':')
-                })
-            {
-                return Err(CliError::usage("Invalid path in library"));
-            }
-            let dest = to.join(rel);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(&dest, self.read(path)?)?;
-            // Harbor verifiers and reference solutions can be executable scripts.
-            if *executable {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mut permissions = fs::metadata(&dest)?.permissions();
-                    permissions.set_mode(permissions.mode() | 0o100);
-                    fs::set_permissions(&dest, permissions)?;
-                }
-            }
+            self.write_file(path, rel, to, *executable)?;
             found = true;
         }
         if !found {
@@ -213,12 +218,14 @@ impl Library {
             self.copy(&format!("{path}/"), &root.join(path))?;
         }
         let readme = root.join("README.md");
+        if !readme.try_exists()? {
+            return Ok(paper);
+        }
         let text = fs::read_to_string(&readme)?;
         for file in self.files.keys().filter(|s| {
             s.starts_with("docs/assets/") && s.ends_with(".svg") && text.contains(s.as_str())
         }) {
-            fs::create_dir_all(root.join("docs/assets"))?;
-            fs::write(root.join(file), self.read(file)?)?;
+            self.write_file(file, file, root, false)?;
         }
         fs::write(readme, text.replace("../../", "./"))?;
         Ok(paper)
@@ -309,30 +316,35 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
     let temp = tempfile::tempdir_in(parent)?;
+    // Create the published directory under the private temporary parent
+    // so the user's usual directory permissions apply after rename.
+    let directory = temp.path().join("checkout");
+    fs::create_dir(&directory)?;
+    let staging = directory.as_path();
     let source = format!("{}/{name}", kind.directory());
     let (paper, next) = match kind {
         Resource::Paper => (
-            Some(lib.checkout(name, temp.path())?),
+            Some(lib.checkout(name, staging)?),
             "grad train --plan".to_string(),
         ),
         Resource::Dataset | Resource::Environment | Resource::Benchmark => {
-            lib.copy(&format!("{source}/"), temp.path())?;
+            lib.copy(&format!("{source}/"), staging)?;
             let next = if matches!(kind, Resource::Benchmark) {
-                let protocol = super::benchmark(temp.path())?;
+                let protocol = super::benchmark(staging)?;
                 if protocol.harbor_max_turns.is_none() {
                     format!("grad datasets import benchmark {}", protocol.dataset)
-                } else if temp.path().join("tasks").is_dir() {
+                } else if staging.join("tasks").is_dir() {
                     "grad envs verify tasks".to_string()
                 } else {
                     "Review prepare.py, then run uv run prepare.py".to_string()
                 }
-            } else if temp.path().join("task.toml").is_file() {
+            } else if staging.join("task.toml").is_file() {
                 let packer = "papers/_shared/pack_harbor.py";
-                if temp.path().join("tasks.jsonl").is_file()
+                if staging.join("tasks.jsonl").is_file()
                     && lib.files.contains_key(packer)
-                    && !temp.path().join("pack_harbor.py").exists()
+                    && !staging.join("pack_harbor.py").exists()
                 {
-                    fs::write(temp.path().join("pack_harbor.py"), lib.read(packer)?)?;
+                    fs::write(staging.join("pack_harbor.py"), lib.read(packer)?)?;
                 }
                 "grad envs verify .".to_string()
             } else {
@@ -342,17 +354,17 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
         }
     };
     let mut files = BTreeMap::new();
-    hashes(temp.path(), temp.path(), &mut files)?;
+    hashes(staging, staging, &mut files)?;
     let lock = Lock {
         source,
         revision: lib.revision.clone(),
         files,
     };
     fs::write(
-        temp.path().join("grad.lock"),
+        staging.join("grad.lock"),
         serde_json::to_string_pretty(&lock).unwrap() + "\n",
     )?;
-    fs::rename(temp.path(), &dest)?;
+    fs::rename(staging, &dest)?;
     ctx.out
         .line(format!("{name} · OpenFrontier@{:.8}", lib.revision));
     let mut result = json!({"path":dest,"name":name,"revision":lib.revision,"next":next});

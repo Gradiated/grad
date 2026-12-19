@@ -20,7 +20,14 @@ pub(crate) async fn select(ctx: &Ctx, a: &mut EvalRunArgs) -> CliResult<grad_sdk
     let paper = Paper::parse(&source)?;
     let file = if let Some(name) = &a.experiment {
         paper.clone().select(Some(name))?;
-        format!(".grad/latest-{name}.json")
+        let marker = format!(".grad/latest-{name}.json");
+        if name == "default" && !Path::new(&marker).try_exists()? {
+            // Older forks wrote one marker. The experiment check below still
+            // rejects a named run selected through this fallback.
+            ".grad/latest.json".to_string()
+        } else {
+            marker
+        }
     } else {
         ".grad/latest.json".to_string()
     };

@@ -265,6 +265,10 @@ class PairLoss(grad.losses.CustomLoss):
         *,
         normalize_ratios: bool = False,
     ) -> None:
+        if normalize_ratios and not reference:
+            raise ValueError(
+                "Normalizing policy ratios requires reference log probabilities"
+            )
         self.normalize_ratios = normalize_ratios
         self.objective = objective
         self.include_ref_logprobs = reference
@@ -366,6 +370,10 @@ def self_train(
         )
 
 
+class IncompleteGeneration(ValueError):
+    """A synthetic target was missing or truncated."""
+
+
 def generate(
     trainer: grad.Trainer, prompts: Sequence[str], sampling: Sampling, seed: int
 ) -> list[str]:
@@ -382,12 +390,12 @@ def generate(
         .results
     )
     if any(not s.samples for s in samples):
-        raise ValueError("Sampler returned no candidates")
+        raise IncompleteGeneration("Sampler returned no candidates")
     answers = [s.samples[0] for s in samples]
     if len(answers) != len(prompts) or any(
         not a.text.strip() or a.finish_reason == "length" for a in answers
     ):
-        raise ValueError(
+        raise IncompleteGeneration(
             "Missing or incomplete synthetic answer. Increase max_tokens or simplify the prompt."
         )
     return [a.text.strip() for a in answers]
@@ -402,7 +410,8 @@ def synthesize(
         [list[grad.Task], Callable[[Sequence[str], int], list[str]]], Examples
     ],
 ) -> None:
-    """One generation round followed by one supervised update."""
+    """Skip an incomplete round without mixing targets across prompts or stages."""
+    updates = 0
     for i in range(steps):
 
         def ask(prompts: Sequence[str], stage: int, *, step: int = i) -> list[str]:
@@ -410,8 +419,19 @@ def synthesize(
                 trainer, prompts, sampling, sampling.seed + 10 * step + stage
             )
 
-        examples = build(task_batch(tasks, i), ask)
-        update(trainer, [chat(q, a) for q, a in examples], grad.losses.CrossEntropy())
+        try:
+            examples = build(task_batch(tasks, i), ask)
+            data = [chat(q, a) for q, a in examples]
+        except IncompleteGeneration as exc:
+            print(f"Skipped synthetic batch {i + 1}: {exc}", file=sys.stderr)
+            continue
+        if data:
+            update(trainer, data, grad.losses.CrossEntropy())
+            updates += 1
+    if not updates:
+        raise ValueError(
+            "No complete synthetic batches. Increase max_tokens or simplify the prompt."
+        )
 
 
 def answer_scores(

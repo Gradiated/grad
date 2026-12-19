@@ -497,3 +497,54 @@ fn datasets_pull_without_auth_and_changes_invalidate_the_plan() {
     fs::write(&path, manifest.replace("dataset = \"preferences\"", "")).unwrap();
     assert!(!invoke(&root, &["train", "--plan"]).status.success());
 }
+
+#[test]
+fn paper_assets_preserve_nested_directories_and_readmes_are_optional() {
+    let source = source_repo();
+    let repo = source.path();
+    let readme = repo.join("papers/dr-grpo/README.md");
+    let asset = "docs/assets/diagrams/update.svg";
+    let commit = || {
+        for args in [
+            vec!["add", "-A"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "Update docs",
+            ],
+        ] {
+            assert!(Command::new("git")
+                .current_dir(repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+    };
+    fs::create_dir_all(repo.join("docs/assets/diagrams")).unwrap();
+    fs::write(repo.join(asset), "<svg/>").unwrap();
+    fs::write(&readme, format!("![Update](../../{asset})")).unwrap();
+    commit();
+    let home = tempfile::tempdir().unwrap();
+    let args = [
+        "papers",
+        "fork",
+        "dr-grpo",
+        "--source",
+        repo.to_str().unwrap(),
+    ];
+    run(home.path(), &args);
+    assert_eq!(
+        fs::read_to_string(home.path().join("dr-grpo").join(asset)).unwrap(),
+        "<svg/>"
+    );
+    fs::remove_file(readme).unwrap();
+    commit();
+    let other = tempfile::tempdir().unwrap();
+    run(other.path(), &args);
+    assert!(other.path().join("dr-grpo/train.py").is_file());
+}

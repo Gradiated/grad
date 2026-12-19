@@ -133,6 +133,31 @@ class TrainingTests(unittest.TestCase):
             )
         self.trainer.optim_step.assert_called_once()
 
+    def test_ratio_normalization_needs_reference(self):
+        with self.assertRaisesRegex(ValueError, "reference"):
+            tr.PairLoss(Mock(), False, normalize_ratios=True)
+
+    def test_synthesis_skips_incomplete_round(self):
+        def build(tasks, ask):
+            return [(tasks[0].prompt, ask([tasks[0].prompt], 1)[0])]
+
+        def result(reason):
+            return SimpleNamespace(
+                results=[
+                    SimpleNamespace(
+                        samples=[SimpleNamespace(text="blue", finish_reason=reason)]
+                    )
+                ]
+            )
+
+        self.trainer.sample.return_value.result.side_effect = [
+            result("stop"),
+            result("length"),
+            result("stop"),
+        ]
+        tr.synthesize(self.trainer, self.tasks, 3, self.sampling, build)
+        self.assertEqual(self.trainer.optim_step.call_count, 2)
+
     def test_synthesis(self):
         sample = SimpleNamespace(text="blue", finish_reason="stop")
         self.trainer.sample.return_value.result.return_value.results = [

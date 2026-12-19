@@ -45,8 +45,6 @@ pub(crate) async fn run_python(
 ) -> CliResult<serde_json::Value> {
     let scratch;
     let interpreter = std::env::var_os("GRAD_PYTHON");
-    #[cfg(unix)]
-    let via_uv = interpreter.is_none();
     let mut cmd = if let Some(py) = interpreter {
         tokio::process::Command::new(py)
     } else {
@@ -64,6 +62,11 @@ pub(crate) async fn run_python(
             // over stdin to the isolated, bundled evaluator, never to paper code.
             let key = client.resolved_config().api_key.as_deref();
             grad_sdk::config::refuse_login_tokens(key)?;
+            if key.is_none_or(|key| key.trim().is_empty())
+                && !grad_sdk::config::is_loopback(client.base_url())
+            {
+                return Err(CliError::usage("Sampler evaluations need a Grad API key. Set GRADIATED_API_KEY or use a saved API-key profile before --wait."));
+            }
             plan["base_url"] = client.base_url().into();
             plan["api_key"] = key.unwrap_or_default().into();
             cmd.env_remove("GRADIATED_PROFILE").args([
@@ -98,7 +101,7 @@ pub(crate) async fn run_python(
         .spawn()
         .map_err(|e| {
             CliError::usage(format!(
-                "Cannot start Python driver: {e}. Install uv or set GRAD_PYTHON to a Python with grad-sdk."
+                "Cannot start Python driver: {e}. Install uv or set GRAD_PYTHON to a virtual environment with grad-sdk installed."
             ))
         })?;
     // One JSON line, then keep the pipe open until the driver exits. If the
@@ -113,7 +116,7 @@ pub(crate) async fn run_python(
         child.wait_with_output().await?
     };
     #[cfg(unix)]
-    let output = wait_for_driver(child, shutdown, hangup, via_uv).await?;
+    let output = wait_for_driver(child, shutdown, hangup, input).await?;
     if !output.status.success() {
         return Err(CliError::general(
             if matches!(driver, Driver::Benchmark(_)) {
@@ -160,9 +163,9 @@ async fn wait_for_driver(
     child: tokio::process::Child,
     mut shutdown: tokio::sync::broadcast::Receiver<rustix::process::Signal>,
     hangup: Option<tokio::signal::unix::Signal>,
-    via_uv: bool,
+    input: tokio::process::ChildStdin,
 ) -> CliResult<std::process::Output> {
-    use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+    use rustix::process::{kill_process_group, Pid, Signal};
 
     let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
     let wait = child.wait_with_output();
@@ -177,12 +180,9 @@ async fn wait_for_driver(
             }
         } => 129,
     };
-    // uv forwards SIGINT. A second interrupt could cut short trainer cleanup.
-    if via_uv {
-        let _ = kill_process(pid, Signal::INT);
-    } else {
-        let _ = kill_process_group(pid, Signal::INT);
-    }
+    // EOF tells the Python supervisor to interrupt its own main thread
+    // exactly once, independent of how an intermediary forwards signals.
+    drop(input);
     if tokio::time::timeout(std::time::Duration::from_secs(30), &mut wait)
         .await
         .is_err()
