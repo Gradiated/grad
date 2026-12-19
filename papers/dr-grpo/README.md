@@ -9,28 +9,30 @@ Train four policies on the same math problems. Remove length normalization and r
   &nbsp;&nbsp;<a href="https://arxiv.org/abs/2503.20783">arXiv:2503.20783</a>
 </p>
 
-## Local quickstart
+## Quickstart
 
-Design preview. The link opens the local Gradiated console mock. The paper commands and automatic setup below are proposed. This branch only runs the CPU check at the end of this guide.
+Design preview. The badge opens the local Gradiated console mock. The paper commands and automatic setup below are proposed. This branch only runs the CPU check at the end of this guide.
+
+### 1. Install Grad and fork the paper
 
 ```sh
+brew install gradiated/tap/grad
 grad papers fork dr-grpo
 cd dr-grpo
-grad train --local
 ```
 
-The fork would fetch the latest paper code, the math environment and both benchmark definitions into an editable directory. Grad would record the source commit for reruns. No account or hosted environment is needed.
+The fork would fetch the latest code, math environment and benchmarks into one editable folder and record the source commit for reruns.
 
-On the first run, Grad would check the GPU, set up an isolated Python environment and cache weights and datasets locally. To preview the setup and downloads before training, run `grad train --local --plan`.
+### 2. Train GRPO and Dr. GRPO
 
-The quick test compares GRPO and Dr. GRPO for 16 steps each on one seed. Use it to check the pipeline. Inspect the metrics and saved weights under `.grad/runs/`, edit `project.toml` and rerun to compare changes.
-
-To test each change separately, preview the longer comparison first. The Figure 8 profile runs all four variants at 240 steps with three seeds each. It is a small-model adaptation.
+Compare both methods on the same math problems using Qwen3.5-2B with LoRA. On Grad Cloud, sign in and start training. Use `grad train --plan` after signing in to preview the cost first.
 
 ```sh
-grad train --local --profile figure-8 --plan
-grad train --local --profile figure-8
+grad login
+grad train
 ```
+
+To use your own GPU, skip sign-in and run `grad train --local`. Grad would set up Python, cache the model and data, and save results in `.grad/runs/`.
 
 ## Changes from the paper
 
