@@ -2,8 +2,10 @@
 //! entries, counts leased workers and enforces per-workspace demand limits.
 //! Job outcomes and queries are counted in this process, per replica.
 use crate::{Store, StoreError};
+use deadpool_postgres::tokio_postgres::Error as PgError;
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{LazyLock, Mutex, PoisonError},
     time::Duration,
 };
@@ -204,15 +206,21 @@ pub struct Snapshot {
     pub unfolded_age: f64,
 }
 
+/// Runs a snapshot statement under the TypeScript server's limits: 30 s inside
+/// PostgreSQL (its statement_timeout), and 35 s before giving up on a
+/// connection that stopped answering (its query_timeout). A statement cut off
+/// then counts as failed, and its session is closed instead of pooled.
+async fn answered<T>(statement: impl Future<Output = Result<T, PgError>>) -> Result<T, StoreError> {
+    Ok(crate::db::watchdog(Duration::from_secs(35), statement)
+        .await
+        .ok_or(StoreError::Unavailable)??)
+}
+
 impl Store {
-    /// A lock wait or slow plan ends inside PostgreSQL after 25 s, so an
-    /// abandoned snapshot never leaves a backend blocked behind it.
     pub async fn metrics_snapshot(&self, by_workspace: bool) -> Result<Snapshot, StoreError> {
         let mut session = self.db().await?;
-        let client = session.transaction().await?;
-        client
-            .control("SET LOCAL statement_timeout = '25s'")
-            .await?;
+        let client = answered(session.transaction()).await?;
+        answered(client.control("SET LOCAL statement_timeout = '30s'")).await?;
         let mut snapshot = Snapshot::default();
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
@@ -224,7 +232,7 @@ impl Store {
                 }
             }
         }
-        let rows=client.query("WITH jobs AS (
+        let rows=answered(client.query("WITH jobs AS (
             SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
               CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
                    WHEN j.status='queued' AND j.waiting_on IS NOT NULL THEN 'blocked'
@@ -261,7 +269,7 @@ impl Store {
             coalesce(max(EXTRACT(epoch FROM now()-coalesce(billed_at,updated_at))) FILTER (WHERE status='running'),0)::float8,
             array_agg(id || ':' || attempt)
             FROM grad_jobs WHERE worker_id IS NOT NULL AND lease_expires_at>now() GROUP BY kind",
-            &[&self.limits.running(),&by_workspace]).await?;
+            &[&self.limits.running(),&by_workspace])).await?;
         let mut leased = BTreeMap::new();
         for row in rows {
             let kind: &str = row.try_get(0)?;
@@ -311,23 +319,22 @@ impl Store {
                 }
             }
         }
-        for row in client.query("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
+        for row in answered(client.query("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
             coalesce(max(consecutive_failures),0)::int,
             coalesce(max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL),0)::float8
-            FROM grad_sources GROUP BY provider",&[]).await?{
+            FROM grad_sources GROUP BY provider",&[])).await?{
             snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
         }
         // As v0.4.2: a view's empty version waits for its filter, not a fold.
-        snapshot.unfolded_age = client
-            .query_one(
-                "SELECT coalesce(extract(epoch FROM now()-min(v.created_at)),0)::float8 FROM grad_dataset_versions v
-                 WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
-                   WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
-                &[],
-            )
-            .await?
-            .try_get(0)?;
-        client.commit().await?;
+        snapshot.unfolded_age = answered(client.query_one(
+            "SELECT coalesce(extract(epoch FROM now()-min(v.created_at)),0)::float8 FROM grad_dataset_versions v
+             WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
+               WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
+            &[],
+        ))
+        .await?
+        .try_get(0)?;
+        answered(client.commit()).await?;
         drop(session);
         futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
             leased

@@ -137,11 +137,6 @@ struct Snapshots {
 
 /// A snapshot younger than this is served without a refresh.
 const FRESH: Duration = Duration::from_secs(5);
-/// A refresh's own deadline, the TypeScript server's statement_timeout, for
-/// a connection that stops answering. A slow statement ends sooner, at the
-/// snapshot's 25 s statement_timeout. Past this, the statement in flight is a
-/// failed query and its session is closed.
-const REFRESH_LIMIT: Duration = Duration::from_secs(30);
 
 /// Ends the refresh in flight, also if it panics.
 struct Settle<'a>(&'a Mutex<Snapshots>);
@@ -208,14 +203,12 @@ impl Metrics {
 
     async fn snapshot(self: Arc<Self>) -> Result<Arc<Sample>, StatusCode> {
         let _settle = Settle(&self.snapshots);
-        let data = grad_store::db::watchdog(
-            REFRESH_LIMIT,
-            self.store.metrics_snapshot(self.settings.by_workspace),
-        )
-        .await;
-        let Some(Ok(data)) = data else {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        };
+        // Each of its statements is bounded, so a refresh always ends.
+        let data = self
+            .store
+            .metrics_snapshot(self.settings.by_workspace)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let timestamp = crate::tickets::timestamp(OffsetDateTime::now_utc())
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let sample = Arc::new(Sample {
@@ -642,8 +635,7 @@ fn price_metrics(body: &mut String, age: Option<Duration>) {
 /// 10 s by default, and the slowest prod scrape took 3.1 s.
 const SNAPSHOT_BUDGET: Duration = Duration::from_secs(8);
 /// While a refresh runs past the budget, the last snapshot is served if it is
-/// younger than this: long enough for a refresh near its limit at 60 s
-/// scrape intervals.
+/// younger than this, so slow snapshots still reach every scrape.
 const STALE_LIMIT: Duration = Duration::from_secs(120);
 
 async fn scrape(State(state): State<Arc<Metrics>>) -> Response {
