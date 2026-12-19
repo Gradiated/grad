@@ -198,22 +198,19 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         panic!("{file} must render one PrometheusRule");
     };
     let groups = rules["spec"]["groups"].as_array().unwrap();
-    let mut records = BTreeSet::new();
     for rule in groups.iter().flat_map(|g| g["rules"].as_array().unwrap()) {
         let key = ["alert", "record"]
             .into_iter()
             .find(|k| rule[k].is_string());
         let key = key.unwrap_or_else(|| panic!("{file}: a rule with no alert or record: {rule}"));
         let name = rule[key].as_str().unwrap();
-        if key == "record" {
-            records.insert(name.to_owned());
-        }
         let place = format!("{key} {name}");
         // The operator also takes an integer expr, such as a watchdog's `1`.
         match &rule["expr"] {
             Value::String(expr) => read(file, &place, expr),
             Value::Number(n) if n.is_i64() || n.is_u64() => {}
-            _ => panic!("{place} has no expr"),
+            Value::Null => panic!("{place} has no expr"),
+            other => panic!("{place}: expr must be PromQL or an integer, not {other}"),
         }
     }
     let file = "server/helm/grad/templates/keda-scaledobject.yaml";
@@ -232,7 +229,6 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     let file = "deploy/grafana/grad.json";
     let dashboard: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(file)).unwrap()).unwrap();
-    // A datasource's type, or the one its `${DS_*}` input implies.
     // The dashboard's import inputs and datasource variables, by plugin.
     let mut sources = BTreeMap::new();
     for input in dashboard["__inputs"].as_array().into_iter().flatten() {
@@ -257,7 +253,9 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
             None => {
                 let uid = uid?;
                 let name = uid.strip_prefix("${").and_then(|u| u.strip_suffix('}'));
-                let plugin = sources.get(&Some(name.or(uid.strip_prefix('$'))?));
+                // `${name:format}` names the same variable.
+                let name = name.or(uid.strip_prefix('$'))?.split(':').next();
+                let plugin = sources.get(&name);
                 plugin.copied().flatten().map(str::to_owned)
             }
         }
@@ -301,8 +299,6 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         let found = refs.values().flatten().any(|place| place.contains(file));
         assert!(found, "found no grad_ metric in {file}");
     }
-    // Prometheus computes a recording rule's series, not grad-server.
-    refs.retain(|name, _| !records.contains(name));
     refs
 }
 
