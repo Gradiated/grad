@@ -1,17 +1,26 @@
-# Dr. GRPO
+<h1 align="center">Dr. GRPO</h1>
+<h3 align="center">Why does GRPO go easier on longer wrong answers?</h3>
 
-Which change keeps wrong answers shorter?
-
-Train four policies on the same math problems. Remove length normalization and reward scaling separately, then together. Check whether shorter answers come at the expense of accuracy.
-
-<p>
+<p align="center">
   <a href="http://127.0.0.1:3000/paper-projects.html?paper=dr-grpo#fork"><img src="../../docs/assets/fork-with-grad.svg" alt="Fork with Grad" align="middle"></a>
   &nbsp;&nbsp;<a href="https://arxiv.org/abs/2503.20783">arXiv:2503.20783</a>
+  &nbsp;·&nbsp;<a href="https://github.com/sail-sg/understand-r1-zero">Authors’ code</a>
+  &nbsp;·&nbsp;<a href="#quickstart">Quickstart</a>
 </p>
+
+<p align="center">
+  <img src="../../docs/assets/dr-grpo-length.svg" alt="With equal negative advantages, a 400-token mistake gets one quarter of the per-token penalty of a 100-token mistake under GRPO. Dr. GRPO gives each token the same weight at either length." width="840">
+</p>
+
+A model makes the same mistake in 100 tokens and again in 400. Give both answers the same negative advantage. GRPO divides by each answer’s length, so every token in the longer answer gets just a quarter of the penalty. Dr. GRPO uses the same divisor for both.
+
+[Zichen Liu and colleagues](https://arxiv.org/abs/2503.20783) found that wrong answers grew especially long during training. In [Figure 8](https://arxiv.org/pdf/2503.20783#page=15), the two variants that removed length normalization produced shorter responses. Both also beat standard GRPO on average benchmark accuracy.
+
+**Can a 2B model make shorter mistakes without losing correct answers?** Fork the experiment to test that on [MATH500](../../benchmarks/math500/), then try it on your own problems.
 
 ## Quickstart
 
-Design preview. The badge opens the local Gradiated console mock. The paper commands and automatic setup below are proposed. This branch only runs the CPU check at the end of this guide.
+> **Preview** · The fork button opens the local mock. The commands below show the proposed workflow. Training and evaluation are still in development.
 
 ### 1. Install Grad and fork the paper
 
@@ -21,48 +30,50 @@ grad papers fork dr-grpo
 cd dr-grpo
 ```
 
-The fork would fetch the latest code, math environment and benchmarks into one editable folder and record the source commit for reruns.
+Start with [train.py](train.py) for the math, [project.toml](project.toml) for the settings or the [math environment](../../environments/math-reasoning/) to change how answers are graded.
 
 ### 2. Preview the training plan
 
-Sign in to Grad Cloud and review the training settings and estimated cost before starting either run.
+Sign in to Grad Cloud to review the model, training settings and estimated cost.
 
 ```sh
 grad login
 grad train --plan
 ```
 
-To use your own GPU, skip sign-in and run `grad train --local --plan` to check your device and preview the downloads.
+Using your own GPU? Skip sign-in and run `grad train --local --plan` to check your device and preview downloads.
 
 ### 3. Train GRPO and Dr. GRPO
-
-Compare both methods on the same math problems using Qwen3.5-2B with LoRA. Follow both runs in the console.
 
 ```sh
 grad train
 ```
 
-If you chose local training, run `grad train --local`. Grad would set up Python, cache the model and data, and save results in `.grad/runs/`.
+Follow both runs in the console. For local training, use `grad train --local` and inspect the results in `.grad/runs/`.
 
-## Changes from the paper
+## Which change matters?
 
-We use Qwen3.5-2B with LoRA and a 1,024-token limit. The authors used Qwen2.5-1.5B with a 3,000-token limit.
+Dr. GRPO also changes how it scores a group of answers. Both methods subtract the group’s mean reward. GRPO then divides by the group’s standard deviation. Dr. GRPO skips that step.
 
-## What to change
+To isolate the effect of length, compare **GRPO** with **Fixed length only** in [project.toml](project.toml). Then compare **Center only** with **Dr. GRPO**. Does the effect survive when you turn reward scaling off?
 
-[train.py](train.py) shows how token weights change. [project.toml](project.toml) sets the four variants, three seeds and shared dependencies. Try holding the reward scaling constant and changing only the loss divisor.
-
-| Variant | Loss divisor | Scale by group standard deviation |
+| Variant | Divide by | Scale by reward standard deviation |
 | --- | --- | --- |
 | GRPO | Response length | Yes |
 | Fixed length only | Token budget | Yes |
 | Center only | Response length | No |
 | Dr. GRPO | Token budget | No |
 
-## Shared resources
+## What to measure
 
-Use the [math reasoning environment](../../environments/math-reasoning/) for training. Evaluate with [MATH500](../../benchmarks/math500/), then try [GSM8K](../../benchmarks/gsm8k/) to test transfer.
+Start with accuracy on all 500 problems. Then look at **the problems both models got wrong**. Comparing lengths on that same set keeps a change in problem difficulty from looking like a change in verbosity.
 
-## Working CPU check
+- **Check for cutoffs.** Count answers that hit the token limit. A shorter answer can still be an unfinished one.
+- **Test transfer.** Run the same checkpoints on [GSM8K](../../benchmarks/gsm8k/). Does the gap shrink on elementary arithmetic?
+- **Share a counterexample.** Link your fork and commit, include the model, seeds and token budget, and show one problem where the two methods behaved differently. Include both answers alongside the aggregate scores.
 
-From the repository root with Python 3.11 or newer, run `python3 papers/dr-grpo/train.py`. This calculates per-token coefficients on a correct 128-token answer and an incorrect 512-token answer. Double `max_tokens` in [project.toml](project.toml) and rerun. The coefficients for **Fixed length only** and **Dr. GRPO** should halve. The other two rows should stay unchanged. No model is trained.
+## Changes from the paper
+
+The Grad experiment uses Qwen3.5-2B with LoRA, MATH training problems and a 1,024-token limit. The authors used Qwen2.5-1.5B and a mix of ASDiv, MATH and AIME problems for Figure 8.
+
+The default run checks the setup. The [`figure-8` profile](project.toml) compares all four variants across three seeds. We haven’t measured this adaptation yet.
