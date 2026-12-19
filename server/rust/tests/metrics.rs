@@ -126,6 +126,7 @@ fn render(root: &Path, templates: &[&str]) -> Vec<Value> {
         "secrets.databaseUrl=postgres://x",
         "metrics.prometheusRule.enabled=true",
         "keda.enabled=true",
+        "keda.trigger=prometheus",
         "keda.prometheus.serverAddress=http://prometheus:9090",
     ] {
         helm.args(["--set", value]);
@@ -197,12 +198,17 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         panic!("{file} must render one PrometheusRule");
     };
     let groups = rules["spec"]["groups"].as_array().unwrap();
+    let mut records = BTreeSet::new();
     for rule in groups.iter().flat_map(|g| g["rules"].as_array().unwrap()) {
         let key = ["alert", "record"]
             .into_iter()
             .find(|k| rule[k].is_string());
         let key = key.unwrap_or_else(|| panic!("{file}: a rule with no alert or record: {rule}"));
-        let place = format!("{key} {}", rule[key].as_str().unwrap());
+        let name = rule[key].as_str().unwrap();
+        if key == "record" {
+            records.insert(name.to_owned());
+        }
+        let place = format!("{key} {name}");
         // The operator also takes an integer expr, such as a watchdog's `1`.
         match &rule["expr"] {
             Value::String(expr) => read(file, &place, expr),
@@ -211,7 +217,8 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         }
     }
     let file = "server/helm/grad/templates/keda-scaledobject.yaml";
-    for scaler in render(&root, &["templates/keda-scaledobject.yaml"]) {
+    let rendered = render(&root, &["templates/keda-scaledobject.yaml"]);
+    for scaler in rendered.iter().filter(|doc| doc["kind"] == "ScaledObject") {
         let place = format!(
             "ScaledObject {}",
             scaler["metadata"]["name"].as_str().unwrap()
@@ -294,16 +301,17 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         let found = refs.values().flatten().any(|place| place.contains(file));
         assert!(found, "found no grad_ metric in {file}");
     }
+    // Prometheus computes a recording rule's series, not grad-server.
+    refs.retain(|name, _| !records.contains(name));
     refs
 }
 
 /// Fail on a series an alert or panel reads but the scrape lacks, and on a
 /// `NOT_EXPORTED` entry that is exported now or that nothing reads.
-fn check_references(exported: &BTreeSet<String>) {
-    let refs = referenced();
+fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, exported: &BTreeSet<String>) {
     let listed = |name: &str| NOT_EXPORTED.iter().any(|(entry, _)| *entry == name);
     let mut problems = Vec::new();
-    for (name, places) in &refs {
+    for (name, places) in refs {
         if !exported.contains(name) && !listed(name) {
             let places = places.iter().cloned().collect::<Vec<_>>().join("\n    ");
             problems.push(format!(
@@ -343,6 +351,8 @@ async fn metrics_listener() {
     let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
         return;
     };
+    // Rendered first: `helm template` blocks, and nothing has started yet.
+    let refs = referenced();
     let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -353,9 +363,10 @@ async fn metrics_listener() {
         .await
         .unwrap();
     let sep = if url.contains('?') { '&' } else { '?' };
-    let task = tokio::spawn(exercise(format!(
-        "{url}{sep}options=-csearch_path%3D{schema}"
-    )))
+    let task = tokio::spawn(exercise(
+        format!("{url}{sep}options=-csearch_path%3D{schema}"),
+        refs,
+    ))
     .await;
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -395,7 +406,7 @@ async fn valkey_proxy(command: &mut Command) -> Option<tokio::task::JoinHandle<(
     }))
 }
 
-async fn exercise(url: String) {
+async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
     grad_server::migrate(&url).await.unwrap();
     let (db, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
         .await
@@ -419,6 +430,7 @@ async fn exercise(url: String) {
         .build()
         .unwrap();
     let tmp = tempfile::tempdir().unwrap();
+    let cloud = tempfile::tempdir().unwrap();
     let token = Uuid::new_v4().to_string();
     for mode in ["separate", "public", "disabled"] {
         let public = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -444,7 +456,7 @@ async fn exercise(url: String) {
                 .env("METRICS_PORT", internal.port().to_string())
                 .env("METRICS_WORKSPACE_LABEL", "1");
             // Cloud billing writes its gauges with no billing service to reach.
-            let assertion = tmp.path().join("assertion");
+            let assertion = cloud.path().join("assertion");
             std::fs::write(&assertion, "unused").unwrap();
             // Hold the port for the whole test, closing each connection.
             let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -577,7 +589,7 @@ async fn exercise(url: String) {
         if mode == "separate" {
             // Cloud mode writes every family. Check it before the asserts
             // below, so a dropped metric names the alerts and panels that read it.
-            check_references(&exported(&text));
+            check_references(&refs, &exported(&text));
         }
         assert!(text.contains("grad_maintenance_last_tick_timestamp_seconds "));
         assert!(text.contains(r#"grad_maintenance_step_errors_total{step="jobs"} 0"#));
