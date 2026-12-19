@@ -149,6 +149,19 @@ async fn exercise(url: String) {
             refusal.json::<Value>().await.unwrap()["code"],
             "queue_limit"
         );
+        // The extractor refuses a malformed body before the handler runs.
+        let malformed = http
+            .post(format!("http://{addr}/v1/datasets/queued/imports"))
+            .header("content-type", "application/json")
+            .body(r#"{"source":"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), 422);
+        assert_eq!(
+            malformed.json::<Value>().await.unwrap()["code"],
+            "validation_error"
+        );
         let url = format!("http://{addr}/metrics");
         if mode != "public" {
             assert_eq!(http.get(&url).send().await.unwrap().status(), 404);
@@ -257,6 +270,29 @@ async fn exercise(url: String) {
             "grad_job_duration_seconds_count{kind=\"import\",recipe_kind=\"none\",status=\"failed\"} 0",
         ] {
             assert!(text.contains(line), "{line} missing from {text}");
+        }
+        // Each problem+json response counts once, by its code.
+        for code in [
+            "lease_lost",
+            "auth_unavailable",
+            "worker_auth_unavailable",
+            "database_unavailable",
+            "internal_error",
+            "worker_host_mismatch",
+            "shutting_down",
+        ] {
+            let line = format!("grad_http_errors_total{{code=\"{code}\"}} 0");
+            assert!(
+                text.lines().any(|l| l == line),
+                "{line} missing from {text}"
+            );
+        }
+        for code in ["queue_limit", "validation_error"] {
+            let line = format!("grad_http_errors_total{{code=\"{code}\"}} 1");
+            assert!(
+                text.lines().any(|l| l == line),
+                "{line} missing from {text}"
+            );
         }
         let age = text
             .lines()
