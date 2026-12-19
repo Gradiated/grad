@@ -35,7 +35,7 @@ The short examples disable extended thinking so the student can finish an answer
 
 ## Continue from a result
 
-Set `model` in `paper.toml` to an exported `name@version` in the same workspace to start from those weights with a fresh optimizer. To compare against the original baseline, keep the same base model and change only the variant. The CLI prints a preview command with your exact artifact versions and an eight-question limit. Remove the limit for the full benchmark.
+Set `model` in `paper.toml` to an exported `name@version` in the same workspace to start from those weights with a fresh optimizer. To compare against the original baseline, keep the same base model and change only the variant. Run `grad eval --latest --limit 8 --plan` inside the fork. Grad reads the last complete set of exports in `.grad/latest.json`, checks your workspace, and previews the first benchmark in `paper.toml`. Add `--benchmark gsm8k` to switch benchmarks, or replace `--plan` with `--wait` to run. Remove the limit for the full benchmark.
 
 ## Swap one component
 

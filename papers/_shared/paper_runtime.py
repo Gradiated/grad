@@ -223,6 +223,7 @@ def run(train, variants):
             raise ValueError(
                 "Local training needs a loopback profile. Run grad local up -d first."
             )
+        workspace_id = client.whoami().workspace_id
         teacher = None
         if local and config["teacher"]:
             teacher = LocalTeacher(plan["local_teacher"])
@@ -257,10 +258,20 @@ def run(train, variants):
                 }
                 (folder / "results.json").write_text(json.dumps(outputs, indent=2))
                 print(f"Exported {artifact}", file=sys.stderr)
+    # Promote only complete comparisons. A failed export leaves the last one usable.
+    latest = {
+        "paper": config["name"],
+        "workspace_id": workspace_id,
+        "base_url": client.base_url,
+        "models": [output["artifact"] for output in outputs.values()],
+        "path": str(folder),
+    }
+    marker = folder / "latest.json"
+    marker.write_text(json.dumps(latest, indent=2))
+    marker.replace(".grad/latest.json")
+
     result = {"runs": outputs, "path": str(folder)}
     if config["benchmarks"]:
-        benchmark = config["benchmarks"][0]
-        models = ",".join(output["artifact"] for output in outputs.values())
         selected = "local" if local else os.environ.get("GRADIATED_PROFILE")
         profile = ["--profile", selected] if selected else []
         dataset = plan["protocols"][0]["dataset"]
@@ -269,17 +280,6 @@ def run(train, variants):
                 ["grad", *profile, "datasets", "import", "benchmark", dataset]
             )
         result["eval_plan"] = shlex.join(
-            [
-                "grad",
-                *profile,
-                "eval",
-                "--benchmark",
-                f"benchmarks/{benchmark}",
-                "--models",
-                models,
-                "--limit",
-                "8",
-                "--plan",
-            ]
+            ["grad", *profile, "eval", "--latest", "--limit", "8", "--plan"]
         )
     print(json.dumps(result))

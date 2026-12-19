@@ -4,13 +4,15 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
+mod driver;
+pub(super) mod latest;
+pub(super) use driver::{run_python, Driver};
 
 use super::{envs::validate_slug, Ctx};
 use crate::{
@@ -101,7 +103,12 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
 }
 
 pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Option<f64>> {
-    let b = benchmark(path)?;
+    let nested = Path::new("benchmarks").join(path);
+    let b = if path.components().count() == 1 && !path.exists() && nested.is_dir() {
+        benchmark(&nested)?
+    } else {
+        benchmark(path)?
+    };
     a.dataset.get_or_insert(b.dataset);
     a.temperature.get_or_insert(b.temperature);
     a.samples.get_or_insert(b.samples);
@@ -412,15 +419,27 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             hex::encode(hash.finalize()),
         );
     }
-    let revision = match fs::read("grad.lock") {
+    #[derive(Deserialize)]
+    struct Lock {
+        revision: String,
+        files: BTreeMap<String, String>,
+    }
+    let lock: Option<Lock> = match fs::read("grad.lock") {
         Ok(lock) => Some(
-            serde_json::from_slice::<serde_json::Value>(&lock)
-                .map_err(|e| CliError::usage(format!("grad.lock: {e}")))?["revision"]
-                .clone(),
+            serde_json::from_slice(&lock)
+                .map_err(|e| CliError::usage(format!("grad.lock: {e}")))?,
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    let revision = lock.as_ref().map(|l| l.revision.as_str());
+    let changed = lock.as_ref().map(|l| {
+        inputs
+            .iter()
+            .filter(|(path, hash)| l.files.get(*path) != Some(hash))
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>()
+    });
     let mut protocols = Vec::new();
     for b in &p.benchmarks {
         protocols.push(benchmark(&Path::new("benchmarks").join(b))?);
@@ -437,7 +456,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     let plan = json!({
         "paper": p, "target": target, "protocols": protocols,
         "driver": "train.py", "estimated_cost_usd": null, "local_teacher": local_teacher,
-        "revision":revision, "input_sha256":inputs,
+        "revision":revision, "input_sha256":inputs, "changed_files":changed,
     });
     if a.plan {
         let local_flag = if a.direct { " --local" } else { "" };
@@ -448,7 +467,18 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             p.steps,
             p.max_tokens
         ));
-        ctx.out.line(format!("Environment: {}", p.environment));
+        if let (Some(rev), Some(files)) = (revision, changed) {
+            let details = if files.is_empty() {
+                "original inputs".into()
+            } else {
+                format!("edited {}", files.join(", "))
+            };
+            ctx.out.line(format!("Source: {:.8} · {details}", rev));
+        }
+        ctx.out.line(format!(
+            "Environment: {} · group size {} · seed {}",
+            p.environment, p.group_size, p.seed
+        ));
         ctx.out
             .line(format!("Benchmarks: {}", p.benchmarks.join(", ")));
         ctx.out.line(format!(
@@ -477,7 +507,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
 }
 
 async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) -> CliResult {
-    let result = run_python(ctx, script, torch, plan).await?;
+    let result = run_python(ctx, Driver::Paper { script, torch }, plan).await?;
     if let Some(checked) = result["checked"].as_array() {
         let variants = checked
             .iter()
@@ -502,118 +532,6 @@ async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) 
         ctx.out.line(serde_json::to_string_pretty(&result).unwrap());
     }
     ctx.out.done(&result)
-}
-
-pub(super) async fn run_python(
-    ctx: &Ctx,
-    script: &str,
-    torch: bool,
-    plan: serde_json::Value,
-) -> CliResult<serde_json::Value> {
-    let mut cmd = if let Some(py) = std::env::var_os("GRAD_PYTHON") {
-        tokio::process::Command::new(py)
-    } else {
-        let mut c = tokio::process::Command::new("uv");
-        c.args(["run", "--no-project", "--python", ">=3.11"]);
-        if script == "benchmark.py" {
-            // The evaluator ships with the CLI. Development builds may be
-            // ahead of the latest published SDK.
-            c.args([
-                "--with",
-                concat!("grad-sdk>=0.7.0,<=", env!("CARGO_PKG_VERSION")),
-            ]);
-        } else {
-            // Paper dependencies travel with the source revision, including
-            // when a newer CLI opens an old fork.
-            c.args(["--with-requirements", "requirements.txt"]);
-        }
-        if plan["local_teacher"].is_string() {
-            c.args(["--with", "torch>=2.2", "--with", "transformers>=5.23,<6"]);
-        }
-        if torch {
-            c.args(["--with", "numpy", "--with", "torch>=2.2"]);
-        }
-        c.arg("python");
-        c
-    };
-    if let Some(profile) = &ctx.global.profile {
-        cmd.env("GRADIATED_PROFILE", profile);
-    }
-    if script == "benchmark.py" {
-        // Only run the CLI's bundled evaluator. The benchmark file is data.
-        cmd.args(["-I", "-c", include_str!("benchmark.py")]);
-        if let Some(url) = &ctx.global.base_url {
-            cmd.env("GRADIATED_BASE_URL", url);
-        }
-        if let Some(key) = &ctx.global.api_key {
-            cmd.env("GRADIATED_API_KEY", key);
-        }
-    } else {
-        cmd.arg(script);
-    }
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(unix)]
-    let mut shutdown = ctx.shutdown.subscribe();
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            CliError::usage(format!(
-                "Cannot start Python driver: {e}. Install uv or set GRAD_PYTHON to a Python with grad-sdk."
-            ))
-        })?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(plan.to_string().as_bytes())
-        .await?;
-    #[cfg(not(unix))]
-    let output = child.wait_with_output().await?;
-    #[cfg(unix)]
-    let output = {
-        use rustix::process::{kill_process, kill_process_group, Pid, Signal};
-        let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
-        let wait = child.wait_with_output();
-        tokio::pin!(wait);
-        tokio::select! {
-            result=&mut wait => result?,
-            signal=shutdown.recv()=>{
-                // Let Python unwind the trainer and sampler context managers.
-                // uv forwards SIGINT, so only signal its own process.
-                let _=kill_process(pid, Signal::INT);
-                tokio::select!{
-                    _=&mut wait=>{},
-                    _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
-                        let _=kill_process_group(pid,Signal::KILL);
-                    }
-                }
-                return Err(CliError::silent_exit(if signal==Ok(Signal::TERM){143}else{130}));
-            }
-        }
-    };
-    if !output.status.success() {
-        return Err(CliError::general(
-            if script == "benchmark.py" {
-                "benchmark_failed"
-            } else {
-                "paper_failed"
-            },
-            format!("{script} exited with {}", output.status),
-        ));
-    }
-    let last = output
-        .stdout
-        .rsplit(|c| *c == b'\n')
-        .find(|line| !line.trim_ascii().is_empty())
-        .unwrap_or_default();
-    let result: serde_json::Value = serde_json::from_slice(last).map_err(|_| {
-        CliError::usage("Expected a JSON result from the Python driver. Log progress to stderr.")
-    })?;
-    Ok(result)
 }
 
 #[cfg(test)]

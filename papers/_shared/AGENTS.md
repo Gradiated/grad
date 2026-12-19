@@ -4,4 +4,5 @@
 - Run `grad train --plan --json` for a static plan. Run `grad papers check` to exercise local code on synthetic inputs after reviewing it.
 - Replace training tasks in environments/ or select a different environment in paper.toml. Keep held-out benchmark data out of training.
 - Check the target and total trainer cap before training. Run only within the user's budget. Evaluation and sampling by external services can have separate costs.
+- Preview the last complete comparison with `grad eval --latest --limit 8 --plan --json`. Check the models, dataset version and sampler budget before using `--wait`.
 - Share the source commit, grad.lock, settings and exact artifact versions. Never commit credentials or private tasks.

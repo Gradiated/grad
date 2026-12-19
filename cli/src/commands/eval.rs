@@ -578,7 +578,8 @@ async fn sampler_eval(
     let plan = c.evals().plan(&preview).await?;
     if a.plan {
         out.line(format!(
-            "{} tasks · {} models · dataset version {}",
+            "{} · {} tasks · {} models · dataset version {}",
+            req.dataset,
             plan.estimated_tasks,
             req.models.len(),
             plan.dataset_version
@@ -605,8 +606,7 @@ async fn sampler_eval(
     }
     let result = super::library::run_python(
         ctx,
-        "benchmark.py",
-        false,
+        super::library::Driver::Benchmark(c),
         json!({"request":input,"budget":budget,"timeout":a.timeout}),
     )
     .await?;
@@ -629,6 +629,11 @@ async fn sampler_eval(
 }
 
 async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
+    let selected = if a.latest {
+        Some(super::library::latest::select(ctx, &mut a).await?)
+    } else {
+        None
+    };
     let sampler_budget = if let Some(path) = a.benchmark.take() {
         super::library::apply_benchmark(&path, &mut a)?
     } else {
@@ -638,7 +643,10 @@ async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
         return env_eval(ctx, &a);
     }
     let out = &ctx.out;
-    let c = ctx.client().await?;
+    let c = match selected {
+        Some(c) => c,
+        None => ctx.client().await?,
+    };
     let baseline_eval = match &a.baseline_eval {
         Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
         None => None,

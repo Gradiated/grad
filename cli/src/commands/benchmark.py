@@ -46,7 +46,9 @@ def evaluate(config):
     request = config["request"]
     refs = request.pop("models")
     with ExitStack() as stack:
-        client = stack.enter_context(grad.Grad())
+        client = stack.enter_context(
+            grad.Grad(base_url=config["base_url"], api_key=config["api_key"])
+        )
         env = environment(client.datasets.get(request["dataset"]))
         # Reuse a single sampler for adapters on the same base, including on one GPU.
         models = [client.artifacts.get(ref) if "@" in ref else ref for ref in refs]

@@ -1914,13 +1914,16 @@ pub struct EvalPlanArgs {
     #[arg(long)]
     pub name: Option<String>,
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
-    #[arg(long, value_delimiter = ',', required = true)]
+    #[arg(long, value_delimiter = ',', required_unless_present = "latest")]
     pub models: Vec<String>,
-    /// Editable benchmark directory or benchmark.toml
+    /// Compare this paper's last complete training run (preview unless --wait)
+    #[arg(long, conflicts_with = "models")]
+    pub latest: bool,
+    /// Benchmark name in this fork, directory or benchmark.toml
     #[arg(long, value_name = "PATH")]
     pub benchmark: Option<PathBuf>,
     /// Dataset of held-out tasks (defaults to the benchmark's imported dataset)
-    #[arg(long, required_unless_present = "benchmark")]
+    #[arg(long, required_unless_present_any = ["benchmark", "latest"])]
     pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]
@@ -1962,6 +1965,7 @@ impl From<EvalPlanArgs> for EvalRunArgs {
         EvalRunArgs {
             name: p.name,
             models: p.models,
+            latest: p.latest,
             dataset: p.dataset,
             benchmark: p.benchmark,
             plan: true,
@@ -1987,13 +1991,16 @@ pub struct EvalRunArgs {
     #[arg(long)]
     pub name: Option<String>,
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
-    #[arg(long, value_delimiter = ',', required = true)]
+    #[arg(long, value_delimiter = ',', required_unless_present = "latest")]
     pub models: Vec<String>,
-    /// Editable benchmark directory or benchmark.toml (use grad benchmarks pull)
+    /// Compare this paper's last complete training run (preview unless --wait)
+    #[arg(long, conflicts_with_all = ["models", "env"])]
+    pub latest: bool,
+    /// Benchmark name in this fork, directory or benchmark.toml (use grad benchmarks pull)
     #[arg(long, value_name = "PATH", conflicts_with = "env")]
     pub benchmark: Option<PathBuf>,
     /// Dataset of held-out tasks (defaults to the benchmark's imported dataset)
-    #[arg(long, required_unless_present_any = ["env","benchmark"])]
+    #[arg(long, required_unless_present_any = ["env","benchmark","latest"])]
     pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]

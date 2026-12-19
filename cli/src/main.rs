@@ -268,9 +268,15 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
 
 #[cfg(not(unix))]
 async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
+    let command = dispatch(cli, ctx);
+    tokio::pin!(command);
     tokio::select! {
-        r = dispatch(cli, &ctx) => r,
+        r = &mut command => r,
         _ = tokio::signal::ctrl_c() => {
+            // Console children receive Ctrl+C too. Give them time to close trainers.
+            if ctx.shutdown.send(()).is_ok() {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), &mut command).await;
+            }
             let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
             Err(CliError::interrupted(msg))
         }
@@ -286,6 +292,7 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
 
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let command = dispatch(cli, ctx);
     tokio::pin!(command);
     loop {
@@ -293,6 +300,7 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             result = &mut command => return result,
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
+            _ = hangup.recv() => Signal::TERM,
         };
         if ctx.shutdown.send(signal).is_err() {
             if signal == Signal::TERM {

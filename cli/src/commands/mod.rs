@@ -50,6 +50,8 @@ pub struct Ctx {
     pub out: Out,
     #[cfg(unix)]
     pub shutdown: tokio::sync::broadcast::Sender<rustix::process::Signal>,
+    #[cfg(not(unix))]
+    pub shutdown: tokio::sync::broadcast::Sender<()>,
 }
 
 impl Ctx {
@@ -57,7 +59,6 @@ impl Ctx {
         Ctx {
             global,
             out,
-            #[cfg(unix)]
             shutdown: tokio::sync::broadcast::Sender::new(2),
         }
     }
