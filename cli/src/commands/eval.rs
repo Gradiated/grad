@@ -678,12 +678,14 @@ async fn harbor_eval(
     }
     let (tasks, _) = super::envs_verify::validate_directory_native(root)?;
     if tasks.is_empty()
-        || tasks
-            .iter()
-            .any(|t| !t.has_tests || !t.path.join("instruction.md").is_file())
+        || tasks.iter().any(|t| {
+            !t.has_tests
+                || !t.path.join("task.toml").is_file()
+                || !t.path.join("instruction.md").is_file()
+        })
     {
         return Err(CliError::usage(
-            "Each Harbor task needs an instruction and tests/test.sh.",
+            "Each Harbor task needs task.toml, instruction.md and tests/test.sh.",
         ));
     }
     let count = a.limit.map_or(tasks.len(), |n| tasks.len().min(n as usize));

@@ -2789,6 +2789,20 @@ impl ArchiveExclusions {
         Self(DockerIgnore::from_file(&root.join(".dockerignore")))
     }
 
+    /// Compose builds read local dependencies directly. Keep node_modules
+    /// and other build inputs unless the project explicitly ignores them.
+    pub fn excludes_compose_build(&self, relative: &Path, is_dir: bool) -> bool {
+        if is_dir
+            && matches!(
+                relative.file_name().and_then(|n| n.to_str()),
+                Some(".git" | ".venv" | "__pycache__")
+            )
+        {
+            return true;
+        }
+        self.ignored(relative, is_dir)
+    }
+
     /// Check a path relative to the upload root before following a file link.
     /// Keep directories traversable if a negation could re-include a child.
     pub fn excludes(&self, relative: &Path, is_dir: bool) -> bool {
@@ -2797,11 +2811,15 @@ impl ArchiveExclusions {
             if ENV_SKIP_DIRS.contains(&name.as_ref()) {
                 return true;
             }
-            if self.0.has_negations() {
-                return false;
-            }
         } else if is_sensitive_env_file(&name) {
             return true;
+        }
+        self.ignored(relative, is_dir)
+    }
+
+    fn ignored(&self, relative: &Path, is_dir: bool) -> bool {
+        if is_dir && self.0.has_negations() {
+            return false;
         }
         let path = relative
             .to_string_lossy()

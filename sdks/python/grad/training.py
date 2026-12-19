@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from importlib import import_module
 from statistics import fmean
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
 import grad
 from grad import losses, optim
@@ -36,8 +36,13 @@ class Sampling:
 DEFAULT_SAMPLING = Sampling()
 
 
+@runtime_checkable
+class _Weighted(Protocol):
+    weights: Any
+
+
 def normalized_ppo(
-    batch: Sequence[grad.Datum | Iterable[grad.Datum]],
+    batch: Sequence[_Weighted | Iterable[_Weighted]],
     *,
     budget: int | None = None,
 ) -> LossSpec:
@@ -48,9 +53,12 @@ def normalized_ppo(
     """
     if not batch:
         raise ValueError("Provide a non-empty batch")
+    # Validate every rollout before modifying any datum. A caller can then
+    # correct a malformed row and retry without scaling earlier rows twice.
+    updates: list[tuple[_Weighted, list[float]]] = []
     for response in batch:
-        segments: tuple[grad.Datum, ...]
-        if isinstance(response, grad.Datum):
+        segments: tuple[_Weighted, ...]
+        if isinstance(response, _Weighted):
             segments = (response,)
         else:
             try:
@@ -59,15 +67,21 @@ def normalized_ppo(
                 raise TypeError(
                     "Expected a grad.Datum or an iterable of grad.Datum segments"
                 ) from exc
-            if any(not isinstance(d, grad.Datum) for d in segments):
-                raise TypeError("Each rollout segment must be a grad.Datum")
+            if any(not isinstance(d, _Weighted) for d in segments):
+                raise TypeError("Each grad.Datum segment must expose weights")
+        rows = [(datum, list(datum.weights)) for datum in segments]
         divisor = (
-            budget if budget is not None else sum(sum(d.weights) for d in segments)
+            budget if budget is not None else sum(sum(weights) for _, weights in rows)
         )
-        if not segments or divisor <= 0:
-            raise ValueError("Completion has no trainable tokens")
-        for datum in segments:
-            datum.weights = [w / divisor for w in datum.weights]
+        if not rows or divisor <= 0 or not math.isfinite(divisor):
+            raise ValueError(
+                "Completion needs a positive, finite token count or budget"
+            )
+        updates.extend(
+            (datum, [w / divisor for w in weights]) for datum, weights in rows
+        )
+    for datum, normalized in updates:
+        datum.weights = normalized
     # Explicit scale prevents the trainer from renormalizing the token weights.
     return losses.PPO(scale=1 / len(batch))
 

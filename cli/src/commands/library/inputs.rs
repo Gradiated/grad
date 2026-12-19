@@ -12,9 +12,15 @@ use crate::commands::envs_verify::{self, ParsedTask};
 #[derive(Default)]
 pub(super) struct Inputs(BTreeMap<PathBuf, Kind>);
 
+#[derive(PartialEq)]
+enum Tree {
+    Upload,
+    ComposeBuild,
+}
+
 enum Kind {
     File,
-    DirectoryLink,
+    Link,
 }
 
 impl Inputs {
@@ -26,7 +32,7 @@ impl Inputs {
         self.0.insert(path, Kind::File);
     }
 
-    fn task(&mut self, task: &ParsedTask) -> CliResult<()> {
+    fn task(&mut self, task: &ParsedTask, suite: &Path) -> CliResult<()> {
         // The Harbor loader reads these directly, including shared metadata links.
         self.file(task.path.join("task.toml"));
         self.file(task.path.join("instruction.md"));
@@ -43,15 +49,15 @@ impl Inputs {
             }
         }
         if let Some(compose) = &task.compose_file {
-            self.compose(compose)?;
+            self.compose(compose, suite)?;
         } else {
-            self.archive(&environment)?;
+            self.tree(&environment, Tree::Upload)?;
         }
-        self.archive(&task.tests_dir)?;
-        self.archive(&task.solution_dir)
+        self.tree(&task.tests_dir, Tree::Upload)?;
+        self.tree(&task.solution_dir, Tree::Upload)
     }
 
-    fn archive(&mut self, root: &Path) -> CliResult<()> {
+    fn tree(&mut self, root: &Path, mode: Tree) -> CliResult<()> {
         if !root.try_exists()? && !root.is_symlink() {
             return Ok(());
         }
@@ -71,20 +77,28 @@ impl Inputs {
                 let relative = path.strip_prefix(root).unwrap();
                 // The SDK treats dangling links as files. Apply exclusions before
                 // resolving those links, including explicitly ignored virtualenvs.
-                !exclusions.excludes(relative, path.is_dir())
+                match mode {
+                    Tree::Upload => !exclusions.excludes(relative, path.is_dir()),
+                    Tree::ComposeBuild => {
+                        !exclusions.excludes_compose_build(relative, e.file_type().is_dir())
+                    }
+                }
             });
         for entry in entries {
             let entry = entry.map_err(walk_error)?;
             if entry.file_type().is_dir() {
                 continue;
             }
-            if entry.path_is_symlink() && checked_target(entry.path(), &boundary)?.is_dir() {
-                return Err(CliError::usage(format!(
-                    "Directory symlink {} cannot be included in the sandbox upload. Copy the directory into the task or link the whole upload root.",
-                    entry.path().display()
-                )));
+            if entry.path_is_symlink() {
+                if mode == Tree::Upload {
+                    check_upload_link(entry.path(), &boundary)?;
+                }
+                // Docker contexts and tar uploads preserve the link itself.
+                // Keep a direct read (e.g. task.toml) if one is already recorded.
+                self.0.entry(entry.into_path()).or_insert(Kind::Link);
+            } else {
+                self.file(entry.into_path());
             }
-            self.file(entry.into_path());
         }
         Ok(())
     }
@@ -104,10 +118,56 @@ fn walk_error(e: walkdir::Error) -> CliError {
     CliError::usage(format!("Cannot read task bundle: {e}"))
 }
 
-fn checked_target(path: &Path, boundary: &Path) -> CliResult<PathBuf> {
+// The SDK permits links to files created later by the verifier. Resolve
+// existing components (including other links) before interpreting ".." in
+// a missing suffix. A lexical prefix check alone could miss an escape.
+fn resolve_link(path: &Path, remaining: &mut usize) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or_else(|| std::io::Error::other("too many symbolic links"))?;
+    let mut resolved = path.parent().unwrap().canonicalize()?;
+    for part in fs::read_link(path)?.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.is_symlink() => resolved = resolve_link(&resolved, remaining)?,
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            _ => resolved.push(part.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
+fn check_upload_link(path: &Path, boundary: &Path) -> CliResult<()> {
+    let target = resolve_link(path, &mut 40)
+        .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
+    ensure_within(path, &target, boundary)?;
+    if target.is_dir() {
+        return Err(CliError::usage(format!(
+            "Directory symlink {} cannot be included in the sandbox upload. Copy the directory into the task or link the whole upload root.",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn checked_target(path: &Path, boundary: &Path) -> CliResult<()> {
     let target = path
         .canonicalize()
         .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
+    ensure_within(path, &target, boundary)
+}
+
+fn ensure_within(path: &Path, target: &Path, boundary: &Path) -> CliResult<()> {
     if !target.starts_with(boundary) {
         return Err(CliError::usage(format!(
             "{} links outside {}.",
@@ -115,7 +175,7 @@ fn checked_target(path: &Path, boundary: &Path) -> CliResult<PathBuf> {
             boundary.display()
         )));
     }
-    Ok(target)
+    Ok(())
 }
 
 fn portable(path: &Path) -> CliResult<String> {
@@ -129,8 +189,8 @@ impl Kind {
     fn hash(self, path: &Path) -> CliResult<[u8; 32]> {
         let mut hash = Sha256::new();
         match self {
-            Self::DirectoryLink => {
-                hash.update(b"directory-link\0");
+            Self::Link => {
+                hash.update(b"link\0");
                 hash.update(portable(&fs::read_link(path)?)?);
             }
             Self::File => {
@@ -151,7 +211,7 @@ impl Kind {
 pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<String> {
     let mut inputs = Inputs::default();
     for task in tasks {
-        inputs.task(task)?;
+        inputs.task(task, root)?;
     }
     let mut hash = Sha256::new();
     for (path, kind) in inputs.0 {
@@ -206,7 +266,7 @@ pub(super) fn environment_inputs(root: &Path) -> CliResult<(&'static str, Inputs
                 }
             }
         }
-        files.task(&task)?;
+        files.task(&task, root)?;
     }
     Ok((runtime, files))
 }
@@ -215,7 +275,7 @@ pub(super) fn environment_inputs(root: &Path) -> CliResult<(&'static str, Inputs
 // Select declared paths before walking so an unrelated virtualenv or cache
 // cannot invalidate an image-only project.
 impl Inputs {
-    fn compose(&mut self, manifest: &Path) -> CliResult<()> {
+    fn compose(&mut self, manifest: &Path, suite: &Path) -> CliResult<()> {
         use serde_norway::Value;
         let dir = manifest.parent().unwrap();
         let boundary = dir.canonicalize()?;
@@ -225,7 +285,7 @@ impl Inputs {
             .map_err(|e| CliError::usage(format!("{}: {e}", manifest.display())))?;
         self.file(manifest.to_owned());
         if dir.join(".env").is_file() {
-            self.compose_file(dir, ".env", true)?;
+            self.compose_file(suite, dir, ".env", true)?;
         }
         let services = doc["services"]
             .as_mapping()
@@ -240,6 +300,7 @@ impl Inputs {
                     for entry in entries {
                         if let Some(name) = entry.as_str().or_else(|| entry["path"].as_str()) {
                             self.compose_file(
+                                suite,
                                 dir,
                                 name,
                                 entry["required"].as_bool().unwrap_or(true),
@@ -253,7 +314,11 @@ impl Inputs {
                     .as_str()
                     .or_else(|| build["context"].as_str())
                     .unwrap_or(".");
-                self.compose_tree(dir, context, &boundary)?;
+                let root = compose_input(suite, dir, &dir.join(context))?;
+                self.tree(&root, Tree::ComposeBuild)?;
+                if let Some(name) = build["dockerfile"].as_str() {
+                    self.file(compose_input(suite, dir, &root.join(name))?);
+                }
             }
             if let Some(mounts) = service["volumes"].as_sequence() {
                 for mount in mounts {
@@ -268,7 +333,7 @@ impl Inputs {
                         None
                     };
                     if let Some(source) = source {
-                        self.compose_tree(dir, source, &boundary)?;
+                        self.compose_bind(dir, source, &boundary)?;
                     }
                 }
             }
@@ -277,7 +342,7 @@ impl Inputs {
             if let Some(items) = doc[key].as_mapping() {
                 for item in items.values() {
                     if let Some(name) = item["file"].as_str() {
-                        self.compose_file(dir, name, true)?;
+                        self.compose_file(suite, dir, name, true)?;
                     }
                 }
             }
@@ -285,34 +350,24 @@ impl Inputs {
         Ok(())
     }
 
-    fn compose_file(&mut self, dir: &Path, name: &str, required: bool) -> CliResult<()> {
+    fn compose_file(
+        &mut self,
+        suite: &Path,
+        dir: &Path,
+        name: &str,
+        required: bool,
+    ) -> CliResult<()> {
         let path = dir.join(name);
         if !required && !path.try_exists()? {
             return Ok(());
         }
-        // env_file and file-backed configs can live next to task.toml. Record
-        // a stable logical name even when the project root is itself a link.
-        let task = dir.parent().unwrap();
-        let target = path
-            .canonicalize()
-            .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
-        let logical = if let Ok(rel) = target.strip_prefix(dir.canonicalize()?) {
-            dir.join(rel)
-        } else if let Ok(rel) = target.strip_prefix(task.canonicalize()?) {
-            task.join(rel)
-        } else {
-            return Err(CliError::usage(format!(
-                "Compose input {} is outside the task",
-                path.display()
-            )));
-        };
-        self.file(logical);
+        self.file(compose_input(suite, dir, &path)?);
         Ok(())
     }
 
-    fn compose_tree(&mut self, project: &Path, source: &str, boundary: &Path) -> CliResult<()> {
+    fn compose_bind(&mut self, project: &Path, source: &str, boundary: &Path) -> CliResult<()> {
         // Keep the logical name used by grad.lock, including aliases, without
-        // inserting a spurious "./" for the common "build: ." case.
+        // inserting a spurious "./" for a mount of the entire project.
         let mut root = project.to_owned();
         for part in Path::new(source).components() {
             match part {
@@ -320,18 +375,29 @@ impl Inputs {
                 std::path::Component::CurDir => {}
                 _ => {
                     return Err(CliError::usage(format!(
-                        "Use a relative Compose mount or build context inside the project: {source}"
+                        "Use a relative Compose mount inside the project: {source}"
                     )));
                 }
             }
         }
         checked_target(&root, boundary)?;
-        for entry in walkdir::WalkDir::new(&root).follow_links(true) {
+        for entry in walkdir::WalkDir::new(&root)
+            .follow_links(true)
+            .into_iter()
+            .filter_entry(|e| {
+                e.depth() == 0
+                    || !e.file_type().is_dir()
+                    || !matches!(
+                        e.file_name().to_str(),
+                        Some(".git" | ".venv" | "__pycache__")
+                    )
+            })
+        {
             let entry = entry.map_err(walk_error)?;
             if entry.path_is_symlink() && entry.path() != project {
                 checked_target(entry.path(), boundary)?;
                 if entry.file_type().is_dir() {
-                    self.0.insert(entry.path().to_owned(), Kind::DirectoryLink);
+                    self.0.insert(entry.path().to_owned(), Kind::Link);
                 }
             }
             if !entry.file_type().is_dir() {
@@ -340,4 +406,25 @@ impl Inputs {
         }
         Ok(())
     }
+}
+
+// Build contexts, env files and configs may live above environment/. Use
+// checkout-relative names even if the task or project is itself a link.
+fn compose_input(suite: &Path, project: &Path, path: &Path) -> CliResult<PathBuf> {
+    let target = path
+        .canonicalize()
+        .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
+    for base in [project, project.parent().unwrap(), suite] {
+        if let Ok(rel) = target.strip_prefix(base.canonicalize()?) {
+            return Ok(if rel.as_os_str().is_empty() {
+                base.to_owned()
+            } else {
+                base.join(rel)
+            });
+        }
+    }
+    Err(CliError::usage(format!(
+        "Compose input {} is outside the task suite",
+        path.display()
+    )))
 }

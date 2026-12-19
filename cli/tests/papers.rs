@@ -753,6 +753,100 @@ fn harbor_metadata_links_and_compose_mounts_are_local_inputs() {
 }
 
 #[test]
+fn compose_build_tracks_parent_and_shared_inputs_but_skips_local_caches() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let manifest = env.join("compose.yaml");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    fs::write(&manifest, "services:\n  main:\n    build: ..").unwrap();
+    fs::write(task.join("Dockerfile"), "FROM scratch").unwrap();
+    fs::create_dir(task.join("fixtures")).unwrap();
+    let input = task.join("fixtures/input");
+    fs::write(&input, "first").unwrap();
+    fs::write(task.join(".dockerignore"), "ignored.txt").unwrap();
+    let initial = digest();
+    fs::write(task.join("ignored.txt"), "ignored").unwrap();
+    for name in [".git", ".venv", "__pycache__"] {
+        fs::create_dir(env.join(name)).unwrap();
+        fs::write(env.join(name).join("cache"), "ignored").unwrap();
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), env.join(".venv/python")).unwrap();
+    assert_eq!(digest(), initial);
+    fs::write(&input, "second").unwrap();
+    assert_ne!(digest(), initial);
+
+    fs::write(&manifest, "services:\n  main:\n    build:\n      context: ../../shared\n      dockerfile: ../one/Dockerfile").unwrap();
+    let shared = root.join("tasks/shared");
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("data"), "original").unwrap();
+    let before = digest();
+    fs::write(shared.join("data"), "changed").unwrap();
+    let changed = digest();
+    assert_ne!(before, changed);
+    fs::write(task.join("Dockerfile"), "FROM alpine").unwrap();
+    assert_ne!(changed, digest());
+    fs::write(&manifest, "services:\n  main:\n    build: ../../..").unwrap();
+    assert_error(root, &args, "outside the task suite");
+    fs::write(
+        &manifest,
+        "services:\n  main:\n    image: alpine\n    volumes: ['../fixtures:/input']",
+    )
+    .unwrap();
+    assert_error(root, &args, "relative Compose mount");
+}
+
+#[test]
+fn harbor_eval_requires_manifest_even_with_a_valid_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let tasks = root.join("tasks");
+    for name in ["one", "two"] {
+        fs::remove_dir_all(tasks.join(name)).unwrap();
+    }
+    fs::create_dir(tasks.join("tests")).unwrap();
+    fs::write(tasks.join("instruction.md"), "Fix me").unwrap();
+    fs::write(tasks.join("tests/test.sh"), "exit 1").unwrap();
+    fs::write(tasks.join("Dockerfile"), "FROM scratch").unwrap();
+    assert_error(
+        root,
+        &["eval", "--models", "base", "--benchmark", ".", "--plan"],
+        "needs task.toml",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verifier_links_to_generated_files_are_hashed_and_confined() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let tests = root.join("tasks/one/tests");
+    let link = tests.join("out");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let before = digest();
+    symlink("results/out.txt", &link).unwrap();
+    let generated = digest();
+    assert_ne!(generated, before);
+    fs::remove_file(&link).unwrap();
+    symlink("results/other.txt", &link).unwrap();
+    assert_ne!(digest(), generated);
+    fs::remove_file(&link).unwrap();
+    symlink("results/../../escaped", &link).unwrap();
+    assert_error(root, &args, "links outside");
+    fs::remove_file(&link).unwrap();
+    symlink("out", &link).unwrap();
+    assert_error(root, &args, "Cannot resolve");
+}
+
+#[test]
 fn paper_compose_inputs_use_checkout_paths_and_track_task_settings() {
     let home = fork_dr_grpo();
     let root = home.path().join("dr-grpo");

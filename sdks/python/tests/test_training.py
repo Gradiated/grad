@@ -64,9 +64,26 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(loss.scale, 1.0)
         self.assertEqual(first.weights, [0.0, 1 / 3])
         self.assertEqual(second.weights, [0.0, 1 / 3, 1 / 3])
-        for bad in [SimpleNamespace(weights=[1]), [None]]:
+        for bad in [SimpleNamespace(), [None]]:
             with self.assertRaisesRegex(TypeError, "grad.Datum"):
                 tr.normalized_ppo([bad])
+
+    def test_normalization_accepts_weighted_wrappers_and_validates_before_mutation(
+        self,
+    ):
+        first = SimpleNamespace(weights=[0, 1, 1])
+        second = SimpleNamespace(weights=[0, 0])
+        with self.assertRaises(ValueError):
+            tr.normalized_ppo([first, [second]])
+        self.assertEqual(first.weights, [0, 1, 1])
+        with self.assertRaises(TypeError):
+            tr.normalized_ppo([first, [None]], budget=4)
+        self.assertEqual(first.weights, [0, 1, 1])
+        second.weights = [0, 1]
+        loss = tr.normalized_ppo([first, [second]], budget=4)
+        self.assertEqual(first.weights, [0, 0.25, 0.25])
+        self.assertEqual(second.weights, [0, 0.25])
+        self.assertEqual(loss.scale, 0.5)
 
     def test_group_credit(self):
         self.assertEqual(tr.centered([1.0, 0.0]), [0.5, -0.5])
