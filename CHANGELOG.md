@@ -14,6 +14,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - Restore grad-server's job outcome metrics ([#263](https://github.com/Gradiated/grad/pull/263))
 
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
+- grad-server exports `grad_checkpoints_total` again, so the dashboard counts registered and emergency checkpoints. Only workers on this release mark emergency checkpoints; older ones count as periodic. The checkpoint upload panels are still empty.
 
 ## [0.7.0] - 2026-12-18
 

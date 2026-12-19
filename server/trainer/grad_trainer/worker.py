@@ -1518,7 +1518,9 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
-            reason = "emergency" if state.emergency else "periodic"
+            # Set when the loop took the checkpoint: a reclaim notice that lands while an
+            # earlier one is still being written must not make that one an emergency save.
+            reason = "emergency" if metadata.get("reason") == "emergency" else "periodic"
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
@@ -1540,7 +1542,8 @@ class TrainerWorker:
                         "eval_score": eval_score,
                         "upload_id": upload_id,
                         "format": fmt,
-                        "metadata": {**metadata, "upload_seconds": upload_seconds},
+                        # The server counts grad_checkpoints_total by this reason.
+                        "metadata": {**metadata, "upload_seconds": upload_seconds, "reason": reason},
                     },
                 )
                 took = time.monotonic() - started
