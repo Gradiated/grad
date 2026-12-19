@@ -32,26 +32,38 @@ ARMS = {
 TEACHER = "qwen/qwen3.5-4b"
 
 
-def environment(path):
-    raw = path.read_bytes()
+def inputs(client, args):
+    if args.dataset:
+        ref = f"{args.dataset}@{args.dataset_version}"
+        if args.evaluate:
+            # Eval fetches the pinned records and records trajectories in the workspace.
+            return environment(None), ref
+        rows = client.datasets.records(args.dataset, version=args.dataset_version)
+    else:
+        raw = args.data.read_bytes()
+        ref = hashlib.sha256(raw).hexdigest()
+        rows = (json.loads(line) for line in raw.splitlines())
+
     tasks = []
-    for line in raw.splitlines():
-        row = json.loads(line)
-        if not all(
-            isinstance(row[k], str) and row[k].strip()
-            for k in ("prompt", "expected_output")
+    for row in rows:
+        task = Task.from_dict(row)
+        if not task.id:
+            task.id = str(len(tasks))
+        if (
+            not (task.prompt or task.messages)
+            or not isinstance(task.expected_output, str)
+            or not task.expected_output.strip()
         ):
-            raise ValueError("Provide a prompt and a final answer as nonempty strings")
-        tasks.append(
-            Task(
-                id=str(len(tasks)),
-                prompt=row["prompt"],
-                expected_output=row["expected_output"],
+            raise ValueError(
+                "Provide a prompt or messages and a nonempty string final answer"
             )
-        )
+        tasks.append(task)
     if not tasks:
         raise ValueError("Empty dataset")
+    return environment(tasks), ref
 
+
+def environment(tasks):
     def grade(t):
         return float(math_equivalence_matches(t.text, t.expected_output))
 
@@ -61,7 +73,7 @@ def environment(path):
         max_turns=1,
         system_prompt=r"Solve the problem. Put the final answer in \boxed{...}.",
         version="paper-math-v1",
-    ), hashlib.sha256(raw).hexdigest()
+    )
 
 
 def centered(rewards):
@@ -87,18 +99,45 @@ def objective(groups, arm, cap, student=None, teacher=None):
     return batch, losses.PPO(clip_high=0.28 if arm == "clip-higher" else 0.2), 2
 
 
+def evaluate_dataset(client, args, env, trainer):
+    evaluation = client.evals.create(
+        name=f"{args.paper}-math",
+        models=[trainer],
+        env=env,
+        dataset=args.dataset,
+        dataset_version=args.dataset_version,
+        samples=1,
+        temperature=0.0,
+        max_tokens=args.tokens,
+        seed=args.seed,
+    )
+    print(json.dumps({"eval_id": evaluation.id}))
+    result = evaluation.wait()
+    summary = result.summary[0]
+    print(
+        json.dumps(
+            {
+                "accuracy": summary.overall,
+                "tasks": summary.tasks,
+                "errors": summary.errors,
+            }
+        )
+    )
+    return result
+
+
 def run(args):
-    env, digest = environment(args.data)
+    client = Grad()
+    env, data_ref = inputs(client, args)
     arm = ARMS[args.paper][int(args.treatment)]
     source = args.model or (
         "qwen/qwen3.5-0.8b" if args.paper == "gkd" else "qwen/qwen3.5-2b"
     )
     print(
         json.dumps(
-            dict(vars(args), data=digest, arm=arm, source=args.checkpoint or source)
+            dict(vars(args), data=data_ref, arm=arm, source=args.checkpoint or source)
         )
     )
-    client = Grad()
     with ExitStack() as stack:
         options = {
             "max_cost_usd": args.cap,
@@ -110,6 +149,10 @@ def run(args):
             if args.checkpoint
             else trainers.create(model=source, **options)
         )
+        print(json.dumps({"trainer_id": trainer.id}))
+        if args.evaluate and args.dataset:
+            evaluate_dataset(client, args, env, trainer)
+            return
         teacher = None
         if args.paper == "gkd" and not args.evaluate:
             teacher = stack.enter_context(
@@ -164,7 +207,7 @@ def run(args):
         if not updates:
             raise RuntimeError("No learning signal. No artifact exported.")
         saved = trainer.save_state(
-            metadata={"paper": args.paper, "arm": arm, "dataset": digest}
+            metadata={"paper": args.paper, "arm": arm, "dataset": data_ref}
         ).result()
         print(json.dumps({"checkpoint": saved.checkpoint.id}))
         print(json.dumps({"artifact": trainer.export().result().id}))
@@ -173,7 +216,12 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paper", choices=ARMS)
-    parser.add_argument("data", type=Path)
+    inputs_group = parser.add_mutually_exclusive_group(required=True)
+    inputs_group.add_argument("data", type=Path, nargs="?")
+    inputs_group.add_argument("--dataset", help="Existing workspace dataset name")
+    parser.add_argument(
+        "--dataset-version", type=int, help="Required for workspace datasets"
+    )
     parser.add_argument("--treatment", action="store_true")
     parser.add_argument("--evaluate", action="store_true")
     parser.add_argument(
@@ -186,6 +234,10 @@ def main():
     start.add_argument("--model", help="Catalog model or adapter name@version")
     start.add_argument("--checkpoint", help="Grad trainer state ID")
     args = parser.parse_args()
+    if args.dataset and (args.dataset_version is None or args.dataset_version < 1):
+        parser.error("--dataset requires a positive --dataset-version")
+    if args.data and args.dataset_version is not None:
+        parser.error("--dataset-version requires --dataset")
     if args.tokens < 1 or args.steps < 1:
         parser.error("tokens and steps must be positive")
     run(args)

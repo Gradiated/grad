@@ -40,7 +40,9 @@ class Policy:
 
 class PaperTests(unittest.TestCase):
     def test_paired_arms(self):
-        env, _ = paper.environment(path.with_name("paper_math.jsonl"))
+        env, _ = paper.inputs(
+            None, SimpleNamespace(dataset=None, data=path.with_name("paper_math.jsonl"))
+        )
         policy = Policy()
         groups = env.rollout_groups(policy, group_size=2, seed=42, max_tokens=8)
         self.assertEqual([t.reward for t in groups[0]], [1, 0])
@@ -62,3 +64,46 @@ class PaperTests(unittest.TestCase):
                         self.assertEqual(
                             loss.clip_high, 0.28 if arm == "clip-higher" else 0.2
                         )
+
+    def test_workspace_eval_uses_existing_dataset_version(self):
+        from test_env_evals import FakeEnvEvalServer, wire_env_eval_client
+
+        server = FakeEnvEvalServer(
+            datasets={
+                "math": [
+                    {"id": "q1", "prompt": "Two plus two?", "expected_output": "4"}
+                ]
+            }
+        )
+        client, _ = wire_env_eval_client(server)
+        args = SimpleNamespace(
+            dataset="math",
+            dataset_version=3,
+            evaluate=True,
+            tokens=8,
+            seed=42,
+            paper="dr-grpo",
+        )
+        env, _ = paper.inputs(client, args)
+        result = paper.evaluate_dataset(client, args, env, Policy())
+        self.assertEqual(server.create_bodies[0]["dataset_version"], 3)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.summary[0].overall, 1)
+        self.assertEqual(list(server.datasets), ["math"])
+
+    def test_training_preserves_task_ids(self):
+        from test_env_evals import FakeEnvEvalServer, wire_env_eval_client
+
+        server = FakeEnvEvalServer(
+            datasets={
+                "math": [
+                    {"id": "q1", "prompt": "Two plus two?", "expected_output": "4"}
+                ]
+            }
+        )
+        client, _ = wire_env_eval_client(server)
+        env, ref = paper.inputs(
+            client, SimpleNamespace(dataset="math", dataset_version=3, evaluate=False)
+        )
+        self.assertEqual(ref, "math@3")
+        self.assertEqual(env.tasks[0].id, "q1")
