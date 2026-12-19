@@ -6220,6 +6220,143 @@ fn eval_single_turn_gate_exits_8_on_regression_and_writes_step_summary() {
 }
 
 #[test]
+fn latest_selects_only_complete_exports_in_this_workspace_and_previews_by_default() {
+    let sb = Sandbox::new("latest-comparison");
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("GET", "/v1/whoami") => Reply::json(
+            200,
+            json!({"workspace_id":"ws_test","auth_kind":"api_key","deployment_mode":"cloud"}),
+        ),
+        ("POST", "/v1/evals/plan") => {
+            Reply::json(200, json!({"dataset_version":3,"estimated_tasks":7}))
+        }
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+    let args = ["eval", "--latest", "--limit", "7", "--json"];
+    std::fs::write(
+        sb.path("paper.toml"),
+        r#"name="dr-grpo"
+model="qwen"
+environment="math-reasoning"
+benchmarks=["math500"]
+variants=["edited"]
+steps=4
+group_size=4
+max_tokens=256
+seed=11
+max_cost_usd=2.0"#,
+    )
+    .unwrap();
+    std::fs::create_dir(sb.path(".grad")).unwrap();
+    for slug in ["math500", "gsm8k"] {
+        let folder = sb.path(&format!("benchmarks/{slug}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("benchmark.toml"),format!("dataset='{slug}'\nsamples=1\ntemperature=0.0\nmax_tokens=1024\nsampler_max_cost_usd=2")).unwrap();
+    }
+    let marker = sb.path(".grad/latest.json");
+    let models = json!(["baseline@1", "candidate@1"]);
+    let mut latest =
+        json!({"paper":"dr-grpo","workspace_id":"ws_test","base_url":srv.url,"models":models});
+    assert_ne!(run(sb.grad(Some(&srv.url)), &args).code, 0);
+    for (field, wrong) in [
+        ("paper", json!("other")),
+        ("base_url", json!("https://example.invalid")),
+        ("workspace_id", json!("wrong")),
+        ("models", json!([])),
+    ] {
+        let mut bad = latest.clone();
+        bad[field] = wrong;
+        std::fs::write(&marker, bad.to_string()).unwrap();
+        let res = run(sb.grad(Some(&srv.url)), &["eval", "--latest", "--wait"]);
+        assert_ne!(res.code, 0);
+        assert!(srv.last("POST", "/v1/evals/plan").is_none());
+    }
+    latest["base_url"] = json!(format!("{}/", srv.url));
+    std::fs::write(marker, latest.to_string()).unwrap();
+    for (command, dataset) in [
+        (args.to_vec(), "math500"),
+        (
+            vec!["eval", "plan", "--latest", "--benchmark", "gsm8k", "--json"],
+            "gsm8k",
+        ),
+    ] {
+        let res = run(sb.grad(Some(&srv.url)), &command);
+        assert_eq!(res.code, 0, "{} {}", res.stderr, res.stdout);
+        let data = serde_json::from_str::<Value>(&res.stdout).unwrap()["data"].take();
+        assert_eq!(data["request"]["models"], models);
+        assert_eq!(data["request"]["dataset"], dataset);
+    }
+    assert_ne!(
+        run(
+            sb.grad(Some(&srv.url)),
+            &["eval", "--latest", "--models", "x"]
+        )
+        .code,
+        0
+    );
+    assert!(srv.last("POST", "/v1/evals").is_none());
+    assert!(srv.last("POST", "/v1/trainers").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn benchmark_execution_uses_the_planning_client_even_with_a_selected_profile() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("benchmark-selection");
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/evals/plan") => {
+            Reply::json(200, json!({"dataset_version":3,"estimated_tasks":7}))
+        }
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+    std::fs::write(
+        sb.path("benchmark.toml"),
+        "dataset='math500'\nsamples=1\ntemperature=0.0\nmax_tokens=1024\nsampler_max_cost_usd=2",
+    )
+    .unwrap();
+    std::fs::create_dir_all(sb.config_path().parent().unwrap()).unwrap();
+    std::fs::write(sb.config_path(),json!({"profiles":{"other":{"base_url":"https://example.invalid","api_key":"grad_other_test"}}}).to_string()).unwrap();
+    let fake = sb.path("fake-python");
+    std::fs::write(
+        &fake,
+        r#"#!/bin/sh
+test "$1" = "-I" && test "$2" = "-c" && test -z "$GRADIATED_PROFILE" || exit 1
+data=$(cat)
+case "$data" in *'"api_key":"grad_override_test"'*) ;; *) exit 2;; esac
+case "$data" in *'"base_url":"'"$EXPECTED_URL"'"'*) ;; *) exit 3;; esac
+touch passed
+echo '{}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = sb.grad(None);
+    cmd.env("GRAD_PYTHON", fake)
+        .env("EXPECTED_URL", &srv.url)
+        .env("GRADIATED_PROFILE", "other");
+    let result = run(
+        cmd,
+        &[
+            "--base-url",
+            &srv.url,
+            "--api-key",
+            "grad_override_test",
+            "eval",
+            "--models",
+            "a,b",
+            "--benchmark",
+            ".",
+            "--wait",
+        ],
+    );
+    assert!(sb.path("passed").is_file(), "{}", result.stderr);
+    assert!(!result.stdout.contains("grad_override_test"));
+    assert!(!result.stderr.contains("grad_override_test"));
+    let req = srv.last("POST", "/v1/evals/plan").unwrap().json();
+    assert!(req.get("api_key").is_none());
+}
+
+#[test]
 fn benchmark_plans_pin_the_dataset_without_opening_a_sampler() {
     let sb = Sandbox::new("benchmark");
     std::fs::write(

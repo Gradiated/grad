@@ -63,6 +63,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         let plan = run(&root, &["train", "--plan"]);
         assert_eq!(plan["paper"], *paper);
         assert_eq!(plan["revision"], lock["revision"]);
+        assert_eq!(plan["changed_files"], serde_json::json!([]));
         assert_eq!(plan["input_sha256"]["train.py"], lock["files"]["train.py"]);
         assert_eq!(
             run(&root, &["train", "--local", "--plan"])["target"],
@@ -70,6 +71,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         );
         fs::write(root.join("train.py"), "local edits").unwrap();
         let edited = run(&root, &["train", "--plan"]);
+        assert_eq!(edited["changed_files"], serde_json::json!(["train.py"]));
         assert_ne!(
             edited["input_sha256"]["train.py"],
             lock["files"]["train.py"]

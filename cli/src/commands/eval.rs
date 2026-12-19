@@ -575,7 +575,18 @@ async fn sampler_eval(
         max_turns: 1,
         ..Default::default()
     });
-    let plan = c.evals().plan(&preview).await?;
+    let plan = c.evals().plan(&preview).await.map_err(|err| {
+        let error = CliError::from(err);
+        if error.code == "dataset_not_found" && matches!(req.dataset.as_str(), "math500" | "gsm8k")
+        {
+            error.hint(format!(
+                "Import it once in the same workspace with grad datasets import benchmark {}.",
+                req.dataset
+            ))
+        } else {
+            error
+        }
+    })?;
     if a.plan {
         out.line(format!(
             "{} · {} tasks · {} models · dataset version {}",

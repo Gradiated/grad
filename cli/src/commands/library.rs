@@ -4,19 +4,21 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+mod checkout;
 mod driver;
 pub(super) mod latest;
+pub use checkout::pull;
 pub(super) use driver::{run_python, Driver};
 
 use super::{envs::validate_slug, Ctx};
 use crate::{
-    cli::{EvalRunArgs, LibraryPull, LibrarySource, PapersCmd, TrainArgs},
+    cli::{EvalRunArgs, PapersCmd, TrainArgs},
     output::{CliError, CliResult},
 };
 
@@ -116,165 +118,6 @@ pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Opt
     Ok(b.sampler_max_cost_usd)
 }
 
-fn git(dir: &Path, args: &[&str]) -> CliResult<Vec<u8>> {
-    let res = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| {
-            CliError::usage(format!(
-                "Cannot run git: {e}. Install Git or check --source."
-            ))
-        })?;
-    if !res.status.success() {
-        return Err(CliError::general(
-            "library_error",
-            format!(
-                "git {}: {}",
-                args[0],
-                String::from_utf8_lossy(&res.stderr).trim()
-            ),
-        ));
-    }
-    Ok(res.stdout)
-}
-
-struct Library {
-    _temp: tempfile::TempDir,
-    root: PathBuf,
-    revision: String,
-    files: BTreeMap<String, String>,
-}
-
-impl Library {
-    fn open(source: LibrarySource) -> CliResult<Self> {
-        let temp = tempfile::tempdir()?;
-        let root = if let Some(root) = source.source {
-            root
-        } else {
-            git(
-                temp.path(),
-                &[
-                    "clone",
-                    "--quiet",
-                    "--depth=1",
-                    "--no-tags",
-                    "--no-checkout",
-                    "https://github.com/Gradiated/grad.git",
-                    ".",
-                ],
-            )?;
-            temp.path().to_owned()
-        };
-        let revision = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"])?)
-            .trim()
-            .to_owned();
-        let tree = git(
-            &root,
-            &[
-                "ls-tree",
-                "-rz",
-                &revision,
-                "--",
-                "papers",
-                "benchmarks",
-                "environments",
-                "docs/assets",
-            ],
-        )?;
-        let mut files = BTreeMap::new();
-        for row in String::from_utf8_lossy(&tree).split_terminator('\0') {
-            if let Some((meta, path)) = row.split_once('\t') {
-                if let Some(id) = meta
-                    .strip_prefix("100644 blob ")
-                    .or_else(|| meta.strip_prefix("100755 blob "))
-                {
-                    files.insert(path.to_owned(), id.to_owned());
-                }
-            }
-        }
-        Ok(Self {
-            _temp: temp,
-            root,
-            revision,
-            files,
-        })
-    }
-
-    fn read(&self, path: &str) -> CliResult<Vec<u8>> {
-        let id = self
-            .files
-            .get(path)
-            .ok_or_else(|| CliError::usage(format!("Missing {path} in Grad library")))?;
-        git(&self.root, &["cat-file", "blob", id])
-    }
-
-    fn paper(&self, name: &str) -> CliResult<Paper> {
-        let path = format!("papers/{name}/paper.toml");
-        if !self.files.contains_key(&path) {
-            return Err(CliError::usage(format!(
-                "Unknown paper '{name}'. Run grad papers list."
-            )));
-        }
-        let p = Paper::parse(&String::from_utf8_lossy(&self.read(&path)?))?;
-        if p.name != name {
-            return Err(CliError::usage(format!(
-                "{path}: name must match the directory"
-            )));
-        }
-        Ok(p)
-    }
-
-    fn copy(&self, prefix: &str, to: &Path) -> CliResult<()> {
-        let mut found = false;
-        for path in self.files.keys().filter(|s| s.starts_with(prefix)) {
-            let rel = &path[prefix.len()..];
-            if rel.contains('\\')
-                || rel.split('/').any(|p| {
-                    p.is_empty()
-                        || p == ".."
-                        || p == "."
-                        || p.eq_ignore_ascii_case(".git")
-                        || p.contains(':')
-                })
-            {
-                return Err(CliError::usage("Invalid path in library"));
-            }
-            let dest = to.join(rel);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, self.read(path)?)?;
-            found = true;
-        }
-        if !found {
-            return Err(CliError::usage(format!("Missing {prefix} in Grad library")));
-        }
-        Ok(())
-    }
-
-    fn checkout(&self, name: &str, root: &Path) -> CliResult {
-        let paper = self.paper(name)?;
-        self.copy("papers/_shared/", root)?;
-        self.copy(&format!("papers/{name}/"), root)?;
-        for (kind, slug) in std::iter::once(("environments", &paper.environment))
-            .chain(paper.benchmarks.iter().map(|b| ("benchmarks", b)))
-        {
-            let path = format!("{kind}/{slug}");
-            self.copy(&format!("{path}/"), &root.join(path))?;
-        }
-        let readme = root.join("README.md");
-        let text = fs::read_to_string(&readme)?;
-        for file in self.files.keys().filter(|s| {
-            s.starts_with("docs/assets/") && s.ends_with(".svg") && text.contains(s.as_str())
-        }) {
-            fs::create_dir_all(root.join("docs/assets"))?;
-            fs::write(root.join(file), self.read(file)?)?;
-        }
-        fs::write(readme, text.replace("../../", "./"))?;
-        Ok(())
-    }
-}
-
 pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
     match cmd {
         PapersCmd::Check => {
@@ -285,94 +128,8 @@ pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
             execute(ctx, "check.py", paper.torch, json!({"paper":paper})).await
         }
         PapersCmd::Fork(a) => pull(ctx, "papers", a),
-        PapersCmd::List(src) => {
-            let lib = Library::open(src)?;
-            let mut list = Vec::new();
-            for path in lib.files.keys() {
-                if let Some(name) = path
-                    .strip_prefix("papers/")
-                    .and_then(|s| s.strip_suffix("/paper.toml"))
-                {
-                    let p = match lib.paper(name) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            ctx.out.warn(format!("Skipping {name}: {}", err.message));
-                            continue;
-                        }
-                    };
-                    ctx.out
-                        .line(format!("{name:15} {}   {}", p.model, p.environment));
-                    list.push(p);
-                }
-            }
-            ctx.out
-                .done(&json!({"revision":lib.revision,"papers":list}))
-        }
+        PapersCmd::List(src) => checkout::list(ctx, src),
     }
-}
-
-fn hashes(root: &Path, dir: &Path, result: &mut BTreeMap<String, String>) -> CliResult {
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        let path = item.path();
-        if item.file_type()?.is_dir() {
-            hashes(root, &path, result)?;
-        } else {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            result.insert(rel, hex::encode(Sha256::digest(fs::read(path)?)));
-        }
-    }
-    Ok(())
-}
-
-pub fn pull(ctx: &Ctx, kind: &str, a: LibraryPull) -> CliResult {
-    let name = a.name.strip_prefix("grad/").unwrap_or(&a.name);
-    validate_slug(name)?;
-    let dest = a.out.unwrap_or_else(|| PathBuf::from(name));
-    if dest.try_exists()? || dest.is_symlink() {
-        return Err(CliError::usage(format!(
-            "{} already exists. Use --out with a new directory.",
-            dest.display()
-        )));
-    }
-    let lib = Library::open(a.library)?;
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temp = tempfile::tempdir_in(parent)?;
-    let next = if kind == "papers" {
-        lib.checkout(name, temp.path())?;
-        "grad train --plan".to_string()
-    } else {
-        lib.copy(&format!("{kind}/{name}/"), temp.path())?;
-        if kind == "benchmarks" {
-            format!("grad datasets import benchmark {name}")
-        } else {
-            "See README.md".to_string()
-        }
-    };
-    let mut files = BTreeMap::new();
-    hashes(temp.path(), temp.path(), &mut files)?;
-    let lock = json!({"source":format!("{kind}/{name}"),"revision":lib.revision,"files":files});
-    fs::write(
-        temp.path().join("grad.lock"),
-        serde_json::to_string_pretty(&lock).unwrap() + "\n",
-    )?;
-    fs::rename(temp.path(), &dest)?;
-    ctx.out.line(format!(
-        "{}  ·  grad@{}\n  cd {}\n  {next}",
-        name,
-        &lib.revision[..8],
-        super::deploy::shell_quote(&dest.to_string_lossy())
-    ));
-    ctx.out
-        .done(&json!({"path":dest,"name":name,"revision":lib.revision,"next":next}))
 }
 
 pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
@@ -419,27 +176,9 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             hex::encode(hash.finalize()),
         );
     }
-    #[derive(Deserialize)]
-    struct Lock {
-        revision: String,
-        files: BTreeMap<String, String>,
-    }
-    let lock: Option<Lock> = match fs::read("grad.lock") {
-        Ok(lock) => Some(
-            serde_json::from_slice(&lock)
-                .map_err(|e| CliError::usage(format!("grad.lock: {e}")))?,
-        ),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
+    let lock = checkout::Lock::read()?;
     let revision = lock.as_ref().map(|l| l.revision.as_str());
-    let changed = lock.as_ref().map(|l| {
-        inputs
-            .iter()
-            .filter(|(path, hash)| l.files.get(*path) != Some(hash))
-            .map(|(path, _)| path.as_str())
-            .collect::<Vec<_>>()
-    });
+    let changed = lock.as_ref().map(|l| l.changed_files(&inputs));
     let mut protocols = Vec::new();
     for b in &p.benchmarks {
         protocols.push(benchmark(&Path::new("benchmarks").join(b))?);
@@ -462,9 +201,10 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         let local_flag = if a.direct { " --local" } else { "" };
         ctx.out.line(format!("{} · {} · {target}", p.name, p.model));
         ctx.out.line(format!(
-            "{} · up to {} steps per run · {} tokens",
+            "{} · up to {} {} per run · {} tokens",
             p.variants.join(" / "),
             p.steps,
+            if p.steps == 1 { "step" } else { "steps" },
             p.max_tokens
         ));
         if let (Some(rev), Some(files)) = (revision, changed) {
