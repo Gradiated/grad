@@ -127,8 +127,8 @@ class PrewarmTests(unittest.TestCase):
             mock.patch.object(prewarm.importlib.util, "find_spec", side_effect=spec),
             mock.patch.object(sys, "path", ["/srv/app", "", "/opt/deps", "/venv/site"]),
         ):
-            # the script's directory and the cwd are never added; order is Python's own
-            self.assertEqual(prewarm._child_path(), ["/opt/deps", "/venv/site", "/user/site"])
+            # the kernel packages' directories lead; the script's directory and the cwd never appear
+            self.assertEqual(prewarm._child_path(), ["/venv/site", "/user/site", "/opt/deps"])
 
     def test_a_cache_without_flock_warms_without_the_lock(self) -> None:
         self.cache.mkdir()
