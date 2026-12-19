@@ -199,8 +199,8 @@ class Transport:
             out.update(extra)
         return out
 
-    def _retry_status(self, method: str, status: int, attempt: int, *, keyed: bool, retry_after: float | None) -> bool:
-        if attempt >= self.retry.max_retries:
+    def _retry_status(self, method: str, status: int, attempt: int, *, keyed: bool, retry_after: float | None, max_retries: int | None = None) -> bool:
+        if attempt >= (self.retry.max_retries if max_retries is None else max_retries):
             return False
         if retry_after is not None and retry_after > self.retry.max_retry_after:
             # The server asks for a longer wait than a call should block: raise (with retry_after).
@@ -212,8 +212,8 @@ class Transport:
             return False
         return keyed or method in IDEMPOTENT_METHODS or status == 429
 
-    def _retry_failure(self, method: str, exc: httpx.TransportError, attempt: int, *, keyed: bool) -> bool:
-        if attempt >= self.retry.max_retries:
+    def _retry_failure(self, method: str, exc: httpx.TransportError, attempt: int, *, keyed: bool, max_retries: int | None = None) -> bool:
+        if attempt >= (self.retry.max_retries if max_retries is None else max_retries):
             return False
         return isinstance(exc, NOT_SENT) or keyed or method in IDEMPOTENT_METHODS
 
@@ -266,8 +266,14 @@ class Transport:
         timeout: float,
         body: bytes | None = None,
         fileobj: IO[bytes] | None = None,
+        retries: int | None = None,
     ) -> httpx.Response:
-        """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
+        """Send with retries; return the streaming 2xx response (the caller reads or closes it).
+
+        ``retries`` overrides ``RetryPolicy.max_retries`` for this call: a poll inside a wait loop
+        passes 0, because the loop is the retry and a retry would spend the caller's deadline.
+        """
+        limit = self.retry.max_retries if retries is None else max(0, retries)
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         attempt = 0
@@ -282,7 +288,7 @@ class Transport:
             try:
                 resp = self.http.send(request, stream=True)
             except httpx.TransportError as exc:
-                if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
+                if replayable and self._retry_failure(method, exc, attempt, keyed=keyed, max_retries=limit):
                     self.clock.sleep(self._backoff(attempt, None))
                     attempt += 1
                     continue
@@ -299,7 +305,7 @@ class Transport:
             if (
                 replayable
                 and not (resp.status_code == 429 and _problem_code(data) == "queue_limit")
-                and self._retry_status(method, resp.status_code, attempt, keyed=keyed, retry_after=retry_after)
+                and self._retry_status(method, resp.status_code, attempt, keyed=keyed, retry_after=retry_after, max_retries=limit)
             ):
                 self.clock.sleep(self._backoff(attempt, retry_after))
                 attempt += 1
@@ -324,6 +330,7 @@ class Transport:
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
         auth: bool = True,
+        retries: int | None = None,
     ) -> Any:
         """Send a JSON request and return the decoded JSON body (``None`` when empty).
 
@@ -339,7 +346,7 @@ class Transport:
             extra=headers,
             auth=auth,
         )
-        resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, body=body)
+        resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, body=body, retries=retries)
         data = self._read(method, url, resp)
         if not data.strip() or resp.status_code in (204, 205):
             return None
