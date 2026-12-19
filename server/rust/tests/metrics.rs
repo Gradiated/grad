@@ -1,6 +1,7 @@
 //! Exercise the real metrics listener and KEDA queue projection over PostgreSQL.
 use regex::Regex;
 use reqwest::Client;
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -114,11 +115,41 @@ fn exported(scrape: &str) -> BTreeSet<String> {
     names
 }
 
-/// Every `grad_` series in the PromQL of the chart's alerts and KEDA query and
-/// of the dashboard, except the workers' `grad_trainer_*`, with the alert,
-/// template or panel that reads it.
+/// The chart's templates rendered as tests/helm/alerts.sh does, with the
+/// alerts and KEDA's Prometheus trigger on: one JSON value per YAML document.
+fn render(root: &Path, templates: &[&str]) -> Vec<Value> {
+    let mut helm = std::process::Command::new("helm");
+    helm.current_dir(root)
+        .args(["template", "g", "server/helm/grad", "-n", "t"]);
+    for value in [
+        "storage.s3Bucket=b",
+        "secrets.databaseUrl=postgres://x",
+        "metrics.prometheusRule.enabled=true",
+        "keda.enabled=true",
+        "keda.prometheus.serverAddress=http://prometheus:9090",
+    ] {
+        helm.args(["--set", value]);
+    }
+    for template in templates {
+        helm.args(["-s", template]);
+    }
+    let out = helm
+        .output()
+        .unwrap_or_else(|e| panic!("this check runs `helm template` (mise.toml pins helm): {e}"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "helm template failed: {stderr}");
+    let yaml = String::from_utf8(out.stdout).unwrap();
+    serde_norway::Deserializer::from_str(&yaml)
+        .map(|doc| Value::deserialize(doc).unwrap())
+        .filter(|doc| !doc.is_null())
+        .collect()
+}
+
+/// Every `grad_` series in the PromQL of the chart's rendered alerts, recording
+/// rules and KEDA queries and of the dashboard, except the workers'
+/// `grad_trainer_*`, with the rule, ScaledObject or panel that reads it.
 fn referenced() -> BTreeMap<String, BTreeSet<String>> {
-    let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]*[A-Za-z0-9_]").unwrap();
+    let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
     let mut refs = BTreeMap::<String, BTreeSet<String>>::new();
     let mut read = |file: &str, place: &str, expr: &str| {
         let names = metric
@@ -132,104 +163,84 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         }
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let source = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
-    // Each rule is a list item. Its `expr` is the key's value and every line
-    // indented past the key, under any block header, less comment lines. A
-    // rule whose `expr` the parser can't find fails instead of going unchecked.
     let file = "server/helm/grad/templates/prometheusrule.yaml";
-    let key = Regex::new(r"^(\s*(?:- )?)(alert|record|expr):(.*)$").unwrap();
-    let rules = source(file);
-    let mut items: Vec<Vec<&str>> = Vec::new();
-    for line in rules.lines() {
-        if items.is_empty() || line.trim_start().starts_with("- ") {
-            items.push(Vec::new());
-        }
-        items.last_mut().unwrap().push(line);
+    let [rules] = &render(&root, &["templates/prometheusrule.yaml"])[..] else {
+        panic!("{file} must render one PrometheusRule");
+    };
+    let groups = rules["spec"]["groups"].as_array().unwrap();
+    for rule in groups.iter().flat_map(|g| g["rules"].as_array().unwrap()) {
+        let key = ["alert", "record"]
+            .into_iter()
+            .find(|k| rule[k].is_string());
+        let key = key.unwrap_or_else(|| panic!("{file}: a rule with no alert or record: {rule}"));
+        let place = format!("{key} {}", rule[key].as_str().unwrap());
+        let expr = rule["expr"].as_str();
+        read(
+            file,
+            &place,
+            expr.unwrap_or_else(|| panic!("{place} has no expr")),
+        );
     }
-    for item in items {
-        let (mut rule, mut expr, mut column) = (None, Vec::new(), None);
-        for line in item {
-            let indent = line.len() - line.trim_start().len();
-            if let Some(found) = key.captures(line) {
-                column = None;
-                let value = found.get(3).unwrap().as_str();
-                if &found[2] == "expr" {
-                    column = Some(found[1].len());
-                    // A block header (`|`, `>-`, a trailing comment) holds no PromQL.
-                    if !value.trim_start().starts_with(['|', '>']) {
-                        expr.push(value);
-                    }
-                } else {
-                    rule = Some(format!("{} {}", &found[2], value.trim()));
-                }
-            } else if column.is_some_and(|c| {
-                // A Helm directive inside the expression doesn't end it.
-                indent > c || line.trim().is_empty() || line.trim_start().starts_with("{{")
-            }) {
-                if !line.trim_start().starts_with('#') {
-                    expr.push(line);
-                }
-            } else {
-                column = None;
+    let file = "server/helm/grad/templates/keda-scaledobject.yaml";
+    for scaler in render(&root, &["templates/keda-scaledobject.yaml"]) {
+        let place = format!(
+            "ScaledObject {}",
+            scaler["metadata"]["name"].as_str().unwrap()
+        );
+        for trigger in scaler["spec"]["triggers"].as_array().unwrap() {
+            if trigger["type"] == "prometheus" {
+                read(file, &place, trigger["metadata"]["query"].as_str().unwrap());
             }
         }
-        let Some(rule) = rule else {
-            assert!(expr.is_empty(), "{file}: an expr outside a named rule");
-            continue;
-        };
-        assert!(!expr.is_empty(), "{file}: found no expr for {rule}");
-        for line in expr {
-            read(file, &rule, line);
-        }
-    }
-    let file = "server/helm/grad/templates/_helpers.tpl";
-    let define = Regex::new(r#"define "([^"]+)""#).unwrap();
-    let mut template = String::new();
-    for line in source(file).lines() {
-        if let Some(name) = define.captures(line) {
-            template = name[1].to_owned();
-        }
-        read(file, &template, line);
     }
     let file = "deploy/grafana/grad.json";
-    let dashboard: Value = serde_json::from_str(&source(file)).unwrap();
-    // Loki log queries and Grafana's server-side expressions aren't PromQL.
-    let skipped = |datasource: &Value| {
-        ["loki", "__expr__"]
-            .map(|t| datasource["type"] == t)
-            .contains(&true)
-            || datasource["uid"] == "${DS_LOKI}"
-            || *datasource == "${DS_LOKI}"
+    let dashboard: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(file)).unwrap()).unwrap();
+    // A datasource's type, or the one its `${DS_*}` input implies.
+    let kind = |datasource: &Value| -> Option<String> {
+        if let Some(kind) = datasource["type"].as_str() {
+            return Some(kind.to_owned());
+        }
+        match datasource["uid"].as_str().or(datasource.as_str())? {
+            "${DS_PROMETHEUS}" => Some("prometheus".into()),
+            "${DS_LOKI}" => Some("loki".into()),
+            _ => None,
+        }
     };
+    // Prometheus queries count. Loki, Grafana expressions and other sources
+    // don't, and a source the test can't tell fails rather than going unchecked.
+    let promql = |place: &str, own: &Value, inherited: &Value| match kind(own)
+        .or_else(|| kind(inherited))
+        .as_deref()
+    {
+        Some(kind) => kind == "prometheus",
+        None => panic!("{file} ({place}): can't tell a query's datasource"),
+    };
+    let missing =
+        |place: &str| -> &str { panic!("{file} ({place}): a Prometheus query has no PromQL") };
     let mut panels: Vec<&Value> = dashboard["panels"].as_array().unwrap().iter().collect();
     while let Some(panel) = panels.pop() {
         panels.extend(panel["panels"].as_array().into_iter().flatten());
+        let place = format!("panel {}", panel["title"]);
         for target in panel["targets"].as_array().into_iter().flatten() {
-            // A target without its own datasource uses its panel's.
-            let datasource = match &target["datasource"] {
-                Value::Null => &panel["datasource"],
-                own => own,
-            };
-            if skipped(datasource) {
-                continue;
+            if promql(&place, &target["datasource"], &panel["datasource"]) {
+                let expr = target["expr"].as_str();
+                read(file, &place, expr.unwrap_or_else(|| missing(&place)));
             }
-            let place = format!("panel {}", panel["title"]);
-            let expr = target["expr"].as_str();
-            let expr = expr.unwrap_or_else(|| panic!("{file} ({place}): a target has no expr"));
-            read(file, &place, expr);
         }
     }
-    for variable in dashboard["templating"]["list"].as_array().unwrap() {
-        if skipped(&variable["datasource"]) {
-            continue;
+    let variables = dashboard["templating"]["list"].as_array().unwrap();
+    for variable in variables.iter().filter(|v| v["type"] == "query") {
+        let place = format!("variable {}", variable["name"]);
+        if promql(&place, &variable["datasource"], &Value::Null) {
+            let query = &variable["query"];
+            let query = query["query"].as_str().or(query.as_str());
+            read(file, &place, query.unwrap_or_else(|| missing(&place)));
         }
-        let query = &variable["query"];
-        let query = query["query"].as_str().or(query.as_str()).unwrap_or("");
-        read(file, &format!("variable {}", variable["name"]), query);
     }
     for file in [
         "prometheusrule.yaml",
-        "_helpers.tpl",
+        "keda-scaledobject.yaml",
         "deploy/grafana/grad.json",
     ] {
         let found = refs.values().flatten().any(|place| place.contains(file));
@@ -384,7 +395,9 @@ async fn exercise(url: String) {
             let billing = format!("http://{}", stub.local_addr().unwrap());
             tokio::spawn(async move {
                 loop {
-                    let _ = stub.accept().await;
+                    if stub.accept().await.is_err() {
+                        sleep(Duration::from_millis(10)).await;
+                    }
                 }
             });
             command
