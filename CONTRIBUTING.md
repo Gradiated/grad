@@ -175,7 +175,7 @@ A few other generated files to watch out for:
   - If you renamed or dropped the metric, export it again under its old name, or update the alert or panel in the same PR.
   - If a family can have no samples (like `grad_sources_paused` with no sources), write its `# TYPE` line on every scrape. A histogram counts only by its samples, because Prometheus stores only its `_bucket`, `_sum` and `_count` series: write them at 0, as `grad_job_duration_seconds` does, or exercise the histogram in the test.
   - If the metric isn't exported yet, add each series that's read (such as its `_bucket`) to `NOT_EXPORTED` in the test, with the issue that restores it or the reason it's missing. The test also fails when a listed metric is exported, or when nothing reads it, so take it off the list then.
-  - The check doesn't cover label names.
+  - The check doesn't cover label names, or metric names in alert summaries and descriptions.
 - If you edit anything under `docs/`, run `cargo run --locked -p grad-cli --example bundle-docs` and commit the updated JSON in `cli/docs/`. Maintainers refreshing website articles can pass `-- --website /path/to/gradiated/product/website/dist/docs`.
 
 ## Ground rules
