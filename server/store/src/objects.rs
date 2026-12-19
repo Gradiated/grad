@@ -163,6 +163,8 @@ struct Call {
     failed: Option<bool>,
     /// Whether its requests are each bounded by the store client's timeout.
     bounded: bool,
+    /// Failed on a local file before it reached the store: not observed.
+    local: bool,
 }
 
 impl Call {
@@ -172,6 +174,7 @@ impl Call {
             start: Instant::now(),
             failed: None,
             bounded: true,
+            local: false,
         }
     }
     fn failure(op: &'static str) -> Self {
@@ -190,6 +193,9 @@ fn counts(failed: Option<bool>, bounded: bool, elapsed: std::time::Duration) -> 
 
 impl Drop for Call {
     fn drop(&mut self) {
+        if self.local {
+            return;
+        }
         let elapsed = self.start.elapsed();
         crate::metrics::observe_storage(self.op, elapsed.as_secs_f64());
         if counts(self.failed, self.bounded, elapsed) {
@@ -222,6 +228,7 @@ async fn finish<T>(
     let result = call.await;
     let failed = matches!(&result, Err(Failure::Store(e)) if !matches!(e, StoreError::NotFound));
     timer.failed = Some(failed);
+    timer.local = matches!(result, Err(Failure::Local(_)));
     result.map_err(|(Failure::Store(e) | Failure::Local(e))| e)
 }
 
@@ -685,7 +692,13 @@ impl Objects {
                     .min(5_000);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            let handle = tokio::fs::File::open(file).await.map_err(Failure::local)?;
+            // A retry follows a store failure, which still counts.
+            let handle = tokio::fs::File::open(file)
+                .await
+                .map_err(|e| match attempt {
+                    0 => Failure::local(e),
+                    _ => StoreError::Storage.into(),
+                })?;
             let stream = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
             let mut req = clients
                 .http
@@ -845,7 +858,7 @@ mod tests {
             .is_err());
         assert_eq!(count("test-ok"), (1, 0));
         assert_eq!(count("test-missing"), (1, 0));
-        assert_eq!(count("test-local"), (1, 0));
+        assert_eq!(count("test-local"), (0, 0));
         assert_eq!(count("test-store"), (1, 1));
         assert_eq!(count("test-cancelled"), (1, 0));
         // Dropped unfinished, a call counts only once it has stalled, and an
@@ -859,10 +872,10 @@ mod tests {
         // A source file that is gone is not a storage failure.
         let dir = tempfile::tempdir().unwrap();
         let objects = Objects::local(dir.path().into());
-        let before = count("put").1;
         let missing = dir.path().join("missing");
-        assert!(objects.put_file("ws/a/b", &missing).await.is_err());
-        assert_eq!(count("put").1, before);
+        let path = Objects::path("ws/a/b").unwrap();
+        let upload = objects.put_file_multipart(path, &missing).await;
+        assert!(matches!(upload, Err(Failure::Local(_))));
 
         // Each prefix's listing is its own call, even an empty one.
         let empty = || {
@@ -893,12 +906,12 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let objects = Objects::local(file.path().into());
         assert_eq!(objects.ops().count(), 8);
+        // Other tests call these ops too, so only a rise is certain.
         let errors = |op| crate::metrics::storage_ops().errors.get(op).copied();
         let (list, range) = (errors("listOlder"), errors("getRange"));
         assert!(objects.list(&["ws"]).is_err());
         assert!(objects.check_import_part("ws/a/b", 100, 1).await.is_err());
-        assert_eq!(errors("listOlder"), Some(list.unwrap_or(0) + 1));
-        assert_eq!(errors("getRange"), Some(range.unwrap_or(0) + 1));
+        assert!(errors("listOlder") > list && errors("getRange") > range);
     }
     #[tokio::test]
     async fn presigned_links_use_the_callers_endpoint() {
