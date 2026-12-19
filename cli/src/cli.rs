@@ -1916,9 +1916,12 @@ pub struct EvalPlanArgs {
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
     #[arg(long, value_delimiter = ',', required = true)]
     pub models: Vec<String>,
-    /// Dataset of held-out tasks
-    #[arg(long)]
-    pub dataset: String,
+    /// Editable benchmark directory or benchmark.toml
+    #[arg(long, value_name = "PATH")]
+    pub benchmark: Option<PathBuf>,
+    /// Dataset of held-out tasks (defaults to the benchmark's imported dataset)
+    #[arg(long, required_unless_present = "benchmark")]
+    pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]
     pub dataset_version: Option<i64>,
@@ -1959,7 +1962,9 @@ impl From<EvalPlanArgs> for EvalRunArgs {
         EvalRunArgs {
             name: p.name,
             models: p.models,
-            dataset: Some(p.dataset),
+            dataset: p.dataset,
+            benchmark: p.benchmark,
+            plan: true,
             dataset_version: p.dataset_version,
             rubric: p.rubric,
             baseline: p.baseline,

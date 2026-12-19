@@ -6220,6 +6220,50 @@ fn eval_single_turn_gate_exits_8_on_regression_and_writes_step_summary() {
 }
 
 #[test]
+fn benchmark_plans_pin_the_dataset_without_opening_a_sampler() {
+    let sb = Sandbox::new("benchmark");
+    std::fs::write(
+        sb.path("benchmark.toml"),
+        "dataset='math500'\nsamples=1\ntemperature=0.0\nmax_tokens=1024\nsampler_max_cost_usd=2",
+    )
+    .unwrap();
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("POST", "/v1/evals/plan") => {
+            Reply::json(200, json!({"dataset_version":3,"estimated_tasks":7}))
+        }
+        _ => Reply::problem(404, "not_found", r.path()),
+    });
+    for mut args in [
+        vec!["eval", "--plan"],
+        vec!["eval", "plan"],
+        vec!["evals", "plan"],
+    ] {
+        args.extend([
+            "--models",
+            "a,b",
+            "--benchmark",
+            ".",
+            "--limit",
+            "7",
+            "--max-tokens",
+            "512",
+            "--json",
+        ]);
+        let res = run(sb.grad(Some(&srv.url)), &args);
+        assert_eq!(res.code, 0, "{}", res.stderr);
+        let data = serde_json::from_str::<Value>(&res.stdout).unwrap()["data"].take();
+        assert_eq!(data["dataset_version"], 3);
+        assert_eq!(data["sampler_max_cost_usd"], 2.0);
+        let request = srv.last("POST", "/v1/evals/plan").unwrap().json();
+        assert_eq!(request["dataset"], "math500");
+        assert_eq!(request["max_tokens"], 512);
+        assert_eq!(request["env"]["max_turns"], 1);
+    }
+    assert!(srv.last("POST", "/v1/evals").is_none());
+    assert!(srv.last("POST", "/v1/trainers").is_none());
+}
+
+#[test]
 fn eval_plan_rejects_env_and_baseline_eval_name_paginates() {
     let sb = Sandbox::new("eval-plan-env");
     let base_eval = json!({

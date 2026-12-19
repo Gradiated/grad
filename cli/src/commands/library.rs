@@ -70,6 +70,7 @@ struct Benchmark {
     samples: i64,
     temperature: f64,
     max_tokens: i64,
+    sampler_max_cost_usd: Option<f64>,
 }
 
 fn benchmark(path: &Path) -> CliResult<Benchmark> {
@@ -83,6 +84,13 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
     let b: Benchmark =
         toml::from_str(&raw).map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
     validate_slug(&b.dataset)?;
+    if b.sampler_max_cost_usd
+        .is_some_and(|x| !x.is_finite() || x <= 0.)
+    {
+        return Err(CliError::usage(
+            "sampler_max_cost_usd must be positive and finite",
+        ));
+    }
     if b.samples < 1 || b.max_tokens < 1 || !(0.0..=2.0).contains(&b.temperature) {
         return Err(CliError::usage(format!(
             "{}: expected positive samples and max_tokens, temperature in 0..2",
@@ -92,13 +100,13 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
     Ok(b)
 }
 
-pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult {
+pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Option<f64>> {
     let b = benchmark(path)?;
     a.dataset.get_or_insert(b.dataset);
     a.temperature.get_or_insert(b.temperature);
     a.samples.get_or_insert(b.samples);
     a.max_tokens.get_or_insert(b.max_tokens);
-    Ok(())
+    Ok(b.sampler_max_cost_usd)
 }
 
 fn git(dir: &Path, args: &[&str]) -> CliResult<Vec<u8>> {
@@ -462,6 +470,17 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
 }
 
 async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) -> CliResult {
+    let result = run_python(ctx, script, torch, plan).await?;
+    ctx.out.line(serde_json::to_string_pretty(&result).unwrap());
+    ctx.out.done(&result)
+}
+
+pub(super) async fn run_python(
+    ctx: &Ctx,
+    script: &str,
+    torch: bool,
+    plan: serde_json::Value,
+) -> CliResult<serde_json::Value> {
     let mut cmd = if let Some(py) = std::env::var_os("GRAD_PYTHON") {
         tokio::process::Command::new(py)
     } else {
@@ -481,20 +500,35 @@ async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) 
         if plan["local_teacher"].is_string() {
             c.args(["--with", "torch>=2.2", "--with", "transformers>=5.23,<6"]);
         }
+        if torch {
+            c.args(["--with", "numpy"]);
+        }
+        c.arg("python");
         c
     };
     if let Some(profile) = &ctx.global.profile {
         cmd.env("GRADIATED_PROFILE", profile);
     }
+    if script == "benchmark.py" {
+        // Only run the CLI's bundled evaluator. The benchmark file is data.
+        cmd.args(["-I", "-c", include_str!("benchmark.py")]);
+        if let Some(url) = &ctx.global.base_url {
+            cmd.env("GRADIATED_BASE_URL", url);
+        }
+        if let Some(key) = &ctx.global.api_key {
+            cmd.env("GRADIATED_API_KEY", key);
+        }
+    } else {
+        cmd.arg(script);
+    }
     let mut child = cmd
-        .arg(script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| {
             CliError::usage(format!(
-                "Cannot start paper driver: {e}. Install uv or set GRAD_PYTHON to a Python with grad-sdk."
+                "Cannot start Python driver: {e}. Install uv or set GRAD_PYTHON to a Python with grad-sdk."
             ))
         })?;
     child
@@ -506,22 +540,43 @@ async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) 
     let output = child.wait_with_output().await?;
     if !output.status.success() {
         return Err(CliError::general(
-            "paper_failed",
+            if script == "benchmark.py" {
+                "benchmark_failed"
+            } else {
+                "paper_failed"
+            },
             format!("{script} exited with {}", output.status),
         ));
     }
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| {
-        CliError::usage("Expected a JSON result from the paper driver. Log progress to stderr.")
+        CliError::usage("Expected a JSON result from the Python driver. Log progress to stderr.")
     })?;
-    ctx.out.line(serde_json::to_string_pretty(&result).unwrap());
-    ctx.out.done(&result)
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn benchmark_is_a_preset_not_a_second_eval_engine() {
+    fn sampler_budget_is_explicit_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("benchmark.toml");
+        let base = "dataset='math500'\nsamples=1\ntemperature=0.0\nmax_tokens=1024";
+        for value in ["-1", "0", "nan", "inf"] {
+            fs::write(&path, format!("{base}\nsampler_max_cost_usd={value}")).unwrap();
+            assert!(benchmark(&path).is_err());
+        }
+        fs::write(&path, format!("{base}\nsampler_max_cost_usd=1.5")).unwrap();
+        let mut args = EvalRunArgs {
+            dataset: Some("custom".into()),
+            ..Default::default()
+        };
+        assert_eq!(apply_benchmark(&path, &mut args).unwrap(), Some(1.5));
+        assert_eq!(args.dataset.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn benchmark_defaults_yield_to_explicit_options() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("benchmark.toml");
         fs::write(

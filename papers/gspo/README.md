@@ -37,7 +37,7 @@ Read [train.py](train.py) and [paper.toml](paper.toml), then run `grad papers ch
 
 ## Benchmarks
 
-Import [MATH500](../../benchmarks/math500/) once in the same workspace. For local evaluation, set `GRADIATED_PROFILE=local` and configure the server’s `GRAD_INFERENCE_BASE_URL` to serve the selected models. Set MODEL to an exported artifact reference, or two comma-separated references.
+Import [MATH500](../../benchmarks/math500/) once in the same workspace. For local evaluation, set `GRADIATED_PROFILE=local`. The benchmark opens a Grad sampler and records an eval in your workspace. Keep this terminal open. Set MODEL to an exported artifact reference, or two comma-separated references.
 
 ```sh
 grad datasets import benchmark math500
@@ -45,7 +45,7 @@ grad eval --benchmark benchmarks/math500 --models "$MODEL" --plan
 grad eval --benchmark benchmarks/math500 --models "$MODEL" --wait
 ```
 
-Try [GSM8K](../../benchmarks/gsm8k/) with the same checkpoints. Keep the data version fixed across comparisons. Evaluation is separate from the training budget.
+Add `--limit 8` to both eval commands for a quick check. Try [GSM8K](../../benchmarks/gsm8k/) with the same checkpoints. Keep the data version fixed across comparisons. Evaluation is separate from the training budget.
 
 ## Models and datasets
 

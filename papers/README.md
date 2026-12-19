@@ -29,6 +29,8 @@ Git fetches the latest Grad tree. Planning reads local files without signing in 
 
 ## Train and compare
 
+The short examples disable extended thinking so the student can finish an answer within 256 tokens. An RL batch can be skipped if all answers in each group receive the same reward. Watch the terminal for truncation counts. Raise `max_tokens` or change the task difficulty if needed. A training step budget is an upper bound on updates.
+
 - **Grad Cloud** requires an SDK API key in `GRADIATED_API_KEY` or an API-key profile. Run `grad train` after reviewing the total trainer cap. Keep the driver running in your terminal.
 - **Your machine** uses `grad local up -d`, `grad train --local --plan` and `grad train --local`. GKD and MiniLLM load a teacher on CPU. Allow enough RAM for the teacher's weights.
 - **Share your work** by committing the folder to Git after checking it for private data. Keep `grad.lock` with the original Git revision and file hashes. Each run writes its input hashes, settings and exported artifact references under `.grad/runs/`. Share the exact references and dataset version with collaborators who have workspace access.
@@ -50,4 +52,4 @@ grad datasets import benchmark math500
 grad eval --benchmark math500 --models "$MODEL" --plan
 ```
 
-Set `MODEL` to a model ID or comma-separated artifact references. Replace `--plan` with `--wait` to run the eval. Evaluation costs are separate. A local eval requires a configured inference endpoint that serves the selected models.
+Set `MODEL` to a model ID or comma-separated artifact references. Replace `--plan` with `--wait` to run the eval. Evaluation costs are separate. These benchmarks use Grad samplers, sharing one per base model. Keep the terminal open. Set `GRADIATED_PROFILE=local` to evaluate artifacts in your local workspace. Use `--limit 8` for a quick check.

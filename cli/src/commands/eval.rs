@@ -552,10 +552,88 @@ fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
     }
 }
 
-async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
-    if let Some(path) = a.benchmark.take() {
-        super::library::apply_benchmark(&path, &mut a)?;
+/// Imported protocols can request a bounded sampler instead of a separately
+/// deployed inference endpoint. Both paths persist an ordinary Grad eval.
+async fn sampler_eval(
+    ctx: &Ctx,
+    c: &grad_sdk::Client,
+    a: &EvalRunArgs,
+    req: PlanEvalRequest,
+    budget: f64,
+) -> CliResult {
+    let out = &ctx.out;
+    if req.rubric.is_some()
+        || req.gate.is_some()
+        || req.baseline_eval.is_some()
+        || req.pass_threshold.is_some()
+    {
+        return Err(CliError::usage("Sampler benchmarks use the imported answer check. Use --dataset for custom rubric, threshold or gate options."));
     }
+    let mut preview = req.clone();
+    preview.env = Some(grad_sdk::generated::EvalEnvConfig {
+        name: "Environment".into(),
+        max_turns: 1,
+        ..Default::default()
+    });
+    let plan = c.evals().plan(&preview).await?;
+    if a.plan {
+        out.line(format!(
+            "{} tasks · {} models · dataset version {}",
+            plan.estimated_tasks,
+            req.models.len(),
+            plan.dataset_version
+        ));
+        out.line(format!(
+            "Sampler budget: ${budget:.2} total. Run with --wait and keep this terminal open."
+        ));
+        return out.done(&json!({
+            "request": req,
+            "dataset_version": plan.dataset_version,
+            "tasks": plan.estimated_tasks,
+            "sampler_max_cost_usd": budget,
+        }));
+    }
+    if !a.wait {
+        return Err(CliError::usage(
+            "Sampler benchmarks run in this terminal. Add --wait, or --plan to preview.",
+        ));
+    }
+    let mut input = serde_json::to_value(req).unwrap();
+    input["dataset_version"] = json!(plan.dataset_version);
+    if let Some(key) = &a.idempotency_key {
+        input["idempotency_key"] = json!(key);
+    }
+    let result = super::library::run_python(
+        ctx,
+        "benchmark.py",
+        false,
+        json!({"request":input,"budget":budget,"timeout":a.timeout}),
+    )
+    .await?;
+    let id = result["id"]
+        .as_str()
+        .ok_or_else(|| CliError::usage("Missing benchmark evaluation id"))?;
+    let ev = c.evals().get(id).await?;
+    print_summary(out, &ev);
+    out.line(format!(
+        "Sampler cost: {}",
+        usd(result["cost_usd"].as_f64().unwrap_or_default())
+    ));
+    if ev.summary.iter().any(|m| m.errors > 0) {
+        return Err(CliError::general(
+            "benchmark_failed",
+            format!("Some answers failed. See grad evals get {id}"),
+        ));
+    }
+    out.done(&json!({"eval":ev,"sampler_cost_usd":result["cost_usd"]}))
+}
+
+async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
+    let sampler_budget = if let Some(path) = a.benchmark.take() {
+        super::library::apply_benchmark(&path, &mut a)?
+    } else {
+        None
+    };
     if a.env.is_some() {
         return env_eval(ctx, &a);
     }
@@ -566,6 +644,9 @@ async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
         None => None,
     };
     let req = build_request(&a, baseline_eval)?;
+    if let Some(budget) = sampler_budget {
+        return sampler_eval(ctx, &c, &a, req, budget).await;
+    }
     if a.plan {
         let plan = c.evals().plan(&req).await?;
         print_plan(out, &plan);
@@ -792,17 +873,7 @@ pub async fn evals(ctx: &Ctx, cmd: EvalsCmd) -> CliResult {
     let out = &ctx.out;
     match cmd {
         EvalsCmd::Create(a) => create_eval(ctx, *a).await,
-        EvalsCmd::Plan(a) => {
-            let c = ctx.client().await?;
-            let a = EvalRunArgs::from(*a);
-            let baseline_eval = match &a.baseline_eval {
-                Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
-                None => None,
-            };
-            let plan = c.evals().plan(&build_request(&a, baseline_eval)?).await?;
-            print_plan(out, &plan);
-            out.done(&plan)
-        }
+        EvalsCmd::Plan(a) => create_eval(ctx, (*a).into()).await,
         EvalsCmd::View { id, open } => {
             let c = ctx.client().await?;
             crate::commands::ui::view_eval(ctx, &c, &id, &open).await

@@ -40,8 +40,18 @@ def normalized_ppo(batch, *, budget=None):
 
 def log(trainer, step, metrics):
     trainer.log_metrics(metrics, step=step)
+    display = (
+        "reward",
+        "loss",
+        "correct_tokens",
+        "incorrect_tokens",
+        "distill_tokens",
+        "truncation_rate",
+        "error_rate",
+    )
     print(
-        f"step {step}  " + "  ".join(f"{k}={v:.4g}" for k, v in metrics.items()),
+        f"step {step}  "
+        + "  ".join(f"{k}={metrics[k]:.4g}" for k in display if k in metrics),
         file=sys.stderr,
     )
 
@@ -206,7 +216,11 @@ def run(train, variants):
                 print("Trainer ready. Sampling answers…", file=sys.stderr)
                 train(trainer, env, tasks, config, variant, teacher)
                 artifact = trainer.export(name=name).result().ref
-                outputs[variant] = {"trainer": trainer.id, "artifact": artifact}
+                outputs[variant] = {
+                    "trainer": trainer.id,
+                    "artifact": artifact,
+                    "console_url": trainer.console_url,
+                }
                 (folder / "results.json").write_text(json.dumps(outputs, indent=2))
                 print(f"Exported {artifact}", file=sys.stderr)
     result = {"runs": outputs, "path": str(folder)}
@@ -214,6 +228,10 @@ def run(train, variants):
         benchmark = config["benchmarks"][0]
         models = ",".join(output["artifact"] for output in outputs.values())
         profile = ["--profile", "local"] if local else []
+        dataset = plan["protocols"][0]["dataset"]
+        result["import_once"] = shlex.join(
+            ["grad", *profile, "datasets", "import", "benchmark", dataset]
+        )
         result["eval_plan"] = shlex.join(
             [
                 "grad",
@@ -223,6 +241,8 @@ def run(train, variants):
                 f"benchmarks/{benchmark}",
                 "--models",
                 models,
+                "--limit",
+                "8",
                 "--plan",
             ]
         )
