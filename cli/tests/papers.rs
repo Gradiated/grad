@@ -204,7 +204,13 @@ fn benchmark_resolves_artifacts_before_opening_samplers() {
 import runpy, sys
 from types import SimpleNamespace
 sys.modules["grad"] = SimpleNamespace(validators=None)
-resolve = runpy.run_path(sys.argv[1])["resolve_model"]
+benchmark = runpy.run_path(sys.argv[1])
+resolve = benchmark["resolve_model"]
+choice = benchmark["choice"]
+for text in ("Answer: B", "(b)", "B", "B. yes", "The answer is (B)"):
+    assert choice(SimpleNamespace(text=text, expected_output="B")), text
+for text in ("I think B", "B or A", "Answer: A", ""):
+    assert not choice(SimpleNamespace(text=text, expected_output="B")), text
 artifact = SimpleNamespace(base_model="org/model")
 client = SimpleNamespace(artifacts=SimpleNamespace(get=lambda ref: artifact))
 assert resolve(client, "org/model") == "org/model"

@@ -107,6 +107,20 @@ def rl(
         if not groups:
             print(f"Batch {step + 1}: no varied groups", file=sys.stderr)
             continue
+        # Score lengths before objectives can shape the binary reward or reweight tokens.
+        length_metrics = {}
+        for correct, label in [
+            (True, "correct_tokens"),
+            (False, "incorrect_tokens"),
+        ]:
+            lengths = [
+                sum(sum(s.weights) for s in t.segments)
+                for g in groups
+                for t in g
+                if not t.failed and (t.reward == 1) == correct
+            ]
+            if lengths:
+                length_metrics[label] = sum(lengths) / len(lengths)
         batch, loss = objective(groups)
         if not batch:
             capped = sum(t.finish_reason == "length" for group in groups for t in group)
@@ -120,18 +134,7 @@ def rl(
             result = trainer.optim_step(optim.AdamW(lr="auto", objective="rl")).result()
             updates += 1
             metrics = {"reward": grad.mean_reward(groups), "loss": fb.loss}
-            for correct, label in [
-                (True, "correct_tokens"),
-                (False, "incorrect_tokens"),
-            ]:
-                lengths = [
-                    sum(sum(s.weights) for s in t.segments)
-                    for g in groups
-                    for t in g
-                    if not t.failed and (t.reward == 1) == correct
-                ]
-                if lengths:
-                    metrics[label] = sum(lengths) / len(lengths)
+            metrics.update(length_metrics)
             log(trainer, result.step, metrics)
     if not updates:
         raise ValueError(
@@ -302,7 +305,7 @@ def run(train, variants):
                 *profile,
                 "eval",
                 "--latest",
-                *(["--experiment", experiment] if experiment != "default" else []),
+                *(["--experiment", experiment] if config.get("experiments") else []),
                 "--limit",
                 "8",
                 "--plan",

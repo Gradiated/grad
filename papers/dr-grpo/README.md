@@ -36,10 +36,10 @@ The default comparison trains two models from the same starting weights. The fou
 
 | Run | Divide by reward spread | Divide by answer length |
 | --- | --- | --- |
-| GRPO | Yes | Yes |
-| Fixed length | Yes | No |
-| Center only | No | Yes |
-| Dr. GRPO | No | No |
+| `grpo` | Yes | Yes |
+| `fixed-length` | Yes | No |
+| `center-only` | No | Yes |
+| `dr-grpo` | No | No |
 
 Inside the fork, run `grad train --experiment ablation --plan` to preview all four. Remove `--plan` to train. Later, `grad eval --latest --experiment ablation --limit 8 --plan` selects those exports even if you have run another experiment since.
 
@@ -81,14 +81,3 @@ This small-model example uses Qwen3.5-2B and synthetic math tasks. It demonstrat
 ## When to use it
 
 Try Dr. GRPO when your model spends more tokens on problems it still gets wrong. Compare lengths on the problems both models missed and count answers that hit the token limit.
-
-## Which change matters?
-
-Set `variants` in [paper.toml](paper.toml) to choose rows. Compare the first two to isolate length, then repeat with the last two to see whether the effect holds without reward scaling.
-
-| Variant | Divide by | Scale by group standard deviation |
-| --- | --- | --- |
-| `grpo` | Response length | Yes |
-| `fixed-length` | Token budget | Yes |
-| `center-only` | Response length | No |
-| `dr-grpo` | Token budget | No |

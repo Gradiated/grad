@@ -262,19 +262,27 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         "revision":revision, "input_sha256":inputs, "changed_files":changed,
     });
     if a.plan {
+        let local_flag = if a.direct { " --local" } else { "" };
+        let experiment_flag = a
+            .experiment
+            .as_ref()
+            .map(|name| format!(" --experiment {name}"))
+            .unwrap_or_default();
         if !p.experiments.is_empty() {
+            let unit = if p.variants.len() == 1 { "run" } else { "runs" };
             ctx.out.line(format!(
-                "Experiment: {experiment} · {} runs",
+                "Experiment: {experiment} · {} {unit}",
                 p.variants.len()
             ));
             for (name, e) in &p.experiments {
-                ctx.out.line(format!(
-                    "  grad train --experiment {name} --plan   ({})",
-                    e.variants.join(" / ")
-                ));
+                if name != experiment {
+                    ctx.out.line(format!(
+                        "  grad train{local_flag} --experiment {name} --plan   ({})",
+                        e.variants.join(" / ")
+                    ));
+                }
             }
         }
-        let local_flag = if a.direct { " --local" } else { "" };
         ctx.out.line(format!("{} · {} · {target}", p.name, p.model));
         ctx.out.line(format!(
             "{} · up to {} {} per run · {} tokens",
@@ -295,14 +303,16 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             "Environment: {} · group size {} · seed {}",
             p.environment, p.group_size, p.seed
         ));
-        ctx.out
-            .line(format!("Benchmarks: {}", p.benchmarks.join(", ")));
+        if !p.benchmarks.is_empty() {
+            ctx.out
+                .line(format!("Benchmarks: {}", p.benchmarks.join(", ")));
+        }
         ctx.out.line(format!(
             "Total trainer budget: ${:.2} (cap, not an estimate)",
             p.max_cost_usd
         ));
         ctx.out.line(format!(
-            "Review train.py before running: grad train{local_flag}"
+            "Review train.py before running: grad train{local_flag}{experiment_flag}"
         ));
         if let Some(path) = local_teacher {
             ctx.out.line(format!(
