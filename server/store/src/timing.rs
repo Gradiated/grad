@@ -83,16 +83,72 @@ pub(crate) async fn enter(
     step: i32,
     payload: &Value,
 ) -> Result<Timed, StoreError> {
+    Ok(write(tx, id, attempt, key, step, payload)
+        .await?
+        .unwrap_or_default())
+}
+
+/// A worker's phase report. A worker can return to a phase at the same step
+/// (training, a checkpoint, training again), whose key is already stored:
+/// the return is keyed by the event it follows. A retried report finds the
+/// run still in its phase and stores nothing.
+pub(crate) async fn report(
+    tx: &Transaction<'_>,
+    id: &str,
+    attempt: i32,
+    key: &str,
+    step: i32,
+    payload: &Value,
+) -> Result<Timed, StoreError> {
+    if let Some(timed) = write(tx, id, attempt, key, step, payload).await? {
+        return Ok(timed);
+    }
+    match latest(tx, id).await? {
+        Some((seq, phase)) if payload["phase"].as_str() != Some(phase.as_str()) => {
+            let key = format!("{key}#{seq}");
+            Ok(write(tx, id, attempt, &key, step, payload)
+                .await?
+                .unwrap_or_default())
+        }
+        _ => Ok(Timed::default()),
+    }
+}
+
+/// The run's latest phase event: its sequence number and phase.
+pub(crate) async fn latest(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<Option<(i64, String)>, StoreError> {
+    let row = tx
+        .query_opt(
+            "SELECT seq,coalesce(payload->>'phase','') FROM grad_job_events
+             WHERE job_id=$1 AND type='phase' ORDER BY seq DESC LIMIT 1",
+            &[&id],
+        )
+        .await?;
+    row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .transpose()
+}
+
+/// The phase event, if it was written, and the phase it ends.
+async fn write(
+    tx: &Transaction<'_>,
+    id: &str,
+    attempt: i32,
+    key: &str,
+    step: i32,
+    payload: &Value,
+) -> Result<Option<Timed>, StoreError> {
     let Some(seq) = event(tx, id, attempt, "phase", key, step, payload).await? else {
-        return Ok(Timed::default());
+        return Ok(None);
     };
     let left = current(tx, id, attempt, seq)
         .await?
         .filter(|(phase, _)| payload["phase"].as_str() != Some(phase));
-    Ok(Timed {
+    Ok(Some(Timed {
         claims: Vec::new(),
         phases: left.into_iter().collect(),
-    })
+    }))
 }
 
 /// Time the phase a run's `attempt` ends in.

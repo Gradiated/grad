@@ -160,6 +160,7 @@ impl Store {
                     )
                     .await?;
                 done.add(Finished::read(&failed, Failure::JobError)?);
+                timed.add(timing::end(&tx, &id, integer(&job, "attempt")?).await?);
                 outcomes::commit(tx, done).await?;
                 timed.record();
                 return Ok(None);
@@ -341,7 +342,7 @@ impl Store {
         };
         let attempt = integer(req, "attempt")?;
         let timed = if kind == "phase" {
-            timing::enter(&tx, id, attempt, &key, step, &payload).await?
+            timing::report(&tx, id, attempt, &key, step, &payload).await?
         } else {
             event(&tx, id, attempt, kind, &key, step, &payload).await?;
             Timed::default()

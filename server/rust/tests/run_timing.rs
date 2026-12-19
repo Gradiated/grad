@@ -2,7 +2,7 @@
 //! counted per process, so the counts below are exact.
 use grad_server::{migrate, serve_on, Config};
 use grad_store::{JobPolicy, Store, WorkerCapabilities, WorkerClaim};
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -72,7 +72,25 @@ async fn scrape(url: &str, storage: &std::path::Path) -> String {
     text
 }
 
-fn worker<'a>(name: &'a str, gpu: &'a serde_json::Value, interactive: bool) -> WorkerClaim<'a> {
+/// A queued run, created and queued an hour ago.
+async fn queued_run(
+    store: &Store,
+    pg: &tokio_postgres::Client,
+    ds: &grad_store::DatasetRecords,
+    plan: &Value,
+) -> String {
+    let run = store.create_run("a", ds, plan, None, None).await.unwrap();
+    let id = run["id"].as_str().unwrap();
+    pg.batch_execute(&format!(
+        "UPDATE grad_jobs SET created_at=now()-interval '1 hour' WHERE id='{id}';
+         UPDATE grad_job_events SET created_at=now()-interval '1 hour' WHERE job_id='{id}'"
+    ))
+    .await
+    .unwrap();
+    id.to_owned()
+}
+
+fn worker<'a>(name: &'a str, gpu: &'a Value, interactive: bool) -> WorkerClaim<'a> {
     WorkerClaim {
         gpu_grant: None,
         worker: name,
@@ -209,35 +227,49 @@ async fn exercise(url: String) {
             .unwrap();
         }
     };
-    let lease = json!({"worker_id":"remote","worker_key":"remote","attempt":1});
-    let report = |phase: &str| {
+    let report = |lease: &Value, phase: &str| {
         let mut report = lease.clone();
         report["type"] = json!("phase");
         report["phase"] = json!(phase);
         report["step"] = json!(0);
         report
     };
+    let lease = json!({"worker_id":"remote","worker_key":"remote","attempt":1});
     store
-        .training_event(remote, &report("loading_model"))
+        .training_event(remote, &report(&lease, "loading_model"))
         .await
         .unwrap();
     // A retried report is stored once and times nothing.
     store
-        .training_event(remote, &report("loading_model"))
+        .training_event(remote, &report(&lease, "loading_model"))
         .await
         .unwrap();
     backdate(remote, "loading_model", 3).await;
     store
-        .training_event(remote, &report("training"))
+        .training_event(remote, &report(&lease, "training"))
         .await
         .unwrap();
-    // The first step repeats the phase: training is timed from the report.
     backdate(remote, "training", 10).await;
     let claim = store.training_lease(remote, &lease).await.unwrap();
     store
         .metric(&claim, &json!({"step":1,"tokens":10}))
         .await
         .unwrap();
+    // Training, a checkpoint and training again at the same step: the return
+    // is stored and ends the checkpoint. Its retry stores nothing.
+    store
+        .training_event(remote, &report(&lease, "checkpointing"))
+        .await
+        .unwrap();
+    backdate(remote, "checkpointing", 3).await;
+    for _ in 0..2 {
+        store
+            .training_event(remote, &report(&lease, "training"))
+            .await
+            .unwrap();
+    }
+    let run = store.run("a", remote).await.unwrap().unwrap();
+    assert_eq!(run["phase"], "training");
     // The attempt ending closes its last phase, and so does a cancel.
     store
         .complete(&claim, Err("Training failed"))
@@ -248,16 +280,9 @@ async fn exercise(url: String) {
 
     // A requeued attempt's wait is timed when the next attempt claims it. As
     // in the TypeScript server, the phase it was interrupted in is not.
-    let run = store.create_run("a", &ds, &plan, None, None).await.unwrap();
-    let run = run["id"].as_str().unwrap();
-    pg.execute(
-        "UPDATE grad_jobs SET created_at=now()-interval '1 hour' WHERE id=$1",
-        &[&run],
-    )
-    .await
-    .unwrap();
+    let run = queued_run(&store, &pg, &ds, &plan).await;
     for attempt in [1, 2] {
-        backdate(run, "queued", 3600).await;
+        backdate(&run, "queued", 3600).await;
         let job = store
             .claim_training(&worker("retry", &gpu, false))
             .await
@@ -265,47 +290,33 @@ async fn exercise(url: String) {
             .unwrap();
         assert_eq!(
             (job["id"].as_str(), job["attempt"].as_i64()),
-            (Some(run), Some(attempt))
+            (Some(run.as_str()), Some(attempt))
         );
         if attempt == 1 {
             let lease = json!({"worker_id":"retry","worker_key":"retry","attempt":1,
                 "reason":"compute_reclaimed"});
-            store.interrupt_training(run, &lease).await.unwrap();
+            store.interrupt_training(&run, &lease).await.unwrap();
         }
     }
     // A worker that cancels its attempt ends the phase it was in.
     let cancel = json!({"worker_id":"retry","worker_key":"retry","attempt":2,"status":"cancelled"});
-    store.interrupt_training(run, &cancel).await.unwrap();
+    store.interrupt_training(&run, &cancel).await.unwrap();
 
     // A run cancelled while queued and resumed later waits from the resume.
-    let run = store.create_run("a", &ds, &plan, None, None).await.unwrap();
-    let run = run["id"].as_str().unwrap();
-    pg.execute(
-        "UPDATE grad_jobs SET created_at=now()-interval '1 hour' WHERE id=$1",
-        &[&run],
-    )
-    .await
-    .unwrap();
-    backdate(run, "queued", 86400).await;
-    store.cancel_run("a", run).await.unwrap();
-    store.resume_training("a", run, None).await.unwrap();
+    let run = queued_run(&store, &pg, &ds, &plan).await;
+    backdate(&run, "queued", 86400).await;
+    store.cancel_run("a", &run).await.unwrap();
+    store.resume_training("a", &run, None).await.unwrap();
     let job = store
         .claim_training(&worker("resumed", &gpu, false))
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(job["id"].as_str(), Some(run));
+    assert_eq!(job["id"].as_str(), Some(run.as_str()));
 
     // Event retention keeps a waiting run's phases: its wait is still timed.
-    let run = store.create_run("a", &ds, &plan, None, None).await.unwrap();
-    let run = run["id"].as_str().unwrap();
-    pg.execute(
-        "UPDATE grad_jobs SET created_at=now()-interval '1 hour' WHERE id=$1",
-        &[&run],
-    )
-    .await
-    .unwrap();
-    backdate(run, "queued", 2 * 86400).await;
+    let run = queued_run(&store, &pg, &ds, &plan).await;
+    backdate(&run, "queued", 2 * 86400).await;
     store
         .clone()
         .with_job_policy(JobPolicy {
@@ -320,11 +331,61 @@ async fn exercise(url: String) {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(job["id"].as_str(), Some(run));
+    assert_eq!(job["id"].as_str(), Some(run.as_str()));
+    // A step during an evaluation doesn't end it: the worker's reports do.
+    let lease = json!({"worker_id":"pruned","worker_key":"pruned","attempt":1});
+    store
+        .training_event(&run, &report(&lease, "evaluating"))
+        .await
+        .unwrap();
+    let claim = store.training_lease(&run, &lease).await.unwrap();
+    store
+        .metric(&claim, &json!({"step":0,"tokens":10}))
+        .await
+        .unwrap();
+    backdate(&run, "evaluating", 3).await;
+    store
+        .training_event(&run, &report(&lease, "training"))
+        .await
+        .unwrap();
+
+    // A cancel after the worker's lease ran out doesn't time its last phase.
+    let run = queued_run(&store, &pg, &ds, &plan).await;
+    let claim = store.claim_run("expired").await.unwrap().unwrap();
+    assert_eq!(claim.id, run);
+    store
+        .metric(&claim, &json!({"step":1,"tokens":10}))
+        .await
+        .unwrap();
+    pg.execute(
+        "UPDATE grad_jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1",
+        &[&run],
+    )
+    .await
+    .unwrap();
+    store.cancel_run("a", &run).await.unwrap();
+
+    // A claim that fails the run's base artifact still ended its wait.
+    let run = queued_run(&store, &pg, &ds, &plan).await;
+    pg.execute(
+        &format!(
+            r#"UPDATE grad_runs SET resolved_config=resolved_config||'{{"base_artifact":
+               {{"id":"missing","sha256":"{}"}}}}' WHERE id=$1"#,
+            "0".repeat(64)
+        ),
+        &[&run],
+    )
+    .await
+    .unwrap();
+    assert!(store
+        .claim_training(&worker("base", &gpu, false))
+        .await
+        .unwrap()
+        .is_none());
 
     let text = scrape(&url, tmp.path()).await;
     for (kind, attempts, claims) in [
-        ("train", 6, 5),
+        ("train", 8, 7),
         ("trainer", 1, 1),
         ("import", 1, 1),
         ("sync", 1, 1),
@@ -351,13 +412,15 @@ async fn exercise(url: String) {
     }
     // Each phase's count, and cumulative buckets around its durations. The
     // resumed run's wait is the one queued sample under an hour, and the
-    // retained one the one over the last bound.
+    // retained one the one over the last bound. Training after the checkpoint
+    // is the one training sample under 10 s.
     for (phase, count, buckets) in [
-        ("queued", 6, &[("3600", 1), ("14400", 5), ("+Inf", 6)][..]),
-        ("starting", 3, &[]),
+        ("queued", 8, &[("3600", 1), ("14400", 7), ("+Inf", 8)][..]),
+        ("starting", 5, &[]),
         ("loading_model", 1, &[("2.5", 0), ("5", 1)]),
-        ("training", 2, &[("10", 0), ("20", 2)]),
-        ("evaluating", 0, &[]),
+        ("training", 3, &[("10", 1), ("20", 3)]),
+        ("checkpointing", 1, &[("2.5", 0), ("5", 1)]),
+        ("evaluating", 1, &[("2.5", 0), ("5", 1)]),
     ] {
         let tags = format!(r#"phase="{phase}""#);
         line(
