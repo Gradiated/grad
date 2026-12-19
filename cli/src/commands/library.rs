@@ -302,19 +302,24 @@ fn environment_inputs(root: &Path) -> CliResult<(&'static str, Vec<PathBuf>)> {
                 }
             }
         }
-        files.push(task.path.join("task.toml"));
-        files.push(task.path.join("instruction.md"));
-        collect_uploads(&task, &mut files)?;
+        collect_task_inputs(&task, &mut files)?;
     }
     Ok((runtime, files))
 }
 
-// The SDK resolves each upload root, then packs its contents without following
-// directory links. Traverse each upload separately, even in a multi-task suite.
-fn collect_uploads(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskInput {
+    Archive,
+    ComposeProject,
+}
+
+fn collect_task_inputs(
     task: &super::envs_verify::ParsedTask,
     files: &mut Vec<PathBuf>,
-) -> CliResult<BTreeSet<PathBuf>> {
+) -> CliResult<()> {
+    // The Harbor loader reads these directly, including shared metadata links.
+    files.push(task.path.join("task.toml"));
+    files.push(task.path.join("instruction.md"));
     let environment = task.path.join("environment");
     if let Some(build) = task.dockerfile.as_ref().or(task.compose_file.as_ref()) {
         // resolve_dockerfile_context uses the resolved file's parent for COPY.
@@ -327,74 +332,75 @@ fn collect_uploads(
             )));
         }
     }
-    let mut roots = BTreeSet::new();
-    for path in [
-        environment,
-        task.tests_dir.clone(),
-        task.solution_dir.clone(),
-    ] {
-        if path.try_exists()? || path.is_symlink() {
-            if !path.is_dir() {
-                return Err(CliError::usage(format!(
-                    "Expected a directory at {}",
-                    path.display()
-                )));
-            }
-            collect_files(&path, files, &BTreeSet::new())?;
-            roots.insert(path);
-        }
-    }
-    Ok(roots)
+    let mode = if task.compose_file.is_some() {
+        TaskInput::ComposeProject
+    } else {
+        TaskInput::Archive
+    };
+    collect_files(&environment, mode, files)?;
+    collect_files(&task.tests_dir, TaskInput::Archive, files)?;
+    collect_files(&task.solution_dir, TaskInput::Archive, files)
 }
 
-fn collect_files(
-    path: &Path,
-    files: &mut Vec<PathBuf>,
-    exclude: &BTreeSet<PathBuf>,
-) -> CliResult<()> {
-    // Defer link resolution until after filtering. An ignored cache or virtual
-    // environment may be a dangling symlink on another developer's machine.
+fn ignored_archive_directory(entry: &walkdir::DirEntry) -> bool {
+    // Match os.walk in grad.sandboxes.base. A dangling symlink is a file,
+    // even if its name would be ignored for a directory.
+    matches!(
+        entry.file_name().to_str(),
+        Some(
+            ".git"
+                | "__pycache__"
+                | ".venv"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".aws"
+                | ".ssh"
+                | "node_modules"
+        )
+    ) && entry.path().is_dir()
+}
+
+fn collect_files(path: &Path, mode: TaskInput, files: &mut Vec<PathBuf>) -> CliResult<()> {
+    if !path.try_exists()? && !path.is_symlink() {
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Err(CliError::usage(format!(
+            "Expected a directory at {}",
+            path.display()
+        )));
+    }
+    let root = path.canonicalize()?;
+    // Local Compose mounts project paths directly. Even node_modules can be
+    // an input. An archive instead resolves its root and skips directory links.
+    let compose = mode == TaskInput::ComposeProject;
     let entries = walkdir::WalkDir::new(path)
         .min_depth(1)
+        .follow_links(compose)
         .into_iter()
-        .filter_entry(|e| {
-            !exclude.contains(e.path())
-                && !matches!(
-                    e.file_name().to_str(),
-                    Some(
-                        ".git"
-                            | "__pycache__"
-                            | ".venv"
-                            | ".pytest_cache"
-                            | ".mypy_cache"
-                            | ".aws"
-                            | ".ssh"
-                            | "node_modules"
-                    )
-                )
-        });
+        .filter_entry(|e| compose || !ignored_archive_directory(e));
     for entry in entries {
         let entry = entry.map_err(|e| CliError::usage(format!("Cannot read task bundle: {e}")))?;
-        if entry.file_type().is_dir() {
-            continue;
-        }
         let file = entry.path();
-        if entry.file_type().is_symlink() {
+        if entry.path_is_symlink() {
             let target = file
                 .canonicalize()
                 .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", file.display())))?;
-            if target.is_dir() {
-                return Err(CliError::usage(format!(
-                    "Directory symlink {} cannot be included in the sandbox upload. Copy the directory into the task or link the whole upload root.",
-                    file.display()
-                )));
-            }
-            if !target.starts_with(path.canonicalize()?) {
+            if !target.starts_with(&root) {
                 return Err(CliError::usage(format!(
                     "{} links outside {}. Copy the file into the bundle or link the whole directory.",
                     file.display(), path.display()
                 )));
             }
+            if !compose && target.is_dir() {
+                return Err(CliError::usage(format!(
+                    "Directory symlink {} cannot be included in the sandbox upload. Copy the directory into the task or link the whole upload root.",
+                    file.display()
+                )));
+            }
+        }
+        if entry.file_type().is_dir() {
+            continue;
         }
         if !file.is_file() {
             return Err(CliError::usage(format!(
@@ -413,14 +419,8 @@ pub(super) fn task_digest(
     tasks: &[super::envs_verify::ParsedTask],
 ) -> CliResult<String> {
     let mut files = Vec::new();
-    let mut task_roots = BTreeSet::new();
     for task in tasks {
-        let uploads = collect_uploads(task, &mut files)?;
-        collect_files(&task.path, &mut files, &uploads)?;
-        task_roots.insert(task.path.clone());
-    }
-    if !task_roots.contains(root) {
-        collect_files(root, &mut files, &task_roots)?;
+        collect_task_inputs(task, &mut files)?;
     }
     files.sort();
     let mut hash = Sha256::new();

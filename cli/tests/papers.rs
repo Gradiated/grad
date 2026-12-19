@@ -276,7 +276,11 @@ fn harbor_plan_tracks_verifier_and_switches_to_native_sandbox() {
             assert_error(&root, &args, "tests/fixtures");
         }
         fs::remove_file(fixtures).unwrap();
-        symlink("missing", env.join("tests/.venv")).unwrap();
+        let venv = env.join("tests/.venv");
+        symlink("../../../missing", &venv).unwrap();
+        assert_error(&root, &["train", "--plan"], "tests/.venv");
+        fs::remove_file(&venv).unwrap();
+        symlink("data", &venv).unwrap();
         let shared = root.join("shared");
         fs::rename(env.join("environment"), &shared).unwrap();
         std::os::unix::fs::symlink("../../shared", env.join("environment")).unwrap();
@@ -659,10 +663,7 @@ provider.close.assert_called_once_with()
     );
 }
 
-#[test]
-fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
+fn harbor_suite(path: &Path) {
     fs::write(path.join("benchmark.toml"),
         "dataset='repairs'\nsamples=1\ntemperature=0.0\nmax_tokens=512\nharbor_max_turns=8\nsampler_max_cost_usd=1.5").unwrap();
     for task in ["one", "two"] {
@@ -674,6 +675,75 @@ fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
         fs::write(root.join("environment/Dockerfile"), "FROM scratch").unwrap();
         fs::write(root.join("tests/test.sh"), "exit 1").unwrap();
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn harbor_metadata_links_and_compose_mounts_are_local_inputs() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+
+    for name in ["instruction.md", "task.toml"] {
+        let before = digest();
+        fs::rename(task.join(name), root.join(name)).unwrap();
+        symlink(format!("../../{name}"), task.join(name)).unwrap();
+        assert_eq!(digest(), before);
+        fs::write(
+            root.join(name),
+            if name == "task.toml" {
+                "schema_version='1.4'\n[metadata]\nname='linked'"
+            } else {
+                "New instruction"
+            },
+        )
+        .unwrap();
+        assert_ne!(digest(), before);
+    }
+
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    image: alpine
+    volumes:
+      - ./fixtures-link:/fixtures:ro
+      - ./node_modules:/deps:ro
+"#,
+    )
+    .unwrap();
+    for name in ["fixtures", "other", "node_modules"] {
+        fs::create_dir(env.join(name)).unwrap();
+        fs::write(env.join(name).join("input"), name).unwrap();
+    }
+    let link = env.join("fixtures-link");
+    symlink("fixtures", &link).unwrap();
+    let original = digest();
+    fs::remove_file(&link).unwrap();
+    symlink("other", &link).unwrap();
+    let retargeted = digest();
+    assert_ne!(original, retargeted);
+    fs::write(env.join("node_modules/input"), "new dependency").unwrap();
+    assert_ne!(digest(), retargeted);
+    fs::remove_file(&link).unwrap();
+    symlink("../tests", &link).unwrap();
+    assert_error(root, &args, "links outside");
+    fs::remove_file(&link).unwrap();
+    symlink(".", &link).unwrap();
+    assert_error(root, &args, "fixtures-link");
+}
+
+#[test]
+fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    harbor_suite(path);
     let args = [
         "eval",
         "--models",
@@ -712,7 +782,12 @@ fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
         wait[5] = "--wait";
         assert_error(path, &wait, "tests/fixtures");
         fs::remove_file(fixtures).unwrap();
-        symlink("missing", task.join("tests/.venv")).unwrap();
+        let venv = task.join("tests/.venv");
+        symlink("../../../missing", &venv).unwrap();
+        assert_error(path, &args, "tests/.venv");
+        assert_error(path, &wait, "tests/.venv");
+        fs::remove_file(&venv).unwrap();
+        symlink("data", &venv).unwrap();
         symlink("missing", task.join(".git")).unwrap();
         assert_eq!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
 
