@@ -113,8 +113,11 @@ pub(crate) async fn run_python(
     // One JSON line, then keep the pipe open until the driver exits. If the
     // CLI disappears unexpectedly Python sees EOF and can close paid sessions.
     let mut input = child.stdin.take().unwrap();
-    input.write_all(plan.to_string().as_bytes()).await?;
-    input.write_all(b"\n").await?;
+    // If uv or the interpreter exits before reading, report its exit status.
+    let write = match input.write_all(format!("{plan}\n").as_bytes()).await {
+        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => return Err(err.into()),
+        result => result,
+    };
     #[cfg(not(unix))]
     let output = {
         // Keep the command subscribed until Python finishes handling Ctrl+C.
@@ -133,6 +136,7 @@ pub(crate) async fn run_python(
             format!("{script} exited with {}", output.status),
         ));
     }
+    write?;
     let last = output
         .stdout
         .rsplit(|c| *c == b'\n')

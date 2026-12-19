@@ -641,8 +641,8 @@ impl Datasets<'_> {
 
     /// Import a built-in benchmark (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`, `arc_easy`,
     /// `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, `commonsense_qa`,
-    /// `math500`, `ifeval`) at a pinned revision; evals on the dataset without a rubric use its
-    /// answer check.
+    /// `math500`, `aime24`, `aime25`, `ifeval`) at a pinned revision. Evals without a rubric
+    /// use the benchmark's answer check.
     pub async fn from_benchmark(
         &self,
         name: &str,

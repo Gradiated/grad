@@ -64,11 +64,27 @@ fn git(dir: &Path, args: &[&str]) -> CliResult<Vec<u8>> {
     Ok(res.stdout)
 }
 
+enum Entry {
+    File { id: String, executable: bool },
+    Unsupported(&'static str),
+}
+
+impl Entry {
+    fn file(&self, path: &str) -> CliResult<(&str, bool)> {
+        match self {
+            Self::File { id, executable } => Ok((id, *executable)),
+            Self::Unsupported(kind) => Err(CliError::usage(format!(
+                "Unsupported {kind} at {path}. Commit regular files in the library before pulling."
+            ))),
+        }
+    }
+}
+
 struct Library {
     _temp: tempfile::TempDir,
     root: PathBuf,
     revision: String,
-    files: BTreeMap<String, (String, bool)>,
+    files: BTreeMap<String, Entry>,
 }
 
 impl Library {
@@ -109,18 +125,29 @@ impl Library {
             ],
         )?;
         let mut files = BTreeMap::new();
-        for row in String::from_utf8_lossy(&tree).split_terminator('\0') {
-            if let Some((meta, path)) = row.split_once('\t') {
-                if let Some(id) = meta
-                    .strip_prefix("100644 blob ")
-                    .or_else(|| meta.strip_prefix("100755 blob "))
-                {
-                    files.insert(
-                        path.to_owned(),
-                        (id.to_owned(), meta.starts_with("100755 ")),
-                    );
+        let tree = std::str::from_utf8(&tree)
+            .map_err(|_| CliError::usage("Use UTF-8 paths in the library"))?;
+        for row in tree.split_terminator('\0') {
+            let (meta, path) = row
+                .split_once('\t')
+                .ok_or_else(|| CliError::usage("Invalid Git tree entry"))?;
+            // Only reject unsupported entries when their package is selected.
+            let entry = if let Some(id) = meta
+                .strip_prefix("100644 blob ")
+                .or_else(|| meta.strip_prefix("100755 blob "))
+            {
+                Entry::File {
+                    id: id.into(),
+                    executable: meta.starts_with("100755 "),
                 }
-            }
+            } else if meta.starts_with("120000 ") {
+                Entry::Unsupported("symlink")
+            } else if meta.starts_with("160000 ") {
+                Entry::Unsupported("submodule")
+            } else {
+                Entry::Unsupported("Git entry")
+            };
+            files.insert(path.to_owned(), entry);
         }
         Ok(Self {
             _temp: temp,
@@ -130,15 +157,28 @@ impl Library {
         })
     }
 
-    fn read(&self, path: &str) -> CliResult<Vec<u8>> {
-        let (id, _) = self
-            .files
+    fn file(&self, path: &str) -> CliResult<(&str, bool)> {
+        self.files
             .get(path)
-            .ok_or_else(|| CliError::usage(format!("Missing {path} in OpenFrontier")))?;
+            .ok_or_else(|| CliError::usage(format!("Missing {path} in OpenFrontier")))?
+            .file(path)
+    }
+
+    fn read(&self, path: &str) -> CliResult<Vec<u8>> {
+        let (id, _) = self.file(path)?;
         git(&self.root, &["cat-file", "blob", id])
     }
 
+    fn check_directory(&self, path: &str) -> CliResult<()> {
+        if let Some(entry) = self.files.get(path) {
+            entry.file(path)?;
+            return Err(CliError::usage(format!("Expected a directory at {path}")));
+        }
+        Ok(())
+    }
+
     fn paper(&self, name: &str) -> CliResult<Paper> {
+        self.check_directory(&format!("papers/{name}"))?;
         let path = format!("papers/{name}/paper.toml");
         if !self.files.contains_key(&path) {
             return Err(CliError::usage(format!(
@@ -154,7 +194,8 @@ impl Library {
         Ok(p)
     }
 
-    fn write_file(&self, path: &str, rel: &str, to: &Path, executable: bool) -> CliResult<()> {
+    fn write_file(&self, path: &str, rel: &str, to: &Path) -> CliResult<()> {
+        let (id, executable) = self.file(path)?;
         if rel.contains('\\')
             || rel.split('/').any(|p| {
                 p.is_empty()
@@ -168,7 +209,7 @@ impl Library {
         }
         let dest = to.join(rel);
         fs::create_dir_all(dest.parent().unwrap())?;
-        fs::write(&dest, self.read(path)?)?;
+        fs::write(&dest, git(&self.root, &["cat-file", "blob", id])?)?;
         // Harbor verifiers and reference solutions can be executable scripts.
         if executable {
             #[cfg(unix)]
@@ -183,10 +224,11 @@ impl Library {
     }
 
     fn copy(&self, prefix: &str, to: &Path) -> CliResult<()> {
+        self.check_directory(prefix.trim_end_matches('/'))?;
         let mut found = false;
-        for (path, (_, executable)) in self.files.iter().filter(|(s, _)| s.starts_with(prefix)) {
+        for path in self.files.keys().filter(|s| s.starts_with(prefix)) {
             let rel = &path[prefix.len()..];
-            self.write_file(path, rel, to, *executable)?;
+            self.write_file(path, rel, to)?;
             found = true;
         }
         if !found {
@@ -225,7 +267,7 @@ impl Library {
         for file in self.files.keys().filter(|s| {
             s.starts_with("docs/assets/") && s.ends_with(".svg") && text.contains(s.as_str())
         }) {
-            self.write_file(file, file, root, false)?;
+            self.write_file(file, file, root)?;
         }
         fs::write(readme, text.replace("../../", "./"))?;
         Ok(paper)

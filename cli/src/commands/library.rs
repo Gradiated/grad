@@ -306,7 +306,7 @@ fn environment_inputs(root: &Path) -> CliResult<(&'static str, Vec<PathBuf>)> {
         files.push(task.path.join("instruction.md"));
         for name in ["environment", "tests", "solution"] {
             let path = task.path.join(name);
-            if path.exists() {
+            if path.try_exists()? || path.is_symlink() {
                 collect_bundle_files(&path, &mut files)?;
             }
         }
@@ -315,24 +315,28 @@ fn environment_inputs(root: &Path) -> CliResult<(&'static str, Vec<PathBuf>)> {
 }
 
 fn collect_bundle_files(path: &Path, files: &mut Vec<PathBuf>) -> CliResult<()> {
-    let kind = path.symlink_metadata()?.file_type();
-    if kind.is_file() {
-        files.push(path.to_owned());
-    } else if kind.is_dir() {
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            if !matches!(
-                entry.file_name().to_str(),
-                Some(".git" | "__pycache__" | ".venv")
-            ) {
-                collect_bundle_files(&entry.path(), files)?;
-            }
+    // Keep the logical path in the digest, but hash the bytes the task uses.
+    // WalkDir follows shared directories and detects links to an ancestor.
+    let entries = walkdir::WalkDir::new(path)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0
+                || !matches!(
+                    e.file_name().to_str(),
+                    Some(".git" | "__pycache__" | ".venv")
+                )
+        });
+    for entry in entries {
+        let entry = entry.map_err(|e| CliError::usage(format!("Cannot read task bundle: {e}")))?;
+        if entry.file_type().is_file() {
+            files.push(entry.into_path());
+        } else if !entry.file_type().is_dir() {
+            return Err(CliError::usage(format!(
+                "Expected a regular file or directory at {}",
+                entry.path().display()
+            )));
         }
-    } else {
-        return Err(CliError::usage(format!(
-            "Expected a regular file or directory at {}",
-            path.display()
-        )));
     }
     Ok(())
 }
@@ -458,7 +462,13 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         "revision":revision, "input_sha256":inputs, "changed_files":changed,
     });
     if a.plan {
-        let local_flag = if a.direct { " --local" } else { "" };
+        let target_flag = if a.direct {
+            " --local"
+        } else if a.cloud {
+            " --cloud"
+        } else {
+            ""
+        };
         let experiment_flag = a
             .experiment
             .as_ref()
@@ -473,7 +483,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             for (name, e) in &p.experiments {
                 if name != experiment {
                     ctx.out.line(format!(
-                        "  grad train{local_flag} --experiment {name} --plan   ({})",
+                        "  grad train{target_flag} --experiment {name} --plan   ({})",
                         e.variants.join(" / ")
                     ));
                 }
@@ -515,7 +525,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             p.max_cost_usd
         ));
         ctx.out.line(format!(
-            "Review train.py before running: grad train{local_flag}{experiment_flag}{flags}"
+            "Review train.py before running: grad train{target_flag}{experiment_flag}{flags}"
         ));
         if let Some(path) = local_teacher {
             ctx.out.line(format!(

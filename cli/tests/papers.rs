@@ -6,18 +6,19 @@ use std::{
     process::{Command, Output},
 };
 
-fn invoke(dir: &Path, args: &[&str]) -> Output {
-    Command::new(assert_cmd::cargo::cargo_bin!("grad"))
-        .current_dir(dir)
+fn grad(dir: &Path) -> Command {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("grad"));
+    cmd.current_dir(dir)
         .env("XDG_CONFIG_HOME", dir)
         .env("GRAD_TELEMETRY_DISABLED", "1")
         .env("GRAD_PYTHON", "/missing")
         .env_remove("GRADIATED_API_KEY")
-        .env_remove("GRADIATED_PROFILE")
-        .arg("--json")
-        .args(args)
-        .output()
-        .unwrap()
+        .env_remove("GRADIATED_PROFILE");
+    cmd
+}
+
+fn invoke(dir: &Path, args: &[&str]) -> Output {
+    grad(dir).arg("--json").args(args).output().unwrap()
 }
 
 fn run(dir: &Path, args: &[&str]) -> Value {
@@ -30,27 +31,51 @@ fn run(dir: &Path, args: &[&str]) -> Value {
     serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].take()
 }
 
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn commit(repo: &Path) {
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "Fixture",
+        ],
+    );
+}
+
 // Clone locally when testing against the full public catalog. CI stays offline.
 fn source_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let git = |args: &[&str]| {
-        assert!(Command::new("git")
-            .current_dir(dir.path())
-            .args(args)
-            .status()
-            .unwrap()
-            .success());
-    };
     if let Ok(source) = std::env::var("OPENFRONTIER_TEST_REPO") {
-        git(&[
-            "clone",
-            "-q",
-            "--local",
-            "--no-hardlinks",
-            "--",
-            &source,
-            ".",
-        ]);
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "-q",
+                "--local",
+                "--no-hardlinks",
+                "--",
+                &source,
+                ".",
+            ],
+        );
         return dir;
     }
     let write = |file: &str, body: &str| {
@@ -104,17 +129,9 @@ benchmarks = ["gsm8k"]
             &format!("dataset='{name}'\nsamples=1\ntemperature=0.0\nmax_tokens=512"),
         );
     }
-    git(&["init", "-q"]);
-    git(&["add", "."]);
-    git(&[
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-qm",
-        "Fixture",
-    ]);
+    git(dir.path(), &["init", "-q"]);
+    git(dir.path(), &["add", "."]);
+    commit(dir.path());
     dir
 }
 
@@ -251,6 +268,16 @@ fn harbor_plan_tracks_verifier_and_switches_to_native_sandbox() {
     fs::write(&manifest, "version='1.0'").unwrap();
     fs::remove_file(env.join("environment.py")).unwrap();
     fs::remove_file(env.join("tasks.jsonl")).unwrap();
+    #[cfg(unix)]
+    {
+        let shared = root.join("shared");
+        fs::rename(env.join("environment"), &shared).unwrap();
+        std::os::unix::fs::symlink("../../shared", env.join("environment")).unwrap();
+        let key = "environments/math-reasoning/environment/Dockerfile";
+        assert_eq!(fast["input_sha256"][key], plan()["input_sha256"][key]);
+        fs::write(shared.join("Dockerfile"), "FROM scratch").unwrap();
+        assert_ne!(fast["input_sha256"][key], plan()["input_sha256"][key]);
+    }
     let sandbox = plan();
     assert_eq!(sandbox["environment_runtime"], "harbor-sandbox");
     let script = "environments/math-reasoning/tests/test.sh";
@@ -262,6 +289,96 @@ fn harbor_plan_tracks_verifier_and_switches_to_native_sandbox() {
     );
     fs::remove_file(root.join(script)).unwrap();
     assert!(!invoke(&root, &["train", "--plan"]).status.success());
+}
+
+#[test]
+fn unsupported_git_entries_only_block_the_selected_package() {
+    let source = source_repo();
+    let repo = source.path();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let link = "environments/math-reasoning/linked";
+    let module = "benchmarks/gsm8k/external";
+    let blob = git(repo, &["rev-parse", "HEAD:papers/dr-grpo/train.py"]);
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    for (mode, id, path) in [("120000", blob, link), ("160000", head, module)] {
+        git(
+            repo,
+            &["update-index", "--add", "--cacheinfo", mode, &id, path],
+        );
+    }
+    commit(repo);
+    let src = repo.to_str().unwrap();
+    run(dir, &["benchmarks", "pull", "math500", "--source", src]);
+    for (kind, action, name, entry, path) in [
+        ("envs", "pull", "grad/math-reasoning", "symlink", link),
+        ("benchmarks", "pull", "gsm8k", "submodule", module),
+        ("papers", "fork", "dr-grpo", "submodule", module),
+    ] {
+        let out = invoke(dir, &[kind, action, name, "--source", src]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(error.contains(entry) && error.contains(path), "{error}");
+        assert!(!dir.join(name.trim_start_matches("grad/")).exists());
+    }
+}
+
+fn fork_dr_grpo() -> tempfile::TempDir {
+    let repo = source_repo();
+    let home = tempfile::tempdir().unwrap();
+    run(
+        home.path(),
+        &[
+            "papers",
+            "fork",
+            "dr-grpo",
+            "--source",
+            repo.path().to_str().unwrap(),
+        ],
+    );
+    home
+}
+
+#[test]
+fn cloud_plan_keeps_the_endpoint_in_suggested_commands() {
+    let home = fork_dr_grpo();
+    let output = grad(&home.path().join("dr-grpo"))
+        .args(["train", "--cloud", "--experiment", "ablation", "--plan"])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("grad train --cloud --experiment ablation"),
+        "{text}"
+    );
+    assert!(
+        text.contains("grad train --cloud --experiment long-answers --plan"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn early_driver_exit_reports_status_for_a_plan_larger_than_the_pipe() {
+    let home = fork_dr_grpo();
+    let root = home.path().join("dr-grpo");
+    let manifest = root.join("paper.toml");
+    let mut paper: toml::Value = toml::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    paper["model"] = "m".repeat(2_000_000).into();
+    fs::write(manifest, toml::to_string(&paper).unwrap()).unwrap();
+    let output = grad(&root)
+        .env("GRAD_PYTHON", "/bin/false")
+        .arg("train")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("train.py exited with"), "{error}");
 }
 
 #[test]
@@ -451,6 +568,21 @@ fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
     let coding = run(path, &args);
     assert_eq!(coding["harbor"]["tools"], "coding");
     assert_eq!(&coding["harbor"]["tasks_sha256"], digest);
+    #[cfg(unix)]
+    {
+        let file = path.join("tasks/one/environment/Dockerfile");
+        let shared = path.join("Dockerfile");
+        fs::rename(&file, &shared).unwrap();
+        std::os::unix::fs::symlink("../../../Dockerfile", &file).unwrap();
+        assert_eq!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
+        fs::write(&shared, "FROM alpine").unwrap();
+        assert_ne!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
+        let cycle = path.join("tasks/one/environment/cycle");
+        std::os::unix::fs::symlink("..", &cycle).unwrap();
+        assert!(!invoke(path, &args).status.success());
+        fs::remove_file(cycle).unwrap();
+        fs::write(&shared, "FROM scratch").unwrap();
+    }
     fs::write(path.join("tasks/one/tests/test.sh"), "exit 0").unwrap();
     assert_ne!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
     fs::remove_file(path.join("tasks/one/tests/test.sh")).unwrap();
@@ -504,31 +636,11 @@ fn paper_assets_preserve_nested_directories_and_readmes_are_optional() {
     let repo = source.path();
     let readme = repo.join("papers/dr-grpo/README.md");
     let asset = "docs/assets/diagrams/update.svg";
-    let commit = || {
-        for args in [
-            vec!["add", "-A"],
-            vec![
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "-qm",
-                "Update docs",
-            ],
-        ] {
-            assert!(Command::new("git")
-                .current_dir(repo)
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
-        }
-    };
     fs::create_dir_all(repo.join("docs/assets/diagrams")).unwrap();
     fs::write(repo.join(asset), "<svg/>").unwrap();
     fs::write(&readme, format!("![Update](../../{asset})")).unwrap();
-    commit();
+    git(repo, &["add", "-A"]);
+    commit(repo);
     let home = tempfile::tempdir().unwrap();
     let args = [
         "papers",
@@ -543,7 +655,8 @@ fn paper_assets_preserve_nested_directories_and_readmes_are_optional() {
         "<svg/>"
     );
     fs::remove_file(readme).unwrap();
-    commit();
+    git(repo, &["add", "-A"]);
+    commit(repo);
     let other = tempfile::tempdir().unwrap();
     run(other.path(), &args);
     assert!(other.path().join("dr-grpo/train.py").is_file());

@@ -1737,6 +1737,7 @@ dependencies = [
  "toml",
  "unicode-width",
  "url",
+ "walkdir",
 ]
 
 [[package]]
