@@ -3696,7 +3696,7 @@ fn artifacts_download_omits_unspecified_serving_settings() {
     );
     expect(&r, 0);
     assert!(r.stdout.contains("vllm serve legacy/base --enable-lora"));
-    assert!(!r.stdout.contains("enable_thinking"));
+    assert!(!r.stdout.contains("--default-chat-template-kwargs"));
 }
 
 #[test]
@@ -3773,9 +3773,9 @@ fn artifacts_download_extracts_a_verified_peft_directory() {
         "vllm serve Qwen/Qwen3-8B --revision {} --enable-lora",
         "a".repeat(40)
     )));
-    assert!(r
-        .stdout
-        .contains(r#""chat_template_kwargs": {"enable_thinking": false}"#));
+    assert!(r.stdout.lines().any(|line| line.contains("vllm serve")
+        && line.ends_with(r#" --default-chat-template-kwargs '{"enable_thinking":false}'"#)));
+    assert!(!r.stdout.contains("Trained with thinking off"));
     // vLLM refuses an adapter above --max-lora-rank (default 16): the hint carries its rank.
     assert!(
         r.stdout

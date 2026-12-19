@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- `grad artifacts download` pins the base model revision in the vLLM command when available and shows how to disable thinking for models trained with thinking off.
+- `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
 
 ## [0.7.1] - 2026-12-19
 
