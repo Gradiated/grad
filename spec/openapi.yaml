@@ -6559,8 +6559,7 @@ components:
               type: integer
               minimum: 0
               default: 0
-              description: Training step when the phase began. Stored once per (attempt, phase, step), so a retry is
-                safe. A return to a phase at the same step, after reporting another phase, is stored again.
+              description: Training step when the phase began. Stored once per (attempt, phase, step), so a retry is safe.
           required:
             - worker_id
             - attempt

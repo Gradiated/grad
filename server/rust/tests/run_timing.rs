@@ -227,26 +227,26 @@ async fn exercise(url: String) {
             .unwrap();
         }
     };
-    let report = |lease: &Value, phase: &str| {
+    let report = |lease: &Value, phase: &str, step: u32| {
         let mut report = lease.clone();
         report["type"] = json!("phase");
         report["phase"] = json!(phase);
-        report["step"] = json!(0);
+        report["step"] = json!(step);
         report
     };
     let lease = json!({"worker_id":"remote","worker_key":"remote","attempt":1});
     store
-        .training_event(remote, &report(&lease, "loading_model"))
+        .training_event(remote, &report(&lease, "loading_model", 0))
         .await
         .unwrap();
     // A retried report is stored once and times nothing.
     store
-        .training_event(remote, &report(&lease, "loading_model"))
+        .training_event(remote, &report(&lease, "loading_model", 0))
         .await
         .unwrap();
     backdate(remote, "loading_model", 3).await;
     store
-        .training_event(remote, &report(&lease, "training"))
+        .training_event(remote, &report(&lease, "training", 0))
         .await
         .unwrap();
     backdate(remote, "training", 10).await;
@@ -255,19 +255,21 @@ async fn exercise(url: String) {
         .metric(&claim, &json!({"step":1,"tokens":10}))
         .await
         .unwrap();
-    // Training, a checkpoint and training again at the same step: the return
-    // is stored and ends the checkpoint. Its retry stores nothing.
+    // A checkpoint, then training again. A late duplicate of the checkpoint
+    // report is stored once: it neither times nor switches the phase.
     store
-        .training_event(remote, &report(&lease, "checkpointing"))
+        .training_event(remote, &report(&lease, "checkpointing", 1))
         .await
         .unwrap();
     backdate(remote, "checkpointing", 3).await;
-    for _ in 0..2 {
-        store
-            .training_event(remote, &report(&lease, "training"))
-            .await
-            .unwrap();
-    }
+    store
+        .training_event(remote, &report(&lease, "training", 1))
+        .await
+        .unwrap();
+    store
+        .training_event(remote, &report(&lease, "checkpointing", 1))
+        .await
+        .unwrap();
     let run = store.run("a", remote).await.unwrap().unwrap();
     assert_eq!(run["phase"], "training");
     // The attempt ending closes its last phase, and so does a cancel.
@@ -332,10 +334,11 @@ async fn exercise(url: String) {
         .unwrap()
         .unwrap();
     assert_eq!(job["id"].as_str(), Some(run.as_str()));
-    // A step during an evaluation doesn't end it: the worker's reports do.
+    // A step during an evaluation at the same step doesn't end it. The next
+    // step starts training, though this worker never reports it.
     let lease = json!({"worker_id":"pruned","worker_key":"pruned","attempt":1});
     store
-        .training_event(&run, &report(&lease, "evaluating"))
+        .training_event(&run, &report(&lease, "evaluating", 0))
         .await
         .unwrap();
     let claim = store.training_lease(&run, &lease).await.unwrap();
@@ -345,9 +348,11 @@ async fn exercise(url: String) {
         .unwrap();
     backdate(&run, "evaluating", 3).await;
     store
-        .training_event(&run, &report(&lease, "training"))
+        .metric(&claim, &json!({"step":1,"tokens":20}))
         .await
         .unwrap();
+    let state = store.run("a", &run).await.unwrap().unwrap();
+    assert_eq!(state["phase"], "training");
 
     // A cancel after the worker's lease ran out doesn't time its last phase.
     let run = queued_run(&store, &pg, &ds, &plan).await;

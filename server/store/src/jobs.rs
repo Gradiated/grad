@@ -450,17 +450,21 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
-        // The first step ends setup. Once a worker reports its own phase, its
-        // reports decide: a step during an evaluation doesn't end it.
-        let setup = timing::latest(&tx, &claim.id)
+        // A step ends setup, and starts training after any phase the worker
+        // reported at an earlier step: a worker needn't report training. A
+        // step during an evaluation at the same step doesn't end it.
+        let trains = timing::latest(&tx, &claim.id)
             .await?
-            .is_some_and(|(_, phase)| matches!(phase.as_str(), "starting" | "loading_model"));
-        let timed = if setup {
+            .is_some_and(|(phase, at)| {
+                matches!(phase.as_str(), "starting" | "loading_model")
+                    || (phase != "training" && step > at)
+            });
+        let timed = if trains {
             timing::enter(
                 &tx,
                 &claim.id,
                 claim.attempt,
-                "training",
+                &format!("training@{step}"),
                 step,
                 &json!({"phase":"training"}),
             )

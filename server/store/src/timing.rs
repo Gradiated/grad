@@ -89,40 +89,14 @@ pub(crate) async fn enter(
         .unwrap_or_default())
 }
 
-/// A worker's phase report. A worker can return to a phase at the same step
-/// (training, a checkpoint, training again), whose key is already stored:
-/// the return is keyed by the event it follows. A retried report finds the
-/// run still in its phase and stores nothing.
-pub(crate) async fn report(
-    tx: &Transaction<'_>,
-    id: &str,
-    attempt: i32,
-    key: &str,
-    step: i32,
-    payload: &Value,
-) -> Result<Timed, StoreError> {
-    if let Some(timed) = write(tx, id, attempt, key, step, payload).await? {
-        return Ok(timed);
-    }
-    match latest(tx, id).await? {
-        Some((seq, phase)) if payload["phase"].as_str() != Some(phase.as_str()) => {
-            let key = format!("{key}#{seq}");
-            Ok(write(tx, id, attempt, &key, step, payload)
-                .await?
-                .unwrap_or_default())
-        }
-        _ => Ok(Timed::default()),
-    }
-}
-
-/// The run's latest phase event: its sequence number and phase.
+/// The run's latest phase and the step it began at.
 pub(crate) async fn latest(
     tx: &Transaction<'_>,
     id: &str,
-) -> Result<Option<(i64, String)>, StoreError> {
+) -> Result<Option<(String, i32)>, StoreError> {
     let row = tx
         .query_opt(
-            "SELECT seq,coalesce(payload->>'phase','') FROM grad_job_events
+            "SELECT coalesce(payload->>'phase',''),step FROM grad_job_events
              WHERE job_id=$1 AND type='phase' ORDER BY seq DESC LIMIT 1",
             &[&id],
         )

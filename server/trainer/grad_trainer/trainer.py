@@ -432,8 +432,10 @@ class TrainingLoop:
 
             eval_metrics = None
             if self.step % self.eval_every == 0 or self.step == self.total_steps:
+                # An eval step always checkpoints next (_checkpoint_due), and training
+                # resumes after it. Reporting training in between would return to it at
+                # the same step, which the server stores once: no report until then.
                 eval_metrics = self._evaluate()
-                self._phase("training")
 
             metric: dict[str, Any] = {
                 "step": self.step,
