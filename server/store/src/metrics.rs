@@ -1,13 +1,13 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
 //! Job outcomes and queries are counted in this process, per replica.
-use crate::{Store, StoreError};
+use crate::{db::Transaction, Store, StoreError};
 use deadpool_postgres::tokio_postgres::Error as PgError;
 use std::{
     collections::BTreeMap,
     future::Future,
     sync::{LazyLock, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Every grad_job_failures_total `error_code`.
@@ -206,21 +206,52 @@ pub struct Snapshot {
     pub unfolded_age: f64,
 }
 
-/// Runs a snapshot statement under the TypeScript server's limits: 30 s inside
-/// PostgreSQL (its statement_timeout), and 35 s before giving up on a
-/// connection that stopped answering (its query_timeout). A statement cut off
-/// then counts as failed, and its session is closed instead of pooled.
-async fn answered<T>(statement: impl Future<Output = Result<T, PgError>>) -> Result<T, StoreError> {
-    Ok(crate::db::watchdog(Duration::from_secs(35), statement)
-        .await
-        .ok_or(StoreError::Unavailable)??)
+/// A queue snapshot gets 30 s in all, the TypeScript server's
+/// statement_timeout, and PostgreSQL enforces it: each statement may run for
+/// what is left, and a transaction left idle ends after 5 s, so the snapshot's
+/// locks never outlast it. A statement still unanswered 5 s past what was left
+/// is on a connection that stopped answering: it counts as failed and its
+/// session is closed instead of pooled.
+struct Budget(Instant);
+
+impl Budget {
+    fn left_ms(&self) -> u128 {
+        self.0
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .max(1)
+    }
+
+    async fn answered<T>(
+        &self,
+        statement: impl Future<Output = Result<T, PgError>>,
+    ) -> Result<T, StoreError> {
+        let limit = self.0.saturating_duration_since(Instant::now()) + Duration::from_secs(5);
+        Ok(crate::db::watchdog(limit, statement)
+            .await
+            .ok_or(StoreError::Unavailable)??)
+    }
+
+    /// Runs `statement` with what is left of the budget as its timeout.
+    async fn run<T>(
+        &self,
+        tx: &Transaction<'_>,
+        statement: impl Future<Output = Result<T, PgError>>,
+    ) -> Result<T, StoreError> {
+        let timeout = format!("SET LOCAL statement_timeout = {}", self.left_ms());
+        self.answered(tx.control(&timeout)).await?;
+        self.answered(statement).await
+    }
 }
 
 impl Store {
     pub async fn metrics_snapshot(&self, by_workspace: bool) -> Result<Snapshot, StoreError> {
+        let budget = Budget(Instant::now() + Duration::from_secs(30));
         let mut session = self.db().await?;
-        let client = answered(session.transaction()).await?;
-        answered(client.control("SET LOCAL statement_timeout = '30s'")).await?;
+        let client = budget.answered(session.transaction()).await?;
+        budget
+            .answered(client.control("SET LOCAL idle_in_transaction_session_timeout = '5s'"))
+            .await?;
         let mut snapshot = Snapshot::default();
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
@@ -232,7 +263,7 @@ impl Store {
                 }
             }
         }
-        let rows=answered(client.query("WITH jobs AS (
+        let rows=budget.run(&client, client.query("WITH jobs AS (
             SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
               CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
                    WHEN j.status='queued' AND j.waiting_on IS NOT NULL THEN 'blocked'
@@ -319,14 +350,14 @@ impl Store {
                 }
             }
         }
-        for row in answered(client.query("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
+        for row in budget.run(&client, client.query("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
             coalesce(max(consecutive_failures),0)::int,
             coalesce(max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL),0)::float8
             FROM grad_sources GROUP BY provider",&[])).await?{
             snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
         }
         // As v0.4.2: a view's empty version waits for its filter, not a fold.
-        snapshot.unfolded_age = answered(client.query_one(
+        snapshot.unfolded_age = budget.run(&client, client.query_one(
             "SELECT coalesce(extract(epoch FROM now()-min(v.created_at)),0)::float8 FROM grad_dataset_versions v
              WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
                WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
@@ -334,7 +365,7 @@ impl Store {
         ))
         .await?
         .try_get(0)?;
-        answered(client.commit()).await?;
+        budget.answered(client.commit()).await?;
         drop(session);
         futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
             leased

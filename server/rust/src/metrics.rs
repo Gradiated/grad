@@ -203,7 +203,7 @@ impl Metrics {
 
     async fn snapshot(self: Arc<Self>) -> Result<Arc<Sample>, StatusCode> {
         let _settle = Settle(&self.snapshots);
-        // Each of its statements is bounded, so a refresh always ends.
+        // A refresh ends within its checkout and the snapshot's 30 s budget.
         let data = self
             .store
             .metrics_snapshot(self.settings.by_workspace)
