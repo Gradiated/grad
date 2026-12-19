@@ -47,7 +47,7 @@ fn value(text: &str, series: &str) -> f64 {
 
 /// Scrapes until `done` holds and returns that body. Every scrape answers 200.
 async fn scrape_until(http: &reqwest::Client, url: &str, done: impl Fn(&str) -> bool) -> String {
-    tokio::time::timeout(Duration::from_secs(40), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let res = http.get(url).send().await.unwrap();
             assert_eq!(res.status(), 200);
@@ -173,26 +173,42 @@ async fn exercise(url: String) {
     assert!(down.db().await.is_err());
     assert_eq!(errors().await, 3.);
 
-    // A slow snapshot isn't a failure. Hold a lock it needs past the scrape's
-    // budget: that scrape goes without the queue gauges, the snapshot still
-    // finishes, and a later scrape serves it.
+    // A slow snapshot isn't a failure, and a scrape that stops waiting for it
+    // serves the last one. Hold a lock the snapshot needs, with a queued job
+    // it counts once it gets through.
+    let jobs = |text: &str| value(text, r#"grad_jobs_open{kind="train"}"#);
     let mut locker = store.db().await.unwrap();
+    let lock = locker.transaction().await.unwrap();
+    lock.batch_execute(
+        "LOCK TABLE grad_jobs IN ACCESS EXCLUSIVE MODE;
+         INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,created_at,updated_at)
+         VALUES ('slow','local','train','queued',3,now(),now())",
+    )
+    .await
+    .unwrap();
+    // Let the cached snapshot expire.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(jobs(&scrape().await), 0.);
+    lock.commit().await.unwrap();
+    let done = scrape_until(&http, &metrics, |text| jobs(text) == 1.).await;
+    assert_eq!(value(&done, "grad_db_query_errors_total"), 3.);
+    // Scrapes further apart than the cache lasts still get it.
     let lock = locker.transaction().await.unwrap();
     lock.batch_execute("LOCK TABLE grad_jobs IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    // Let the cached snapshot expire.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let slow = scrape().await;
-    assert!(!slow.contains("grad_jobs_open"), "{slow}");
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(jobs(&scrape().await), 1.);
     lock.commit().await.unwrap();
-    let served = scrape_until(&http, &metrics, |text| text.contains("grad_jobs_open")).await;
-    assert_eq!(value(&served, "grad_db_query_errors_total"), 3.);
 
-    // Stall the server's own connections: open, but never answered. Once its
-    // cached snapshot expires, /metrics still answers within the budget.
+    // Stall the server's own connections: open, but never answered. Scrapes
+    // keep answering within their budget, and the refresh that stalls fails
+    // at its own deadline.
     stall.store(true, Ordering::Relaxed);
-    let stalled = scrape_until(&http, &metrics, |text| !text.contains("grad_jobs_open")).await;
+    let stalled = scrape_until(&http, &metrics, |text| {
+        value(text, "grad_db_query_errors_total") > 3.
+    })
+    .await;
     let stalled = value(&stalled, "grad_db_query_errors_total");
     // Close them: the stalled queries fail, and so do new connections.
     drop(link);
