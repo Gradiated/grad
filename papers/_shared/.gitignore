@@ -1,0 +1,4 @@
+.grad/
+.venv/
+__pycache__/
+.env

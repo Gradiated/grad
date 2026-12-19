@@ -1250,6 +1250,20 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 ..Default::default()
             },
         },
+        Command::Papers { action } => CommandMeta {
+            command: match action {
+                crate::cli::PapersCmd::Check => "papers check",
+                crate::cli::PapersCmd::List(_) => "papers list",
+                crate::cli::PapersCmd::Fork(_) => "papers fork",
+            },
+            command_group: "papers",
+            ..Default::default()
+        },
+        Command::Benchmarks { .. } => CommandMeta {
+            command: "benchmarks pull",
+            command_group: "benchmarks",
+            ..Default::default()
+        },
         Command::Envs { action } => CommandMeta {
             command: match action {
                 EnvsCmd::Init { .. } => "envs init",

@@ -13,6 +13,7 @@ pub mod envs_verify;
 pub mod eval;
 pub mod feedback;
 pub mod integrations;
+pub mod library;
 pub mod proxy;
 pub mod sources;
 pub mod train;

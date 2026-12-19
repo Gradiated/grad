@@ -1,0 +1,16 @@
+{"prompt":"What is 17 times 23?","answer":"391","hint":"17 × 20 plus 17 × 3."}
+{"prompt":"Find the positive square root of 729.","answer":"27","hint":"27 squared is 729."}
+{"prompt":"How many ways can 3 people be chosen from 12?","answer":"220","hint":"12 times 11 times 10 divided by 6."}
+{"prompt":"What is the remainder of 2^17 divided by 13?","answer":"6","hint":"2^12 leaves remainder 1."}
+{"prompt":"Solve 5x - 7 = 38 for x.","answer":"9","hint":"Add 7 and divide by 5."}
+{"prompt":"How many trailing zeroes are in 100 factorial?","answer":"24","hint":"Count factors of five, including the second factor in multiples of 25."}
+{"prompt":"What is the sum of the first twenty odd positive integers?","answer":"400","hint":"The sum of n odd numbers starting at one is n squared."}
+{"prompt":"Find the smallest multiple of both 36 and 84.","answer":"252","hint":"Divide the product by their gcd of 12."}
+{"prompt":"How many positive divisors does 360 have?","answer":"24","hint":"Use the factorization 2^3 × 3^2 × 5."}
+{"prompt":"What is the units digit of 7^2025?","answer":"7","hint":"The units digits repeat every four powers."}
+{"prompt":"Find the area of a triangle with sides 13, 14 and 15.","answer":"84","hint":"Use Heron's formula with semiperimeter 21."}
+{"prompt":"What is the sum of the digits of 2^20?","answer":"31","hint":"2^20 equals 1048576."}
+{"prompt":"How many subsets of a 9-element set have even cardinality?","answer":"256","hint":"Half of all subsets have even size."}
+{"prompt":"How many distinct arrangements of the letters BANANA are there?","answer":"60","hint":"Divide 6! by 3! and 2!."}
+{"prompt":"How many integers from 1 through 200 are divisible by 3 or 5?","answer":"93","hint":"Add 66 and 40, then subtract 13."}
+{"prompt":"What is the sum of the squares from 1 through 12?","answer":"650","hint":"Evaluate n(n+1)(2n+1)/6."}

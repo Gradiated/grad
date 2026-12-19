@@ -19,11 +19,12 @@ pub fn help_styles() -> clap::builder::Styles {
 pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Data & integrations",
-        &["datasets", "integrations", "sources"],
+        &["datasets", "integrations", "sources", "benchmarks"],
     ),
     (
         "Training",
         &[
+            "papers",
             "train",
             "serve",
             "runs",
@@ -365,7 +366,19 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: DatasetsCmd,
     },
 
-    /// Build, push, pull, and verify Harbor & sandbox environments
+    /// List or fork editable training examples from the Grad library
+    Papers {
+        #[command(subcommand)]
+        action: PapersCmd,
+    },
+
+    /// Pull benchmark definitions for use with grad eval
+    Benchmarks {
+        #[command(subcommand)]
+        action: BenchmarksCmd,
+    },
+
+    /// Pull public Python environments or manage registered Harbor bundles
     #[command(hide = true, aliases = ["env", "environment", "environments"])]
     Envs {
         #[command(subcommand)]
@@ -1316,7 +1329,7 @@ pub struct RenderArgs {
     pub limit: i64,
 }
 
-#[derive(Args, Debug, Default, Clone)]
+#[derive(Args, Debug, Default, Clone, PartialEq)]
 #[command(allow_negative_numbers = true)]
 pub struct RunSpecArgs {
     /// Run config YAML (as written by `grad runs get RUN --yaml`)
@@ -1971,8 +1984,11 @@ pub struct EvalRunArgs {
     /// Models to compare, comma-separated (catalog ids or NAME@VERSION artifacts)
     #[arg(long, value_delimiter = ',', required = true)]
     pub models: Vec<String>,
-    /// Dataset of held-out tasks (optional with --env)
-    #[arg(long, required_unless_present = "env")]
+    /// Editable benchmark directory or benchmark.toml (use grad benchmarks pull)
+    #[arg(long, value_name = "PATH", conflicts_with = "env")]
+    pub benchmark: Option<PathBuf>,
+    /// Dataset of held-out tasks (defaults to the benchmark's imported dataset)
+    #[arg(long, required_unless_present_any = ["env","benchmark"])]
     pub dataset: Option<String>,
     /// Pin a dataset version
     #[arg(long)]
@@ -2771,6 +2787,40 @@ pub struct PageArgs {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum PapersCmd {
+    /// Run check.py in this fork with synthetic responses (executes local code)
+    Check,
+    /// List available examples and their dependencies
+    List(LibrarySource),
+    /// Copy an example, its environment and benchmark definitions into an editable directory
+    Fork(LibraryPull),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BenchmarksCmd {
+    /// Copy a benchmark protocol (e.g. grad/math500) for grad eval --benchmark
+    Pull(LibraryPull),
+}
+
+#[derive(Args, Debug)]
+pub struct LibrarySource {
+    /// Read HEAD of a local Grad Git checkout instead of the public default branch
+    #[arg(long, value_name = "DIR")]
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryPull {
+    /// Public library name, e.g. dr-grpo
+    pub name: String,
+    /// New directory for this checkout
+    #[arg(short, long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub library: LibrarySource,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum EnvsCmd {
     /// Scaffold a Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`)
     Init(EnvInitArgs),
@@ -2906,7 +2956,9 @@ pub struct EnvPushArgs {
 
 #[derive(Args, Debug)]
 pub struct EnvPullArgs {
-    /// Registered environment ref (`env_...`, `name@version`, or `name@latest`)
+    #[command(flatten)]
+    pub library: LibrarySource,
+    /// Public grad/NAME or registered environment ref (`env_...`, `name@version`, or `name@latest`)
     #[arg(value_name = "REF")]
     pub reference: String,
     /// Destination directory to unpack the environment bundle into (default: `./<name>`)

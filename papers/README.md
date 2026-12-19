@@ -1,0 +1,53 @@
+# Fork a paper
+
+Start with a working training loop and change one thing. Each example isolates a post-training idea on a small model. The 16 synthetic math questions are for testing the loop. Replace them before drawing conclusions about the method. These examples do not reproduce the published scores.
+
+```sh
+brew install gradiated/tap/grad
+grad papers list
+grad papers fork dr-grpo
+cd dr-grpo
+grad train --plan
+```
+
+Git fetches the latest Grad tree. Planning reads local files without signing in or running Python. Review the code, then run `grad papers check` with [uv](https://docs.astral.sh/uv/) installed. It exercises the update with synthetic responses and the Python SDK. GSPO also loads PyTorch.
+
+## Pick an experiment
+
+| Paper | What to change |
+| --- | --- |
+| [Dr. GRPO](dr-grpo/) | Separate the length divisor from reward standardization across four variants. |
+| [GRPO](grpo/) | Change how many answers compete within a question. |
+| [DAPO](dapo/) | Vary asymmetric clipping while resampling groups with uniform rewards. |
+| [GSPO](gspo/) | Clip one importance ratio per answer. |
+| [CISPO](cispo/) | Clip the weight while preserving the gradient through the token. |
+| [RLOO](rloo/) | Compare each answer to the other answers in its group. |
+| [VAPO](vapo/) | Change how a small tabular critic assigns credit along an answer. |
+| [GKD](gkd/) | Score student rollouts with a larger teacher using sampled JSD. |
+| [MiniLLM](minillm/) | Test the reverse-KL signal on student rollouts. |
+| [SDFT](sdft/) | Give a frozen copy of the student a private hint. |
+
+## Train and compare
+
+- **Grad Cloud** requires an SDK API key in `GRADIATED_API_KEY` or an API-key profile. Run `grad train` after reviewing the total trainer cap. Keep the driver running in your terminal.
+- **Your machine** uses `grad local up -d`, `grad train --local --plan` and `grad train --local`. GKD and MiniLLM load a teacher on CPU. Allow enough RAM for the teacher's weights.
+- **Share your work** by committing the folder to Git after checking it for private data. Keep `grad.lock` with the original Git revision and file hashes. Each run writes its input hashes, settings and exported artifact references under `.grad/runs/`. Share the exact references and dataset version with collaborators who have workspace access.
+
+## Swap one component
+
+The fork puts the paper's method in `train.py` and settings in `paper.toml`. It copies the [shared driver](_shared/paper_runtime.py) and the selected [environments](../environments/) and [benchmarks](../benchmarks/) from the same commit.
+
+- **Training environment** — Change `tasks.jsonl` or the reward in `environment.py`. To add a task, copy the folder, keep `load_tasks(path)` and `build(tasks)`, and set `environment` in the manifest to the new folder name. Distillation uses the task prompts and teacher scores.
+- **Benchmark** — Edit the dataset and decoding defaults in `benchmark.toml`. The dataset import supplies the grader. An eval measures named models using that protocol. Command-line settings override the defaults. Pin the version with `--dataset-version` for repeated comparisons.
+- **Agent workflow** — Use `--json` on list, fork, check, plan and train. Use `--source /path/to/grad` on list, fork and pull to read a local Git checkout's HEAD. Set `GRAD_PYTHON` to an interpreter with the SDK installed to skip uv.
+
+You can also pull just the pieces you need from any directory.
+
+```sh
+grad envs pull grad/math-reasoning
+grad benchmarks pull grad/math500
+grad datasets import benchmark math500
+grad eval --benchmark math500 --models "$MODEL" --plan
+```
+
+Set `MODEL` to a model ID or comma-separated artifact references. Replace `--plan` with `--wait` to run the eval. Evaluation costs are separate. A local eval requires a configured inference endpoint that serves the selected models.

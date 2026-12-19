@@ -1,0 +1,5 @@
+# Imported by grad datasets import benchmark math500. Inherits its pinned grader.
+dataset = "math500"
+samples = 1
+temperature = 0.0
+max_tokens = 1024

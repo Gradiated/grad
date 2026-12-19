@@ -552,7 +552,10 @@ fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
     }
 }
 
-async fn create_eval(ctx: &Ctx, a: EvalRunArgs) -> CliResult {
+async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
+    if let Some(path) = a.benchmark.take() {
+        super::library::apply_benchmark(&path, &mut a)?;
+    }
     if a.env.is_some() {
         return env_eval(ctx, &a);
     }

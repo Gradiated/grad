@@ -649,6 +649,12 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
             "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
         ));
     }
+    if a.spec.file.is_none()
+        && a.spec.dataset.is_none()
+        && std::path::Path::new("paper.toml").is_file()
+    {
+        return super::library::train(ctx, &a).await;
+    }
     if a.direct {
         let request = build_request(&a.spec)?;
         let d = &request.dataset;

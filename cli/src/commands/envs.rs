@@ -139,6 +139,22 @@ async fn push(ctx: &Ctx, a: EnvPushArgs) -> CliResult {
 }
 
 async fn pull(ctx: &Ctx, a: EnvPullArgs) -> CliResult {
+    if a.reference.starts_with("grad/") {
+        return super::library::pull(
+            ctx,
+            "environments",
+            crate::cli::LibraryPull {
+                name: a.reference,
+                out: a.out,
+                library: a.library,
+            },
+        );
+    }
+    if a.library.source.is_some() {
+        return Err(CliError::usage(
+            "Use --source with a public grad/NAME environment.",
+        ));
+    }
     let default_name = a
         .reference
         .split('@')

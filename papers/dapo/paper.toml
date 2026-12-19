@@ -1,0 +1,10 @@
+name = "dapo"
+model = "qwen/qwen3.5-2b"
+environment = "math-reasoning"
+benchmarks = ["math500", "gsm8k"]
+variants = ["dapo"]
+steps = 4
+group_size = 4
+max_tokens = 256
+seed = 11
+max_cost_usd = 2.0  # Total across all trainer sessions, including teachers

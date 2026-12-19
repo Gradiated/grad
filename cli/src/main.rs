@@ -32,6 +32,10 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
+        Command::Papers { action } => library::papers(ctx, action).await,
+        Command::Benchmarks {
+            action: cli::BenchmarksCmd::Pull(a),
+        } => library::pull(ctx, "benchmarks", a),
         Command::Envs { action } => envs::envs(ctx, action).await,
         Command::Serve { bundle, port } => {
             direct::run(
