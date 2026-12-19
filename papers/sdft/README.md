@@ -24,9 +24,7 @@ Install [uv](https://docs.astral.sh/uv/) for the isolated Python driver. Forking
 
 ```sh
 brew install gradiated/tap/grad
-grad papers fork sdft
-cd sdft
-grad train --plan
+grad papers fork sdft && cd sdft && grad train --plan
 ```
 
 Read [train.py](train.py) and [paper.toml](paper.toml), then run `grad papers check` to exercise the update with synthetic responses. The [math environment](../../environments/math-reasoning/) includes 16 example questions. Replace its [tasks.jsonl](../../environments/math-reasoning/tasks.jsonl) with your own training data for a meaningful comparison.

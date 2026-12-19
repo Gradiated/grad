@@ -52,6 +52,13 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         assert_eq!(result["revision"], list["revision"]);
         assert!(lock["files"]["train.py"].is_string());
         assert!(root.join("check.py").is_file());
+        assert!(root.join("requirements.txt").is_file());
+        if slug == "dr-grpo" {
+            let managed = invoke(&root, &["runs", "create"]);
+            assert!(!managed.status.success());
+            let err = String::from_utf8_lossy(&managed.stderr);
+            assert!(err.contains("missing --dataset"), "{err}");
+        }
         assert!(root.join("docs/assets/fork-with-grad.svg").is_file());
         let plan = run(&root, &["train", "--plan"]);
         assert_eq!(plan["paper"], *paper);
