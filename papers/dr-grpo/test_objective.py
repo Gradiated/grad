@@ -3,7 +3,8 @@
 import unittest
 
 import grad
-from train import VARIANTS, objective
+from experiments import variants
+from train import objective
 
 
 def response(length, reward):
@@ -17,10 +18,11 @@ def response(length, reward):
 
 class NormalizationTest(unittest.TestCase):
     def test_short_and_long_mistakes(self):
-        for variant, (standardized, fixed) in VARIANTS.items():
+        for variant, settings in variants.items():
+            standardized, fixed = settings["standardize"], settings["fixed_length"]
             with self.subTest(variant=variant):
                 group = [response(2, 0), response(8, 0), response(2, 1)]
-                batch, loss = objective([group], variant, max_tokens=16)
+                batch, loss = objective([group], max_tokens=16, **settings)
                 short, long, correct = list(batch)
                 self.assertAlmostEqual(loss.scale, 1 / 3)
                 self.assertEqual(short.weights[-1], 1 / (16 if fixed else 2))

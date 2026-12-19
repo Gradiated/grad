@@ -1,0 +1,4 @@
+{"prompt": "The ferry left at noon. Fog shut the port at one.", "answer": "The ferry left before the port shut.", "rejected": "Fog kept the ferry in port.", "sections": ["Noon departure.", "Port closed at one."]}
+{"prompt": "Ada planted peas in April. In May they sprouted.", "answer": "Peas sprouted a month after planting.", "rejected": "Peas were planted in May.", "sections": ["Peas planted in April.", "May sprouts."]}
+{"prompt": "The club sold ten tickets online. Two more sold at the door.", "answer": "Twelve tickets sold in total.", "rejected": "Ten tickets sold in total.", "sections": ["Ten online sales.", "Two door sales."]}
+{"prompt": "The dog escaped in the rain. A neighbour returned it dry.", "answer": "A neighbour brought the escaped dog home.", "rejected": "The dog is still missing.", "sections": ["Dog escapes.", "Neighbour returns dog."]}

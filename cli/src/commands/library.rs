@@ -191,7 +191,11 @@ pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
 }
 
 pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
-    if a.spec != Default::default()
+    let mut other = a.spec.clone();
+    let model = other.model.take();
+    let steps = other.max_steps.take();
+    let cap = other.max_cost_usd.take();
+    if other != Default::default()
         || a.qlora
         || a.device.is_some()
         || a.export.is_some()
@@ -204,7 +208,22 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             "Edit paper.toml for paper runs. Use --file or --dataset for a regular recipe.",
         ));
     }
-    let p = Paper::parse(&fs::read_to_string("paper.toml")?)?.select(a.experiment.as_deref())?;
+    let mut p =
+        Paper::parse(&fs::read_to_string("paper.toml")?)?.select(a.experiment.as_deref())?;
+    let mut flags = String::new();
+    if let Some(model) = model {
+        flags.push_str(&format!(" --model {}", super::deploy::shell_quote(&model)));
+        p.model = model;
+    }
+    if let Some(steps) = steps {
+        flags.push_str(&format!(" --max-steps {steps}"));
+        p.steps = steps;
+    }
+    if let Some(cap) = cap {
+        flags.push_str(&format!(" --max-cost-usd {cap}"));
+        p.max_cost_usd = cap;
+    }
+    p.validate()?;
     let experiment = a.experiment.as_deref().unwrap_or("default");
     let env = Path::new("environments").join(&p.environment);
     let mut inputs = BTreeMap::new();
@@ -216,7 +235,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         env.join("environment.py"),
         env.join("tasks.jsonl"),
     ];
-    let helpers = ["post_training.py"].map(PathBuf::from);
+    let helpers = ["post_training.py", "training.py", "experiments.py"].map(PathBuf::from);
     for f in files
         .into_iter()
         .chain(helpers.into_iter().filter(|p| p.exists()))
@@ -312,7 +331,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             p.max_cost_usd
         ));
         ctx.out.line(format!(
-            "Review train.py before running: grad train{local_flag}{experiment_flag}"
+            "Review train.py before running: grad train{local_flag}{experiment_flag}{flags}"
         ));
         if let Some(path) = local_teacher {
             ctx.out.line(format!(

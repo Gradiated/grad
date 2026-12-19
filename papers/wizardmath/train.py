@@ -1,5 +1,7 @@
-from paper_runtime import run
-from post_training import synthesize
+if __package__:
+    from .training import DEFAULT_SAMPLING, synthesize
+else:
+    from training import DEFAULT_SAMPLING, synthesize
 
 
 def build(tasks, ask):
@@ -16,9 +18,11 @@ def build(tasks, ask):
     return zip(harder, solutions, strict=True)
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    synthesize(trainer, tasks, config, build)
+def train(trainer, tasks, *, steps=4, sampling=DEFAULT_SAMPLING):
+    synthesize(trainer, tasks, steps, sampling, build)
 
 
 if __name__ == "__main__":
-    run(train, ["wizardmath"])
+    from paper_runtime import run
+
+    run(train)

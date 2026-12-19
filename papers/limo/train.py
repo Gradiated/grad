@@ -1,16 +1,20 @@
-from paper_runtime import run
-from post_training import supervise
+if __package__:
+    from .training import supervise
+else:
+    from training import supervise
 
 
 def examples(t):
     yield t.prompt, t.metadata["rationale"] + " \\boxed{" + t.expected_output + "}"
 
 
-def train(trainer, env, tasks, config, variant, teacher):
+def train(trainer, tasks, *, steps=4):
     # Keep the most detailed available solutions as a small curation ablation.
     tasks = sorted(tasks, key=lambda t: len(t.metadata["rationale"]), reverse=True)[:8]
-    supervise(trainer, tasks, config, examples)
+    supervise(trainer, tasks, steps, examples)
 
 
 if __name__ == "__main__":
-    run(train, ["limo"])
+    from paper_runtime import run
+
+    run(train)

@@ -10,9 +10,53 @@ grad papers fork dr-grpo && cd dr-grpo && grad train --plan
 
 Git fetches the latest Grad tree. Planning reads local files without signing in or running Python. Review the code, then run `grad papers check` with [uv](https://docs.astral.sh/uv/) installed. It exercises the update with synthetic responses and the Python SDK. The fork’s `requirements.txt` pins the published SDK used to test that revision. Examples marked `torch = true` use PyTorch for the loss.
 
+## Work in Python
+
+A fork gives you an editable `train.py`. Import its functions in a notebook or plug them into a loop you already own. The Grad CLI copies [grad.training](../sdks/python/grad/training.py) from the same commit into the fork as `training.py`, so changing a helper never changes another fork. Use a Python 3.11+ environment with the fork's requirements installed. For a method marked `torch = true`, also install NumPy and PyTorch.
+
+In a Dr. GRPO fork, try these commands after inspecting the source.
+
+```sh
+uv run --with-requirements requirements.txt python train.py --check
+uv run --with-requirements requirements.txt python experiments.py --plan
+uv run --with-requirements requirements.txt python experiments.py --check
+```
+
+The Python entrypoints call the Grad CLI for a static plan and add the keyword arguments in Python. They execute local code, even when previewing. Use `grad train --plan` for a data-only preview. Running either script without a preview or check flag starts training. For a smaller run, pass `--max-steps 1 --max-cost-usd 0.50`. The cost limit covers the entire comparison.
+
+To write a comparison in the same directory, call the method directly with an open trainer and tasks, or let `compare` open one trainer per run. This example uses synthetic responses.
+
+```python
+from paper_runtime import compare
+from train import train
+from training import Sampling
+
+compare(
+    train,
+    check=True,
+    runs={
+        f"group-{size}": {"sampling": Sampling(group_size=size)} for size in (4, 8, 16)
+    },
+)
+```
+
+To combine methods, choose importable directory names with `grad papers fork dr-grpo --out dr_grpo` and `grad papers fork dapo`. In their parent directory, try a fixed divisor with DAPO’s sampling loop.
+
+```python
+from functools import partial
+from dr_grpo.train import objective
+from dapo.training import Sampling, rl
+
+
+def hybrid(trainer, env, tasks):
+    sampling = Sampling(group_size=8)
+    loss = partial(objective, max_tokens=sampling.max_tokens)
+    rl(trainer, env, tasks, 4, sampling, loss, dynamic=True)
+```
+
 ## One paper, several experiments
 
-The [citation index](CITATIONS.md) links to the methods and explains which studies need more infrastructure. Each paper is a folder. An experiment picks the settings and variants to compare. Each variant trains independently and exports its own checkpoint.
+The [citation index](CITATIONS.md) links to all 100 methods and reduced studies. Each paper is a folder. An experiment picks the settings and variants to compare. Each variant trains independently and exports its own checkpoint.
 
 Inside the Dr. GRPO fork, try these in order.
 
@@ -27,7 +71,7 @@ grad eval --latest --experiment ablation --limit 8 --plan
 
 The first plan compares two runs. The second isolates both changes in four runs. For a different question try `--experiment long-answers`. The top-level budget covers the whole selected experiment, including any teacher. Training runs sequentially. Results appear in `.grad/runs/`. Grad updates the per-experiment and overall latest references only after all variants export. Use `--experiment default` to retrieve the main comparison.
 
-To add a comparison, append a section such as this to Dr. GRPO’s `paper.toml`. Names in `variants` must exist in the training code. All remaining settings inherit from the paper. You can override the model, environment, benchmarks, step count, group size, token limit and seed. The fork pulls dependencies for every experiment.
+To add a comparison, append a section such as this to Dr. GRPO’s `paper.toml`. For a new variant, put its keyword arguments in `experiments.py`. Named comparisons in the manifest only select those variants. All remaining settings inherit from the paper. You can override the model, environment, benchmarks, step count, group size, token limit and seed. The fork pulls dependencies for every experiment.
 
 ```toml
 [experiments.only-length]

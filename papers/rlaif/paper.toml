@@ -1,0 +1,10 @@
+name = "rlaif"
+model = "qwen/qwen3.5-2b"
+environment = "preferences"
+benchmarks = ["ifeval"]
+variants = ["provided", "ai"]
+steps = 4
+group_size = 1
+max_tokens = 256
+seed = 11
+max_cost_usd = 2.0

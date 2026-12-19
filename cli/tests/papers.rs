@@ -45,7 +45,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         .filter_map(|dir| dir.ok())
         .filter(|dir| dir.path().join("paper.toml").is_file())
         .count();
-    assert!(expected >= 59);
+    assert!(expected >= 104);
     assert_eq!(
         papers.len(),
         expected,
@@ -63,6 +63,10 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         assert_eq!(result["revision"], list["revision"]);
         assert!(lock["files"]["train.py"].is_string());
         assert!(root.join("check.py").is_file());
+        assert_eq!(
+            fs::read(root.join("training.py")).unwrap(),
+            include_bytes!("../../sdks/python/grad/training.py").as_slice()
+        );
         assert!(root.join("requirements.txt").is_file());
         if slug == "dr-grpo" {
             let ablation = run(&root, &["train", "--experiment", "ablation", "--plan"]);
@@ -79,6 +83,26 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
                     .status
                     .success()
             );
+            let override_plan = run(
+                &root,
+                &[
+                    "train",
+                    "--plan",
+                    "--model",
+                    "custom@1",
+                    "--max-steps",
+                    "2",
+                    "--max-cost-usd",
+                    "0.25",
+                ],
+            );
+            assert_eq!(override_plan["paper"]["model"], "custom@1");
+            assert_eq!(override_plan["paper"]["steps"], 2);
+            assert_eq!(override_plan["paper"]["max_cost_usd"], 0.25);
+            assert!(!invoke(&root, &["train", "--plan", "--max-steps", "0"])
+                .status
+                .success());
+            assert!(override_plan["input_sha256"]["experiments.py"].is_string());
             let managed = invoke(&root, &["runs", "create"]);
             assert!(!managed.status.success());
             let err = String::from_utf8_lossy(&managed.stderr);

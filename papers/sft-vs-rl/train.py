@@ -1,6 +1,9 @@
 import grad
-from paper_runtime import normalized_ppo, rl, run
-from post_training import supervise
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, normalized_ppo, rl, supervise
+else:
+    from training import DEFAULT_SAMPLING, normalized_ppo, rl, supervise
 
 
 def objective(groups):
@@ -8,12 +11,12 @@ def objective(groups):
     return batch, normalized_ppo(batch) if batch else None
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    if variant == "sft":
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING, supervised=False):
+    if supervised:
         supervise(
             trainer,
             tasks,
-            config,
+            steps,
             lambda t: [
                 (
                     t.prompt,
@@ -22,8 +25,10 @@ def train(trainer, env, tasks, config, variant, teacher):
             ],
         )
     else:
-        rl(trainer, env, tasks, config, objective)
+        rl(trainer, env, tasks, steps, sampling, objective)
 
 
 if __name__ == "__main__":
-    run(train, ["sft", "grpo"])
+    from paper_runtime import run
+
+    run(train)

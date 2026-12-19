@@ -1,16 +1,20 @@
-from paper_runtime import run
-from post_training import supervise
+if __package__:
+    from .training import supervise
+else:
+    from training import supervise
 
 
 def examples(t):
     yield t.prompt, t.expected_output
 
 
-def train(trainer, env, tasks, config, variant, teacher):
+def train(trainer, tasks, *, steps=4):
     # Use a small set with distinct tasks. Keep the first demonstration per prompt.
     tasks = list({t.prompt: t for t in reversed(tasks)}.values())
-    supervise(trainer, tasks, config, examples)
+    supervise(trainer, tasks, steps, examples)
 
 
 if __name__ == "__main__":
-    run(train, ["lima"])
+    from paper_runtime import run
+
+    run(train)

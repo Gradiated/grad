@@ -1,5 +1,9 @@
 import grad
-from paper_runtime import normalized_ppo, rl, run
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, normalized_ppo, rl
+else:
+    from training import DEFAULT_SAMPLING, normalized_ppo, rl
 
 
 def objective(groups):
@@ -7,9 +11,11 @@ def objective(groups):
     return batch, normalized_ppo(batch) if batch else None
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    rl(trainer, env, tasks, config, objective)
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
+    rl(trainer, env, tasks, steps, sampling, objective)
 
 
 if __name__ == "__main__":
-    run(train, ["grpo"])
+    from paper_runtime import run
+
+    run(train)

@@ -1,0 +1,10 @@
+name = "retool"
+model = "qwen/qwen3.5-2b"
+environment = "arithmetic-tool"
+benchmarks = ["gsm8k"]
+variants = ["retool"]
+steps = 4
+group_size = 4
+max_tokens = 256
+seed = 11
+max_cost_usd = 2.0

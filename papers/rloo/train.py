@@ -1,5 +1,9 @@
 import grad
-from paper_runtime import rl, run
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, rl
+else:
+    from training import DEFAULT_SAMPLING, rl
 
 
 def objective(groups):
@@ -9,9 +13,11 @@ def objective(groups):
     ) if batch else None
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    rl(trainer, env, tasks, config, objective)
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
+    rl(trainer, env, tasks, steps, sampling, objective)
 
 
 if __name__ == "__main__":
-    run(train, ["rloo"])
+    from paper_runtime import run
+
+    run(train)

@@ -1,19 +1,24 @@
 """Shared mechanics for the editable examples. Keep the experiment in train.py."""
 
+import argparse
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import random
+import re
 import shlex
+import subprocess
 import sys
 import time
 from contextlib import ExitStack
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
 import grad
-from grad import losses, optim
+from training import Sampling
 
 
 def load_environment(name):
@@ -27,134 +32,6 @@ def load_environment(name):
     if not tasks:
         raise ValueError(f"{folder}/tasks.jsonl needs at least one task")
     return module.build(tasks), tasks
-
-
-def normalized_ppo(batch, *, budget=None):
-    """Mean over responses. A fixed budget removes the per-response length divisor."""
-    for datum in batch:
-        divisor = budget or sum(datum.weights)
-        if divisor <= 0:
-            raise ValueError("Completion has no trainable tokens")
-        datum.weights = [w / divisor for w in datum.weights]
-    # Explicit scale prevents the trainer from renormalizing the token weights.
-    return losses.PPO(scale=1 / len(batch))
-
-
-def log(trainer, step, metrics):
-    trainer.log_metrics(metrics, step=step)
-    display = (
-        "reward",
-        "loss",
-        "correct_tokens",
-        "incorrect_tokens",
-        "distill_tokens",
-        "truncation_rate",
-        "error_rate",
-    )
-    print(
-        f"step {step}  "
-        + "  ".join(f"{k}={metrics[k]:.4g}" for k in display if k in metrics),
-        file=sys.stderr,
-    )
-
-
-def task_batch(tasks, index):
-    # Rotate through a partial final batch without losing or duplicating a task.
-    start = index * 4 % len(tasks)
-    return (tasks[start : start + 4] + tasks[: max(0, start + 4 - len(tasks))])[
-        : len(tasks)
-    ]
-
-
-def rl(
-    trainer,
-    env,
-    tasks,
-    config,
-    objective,
-    *,
-    dynamic=False,
-    updates_per_batch=1,
-    revisit=False,
-):
-    """Reuse the original sampling logprobs across updates, bounded by the step budget."""
-    updates = 0
-    for step in range(0, config["steps"], updates_per_batch):
-        index = step // updates_per_batch
-        if revisit:
-            # Give a learned critic another rollout on the same prefixes.
-            index //= 2
-        options = {
-            "group_size": config["group_size"],
-            "max_tokens": config["max_tokens"],
-            "temperature": 1.0,
-            # Keep the short example budget available for the visible answer.
-            "thinking": "off",
-            "seed": config["seed"] + step,
-        }
-        if dynamic:
-            start = (index * 4) % len(tasks)
-            groups = env.sample_varied_groups(
-                trainer,
-                tasks=tasks[start:] + tasks[:start],
-                target_groups=min(4, len(tasks)),
-                **options,
-            )
-        else:
-            groups = env.rollout_groups(
-                trainer, tasks=task_batch(tasks, index), **options
-            )
-        if not groups:
-            print(f"Batch {step + 1}: no varied groups", file=sys.stderr)
-            continue
-        # Score lengths before objectives can shape the binary reward or reweight tokens.
-        length_metrics = {}
-        for correct, label in [
-            (True, "correct_tokens"),
-            (False, "incorrect_tokens"),
-        ]:
-            lengths = [
-                sum(sum(s.weights) for s in t.segments)
-                for g in groups
-                for t in g
-                if not t.failed and (t.reward == 1) == correct
-            ]
-            if lengths:
-                length_metrics[label] = sum(lengths) / len(lengths)
-        batch, loss = objective(groups)
-        if not batch:
-            capped = sum(t.finish_reason == "length" for group in groups for t in group)
-            print(
-                f"Batch {step + 1}: no mixed rewards ({capped} answers hit max_tokens)",
-                file=sys.stderr,
-            )
-            continue
-        for _ in range(min(updates_per_batch, config["steps"] - step)):
-            fb = trainer.forward_backward(batch, loss=loss).result()
-            result = trainer.optim_step(optim.AdamW(lr="auto", objective="rl")).result()
-            updates += 1
-            metrics = {"reward": grad.mean_reward(groups), "loss": fb.loss}
-            metrics.update(length_metrics)
-            log(trainer, result.step, metrics)
-    if not updates:
-        raise ValueError(
-            "No trainable groups. Check the reward, try harder or easier questions, or raise max_tokens if answers were truncated."
-        )
-
-
-def distill(trainer, tasks, config, distiller):
-    for step in range(config["steps"]):
-        result = distiller.step(
-            [t.prompt for t in task_batch(tasks, step)],
-            sample={
-                "num_samples": config["group_size"],
-                "thinking": "off",
-                "max_tokens": config["max_tokens"],
-                "seed": config["seed"] + step,
-            },
-            optim=optim.AdamW(lr="auto", objective="rl"),
-        )
-        log(trainer, result.optim_step.step, result.metrics)
 
 
 class LocalTeacher:
@@ -188,13 +65,122 @@ class LocalTeacher:
         return scores
 
 
-def run(train, variants):
-    """Read the exact plan supplied by grad train. Emit a single, machine-readable result."""
-    plan = json.load(sys.stdin)
+def parameters(train, config, runs=None):
+    """Bind all calls before opening a trainer. Catch misspellings before spending."""
+    if runs is None:
+        if Path("experiments.py").is_file():
+            from experiments import variants
+
+            runs = {name: variants[name] for name in config["variants"]}
+        else:
+            runs = {config["name"]: {}}
+    if not runs or list(runs) != config["variants"]:
+        raise ValueError("Define each selected run in experiments.py")
+    signature = inspect.signature(train)
+    calls = {}
+    for name, options in runs.items():
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
+            raise ValueError(f"Invalid run name: {name}")
+        kwargs = dict(options)
+        if kwargs.keys() & {"steps", "env", "teacher"}:
+            raise ValueError(
+                "Choose steps, environment and teacher for the whole experiment"
+            )
+        if "steps" in signature.parameters:
+            kwargs["steps"] = config["steps"]
+        if "sampling" in signature.parameters:
+            kwargs.setdefault(
+                "sampling",
+                Sampling(config["group_size"], config["max_tokens"], config["seed"]),
+            )
+        for key in ("env", "teacher"):
+            if key in signature.parameters:
+                kwargs[key] = None
+        signature.bind(None, None, **kwargs)
+        calls[name] = kwargs
+    return calls
+
+
+def invoke(train, trainer, tasks, kwargs, env, teacher):
+    bound = kwargs.copy()
+    if "env" in bound:
+        bound["env"] = env
+    if "teacher" in bound:
+        bound["teacher"] = teacher
+    return train(trainer, list(tasks), **bound)
+
+
+def run(train, *, runs=None):
+    """Entrypoint for the supervised CLI driver and for python train.py."""
+    if os.environ.pop("GRAD_PAPER_DRIVER", None) == "1":
+        return execute(train, json.load(sys.stdin), runs)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--experiment")
+    parser.add_argument("--local", action="store_true")
+    parser.add_argument("--model")
+    parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--max-cost-usd", type=float)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--plan", dest="preview", action="store_true")
+    action.add_argument("--check", action="store_true")
+    return compare(train, runs=runs, **vars(parser.parse_args()))
+
+
+def compare(
+    train,
+    *,
+    runs=None,
+    experiment=None,
+    model=None,
+    max_steps=None,
+    max_cost_usd=None,
+    local=False,
+    check=False,
+    preview=False,
+):
+    """Launch Python variants with a single total cap and the same planner as the CLI."""
+    if experiment and runs is not None:
+        raise ValueError("Choose either Python runs or a named experiment")
+    cmd = ["grad", "train", "--plan", "--json"]
+    for flag, value in (
+        ("--experiment", experiment),
+        ("--model", model),
+        ("--max-steps", max_steps),
+        ("--max-cost-usd", max_cost_usd),
+    ):
+        if value is not None:
+            cmd.extend([flag, str(value)])
+    if local:
+        cmd.append("--local")
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, check=True)
+    plan = json.loads(result.stdout)["data"]
+    if runs is not None:
+        plan["paper"]["variants"] = list(runs)
+        plan["experiment"] = "python"
+    return execute(train, plan, runs, check=check, preview=preview)
+
+
+def execute(train, plan, runs=None, *, check=False, preview=False):
     config = plan["paper"]
     experiment = plan.get("experiment", "default")
-    if not set(config["variants"]) <= set(variants):
-        raise ValueError(f"Unknown variant. Choose from {variants}")
+    calls = parameters(train, config, runs)
+    plan["parameters"] = {
+        label: {
+            k: asdict(v) if is_dataclass(v) else v
+            for k, v in kwargs.items()
+            if k not in ("teacher", "env")
+        }
+        for label, kwargs in calls.items()
+    }
+    if preview:
+        print(json.dumps(plan, indent=2))
+        return plan
+    if check:
+        from check import check as verify
+
+        result = verify(config, train, runs)
+        print(json.dumps(result))
+        return result
     env, tasks = load_environment(config["environment"])
     # uv may have installed dependencies between planning and this process.
     # Check all sources after reading them and before opening a paid session.
@@ -253,7 +239,7 @@ def run(train, variants):
                     print(trainer.console_url, file=sys.stderr)
                 trainer.wait_ready(timeout_s=600)
                 print("Trainer ready. Sampling answers…", file=sys.stderr)
-                train(trainer, env, tasks, config, variant, teacher)
+                invoke(train, trainer, tasks, calls[variant], env, teacher)
                 artifact = trainer.export(name=name).result().ref
                 outputs[variant] = {
                     "trainer": trainer.id,
@@ -264,14 +250,17 @@ def run(train, variants):
                 print(f"Exported {artifact}", file=sys.stderr)
     # Promote only complete comparisons. A failed export leaves the last one usable.
     latest = {
-        "experiment": experiment,
+        "experiment": experiment if runs is None else "default",
         "paper": config["name"],
         "workspace_id": workspace_id,
         "base_url": client.base_url,
         "models": [output["artifact"] for output in outputs.values()],
         "path": str(folder),
     }
-    for filename in (f"latest-{experiment}.json", "latest.json"):
+    filenames = ["latest.json"]
+    if runs is None:
+        filenames.append(f"latest-{experiment}.json")
+    for filename in filenames:
         marker = folder / "latest.json"
         marker.write_text(json.dumps(latest, indent=2))
         marker.replace(Path(".grad") / filename)
@@ -305,10 +294,15 @@ def run(train, variants):
                 *profile,
                 "eval",
                 "--latest",
-                *(["--experiment", experiment] if config.get("experiments") else []),
+                *(
+                    ["--experiment", experiment]
+                    if runs is None and config.get("experiments")
+                    else []
+                ),
                 "--limit",
                 "8",
                 "--plan",
             ]
         )
     print(json.dumps(result))
+    return result

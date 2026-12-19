@@ -1,7 +1,10 @@
 import grad
 import torch.nn.functional as F
-from paper_runtime import run
-from post_training import PairLoss, chat, task_batch, update
+
+if __package__:
+    from .training import PairLoss, chat, task_batch, update
+else:
+    from training import PairLoss, chat, task_batch, update
 
 CHECK_STEPS = 2  # Exercise both supervised and preference updates.
 
@@ -10,11 +13,11 @@ def objective(total, mean, ratios):
     return -F.logsigmoid(0.1 * (ratios[:, 0] - ratios[:, 1]))
 
 
-def train(trainer, env, tasks, config, variant, teacher):
+def train(trainer, tasks, *, steps=4):
     # The reference stays fixed at the initial weights of this trainer.
-    for i in range(config["steps"]):
+    for i in range(steps):
         batch = task_batch(tasks, i)
-        if i < max(1, config["steps"] // 2):
+        if i < max(1, steps // 2):
             update(
                 trainer,
                 [chat(t.prompt, t.expected_output) for t in batch],
@@ -32,4 +35,6 @@ def train(trainer, env, tasks, config, variant, teacher):
 
 
 if __name__ == "__main__":
-    run(train, ["tulu-3"])
+    from paper_runtime import run
+
+    run(train)

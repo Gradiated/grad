@@ -1,5 +1,7 @@
-from paper_runtime import run
-from post_training import supervise
+if __package__:
+    from .training import supervise
+else:
+    from training import supervise
 
 
 def examples(t):
@@ -7,9 +9,11 @@ def examples(t):
     yield "explain: " + t.prompt, t.metadata["rationale"]
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    supervise(trainer, tasks, config, examples)
+def train(trainer, tasks, *, steps=4):
+    supervise(trainer, tasks, steps, examples)
 
 
 if __name__ == "__main__":
-    run(train, ["distill-step-by-step"])
+    from paper_runtime import run
+
+    run(train)

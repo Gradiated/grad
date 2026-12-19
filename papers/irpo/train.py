@@ -1,17 +1,20 @@
 import torch.nn.functional as F
-from paper_runtime import run
-from post_training import PairLoss, chat, rollouts, update
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, PairLoss, chat, rollouts, update
+else:
+    from training import DEFAULT_SAMPLING, PairLoss, chat, rollouts, update
 
 
 def objective(total, mean, ratios):
     return -F.logsigmoid(0.1 * (ratios[:, 0] - ratios[:, 1])) - 0.1 * mean[:, 0]
 
 
-def train(trainer, env, tasks, config, variant, teacher):
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
     updates = 0
-    for i in range(config["steps"]):
+    for i in range(steps):
         batch = []
-        for group in rollouts(trainer, env, tasks, config, i):
+        for group in rollouts(trainer, env, tasks, sampling, i):
             valid = [t for t in group if not t.failed]
             good = next((t for t in valid if t.reward == 1), None)
             bad = next((t for t in valid if t.reward == 0), None)
@@ -30,4 +33,6 @@ def train(trainer, env, tasks, config, variant, teacher):
 
 
 if __name__ == "__main__":
-    run(train, ["irpo"])
+    from paper_runtime import run
+
+    run(train)

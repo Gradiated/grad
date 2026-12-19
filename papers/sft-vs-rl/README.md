@@ -48,3 +48,7 @@ These are small-model transfer checks. They use Grad’s decoding settings and g
 grad datasets import benchmark gsm8k
 grad eval --latest --limit 8 --plan
 ```
+
+## Edit the Python
+
+Import `train` from [train.py](train.py) to use your own trainer and tasks. To exercise your edits with synthetic responses inside the fork, run `uv run --with-requirements requirements.txt python train.py --check`. Edit the named runs in [experiments.py](experiments.py).

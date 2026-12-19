@@ -1,0 +1,4 @@
+{"prompt": "example (n : Nat) : n + 0 = n := by", "answer": "exact h", "lemma": "have h : n + 0 = n := Nat.add_zero n"}
+{"prompt": "example (a b : Prop) (h : a ∧ b) : b := by", "answer": "exact hb", "lemma": "have hb : b := h.right"}
+{"prompt": "example (a b : Prop) (ha : a) : b ∨ a := by", "answer": "exact h", "lemma": "have h : b ∨ a := Or.inr ha"}
+{"prompt": "example (a b c : Prop) (h : a → b) (g : b → c) (x : a) : c := by", "answer": "exact g y", "lemma": "have y : b := h x"}

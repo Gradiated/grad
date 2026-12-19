@@ -1,0 +1,4 @@
+{"prompt": "Ada works for Oak.", "answer": "Ada | Oak", "schema": "employee | employer"}
+{"prompt": "Milo lives in Rome.", "answer": "Rome", "schema": "city"}
+{"prompt": "Lia met Kim.", "answer": "Lia, Kim", "schema": "people"}
+{"prompt": "The fair starts on Friday.", "answer": "Friday", "schema": "day"}

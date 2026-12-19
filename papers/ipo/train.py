@@ -1,5 +1,7 @@
-from paper_runtime import run
-from post_training import preferences
+if __package__:
+    from .training import preferences
+else:
+    from training import preferences
 
 
 def objective(total, mean, ratios):
@@ -9,9 +11,11 @@ def objective(total, mean, ratios):
     return (ratios[:, 0] - ratios[:, 1] - target).square()
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    preferences(trainer, tasks, config, objective, reference=True)
+def train(trainer, tasks, *, steps=4):
+    preferences(trainer, tasks, steps, objective, reference=True)
 
 
 if __name__ == "__main__":
-    run(train, ["ipo"])
+    from paper_runtime import run
+
+    run(train)

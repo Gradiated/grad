@@ -1,0 +1,4 @@
+{"prompt": "Start at 0. Reach 1.", "answer": "right", "goal": 1}
+{"prompt": "Start at 0. Reach 2.", "answer": "right", "goal": 2}
+{"prompt": "Start at 0. Reach -1.", "answer": "left", "goal": -1}
+{"prompt": "Start at 0. Reach -2.", "answer": "left", "goal": -2}

@@ -1,6 +1,9 @@
 from grad.trainers import _values
-from paper_runtime import run
-from post_training import chat, supervise
+
+if __package__:
+    from .training import chat, supervise
+else:
+    from training import chat, supervise
 
 
 def difficulty(trainer, t):
@@ -16,12 +19,14 @@ def difficulty(trainer, t):
     return nll(batch[0], scores[0]) - nll(batch[1], scores[1])
 
 
-def train(trainer, env, tasks, config, variant, teacher):
+def train(trainer, tasks, *, steps=4):
     scored = [(difficulty(trainer, t), t) for t in tasks]
     ranked = sorted((p for p in scored if p[0] <= 0), key=lambda p: -p[0])
     selected = [t for _, t in ranked[: max(1, len(tasks) // 2)]]
-    supervise(trainer, selected, config, lambda t: [(t.prompt, t.expected_output)])
+    supervise(trainer, selected, steps, lambda t: [(t.prompt, t.expected_output)])
 
 
 if __name__ == "__main__":
-    run(train, ["ifd"])
+    from paper_runtime import run
+
+    run(train)

@@ -20,7 +20,7 @@ from grad.trainers import (
     SampledPrompt,
     SampleResult,
 )
-from paper_runtime import load_environment
+from paper_runtime import invoke, load_environment, parameters
 
 
 def resolved(value):
@@ -38,7 +38,7 @@ class Fixture:
     step = 0
 
     def __init__(self, tasks):
-        self.answers = {t.prompt: t.expected_output for t in tasks}
+        self.tasks = {t.prompt: t for t in tasks}
 
     def info(self):
         return {
@@ -49,18 +49,28 @@ class Fixture:
         }
 
     def turn(self, req):
-        answer = self.answers[
-            req.messages[-1]["content"]
-            .split(" The answer is ")[0]
+        prompt = next(m["content"] for m in req.messages if m["role"] == "user")
+        original = (
+            prompt.split(" The answer is ")[0]
             .split("\nFirst answer:")[0]
-        ]
+            .split("\nContinue:")[0]
+        )
+        task = self.tasks[original]
         good = ((req.seed or 0) // 1000) % 2 == 0
-        reply = "\\boxed{" + (answer if good else "999999") + "}"
+        answer = task.expected_output if good else "999999"
+        reply = "\\boxed{" + answer + "}"
+        first = not any(m["role"] == "assistant" for m in req.messages)
+        if "goal" in task.metadata:
+            reply = answer
+        elif first and "query" in task.metadata:
+            reply = "SEARCH " + task.metadata["query"]
+        elif first and "expression" in task.metadata:
+            reply = task.metadata["expression"]
         tokens = [4, 5] if good else [6, 7, 8, 9]
         return TurnResult(
             message={"role": "assistant", "content": reply},
             text=reply,
-            prompt_tokens=[1, 2, 3],
+            prompt_tokens=[*(req.tokens or []), 1, 2, 3],
             tokens=tokens,
             logprobs=[-0.4] * len(tokens),
         )
@@ -75,19 +85,27 @@ class Fixture:
                             Sample(
                                 tokens=[4, 5],
                                 logprobs=[-0.6, -0.4],
-                                text="example",
+                                text="5 + 2"
+                                if "expression like"
+                                in prompt["messages"][-1]["content"]
+                                else "example",
                                 finish_reason="stop",
                             )
                         ],
                     )
-                    for _ in prompts
+                    for prompt in prompts
                 ]
             )
         )
 
     def forward(self, data, **kw):
         return resolved(
-            ForwardResult(logprobs=[[0.0] + [-0.3] * (len(d.tokens) - 1) for d in data])
+            ForwardResult(
+                logprobs=[
+                    [0.0] + [-(0.3, 0.5, 0.2)[i % 3]] * (len(d.tokens) - 1)
+                    for i, d in enumerate(data)
+                ]
+            )
         )
 
     def render(self, data):
@@ -152,7 +170,7 @@ class Fixture:
         assert all(math.isfinite(x) for x in metrics.values())
 
 
-def check(config):
+def check(config, method=train.train, runs=None):
     suite = unittest.defaultTestLoader.discover(".", pattern="test_*.py")
     if (
         suite.countTestCases()
@@ -162,10 +180,10 @@ def check(config):
     env, tasks = load_environment(config["environment"])
     steps = getattr(train, "CHECK_STEPS", 1)
     config.update(steps=steps, max_tokens=64, seed=42)
-    for variant in config["variants"]:
+    for kwargs in parameters(method, config, runs).values():
         trainer = Fixture(tasks)
         teacher = grad.TrainerTeacher(trainer) if config["teacher"] else None
-        train.train(trainer, env, tasks, config, variant, teacher)
+        invoke(method, trainer, tasks, kwargs, env, teacher)
         assert trainer.updates == steps, f"Expected {steps} optimizer updates"
     return {"checked": config["variants"], "synthetic": True}
 

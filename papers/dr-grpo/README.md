@@ -81,3 +81,7 @@ This small-model example uses Qwen3.5-2B and synthetic math tasks. It demonstrat
 ## When to use it
 
 Try Dr. GRPO when your model spends more tokens on problems it still gets wrong. Compare lengths on the problems both models missed and count answers that hit the token limit.
+
+## Edit the Python
+
+Import `train` from [train.py](train.py) to use your own trainer and tasks. To exercise your edits with synthetic responses inside the fork, run `uv run --with-requirements requirements.txt python train.py --check`. Edit the named runs in [experiments.py](experiments.py). The group-size comparison uses ordinary Python. Run `uv run --with-requirements requirements.txt python experiments.py --plan` to see the arguments for groups of 4, 8 and 16.

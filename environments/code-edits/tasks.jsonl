@@ -1,0 +1,4 @@
+{"prompt": "Return the square.", "before": "def f(x): return x", "answer": "def f(x): return x*x"}
+{"prompt": "Subtract the second argument.", "before": "def f(x,y): return x+y", "answer": "def f(x,y): return x-y"}
+{"prompt": "Keep the first two items.", "before": "def head(xs): return xs[0]", "answer": "def head(xs): return xs[:2]"}
+{"prompt": "Strip leading and trailing spaces only.", "before": "def clean(x): return x.replace(\" \", \"\")", "answer": "def clean(x): return x.strip()"}

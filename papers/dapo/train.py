@@ -1,5 +1,9 @@
 import grad
-from paper_runtime import rl, run
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, rl
+else:
+    from training import DEFAULT_SAMPLING, rl
 
 
 def objective(groups):
@@ -7,9 +11,20 @@ def objective(groups):
     return batch, grad.losses.PPO(clip_low=0.2, clip_high=0.28) if batch else None
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    rl(trainer, env, tasks, config, objective, dynamic=True, updates_per_batch=2)
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
+    rl(
+        trainer,
+        env,
+        tasks,
+        steps,
+        sampling,
+        objective,
+        dynamic=True,
+        updates_per_batch=2,
+    )
 
 
 if __name__ == "__main__":
-    run(train, ["dapo"])
+    from paper_runtime import run
+
+    run(train)

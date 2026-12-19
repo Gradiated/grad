@@ -50,3 +50,7 @@ Evaluation has a separate sampler budget. Keep the terminal open. For local runs
 ## Models and datasets
 
 This small-model example uses Qwen3.5-2B with a Qwen3.5-4B teacher and synthetic math tasks. It demonstrates the method and makes no claim to reproduce the published scores.
+
+## Edit the Python
+
+Import `train` from [train.py](train.py) to use your own trainer and tasks. To exercise your edits with synthetic responses inside the fork, run `uv run --with-requirements requirements.txt python train.py --check`.

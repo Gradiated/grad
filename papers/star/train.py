@@ -1,12 +1,15 @@
 import grad
-from paper_runtime import run
-from post_training import chat, rollouts, update
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, chat, rollouts, update
+else:
+    from training import DEFAULT_SAMPLING, chat, rollouts, update
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    for i in range(config["steps"]):
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
+    for i in range(steps):
         batch = []
-        for group in rollouts(trainer, env, tasks, config, i):
+        for group in rollouts(trainer, env, tasks, sampling, i):
             good = next((t for t in group if not t.failed and t.reward == 1), None)
             if good:
                 batch.extend(grad.Datum.from_trajectory(good))
@@ -25,10 +28,10 @@ def train(trainer, env, tasks, config, variant, teacher):
                 trainer,
                 tasks=[hinted],
                 group_size=1,
-                max_tokens=config["max_tokens"],
+                max_tokens=sampling.max_tokens,
                 thinking="off",
                 temperature=1.0,
-                seed=config["seed"] + i + 1000,
+                seed=sampling.seed + i + 1000,
             )
             for retry in retries[0]:
                 if not retry.failed and retry.reward == 1:
@@ -37,4 +40,6 @@ def train(trainer, env, tasks, config, variant, teacher):
 
 
 if __name__ == "__main__":
-    run(train, ["star"])
+    from paper_runtime import run
+
+    run(train)

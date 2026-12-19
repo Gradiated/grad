@@ -105,6 +105,7 @@ impl Library {
                 "benchmarks",
                 "environments",
                 "docs/assets",
+                "sdks/python/grad/training.py",
             ],
         )?;
         let mut files = BTreeMap::new();
@@ -179,6 +180,10 @@ impl Library {
     fn checkout(&self, name: &str, root: &Path) -> CliResult<Paper> {
         let paper = self.paper(name)?;
         self.copy("papers/_shared/", root)?;
+        let helpers = "sdks/python/grad/training.py";
+        if self.files.contains_key(helpers) {
+            fs::write(root.join("training.py"), self.read(helpers)?)?;
+        }
         self.copy(&format!("papers/{name}/"), root)?;
         let mut paths = std::collections::BTreeSet::new();
         for selected in
@@ -324,7 +329,7 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             ctx.out.line(format!("  benchmarks/{benchmark}"));
         }
         ctx.out
-            .line("  Edit paper.toml to change the experiment. No compute started.\n");
+            .line("  Edit train.py to change the method. No compute started.\n");
         result["paper"] = json!(paper);
     }
     ctx.out.line(format!(

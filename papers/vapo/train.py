@@ -4,7 +4,11 @@ from collections import defaultdict
 from hashlib import blake2b
 
 import grad
-from paper_runtime import rl, run
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, rl
+else:
+    from training import DEFAULT_SAMPLING, rl
 
 
 def objective(groups, values):
@@ -43,17 +47,20 @@ def objective(groups, values):
     return batch, grad.losses.PPO(clip_low=0.2, clip_high=0.28)
 
 
-def train(trainer, env, tasks, config, variant, teacher):
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
     values = {}
     rl(
         trainer,
         env,
         tasks,
-        config,
+        steps,
+        sampling,
         lambda groups: objective(groups, values),
         revisit=True,
     )
 
 
 if __name__ == "__main__":
-    run(train, ["vapo"])
+    from paper_runtime import run
+
+    run(train)

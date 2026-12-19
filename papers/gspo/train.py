@@ -1,5 +1,9 @@
 import grad
-from paper_runtime import rl, run
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, rl
+else:
+    from training import DEFAULT_SAMPLING, rl
 
 
 class SequenceLoss(grad.losses.CustomLoss):
@@ -28,9 +32,11 @@ def objective(groups):
     return batch, SequenceLoss() if batch else None
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    rl(trainer, env, tasks, config, objective, updates_per_batch=2)
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
+    rl(trainer, env, tasks, steps, sampling, objective, updates_per_batch=2)
 
 
 if __name__ == "__main__":
-    run(train, ["gspo"])
+    from paper_runtime import run
+
+    run(train)

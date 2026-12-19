@@ -1,17 +1,22 @@
 import torch.nn.functional as F
-from paper_runtime import run
-from post_training import PairLoss, chat, rollouts, task_batch, update
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, PairLoss, chat, rollouts, task_batch, update
+else:
+    from training import DEFAULT_SAMPLING, PairLoss, chat, rollouts, task_batch, update
 
 
 def objective(total, mean, ratios):
     return -F.logsigmoid(0.1 * (ratios[:, 0] - ratios[:, 1]))
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    for i in range(config["steps"]):
+def train(trainer, tasks, *, steps=4, env, sampling=DEFAULT_SAMPLING):
+    for i in range(steps):
         batch = []
         for task, group in zip(
-            task_batch(tasks, i), rollouts(trainer, env, tasks, config, i), strict=True
+            task_batch(tasks, i),
+            rollouts(trainer, env, tasks, sampling, i),
+            strict=True,
         ):
             for t in group:
                 if (
@@ -29,4 +34,6 @@ def train(trainer, env, tasks, config, variant, teacher):
 
 
 if __name__ == "__main__":
-    run(train, ["spin"])
+    from paper_runtime import run
+
+    run(train)

@@ -1,6 +1,9 @@
 import torch.nn.functional as F
-from paper_runtime import run
-from post_training import preferences
+
+if __package__:
+    from .training import preferences
+else:
+    from training import preferences
 
 
 def objective(total, mean, ratios):
@@ -10,9 +13,11 @@ def objective(total, mean, ratios):
     return -(2 / beta) * F.logsigmoid(-beta * ratios[:, 1])
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    preferences(trainer, tasks, config, objective, reference=True)
+def train(trainer, tasks, *, steps=4):
+    preferences(trainer, tasks, steps, objective, reference=True)
 
 
 if __name__ == "__main__":
-    run(train, ["npo"])
+    from paper_runtime import run
+
+    run(train)

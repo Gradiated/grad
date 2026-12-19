@@ -2,15 +2,18 @@
 
 import grad
 from grad.validators import math_equivalence_matches
-from paper_runtime import run
-from post_training import generate, task_batch, update
+
+if __package__:
+    from .training import DEFAULT_SAMPLING, generate, task_batch, update
+else:
+    from training import DEFAULT_SAMPLING, generate, task_batch, update
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    for i in range(config["steps"]):
+def train(trainer, tasks, *, env, steps=4, sampling=DEFAULT_SAMPLING):
+    for i in range(steps):
         batch = task_batch(tasks, i)
         drafts = generate(
-            trainer, [t.prompt for t in batch], config, config["seed"] + i
+            trainer, [t.prompt for t in batch], sampling, sampling.seed + i
         )
         revised = [
             grad.Task(
@@ -23,11 +26,11 @@ def train(trainer, env, tasks, config, variant, teacher):
         groups = env.rollout_groups(
             trainer,
             tasks=revised,
-            group_size=config["group_size"],
-            max_tokens=config["max_tokens"],
+            group_size=sampling.group_size,
+            max_tokens=sampling.max_tokens,
             thinking="off",
             temperature=1.0,
-            seed=config["seed"] + 100 + i,
+            seed=sampling.seed + 100 + i,
         )
         data = []
         for task, draft, group in zip(batch, drafts, groups, strict=True):
@@ -47,4 +50,6 @@ def train(trainer, env, tasks, config, variant, teacher):
 
 
 if __name__ == "__main__":
-    run(train, ["self-correction"])
+    from paper_runtime import run
+
+    run(train)

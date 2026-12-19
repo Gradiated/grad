@@ -1,14 +1,18 @@
-from paper_runtime import run
-from post_training import supervise
+if __package__:
+    from .training import supervise
+else:
+    from training import supervise
 
 
 def examples(t):
     yield t.prompt, t.metadata["rationale"] + " So the answer is " + t.expected_output
 
 
-def train(trainer, env, tasks, config, variant, teacher):
-    supervise(trainer, tasks, config, examples)
+def train(trainer, tasks, *, steps=4):
+    supervise(trainer, tasks, steps, examples)
 
 
 if __name__ == "__main__":
-    run(train, ["teach-reasoning"])
+    from paper_runtime import run
+
+    run(train)

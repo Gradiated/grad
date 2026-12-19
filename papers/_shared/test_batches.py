@@ -2,7 +2,7 @@
 
 import unittest
 
-from paper_runtime import task_batch
+from training import task_batch
 
 
 class BatchTest(unittest.TestCase):

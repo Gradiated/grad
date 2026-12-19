@@ -29,4 +29,5 @@ threading.Thread(target=watch_cli, daemon=True).start()
 # Paper drivers are editable files. The isolated benchmark is appended inline.
 if len(sys.argv) > 1:
     sys.argv.pop(0)
+    os.environ["GRAD_PAPER_DRIVER"] = "1"
     runpy.run_path(sys.argv[0], run_name="__main__")
