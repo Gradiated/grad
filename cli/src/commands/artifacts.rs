@@ -7,7 +7,7 @@ use grad_sdk::{
     DownloadOptions, WaitOptions,
 };
 
-use super::{page, Ctx};
+use super::{deploy::shell_quote, page, Ctx};
 use crate::cli::{ArtifactsCmd, ImportWaitArgs};
 use crate::output::{bytes, thousands, when, CliError, CliResult, Out};
 
@@ -164,28 +164,34 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                     res.files.len(),
                     if res.files.len() == 1 { "" } else { "s" }
                 ));
-                let fmt = res
-                    .manifest
-                    .get("format")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let field = |key: &str| {
+                    res.manifest
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                };
+                let fmt = field("format").unwrap_or("");
                 let peft = fmt == "peft_lora"
                     || (fmt.is_empty() && res.files.contains_key("adapter_config.json"));
                 if peft {
-                    let base = res
-                        .manifest
-                        .get("base_model_ref")
-                        .or_else(|| res.manifest.get("base_model"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<base-model>");
+                    let base = field("base_model_repo")
+                        .or_else(|| field("base_model_ref"))
+                        .or_else(|| field("base_model"))
+                        .map(shell_quote)
+                        .unwrap_or_else(|| "<base-model>".into());
+                    let revision = field("base_model_revision")
+                        .map(|rev| format!(" --revision {}", shell_quote(rev)))
+                        .unwrap_or_default();
                     let name = reference.split('@').next().unwrap_or("adapter");
                     out.line(format!(
-                        "  Serve it: vllm serve {} --enable-lora --max-lora-rank {} --lora-modules {}={}",
-                        base,
+                        "  Serve it: vllm serve {base}{revision} --enable-lora --max-lora-rank {} --lora-modules {}={}",
                         vllm_max_lora_rank(dir),
-                        name,
-                        dir.display()
+                        shell_quote(name),
+                        shell_quote(&dir.to_string_lossy())
                     ));
+                }
+                if field("thinking") == Some("off") {
+                    out.line(r#"  Trained with thinking off. Include "chat_template_kwargs": {"enable_thinking": false} in each vLLM chat request."#);
                 }
             }
             if let Some(a) = &res.archive {

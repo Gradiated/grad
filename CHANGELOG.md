@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- `grad artifacts download` pins the base model revision in the vLLM command when available and shows how to disable thinking for models trained with thinking off.
+
 ## [0.7.1] - 2026-12-19
 
 - Restore grad-server's job outcome metrics ([#263](https://github.com/Gradiated/grad/pull/263))
