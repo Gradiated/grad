@@ -174,9 +174,9 @@ fn without_comments(promql: &str) -> String {
     out
 }
 
-/// Every `grad_` series in the PromQL of the chart's rendered alerts, recording
-/// rules and KEDA queries and of the dashboard, except the workers'
-/// `grad_trainer_*`, with the rule, ScaledObject or panel that reads it.
+/// Every `grad_` series in the PromQL of the chart's rendered alerts and KEDA
+/// queries and of the dashboard, except the workers' `grad_trainer_*`, with the
+/// alert, ScaledObject or panel that reads it. A recording rule fails the test.
 fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
     let mut refs = BTreeMap::<String, BTreeSet<String>>::new();
