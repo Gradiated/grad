@@ -4,7 +4,10 @@ Which change keeps wrong answers shorter?
 
 Train four policies on the same math problems. Remove length normalization and reward scaling separately, then together. Check whether shorter answers come at the expense of accuracy.
 
-[**Fork paper**](http://127.0.0.1:3000/paper-projects.html?paper=dr-grpo#fork) · [Original paper, Figure 8](https://arxiv.org/pdf/2503.20783#page=15)
+<p>
+  <a href="http://127.0.0.1:3000/paper-projects.html?paper=dr-grpo#fork"><img src="../../docs/assets/fork-with-grad.svg" alt="Fork with Grad" align="middle"></a>
+  &nbsp;&nbsp;<a href="https://arxiv.org/abs/2503.20783">arXiv:2503.20783</a>
+</p>
 
 ## Local quickstart
 
