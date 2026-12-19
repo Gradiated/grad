@@ -55,15 +55,17 @@ class StubRunner:
         late_writer: bool = False,
     ) -> None:
         self.examples = examples or []
-        # Hand each periodic checkpoint over only after the next step's on_step, as the
-        # loop's background writer can when it is still busy.
-        self.late_writer = late_writer
         self.steps = steps
         self.checkpoint_at = checkpoint_at  # "on_stop": checkpoint the step a stop lands on
         if isinstance(checkpoint_at, int):
             self.checkpoint_steps: tuple[int, ...] = (checkpoint_at,)
         else:
             self.checkpoint_steps = () if checkpoint_at is None or isinstance(checkpoint_at, str) else tuple(checkpoint_at)
+        # Hand each periodic checkpoint over only after the next step's on_step, as the
+        # loop's background writer can when it is still busy.
+        if late_writer and not self.checkpoint_steps:
+            raise ValueError("late_writer delays periodic checkpoints: set checkpoint_at to their steps")
+        self.late_writer = late_writer
         self.oom_runs = oom_runs  # the first N calls run out of GPU memory at step 1
         self.step_sleep = step_sleep
         self.status = status
@@ -121,12 +123,7 @@ class StubRunner:
             if step in self.checkpoint_steps:
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
-                periodic = (
-                    step,
-                    0.5,
-                    ckpt,
-                    {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": "periodic"},
-                )
+                periodic = (step, 0.5, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST})
                 if self.late_writer:
                     pending = periodic
                 else:
