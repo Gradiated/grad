@@ -10,7 +10,7 @@ cd dr-grpo
 grad train --plan
 ```
 
-Git fetches the latest Grad tree. Planning reads local files without signing in or running Python. Review the code, then run `grad papers check` with [uv](https://docs.astral.sh/uv/) installed. It exercises the update with synthetic responses and the Python SDK. GSPO also loads PyTorch.
+Git fetches the latest Grad tree. Planning reads local files without signing in or running Python. Review the code, then run `grad papers check` with [uv](https://docs.astral.sh/uv/) installed. It exercises the update with synthetic responses and the Python SDK. The fork’s `requirements.txt` pins the published SDK used to test that revision. GSPO also loads PyTorch.
 
 ## Pick an experiment
 

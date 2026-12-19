@@ -45,7 +45,14 @@ def objective(groups, values):
 
 def train(trainer, env, tasks, config, variant, teacher):
     values = {}
-    rl(trainer, env, tasks, config, lambda groups: objective(groups, values))
+    rl(
+        trainer,
+        env,
+        tasks,
+        config,
+        lambda groups: objective(groups, values),
+        revisit=True,
+    )
 
 
 if __name__ == "__main__":

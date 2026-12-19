@@ -49,7 +49,7 @@ impl Paper {
         }
         if p.steps == 0
             || p.max_tokens == 0
-            || p.group_size < 2
+            || p.group_size == 0
             || p.variants.is_empty()
             || p.variants.iter().collect::<BTreeSet<_>>().len() != p.variants.len()
             || p.teacher.as_ref().is_some_and(|s| s.trim().is_empty())
@@ -57,7 +57,7 @@ impl Paper {
             || !p.max_cost_usd.is_finite()
             || p.max_cost_usd <= 0.
         {
-            return Err(CliError::usage("paper.toml needs non-empty model names, unique variants, group_size >= 2 and positive steps, max_tokens and max_cost_usd"));
+            return Err(CliError::usage("paper.toml needs non-empty model names, unique variants, positive group_size and positive steps, max_tokens and max_cost_usd"));
         }
         Ok(p)
     }
@@ -286,7 +286,13 @@ pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
                     .strip_prefix("papers/")
                     .and_then(|s| s.strip_suffix("/paper.toml"))
                 {
-                    let p = lib.paper(name)?;
+                    let p = match lib.paper(name) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            ctx.out.warn(format!("Skipping {name}: {}", err.message));
+                            continue;
+                        }
+                    };
                     ctx.out
                         .line(format!("{name:15} {}   {}", p.model, p.environment));
                     list.push(p);
@@ -383,6 +389,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         PathBuf::from("paper.toml"),
         PathBuf::from("train.py"),
         PathBuf::from("paper_runtime.py"),
+        PathBuf::from("requirements.txt"),
         env.join("environment.py"),
         env.join("tasks.jsonl"),
     ];
@@ -507,23 +514,24 @@ pub(super) async fn run_python(
         tokio::process::Command::new(py)
     } else {
         let mut c = tokio::process::Command::new("uv");
-        c.args([
-            "run",
-            "--no-project",
-            "--python",
-            ">=3.11",
-            "--with",
-            if torch {
-                "grad-sdk[torch]==0.7.0"
-            } else {
-                "grad-sdk==0.7.0"
-            },
-        ]);
+        c.args(["run", "--no-project", "--python", ">=3.11"]);
+        if script == "benchmark.py" {
+            // The evaluator ships with the CLI. Development builds may be
+            // ahead of the latest published SDK.
+            c.args([
+                "--with",
+                concat!("grad-sdk>=0.7.0,<=", env!("CARGO_PKG_VERSION")),
+            ]);
+        } else {
+            // Paper dependencies travel with the source revision, including
+            // when a newer CLI opens an old fork.
+            c.args(["--with-requirements", "requirements.txt"]);
+        }
         if plan["local_teacher"].is_string() {
             c.args(["--with", "torch>=2.2", "--with", "transformers>=5.23,<6"]);
         }
         if torch {
-            c.args(["--with", "numpy"]);
+            c.args(["--with", "numpy", "--with", "torch>=2.2"]);
         }
         c.arg("python");
         c
@@ -543,6 +551,10 @@ pub(super) async fn run_python(
     } else {
         cmd.arg(script);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(unix)]
+    let mut shutdown = ctx.shutdown.subscribe();
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -559,7 +571,30 @@ pub(super) async fn run_python(
         .unwrap()
         .write_all(plan.to_string().as_bytes())
         .await?;
+    #[cfg(not(unix))]
     let output = child.wait_with_output().await?;
+    #[cfg(unix)]
+    let output = {
+        use rustix::process::{kill_process, kill_process_group, Pid, Signal};
+        let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
+        let wait = child.wait_with_output();
+        tokio::pin!(wait);
+        tokio::select! {
+            result=&mut wait => result?,
+            signal=shutdown.recv()=>{
+                // Let Python unwind the trainer and sampler context managers.
+                // uv forwards SIGINT, so only signal its own process.
+                let _=kill_process(pid, Signal::INT);
+                tokio::select!{
+                    _=&mut wait=>{},
+                    _=tokio::time::sleep(std::time::Duration::from_secs(30))=>{
+                        let _=kill_process_group(pid,Signal::KILL);
+                    }
+                }
+                return Err(CliError::silent_exit(if signal==Ok(Signal::TERM){143}else{130}));
+            }
+        }
+    };
     if !output.status.success() {
         return Err(CliError::general(
             if script == "benchmark.py" {
@@ -570,7 +605,12 @@ pub(super) async fn run_python(
             format!("{script} exited with {}", output.status),
         ));
     }
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(|_| {
+    let last = output
+        .stdout
+        .rsplit(|c| *c == b'\n')
+        .find(|line| !line.trim_ascii().is_empty())
+        .unwrap_or_default();
+    let result: serde_json::Value = serde_json::from_slice(last).map_err(|_| {
         CliError::usage("Expected a JSON result from the Python driver. Log progress to stderr.")
     })?;
     Ok(result)

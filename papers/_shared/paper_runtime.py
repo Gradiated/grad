@@ -1,5 +1,6 @@
 """Shared mechanics for the editable examples. Keep the experiment in train.py."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -57,11 +58,32 @@ def log(trainer, step, metrics):
     )
 
 
-def rl(trainer, env, tasks, config, objective, *, dynamic=False, updates_per_batch=1):
+def task_batch(tasks, index):
+    # Rotate through a partial final batch without losing or duplicating a task.
+    start = index * 4 % len(tasks)
+    return (tasks[start : start + 4] + tasks[: max(0, start + 4 - len(tasks))])[
+        : len(tasks)
+    ]
+
+
+def rl(
+    trainer,
+    env,
+    tasks,
+    config,
+    objective,
+    *,
+    dynamic=False,
+    updates_per_batch=1,
+    revisit=False,
+):
     """Reuse the original sampling logprobs across updates, bounded by the step budget."""
     updates = 0
     for step in range(0, config["steps"], updates_per_batch):
-        start = (step // updates_per_batch * 4) % len(tasks)
+        index = step // updates_per_batch
+        if revisit:
+            # Give a learned critic another rollout on the same prefixes.
+            index //= 2
         options = {
             "group_size": config["group_size"],
             "max_tokens": config["max_tokens"],
@@ -71,6 +93,7 @@ def rl(trainer, env, tasks, config, objective, *, dynamic=False, updates_per_bat
             "seed": config["seed"] + step,
         }
         if dynamic:
+            start = (index * 4) % len(tasks)
             groups = env.sample_varied_groups(
                 trainer,
                 tasks=tasks[start:] + tasks[:start],
@@ -79,7 +102,7 @@ def rl(trainer, env, tasks, config, objective, *, dynamic=False, updates_per_bat
             )
         else:
             groups = env.rollout_groups(
-                trainer, tasks=tasks[start : start + 4], **options
+                trainer, tasks=task_batch(tasks, index), **options
             )
         if not groups:
             print(f"Batch {step + 1}: no varied groups", file=sys.stderr)
@@ -118,10 +141,10 @@ def rl(trainer, env, tasks, config, objective, *, dynamic=False, updates_per_bat
 
 def distill(trainer, tasks, config, distiller):
     for step in range(config["steps"]):
-        start = (step * 4) % len(tasks)
         result = distiller.step(
-            [t.prompt for t in tasks[start : start + 4]],
+            [t.prompt for t in task_batch(tasks, step)],
             sample={
+                "num_samples": config["group_size"],
                 "thinking": "off",
                 "max_tokens": config["max_tokens"],
                 "seed": config["seed"] + step,
@@ -169,6 +192,14 @@ def run(train, variants):
     if not set(config["variants"]) <= set(variants):
         raise ValueError(f"Unknown variant. Choose from {variants}")
     env, tasks = load_environment(config["environment"])
+    # uv may have installed dependencies between planning and this process.
+    # Check all sources after reading them and before opening a paid session.
+    for path, digest in plan["input_sha256"].items():
+        with open(path, "rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                raise ValueError(
+                    f"{path} changed while starting. Review grad train --plan and retry."
+                )
     random.Random(config["seed"]).shuffle(tasks)
     local = plan["target"] == "local"
     sessions = len(config["variants"]) + int(bool(config["teacher"]) and not local)
@@ -199,7 +230,9 @@ def run(train, variants):
             sampler = stack.enter_context(
                 client.trainers.open_sampler(config["teacher"], max_cost_usd=cap)
             )
-            teacher = grad.SnapshotTeacher(stack.enter_context(sampler.snapshot()))
+            # The separate sample-only trainer never updates its weights.
+            sampler.wait_ready(timeout_s=600)
+            teacher = grad.TrainerTeacher(sampler.trainer, weights="current")
         for variant in config["variants"]:
             name = (
                 variant if config["name"] == variant else f"{config['name']}-{variant}"

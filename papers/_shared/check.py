@@ -135,7 +135,7 @@ def check(config):
     ):
         raise SystemExit(1)
     env, tasks = load_environment(config["environment"])
-    config.update(steps=1, group_size=4, max_tokens=64, seed=42)
+    config.update(steps=1, max_tokens=64, seed=42)
     for variant in config["variants"]:
         trainer = Fixture(tasks)
         teacher = grad.TrainerTeacher(trainer) if config["teacher"] else None

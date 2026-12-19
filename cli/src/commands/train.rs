@@ -641,7 +641,7 @@ pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
     out.done(&plan)
 }
 
-pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
+fn check_cloud(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     if a.cloud
         && ctx.client_sync()?.base_url().trim_end_matches('/') != grad_sdk::config::DEFAULT_BASE_URL
     {
@@ -649,12 +649,21 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
             "The selected endpoint is not Grad Cloud. Select a Cloud profile with --profile.",
         ));
     }
+    Ok(())
+}
+
+pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
+    check_cloud(ctx, &a)?;
     if a.spec.file.is_none()
         && a.spec.dataset.is_none()
         && std::path::Path::new("paper.toml").is_file()
     {
         return super::library::train(ctx, &a).await;
     }
+    run_recipe(ctx, a).await
+}
+
+async fn run_recipe(ctx: &Ctx, a: TrainArgs) -> CliResult {
     if a.direct {
         let request = build_request(&a.spec)?;
         let d = &request.dataset;
@@ -1961,7 +1970,10 @@ const METRIC_HEADERS: [&str; 7] = [
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(spec) => return plan(ctx, *spec, false).await,
-        RunsCmd::Create(args) => return train(ctx, *args).await,
+        RunsCmd::Create(args) => {
+            check_cloud(ctx, &args)?;
+            return run_recipe(ctx, *args).await;
+        }
         _ => {}
     }
     let c = ctx.client().await?;
