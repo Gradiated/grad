@@ -137,8 +137,10 @@ struct Snapshots {
 
 /// A snapshot younger than this is served without a refresh.
 const FRESH: Duration = Duration::from_secs(5);
-/// A refresh's own deadline, the TypeScript server's statement_timeout. Past
-/// it, the statement in flight is a failed query and its session is closed.
+/// A refresh's own deadline, the TypeScript server's statement_timeout, for
+/// a connection that stops answering. A slow statement ends sooner, at the
+/// snapshot's 25 s statement_timeout. Past this, the statement in flight is a
+/// failed query and its session is closed.
 const REFRESH_LIMIT: Duration = Duration::from_secs(30);
 
 /// Ends the refresh in flight, also if it panics.

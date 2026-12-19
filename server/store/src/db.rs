@@ -8,7 +8,9 @@
 //! and the `SET LOCAL`s of `control`) are not queries. Unlike it, one that
 //! fails is a failed query. A query whose caller goes away is observed for as
 //! long as it ran, and is a failed query only if a [`watchdog`] gave up on it:
-//! a client that disconnects is no database error.
+//! a client that disconnects is no database error. Its session goes back to
+//! the pool, except after a watchdog, when the connection has stopped
+//! answering and is closed.
 use deadpool_postgres::{
     tokio_postgres::{types::ToSql, Error, Row, SimpleQueryMessage, ToStatement},
     Pool, PoolError,
@@ -24,8 +26,8 @@ use std::{
 
 pub struct Client {
     session: Option<deadpool_postgres::Client>,
-    /// Set when a statement is dropped before it finishes. The session may
-    /// still be busy with it, so it is closed instead of pooled.
+    /// Set when a watchdog gave up on one of its statements: the connection
+    /// stopped answering, so it is closed instead of pooled.
     abandoned: AtomicBool,
 }
 
@@ -78,10 +80,11 @@ impl InFlight<'_> {
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         if !self.done {
-            if let Some(session) = self.session {
+            let cut = CUT_OFF.try_with(|cut| cut.load(Ordering::Relaxed)) == Ok(true);
+            if let Some(session) = self.session.filter(|_| cut) {
                 session.store(true, Ordering::Relaxed);
             }
-            self.record(CUT_OFF.try_with(|cut| cut.load(Ordering::Relaxed)) == Ok(true));
+            self.record(cut);
         }
     }
 }
@@ -299,17 +302,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_statement_dropped_mid_flight_abandons_its_session() {
+    async fn only_a_watchdog_abandons_a_session() {
         let session = AtomicBool::new(false);
         timed(Kind::Query, Some(&session), async { Ok::<_, ()>(()) })
             .await
             .unwrap();
-        assert!(!session.load(Ordering::Relaxed));
         let gone = tokio::time::timeout(
+            Duration::ZERO,
+            timed(Kind::Query, Some(&session), pending::<Result<(), ()>>()),
+        );
+        assert!(gone.await.is_err());
+        assert!(!session.load(Ordering::Relaxed));
+        let cut = watchdog(
             Duration::ZERO,
             timed(Kind::Control, Some(&session), pending::<Result<(), ()>>()),
         );
-        assert!(gone.await.is_err());
+        assert!(cut.await.is_none());
         assert!(session.load(Ordering::Relaxed));
     }
 }

@@ -205,8 +205,14 @@ pub struct Snapshot {
 }
 
 impl Store {
+    /// A lock wait or slow plan ends inside PostgreSQL after 25 s, so an
+    /// abandoned snapshot never leaves a backend blocked behind it.
     pub async fn metrics_snapshot(&self, by_workspace: bool) -> Result<Snapshot, StoreError> {
-        let client = self.db().await?;
+        let mut session = self.db().await?;
+        let client = session.transaction().await?;
+        client
+            .control("SET LOCAL statement_timeout = '25s'")
+            .await?;
         let mut snapshot = Snapshot::default();
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
@@ -321,7 +327,8 @@ impl Store {
             )
             .await?
             .try_get(0)?;
-        drop(client);
+        client.commit().await?;
+        drop(session);
         futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
             leased
                 .remove(kind)
