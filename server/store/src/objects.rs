@@ -168,17 +168,17 @@ struct Call {
 }
 
 impl Call {
-    fn start(op: &'static str) -> Self {
+    fn start(op: &'static str, bounded: bool) -> Self {
         Self {
             op,
             start: Instant::now(),
             failed: None,
-            bounded: true,
+            bounded,
             local: false,
         }
     }
     fn failure(op: &'static str) -> Self {
-        let mut call = Self::start(op);
+        let mut call = Self::start(op, false);
         call.failed = Some(true);
         call
     }
@@ -204,21 +204,12 @@ impl Drop for Call {
     }
 }
 
-async fn observe<T>(
-    op: &'static str,
-    call: impl Future<Output = Result<T, Failure>>,
-) -> Result<T, StoreError> {
-    finish(Call::start(op), call).await
-}
-
 /// An upload of a local file, whose attempts carry their own timeouts.
 async fn observe_upload(
     op: &'static str,
     call: impl Future<Output = Result<(), Failure>>,
 ) -> Result<(), StoreError> {
-    let mut timer = Call::start(op);
-    timer.bounded = false;
-    finish(timer, call).await
+    finish(Call::start(op, false), call).await
 }
 
 async fn finish<T>(
@@ -238,6 +229,7 @@ pub(crate) type Listing = BoxStream<'static, Result<ObjectMeta, StoreError>>;
 /// One prefix's listing. Each page it waits for, its empty last one too, is one call.
 struct Pages {
     op: &'static str,
+    bounded: bool,
     entries: BoxStream<'static, object_store::Result<ObjectMeta>>,
     page: Option<Call>,
 }
@@ -245,9 +237,11 @@ struct Pages {
 fn pages(
     lists: Vec<BoxStream<'static, object_store::Result<ObjectMeta>>>,
     op: &'static str,
+    bounded: bool,
 ) -> Listing {
     let pages = lists.into_iter().map(move |entries| Pages {
         op,
+        bounded,
         entries,
         page: None,
     });
@@ -265,7 +259,8 @@ impl Stream for Pages {
             .map(|entry| entry.map(|e| e.map_err(err)));
         match &poll {
             Poll::Pending => {
-                this.page.get_or_insert_with(|| Call::start(this.op));
+                let (op, bounded) = (this.op, this.bounded);
+                this.page.get_or_insert_with(|| Call::start(op, bounded));
             }
             // An entry already fetched with its page is no call of its own.
             Poll::Ready(entry) => {
@@ -342,6 +337,17 @@ impl Objects {
             .into_iter()
             .filter(move |op| s3 || !op.starts_with("presign"))
     }
+    /// Only the S3 client times out its requests; a directory has no such bound.
+    fn bounded(&self) -> bool {
+        matches!(self, Self::S3(_))
+    }
+    async fn observe<T>(
+        &self,
+        op: &'static str,
+        call: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<T, StoreError> {
+        finish(Call::start(op, self.bounded()), call).await
+    }
     pub(crate) fn list(&self, prefixes: &[&str]) -> Result<Listing, StoreError> {
         // A storage directory that can't be opened fails the listing it serves.
         let client = self
@@ -350,7 +356,7 @@ impl Objects {
         let lists = prefixes
             .iter()
             .map(|prefix| client.list(Some(&Path::from(*prefix))));
-        Ok(pages(lists.collect(), "listOlder"))
+        Ok(pages(lists.collect(), "listOlder", self.bounded()))
     }
     /// The upload checksum covers bytes, not whether DuckDB can read them.
     /// Never hold a PostgreSQL connection while downloading or decoding.
@@ -531,7 +537,7 @@ impl Objects {
     }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
         let path = Self::path(key)?;
-        observe("get", async {
+        self.observe("get", async {
             let object = self.client()?.get(&path).await.map_err(err)?;
             Ok(object.bytes().await.map_err(err)?.to_vec())
         })
@@ -539,7 +545,7 @@ impl Objects {
     }
     pub async fn put(&self, key: &str, data: Vec<u8>) -> Result<(), StoreError> {
         let path = Self::path(key)?;
-        observe("put", async {
+        self.observe("put", async {
             self.client()?.put(&path, data.into()).await.map_err(err)?;
             Ok(())
         })
@@ -547,7 +553,7 @@ impl Objects {
     }
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let path = Self::path(key)?;
-        observe("delete", async {
+        self.observe("delete", async {
             Ok(self.client()?.delete(&path).await.map_err(err)?)
         })
         .await
@@ -557,7 +563,7 @@ impl Objects {
     }
     pub(crate) async fn head_meta(&self, key: &str) -> Result<ObjectMeta, StoreError> {
         let path = Self::path(key)?;
-        observe("head", async {
+        self.observe("head", async {
             Ok(self.client()?.head(&path).await.map_err(err)?)
         })
         .await
@@ -570,7 +576,7 @@ impl Objects {
         path: &Path,
         range: std::ops::Range<u64>,
     ) -> Result<bytes::Bytes, StoreError> {
-        observe("getRange", async {
+        self.observe("getRange", async {
             Ok(self.client()?.get_range(path, range).await.map_err(err)?)
         })
         .await
@@ -602,10 +608,11 @@ impl Objects {
         StoreError,
     > {
         let path = Self::path(key)?;
-        let bytes = observe("getStream", async {
-            Ok(self.client()?.get(&path).await.map_err(err)?.into_stream())
-        })
-        .await?;
+        let bytes = self
+            .observe("getStream", async {
+                Ok(self.client()?.get(&path).await.map_err(err)?.into_stream())
+            })
+            .await?;
         Ok(Body {
             op: "getStream",
             bytes,
@@ -766,13 +773,14 @@ impl Objects {
         seconds: u64,
     ) -> Result<Option<String>, StoreError> {
         let Self::S3(s) = self else { return Ok(None) };
-        Self::sign(&s.internal, key, seconds).await
+        self.sign(&s.internal, key, seconds).await
     }
     pub async fn public_get(&self, key: &str, seconds: u64) -> Result<Option<String>, StoreError> {
         let Self::S3(s) = self else { return Ok(None) };
-        Self::sign(&s.public, key, seconds).await
+        self.sign(&s.public, key, seconds).await
     }
     async fn sign(
+        &self,
         client: &AmazonS3,
         key: &str,
         seconds: u64,
@@ -780,7 +788,7 @@ impl Objects {
         use object_store::signer::Signer;
         let path = Self::path(key)?;
         let ttl = std::time::Duration::from_secs(seconds);
-        observe("presignDownload", async {
+        self.observe("presignDownload", async {
             let url = client
                 .signed_url(http::Method::GET, &path, ttl)
                 .await
@@ -827,7 +835,7 @@ async fn hash_file(path: &std::path::Path) -> Result<(u64, String), StoreError> 
 impl Objects {
     pub async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
         let (from, to) = (Self::path(from)?, Self::path(to)?);
-        observe("copy", async {
+        self.observe("copy", async {
             Ok(self.client()?.copy(&from, &to).await.map_err(err)?)
         })
         .await
@@ -847,12 +855,19 @@ mod tests {
             (calls, ops.errors.get(op).copied().unwrap_or(0))
         };
         // Ops no real call uses, so parallel tests can't move them.
-        let _ = observe("test-ok", async { Ok(()) }).await;
-        let _ = observe::<()>("test-missing", async { Err(StoreError::NotFound.into()) }).await;
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Objects::local(dir.path().into());
+        let _ = objects.observe("test-ok", async { Ok(()) }).await;
+        let missing =
+            objects.observe::<()>("test-missing", async { Err(StoreError::NotFound.into()) });
+        let _ = missing.await;
         let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
-        let _ = observe::<()>("test-local", async { Err(Failure::local(gone)) }).await;
-        let _ = observe::<()>("test-store", async { Err(StoreError::Storage.into()) }).await;
-        let cancelled = observe::<()>("test-cancelled", std::future::pending());
+        let _ = objects
+            .observe::<()>("test-local", async { Err(Failure::local(gone)) })
+            .await;
+        let failed = objects.observe::<()>("test-store", async { Err(StoreError::Storage.into()) });
+        let _ = failed.await;
+        let cancelled = objects.observe::<()>("test-cancelled", std::future::pending());
         assert!(tokio::time::timeout(Duration::from_millis(10), cancelled)
             .await
             .is_err());
@@ -861,17 +876,15 @@ mod tests {
         assert_eq!(count("test-local"), (0, 0));
         assert_eq!(count("test-store"), (1, 1));
         assert_eq!(count("test-cancelled"), (1, 0));
-        // Dropped unfinished, a call counts only once it has stalled, and an
-        // upload never does: it times out its own attempts.
+        // Dropped unfinished, a call counts only once it has stalled. Uploads
+        // time out their own attempts, and a directory has no request bound.
         let (quick, slow) = (Duration::from_secs(5), Duration::from_secs(31));
         assert!(!counts(None, true, quick));
         assert!(counts(None, true, slow));
-        assert!(!counts(None, false, slow));
+        assert!(!counts(None, false, slow) && !objects.bounded());
         assert!(counts(Some(true), false, quick) && !counts(Some(false), true, slow));
 
         // A source file that is gone is not a storage failure.
-        let dir = tempfile::tempdir().unwrap();
-        let objects = Objects::local(dir.path().into());
         let missing = dir.path().join("missing");
         let path = Objects::path("ws/a/b").unwrap();
         let upload = objects.put_file_multipart(path, &missing).await;
@@ -883,7 +896,7 @@ mod tests {
                 .filter_map(|()| async { None })
                 .boxed()
         };
-        let listing = pages(vec![empty(), empty(), empty()], "test-list");
+        let listing = pages(vec![empty(), empty(), empty()], "test-list", true);
         assert_eq!(listing.collect::<Vec<_>>().await.len(), 0);
         assert_eq!(count("test-list"), (3, 0));
 
@@ -925,6 +938,7 @@ mod tests {
         let clients = S3Clients::new(b, Some("http://127.0.0.1:18786".into())).unwrap();
         let objects = Objects::S3(Arc::new(clients));
         assert_eq!(objects.ops().collect::<Vec<_>>(), STORAGE_OPS);
+        assert!(objects.bounded());
         let key = "ws/team/data.parquet";
         let worker = objects.signed_get(key).await.unwrap().unwrap();
         let user = objects.public_get(key, 900).await.unwrap().unwrap();
