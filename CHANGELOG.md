@@ -8,6 +8,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
+- grad-server exports `grad_storage_operation_duration_seconds` and `grad_storage_operation_errors_total` again, so the object storage alert and dashboard panels work.
 
 ## [0.7.0] - 2026-12-18
 

@@ -1,6 +1,6 @@
 # grad-server metrics
 
-The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. Use `max` to aggregate shared gauges across replicas. Job outcomes are counted by the replica that finished the job: use `sum` for them. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
+The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. Use `max` to aggregate shared gauges across replicas. Job outcomes and object storage calls are counted by the replica that made them: use `sum` for them. A missing object is not a storage failure. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
@@ -21,6 +21,8 @@ The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshot
 | `grad_source_sync_lag_seconds` | gauge | `provider` | Longest time an active scheduled source has gone without a successful sync, by provider. |
 | `grad_sources` | gauge | `provider` | Sources by provider. |
 | `grad_sources_paused` | gauge | `provider` | Sources paused after repeated failed syncs, by provider. |
+| `grad_storage_operation_duration_seconds` | histogram | `op` | Object storage operation duration, by operation. |
+| `grad_storage_operation_errors_total` | counter | `op` | Object storage operations that failed, by operation. |
 | `grad_usage_flush_lag_seconds` | gauge |  | Longest time a running attempt has gone without writing usage. |
 | `grad_worker_gpu_memory_used_bytes` | gauge | `kind` | Sum of the GPU memory leased workers last reported. |
 | `grad_worker_gpu_utilization_ratio` | gauge | `kind` | Mean GPU utilisation (0-1) leased workers last reported. |
