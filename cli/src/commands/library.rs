@@ -538,7 +538,17 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         "driver": "train.py", "environment_runtime": runtime, "estimated_cost_usd": null, "local_teacher": local_teacher,
         "revision":revision, "input_sha256":inputs, "changed_files":changed,
     });
+    let unsupported_target = ctx.global.base_url.is_some()
+        || ctx.global.api_key.is_some()
+        || (a.direct && ctx.global.profile.as_deref().is_some_and(|s| s != "local"));
+    let target_help = "Use a saved API-key profile or GRADIATED_API_KEY for papers. --local requires the local profile.";
     if a.plan {
+        let profile = ctx
+            .global
+            .profile
+            .as_deref()
+            .map(|name| format!(" --profile {}", super::deploy::shell_quote(name)))
+            .unwrap_or_default();
         let target_flag = if a.direct {
             " --local"
         } else if a.cloud {
@@ -558,9 +568,9 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
                 p.variants.len()
             ));
             for (name, e) in &p.experiments {
-                if name != experiment {
+                if name != experiment && !unsupported_target {
                     ctx.out.line(format!(
-                        "  grad train{target_flag} --experiment {name} --plan   ({})",
+                        "  grad{profile} train{target_flag} --experiment {name} --plan   ({})",
                         e.variants.join(" / ")
                     ));
                 }
@@ -601,9 +611,13 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             "Total trainer budget: ${:.2} (cap, not an estimate)",
             p.max_cost_usd
         ));
-        ctx.out.line(format!(
-            "Review train.py before running: grad train{target_flag}{experiment_flag}{flags}"
-        ));
+        if unsupported_target {
+            ctx.out.warn(target_help);
+        } else {
+            ctx.out.line(format!(
+                "Review train.py before running: grad{profile} train{target_flag}{experiment_flag}{flags}"
+            ));
+        }
         if let Some(path) = local_teacher {
             ctx.out.line(format!(
                 "Local CPU teacher: {path} (needs enough RAM for the weights)"
@@ -613,11 +627,8 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         }
         return ctx.out.done(&plan);
     }
-    if ctx.global.base_url.is_some()
-        || ctx.global.api_key.is_some()
-        || (a.direct && ctx.global.profile.as_deref().is_some_and(|s| s != "local"))
-    {
-        return Err(CliError::usage("Use a saved API-key profile or GRADIATED_API_KEY for papers. --local requires the local profile."));
+    if unsupported_target {
+        return Err(CliError::usage(target_help));
     }
     execute(ctx, "train.py", p.torch, plan).await
 }

@@ -100,7 +100,7 @@ pub(crate) async fn run_python(
         hangup_listener()?
     };
     let shutdown = ctx.shutdown.subscribe();
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -112,20 +112,26 @@ pub(crate) async fn run_python(
         })?;
     // One JSON line, then keep the pipe open until the driver exits. If the
     // CLI disappears unexpectedly Python sees EOF and can close paid sessions.
-    let mut input = child.stdin.take().unwrap();
-    // If uv or the interpreter exits before reading, report its exit status.
-    let write = match input.write_all(format!("{plan}\n").as_bytes()).await {
-        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => return Err(err.into()),
-        result => result,
-    };
+    let line = format!("{plan}\n");
     #[cfg(not(unix))]
     let output = {
-        // Keep the command subscribed until Python finishes handling Ctrl+C.
+        // Console children also receive Ctrl+C. Keep the command subscribed
+        // until Python finishes closing its sessions.
         let _shutdown = shutdown;
-        child.wait_with_output().await?
+        let mut child = child;
+        let mut input = child.stdin.take().unwrap();
+        let write = input.write_all(line.as_bytes()).await;
+        if write.is_err() {
+            drop(input);
+        }
+        let output = child.wait_with_output().await?;
+        if output.status.success() {
+            write?;
+        }
+        output
     };
     #[cfg(unix)]
-    let output = wait_for_driver(child, shutdown, hangup, input).await?;
+    let output = wait_for_driver(child, shutdown, hangup, line.as_bytes()).await?;
     if !output.status.success() {
         return Err(CliError::general(
             if matches!(driver, Driver::Benchmark(_)) {
@@ -136,7 +142,6 @@ pub(crate) async fn run_python(
             format!("{script} exited with {}", output.status),
         ));
     }
-    write?;
     let last = output
         .stdout
         .rsplit(|c| *c == b'\n')
@@ -170,36 +175,64 @@ fn hangup_listener() -> std::io::Result<Option<tokio::signal::unix::Signal>> {
 
 #[cfg(unix)]
 async fn wait_for_driver(
-    child: tokio::process::Child,
+    mut child: tokio::process::Child,
     mut shutdown: tokio::sync::broadcast::Receiver<rustix::process::Signal>,
     hangup: Option<tokio::signal::unix::Signal>,
-    input: tokio::process::ChildStdin,
+    line: &[u8],
 ) -> CliResult<std::process::Output> {
     use rustix::process::{kill_process_group, Pid, Signal};
 
     let pid = Pid::from_raw(child.id().unwrap() as i32).unwrap();
+    let mut input = child.stdin.take().unwrap();
     let wait = child.wait_with_output();
-    tokio::pin!(wait);
-    let code = tokio::select! {
-        result = &mut wait => return Ok(result?),
-        signal = shutdown.recv() => if signal == Ok(Signal::TERM) { 143 } else { 130 },
-        _ = async {
-            match hangup {
-                Some(mut signal) => { signal.recv().await; }
-                None => std::future::pending().await,
-            }
-        } => 129,
+    let stop = async {
+        tokio::select! {
+            signal = shutdown.recv() => if signal == Ok(Signal::TERM) { 143 } else { 130 },
+            _ = async {
+                match hangup {
+                    Some(mut signal) => { signal.recv().await; }
+                    None => std::future::pending().await,
+                }
+            } => 129,
+        }
     };
-    // EOF tells the Python supervisor to interrupt its own main thread
-    // exactly once, independent of how an intermediary forwards signals.
+    tokio::pin!(wait, stop);
+
+    // Poll stdout, signals and the plan write together. uv can spend minutes
+    // resolving dependencies before a reader starts draining the pipe.
+    let mut write = None;
+    let error = loop {
+        tokio::select! {
+            biased;
+            result = input.write_all(line), if write.is_none() => {
+                match result {
+                    Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => break e.into(),
+                    result => write = Some(result),
+                }
+            }
+            result = &mut wait => {
+                let output = result?;
+                // Prefer the interpreter's exit status to a broken pipe.
+                if output.status.success() {
+                    write.ok_or_else(|| CliError::usage("Driver exited before reading the plan"))??;
+                }
+                return Ok(output);
+            }
+            code = &mut stop => break CliError::silent_exit(code),
+        }
+    };
     drop(input);
-    if tokio::time::timeout(std::time::Duration::from_secs(30), &mut wait)
-        .await
-        .is_err()
+    // Before delivery the Python supervisor cannot receive an EOF interrupt.
+    // Once running, let it unwind paid sessions before forcing group cleanup.
+    if !matches!(write, Some(Ok(())))
+        || tokio::time::timeout(std::time::Duration::from_secs(30), &mut wait)
+            .await
+            .is_err()
     {
         let _ = kill_process_group(pid, Signal::KILL);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut wait).await;
     }
-    Err(CliError::silent_exit(code))
+    Err(error)
 }
 
 #[cfg(test)]

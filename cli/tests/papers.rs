@@ -415,15 +415,94 @@ fn cloud_plan_keeps_the_endpoint_in_suggested_commands() {
     );
 }
 
+#[test]
+fn paper_plan_preserves_profiles_and_never_suggests_a_different_endpoint() {
+    let home = fork_dr_grpo();
+    let root = home.path().join("dr-grpo");
+    let plan = |args: &[&str]| {
+        let output = grad(&root)
+            .args(args)
+            .args(["train", "--plan", "--experiment", "ablation"])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        text
+    };
+    let text = plan(&["--profile", "team staging"]);
+    assert!(
+        text.contains("grad --profile 'team staging' train --experiment ablation"),
+        "{text}"
+    );
+    assert!(
+        text.contains("grad --profile 'team staging' train --experiment long-answers --plan"),
+        "{text}"
+    );
+    let text = plan(&[
+        "--base-url",
+        "https://example.test",
+        "--api-key",
+        "test-placeholder",
+    ]);
+    assert!(text.contains("saved API-key profile"), "{text}");
+    assert!(
+        !text.contains("grad train") && !text.contains("test-placeholder"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
+fn large_plan(root: &Path) {
+    let manifest = root.join("paper.toml");
+    let mut paper: toml::Value = toml::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
+    paper["model"] = "m".repeat(2_000_000).into();
+    fs::write(manifest, toml::to_string(&paper).unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_interrupts_a_blocked_plan_write() {
+    use rustix::process::{kill_process, Pid, Signal};
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let home = fork_dr_grpo();
+    let root = home.path().join("dr-grpo");
+    large_plan(&root);
+    let launcher = root.join("slow-launcher");
+    // Simulate uv and a descendant holding stdout open during dependency resolution.
+    fs::write(&launcher, "#!/bin/sh\nsleep 15 &\ntouch ready\nwait\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    for (signal, code) in [(Signal::INT, 130), (Signal::TERM, 143)] {
+        let mut cli = grad(&root)
+            .env("GRAD_PYTHON", &launcher)
+            .arg("train")
+            .spawn()
+            .unwrap();
+        let ready = root.join("ready");
+        let started = (0..200).any(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            ready.exists()
+        });
+        kill_process(Pid::from_raw(cli.id() as i32).unwrap(), signal).unwrap();
+        let now = std::time::Instant::now();
+        let status = cli.wait().unwrap();
+        assert!(started, "driver never started");
+        assert_eq!(status.code(), Some(code));
+        assert!(now.elapsed() < Duration::from_secs(5), "blocked on stdin");
+        fs::remove_file(ready).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn early_driver_exit_reports_status_for_a_plan_larger_than_the_pipe() {
     let home = fork_dr_grpo();
     let root = home.path().join("dr-grpo");
-    let manifest = root.join("paper.toml");
-    let mut paper: toml::Value = toml::from_str(&fs::read_to_string(&manifest).unwrap()).unwrap();
-    paper["model"] = "m".repeat(2_000_000).into();
-    fs::write(manifest, toml::to_string(&paper).unwrap()).unwrap();
+    large_plan(&root);
     let output = grad(&root)
         .env("GRAD_PYTHON", "/bin/false")
         .arg("train")
@@ -713,6 +792,61 @@ fn datasets_pull_without_auth_and_changes_invalidate_the_plan() {
     );
     fs::write(&path, manifest.replace("dataset = \"preferences\"", "")).unwrap();
     assert!(!invoke(&root, &["train", "--plan"]).status.success());
+}
+
+#[test]
+fn optional_library_extras_must_be_regular_files_to_be_copied() {
+    let source = source_repo();
+    let repo = source.path();
+    let src = repo.to_str().unwrap();
+    let asset = "docs/assets/optional.svg";
+    let packer = "papers/_shared/pack_harbor.py";
+    let env = repo.join("environments/math-reasoning");
+    fs::write(env.join("task.toml"), "version='1.0'").unwrap();
+    fs::write(
+        repo.join("papers/dr-grpo/README.md"),
+        format!("![Extra](../../{asset})"),
+    )
+    .unwrap();
+    git(repo, &["add", "-A"]);
+    let blob = git(repo, &["rev-parse", "HEAD:papers/dr-grpo/train.py"]);
+    git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "120000",
+            &blob,
+            asset,
+        ],
+    );
+    commit(repo);
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    run(dir, &["papers", "fork", "dr-grpo", "--source", src]);
+    assert!(dir.join("dr-grpo/train.py").is_file());
+    assert!(!dir.join("dr-grpo").join(asset).exists());
+
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    git(
+        repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &head,
+            packer,
+        ],
+    );
+    commit(repo);
+    run(
+        dir,
+        &["envs", "pull", "grad/math-reasoning", "--source", src],
+    );
+    assert!(dir.join("math-reasoning/tasks.jsonl").is_file());
+    assert!(!dir.join("math-reasoning/pack_harbor.py").exists());
 }
 
 #[test]

@@ -160,6 +160,10 @@ impl Library {
         })
     }
 
+    fn is_file(&self, path: &str) -> bool {
+        matches!(self.files.get(path.as_bytes()), Some(Entry::File { .. }))
+    }
+
     fn paths(&self) -> impl Iterator<Item = &str> {
         self.files
             .keys()
@@ -282,10 +286,12 @@ impl Library {
             return Ok(paper);
         }
         let text = fs::read_to_string(&readme)?;
-        for file in self
-            .paths()
-            .filter(|s| s.starts_with("docs/assets/") && s.ends_with(".svg") && text.contains(*s))
-        {
+        for file in self.paths().filter(|s| {
+            s.starts_with("docs/assets/")
+                && s.ends_with(".svg")
+                && self.is_file(s)
+                && text.contains(*s)
+        }) {
             self.write_file(file, file, root)?;
         }
         fs::write(readme, text.replace("../../", "./"))?;
@@ -402,7 +408,7 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             } else if staging.join("task.toml").is_file() {
                 let packer = "papers/_shared/pack_harbor.py";
                 if staging.join("tasks.jsonl").is_file()
-                    && lib.files.contains_key(packer.as_bytes())
+                    && lib.is_file(packer)
                     && !staging.join("pack_harbor.py").exists()
                 {
                     fs::write(staging.join("pack_harbor.py"), lib.read(packer)?)?;

@@ -37,19 +37,30 @@ DEFAULT_SAMPLING = Sampling()
 
 
 def normalized_ppo(
-    batch: Sequence[grad.Datum] | Sequence[Sequence[grad.Datum]],
+    batch: Sequence[grad.Datum | Iterable[grad.Datum]],
     *,
     budget: int | None = None,
 ) -> LossSpec:
     """Normalize in place, averaging over rollouts.
 
-    Pass one datum per response or, for context resets, one list of segments
+    Pass one datum per response or, for context resets, one iterable of segments
     per response. A fixed budget replaces the per-response length divisor.
     """
     if not batch:
         raise ValueError("Provide a non-empty batch")
     for response in batch:
-        segments = (response,) if isinstance(response, grad.Datum) else response
+        segments: tuple[grad.Datum, ...]
+        if isinstance(response, grad.Datum):
+            segments = (response,)
+        else:
+            try:
+                segments = tuple(response)
+            except TypeError as exc:
+                raise TypeError(
+                    "Expected a grad.Datum or an iterable of grad.Datum segments"
+                ) from exc
+            if any(not isinstance(d, grad.Datum) for d in segments):
+                raise TypeError("Each rollout segment must be a grad.Datum")
         divisor = (
             budget if budget is not None else sum(sum(d.weights) for d in segments)
         )

@@ -57,6 +57,17 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             tr.Sampling(group_size=0)
 
+    def test_normalize_single_pass_rollout_segments(self):
+        first = grad.Datum(tokens=[1, 2], weights=[0, 1])
+        second = grad.Datum(tokens=[1, 2, 3], weights=[0, 1, 1])
+        loss = tr.normalized_ppo([iter([first, second])])
+        self.assertEqual(loss.scale, 1.0)
+        self.assertEqual(first.weights, [0.0, 1 / 3])
+        self.assertEqual(second.weights, [0.0, 1 / 3, 1 / 3])
+        for bad in [SimpleNamespace(weights=[1]), [None]]:
+            with self.assertRaisesRegex(TypeError, "grad.Datum"):
+                tr.normalized_ppo([bad])
+
     def test_group_credit(self):
         self.assertEqual(tr.centered([1.0, 0.0]), [0.5, -0.5])
         group = [
