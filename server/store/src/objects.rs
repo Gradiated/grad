@@ -121,12 +121,12 @@ fn err(e: object_store::Error) -> StoreError {
     }
 }
 
-/// A missing object is an answer, not a storage failure. Nothing here asks
-/// the store to refuse an existing key, so "already exists" never arises.
-fn unexpected<T>(result: &Result<T, StoreError>) -> bool {
-    result
-        .as_ref()
-        .is_err_and(|e| !matches!(e, StoreError::NotFound))
+/// A missing object is an answer, not a storage failure, where a key can be
+/// missing. A put or a listing gets a 404 only from a missing bucket, so
+/// those count, as in the TypeScript server. Nothing here asks the store to
+/// refuse an existing key, so "already exists" never arises.
+fn unexpected(op: &str, e: &StoreError) -> bool {
+    !matches!(e, StoreError::NotFound) || matches!(op, "put" | "listOlder")
 }
 
 /// Why an observed call failed. A local file the call reads (`Local`) is not
@@ -227,7 +227,7 @@ async fn finish<T>(
     call: impl Future<Output = Result<T, Failure>>,
 ) -> Result<T, StoreError> {
     let result = call.await;
-    let failed = matches!(&result, Err(Failure::Store(e)) if !matches!(e, StoreError::NotFound));
+    let failed = matches!(&result, Err(Failure::Store(e)) if unexpected(timer.op, e));
     timer.failed = Some(failed);
     timer.local = matches!(result, Err(Failure::Local(_)));
     result.map_err(|(Failure::Store(e) | Failure::Local(e))| e)
@@ -270,7 +270,7 @@ impl Stream for Pages {
             }
             // An entry already fetched with its page is no call of its own.
             Poll::Ready(entry) => {
-                let failed = entry.as_ref().is_some_and(unexpected);
+                let failed = matches!(entry, Some(Err(e)) if unexpected(this.op, e));
                 match this.page.take() {
                     Some(mut call) => call.failed = Some(failed),
                     None if failed => drop(Call::failure(this.op)),
@@ -882,6 +882,10 @@ mod tests {
         let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
         let _ = observe::<()>("test-local", async { Err(Failure::local(gone)) }).await;
         let _ = observe::<()>("test-store", async { Err(StoreError::Storage.into()) }).await;
+        // A put or a listing gets a 404 only from a missing bucket.
+        let missing = StoreError::NotFound;
+        assert!(unexpected("put", &missing) && unexpected("listOlder", &missing));
+        assert!(!unexpected("head", &missing) && !unexpected("copy", &missing));
         // A caller that gives up for its own reasons says nothing about the store.
         let cancelled = observe::<()>("test-cancelled", std::future::pending());
         assert!(tokio::time::timeout(Duration::from_millis(10), cancelled)
