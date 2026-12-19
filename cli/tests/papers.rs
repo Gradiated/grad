@@ -374,6 +374,26 @@ for base in (None, "", " "):
         assert "adapter@1" in str(exc) and "base model" in str(exc)
     else:
         raise AssertionError("accepted an artifact with no base model")
+
+from contextlib import ExitStack
+from unittest.mock import Mock
+grad = sys.modules["grad"]
+grad.load_harbor = lambda root: [
+    SimpleNamespace(name=name, instruction="Fix it", metadata={"answer": "private"})
+    for name in ("b", "a")
+]
+provider = Mock()
+grad.HarborEnvironment = lambda tasks, **kwargs: SimpleNamespace(provider=provider)
+client.datasets = Mock()
+client.datasets.push.return_value = SimpleNamespace(name="uploaded", version=5)
+req = {"dataset": "repair", "limit": 1, "idempotency_key": "retry"}
+with ExitStack() as stack:
+    benchmark["harbor_environment"](client, {"root": ".", "max_turns": 3}, req, stack)
+assert client.datasets.push.call_args.args[1] == [
+    {"id": "a", "messages": [{"role": "user", "content": "Fix it"}]}
+]
+assert (req["name"], req["dataset"], req["dataset_version"]) == ("repair", "uploaded", 5)
+provider.close.assert_called_once_with()
 "#,
         )
         .arg(concat!(
@@ -387,4 +407,37 @@ for base in (None, "", " "):
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    fs::write(path.join("benchmark.toml"),
+        "dataset='repairs'\nsamples=1\ntemperature=0.0\nmax_tokens=512\nharbor_max_turns=8\nsampler_max_cost_usd=1.5").unwrap();
+    for task in ["one", "two"] {
+        let root = path.join("tasks").join(task);
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("environment")).unwrap();
+        fs::write(root.join("task.toml"), "schema_version='1.4'").unwrap();
+        fs::write(root.join("instruction.md"), "Fix me").unwrap();
+        fs::write(root.join("environment/Dockerfile"), "FROM scratch").unwrap();
+        fs::write(root.join("tests/test.sh"), "exit 1").unwrap();
+    }
+    let args = [
+        "eval",
+        "--models",
+        "base",
+        "--benchmark",
+        ".",
+        "--plan",
+        "--limit",
+        "1",
+    ];
+    let result = run(path, &args);
+    assert_eq!(result["tasks"], 1);
+    assert_eq!(result["harbor"]["max_turns"], 8);
+    assert_eq!(result["sampler_max_cost_usd"], 1.5);
+    fs::remove_file(path.join("tasks/one/tests/test.sh")).unwrap();
+    assert!(!invoke(path, &args).status.success());
 }

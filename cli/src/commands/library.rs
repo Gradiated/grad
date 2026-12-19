@@ -132,6 +132,8 @@ struct Benchmark {
     temperature: f64,
     max_tokens: i64,
     sampler_max_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harbor_max_turns: Option<u32>,
 }
 
 fn benchmark(path: &Path) -> CliResult<Benchmark> {
@@ -158,21 +160,64 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
             path.display()
         )));
     }
+    if b.harbor_max_turns.is_some()
+        && (b.harbor_max_turns == Some(0) || b.sampler_max_cost_usd.is_none())
+    {
+        return Err(CliError::usage(
+            "Harbor benchmarks need positive harbor_max_turns and sampler_max_cost_usd",
+        ));
+    }
     Ok(b)
 }
 
-pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Option<f64>> {
+pub(super) enum BenchmarkRun {
+    Imported(Option<f64>),
+    Harbor {
+        root: PathBuf,
+        turns: u32,
+        budget: f64,
+    },
+}
+
+pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<BenchmarkRun> {
     let nested = Path::new("benchmarks").join(path);
-    let b = if path.components().count() == 1 && !path.exists() && nested.is_dir() {
-        benchmark(&nested)?
+    let path = if path.components().count() == 1 && !path.exists() && nested.is_dir() {
+        &nested
     } else {
-        benchmark(path)?
+        path
+    };
+    let b = benchmark(path)?;
+    let run = if let (Some(turns), Some(budget)) = (b.harbor_max_turns, b.sampler_max_cost_usd) {
+        if a.dataset.is_some() || a.dataset_version.is_some() || a.env.is_some() {
+            return Err(CliError::usage(
+                "A Harbor benchmark supplies its own tasks and environment.",
+            ));
+        }
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(Path::new("."))
+        };
+        let root = dir.join("tasks");
+        if !root.is_dir() && dir.join("prepare.py").is_file() {
+            return Err(CliError::usage(format!(
+                "Prepare the local tasks first. Review and run uv run {}",
+                dir.join("prepare.py").display()
+            )));
+        }
+        BenchmarkRun::Harbor {
+            root,
+            turns,
+            budget,
+        }
+    } else {
+        BenchmarkRun::Imported(b.sampler_max_cost_usd)
     };
     a.dataset.get_or_insert(b.dataset);
     a.temperature.get_or_insert(b.temperature);
     a.samples.get_or_insert(b.samples);
     a.max_tokens.get_or_insert(b.max_tokens);
-    Ok(b.sampler_max_cost_usd)
+    Ok(run)
 }
 
 pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
@@ -471,8 +516,27 @@ mod tests {
             dataset: Some("custom".into()),
             ..Default::default()
         };
-        assert_eq!(apply_benchmark(&path, &mut args).unwrap(), Some(1.5));
+        assert!(matches!(
+            apply_benchmark(&path, &mut args).unwrap(),
+            BenchmarkRun::Imported(Some(1.5))
+        ));
         assert_eq!(args.dataset.as_deref(), Some("custom"));
+    }
+
+    #[test]
+    fn harbor_uses_sibling_tasks_and_requires_a_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("benchmark.toml");
+        let body =
+            "dataset='repairs'\nsamples=1\ntemperature=0.0\nmax_tokens=512\nharbor_max_turns=8";
+        fs::write(&path, body).unwrap();
+        assert!(benchmark(&path).is_err());
+        fs::write(&path, format!("{body}\nsampler_max_cost_usd=1.5")).unwrap();
+        let mut args = EvalRunArgs::default();
+        assert!(
+            matches!(apply_benchmark(&path, &mut args).unwrap(), BenchmarkRun::Harbor {root, turns: 8, budget: 1.5} if root == dir.path().join("tasks"))
+        );
+        assert!(apply_benchmark(&path, &mut args).is_err());
     }
 
     #[test]

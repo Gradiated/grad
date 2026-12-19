@@ -304,7 +304,14 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
         Resource::Environment | Resource::Benchmark => {
             lib.copy(&format!("{source}/"), temp.path())?;
             let next = if matches!(kind, Resource::Benchmark) {
-                format!("grad datasets import benchmark {name}")
+                let protocol = super::benchmark(temp.path())?;
+                if protocol.harbor_max_turns.is_none() {
+                    format!("grad datasets import benchmark {}", protocol.dataset)
+                } else if temp.path().join("tasks").is_dir() {
+                    "grad envs verify tasks".to_string()
+                } else {
+                    "Review prepare.py, then run uv run prepare.py".to_string()
+                }
             } else if temp.path().join("task.toml").is_file() {
                 let packer = "papers/_shared/pack_harbor.py";
                 if temp.path().join("tasks.jsonl").is_file()

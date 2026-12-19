@@ -102,5 +102,21 @@
     "revision": "966cd89545d6b6acfd7638bc708b98261ca58e84",
     "score": "ifeval_instructions",
     "validator": "ifeval"
+  },
+  "aime24": {
+    "repo": "HuggingFaceH4/aime_2024",
+    "config": "default",
+    "split": "train",
+    "revision": "2fe88a2f1091d5048c0f36abc874fb997b3dd99a",
+    "score": "aime24_answer",
+    "validator": "math_equivalence"
+  },
+  "aime25": {
+    "repo": "MathArena/aime_2025",
+    "config": "default",
+    "split": "train",
+    "revision": "c94da77eb22bbd6439e62a323bec18493a421302",
+    "score": "aime25_answer",
+    "validator": "math_equivalence"
   }
 }

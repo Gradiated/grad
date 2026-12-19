@@ -1932,6 +1932,8 @@ components:
                 - openbookqa
                 - commonsense_qa
                 - math500
+                - aime24
+                - aime25
                 - ifeval
               description: A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the
                 dataset default to its answer check.

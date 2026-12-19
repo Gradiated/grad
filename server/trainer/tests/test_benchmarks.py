@@ -78,6 +78,19 @@ IFEVAL_ROW = {
 
 
 class TransformTests(unittest.TestCase):
+    def test_aime_uses_split_order_and_preserves_zero(self) -> None:
+        for name, answer in (("aime24", "000"), ("aime25", 0)):
+            record = benchmarks.to_record(name, {"problem": "2 - 2", "answer": answer}, 14)
+            self.assertEqual(record["id"], f"{name}:14")
+            self.assertEqual(record["expected_output"], "0")
+            self.assertNotIn("000", record["messages"][0]["content"])
+            for problem in (" ", None, 123):
+                with self.assertRaises(SourceUnavailableError):
+                    benchmarks.to_record(name, {"problem": problem, "answer": answer}, 14)
+            for bad in (-1, 1000, "0.5", None):
+                with self.assertRaises(SourceUnavailableError):
+                    benchmarks.to_record(name, {"problem": "2 - 2", "answer": bad}, 14)
+
     def test_gsm8k_keeps_the_final_number(self) -> None:
         rec = benchmarks.to_record("gsm8k", GSM8K_ROW, 4)
         self.assertEqual(rec["id"], "gsm8k:4")
@@ -164,7 +177,7 @@ class TransformTests(unittest.TestCase):
         catalog = Path(__file__).resolve().parents[2] / "store" / "src" / "benchmarks.json"
         server_names = set(json.loads(catalog.read_text(encoding="utf-8")))
         self.assertEqual(set(benchmarks.TRANSFORMS), server_names)
-        self.assertEqual(len(server_names), 13)
+        self.assertEqual(len(server_names), 15)
 
     def test_unknown_benchmark_and_changed_columns_fail_clearly(self) -> None:
         with self.assertRaisesRegex(SourceUnavailableError, "Unknown benchmark 'not_a_real_benchmark'"):

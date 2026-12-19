@@ -1827,6 +1827,8 @@ string_enum! {
         Openbookqa => "openbookqa",
         CommonsenseQa => "commonsense_qa",
         Math500 => "math500",
+        Aime24 => "aime24",
+        Aime25 => "aime25",
         Ifeval => "ifeval",
     }
 }

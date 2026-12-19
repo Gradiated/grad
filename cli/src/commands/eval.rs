@@ -616,13 +616,25 @@ async fn sampler_eval(
     }
     let mut input = serde_json::to_value(req).unwrap();
     input["dataset_version"] = json!(plan.dataset_version);
+    run_sampler(ctx, c, a, input, budget, Value::Null).await
+}
+
+async fn run_sampler(
+    ctx: &Ctx,
+    c: &grad_sdk::Client,
+    a: &EvalRunArgs,
+    mut input: Value,
+    budget: f64,
+    harbor: Value,
+) -> CliResult {
+    let out = &ctx.out;
     if let Some(key) = &a.idempotency_key {
         input["idempotency_key"] = json!(key);
     }
     let result = super::library::run_python(
         ctx,
         super::library::Driver::Benchmark(c),
-        json!({"request":input,"budget":budget,"timeout":a.timeout}),
+        json!({"request":input,"budget":budget,"timeout":a.timeout,"harbor":harbor}),
     )
     .await?;
     let id = result["id"]
@@ -643,6 +655,68 @@ async fn sampler_eval(
     out.done(&json!({"eval":ev,"sampler_cost_usd":result["cost_usd"]}))
 }
 
+async fn harbor_eval(
+    ctx: &Ctx,
+    selected: Option<grad_sdk::Client>,
+    a: &EvalRunArgs,
+    root: &std::path::Path,
+    turns: u32,
+    budget: f64,
+) -> CliResult {
+    let req = build_request(a, None)?;
+    if req.rubric.is_some()
+        || req.gate.is_some()
+        || a.baseline_eval.is_some()
+        || req.pass_threshold.is_some()
+        || [a.limit, a.max_tokens, a.samples]
+            .into_iter()
+            .flatten()
+            .any(|v| v < 1)
+    {
+        return Err(CliError::usage("Harbor uses task verifiers. Use positive limits, samples and token budgets without rubric or gate overrides."));
+    }
+    let (tasks, _) = super::envs_verify::validate_directory_native(root)?;
+    if tasks.is_empty()
+        || tasks
+            .iter()
+            .any(|t| !t.has_tests || !t.path.join("instruction.md").is_file())
+    {
+        return Err(CliError::usage(
+            "Each Harbor task needs an instruction and tests/test.sh.",
+        ));
+    }
+    let count = a.limit.map_or(tasks.len(), |n| tasks.len().min(n as usize));
+    let harbor = json!({"root":root.canonicalize()?, "max_turns": turns});
+    if a.plan {
+        ctx.out.line(format!(
+            "{} · {count} local Harbor tasks · up to {turns} turns · ${budget:.2} sampler cap",
+            req.dataset
+        ));
+        ctx.out.line("Review the Docker builds, services and tests before --wait. Task instructions and eval outputs go to your workspace.");
+        return ctx.out.done(
+            &json!({"request":req,"harbor":harbor,"tasks":count,"sampler_max_cost_usd":budget}),
+        );
+    }
+    if !a.wait {
+        return Err(CliError::usage(
+            "Review the local Harbor tasks with --plan, then run with --wait.",
+        ));
+    }
+    let c = match selected {
+        Some(c) => c,
+        None => ctx.client().await?,
+    };
+    run_sampler(
+        ctx,
+        &c,
+        a,
+        serde_json::to_value(req).unwrap(),
+        budget,
+        harbor,
+    )
+    .await
+}
+
 async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
     let selected = if a.latest {
         Some(super::library::latest::select(ctx, &mut a).await?)
@@ -650,7 +724,15 @@ async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
         None
     };
     let sampler_budget = if let Some(path) = a.benchmark.take() {
-        super::library::apply_benchmark(&path, &mut a)?
+        use super::library::BenchmarkRun;
+        match super::library::apply_benchmark(&path, &mut a)? {
+            BenchmarkRun::Imported(budget) => budget,
+            BenchmarkRun::Harbor {
+                root,
+                turns,
+                budget,
+            } => return harbor_eval(ctx, selected, &a, &root, turns, budget).await,
+        }
     } else {
         None
     };

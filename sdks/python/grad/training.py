@@ -393,3 +393,69 @@ def answer_scores(
             float(sum(w * lp for w, lp in zip(mask, row, strict=True)) / sum(mask))
         )
     return result
+
+
+def demonstrations(
+    env: grad.HarborEnvironment, tasks: Iterable[grad.Task]
+) -> Iterable[tuple[grad.Task, dict[str, Any]]]:
+    """Read labeled trajectories stored beside each oracle. Never execute commands."""
+    import json
+
+    for task in tasks:
+        if not task.id or task.id not in env.harbor_tasks:
+            raise ValueError(f"No Harbor package for task {task.id}")
+        path = env.harbor_tasks[task.id].path / "solution" / "traces.json"
+        for trace in json.loads(path.read_text()):
+            if type(trace.get("passed")) is not bool:
+                raise ValueError(f"{path}: each trace needs a boolean passed label")
+            yield task, trace
+
+
+def tool_chat(
+    env: grad.HarborEnvironment,
+    task: grad.Task,
+    trace: dict[str, Any],
+    *,
+    explain: bool = True,
+    last_only: bool = False,
+) -> dict[str, Any]:
+    """Convert recorded bash actions to the same tool messages the sampler sees."""
+    import json
+
+    tools = [t for t in env.tools() or [] if t["function"]["name"] == "bash"]
+    if not tools:
+        raise ValueError("The demonstration requires a bash tool")
+    messages = task.prompt_messages()
+    turns = trace["turns"]
+    if not turns:
+        raise ValueError("A demonstration needs at least one action")
+    for i, (note, command, observation) in enumerate(turns):
+        if not command.strip():
+            raise ValueError("Empty action in demonstration")
+        call_id = f"call_{i}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": note if explain else "",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "bash",
+                            "arguments": json.dumps({"command": command}),
+                        },
+                    }
+                ],
+            }
+        )
+        if i < len(turns) - 1:
+            messages.append(
+                {"role": "tool", "tool_call_id": call_id, "content": observation}
+            )
+    return {
+        "messages": messages,
+        "tools": tools,
+        "train_on": "last" if last_only else "all_assistant",
+        "thinking": "off",
+    }

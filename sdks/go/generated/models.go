@@ -2351,6 +2351,8 @@ const (
 	ImportSourceBenchmarkOpenbookqa    ImportSourceBenchmark = "openbookqa"
 	ImportSourceBenchmarkCommonsenseQa ImportSourceBenchmark = "commonsense_qa"
 	ImportSourceBenchmarkMath500       ImportSourceBenchmark = "math500"
+	ImportSourceBenchmarkAime24        ImportSourceBenchmark = "aime24"
+	ImportSourceBenchmarkAime25        ImportSourceBenchmark = "aime25"
 	ImportSourceBenchmarkIfeval        ImportSourceBenchmark = "ifeval"
 )
 
