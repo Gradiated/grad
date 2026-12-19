@@ -204,6 +204,12 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
             .find(|k| rule[k].is_string());
         let key = key.unwrap_or_else(|| panic!("{file}: a rule with no alert or record: {rule}"));
         let name = rule[key].as_str().unwrap();
+        // The chart has none, and the check can't tell where a recorded series
+        // exists (a KEDA-only install has no rules): extend it before adding one.
+        assert_eq!(
+            key, "alert",
+            "{file}: record {name}: this check can't handle recording rules yet (CONTRIBUTING.md)"
+        );
         let place = format!("{key} {name}");
         // The operator also takes an integer expr, such as a watchdog's `1`.
         match &rule["expr"] {
