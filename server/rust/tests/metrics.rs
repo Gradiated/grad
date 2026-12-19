@@ -118,7 +118,7 @@ fn exported(scrape: &str) -> BTreeSet<String> {
 /// of the dashboard, except the workers' `grad_trainer_*`, with the alert,
 /// template or panel that reads it.
 fn referenced() -> BTreeMap<String, BTreeSet<String>> {
-    let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
+    let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]*[A-Za-z0-9_]").unwrap();
     let mut refs = BTreeMap::<String, BTreeSet<String>>::new();
     let mut read = |file: &str, place: &str, expr: &str| {
         let names = metric
@@ -133,22 +133,45 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
-    // An alert's `expr`: its line and every line indented below its key, which
-    // covers any block header (`|`, `>-`, a trailing comment) and plain scalars.
+    // Each rule is a list item. Its `expr` is the key's line and every line
+    // indented past the key, under any block header. A rule whose `expr` the
+    // parser can't find fails the test instead of going unchecked.
     let file = "server/helm/grad/templates/prometheusrule.yaml";
-    let (mut alert, mut block) = (String::new(), None);
-    for line in source(file).lines() {
-        let indent = line.len() - line.trim_start().len();
-        if let Some(name) = line.trim_start().strip_prefix("- alert: ") {
-            alert = name.trim().to_owned();
+    let key = Regex::new(r"^(\s*(?:- )?)(alert|record|expr):(.*)$").unwrap();
+    let rules = source(file);
+    let mut items: Vec<Vec<&str>> = Vec::new();
+    for line in rules.lines() {
+        if items.is_empty() || line.trim_start().starts_with("- ") {
+            items.push(Vec::new());
         }
-        if let Some(expr) = line.trim_start().strip_prefix("expr:") {
-            block = Some(indent);
-            read(file, &alert, expr);
-        } else if block.is_some_and(|key| indent > key || line.trim().is_empty()) {
-            read(file, &alert, line);
-        } else {
-            block = None;
+        items.last_mut().unwrap().push(line);
+    }
+    for item in items {
+        let (mut rule, mut expr, mut column) = (None, Vec::new(), None);
+        for line in item {
+            let indent = line.len() - line.trim_start().len();
+            if let Some(found) = key.captures(line) {
+                column = None;
+                let value = found.get(3).unwrap().as_str();
+                if &found[2] == "expr" {
+                    column = Some(found[1].len());
+                    expr.push(value);
+                } else {
+                    rule = Some(format!("{} {}", &found[2], value.trim()));
+                }
+            } else if column.is_some_and(|c| indent > c || line.trim().is_empty()) {
+                expr.push(line);
+            } else {
+                column = None;
+            }
+        }
+        let Some(rule) = rule else {
+            assert!(expr.is_empty(), "{file}: an expr outside a named rule");
+            continue;
+        };
+        assert!(!expr.is_empty(), "{file}: found no expr for {rule}");
+        for line in expr {
+            read(file, &rule, line);
         }
     }
     let file = "server/helm/grad/templates/_helpers.tpl";
@@ -162,16 +185,30 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     }
     let file = "deploy/grafana/grad.json";
     let dashboard: Value = serde_json::from_str(&source(file)).unwrap();
+    // Loki log queries and Grafana's server-side expressions aren't PromQL.
+    let skipped = |datasource: &Value| {
+        ["loki", "__expr__"]
+            .map(|t| datasource["type"] == t)
+            .contains(&true)
+            || datasource["uid"] == "${DS_LOKI}"
+            || *datasource == "${DS_LOKI}"
+    };
     let mut panels: Vec<&Value> = dashboard["panels"].as_array().unwrap().iter().collect();
     while let Some(panel) = panels.pop() {
         panels.extend(panel["panels"].as_array().into_iter().flatten());
         for target in panel["targets"].as_array().into_iter().flatten() {
-            let datasource = target["datasource"]
-                .get("type")
-                .unwrap_or(&panel["datasource"]["type"]);
-            if let Some(expr) = target["expr"].as_str().filter(|_| *datasource != "loki") {
-                read(file, &format!("panel {}", panel["title"]), expr);
+            // A target without its own datasource uses its panel's.
+            let datasource = match &target["datasource"] {
+                Value::Null => &panel["datasource"],
+                own => own,
+            };
+            if skipped(datasource) {
+                continue;
             }
+            let place = format!("panel {}", panel["title"]);
+            let expr = target["expr"].as_str();
+            let expr = expr.unwrap_or_else(|| panic!("{file} ({place}): a target has no expr"));
+            read(file, &place, expr);
         }
     }
     for variable in dashboard["templating"]["list"].as_array().unwrap() {
@@ -334,7 +371,11 @@ async fn exercise(url: String) {
             // Hold the port for the whole test, closing each connection.
             let stub = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let billing = format!("http://{}", stub.local_addr().unwrap());
-            tokio::spawn(async move { while stub.accept().await.is_ok() {} });
+            tokio::spawn(async move {
+                loop {
+                    let _ = stub.accept().await;
+                }
+            });
             command
                 .env("BILLING_MODE", "cloud")
                 .env("GRAD_CLOUD_TOKEN_URL", format!("{billing}/token"))
