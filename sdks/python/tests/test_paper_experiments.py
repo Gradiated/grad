@@ -16,14 +16,14 @@ class Policy:
     label = "fixture"
 
     def info(self):
-        return dict(label=self.label, trainer_id="test", snapshot_seq=1, step=0)
+        return {"label": self.label, "trainer_id": "test", "snapshot_seq": 1, "step": 0}
 
     def turn(self, req):
         good = (req.seed // 1000) % 2 == 1
         text = r"\boxed{4}" if good else r"\boxed{3}"
         n = 2 if good else 6
         return TurnResult(
-            message=dict(role="assistant", content=text),
+            message={"role": "assistant", "content": text},
             text=text,
             prompt_tokens=[1, 2],
             tokens=[3] * n,
@@ -32,7 +32,9 @@ class Policy:
 
     def forward(self, data, **kwargs):
         return SimpleNamespace(
-            result=lambda: ForwardResult(logprobs=[[0.0] + [-0.4] * (len(d.tokens) - 1) for d in data])
+            result=lambda: ForwardResult(
+                logprobs=[[0.0] + [-0.4] * (len(d.tokens) - 1) for d in data]
+            )
         )
 
 
@@ -45,7 +47,9 @@ class PaperTests(unittest.TestCase):
         for arms in paper.ARMS.values():
             for arm in arms:
                 with self.subTest(arm=arm):
-                    batch, loss, repeats = paper.objective(groups, arm, 8, policy, policy)
+                    batch, loss, repeats = paper.objective(
+                        groups, arm, 8, policy, policy
+                    )
                     self.assertEqual(len(batch), 2)
                     self.assertEqual(repeats, 2 if arm in paper.ARMS["dapo"] else 1)
                     if arm == "fixed":
@@ -55,4 +59,6 @@ class PaperTests(unittest.TestCase):
                         self.assertEqual(loss.scale, 0.5)
                         self.assertAlmostEqual(batch[1].weights[-1], 1 / 6)
                     if arm in paper.ARMS["dapo"]:
-                        self.assertEqual(loss.clip_high, 0.28 if arm == "clip-higher" else 0.2)
+                        self.assertEqual(
+                            loss.clip_high, 0.28 if arm == "clip-higher" else 0.2
+                        )
