@@ -3677,14 +3677,52 @@ fn hf_import_with_an_integration_sends_its_name() {
 // ---------------------------------------------------------------- artifacts & serving
 
 #[test]
+fn artifacts_download_omits_unspecified_serving_settings() {
+    let bundle = mock::bundle_with(&[("adapter_config.json", b"{}")], None, |m| {
+        m.insert("base_model_ref".into(), "legacy/base".into());
+        m.insert("base_model_revision".into(), serde_json::Value::Null);
+    });
+    let srv = MockServer::start(move |_| {
+        Reply::bytes(
+            200,
+            vec![("x-artifact-sha256", mock::sha256_hex(&bundle))],
+            bundle.clone(),
+        )
+    });
+    let sb = Sandbox::new("download-legacy");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["artifacts", "download", "legacy", "--output", "adapter"],
+    );
+    expect(&r, 0);
+    assert!(r
+        .stdout
+        .contains("vllm serve legacy/base \\\n    --enable-lora"));
+    assert!(r
+        .stdout
+        .trim_end()
+        .ends_with("--lora-modules legacy=adapter"));
+    assert!(!r.stdout.contains("--default-chat-template-kwargs"));
+}
+
+#[test]
 fn artifacts_download_extracts_a_verified_peft_directory() {
-    let bundle = mock::bundle(&[
-        (
-            "adapter_config.json",
-            b"{\"peft_type\": \"LORA\", \"r\": 64}",
-        ),
-        ("adapter_model.safetensors", &[1u8; 4096]),
-    ]);
+    let bundle = mock::bundle_with(
+        &[
+            (
+                "adapter_config.json",
+                b"{\"peft_type\": \"LORA\", \"r\": 64}",
+            ),
+            ("adapter_model.safetensors", &[1u8; 4096]),
+        ],
+        None,
+        |m| {
+            m.insert("base_model".into(), "qwen/qwen3-8b".into());
+            m.insert("base_model_repo".into(), "Qwen/Qwen3-8B".into());
+            m.insert("base_model_revision".into(), "a".repeat(40).into());
+            m.insert("thinking".into(), "off".into());
+        },
+    );
     let sha = mock::sha256_hex(&bundle);
     let b2 = bundle.clone();
     let srv = MockServer::start(move |r| {
@@ -3737,12 +3775,18 @@ fn artifacts_download_extracts_a_verified_peft_directory() {
         expect(&exported, 0);
         assert!(exported.stdout.contains("export  adapter"));
     }
-    // vLLM refuses an adapter above --max-lora-rank (default 16): the hint carries its rank.
-    assert!(
-        r.stdout
-            .contains("--enable-lora --max-lora-rank 64 --lora-modules fast-diff-merge="),
-        "{}",
-        r.stdout
+    let (_, command) = r.stdout.split_once("\nServe it:\n").unwrap();
+    assert_eq!(
+        command.trim_end(),
+        format!(
+            r#"  vllm serve Qwen/Qwen3-8B \
+    --revision {} \
+    --enable-lora \
+    --max-lora-rank 64 \
+    --lora-modules fast-diff-merge=./fast-diff-merge \
+    --default-chat-template-kwargs '{{"enable_thinking":false}}'"#,
+            "a".repeat(40)
+        )
     );
     // Second time: refuses the non-empty directory (exit 2) unless --force.
     let r = run(
