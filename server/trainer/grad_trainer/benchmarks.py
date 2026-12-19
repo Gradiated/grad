@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import random
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from .errors import SourceUnavailableError
 
@@ -199,7 +200,7 @@ def math500(row: dict[str, Any], index: int) -> dict[str, Any]:
 def _aime(name: str, row: dict[str, Any], index: int) -> dict[str, Any]:
     problem = row["problem"]
     if not isinstance(problem, str):
-        raise ValueError(f"{name} requires a text problem")
+        raise TypeError(f"{name} requires a text problem")
     problem = problem.strip()
     answer = str(row["answer"]).strip()
     if not problem or not answer.isascii() or not answer.isdigit() or len(answer) > 3:
