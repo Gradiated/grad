@@ -133,9 +133,9 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let source = |file: &str| std::fs::read_to_string(root.join(file)).unwrap();
-    // Each rule is a list item. Its `expr` is the key's line and every line
-    // indented past the key, under any block header. A rule whose `expr` the
-    // parser can't find fails the test instead of going unchecked.
+    // Each rule is a list item. Its `expr` is the key's value and every line
+    // indented past the key, under any block header, less comment lines. A
+    // rule whose `expr` the parser can't find fails instead of going unchecked.
     let file = "server/helm/grad/templates/prometheusrule.yaml";
     let key = Regex::new(r"^(\s*(?:- )?)(alert|record|expr):(.*)$").unwrap();
     let rules = source(file);
@@ -155,12 +155,17 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
                 let value = found.get(3).unwrap().as_str();
                 if &found[2] == "expr" {
                     column = Some(found[1].len());
-                    expr.push(value);
+                    // A block header (`|`, `>-`, a trailing comment) holds no PromQL.
+                    if !value.trim_start().starts_with(['|', '>']) {
+                        expr.push(value);
+                    }
                 } else {
                     rule = Some(format!("{} {}", &found[2], value.trim()));
                 }
             } else if column.is_some_and(|c| indent > c || line.trim().is_empty()) {
-                expr.push(line);
+                if !line.trim_start().starts_with('#') {
+                    expr.push(line);
+                }
             } else {
                 column = None;
             }
