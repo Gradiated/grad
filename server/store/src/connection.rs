@@ -13,23 +13,21 @@ use url::Url;
 
 use crate::StoreError;
 
-/// The pool, and the TLS settings its sessions' cancel requests use.
-pub(crate) fn pool(url: &str, max_size: usize) -> Result<(Pool, MakeRustlsConnect), StoreError> {
+pub(crate) fn pool(url: &str, max_size: usize) -> Result<Pool, StoreError> {
     let ca = std::env::var("PGSSLROOTCERT")
         .ok()
         .filter(|v| !v.trim().is_empty());
     let default_mode = std::env::var("PGSSLMODE").ok();
     let (config, tls) = settings(url, ca, default_mode.as_deref())?;
     let timeout = Some(Duration::from_secs(10));
-    let pool = Pool::builder(Manager::new(config, tls.clone()))
+    Pool::builder(Manager::new(config, tls))
         .runtime(Runtime::Tokio1)
         .max_size(max_size)
         .wait_timeout(timeout)
         .recycle_timeout(timeout)
         .create_timeout(timeout)
         .build()
-        .map_err(|_| StoreError::Configuration)?;
-    Ok((pool, tls))
+        .map_err(|_| StoreError::Configuration)
 }
 
 fn settings(

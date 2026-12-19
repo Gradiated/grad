@@ -199,34 +199,6 @@ async fn exercise(url: String) {
         .unwrap();
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!(jobs(&scrape().await), 1.);
-
-    // A caller that gives up mid-statement leaves nothing running behind it:
-    // the statement is cancelled and its session closed.
-    let abandoned = "SELECT 'abandoned' FROM grad_jobs";
-    let waiting = store.db().await.unwrap();
-    let gone = tokio::time::timeout(Duration::from_millis(500), waiting.query(abandoned, &[]));
-    assert!(gone.await.is_err());
-    drop(waiting);
-    let (activity, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(conn);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while activity
-            .query_one(
-                "SELECT count(*) FROM pg_stat_activity WHERE query = $1",
-                &[&abandoned],
-            )
-            .await
-            .unwrap()
-            .get::<_, i64>(0)
-            > 0
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the abandoned statement is still running");
     lock.commit().await.unwrap();
 
     // Stall the server's own connections: open, but never answered. Scrapes
