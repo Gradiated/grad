@@ -95,6 +95,7 @@ benchmarks = ["gsm8k"]
     ] {
         write(&format!("papers/_shared/{name}"), "# shared");
     }
+    write("datasets/preferences/train.jsonl", "{}");
     write("environments/math-reasoning/environment.py", "");
     write("environments/math-reasoning/tasks.jsonl", "{}");
     for name in ["math500", "gsm8k"] {
@@ -388,7 +389,7 @@ client.datasets = Mock()
 client.datasets.push.return_value = SimpleNamespace(name="uploaded", version=5)
 req = {"dataset": "repair", "limit": 1, "idempotency_key": "retry"}
 with ExitStack() as stack:
-    benchmark["harbor_environment"](client, {"root": ".", "max_turns": 3}, req, stack)
+    benchmark["harbor_environment"](client, {"root": ".", "max_turns": 3, "tools": "bash", "tasks_sha256": "abc"}, req, stack)
 assert client.datasets.push.call_args.args[1] == [
     {"id": "a", "messages": [{"role": "user", "content": "Fix it"}]}
 ]
@@ -438,6 +439,61 @@ fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
     assert_eq!(result["tasks"], 1);
     assert_eq!(result["harbor"]["max_turns"], 8);
     assert_eq!(result["sampler_max_cost_usd"], 1.5);
+    assert_eq!(result["harbor"]["tools"], "bash");
+    let digest = &result["harbor"]["tasks_sha256"];
+    assert_eq!(digest.as_str().unwrap().len(), 64);
+    let config = fs::read_to_string(path.join("benchmark.toml")).unwrap();
+    fs::write(
+        path.join("benchmark.toml"),
+        format!("{config}\nharbor_tools='coding'"),
+    )
+    .unwrap();
+    let coding = run(path, &args);
+    assert_eq!(coding["harbor"]["tools"], "coding");
+    assert_eq!(&coding["harbor"]["tasks_sha256"], digest);
+    fs::write(path.join("tasks/one/tests/test.sh"), "exit 0").unwrap();
+    assert_ne!(&run(path, &args)["harbor"]["tasks_sha256"], digest);
     fs::remove_file(path.join("tasks/one/tests/test.sh")).unwrap();
     assert!(!invoke(path, &args).status.success());
+}
+
+#[test]
+fn datasets_pull_without_auth_and_changes_invalidate_the_plan() {
+    let source = source_repo();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let root = home.join("dr-grpo");
+    let src = source.path().to_str().unwrap();
+    run(home, &["papers", "fork", "dr-grpo", "--source", src]);
+    fs::create_dir(root.join("datasets")).unwrap();
+    run(
+        &root,
+        &[
+            "datasets",
+            "pull",
+            "grad/preferences",
+            "--source",
+            src,
+            "--out",
+            "datasets/preferences",
+        ],
+    );
+    let path = root.join("paper.toml");
+    let manifest = fs::read_to_string(&path).unwrap().replace(
+        "environment = \"math-reasoning\"",
+        "dataset = \"preferences\"",
+    );
+    fs::write(&path, &manifest).unwrap();
+    fs::remove_dir_all(root.join("environments")).unwrap();
+    let before = run(&root, &["train", "--plan"]);
+    assert_eq!(before["environment_runtime"], "dataset");
+    let records = "datasets/preferences/train.jsonl";
+    assert!(before["input_sha256"][records].is_string());
+    fs::write(root.join(records), "{}\n{}").unwrap();
+    assert_ne!(
+        before["input_sha256"][records],
+        run(&root, &["train", "--plan"])["input_sha256"][records]
+    );
+    fs::write(&path, manifest.replace("dataset = \"preferences\"", "")).unwrap();
+    assert!(!invoke(&root, &["train", "--plan"]).status.success());
 }

@@ -374,6 +374,9 @@ async fn inspect_record(
 pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
+        DatasetsCmd::Pull(args) => {
+            super::library::pull(ctx, super::library::Resource::Dataset, args)
+        }
         DatasetsCmd::View { name, open } => {
             let c = ctx.client().await?;
             crate::commands::ui::view_dataset(ctx, &c, &name, &open).await

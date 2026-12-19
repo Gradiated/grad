@@ -661,6 +661,7 @@ async fn harbor_eval(
     a: &EvalRunArgs,
     root: &std::path::Path,
     turns: u32,
+    tools: &str,
     budget: f64,
 ) -> CliResult {
     let req = build_request(a, None)?;
@@ -686,12 +687,14 @@ async fn harbor_eval(
         ));
     }
     let count = a.limit.map_or(tasks.len(), |n| tasks.len().min(n as usize));
-    let harbor = json!({"root":root.canonicalize()?, "max_turns": turns});
+    let digest = super::library::task_digest(root)?;
+    let harbor = json!({"root":root.canonicalize()?, "max_turns": turns, "tools":tools, "tasks_sha256":digest});
     if a.plan {
         ctx.out.line(format!(
-            "{} · {count} local Harbor tasks · up to {turns} turns · ${budget:.2} sampler cap",
+            "{} · {count} local Harbor tasks · {tools} · up to {turns} turns · ${budget:.2} sampler cap",
             req.dataset
         ));
+        ctx.out.line(format!("Task files SHA-256: {digest}"));
         ctx.out.line("Review the Docker builds, services and tests before --wait. Task instructions and eval outputs go to your workspace.");
         return ctx.out.done(
             &json!({"request":req,"harbor":harbor,"tasks":count,"sampler_max_cost_usd":budget}),
@@ -730,8 +733,9 @@ async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
             BenchmarkRun::Harbor {
                 root,
                 turns,
+                tools,
                 budget,
-            } => return harbor_eval(ctx, selected, &a, &root, turns, budget).await,
+            } => return harbor_eval(ctx, selected, &a, &root, turns, &tools, budget).await,
         }
     } else {
         None

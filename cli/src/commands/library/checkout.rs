@@ -104,6 +104,7 @@ impl Library {
                 "papers",
                 "benchmarks",
                 "environments",
+                "datasets",
                 "docs/assets",
             ],
         )?;
@@ -198,7 +199,12 @@ impl Library {
             std::iter::once(None).chain(paper.experiments.keys().map(|name| Some(name.as_str())))
         {
             let config = paper.clone().select(selected)?;
-            paths.insert(format!("environments/{}", config.environment));
+            if let Some(env) = config.environment {
+                paths.insert(format!("environments/{env}"));
+            }
+            if let Some(data) = config.dataset {
+                paths.insert(format!("datasets/{data}"));
+            }
             for benchmark in config.benchmarks {
                 paths.insert(format!("benchmarks/{benchmark}"));
             }
@@ -234,8 +240,14 @@ pub(super) fn list(ctx: &Ctx, src: LibrarySource) -> CliResult {
                     continue;
                 }
             };
-            ctx.out
-                .line(format!("{name:15} {}   {}", p.model, p.environment));
+            ctx.out.line(format!(
+                "{name:15} {}   {}",
+                p.model,
+                p.environment
+                    .as_deref()
+                    .or(p.dataset.as_deref())
+                    .unwrap_or_default()
+            ));
             list.push(p);
         }
     }
@@ -264,6 +276,7 @@ fn hashes(root: &Path, dir: &Path, result: &mut BTreeMap<String, String>) -> Cli
 #[derive(Clone, Copy)]
 pub enum Resource {
     Paper,
+    Dataset,
     Environment,
     Benchmark,
 }
@@ -272,6 +285,7 @@ impl Resource {
     fn directory(self) -> &'static str {
         match self {
             Self::Paper => "papers",
+            Self::Dataset => "datasets",
             Self::Environment => "environments",
             Self::Benchmark => "benchmarks",
         }
@@ -301,7 +315,7 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             Some(lib.checkout(name, temp.path())?),
             "grad train --plan".to_string(),
         ),
-        Resource::Environment | Resource::Benchmark => {
+        Resource::Dataset | Resource::Environment | Resource::Benchmark => {
             lib.copy(&format!("{source}/"), temp.path())?;
             let next = if matches!(kind, Resource::Benchmark) {
                 let protocol = super::benchmark(temp.path())?;
@@ -348,8 +362,12 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             paper.variants.join(" / "),
             paper.model
         ));
-        ctx.out
-            .line(format!("  environments/{}", paper.environment));
+        if let Some(name) = &paper.dataset {
+            ctx.out.line(format!("  datasets/{name}/train.jsonl"));
+        }
+        if let Some(name) = &paper.environment {
+            ctx.out.line(format!("  environments/{name}"));
+        }
         for benchmark in &paper.benchmarks {
             ctx.out.line(format!("  benchmarks/{benchmark}"));
         }

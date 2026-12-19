@@ -943,6 +943,8 @@ pub enum ModelsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum DatasetsCmd {
+    /// Copy an OpenFrontier training dataset from Git without uploading it
+    Pull(LibraryPull),
     /// List datasets (newest first)
     #[command(alias = "ls")]
     List {

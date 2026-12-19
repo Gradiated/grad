@@ -80,7 +80,9 @@ def harbor_environment(client, spec, request, stack):
     """Keep local paths, private metadata, verifiers and solutions off the wire."""
     tasks = sorted(grad.load_harbor(spec["root"]), key=lambda task: task.name)
     tasks = tasks[: request.get("limit")]
-    env = grad.HarborEnvironment(tasks, tools="bash", max_turns=spec["max_turns"])
+    env = grad.HarborEnvironment(
+        tasks, tools=spec["tools"], max_turns=spec["max_turns"]
+    )
     stack.callback(env.provider.close)
     records = [
         {"id": task.name, "messages": [{"role": "user", "content": task.instruction}]}
@@ -88,7 +90,9 @@ def harbor_environment(client, spec, request, stack):
     ]
     # A push appends. Use a fresh name per evaluation, stable across explicit retries.
     key = request.get("idempotency_key") or uuid.uuid4().hex
-    digest = hashlib.sha256(json.dumps([key, records]).encode()).hexdigest()[:24]
+    digest = hashlib.sha256(
+        json.dumps([key, spec["tasks_sha256"], records]).encode()
+    ).hexdigest()[:24]
     ds = client.datasets.push(
         f"harbor-{digest}", records, idempotency_key=f"tasks-{digest}"
     )

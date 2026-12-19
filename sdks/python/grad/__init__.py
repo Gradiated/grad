@@ -11,6 +11,7 @@
 """
 
 from . import local, validators
+from .benchmarks import Benchmark
 from ._config import DEFAULT_BASE_URL, ResolvedConfig, default_config_path
 from ._errors import (
     APIConnectionError,
@@ -226,6 +227,7 @@ StableReinforce = losses.StableReinforce
 Lora = adapters.LoRA
 
 __all__ = [
+    "Benchmark",
     "Audio",
     "Batch",
     "CompactionResult",

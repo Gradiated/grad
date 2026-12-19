@@ -246,3 +246,21 @@ All exceptions inherit from `grad.GradError`. HTTP errors subclass `grad.GradAPI
 | `RunFailedError` / `EvalFailedError` / `ImportFailedError` / `ArtifactImportFailedError` / `WaitTimeoutError` | Terminal failure or timeout during `.wait()` |
 | `TrainerOpError` | Trainer op failed on the worker (e.g. `trainer_lost`, `op_failed`) |
 | `PaginationLoopError` | Server repeated a pagination cursor |
+
+### Reuse an evaluation
+
+A dataset holds records. An environment defines what an agent can do and how to score a trajectory. A benchmark fixes a set of evaluation choices. Each call to `run` starts a separate eval against those choices.
+
+~~~python
+from dataclasses import replace
+import grad
+
+math = grad.Benchmark("math", dataset="math500", dataset_version=1)
+short = replace(math, max_tokens=256)
+with grad.Grad() as client:
+    result = short.run(client, ["qwen/qwen3.5-2b"], limit=8).wait()
+~~~
+
+For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. Pass `solver` to construct a policy for each model, or pass ready policies to `run`. Keep the process running through `wait()` for local scoring.
+
+`grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.

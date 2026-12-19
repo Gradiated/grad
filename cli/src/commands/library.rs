@@ -27,7 +27,10 @@ use crate::{
 struct Experiment {
     variants: Vec<String>,
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     environment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset: Option<String>,
     benchmarks: Option<Vec<String>>,
     steps: Option<u32>,
     seed: Option<u32>,
@@ -41,7 +44,10 @@ struct Paper {
     name: String,
     model: String,
     teacher: Option<String>,
-    environment: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dataset: Option<String>,
     benchmarks: Vec<String>,
     variants: Vec<String>,
     steps: u32,
@@ -85,8 +91,11 @@ impl Paper {
         if let Some(model) = &e.model {
             self.model.clone_from(model);
         }
-        if let Some(env) = &e.environment {
-            self.environment.clone_from(env);
+        if e.environment.is_some() {
+            self.environment.clone_from(&e.environment);
+        }
+        if e.dataset.is_some() {
+            self.dataset.clone_from(&e.dataset);
         }
         if let Some(benchmarks) = &e.benchmarks {
             self.benchmarks.clone_from(benchmarks);
@@ -101,8 +110,14 @@ impl Paper {
 
     fn validate(&self) -> CliResult<()> {
         let p = self;
-        for name in [&p.name, &p.environment]
-            .into_iter()
+        if p.dataset.is_none() && p.environment.is_none() {
+            return Err(CliError::usage(
+                "paper.toml needs a dataset or environment.",
+            ));
+        }
+        for name in std::iter::once(&p.name)
+            .chain(&p.environment)
+            .chain(&p.dataset)
             .chain(&p.benchmarks)
             .chain(&p.variants)
         {
@@ -134,6 +149,8 @@ struct Benchmark {
     sampler_max_cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     harbor_max_turns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harbor_tools: Option<String>,
 }
 
 fn benchmark(path: &Path) -> CliResult<Benchmark> {
@@ -160,6 +177,14 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
             path.display()
         )));
     }
+    if b.harbor_tools
+        .as_deref()
+        .is_some_and(|tools| b.harbor_max_turns.is_none() || !matches!(tools, "coding" | "bash"))
+    {
+        return Err(CliError::usage(
+            "harbor_tools needs a Harbor benchmark and must be bash or coding",
+        ));
+    }
     if b.harbor_max_turns.is_some()
         && (b.harbor_max_turns == Some(0) || b.sampler_max_cost_usd.is_none())
     {
@@ -175,6 +200,7 @@ pub(super) enum BenchmarkRun {
     Harbor {
         root: PathBuf,
         turns: u32,
+        tools: String,
         budget: f64,
     },
 }
@@ -208,6 +234,7 @@ pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Ben
         BenchmarkRun::Harbor {
             root,
             turns,
+            tools: b.harbor_tools.unwrap_or_else(|| "bash".into()),
             budget,
         }
     } else {
@@ -310,6 +337,26 @@ fn collect_bundle_files(path: &Path, files: &mut Vec<PathBuf>) -> CliResult<()> 
     Ok(())
 }
 
+/// Identify local tasks, including verifier and sandbox edits, independently of checkout location.
+pub(super) fn task_digest(root: &Path) -> CliResult<String> {
+    let mut files = Vec::new();
+    collect_bundle_files(root, &mut files)?;
+    files.sort();
+    let mut hash = Sha256::new();
+    for path in files {
+        let relative = path.strip_prefix(root).expect("collected under root");
+        let text = relative
+            .to_str()
+            .ok_or_else(|| CliError::usage("Use UTF-8 task paths"))?;
+        hash.update(text.replace(std::path::MAIN_SEPARATOR, "/").as_bytes());
+        hash.update([0]);
+        let mut file_hash = Sha256::new();
+        std::io::copy(&mut fs::File::open(path)?, &mut file_hash)?;
+        hash.update(file_hash.finalize());
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
 pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     let mut other = a.spec.clone();
     let model = other.model.take();
@@ -345,8 +392,18 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     }
     p.validate()?;
     let experiment = a.experiment.as_deref().unwrap_or("default");
-    let env = Path::new("environments").join(&p.environment);
-    let (runtime, environment_files) = environment_inputs(&env)?;
+    let (runtime, mut environment_files) = match &p.environment {
+        Some(name) => environment_inputs(&Path::new("environments").join(name))?,
+        None => ("dataset", Vec::new()),
+    };
+    if let Some(name) = &p.dataset {
+        if runtime == "harbor-sandbox" {
+            return Err(CliError::usage(
+                "A sandbox package supplies its own tasks. Remove dataset from paper.toml.",
+            ));
+        }
+        environment_files.push(Path::new("datasets").join(name).join("train.jsonl"));
+    }
     let mut inputs = BTreeMap::new();
     let files = [
         PathBuf::from("paper.toml"),
@@ -438,10 +495,17 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             };
             ctx.out.line(format!("Source: {:.8} · {details}", rev));
         }
-        ctx.out.line(format!(
-            "Environment: {} · {runtime} · group size {} · seed {}",
-            p.environment, p.group_size, p.seed
-        ));
+        if let Some(name) = &p.dataset {
+            ctx.out
+                .line(format!("Dataset: datasets/{name}/train.jsonl"));
+        }
+        if let Some(name) = &p.environment {
+            ctx.out.line(format!(
+                "Environment: {name} · {runtime} · group size {}",
+                p.group_size
+            ));
+        }
+        ctx.out.line(format!("Seed: {}", p.seed));
         if !p.benchmarks.is_empty() {
             ctx.out
                 .line(format!("Benchmarks: {}", p.benchmarks.join(", ")));
@@ -534,7 +598,7 @@ mod tests {
         fs::write(&path, format!("{body}\nsampler_max_cost_usd=1.5")).unwrap();
         let mut args = EvalRunArgs::default();
         assert!(
-            matches!(apply_benchmark(&path, &mut args).unwrap(), BenchmarkRun::Harbor {root, turns: 8, budget: 1.5} if root == dir.path().join("tasks"))
+            matches!(apply_benchmark(&path, &mut args).unwrap(), BenchmarkRun::Harbor {root, turns: 8, budget: 1.5, ..} if root == dir.path().join("tasks"))
         );
         assert!(apply_benchmark(&path, &mut args).is_err());
     }
