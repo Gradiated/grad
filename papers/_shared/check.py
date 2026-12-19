@@ -8,6 +8,7 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 
 import grad
+import train
 from grad.policies import TurnResult
 from grad.trainers import (
     ForwardBackwardResult,
@@ -20,7 +21,6 @@ from grad.trainers import (
     SampleResult,
 )
 from paper_runtime import load_environment
-import train
 
 
 def resolved(value):

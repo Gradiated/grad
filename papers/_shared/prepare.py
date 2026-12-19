@@ -89,60 +89,62 @@ SOURCES = {
 
 def convert(source, row):
     if source == "limo":
-        return dict(
-            prompt=row["question"], rationale=row["solution"], answer=row["answer"]
-        )
+        return {
+            "prompt": row["question"],
+            "rationale": row["solution"],
+            "answer": row["answer"],
+        }
     if source == "prm800k":
-        return dict(
-            prompt=row["prompt"],
-            answer="Yes" if row["labels"][-1] else "No",
-            rationale="\n".join(row["completions"]),
-            verdict=True,
-        )
+        return {
+            "prompt": row["prompt"],
+            "answer": "Yes" if row["labels"][-1] else "No",
+            "rationale": "\n".join(row["completions"]),
+            "verdict": True,
+        }
     if source == "oasst":
-        return dict(prompt=row["parent"], answer=row["text"])
+        return {"prompt": row["parent"], "answer": row["text"]}
     if source == "gsm8k":
         rationale, answer = row["answer"].rsplit("####", 1)
-        return dict(
-            prompt=row["question"],
-            answer=answer.strip().replace(",", ""),
-            rationale=rationale.strip(),
-        )
+        return {
+            "prompt": row["question"],
+            "answer": answer.strip().replace(",", ""),
+            "rationale": rationale.strip(),
+        }
     if source == "s1k":
-        return dict(
-            prompt=row["question"],
-            rationale=row["thinking_trajectories"][0],
-            answer=row["attempt"],
-        )
+        return {
+            "prompt": row["question"],
+            "rationale": row["thinking_trajectories"][0],
+            "answer": row["attempt"],
+        }
     if source == "hh-helpful":
         q, a = row["chosen"].rsplit("\n\nAssistant:", 1)
         other, b = row["rejected"].rsplit("\n\nAssistant:", 1)
         if q != other:
             return None
-        return dict(prompt=q.strip(), answer=a.strip(), rejected=b.strip())
+        return {"prompt": q.strip(), "answer": a.strip(), "rejected": b.strip()}
     if source == "ultrafeedback":
         a, b = row["chosen"], row["rejected"]
         if a[:-1] != b[:-1] or len(a) != 2:
             return None
-        return dict(
-            prompt=a[0]["content"],
-            answer=a[-1]["content"],
-            rejected=b[-1]["content"],
-            score=row["score_chosen"],
-        )
+        return {
+            "prompt": a[0]["content"],
+            "answer": a[-1]["content"],
+            "rejected": b[-1]["content"],
+            "score": row["score_chosen"],
+        }
     if source in ("alpaca", "dolly", "gpt4"):
         context = row.get("input") or row.get("context") or ""
-        return dict(
-            prompt=(row["instruction"] + "\n" + context).strip(),
-            answer=row.get("output") or row.get("response"),
-            category=row.get("category", "instruction"),
-        )
+        return {
+            "prompt": (row["instruction"] + "\n" + context).strip(),
+            "answer": row.get("output") or row.get("response"),
+            "category": row.get("category", "instruction"),
+        }
     if source == "openthoughts":
         question, answer = row["conversations"][:2]
-        return dict(prompt=question["value"], answer=answer["value"])
+        return {"prompt": question["value"], "answer": answer["value"]}
     first, second = row["messages"][:2]
     if first["role"] == "user" and second["role"] == "assistant":
-        return dict(prompt=first["content"], answer=second["content"])
+        return {"prompt": first["content"], "answer": second["content"]}
 
 
 def messages(rows):

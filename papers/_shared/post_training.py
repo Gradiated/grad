@@ -145,8 +145,10 @@ def synthesize(trainer, tasks, config, build):
     """One generation round followed by one supervised update."""
     for i in range(config["steps"]):
 
-        def ask(prompts, stage):
-            return generate(trainer, prompts, config, config["seed"] + 10 * i + stage)
+        def ask(prompts, stage, *, step=i):
+            return generate(
+                trainer, prompts, config, config["seed"] + 10 * step + stage
+            )
 
         examples = build(task_batch(tasks, i), ask)
         update(trainer, [chat(q, a) for q, a in examples], grad.losses.CrossEntropy())

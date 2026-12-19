@@ -8,7 +8,6 @@ from contextlib import ExitStack
 import grad
 from grad import validators
 
-
 # Same answer syntax and precedence as grad_trainer.validators.choice_matches.
 _CHOICE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
