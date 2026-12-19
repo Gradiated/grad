@@ -1,11 +1,12 @@
 //! Claims and run phases, timed in the transaction that writes them and
-//! counted once it commits, as `outcomes` counts finished jobs.
+//! counted once it commits, as `outcomes` counts finished jobs. Phase events
+//! are stamped, and claims and phase ends timed, when they're written, not at
+//! their transaction's start: a wait for a lock counts in the phase it waited in.
 use crate::{
-    events::event,
     metrics::{self, Histogram, CLAIM_LATENCY_BUCKETS, RUN_PHASES, RUN_PHASE_BUCKETS},
     outcomes, StoreError,
 };
-use deadpool_postgres::Transaction;
+use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::Value;
 
 /// Claims and phase ends a transaction wrote, not yet counted.
@@ -56,7 +57,7 @@ pub(crate) async fn claimed(tx: &Transaction<'_>, id: &str) -> Result<Timed, Sto
     let row = tx
         .query_one(
             &format!(
-                "SELECT {},attempt,greatest(0,extract(epoch FROM now()-created_at))::float8
+                "SELECT {},attempt,greatest(0,extract(epoch FROM clock_timestamp()-created_at))::float8
                  FROM grad_jobs WHERE id=$1",
                 outcomes::kind("grad_jobs")
             ),
@@ -130,6 +131,27 @@ pub(crate) async fn latest(
         .transpose()
 }
 
+/// Write a run's phase event, stamped now, and time nothing: the start of a
+/// run's wait. Its sequence number, unless the event was already stored.
+pub(crate) async fn mark(
+    tx: &Transaction<'_>,
+    id: &str,
+    attempt: i32,
+    key: &str,
+    step: i32,
+    payload: &Value,
+) -> Result<Option<i64>, StoreError> {
+    let row = tx
+        .query_opt(
+            "INSERT INTO grad_job_events(job_id,attempt,type,key,step,payload,created_at)
+             VALUES ($1,$2,'phase',$3,$4,$5,clock_timestamp())
+             ON CONFLICT (job_id,attempt,type,key) DO NOTHING RETURNING seq",
+            &[&id, &attempt, &key, &step, payload],
+        )
+        .await?;
+    Ok(row.map(|row| row.try_get(0)).transpose()?)
+}
+
 /// The phase event, if it was written, and the phase it ends.
 async fn write(
     tx: &Transaction<'_>,
@@ -139,7 +161,7 @@ async fn write(
     step: i32,
     payload: &Value,
 ) -> Result<Option<Timed>, StoreError> {
-    let Some(seq) = event(tx, id, attempt, "phase", key, step, payload).await? else {
+    let Some(seq) = mark(tx, id, attempt, key, step, payload).await? else {
         return Ok(None);
     };
     let left = current(tx, id, attempt, seq)
@@ -163,9 +185,10 @@ pub(crate) async fn end(tx: &Transaction<'_>, id: &str, attempt: i32) -> Result<
 }
 
 /// The phase `attempt` of run `id` was in before event `before`, with its
-/// seconds since the first of the run's latest events for that phase. The
-/// server writes a `queued` phase with the attempt before the one it waits
-/// for, and again on each resume: a wait is timed from the latest one.
+/// seconds from the first of the run's latest events for that phase until
+/// `before` (now, when it doesn't exist). The server writes a `queued` phase
+/// with the attempt before the one it waits for, and again on each resume: a
+/// wait is timed from the latest one.
 async fn current(
     tx: &Transaction<'_>,
     id: &str,
@@ -178,8 +201,9 @@ async fn current(
                 SELECT seq,attempt,payload->>'phase' AS phase,created_at FROM grad_job_events
                 WHERE job_id=$1 AND type='phase' AND seq<$2 ORDER BY seq DESC LIMIT 1
             )
-            SELECT l.phase,l.attempt,greatest(0,extract(epoch FROM now()-CASE WHEN l.phase='queued'
-                THEN l.created_at ELSE min(e.created_at) END))::float8
+            SELECT l.phase,l.attempt,greatest(0,extract(epoch FROM coalesce(
+                (SELECT created_at FROM grad_job_events WHERE seq=$2),clock_timestamp())
+                -CASE WHEN l.phase='queued' THEN l.created_at ELSE min(e.created_at) END))::float8
             FROM latest l JOIN grad_job_events e ON e.job_id=$1 AND e.type='phase' AND e.seq<=l.seq
               AND e.seq>coalesce((SELECT max(d.seq) FROM grad_job_events d WHERE d.job_id=$1 AND d.type='phase'
                 AND d.seq<l.seq AND (d.attempt,d.payload->>'phase') IS DISTINCT FROM (l.attempt,l.phase)),0)

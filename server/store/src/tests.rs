@@ -4292,3 +4292,74 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     drop(client);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn phase_events_are_stamped_when_written_not_when_their_transaction_starts() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "examples", &json!({})).await.unwrap();
+    s.append_records("a", "examples", &[json!({"prompt":"one"})], None)
+        .await
+        .unwrap();
+    let ds = s
+        .dataset_records("a", "examples", None)
+        .await
+        .unwrap()
+        .unwrap();
+    // The older run is cancelled, so the claim's lock wait finds only the newer.
+    let resumed = s
+        .create_run("a", &ds, &plan("resumed"), None, None)
+        .await
+        .unwrap();
+    let resumed = resumed["id"].as_str().unwrap().to_owned();
+    s.cancel_run("a", &resumed).await.unwrap();
+    s.create_run("a", &ds, &plan("queued"), None, None)
+        .await
+        .unwrap();
+    // Another replica holds the train claim lock: this claim waits for it.
+    let mut other = s.client().await.unwrap();
+    let lock = other.transaction().await.unwrap();
+    lock.query_one(
+        "SELECT pg_advisory_xact_lock(72419032, hashtext('train'))",
+        &[],
+    )
+    .await
+    .unwrap();
+    let store = s.clone();
+    let claim = tokio::spawn(async move {
+        let req = json!({"worker_id":"w","worker_key":"k","lease_seconds":120});
+        let claim = store.worker_claim(&req).unwrap();
+        store.claim_training(&claim).await.unwrap().unwrap()["id"].clone()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    s.resume_training("a", &resumed, None).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let released: Value = lock
+        .query_one("SELECT to_jsonb(clock_timestamp())", &[])
+        .await
+        .unwrap()
+        .get(0);
+    lock.commit().await.unwrap();
+    // The waiting claim takes the resumed run, the older of the two.
+    assert_eq!(claim.await.unwrap(), json!(resumed));
+    let client = s.client().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT max(created_at) FILTER (WHERE payload->>'phase'='queued')<($2::jsonb#>>'{}')::timestamptz
+                AND max(created_at) FILTER (WHERE payload->>'phase'='starting')>=($2::jsonb#>>'{}')::timestamptz
+             FROM grad_job_events WHERE job_id=$1 AND type='phase'",
+            &[&resumed, &released],
+        )
+        .await
+        .unwrap();
+    assert!(
+        row.get::<_, bool>(0),
+        "the resume's wait starts before the claim, and the claim at its transition"
+    );
+    drop(client);
+    drop(other);
+    db.cleanup().await;
+}

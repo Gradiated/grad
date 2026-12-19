@@ -256,16 +256,7 @@ impl Store {
             if created != 1 {
                 return Err(StoreError::NotFound);
             }
-            event(
-                &tx,
-                &id,
-                0,
-                "phase",
-                "queued@0",
-                0,
-                &json!({"phase":"queued"}),
-            )
-            .await?;
+            timing::mark(&tx, &id, 0, "queued@0", 0, &json!({"phase":"queued"})).await?;
             if let Some(warnings) = plan["warnings"].as_array() {
                 for (i, warning) in warnings.iter().enumerate() {
                     event(

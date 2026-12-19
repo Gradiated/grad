@@ -380,18 +380,15 @@ impl Store {
             tx.execute("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
                 last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now() WHERE id=$1",&[&id]).await?;
             self.check_admission(&tx, ws, "train").await?;
-            // The next attempt's wait starts now, once this resume holds the
-            // row: not at its transaction's start. A run can be resumed more
+            // The next attempt's wait starts now. A run can be resumed more
             // than once at the same attempt, so each resume has its own key.
-            tx.execute(
-                "INSERT INTO grad_job_events(job_id,attempt,type,key,step,payload,created_at)
-                 VALUES ($1,$2,'phase',$3,$4,'{\"phase\":\"queued\"}',clock_timestamp())",
-                &[
-                    &id,
-                    &row.try_get::<_, i32>(4)?,
-                    &new_id("resume"),
-                    &row.try_get::<_, i32>(5)?,
-                ],
+            timing::mark(
+                &tx,
+                id,
+                row.try_get(4)?,
+                &new_id("resume"),
+                row.try_get(5)?,
+                &json!({"phase":"queued"}),
             )
             .await?;
         }
@@ -578,16 +575,7 @@ async fn interrupt(
         payload["message"] = json!(format!("{message} No attempts remain."));
         event(tx, id, attempt, "attempt", "gave_up", step, &payload).await?;
     } else {
-        event(
-            tx,
-            id,
-            attempt,
-            "phase",
-            "queued",
-            step,
-            &json!({"phase":"queued"}),
-        )
-        .await?;
+        timing::mark(tx, id, attempt, "queued", step, &json!({"phase":"queued"})).await?;
     }
     Ok(done)
 }
