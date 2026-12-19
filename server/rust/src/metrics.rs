@@ -455,7 +455,15 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
 }
 
 fn gauge(body: &mut String, name: &str, value: impl std::fmt::Display) {
-    let _ = writeln!(body, "# TYPE {name} gauge\n{name} {value}");
+    maybe_gauge(body, name, Some(value));
+}
+
+/// A gauge's `# TYPE` line on every scrape, and its sample when it has one.
+fn maybe_gauge(body: &mut String, name: &str, value: Option<impl std::fmt::Display>) {
+    let _ = writeln!(body, "# TYPE {name} gauge");
+    if let Some(value) = value {
+        let _ = writeln!(body, "{name} {value}");
+    }
 }
 
 /// A family's `# HELP` and `# TYPE`, written even before its first sample.
@@ -594,15 +602,22 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
             "grad_usage_backlog_sample_complete",
             u8::from(backlog.is_some_and(UsageBacklog::complete)),
         );
-        if let Some(usage) = backlog {
-            gauge(
-                &mut body,
-                "grad_usage_export_lag_seconds",
-                usage.oldest_seconds,
-            );
-            gauge(&mut body, "grad_usage_export_pending_rows", usage.pending);
-            gauge(&mut body, "grad_usage_parked_rows", usage.parked);
-        }
+        // A failed sample omits these samples, not their families.
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_lag_seconds",
+            backlog.map(|u| u.oldest_seconds),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_pending_rows",
+            backlog.map(|u| u.pending),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_parked_rows",
+            backlog.map(|u| u.parked),
+        );
     }
     if let Some(up) = valkey {
         gauge(

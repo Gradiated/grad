@@ -279,7 +279,10 @@ async fn exercise(url: String) {
         .unwrap();
     assert!(degraded.contains("grad_jobs_open{"));
     assert!(degraded.contains("grad_price_list_confirmed 1"));
-    assert!(!degraded.contains("grad_usage_export_lag_seconds"));
+    assert!(degraded.contains("# TYPE grad_usage_export_lag_seconds gauge\n"));
+    assert!(!degraded
+        .lines()
+        .any(|l| l.starts_with("grad_usage_export_lag_seconds ")));
     assert!(degraded.contains("grad_usage_backlog_sample_complete 0"));
     db.batch_execute("ROLLBACK TO SAVEPOINT sampling")
         .await
