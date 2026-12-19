@@ -23,16 +23,26 @@ cd dr-grpo
 
 The fork would fetch the latest code, math environment and benchmarks into one editable folder and record the source commit for reruns.
 
-### 2. Train GRPO and Dr. GRPO
+### 2. Preview the training plan
 
-Compare both methods on the same math problems using Qwen3.5-2B with LoRA. On Grad Cloud, sign in and start training. Use `grad train --plan` after signing in to preview the cost first.
+Sign in to Grad Cloud and review the training settings and estimated cost before starting either run.
 
 ```sh
 grad login
+grad train --plan
+```
+
+To use your own GPU, skip sign-in and run `grad train --local --plan` to check your device and preview the downloads.
+
+### 3. Train GRPO and Dr. GRPO
+
+Compare both methods on the same math problems using Qwen3.5-2B with LoRA. Follow both runs in the console.
+
+```sh
 grad train
 ```
 
-To use your own GPU, skip sign-in and run `grad train --local`. Grad would set up Python, cache the model and data, and save results in `.grad/runs/`.
+If you chose local training, run `grad train --local`. Grad would set up Python, cache the model and data, and save results in `.grad/runs/`.
 
 ## Changes from the paper
 
