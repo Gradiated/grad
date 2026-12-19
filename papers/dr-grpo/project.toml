@@ -27,3 +27,14 @@ standardize = false
 name = "Dr. GRPO"
 divisor = "Token budget"
 standardize = false
+
+# Illustrative profiles for the local CLI preview.
+[profiles.default]
+variants = ["GRPO", "Dr. GRPO"]
+steps = 16
+seeds = [11]
+
+[profiles.figure-8]
+variants = ["GRPO", "Fixed length only", "Center only", "Dr. GRPO"]
+steps = 240
+seeds = [11, 22, 33]
