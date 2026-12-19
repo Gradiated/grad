@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import random
 import shlex
 import sys
@@ -227,11 +228,13 @@ def run(train, variants):
     if config["benchmarks"]:
         benchmark = config["benchmarks"][0]
         models = ",".join(output["artifact"] for output in outputs.values())
-        profile = ["--profile", "local"] if local else []
+        selected = "local" if local else os.environ.get("GRADIATED_PROFILE")
+        profile = ["--profile", selected] if selected else []
         dataset = plan["protocols"][0]["dataset"]
-        result["import_once"] = shlex.join(
-            ["grad", *profile, "datasets", "import", "benchmark", dataset]
-        )
+        if dataset in ("math500", "gsm8k"):
+            result["import_once"] = shlex.join(
+                ["grad", *profile, "datasets", "import", "benchmark", dataset]
+            )
         result["eval_plan"] = shlex.join(
             [
                 "grad",

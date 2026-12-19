@@ -356,7 +356,7 @@ pub fn pull(ctx: &Ctx, kind: &str, a: LibraryPull) -> CliResult {
         "{}  ·  grad@{}\n  cd {}\n  {next}",
         name,
         &lib.revision[..8],
-        dest.display()
+        super::deploy::shell_quote(&dest.to_string_lossy())
     ));
     ctx.out
         .done(&json!({"path":dest,"name":name,"revision":lib.revision,"next":next}))
@@ -436,7 +436,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         let local_flag = if a.direct { " --local" } else { "" };
         ctx.out.line(format!("{} · {} · {target}", p.name, p.model));
         ctx.out.line(format!(
-            "{} · {} steps per run · {} tokens",
+            "{} · up to {} steps per run · {} tokens",
             p.variants.join(" / "),
             p.steps,
             p.max_tokens
@@ -471,7 +471,29 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
 
 async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) -> CliResult {
     let result = run_python(ctx, script, torch, plan).await?;
-    ctx.out.line(serde_json::to_string_pretty(&result).unwrap());
+    if let Some(checked) = result["checked"].as_array() {
+        let variants = checked
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>();
+        ctx.out.line(format!(
+            "Checked {} with synthetic responses.",
+            variants.join(", ")
+        ));
+    } else if let Some(path) = result["path"].as_str() {
+        ctx.out.line(format!("Saved plan and results in {path}"));
+        if let Some(import) = result["import_once"].as_str() {
+            ctx.out
+                .line(format!("\nImport once per workspace\n  {import}"));
+        }
+        if let Some(preview) = result["eval_plan"].as_str() {
+            ctx.out.line(format!(
+                "\nPreview an evaluation\n  {preview}\nReplace --plan with --wait to run it."
+            ));
+        }
+    } else {
+        ctx.out.line(serde_json::to_string_pretty(&result).unwrap());
+    }
     ctx.out.done(&result)
 }
 
