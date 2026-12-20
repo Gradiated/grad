@@ -1989,6 +1989,30 @@ fn compose_bind_creation_is_deferred_to_docker() {
 }
 
 #[test]
+fn compose_plan_rejects_host_env_file_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::create_dir(env.join("default")).unwrap();
+    fs::write(env.join("default/Dockerfile"), "FROM scratch").unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    build: ${CTX:-./default}\n",
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    for (name, value) in [
+        ("COMPOSE_ENV_FILES", "custom.env"),
+        ("COMPOSE_DISABLE_ENV_FILE", "true"),
+    ] {
+        let output = grad(root).env(name, value).args(args).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(name), "{error}");
+    }
+}
+
+#[test]
 fn compose_named_contexts_and_shell_overrides_are_plan_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
