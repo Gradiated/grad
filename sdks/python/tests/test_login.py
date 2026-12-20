@@ -265,7 +265,7 @@ class HelperTests(unittest.TestCase):
         login = CliLogin("https://training.example", "work", "fixture-session")
 
         def interrupt(frame, event, arg):
-            if frame.f_code is CliLogin.token.__code__ and event == "line" and login._lock.locked():
+            if frame.f_code is CliLogin.token.__code__ and event == "line" and login._lock._is_owned():
                 raise KeyboardInterrupt
             return interrupt
 
@@ -276,11 +276,24 @@ class HelperTests(unittest.TestCase):
                 login.token(deadline=deadline)
             except KeyboardInterrupt as exc:
                 self.assertIsNotNone(exc.__traceback__)
-                self.assertFalse(login._lock.locked())
+                self.assertFalse(login._lock._is_owned())
             else:
                 self.fail("did not interrupt lock entry")
             finally:
                 sys.settrace(trace)
+
+    def test_interrupt_before_acquire_returns_does_not_strand_lock(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        lock = login._lock
+
+        def interrupt(**kwargs):
+            self.assertTrue(lock.acquire(**kwargs))
+            raise KeyboardInterrupt
+
+        with patch.object(login, "_lock", SimpleNamespace(acquire=interrupt, release=lock.release)):
+            with self.assertRaises(KeyboardInterrupt):
+                login.token(deadline=time.monotonic() + 1)
+            self.assertFalse(lock._is_owned())
 
     def test_stalled_helper_is_retired_at_hard_limit(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -380,9 +393,11 @@ class HelperTests(unittest.TestCase):
 
     def test_expired_waiter_never_starts_an_exchange(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login.subprocess.Popen") as exchange:
-            with login._lock, self.assertRaises(TimeoutError):
-                login.token(deadline=time.monotonic() + 0.02)
+        with patch("grad._login.subprocess.Popen") as exchange, ThreadPoolExecutor(1) as pool:
+            with login._lock:
+                request = pool.submit(login.token, deadline=time.monotonic() + 0.05)
+                self.assertIsInstance(request.exception(timeout=1), TimeoutError)
+                self.assertTrue(login._lock._is_owned())
             with self.assertRaises(TimeoutError):
                 login.token(deadline=time.monotonic() - 1)
             exchange.assert_not_called()
@@ -396,7 +411,7 @@ class CliLoginTests(unittest.TestCase):
         with login._lock, pending.helper_lock:
             pid = os.fork()
             if pid == 0:
-                os._exit(int(login._lock.locked() or login._pending is not None))
+                os._exit(int(login._lock._is_owned() or login._pending is not None))
             self.assertEqual(os.waitpid(pid, 0)[1], 0)
             self.assertIs(login._pending, pending)
 
@@ -404,6 +419,29 @@ class CliLoginTests(unittest.TestCase):
         with subprocess.Popen([sys.executable, "-c", "print('ok')"], stdout=subprocess.PIPE) as child:
             with patch.dict(sys.modules, {"select": SimpleNamespace()}):
                 self.assertEqual(_read_output(child, time.monotonic() + 3), b"ok\n")
+
+    def test_exit_immediately_after_spawn_closes_the_helper(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+
+        def interrupt(frame, event, arg):
+            if frame.f_code is CliLogin._exchange.__code__ and event == "line" and frame.f_locals.get("child") is not None:
+                raise SystemExit(143)
+            return interrupt
+
+        with patch("grad._login.subprocess.Popen") as popen:
+            child = popen.return_value
+            child.returncode = None
+            trace = sys.gettrace()
+            try:
+                sys.settrace(interrupt)
+                with self.assertRaises(SystemExit) as caught:
+                    login.token()
+            finally:
+                sys.settrace(trace)
+            self.assertEqual(caught.exception.code, 143)
+            child.kill.assert_called_once()
+            child.wait.assert_called_once_with(timeout=1)
+            child.stdout.close.assert_called_once()
 
     def test_second_interrupt_lets_helper_finish_saving_and_reaps_it(self):
         login = CliLogin("https://training.example", "work", "fixture-session")

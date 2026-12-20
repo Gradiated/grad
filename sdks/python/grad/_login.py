@@ -16,6 +16,18 @@ ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check t
 _HELPER_TIMEOUT = 65
 
 
+def _release(lock: threading.RLock, acquired: bool | None) -> None:
+    if acquired is False:
+        return
+    # A signal can arrive between acquire returning and storing its result.
+    # Unlike Lock, RLock cannot release another thread's acquisition.
+    try:
+        lock.release()
+    except RuntimeError:
+        if acquired is not None:
+            raise
+
+
 class _Renewal(Future[str | None]):
     def __init__(self) -> None:
         super().__init__()
@@ -149,7 +161,7 @@ class CliLogin:
 
     def _reset(self) -> None:
         # A fork inherits locks and grants, but not the renewing thread.
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._grant: tuple[str, float] | None = None
         self._pending: _Renewal | None = None
 
@@ -176,20 +188,15 @@ class CliLogin:
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
         # Only the owner runs the CLI. Overlapping callers share even a failure
         # or a short-lived grant which won't be reused by the next request.
-        # Only short state transitions use the shared lock. Neither starting
-        # a thread nor communicating with the helper holds it.
-        if deadline is not None:
-            while self._lock.locked():
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError("timed out")
-                time.sleep(min(left, 0.001))
-
+        lock = self._lock
+        acquired: bool | None = None
         owner: _Renewal | None = None
         try:
-            with self._lock:
+            timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+            try:
+                acquired = lock.acquire(timeout=timeout)
                 now = time.monotonic()
-                if deadline is not None and now >= deadline:
+                if not acquired or (deadline is not None and now >= deadline):
                     raise TimeoutError("timed out")
                 pending = self._in_flight()
                 if pending is None:
@@ -198,6 +205,9 @@ class CliLogin:
                     owner = pending = _Renewal()
                     self._grant = None
                     self._pending = pending
+            finally:
+                _release(lock, acquired)
+
             if owner is not None:
                 if deadline is None:
                     self._refresh(owner, now)
@@ -226,10 +236,14 @@ class CliLogin:
                 now = time.monotonic()
                 if deadline is not None and now >= deadline:
                     raise
-                if not self._lock.locked() and (not pending.helper_lock.locked() or now >= pending.until):
-                    with self._lock:
-                        if self._pending is pending:
+                if not pending.helper_lock.locked() or now >= pending.until:
+                    acquired = None
+                    try:
+                        acquired = lock.acquire(blocking=False)
+                        if acquired and self._pending is pending:
                             self._in_flight()
+                    finally:
+                        _release(lock, acquired)
                 if now >= pending.until and not pending.done():
                     raise GradConfigError(ERROR) from None
         if token is None:
@@ -276,26 +290,29 @@ class CliLogin:
         executable = _windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad"
         if time.monotonic() >= pending.until:
             raise TimeoutError("timed out")
-        child = subprocess.Popen(
-            [executable, *self._args],
-            env={**os.environ, "GRAD_SDK_SESSION": self._session},
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            start_new_session=os.name == "posix",
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-        )
+        child = None
+        until = pending.retire_at - 1
         try:
-            until = min(time.monotonic() + _HELPER_TIMEOUT, pending.retire_at - 1)
-            try:
-                output = _read_output(child, until)
-            except KeyboardInterrupt:
-                _drain_after_interrupt(child, until)
-                raise
+            child = subprocess.Popen(
+                [executable, *self._args],
+                env={**os.environ, "GRAD_SDK_SESSION": self._session},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=os.name == "posix",
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            )
+            until = min(time.monotonic() + _HELPER_TIMEOUT, until)
+            output = _read_output(child, until)
             if child.returncode:
                 raise ValueError
+        except KeyboardInterrupt:
+            if child is not None:
+                _drain_after_interrupt(child, min(time.monotonic() + _HELPER_TIMEOUT, until))
+            raise
         finally:
-            _close_helper(child)
+            if child is not None:
+                _close_helper(child)
         grant = json.loads(output)
         token, ttl = grant["access_token"], grant["expires_in"]
         if (
