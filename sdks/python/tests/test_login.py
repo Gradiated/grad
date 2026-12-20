@@ -265,7 +265,7 @@ class HelperTests(unittest.TestCase):
         login = CliLogin("https://training.example", "work", "fixture-session")
 
         def interrupt(frame, event, arg):
-            if frame.f_code is CliLogin.token.__code__ and event == "line" and login._lock._is_owned():
+            if frame.f_code.co_name == "select" and event == "line" and login._lock._is_owned():
                 raise KeyboardInterrupt
             return interrupt
 
@@ -281,6 +281,48 @@ class HelperTests(unittest.TestCase):
                 self.fail("did not interrupt lock entry")
             finally:
                 sys.settrace(trace)
+
+    def test_interrupt_leaving_cached_grant_allows_another_thread_to_log_in(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_cached", 60), time.monotonic())
+
+        def interrupt(frame, event, arg):
+            if frame.f_code.co_name == "select" and event == "return" and login._lock._is_owned():
+                raise KeyboardInterrupt
+            return interrupt
+
+        with ThreadPoolExecutor(1) as pool:
+            for deadline in (None, time.monotonic() + 2):
+                trace = sys.gettrace()
+                try:
+                    sys.settrace(interrupt)
+                    login.token(deadline=deadline)
+                except KeyboardInterrupt as exc:
+                    sys.settrace(trace)
+                    retry = pool.submit(login.token, deadline=time.monotonic() + 1)
+                    self.assertEqual(retry.result(timeout=2), "grada_cached")
+                    self.assertIsNotNone(exc.__traceback__)
+                else:
+                    self.fail("did not interrupt lock cleanup")
+                finally:
+                    sys.settrace(trace)
+
+    def test_timed_release_can_be_interrupted_before_unlock(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_cached", 60), time.monotonic())
+        lock = login._lock
+
+        def release():
+            if interrupted.call_count == 1:
+                raise KeyboardInterrupt
+            lock.release()
+
+        with patch.object(login, "_lock", SimpleNamespace(acquire=lock.acquire)), patch.object(
+            login._lock, "release", create=True, side_effect=release
+        ) as interrupted:
+            with self.assertRaises(KeyboardInterrupt):
+                login.token(deadline=time.monotonic() + 1)
+            self.assertFalse(lock._is_owned())
 
     def test_interrupt_before_acquire_returns_does_not_strand_lock(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -318,7 +360,7 @@ class HelperTests(unittest.TestCase):
         with patch.object(login, "_lock", SimpleNamespace(acquire=acquire, release=lock.release)), patch.object(
             pending, "result", side_effect=at_limit
         ):
-            self.assertEqual(login.token(), "grada_new")
+            self.assertEqual(login.token(deadline=time.monotonic() + 1), "grada_new")
         self.assertTrue(pending.done())
         self.assertIsNone(login._pending)
 

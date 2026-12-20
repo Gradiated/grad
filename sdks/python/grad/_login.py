@@ -1,5 +1,6 @@
 """Access to a CLI-owned login. The CLI alone rotates refresh tokens."""
 
+from collections.abc import Callable
 from concurrent.futures import Future
 import json
 import os
@@ -16,16 +17,21 @@ ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check t
 _HELPER_TIMEOUT = 65
 
 
-def _release(lock: threading.RLock, acquired: bool | None) -> None:
-    if acquired is False:
-        return
-    # A signal can arrive between acquire returning and storing its result.
-    # Unlike Lock, RLock cannot release another thread's acquisition.
+def _try_locked(lock: threading.RLock, timeout: float, action: Callable[[], None]) -> bool:
+    # Keep both native calls inside the protected region. An interrupt may
+    # arrive just after acquire or just before release.
     try:
+        if not lock.acquire(timeout=timeout):
+            return False
+        action()
         lock.release()
-    except RuntimeError:
-        if acquired is not None:
-            raise
+        return True
+    except BaseException:
+        try:
+            lock.release()
+        except RuntimeError:
+            pass  # An RLock cannot release another thread's acquisition.
+        raise
 
 
 class _Renewal(Future[str | None]):
@@ -196,24 +202,35 @@ class CliLogin:
         # Only the owner runs the CLI. Overlapping callers share even a failure
         # or a short-lived grant which won't be reused by the next request.
         lock = self._lock
-        acquired: bool | None = None
         owner: _Renewal | None = None
-        try:
-            timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
-            try:
-                acquired = lock.acquire(timeout=timeout)
-                now = time.monotonic()
-                if not acquired or (deadline is not None and now >= deadline):
-                    raise TimeoutError("timed out")
-                pending = self._in_flight()
-                if pending is None:
-                    if cached := self._cached(now, rejected):
-                        return cached
+        pending: _Renewal | None = None
+        cached: str | None = None
+        now: float
+
+        def select() -> None:
+            nonlocal now, pending, cached, owner
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise TimeoutError("timed out")
+            pending = self._in_flight()
+            if pending is None:
+                cached = self._cached(now, rejected)
+                if cached is None:
                     owner = pending = _Renewal()
                     self._grant = None
                     self._pending = pending
-            finally:
-                _release(lock, acquired)
+
+        try:
+            if deadline is None:
+                with lock:
+                    select()
+            else:
+                timeout = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+                if not _try_locked(lock, timeout, select):
+                    raise TimeoutError("timed out")
+            if cached is not None:
+                return cached
+            assert pending is not None
 
             if owner is not None:
                 if deadline is None:
@@ -233,6 +250,10 @@ class CliLogin:
 
         # Ctrl-C can interrupt Future.set_result after it marks the result
         # complete but before it wakes waiters. Recheck even without a deadline.
+        def recover() -> None:
+            if self._pending is pending:
+                self._in_flight()
+
         until = pending.until if deadline is None else min(pending.until, deadline)
         while True:
             wait = min(0.25, max(0.0, until - time.monotonic()))
@@ -244,20 +265,13 @@ class CliLogin:
                 if deadline is not None and now >= deadline:
                     raise
                 if not pending.helper_lock.locked() or now >= pending.until:
-                    acquired = None
-                    try:
-                        # At the follower limit, let a publisher already in
-                        # the critical section finish within the caller budget.
-                        grace = 0.01 if now >= pending.until else 0.0
-                        if deadline is not None:
-                            grace = min(grace, max(0.0, deadline - time.monotonic()))
-                        acquired = lock.acquire(timeout=grace)
-                        if deadline is not None and time.monotonic() >= deadline:
-                            raise TimeoutError("timed out") from None
-                        if acquired and self._pending is pending:
-                            self._in_flight()
-                    finally:
-                        _release(lock, acquired)
+                    # Let a publisher finish within the caller budget.
+                    grace = 0.01 if now >= pending.until else 0.0
+                    if deadline is not None:
+                        grace = min(grace, max(0.0, deadline - time.monotonic()))
+                    _try_locked(lock, grace, recover)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("timed out") from None
                 if now >= pending.until and not pending.done():
                     raise GradConfigError(ERROR) from None
         if token is None:
