@@ -25,6 +25,13 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
         "Training",
         &[
             "run",
+            "projects",
+            "status",
+            "pull",
+            "push",
+            "diff",
+            "link",
+            "unlink",
             "fork",
             "papers",
             "train",
@@ -377,12 +384,54 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
 Arguments after FILE go to the script. The script controls what --plan and --check do.
 Use grad runs to manage existing training runs.")]
     Run {
+        /// Select the workspace project for this launch (before FILE)
+        #[arg(long)]
+        project: Option<String>,
         #[arg(value_name = "FILE", required = true, num_args = 1.., trailing_var_arg = true)]
         /// Python file followed by any script arguments
         command: Vec<String>,
     },
     /// Copy an editable Python project from OpenFrontier (e.g. openfrontier/dr-grpo)
-    Fork(LibraryPull),
+    Fork {
+        #[command(flatten)]
+        input: LibraryPull,
+        /// Run name or ID with a retained checkpoint
+        #[arg(long, requires = "step")]
+        run: Option<String>,
+        /// Branch after this completed optimizer step
+        #[arg(long)]
+        step: Option<u32>,
+    },
+    /// Inspect project records and verify cached state offline
+    Status,
+    /// Fetch missing state from the configured artifact directory
+    Pull {
+        /// Optional RUN@STEP
+        checkpoint: Option<String>,
+    },
+    /// Copy one authorized checkpoint to the configured artifact directory
+    Push {
+        /// RUN@STEP to copy
+        checkpoint: String,
+    },
+    /// Show changed project files relative to a Git branch or commit
+    Diff {
+        /// Git reference
+        reference: String,
+    },
+    /// Browse projects
+    Projects {
+        #[command(subcommand)]
+        action: ProjectsCmd,
+    },
+    /// Associate this directory with a workspace project
+    Link {
+        /// Existing project or new project slug
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Remove only this directory's project association
+    Unlink,
 
     /// List or fork editable training examples from OpenFrontier
     Papers {
@@ -1535,7 +1584,43 @@ pub enum RunListKind {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum ProjectsCmd {
+    /// Discover projects on disk, or list projects in a workspace
+    List {
+        /// Query the authenticated workspace instead of the local checkout
+        #[arg(long)]
+        workspace: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum RunsCmd {
+    /// Write a portable run record for review in Git
+    Export {
+        /// Stable run ID or unambiguous project run name
+        run: String,
+        /// Workspace project
+        #[arg(long)]
+        project: Option<String>,
+        /// Also cache a small self-hosted training archive at this step outside Git
+        #[arg(long)]
+        state_step: Option<u32>,
+        /// Include the reviewed captured source and training inputs
+        #[arg(long)]
+        include_source: bool,
+    },
+    /// Compare project runs, or the latest fork with its original
+    Compare {
+        /// Run IDs or unique names in baseline order
+        #[arg(num_args=0..=8)]
+        runs: Vec<String>,
+        #[arg(long)]
+        /// Override the linked project
+        project: Option<String>,
+        #[arg(long)]
+        /// Open the comparison in the workspace console
+        web: bool,
+    },
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
 Examples:
@@ -1561,6 +1646,14 @@ Examples:
   grad runs list --search support --limit 5"
     )]
     List {
+        /// Project slug or a public workspace/project
+        project: Option<String>,
+        #[arg(long = "project", conflicts_with = "project")]
+        /// Override the linked project
+        selected: Option<String>,
+        /// Ignore the local project association
+        #[arg(long, conflicts_with_all=["project","selected"])]
+        all: bool,
         /// Which kinds to include: all, managed, interactive
         #[arg(long, value_enum, default_value_t = RunListKind::All)]
         kind: RunListKind,

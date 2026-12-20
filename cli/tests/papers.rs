@@ -348,3 +348,60 @@ fn run_honors_nested_interpreter_pin_with_real_uv() {
         );
     }
 }
+
+#[test]
+fn projects_are_inspectable_across_git_revisions_without_login_or_execution() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    for slug in ["reasoning", "student"] {
+        let root = repo.join(slug);
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("grad.toml"),
+            format!("[project]\nname = \"{slug}\"\n"),
+        )
+        .unwrap();
+        fs::write(root.join("train.py"), "raise AssertionError()").unwrap();
+    }
+    let project = repo.join("reasoning");
+    let run_dir = project.join("runs/baseline");
+    fs::create_dir_all(&run_dir).unwrap();
+    for (name, reward) in [("before", 0.3), ("after", 0.7)] {
+        let line = serde_json::json!({"step":1,"metrics":{"reward":reward}}).to_string();
+        let digest = hex::encode(Sha256::digest(&line));
+        fs::write(run_dir.join("metrics.jsonl"), line).unwrap();
+        fs::write(
+            run_dir.join("run.json"),
+            serde_json::json!({
+                "version":1,"id":name,"name":"baseline","metrics_sha256":digest,"step":1,
+                "checkpoints":[], "status":"completed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        commit(repo);
+        if name == "before" {
+            git(repo, &["branch", "prior"]);
+        }
+    }
+    assert_eq!(
+        run(repo, &["projects", "list"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(run(&project, &["runs", "list"])["data"][0]["id"], "after");
+    let comparison = run(
+        &project,
+        &["runs", "compare", "prior:baseline", "HEAD:baseline"],
+    );
+    assert!(comparison.to_string().contains("before"));
+    assert_eq!(run(&project, &["status"])["runs"], 1);
+    fs::write(run_dir.join("metrics.jsonl"), "changed").unwrap();
+    assert_error(&project, &["runs", "list"], "digest");
+    assert!(!project.join(".grad").exists());
+}

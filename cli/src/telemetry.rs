@@ -1260,7 +1260,18 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             command_group: "run",
             ..Default::default()
         },
-        Command::Fork(_) => CommandMeta {
+        Command::Status
+        | Command::Pull { .. }
+        | Command::Push { .. }
+        | Command::Diff { .. }
+        | Command::Projects { .. }
+        | Command::Link { .. }
+        | Command::Unlink => CommandMeta {
+            command: "other",
+            command_group: "other",
+            ..Default::default()
+        },
+        Command::Fork { .. } => CommandMeta {
             command: "papers fork",
             command_group: "papers",
             ..Default::default()
@@ -1324,6 +1335,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 wait: Some(a.wait),
                 has_max_cost: Some(a.spec.max_cost_usd.is_some()),
                 has_trainfile: Some(a.spec.file.is_some()),
+                ..Default::default()
+            },
+            RunsCmd::Export { .. } | RunsCmd::Compare { .. } => CommandMeta {
+                command: "other",
+                command_group: "train",
                 ..Default::default()
             },
             RunsCmd::List { .. } => CommandMeta {

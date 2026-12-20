@@ -68,7 +68,7 @@ fn python(script: &Path) -> CliResult<Command> {
     }))
 }
 
-pub fn run(ctx: &super::Ctx, file: &Path, args: &[String]) -> CliResult {
+pub fn run(ctx: &super::Ctx, file: &Path, args: &[String], project: Option<String>) -> CliResult {
     if !file.is_file() || file.extension().is_none_or(|ext| ext != "py") {
         return Err(CliError::usage(
             "Expected a Python file. Use grad run train.py or grad runs to manage existing runs.",
@@ -81,8 +81,18 @@ pub fn run(ctx: &super::Ctx, file: &Path, args: &[String]) -> CliResult {
     }
     let script = std::path::absolute(file)?;
     let mut cmd = python(&script)?;
+    if let Some(root) = super::projects::repository::root(script.parent().unwrap())? {
+        cmd.current_dir(&root).env("GRAD_PROJECT_ROOT", root);
+    } else {
+        cmd.env_remove("GRAD_PROJECT_ROOT");
+    }
     if let Some(profile) = &ctx.global.profile {
         cmd.env("GRADIATED_PROFILE", profile);
+    }
+    cmd.env("GRAD_LAUNCH_SCRIPT", &script)
+        .env("GRAD_LAUNCH_ID", crate::oauth::random_base64url(16));
+    if let Some(project) = project {
+        cmd.env("GRAD_PROJECT", project);
     }
     cmd.arg(script).args(args);
     // Replace ourselves so signals reach the same process as a direct invocation.

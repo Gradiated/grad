@@ -438,6 +438,11 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
     let next = match kind {
         Resource::Paper => {
             lib.checkout(name, staging)?;
+            super::super::projects::source(
+                staging,
+                &format!("openfrontier/{name}"),
+                &lib.revision,
+            )?;
             "grad run train.py --check"
         }
         Resource::Dataset | Resource::Environment | Resource::Benchmark => {
