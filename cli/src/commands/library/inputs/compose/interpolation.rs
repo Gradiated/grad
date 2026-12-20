@@ -21,13 +21,18 @@ impl Project<'_> {
             }
             let braced = suffix.starts_with('{');
             let expression = if braced { &suffix[1..] } else { suffix };
+            if !expression.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                if braced {
+                    return Err(CliError::usage("Invalid Compose path variable"));
+                }
+                result.push('$');
+                rest = suffix;
+                continue;
+            }
             let end = expression
                 .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .unwrap_or(expression.len());
             let name = &expression[..end];
-            if name.is_empty() {
-                return Err(CliError::usage("Invalid Compose path variable"));
-            }
             rest = &expression[end..];
             self.variables.borrow_mut().insert(name.to_owned());
             // The provider overlays task variables on the process environment.

@@ -944,7 +944,7 @@ services:
     volumes:
       - type: bind
         source: ./absent
-        target: /tools
+        target: ${GRAD_MOUNT_DEST:-/tools}
         bind:
           create_host_path: false
     env_file: base.env
@@ -968,6 +968,123 @@ services:
     assert_ne!(extra, inherited);
     fs::write(templates.join("base.env"), "MODE=two").unwrap();
     assert_ne!(inherited, digest());
+}
+
+#[test]
+fn compose_merged_build_defaults_to_project_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::create_dir(env.join("templates")).unwrap();
+    fs::write(
+        env.join("templates/base.yaml"),
+        "services:\n  base:\n    build:\n      args: {FLAG: '1'}",
+    )
+    .unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    extends: {file: templates/base.yaml, service: base}
+    build: {target: final}
+"#,
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let first = digest();
+    fs::write(env.join("Dockerfile"), "FROM scratch AS final").unwrap();
+    assert_ne!(first, digest());
+}
+
+#[test]
+fn compose_mounts_merge_by_expanded_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    image: alpine
+    volumes:
+      - ./first:${GRAD_MOUNT_DEST:-/one}:ro
+      - ./second:${GRAD_MOUNT_DEST:-/two}
+"#,
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let first = digest();
+    fs::write(env.join("first"), "a").unwrap();
+    let second = digest();
+    assert_ne!(first, second);
+    fs::write(env.join("second"), "b").unwrap();
+    assert_ne!(second, digest());
+}
+
+#[test]
+fn compose_included_project_can_use_a_sibling_inside_the_suite() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let worker = task.join("worker");
+    fs::create_dir(&worker).unwrap();
+    let manifest = r#"include:
+  - path: extra.yaml
+    project_directory: ../worker
+services:
+  main:
+    image: alpine
+"#;
+    fs::write(env.join("compose.yaml"), manifest).unwrap();
+    fs::write(
+        env.join("extra.yaml"),
+        "services:\n  worker:\n    image: alpine\n    volumes: ['./src:/src']",
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let before = digest();
+    fs::write(worker.join("src"), "v2").unwrap();
+    assert_ne!(before, digest());
+    fs::write(
+        env.join("compose.yaml"),
+        manifest.replace("../worker", "../../../.."),
+    )
+    .unwrap();
+    assert_error(root, &args, "outside the task suite");
+}
+
+#[test]
+fn compose_context_fallback_preserves_literal_dollars() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    build: "${GRAD_TEST_CTX:-fixtures/$5}"
+"#,
+    )
+    .unwrap();
+    let context = env.join("fixtures/$5");
+    fs::create_dir_all(&context).unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let plan = || run(root, &args)["harbor"].take();
+    let before = plan();
+    assert_eq!(
+        before["compose_path_variables"],
+        serde_json::json!(["GRAD_TEST_CTX"])
+    );
+    fs::write(context.join("Dockerfile"), "FROM scratch").unwrap();
+    assert_ne!(before["tasks_sha256"], plan()["tasks_sha256"]);
 }
 
 #[test]

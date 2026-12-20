@@ -74,7 +74,12 @@ impl Inputs {
                     let files = include.get("path").unwrap_or(include);
                     let mut base = include["project_directory"]
                         .as_str()
-                        .map(|name| project.import(&dir, name))
+                        .map(|name| {
+                            // The manifest stays in the project, but its working
+                            // directory can be a sibling within the task suite.
+                            let path = build_path(&dir.canonicalize()?, &project.expand(name)?)?;
+                            compose_input(project.suite, project.root, &path)
+                        })
                         .transpose()?;
                     for file in entries(files).iter().filter_map(Value::as_str) {
                         let file = project.import(&dir, file)?;
@@ -194,15 +199,6 @@ impl Inputs {
     }
 }
 
-fn mount_target(mount: &Value) -> Option<&str> {
-    if let Some(short) = mount.as_str() {
-        // Short form is either just the target or source:target[:mode].
-        Some(short.split(':').nth(1).unwrap_or(short))
-    } else {
-        mount["target"].as_str()
-    }
-}
-
 fn entries(value: &Value) -> &[Value] {
     value
         .as_sequence()
@@ -282,6 +278,7 @@ impl Project<'_> {
         let layers = self.service_layers(inputs, path, dir, service)?;
         // Merge base to child. File lists accumulate, mounts replace by
         // destination, and the context and Dockerfile override independently.
+        let mut has_build = false;
         let mut context = None;
         let mut recipe = None;
         let mut inline = false;
@@ -303,10 +300,9 @@ impl Project<'_> {
                 }
             }
             if let Some(build) = layer.get("build") {
+                has_build = true;
                 if let Some(name) = build.as_str().or_else(|| build["context"].as_str()) {
-                    context = Some((dir, name));
-                } else {
-                    context.get_or_insert((dir, "."));
+                    context = Some((dir.as_path(), name));
                 }
                 if let Some(extra) = build.get("additional_contexts") {
                     for (key, value) in additional_contexts(extra)? {
@@ -322,13 +318,15 @@ impl Project<'_> {
             }
             if let Some(volumes) = layer["volumes"].as_sequence() {
                 for mount in volumes {
-                    if let Some(target) = mount_target(mount) {
+                    if let Some(target) = self.mount_target(mount)? {
                         mounts.insert(target, (dir, mount));
                     }
                 }
             }
         }
-        if let Some((base, name)) = context {
+        if has_build {
+            // Only explicit contexts inherit the declaring layer's directory.
+            let (base, name) = context.unwrap_or((dir, "."));
             self.build(inputs, base, name, recipe, inline)?;
         }
         for (dir, name) in additional.values() {
@@ -350,6 +348,18 @@ impl Project<'_> {
         Ok(())
     }
 
+    fn mount_target(&self, mount: &Value) -> CliResult<Option<String>> {
+        // Expand before splitting so a fallback's colon isn't a separator.
+        // Keep the original source for the sandbox's literal bind checks.
+        if let Some(short) = mount.as_str() {
+            let expanded = self.expand(short)?;
+            let target = expanded.split(':').nth(1).unwrap_or(&expanded);
+            Ok(Some(target.to_owned()))
+        } else {
+            mount["target"].as_str().map(|s| self.expand(s)).transpose()
+        }
+    }
+
     fn mount(&self, inputs: &mut Inputs, dir: &Path, mount: &Value) -> CliResult<()> {
         let source = if let Some(short) = mount.as_str() {
             short
@@ -369,7 +379,14 @@ impl Project<'_> {
             let create = mount["bind"]["create_host_path"]
                 .as_bool()
                 .unwrap_or(mount.as_str().is_some());
-            inputs.compose_bind(dir, source, &self.boundary, create)?;
+            let base = dir.canonicalize()?;
+            let boundary = if base.starts_with(&self.boundary) {
+                &self.boundary
+            } else {
+                // An included sibling is its own project for relative mounts.
+                &base
+            };
+            inputs.compose_bind(dir, source, boundary, create)?;
         }
         Ok(())
     }
