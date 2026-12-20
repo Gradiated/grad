@@ -1012,6 +1012,40 @@ class Imports(_Resource):
 _WARNED: dict[str, frozenset[str]] = {}
 
 
+class Projects(_Resource):
+    """Workspace projects containing both managed runs and interactive trainers."""
+
+    def create(self, slug: str, *, name: str | None = None, origin: str | None = None,
+               repository: str | None = None, directory: str | None = None, git_ref: str | None = None) -> dict[str, Any]:
+        """Get or create by slug. A different origin at that slug is a conflict."""
+        fields = dict(slug=slug, name=name, origin=origin, repository=repository, directory=directory, git_ref=git_ref)
+        return dict(self._wire.create_project({k: v for k, v in fields.items() if v is not None}))
+
+    def current(self, directory: str = ".") -> str:
+        """Link the directory if needed. Explicit GRAD_PROJECT takes precedence."""
+        from ._projects import current
+
+        return current(self._client, directory)
+
+    @staticmethod
+    def snapshot(paths: list[str], *, root: Path | None = None) -> dict[str, str]:
+        """Capture a bounded list of project source files. Review before publishing."""
+        from ._projects import snapshot
+
+        return snapshot(paths, root=root)
+
+    def fork(self, project: str, publication: str) -> dict[str, Any]:
+        """Import an authorized checkpoint, without starting a trainer."""
+        return self._wire.import_publication(project, {"publication_id": publication})
+
+    def runs(self, project: str, *, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Recent executions. Request a single ID to include its private source files."""
+        return [dict(row) for row in self._wire.list_project_runs(project, run_id=run_id)["data"]]
+
+    def list(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._wire.list_projects()["data"]]
+
+
 class Runs(_Resource):
     """``client.runs``: plan, launch, watch and manage training runs."""
 
@@ -1038,6 +1072,8 @@ class Runs(_Resource):
         recipe: Any,
         split: Any = None,
         max_cost_usd: float | None = None,
+        project_id: str | None = None,
+        launch: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> Run:
         """Create and enqueue a run (pins the dataset version). Chain ``.wait()``.
@@ -1049,6 +1085,13 @@ class Runs(_Resource):
         ``run.warnings`` and are issued as Python warnings.
         """
         body = h.run_body(dataset=dataset, name=name, recipe=recipe, split=split, max_cost_usd=max_cost_usd)
+        if project_id is not None:
+            body["project_id"] = project_id
+        if launch is not None:
+            body["launch"] = dict(launch)
+        from ._projects import prepare
+
+        prepare(self._client, body)
         run = Run.from_api(self._wire.create_run(body, idempotency_key=idempotency_key), self._client)
         for message in run.warnings:
             warnings.warn(message, stacklevel=2)
