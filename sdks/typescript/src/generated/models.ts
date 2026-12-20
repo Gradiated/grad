@@ -252,9 +252,9 @@ export interface ClearTrainerSessionsResponse {
 }
 
 export interface ClientEvalOutputInput {
-  /** Mode used for this rollout. Omission confirms auto. Must match the evaluation. */
+  /** Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation. */
   thinking?: "auto" | "on" | "off" | undefined;
-  /** Whether previous thinking was retained. Omission confirms false. Must match the evaluation. */
+  /** Whether previous thinking was retained. Required for pinned evaluations, even when false. Must match the evaluation. */
   preserveThinking?: boolean | undefined;
   model: string;
   taskIndex: number;
@@ -769,9 +769,9 @@ export interface EvalEnvConfig {
   name: string;
   /** Maximum agent turns per rollout. */
   maxTurns: number;
-  /** Thinking mode used by the rollout policy. Resuming the evaluation retains this setting. */
+  /** Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline. */
   thinking?: "auto" | "on" | "off" | undefined;
-  /** Whether to keep thinking from previous turns during a rollout. */
+  /** Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields. */
   preserveThinking?: boolean | undefined;
   reasoningEffort?: ReasoningEffort | undefined;
   /** Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval. */

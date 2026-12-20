@@ -431,30 +431,19 @@ pub(super) fn judge_cost(eval: &Value, tokens: &Value) -> Result<(u64, f64)> {
     Ok((count, cost))
 }
 
-// A legacy resume can confirm the original protocol on its first post.
-// Once recorded, the store also guards this choice against concurrent posts.
+// A legacy evaluation has no verified settings. Never promote it based on
+// a later batch, which cannot attest to the protocol of earlier samples.
 fn confirm_settings(eval: &Value, rows: &[Value]) -> Result<()> {
     let env = &eval["env"];
-    let legacy = env.get("thinking").is_none() && env.get("preserve_thinking").is_none();
-    let expected = if legacy && eval["baseline_eval"].is_null() {
-        rows.first().unwrap_or(env)
-    } else {
-        env
-    };
-    let auto = json!("auto");
-    let disabled = json!(false);
-    let mode = expected.get("thinking").unwrap_or(&auto);
-    let preserve = expected.get("preserve_thinking").unwrap_or(&disabled);
-    if !matches!(mode.as_str(), Some("auto" | "on" | "off"))
-        || !preserve.is_boolean()
-        || rows.iter().any(|row| {
-            row.get("thinking").unwrap_or(&auto) != mode
-                || row.get("preserve_thinking").unwrap_or(&disabled) != preserve
-        })
-    {
+    if env.get("thinking").is_none() && env.get("preserve_thinking").is_none() {
+        return Ok(());
+    }
+    if rows.iter().any(|row| {
+        row["thinking"] != env["thinking"] || row["preserve_thinking"] != env["preserve_thinking"]
+    }) {
         return Err(invalid(
             "eval_settings_mismatch",
-            "Output thinking settings must match the evaluation. Omitted values mean auto and false.",
+            "Every output must confirm both thinking and preserve_thinking settings for this evaluation.",
         ));
     }
     Ok(())

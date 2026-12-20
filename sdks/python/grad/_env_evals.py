@@ -186,13 +186,13 @@ def _eval_thinking(
     saved_preserve = config.get("preserve_thinking")
     # Only explicit resume by ID can supply an unrecorded legacy mode.
     # An idempotent create must never reinterpret a previously saved request.
-    if resume and saved_mode is None and saved_preserve is None and not ev.raw.get("baseline_eval"):
-        return mode, preserve
+    if resume and saved_mode is None and saved_preserve is None:
+        return mode or "auto", preserve or False
     if mode is not None and mode != (saved_mode or "auto"):
         raise ValueError(f"Eval {ev.id} was created with thinking={saved_mode!r}.")
     if preserve is not None and preserve != (saved_preserve or False):
         raise ValueError(f"Eval {ev.id} was created with preserve_thinking={saved_preserve!r}.")
-    return saved_mode or mode, saved_preserve if saved_preserve is not None else preserve
+    return saved_mode or "auto", saved_preserve or False
 
 
 def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:
@@ -368,10 +368,8 @@ def create_env_eval(
             "rubric": rubric.to_wire_items(),
             "env": {"name": type(env).__name__, "max_turns": turns, "fingerprint": env.fingerprint()},
         }
-        if thinking_mode is not None:
-            body["env"]["thinking"] = thinking_mode
-        if preserve_thinking is not None:
-            body["env"]["preserve_thinking"] = preserve_thinking
+        body["env"]["thinking"] = thinking_mode or "auto"
+        body["env"]["preserve_thinking"] = preserve_thinking or False
         if effort is not None:
             body["env"]["reasoning_effort"] = effort
         if name is not None:

@@ -161,7 +161,7 @@ class FakeEnvEvalServer:
                 "temperature": body.get("temperature", 0.7),
                 "max_tokens": body.get("max_tokens", 256),
                 "rubric": body.get("rubric") or [],
-                "env": {"thinking": "auto", "preserve_thinking": False, **body["env"]} if body.get("env") else None,
+                "env": body.get("env"),
                 "gate_spec": body.get("gate"),
                 "gate": None,
                 "task_source": {"kind": "dataset", "dataset": body["dataset"], "version": body.get("dataset_version") or 1},
@@ -469,6 +469,8 @@ class EnvEvalClient(unittest.TestCase):
         client, _ = wire_env_eval_client(server)
         policy = CalcPolicy()
         ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+        self.assertEqual(server.create_bodies[-1]["env"]["thinking"], "auto")
+        self.assertIs(server.create_bodies[-1]["env"]["preserve_thinking"], False)
         with self.assertRaisesRegex(ValueError, "thinking='auto'"):
             client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking="off")
         with self.assertRaisesRegex(ValueError, "preserve_thinking=False"):

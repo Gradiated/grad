@@ -1065,10 +1065,10 @@ pub struct EvalEnvConfig {
     pub name: String,
     /// Maximum agent turns per rollout.
     pub max_turns: i64,
-    /// Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<EvalEnvConfigThinking>,
-    /// Whether to keep thinking from previous turns during a rollout.
+    /// Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1079,7 +1079,7 @@ pub struct EvalEnvConfig {
 }
 
 string_enum! {
-    /// Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
     EvalEnvConfigThinking {
         Auto => "auto",
         On => "on",

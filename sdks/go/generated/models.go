@@ -457,9 +457,9 @@ type ClearTrainerSessionsResponse struct {
 
 // ClientEvalOutputInput is generated from the OpenAPI schema.
 type ClientEvalOutputInput struct {
-	// Thinking Mode used for this rollout. Omission confirms auto. Must match the evaluation.
+	// Thinking Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation.
 	Thinking *ClientEvalOutputInputThinking `json:"thinking,omitempty"`
-	// PreserveThinking Whether previous thinking was retained. Omission confirms false. Must match the evaluation.
+	// PreserveThinking Whether previous thinking was retained. Required for pinned evaluations, even when false. Must match the evaluation.
 	PreserveThinking *bool                       `json:"preserve_thinking,omitempty"`
 	Model            string                      `json:"model"`
 	TaskIndex        int                         `json:"task_index"`
@@ -475,7 +475,7 @@ type ClientEvalOutputInput struct {
 	Usage            *ClientEvalOutputInputUsage `json:"usage,omitempty"`
 }
 
-// ClientEvalOutputInputThinking Mode used for this rollout. Omission confirms auto. Must match the evaluation.
+// ClientEvalOutputInputThinking Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation.
 type ClientEvalOutputInputThinking string
 
 // Values of ClientEvalOutputInputThinking.
@@ -1606,16 +1606,16 @@ type EvalEnvConfig struct {
 	Name string `json:"name"`
 	// MaxTurns Maximum agent turns per rollout.
 	MaxTurns int `json:"max_turns"`
-	// Thinking Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+	// Thinking Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
 	Thinking *EvalEnvConfigThinking `json:"thinking,omitempty"`
-	// PreserveThinking Whether to keep thinking from previous turns during a rollout.
+	// PreserveThinking Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
 	PreserveThinking *bool            `json:"preserve_thinking,omitempty"`
 	ReasoningEffort  *ReasoningEffort `json:"reasoning_effort,omitempty"`
 	// Fingerprint Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
 	Fingerprint *string `json:"fingerprint,omitempty"`
 }
 
-// EvalEnvConfigThinking Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+// EvalEnvConfigThinking Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
 type EvalEnvConfigThinking string
 
 // Values of EvalEnvConfigThinking.

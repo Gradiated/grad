@@ -35,7 +35,7 @@ fn python(script: &Path) -> CliResult<Command> {
             uv.args(["--no-project", "--with-requirements"])
                 .arg(requirements)
                 .arg("--project")
-                .arg(dir)
+                .arg(script.parent().unwrap_or(dir))
                 .arg("python");
             return Ok(uv);
         }
@@ -52,14 +52,14 @@ fn python(script: &Path) -> CliResult<Command> {
             break;
         }
     }
+    if let Some(active) = env::var_os("VIRTUAL_ENV") {
+        return Ok(Command::new(interpreter(Path::new(&active))));
+    }
     if let Some(dir) = uv_settings {
         uv.args(["--no-project", "--project"])
             .arg(dir)
             .arg("python");
         return Ok(uv);
-    }
-    if let Some(active) = env::var_os("VIRTUAL_ENV") {
-        return Ok(Command::new(interpreter(Path::new(&active))));
     }
     Ok(Command::new(if cfg!(windows) {
         "python"

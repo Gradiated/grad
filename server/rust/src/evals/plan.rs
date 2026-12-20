@@ -387,13 +387,15 @@ pub(crate) async fn prepare(
                 "An environment needs a name and 1 to 256 maximum turns.",
             ));
         }
-        // A missing pair now identifies a pre-upgrade eval. Keep the original
-        // request body unchanged for idempotent replay.
-        if config.get("thinking").is_none() {
-            config["thinking"] = json!("auto");
-        }
-        if config.get("preserve_thinking").is_none() {
-            config["preserve_thinking"] = json!(false);
+        // A client that supplied neither field cannot attest to either setting.
+        // Leave those evaluations unpinned for legacy clients.
+        if config.get("thinking").is_some() || config.get("preserve_thinking").is_some() {
+            if config.get("thinking").is_none() {
+                config["thinking"] = json!("auto");
+            }
+            if config.get("preserve_thinking").is_none() {
+                config["preserve_thinking"] = json!(false);
+            }
         }
         if request.models.iter().any(|id| {
             !id.bytes()
@@ -684,17 +686,16 @@ pub(crate) async fn prepare(
     Ok((response, config))
 }
 
-// Pre-upgrade evaluations omitted both thinking settings. Compare them as
-// defaults for pairing, without treating a missing non-default as a match.
 fn same_environment(a: &Value, b: &Value) -> bool {
-    fn mode(config: &Value) -> &str {
-        config["thinking"].as_str().unwrap_or("auto")
-    }
-    ["fingerprint", "max_turns", "reasoning_effort"]
-        .iter()
-        .all(|key| a[*key] == b[*key])
-        && mode(a) == mode(b)
-        && (a["preserve_thinking"] == true) == (b["preserve_thinking"] == true)
+    [
+        "fingerprint",
+        "max_turns",
+        "reasoning_effort",
+        "thinking",
+        "preserve_thinking",
+    ]
+    .iter()
+    .all(|key| a[*key] == b[*key])
 }
 
 #[cfg(test)]
@@ -702,11 +703,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_environment_matches_only_default_thinking() {
+    fn legacy_environment_matches_only_unpinned_settings() {
         let legacy = json!({"max_turns": 2});
         let mut explicit = json!({"max_turns": 2, "thinking": "auto", "preserve_thinking": false});
-        assert!(same_environment(&legacy, &explicit));
-        assert!(same_environment(&explicit, &legacy));
+        assert!(same_environment(&legacy, &legacy));
+        assert!(!same_environment(&legacy, &explicit));
+        assert!(!same_environment(&explicit, &legacy));
         explicit["thinking"] = json!("off");
         assert!(!same_environment(&legacy, &explicit));
         explicit["thinking"] = json!("auto");
