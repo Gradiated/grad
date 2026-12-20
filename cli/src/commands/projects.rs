@@ -308,7 +308,7 @@ fn resolve<'a>(runs: &'a [Value], name: &str) -> CliResult<&'a Value> {
 fn checkout(root: &Path, files: &Value) -> CliResult {
     let files = files
         .as_object()
-        .filter(|v| v.contains_key("train.py") && v.len() <= 256)
+        .filter(|v| v.keys().any(|name| name.ends_with(".py")) && v.len() <= 256)
         .ok_or_else(|| CliError::usage("No runnable source in this publication."))?;
     for (name, content) in files {
         if name.len() > 256
@@ -333,6 +333,12 @@ fn checkout(root: &Path, files: &Value) -> CliResult {
 }
 pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u32>) -> CliResult {
     let url = url::Url::parse(&a.name).ok();
+    let from_link = url.is_some();
+    if run.is_some() && step.is_none() {
+        return Err(CliError::usage(
+            "Choose a checkpoint with --step when using --run.",
+        ));
+    }
     let mut origin = a.name.clone();
     if url.is_none()
         && run.is_none()
@@ -364,7 +370,7 @@ pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u
             return Err(CliError::usage("Expected a Grad publication URL."));
         }
         publication = Some(id.to_owned());
-        origin = id.to_owned();
+        origin = "publication".to_owned();
     } else {
         let runs = data(ctx, &a.name).await?;
         let r = if let Some(name) = run {
@@ -436,11 +442,15 @@ pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u
     let temp = tempfile::tempdir_in(parent)?;
     let root = temp.path().join("checkout");
     checkout(&root, &src["files"])?;
+    let script = src["script"].as_str().unwrap_or("train.py");
+    if !script.ends_with(".py") || script.starts_with('-') || src["files"].get(script).is_none() {
+        return Err(CliError::usage("The captured entrypoint is unavailable."));
+    }
     source(&root, &origin, src["revision"].as_str().unwrap_or_default())?;
     if let Some(v) = &link {
         save_new(&root.join(".grad/project.json"), v)?;
     }
-    if step.is_some() || origin.starts_with("pub_") {
+    if step.is_some() || from_link {
         let metadata = json!({"base_url":base,"workspace_id":link.as_ref().map(|v|&v["workspace_id"]),"publication_id":publication,"parent_id":r["id"],"checkpoint_id":r["checkpoint"]["id"],"step":r["checkpoint"]["step"],"metrics":r["metrics"],"settings":src["settings"],"variant":src["variant"],"cursor":src["cursor"],"driver":src["driver"]});
         save_new(&root.join(".grad/fork.json"), &metadata)?;
         ctx.out.line(format!(
@@ -450,7 +460,7 @@ pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u
         ));
     }
     fs::rename(root, &dest)?;
-    ctx.out.line(format!("Source       {}\nDataset      {}\nDestination  {}\nReview the code before running it.\n  cd {}\n  grad run train.py --check",label(&src["revision"]),label(&src["settings"]["dataset"]),dest.display(),super::deploy::shell_quote(&dest.to_string_lossy())));
+    ctx.out.line(format!("Source       {}\nDataset      {}\nDestination  {}\nReview the code before running it.\n  cd {}\n  grad run {} --check",label(&src["revision"]),label(&src["settings"]["dataset"]),dest.display(),super::deploy::shell_quote(&dest.to_string_lossy()),script));
     ctx.out
         .done(&json!({"path":dest,"parent":r["id"],"step":r["checkpoint"]["step"]}))
 }

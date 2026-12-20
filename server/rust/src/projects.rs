@@ -1,15 +1,22 @@
 use crate::{
     auth::Principal,
-    common::check_slug,
+    common::{check_slug, idempotency},
     error::{Problem, Result},
     AppState,
 };
 use axum::{
     extract::{Path, Query, State},
+    http::HeaderMap,
     Extension, Json,
 };
 use serde::Deserialize;
 use serde_json::Value;
+
+type Write = (HeaderMap, Json<Value>);
+
+fn response((result, replayed): (Value, bool)) -> Write {
+    (crate::datasets::replay_headers(replayed), Json(result))
+}
 
 pub(super) async fn list(
     State(state): State<AppState>,
@@ -23,8 +30,9 @@ pub(super) async fn list(
 pub(super) async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
+    headers: HeaderMap,
     Json(input): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Write> {
     let ws = user.require("runs:write")?;
     let slug = input["slug"].as_str().unwrap_or_default();
     if check_slug(slug).is_err() || slug.starts_with("prj_") {
@@ -61,7 +69,12 @@ pub(super) async fn create(
     {
         return Err(Problem::invalid("A directory or ref needs a repository."));
     }
-    Ok(Json(state.store.create_project(ws, &input).await?))
+    Ok(response(
+        state
+            .store
+            .create_project(ws, &input, idempotency(&headers)?)
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -118,8 +131,9 @@ pub(super) struct Publish {
 pub(super) async fn publish(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
+    headers: HeaderMap,
     Json(p): Json<Publish>,
-) -> Result<Json<Value>> {
+) -> Result<Write> {
     let ws = user.require("admin")?;
     if p.compare_parent && (p.run_ids.len() != 1 || p.checkpoint_id.is_some() || p.listed) {
         return Err(Problem::invalid(
@@ -140,7 +154,7 @@ pub(super) async fn publish(
             return Err(Problem::invalid("Review the source, state and redistribution rights for one run before enabling forks."));
         }
     }
-    Ok(Json(
+    Ok(response(
         state
             .store
             .publish_runs(
@@ -151,6 +165,7 @@ pub(super) async fn publish(
                 p.final_artifact.as_deref(),
                 p.listed,
                 p.compare_parent,
+                idempotency(&headers)?,
             )
             .await?,
     ))
@@ -159,12 +174,18 @@ pub(super) async fn publish(
 pub(super) async fn revoke(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<Value>> {
-    Ok(Json(
+) -> Result<Write> {
+    Ok(response(
         state
             .store
-            .revoke_publication(user.require("admin")?, &user.actor, &id)
+            .revoke_publication(
+                user.require("admin")?,
+                &user.actor,
+                &id,
+                idempotency(&headers)?,
+            )
             .await?,
     ))
 }
@@ -177,11 +198,12 @@ pub(super) struct Import {
 pub(super) async fn import(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
+    headers: HeaderMap,
     Path(project): Path<String>,
     Json(p): Json<Import>,
-) -> Result<Json<Value>> {
+) -> Result<Write> {
     user.require("artifacts:write")?;
-    Ok(Json(
+    Ok(response(
         state
             .store
             .import_publication(
@@ -189,6 +211,7 @@ pub(super) async fn import(
                 &user.actor,
                 &project,
                 &p.publication_id,
+                idempotency(&headers)?,
             )
             .await?,
     ))
@@ -264,8 +287,13 @@ pub(super) async fn export_state(
 pub(super) async fn import_state(
     State(s): State<AppState>,
     Extension(user): Extension<Principal>,
+    headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+) -> Result<Write> {
     let ws = local_admin(&s, &user)?;
-    Ok(Json(s.store.import_state(ws, &body).await?))
+    Ok(response(
+        s.store
+            .import_state(ws, &body, idempotency(&headers)?)
+            .await?,
+    ))
 }

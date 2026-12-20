@@ -894,7 +894,7 @@ export class ApiClient {
    * `POST /v1/projects`
    */
   async createProject(body: CreateProjectRequest, options?: RequestOptions): Promise<TrainingProject> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/projects`, json: convertKeys(CODEC, "CreateProjectRequest", body, "encode") }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/projects`, json: convertKeys(CODEC, "CreateProjectRequest", body, "encode"), idempotent: true }, options);
     return convertKeys(CODEC, "TrainingProject", data, "decode") as TrainingProject;
   }
 
@@ -904,7 +904,7 @@ export class ApiClient {
    * `POST /v1/publications`
    */
   async createPublication(body: CreatePublicationRequest, options?: RequestOptions): Promise<CreatePublicationResponse> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/publications`, json: convertKeys(CODEC, { o: [["runIds", "run_ids", 0], ["compareParent", "compare_parent", 0], ["checkpointId", "checkpoint_id", 0], ["finalArtifact", "final_artifact", 0]] }, body, "encode") }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/publications`, json: convertKeys(CODEC, { o: [["runIds", "run_ids", 0], ["compareParent", "compare_parent", 0], ["checkpointId", "checkpoint_id", 0], ["finalArtifact", "final_artifact", 0]] }, body, "encode"), idempotent: true }, options);
     return data as CreatePublicationResponse;
   }
 
@@ -1250,7 +1250,7 @@ export class ApiClient {
    * `POST /v1/checkpoint-imports`
    */
   async importCheckpointState(body: ImportCheckpointStateRequest, options?: RequestOptions): Promise<ImportCheckpointStateResponse> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/checkpoint-imports`, json: body }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/checkpoint-imports`, json: body, idempotent: true }, options);
     return data as ImportCheckpointStateResponse;
   }
 
@@ -1260,7 +1260,7 @@ export class ApiClient {
    * `POST /v1/projects/{project}/forks`
    */
   async importPublication(project: string, body: ImportPublicationRequest, options?: RequestOptions): Promise<ImportPublicationResponse> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/projects/${encodePathParam(project, "project")}/forks`, json: convertKeys(CODEC, { o: [["publicationId", "publication_id", 0]] }, body, "encode") }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/projects/${encodePathParam(project, "project")}/forks`, json: convertKeys(CODEC, { o: [["publicationId", "publication_id", 0]] }, body, "encode"), idempotent: true }, options);
     return data as ImportPublicationResponse;
   }
 
@@ -1707,7 +1707,7 @@ export class ApiClient {
    * `POST /v1/publications/{id}/revoke`
    */
   async revokePublication(id: string, options?: RequestOptions): Promise<RevokePublicationResponse> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/publications/${encodePathParam(id, "id")}/revoke` }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/publications/${encodePathParam(id, "id")}/revoke`, idempotent: true }, options);
     return data as RevokePublicationResponse;
   }
 

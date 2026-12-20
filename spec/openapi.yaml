@@ -11734,6 +11734,8 @@ paths:
       operationId: importCheckpointState
       summary: Import trusted trainer state into a self-hosted administrator's workspace
       tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -11767,6 +11769,8 @@ paths:
       operationId: createProject
       summary: Create a workspace project or return the existing project with matching origin
       tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -11837,6 +11841,8 @@ paths:
       operationId: createPublication
       summary: Share live metrics. Forks also grant perpetual copies of reviewed code and selected state.
       tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -11865,6 +11871,7 @@ paths:
       summary: Block new views and copies without invalidating previously authorized copies
       tags: [Projects]
       parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
         - name: id
           in: path
           required: true
@@ -11883,6 +11890,7 @@ paths:
       summary: Copy authorized state into a project without starting training
       tags: [Projects]
       parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
         - name: project
           in: path
           required: true

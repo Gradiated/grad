@@ -3841,13 +3841,13 @@ class GeneratedApiClient:
         """Connect a provider (credentials are write-only)."""
         return cast("Integration", self._t.request("POST", "/v1/integrations", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
-    def create_project(self, body: CreateProjectRequest | Mapping[str, Any], *, timeout: float | None = None) -> TrainingProject:
+    def create_project(self, body: CreateProjectRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainingProject:
         """Create a workspace project or return the existing project with matching origin."""
-        return cast("TrainingProject", self._t.request("POST", "/v1/projects", json_body=body, timeout=timeout))
+        return cast("TrainingProject", self._t.request("POST", "/v1/projects", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
-    def create_publication(self, body: Mapping[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+    def create_publication(self, body: Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
         """Share live metrics. Forks also grant perpetual copies of reviewed code and selected state.."""
-        return cast("dict[str, Any]", self._t.request("POST", "/v1/publications", json_body=body, timeout=timeout))
+        return cast("dict[str, Any]", self._t.request("POST", "/v1/publications", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def create_run(self, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Create and enqueue a training run (pins the dataset version)."""
@@ -3985,13 +3985,13 @@ class GeneratedApiClient:
         """Total cost and tokens over a period (default: this UTC month), by kind, the top runs and evals, and optional groups."""
         return cast("UsageSummary", self._t.request("GET", "/v1/usage/summary", query={"from": from_, "to": to, "group_by": group_by}, timeout=timeout))
 
-    def import_checkpoint_state(self, body: Mapping[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+    def import_checkpoint_state(self, body: Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
         """Import trusted trainer state into a self-hosted administrator's workspace."""
-        return cast("dict[str, Any]", self._t.request("POST", "/v1/checkpoint-imports", json_body=body, timeout=timeout))
+        return cast("dict[str, Any]", self._t.request("POST", "/v1/checkpoint-imports", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
-    def import_publication(self, project: str, body: Mapping[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
+    def import_publication(self, project: str, body: Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
         """Copy authorized state into a project without starting training."""
-        return cast("dict[str, Any]", self._t.request("POST", f"/v1/projects/{quote_path_param(project, 'project')}/forks", json_body=body, timeout=timeout))
+        return cast("dict[str, Any]", self._t.request("POST", f"/v1/projects/{quote_path_param(project, 'project')}/forks", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def list_api_keys(self, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListApiKeysResponse:
         """List workspace API keys."""
@@ -4170,9 +4170,9 @@ class GeneratedApiClient:
         """Revoke a workspace API key."""
         return cast("ApiKey", self._t.request("DELETE", f"/v1/keys/{quote_path_param(id, 'id')}", timeout=timeout))
 
-    def revoke_publication(self, id: str, *, timeout: float | None = None) -> dict[str, Any]:
+    def revoke_publication(self, id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
         """Block new views and copies without invalidating previously authorized copies."""
-        return cast("dict[str, Any]", self._t.request("POST", f"/v1/publications/{quote_path_param(id, 'id')}/revoke", timeout=timeout))
+        return cast("dict[str, Any]", self._t.request("POST", f"/v1/publications/{quote_path_param(id, 'id')}/revoke", headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def sample_trainer_snapshot(self, id: str, seq: str, body: SnapshotSampleRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
         """Sample from a snapshot on the sample lane (no seq; runs between train ops)."""

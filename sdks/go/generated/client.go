@@ -361,7 +361,7 @@ func (c *Client) CreateProject(ctx context.Context, body *CreateProjectRequest, 
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "CreateProject: body is required"}
 	}
-	spec := RequestSpec{Method: "POST", Path: "/v1/projects", Body: body}
+	spec := RequestSpec{Method: "POST", Path: "/v1/projects", Body: body, Idempotent: true}
 	var out TrainingProject
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
@@ -376,7 +376,7 @@ func (c *Client) CreatePublication(ctx context.Context, body *CreatePublicationR
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "CreatePublication: body is required"}
 	}
-	spec := RequestSpec{Method: "POST", Path: "/v1/publications", Body: body}
+	spec := RequestSpec{Method: "POST", Path: "/v1/publications", Body: body, Idempotent: true}
 	var out map[string]any
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
@@ -961,7 +961,7 @@ func (c *Client) ImportCheckpointState(ctx context.Context, body *map[string]any
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "ImportCheckpointState: body is required"}
 	}
-	spec := RequestSpec{Method: "POST", Path: "/v1/checkpoint-imports", Body: body}
+	spec := RequestSpec{Method: "POST", Path: "/v1/checkpoint-imports", Body: body, Idempotent: true}
 	var out map[string]any
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
@@ -980,7 +980,7 @@ func (c *Client) ImportPublication(ctx context.Context, project string, body *Im
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "ImportPublication: body is required"}
 	}
-	spec := RequestSpec{Method: "POST", Path: "/v1/projects/" + p0 + "/forks", Body: body}
+	spec := RequestSpec{Method: "POST", Path: "/v1/projects/" + p0 + "/forks", Body: body, Idempotent: true}
 	var out map[string]any
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
@@ -2000,7 +2000,7 @@ func (c *Client) RevokePublication(ctx context.Context, id string, opts ...Reque
 	if err != nil {
 		return nil, err
 	}
-	spec := RequestSpec{Method: "POST", Path: "/v1/publications/" + p0 + "/revoke"}
+	spec := RequestSpec{Method: "POST", Path: "/v1/publications/" + p0 + "/revoke", Idempotent: true}
 	var out map[string]any
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err

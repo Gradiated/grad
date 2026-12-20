@@ -36,3 +36,12 @@ CREATE TABLE grad_fork_grants (
 
 -- Only the self-hosted archive importer may mark an unowned state as resumable.
 ALTER TABLE grad_artifacts ADD COLUMN imported_state boolean NOT NULL DEFAULT false;
+
+-- Small receipts only, never source, state archives or bearer headers.
+CREATE TABLE grad_project_receipts (
+    workspace_id text NOT NULL,
+    request_key text NOT NULL,
+    request_hash text NOT NULL,
+    result jsonb,
+    PRIMARY KEY (workspace_id,request_key)
+);

@@ -54,7 +54,11 @@ class TrainerLiveTests(_LiveCase):
                 self.assertEqual(parent.project_id, project)
                 self.assertEqual(update(parent, rows[:1]), 1)
                 parent.log_metrics({"reward": 0.125, "private": 9})
-                chart = client.wire.create_publication({"run_ids": [parent.id]})["id"]
+                request = {"run_ids": [parent.id]}
+                chart = client.wire.create_publication(request, idempotency_key="test-link")["id"]
+                self.assertEqual(client.wire.create_publication(request, idempotency_key="test-link")["id"], chart)
+                with self.assertRaises(grad.GradAPIError):
+                    client.wire.create_publication({**request, "listed": True}, idempotency_key="test-link")
                 import httpx
 
                 url = f"{client.base_url}/v1/publications/{chart}"

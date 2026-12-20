@@ -20,8 +20,18 @@ impl Store {
         Ok(json!({"data":data}))
     }
 
-    pub async fn create_project(&self, ws: &str, input: &Value) -> Result<Value> {
-        let row=self.client().await?.query_opt(
+    pub async fn create_project(
+        &self,
+        ws: &str,
+        input: &Value,
+        key: Option<&str>,
+    ) -> Result<(Value, bool)> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await?;
+        if let Some(saved) = replay(&tx, ws, key, &json!(["project", input])).await? {
+            return Ok(saved);
+        }
+        let row=tx.query_opt(
             "INSERT INTO grad_projects AS p(workspace_id,slug,name,origin,repository,directory,git_ref)
              SELECT $1,d->>'slug',coalesce(d->>'name',d->>'slug'),d->>'origin',d->>'repository',d->>'directory',d->>'git_ref'
              FROM (SELECT $2::jsonb AS d) v
@@ -29,7 +39,7 @@ impl Store {
              WHERE (p.origin,p.repository,p.directory,p.git_ref) IS NOT DISTINCT FROM
                    (excluded.origin,excluded.repository,excluded.directory,excluded.git_ref)
              RETURNING to_jsonb(p)", &[&ws,input]).await?.ok_or(StoreError::Conflict)?;
-        Ok(row.try_get(0)?)
+        finish(tx, ws, key, row.try_get(0)?).await
     }
 
     pub async fn project_id(&self, ws: &str, reference: &str) -> Result<String> {
@@ -87,4 +97,38 @@ pub(crate) async fn record(
         .await?;
     }
     Ok(())
+}
+
+// A unique receipt serializes concurrent retries. Both reservation and result
+// are written in the transaction which creates the resource.
+pub(crate) async fn replay(
+    tx: &deadpool_postgres::Transaction<'_>,
+    ws: &str,
+    key: Option<&str>,
+    request: &Value,
+) -> Result<Option<(Value, bool)>> {
+    let Some(key) = key else { return Ok(None) };
+    let digest = crate::blobs::hash(request.to_string());
+    let saved=tx.query_opt("INSERT INTO grad_project_receipts AS r(workspace_id,request_key,request_hash)
+        VALUES($1,$2,$3) ON CONFLICT(workspace_id,request_key) DO UPDATE SET request_hash=excluded.request_hash
+        WHERE r.request_hash=excluded.request_hash RETURNING result", &[&ws,&key,&digest])
+        .await?.ok_or(StoreError::IdempotencyReused)?;
+    Ok(saved.try_get::<_, Option<Value>>(0)?.map(|v| (v, true)))
+}
+
+pub(crate) async fn finish(
+    tx: deadpool_postgres::Transaction<'_>,
+    ws: &str,
+    key: Option<&str>,
+    result: Value,
+) -> Result<(Value, bool)> {
+    if let Some(key) = key {
+        tx.execute(
+            "UPDATE grad_project_receipts SET result=$3 WHERE workspace_id=$1 AND request_key=$2",
+            &[&ws, &key, &result],
+        )
+        .await?;
+    }
+    tx.commit().await?;
+    Ok((result, false))
 }

@@ -269,7 +269,7 @@ pub(in crate::commands) async fn export(
             launch["settings"][key] = r["launch"]["settings"][key].clone();
         }
     }
-    for key in ["dataset", "environment"] {
+    for key in ["dataset", "environment", "rows_sha256"] {
         if let Some(value) = r["launch"]["settings"][key].as_str().filter(|s| valid(s)) {
             launch["settings"][key] = value.into();
         }
