@@ -69,10 +69,10 @@ fn commit(repo: &Path) {
     );
 }
 
-// Clone locally when testing against the full public catalog. CI stays offline.
-fn source_repo() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+// Only catalog tests accept a real clone. Migration tests need the old layout.
+fn catalog_repo() -> tempfile::TempDir {
     if let Ok(source) = std::env::var("OPENFRONTIER_TEST_REPO") {
+        let dir = tempfile::tempdir().unwrap();
         git(
             dir.path(),
             &[
@@ -87,6 +87,11 @@ fn source_repo() -> tempfile::TempDir {
         );
         return dir;
     }
+    source_repo()
+}
+
+fn source_repo() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
     let write = |file: &str, body: &str| {
         let path = dir.path().join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -142,7 +147,7 @@ benchmarks = ["gsm8k"]
 #[test]
 fn every_paper_forks_and_plans_without_credentials_or_python() {
     let home = tempfile::tempdir().unwrap();
-    let repo = source_repo();
+    let repo = catalog_repo();
     let source = repo.path().to_str().unwrap();
     let list = run(home.path(), &["papers", "list", "--source", source]);
     let papers = list["papers"].as_array().unwrap();
@@ -246,7 +251,7 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
 #[test]
 fn paired_python_fork_contains_one_editable_dataset() {
     let dir = tempfile::tempdir().unwrap();
-    let repo = source_repo();
+    let repo = catalog_repo();
     let src = repo.path();
     if std::env::var_os("OPENFRONTIER_TEST_REPO").is_none() {
         let config = src.join("papers/dr-grpo/paper.toml");
