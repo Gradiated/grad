@@ -134,37 +134,34 @@ class SelfHostedLiveTests(_LiveCase):
         # The SDK README's Python blocks, run as written (the quickstart uses the dev model).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
-        self.assertEqual(len(blocks), 10)
-        # Direct training has its own CPU smoke test. The server quickstart follows it.
-        local_example = blocks.pop(0)
-        self.assertIn("local.train(", local_example)
-        compile(local_example, "README.md", "exec")
+        # Compile every example, including those that require external services,
+        # caller-supplied data or the separate CPU and torch worker tests.
+        for block in blocks:
+            compile(block, "README.md", "exec")
+
+        def example(marker: str) -> str:
+            matches = [block for block in blocks if marker in block]
+            self.assertEqual(len(matches), 1, f"Expected one README example containing {marker!r}")
+            return matches[0]
+
+        example("local.train(")
+        example("grad.load_tasks(")
+        example("client.evals.resume(")
         cwd = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, cwd)
-        code = blocks[0]
+        code = example('client.datasets.push("sql-quickstart"')
         self.assertIn(f'SFTRecipe(model="{LLM}")', code)
         scope: dict[str, Any] = {"__name__": "readme"}
         with contextlib.redirect_stdout(io.StringIO()) as out:
             exec(compile(code, "README.md", "exec"), scope)
         self.assertIn("Estimate", out.getvalue())
         self.assertIn("completed sql-helper@", out.getvalue())
-        # The integrations block needs Langfuse keys: test_live_sources.py covers it.
-        compile(blocks[1], "README.md", "exec")
         # The events block follows the finished run: its stored events, then `completed`.
         with contextlib.redirect_stdout(io.StringIO()) as events_out:
-            exec(compile(blocks[2], "README.md", "exec"), scope)
+            exec(compile(example("run.events(follow=True)"), "README.md", "exec"), scope)
         self.assertIn("queued", events_out.getvalue())
         self.assertIn("completed", events_out.getvalue().splitlines()[-1])
-        # The continued-training block needs a PEFT artifact (the torch worker): it is
-        # exercised by CloudTorchLiveTests.test_continued_training_and_caller_idempotency_key.
-        compile(blocks[3], "README.md", "exec")
-        # The Trainer blocks need the torch worker (test_live_trainers.py runs them); the router
-        # block needs Gradiated Cloud (tests/test_routing.py covers it against a fake).
-        # The task example takes a caller-supplied policy and local training rows.
-        self.assertIn("grad.load_tasks(", blocks[-1])
-        for block in blocks[4:]:
-            compile(block, "README.md", "exec")
         self.assertTrue((self.tmp / "sql-helper-bundle.grad.tar.gz").is_file())
 
     def test_deployed_models_are_cloud_only(self) -> None:
