@@ -51,7 +51,7 @@ impl Inputs {
             }
         }
         if let Some(compose) = &task.compose_file {
-            self.compose(compose, suite)?;
+            self.compose(compose, suite, &task.env)?;
         } else {
             self.tree(&environment, Tree::Upload)?;
             // Docker reads the recipe even if COPY cannot see it.
@@ -75,7 +75,7 @@ impl Inputs {
         }
         let exclusions = match mode {
             Tree::Upload => grad_sdk::ArchiveExclusions::from_root(root),
-            Tree::ComposeBuild(ignore) => grad_sdk::ArchiveExclusions::from_ignore_file(ignore),
+            Tree::ComposeBuild(ignore) => grad_sdk::ArchiveExclusions::for_compose_build(ignore),
         };
         let boundary = root.canonicalize()?;
         let entries = walkdir::WalkDir::new(root)

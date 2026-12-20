@@ -2786,12 +2786,17 @@ pub struct ArchiveExclusions(DockerIgnore);
 impl ArchiveExclusions {
     /// Read the rules at the root of the directory being uploaded.
     pub fn from_root(root: &Path) -> Self {
-        Self::from_ignore_file(&root.join(".dockerignore"))
+        Self(DockerIgnore::from_file(&root.join(".dockerignore")))
     }
 
-    /// Read rules selected by the build, including Dockerfile-specific files.
-    pub fn from_ignore_file(path: &Path) -> Self {
-        Self(DockerIgnore::from_file(path))
+    /// Docker cleans trailing slashes before matching build inputs. The
+    /// Python uploader instead treats those patterns as directory-only.
+    pub fn for_compose_build(path: &Path) -> Self {
+        let mut ignore = DockerIgnore::from_file(path);
+        for rule in &mut ignore.rules {
+            rule.dir_only = false;
+        }
+        Self(ignore)
     }
 
     /// Compose builds read local dependencies directly. Keep node_modules

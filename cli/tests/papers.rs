@@ -871,6 +871,177 @@ fn compose_cleans_context_before_following_links_and_includes_bound_tools() {
     assert_eq!(mounted, digest());
 }
 
+#[cfg(unix)]
+#[test]
+fn compose_build_parent_is_relative_to_the_resolved_manifest() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let shared = root.join("tasks/shared");
+    let project = shared.join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::rename(
+        task.join("environment/Dockerfile"),
+        shared.join("Dockerfile"),
+    )
+    .unwrap();
+    fs::remove_dir(task.join("environment")).unwrap();
+    symlink("../shared/project", task.join("environment")).unwrap();
+    fs::write(
+        project.join("compose.yaml"),
+        "services:\n  main:\n    build: ..",
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let before = digest();
+    fs::write(task.join("unrelated"), "not copied").unwrap();
+    assert_eq!(before, digest());
+    fs::write(shared.join("data"), "used by COPY").unwrap();
+    assert_ne!(before, digest());
+}
+
+#[test]
+fn compose_uses_include_directory_and_merged_service_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    let project = env.join("worker");
+    let templates = env.join("templates");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::create_dir(&templates).unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        r#"include:
+  - path: templates/extra.yaml
+    project_directory: worker
+services:
+  main:
+    extends:
+      file: templates/base.yaml
+      service: base
+    build: ./worker/src
+    volumes:
+      - ./tools:/tools
+"#,
+    )
+    .unwrap();
+    fs::write(
+        templates.join("extra.yaml"),
+        "services:\n  extra:\n    build: ./extra",
+    )
+    .unwrap();
+    fs::write(
+        templates.join("base.yaml"),
+        r#"services:
+  base:
+    build:
+      context: ./unused-template
+      dockerfile: Dockerfile.worker
+    volumes:
+      - type: bind
+        source: ./absent
+        target: /tools
+        bind:
+          create_host_path: false
+    env_file: base.env
+"#,
+    )
+    .unwrap();
+    fs::write(templates.join("base.env"), "MODE=one").unwrap();
+    fs::create_dir(project.join("extra")).unwrap();
+    fs::write(project.join("extra/Dockerfile"), "FROM scratch").unwrap();
+    let recipe = project.join("src/Dockerfile.worker");
+    fs::write(&recipe, "FROM scratch").unwrap();
+    fs::write(project.join("src/.dockerignore"), "Dockerfile.worker").unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let first = digest();
+    fs::write(project.join("extra/fixture"), "v2").unwrap();
+    let extra = digest();
+    assert_ne!(first, extra);
+    fs::write(&recipe, "FROM alpine").unwrap();
+    let inherited = digest();
+    assert_ne!(extra, inherited);
+    fs::write(templates.join("base.env"), "MODE=two").unwrap();
+    assert_ne!(inherited, digest());
+}
+
+#[test]
+fn compose_task_env_and_nested_fallbacks_select_the_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    build: "${GRAD_PRIMARY_CONTEXT:-${GRAD_SECONDARY_CONTEXT:-src}}"
+"#,
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    for name in ["src", "other", "chosen"] {
+        let context = env.join(name);
+        fs::create_dir(&context).unwrap();
+        fs::write(context.join("Dockerfile"), "FROM scratch").unwrap();
+    }
+    let initial = digest();
+    fs::write(env.join("src/data"), "v1").unwrap();
+    assert_ne!(initial, digest());
+    fs::write(env.join(".env"), "GRAD_SECONDARY_CONTEXT=other").unwrap();
+    let fallback = digest();
+    fs::write(env.join("other/data"), "v1").unwrap();
+    assert_ne!(fallback, digest());
+    fs::write(env.join(".env"), "GRAD_PRIMARY_CONTEXT=other").unwrap();
+    fs::write(
+        task.join("task.toml"),
+        "schema_version='1.4'\n[environment.env]\nGRAD_PRIMARY_CONTEXT='chosen'",
+    )
+    .unwrap();
+    let mut command = grad(root);
+    let output = command
+        .arg("--json")
+        .args(args)
+        .env("GRAD_PRIMARY_CONTEXT", "missing")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "task.env must override the CLI environment"
+    );
+    let selected = digest();
+    fs::write(env.join("other/data"), "v2").unwrap();
+    assert_eq!(selected, digest());
+    fs::write(env.join("chosen/data"), "v2").unwrap();
+    assert_ne!(selected, digest());
+}
+
+#[test]
+fn compose_trims_trailing_ignore_slashes_but_verifier_keeps_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    fs::write(env.join("compose.yaml"), "services:\n  main:\n    build: .").unwrap();
+    fs::write(env.join("Dockerfile.dockerignore"), "*\n!fixture/\n").unwrap();
+    fs::write(task.join("tests/.dockerignore"), "fixture\n!fixture/\n").unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let before = digest();
+    fs::write(task.join("tests/fixture"), "not uploaded").unwrap();
+    assert_eq!(before, digest());
+    fs::write(env.join("fixture"), "used in build").unwrap();
+    assert_ne!(before, digest());
+}
+
 #[test]
 fn compose_imports_track_the_selected_services_local_inputs() {
     let dir = tempfile::tempdir().unwrap();

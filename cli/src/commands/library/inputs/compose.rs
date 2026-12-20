@@ -1,4 +1,6 @@
 //! Collect local Compose dependencies without executing Docker during --plan.
+mod interpolation;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,88 +14,90 @@ struct Project<'a> {
     root: &'a Path,
     suite: &'a Path,
     boundary: PathBuf,
-    vars: BTreeMap<String, String>,
+    task_env: &'a BTreeMap<String, String>,
+    defaults: BTreeMap<String, String>,
 }
 
 impl Inputs {
-    pub(super) fn compose(&mut self, manifest: &Path, suite: &Path) -> CliResult<()> {
+    pub(super) fn compose(
+        &mut self,
+        manifest: &Path,
+        suite: &Path,
+        task_env: &BTreeMap<String, String>,
+    ) -> CliResult<()> {
         let root = manifest.parent().unwrap();
         let boundary = root.canonicalize()?;
         let mut project = Project {
             root,
             suite,
             boundary,
-            vars: BTreeMap::new(),
+            task_env,
+            defaults: BTreeMap::new(),
         };
         let env = root.join(".env");
         if env.is_file() {
             let path = compose_input(suite, root, &env)?;
             self.file(path.clone());
             // Read project defaults without changing this process's environment.
-            project.vars = dotenvy::from_path_iter(path)
+            project.defaults = dotenvy::from_path_iter(path)
                 .map_err(|_| CliError::usage("Cannot read Compose .env"))?
                 .collect::<Result<_, _>>()
                 .map_err(|_| CliError::usage("Invalid project .env for Compose"))?;
         }
-        let mut pending = vec![(manifest.to_owned(), None::<String>)];
+        let mut pending = vec![(manifest.to_owned(), root.to_owned())];
         let mut seen = BTreeSet::new();
-        while let Some((path, selected)) = pending.pop() {
-            if !seen.insert((path.clone(), selected.clone())) {
+        while let Some((path, dir)) = pending.pop() {
+            if !seen.insert((path.clone(), dir.clone())) {
                 continue;
             }
-            if !path.is_file() {
-                return Err(CliError::usage("Expected a regular Compose manifest"));
-            }
-            let dir = path.parent().unwrap();
-            let mut doc: Value = serde_norway::from_str(&fs::read_to_string(&path)?)
-                .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
-            doc.apply_merge()
-                .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
-            self.file(path.clone());
+            let doc = self.compose_document(&path)?;
             if let Some(includes) = doc["include"].as_sequence() {
                 for include in includes {
                     let files = include.get("path").unwrap_or(include);
+                    let mut base = include["project_directory"]
+                        .as_str()
+                        .map(|name| project.import(&dir, name))
+                        .transpose()?;
                     for file in entries(files).iter().filter_map(Value::as_str) {
-                        pending.push((project.import(dir, file)?, None));
+                        let file = project.import(&dir, file)?;
+                        let project_dir =
+                            base.get_or_insert_with(|| file.parent().unwrap().to_owned());
+                        if !project_dir.is_dir() {
+                            return Err(CliError::usage("Expected a Compose project directory"));
+                        }
+                        pending.push((file, project_dir.clone()));
                     }
                 }
             }
             let services = doc["services"]
                 .as_mapping()
                 .ok_or_else(|| CliError::usage("Missing Compose services"))?;
-            if let Some(name) = &selected {
-                if !services.contains_key(name.as_str()) {
-                    return Err(CliError::usage("Missing inherited Compose service"));
-                }
-            }
-            for (name, service) in services {
-                if selected.is_some() && selected.as_deref() != name.as_str() {
-                    continue;
-                }
-                if let Some(base) = service.get("extends") {
-                    let file = match base["file"].as_str() {
-                        Some(file) => project.import(dir, file)?,
-                        None => path.clone(),
-                    };
-                    let service = base
-                        .as_str()
-                        .or_else(|| base["service"].as_str())
-                        .ok_or_else(|| CliError::usage("Missing extends.service"))?;
-                    pending.push((file, Some(service.to_owned())));
-                }
-                project.service(self, dir, service)?;
+            for service in services.values() {
+                project.service(self, &path, &dir, service)?;
             }
             for key in ["configs", "secrets"] {
                 if let Some(items) = doc[key].as_mapping() {
                     for item in items.values() {
                         if let Some(name) = item["file"].as_str() {
-                            project.file(self, dir, name, true)?;
+                            project.file(self, &dir, name, true)?;
                         }
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn compose_document(&mut self, path: &Path) -> CliResult<Value> {
+        if !path.is_file() {
+            return Err(CliError::usage("Expected a regular Compose manifest"));
+        }
+        let mut doc: Value = serde_norway::from_str(&fs::read_to_string(path)?)
+            .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
+        doc.apply_merge()
+            .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
+        self.file(path.to_owned());
+        Ok(doc)
     }
 
     fn compose_bind(
@@ -161,6 +165,15 @@ impl Inputs {
     }
 }
 
+fn mount_target(mount: &Value) -> Option<&str> {
+    if let Some(short) = mount.as_str() {
+        // Short form is either just the target or source:target[:mode].
+        Some(short.split(':').nth(1).unwrap_or(short))
+    } else {
+        mount["target"].as_str()
+    }
+}
+
 fn entries(value: &Value) -> &[Value] {
     value
         .as_sequence()
@@ -206,62 +219,141 @@ impl Project<'_> {
         })
     }
 
-    fn service(&self, inputs: &mut Inputs, dir: &Path, service: &Value) -> CliResult<()> {
-        for key in ["env_file", "label_file"] {
-            if let Some(value) = service.get(key) {
-                for entry in entries(value) {
-                    if let Some(name) = entry.as_str().or_else(|| entry["path"].as_str()) {
-                        self.file(
-                            inputs,
-                            dir,
-                            name,
-                            entry["required"].as_bool().unwrap_or(true),
-                        )?;
+    fn service_layers(
+        &self,
+        inputs: &mut Inputs,
+        path: &Path,
+        dir: &Path,
+        service: &Value,
+    ) -> CliResult<Vec<(PathBuf, Value)>> {
+        // Follow only the selected service, retaining each layer's path base.
+        let mut layers = vec![(dir.to_owned(), service.clone())];
+        let mut manifest = path.to_owned();
+        let mut seen = BTreeSet::new();
+        while let Some((base_dir, base)) = layers
+            .last()
+            .and_then(|(dir, svc)| svc.get("extends").map(|v| (dir, v)))
+        {
+            let name = base
+                .as_str()
+                .or_else(|| base["service"].as_str())
+                .ok_or_else(|| CliError::usage("Missing extends.service"))?;
+            let parent_dir = if let Some(file) = base["file"].as_str() {
+                manifest = self.import(base_dir, file)?;
+                manifest.parent().unwrap().to_owned()
+            } else {
+                base_dir.clone()
+            };
+            if !seen.insert((manifest.clone(), name.to_owned())) {
+                return Err(CliError::usage("Circular Compose service inheritance"));
+            }
+            let doc = inputs.compose_document(&manifest)?;
+            let parent = doc["services"]
+                .get(name)
+                .ok_or_else(|| CliError::usage("Missing inherited Compose service"))?;
+            layers.push((parent_dir, parent.clone()));
+        }
+        Ok(layers)
+    }
+
+    fn service(
+        &self,
+        inputs: &mut Inputs,
+        path: &Path,
+        dir: &Path,
+        service: &Value,
+    ) -> CliResult<()> {
+        let layers = self.service_layers(inputs, path, dir, service)?;
+        // Merge base to child. File lists accumulate, mounts replace by
+        // destination, and the context and Dockerfile override independently.
+        let mut context = None;
+        let mut recipe = None;
+        let mut inline = false;
+        let mut mounts = BTreeMap::new();
+        for (dir, layer) in layers.iter().rev() {
+            for key in ["env_file", "label_file"] {
+                if let Some(value) = layer.get(key) {
+                    for entry in entries(value) {
+                        if let Some(name) = entry.as_str().or_else(|| entry["path"].as_str()) {
+                            self.file(
+                                inputs,
+                                dir,
+                                name,
+                                entry["required"].as_bool().unwrap_or(true),
+                            )?;
+                        }
                     }
                 }
             }
-        }
-        if let Some(build) = service.get("build") {
-            self.build(inputs, dir, build)?;
-        }
-        if let Some(mounts) = service["volumes"].as_sequence() {
-            for mount in mounts {
-                let source = if let Some(short) = mount.as_str() {
-                    short
-                        .split_once(':')
-                        .map(|(src, _)| src.trim())
-                        .filter(|src| src.starts_with('.') || src.starts_with('/'))
-                } else if mount["type"].as_str() == Some("bind") {
-                    mount["source"].as_str()
+            if let Some(build) = layer.get("build") {
+                if let Some(name) = build.as_str().or_else(|| build["context"].as_str()) {
+                    context = Some((dir, name));
                 } else {
-                    None
-                };
-                if let Some(source) = source {
-                    if source.contains('$') {
-                        return Err(CliError::usage(
-                            "The sandbox requires literal relative Compose bind sources",
-                        ));
-                    }
-                    let create = mount["bind"]["create_host_path"]
-                        .as_bool()
-                        .unwrap_or(mount.as_str().is_some());
-                    inputs.compose_bind(dir, source, &self.boundary, create)?;
+                    context.get_or_insert((dir, "."));
+                }
+                if let Some(name) = build["dockerfile"].as_str() {
+                    recipe = Some(name);
+                    inline = false;
+                } else if build.get("dockerfile_inline").is_some() {
+                    inline = true;
                 }
             }
+            if let Some(volumes) = layer["volumes"].as_sequence() {
+                for mount in volumes {
+                    if let Some(target) = mount_target(mount) {
+                        mounts.insert(target, (dir, mount));
+                    }
+                }
+            }
+        }
+        if let Some((base, name)) = context {
+            self.build(inputs, base, name, recipe, inline)?;
+        }
+        for (dir, mount) in mounts.values() {
+            self.mount(inputs, dir, mount)?;
         }
         Ok(())
     }
 
-    fn build(&self, inputs: &mut Inputs, dir: &Path, build: &Value) -> CliResult<()> {
-        let context = build
-            .as_str()
-            .or_else(|| build["context"].as_str())
-            .unwrap_or(".");
-        let location = build_path(dir, &self.expand(context)?)?;
+    fn mount(&self, inputs: &mut Inputs, dir: &Path, mount: &Value) -> CliResult<()> {
+        let source = if let Some(short) = mount.as_str() {
+            short
+                .split_once(':')
+                .map(|(src, _)| src.trim())
+                .filter(|src| src.starts_with('.') || src.starts_with('/'))
+        } else if mount["type"].as_str() == Some("bind") {
+            mount["source"].as_str()
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            if source.contains('$') {
+                return Err(CliError::usage(
+                    "The sandbox requires literal relative Compose bind sources",
+                ));
+            }
+            let create = mount["bind"]["create_host_path"]
+                .as_bool()
+                .unwrap_or(mount.as_str().is_some());
+            inputs.compose_bind(dir, source, &self.boundary, create)?;
+        }
+        Ok(())
+    }
+
+    fn build(
+        &self,
+        inputs: &mut Inputs,
+        dir: &Path,
+        context: &str,
+        explicit: Option<&str>,
+        inline: bool,
+    ) -> CliResult<()> {
+        // The provider resolves the project first, then Compose cleans the
+        // relative path. A linked environment's parent can differ from its task.
+        let location = build_path(&dir.canonicalize()?, &self.expand(context)?)?;
         let root = self.input(&location, context)?;
         let mut ignore = root.join(".dockerignore");
-        if build.get("dockerfile_inline").is_none() {
-            let explicit = build["dockerfile"].as_str();
+        if !inline {
             let name = explicit.unwrap_or("Dockerfile");
             let mut recipe = build_path(&location, &self.expand(name)?)?;
             if explicit.is_none() && !recipe.is_file() {
@@ -290,58 +382,6 @@ impl Project<'_> {
             inputs.file(ignore.clone());
         }
         inputs.tree(&root, Tree::ComposeBuild(&ignore))
-    }
-
-    fn expand(&self, value: &str) -> CliResult<String> {
-        let mut rest = value;
-        let mut result = String::new();
-        while let Some((literal, suffix)) = rest.split_once('$') {
-            result.push_str(literal);
-            if let Some(tail) = suffix.strip_prefix('$') {
-                result.push('$');
-                rest = tail;
-                continue;
-            }
-            let braced = suffix.starts_with('{');
-            let expression = if braced { &suffix[1..] } else { suffix };
-            let end = expression
-                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .unwrap_or(expression.len());
-            let name = &expression[..end];
-            if name.is_empty() {
-                return Err(CliError::usage("Invalid Compose path variable"));
-            }
-            rest = &expression[end..];
-            let mut var = std::env::var(name)
-                .ok()
-                .or_else(|| self.vars.get(name).cloned());
-            if braced {
-                let (op, tail) = rest
-                    .split_once('}')
-                    .ok_or_else(|| CliError::usage("Unclosed Compose path variable"))?;
-                rest = tail;
-                let op = if let Some(op) = op.strip_prefix(':') {
-                    var = var.filter(|v| !v.is_empty());
-                    op
-                } else {
-                    op
-                };
-                if let Some(default) = op.strip_prefix('-') {
-                    var.get_or_insert_with(|| default.to_owned());
-                } else if let Some(alternate) = op.strip_prefix('+') {
-                    var = var.map(|_| alternate.to_owned());
-                } else if op.starts_with('?') {
-                    if var.is_none() {
-                        return Err(CliError::usage(format!("Set {name} for this Compose path")));
-                    }
-                } else if !op.is_empty() {
-                    return Err(CliError::usage("Unsupported Compose path expression"));
-                }
-            }
-            result.push_str(var.as_deref().unwrap_or_default());
-        }
-        result.push_str(rest);
-        Ok(result)
     }
 }
 
