@@ -287,8 +287,15 @@ class _Runner:
 
     def rollout(self, r: _Rollout) -> None:
         env, traj = self.env, r.traj
+        # Snapshot inside the worker. A non-copyable fixture fails only this
+        # attempt, and setup cannot mutate the grader's copy or the retry seed.
         try:
-            handle = self.env_call(r, env.setup, copy.deepcopy(r.task), traj.rollout_id, setup=True)
+            task = copy.deepcopy(r.task)
+            traj.expected_output, traj.metadata = copy.deepcopy((task.expected_output, task.metadata))
+        except Exception as exc:
+            raise ValueError("Task data must be copyable. Open live resources in environment.setup().") from exc
+        try:
+            handle = self.env_call(r, env.setup, task, traj.rollout_id, setup=True)
         except (_Abandoned, _Stopped):
             raise
         except Exception:  # no model call happened yet, so one retry is unbiased
@@ -297,7 +304,7 @@ class _Runner:
         messages: list[dict[str, Any]] = []
         if env.system_prompt:
             messages.append({"role": "system", "content": env.system_prompt})
-        messages.extend(r.task.prompt_messages())
+        messages.extend(copy.deepcopy(r.task.prompt_messages()))
         with r.lock:
             traj.messages = [dict(m) for m in messages]
         segment: TokenSegment | None = None
@@ -691,14 +698,11 @@ def run_rollouts(
             while yielded < total:
                 while todo and len(live) < max_concurrency and fatal is None:
                     k, t, task, s = todo.pop()
-                    task = copy.deepcopy(task)
                     traj = Trajectory(
                         task_id=task.id,
                         task_index=t,
                         rollout_id=f"ro_{uuid.uuid4().hex[:16]}",
-                        expected_output=task.expected_output,
                         sample_index=s,
-                        metadata=dict(task.metadata),
                         tools=runners[k].tools,
                         sampling={"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
                     )

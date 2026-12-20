@@ -123,6 +123,10 @@ class HarborUnitTests(unittest.TestCase):
 
             manifest = t2_dir / "task.toml"
             manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
+            # Directory discovery must work even with a stale sibling export,
+            # both for a single task and for an editable suite.
+            (t1_dir / "dataset.toml").write_text("stale export")
+            (tmp_path / "suite" / "dataset.toml").write_text("stale export")
             single = load_harbor(t1_dir)
             self.assertEqual(len(single), 1)
             ht = single[0]

@@ -242,9 +242,7 @@ impl Library {
         let raw = self.read(&manifest)?;
         let task: toml::Value = toml::from_str(&String::from_utf8_lossy(&raw))
             .map_err(|e| CliError::usage(format!("{manifest}: {e}")))?;
-        let spec = task.get("metadata").and_then(|v| v.get("openfrontier"));
-        let field = |key: &str| spec.and_then(|v| v.get(key)).and_then(|v| v.as_str());
-        Ok(field("runtime") == Some("python") && field("adapter") == Some("environment.py"))
+        Ok(super::standalone_adapter(&task))
     }
 
     fn checkout(&self, name: &str, root: &Path) -> CliResult<Paper> {

@@ -359,7 +359,8 @@ def load_harbor(
 
     Auto-detects single task directories (``task.toml`` + ``instruction.md``), multi-task
     dataset directories, and remote repositories (``https://...``, ``git@...``,
-    ``github:owner/repo[@ref][:subdir]``).
+    ``github:owner/repo[@ref][:subdir]``). Pass a local ``dataset.toml`` file
+    explicitly to select and verify its pinned tasks instead of discovering directories.
     """
     source_str = str(source)
     if _is_git_source(source_str):
@@ -374,9 +375,8 @@ def load_harbor(
 
     if not root.exists():
         raise FileNotFoundError(f"Harbor source does not exist: {root}")
-    manifest = root if root.is_file() else root / "dataset.toml"
-    if manifest.name == "dataset.toml" and manifest.is_file():
-        task_dirs = _manifest_dirs(manifest)
+    if root.name == "dataset.toml" and root.is_file():
+        task_dirs = _manifest_dirs(root)
     elif root.is_dir():
         task_dirs = _discover_harbor_dirs(root)
     else:

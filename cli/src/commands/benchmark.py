@@ -46,30 +46,53 @@ def final_number(trajectory):
     return answer is not None and expected is not None and abs(answer - expected) < 1e-6
 
 
-def environment(dataset, source=None):
+def verify_import(client, dataset, version, source):
+    # Versions accumulate rows. The public history has no reset marker, so
+    # only a first import proves that no earlier training rows contributed.
+    history = client.datasets.versions(dataset)
+    entry = next((v for v in history if v.version == version), None)
+    if version != 1 or not entry or entry.state != "ready" or entry.kind != "import" or not entry.job_id:
+        raise ValueError(
+            "A pinned benchmark requires a clean benchmark import at version 1. "
+            "Use --dataset-version 1 for an existing clean import or import into a fresh dataset."
+        )
+    job = client.imports.get(entry.job_id)
+    origin = job.source
+    if (
+        job.dataset != dataset or job.dataset_version != version or job.status != "completed"
+        or origin.get("kind") != "hf" or not origin.get("benchmark")
+        or origin.get("limit") is not None or job.dropped_count or not job.imported_count
+        or any(origin.get(k) != source.get(k) for k in ("repo", "config", "split", "revision"))
+    ):
+        raise ValueError(
+            "Dataset version does not match the pinned source. Import the full benchmark "
+            "into an empty dataset and apply --limit during evaluation."
+        )
+
+
+def environment(client, dataset, version, source=None):
     checks = {
         "math_equivalence": validators.MathEquivalence(),
         "choice": choice,
         "ifeval": validators.IFEval(),
         "final_number": final_number,
     }
-    items = dataset.metadata.get("rubric", [])
-    if len(items) != 1 or items[0].get("validator") not in checks:
-        raise ValueError(
-            "Sampler benchmarks require a math_equivalence, final_number, choice or ifeval dataset. Check the benchmark import."
-        )
-    item = items[0]
-    version = "benchmark-direct-v1"
+    env_version = "benchmark-direct-v1"
     if source:
-        origin = dataset.metadata.get("benchmark") or {}
-        if any(origin.get(k) != source[k] for k in ("repo", "config", "split", "revision")):
-            raise ValueError("Imported benchmark does not match the pinned source. Check the dataset and split before sampling.")
+        verify_import(client, dataset, version, source)
         item = {"name": source["score"], "validator": source["validator"]}
-        version += "-" + hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()[:16]
+        env_version += "-" + hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()[:16]
+    else:
+        items = client.datasets.get(dataset).metadata.get("rubric", [])
+        if len(items) != 1 or items[0].get("validator") not in checks:
+            raise ValueError(
+                "Sampler benchmarks require a math_equivalence, final_number, choice or ifeval dataset. Check the benchmark import."
+            )
+        item = items[0]
     return grad.Environment(
         max_turns=1,
         rubric=grad.Rubric([grad.Scorer(item["name"], fn=checks[item["validator"]])]),
-        version=version,
+        version=env_version,
     )
 
 
@@ -162,7 +185,7 @@ def evaluate(config):
             env = harbor_environment(client, config["harbor"], request, stack)
         else:
             source = request.pop("benchmark_source", None)
-            env = environment(client.datasets.get(request["dataset"]), source)
+            env = environment(client, request["dataset"], request["dataset_version"], source)
         # Reuse a single sampler for adapters on the same base, including on one GPU.
         bases = {m if isinstance(m, str) else m.base_model for m in models}
         samplers = {}

@@ -592,7 +592,13 @@ async fn sampler_eval(
             error
         }
     })?;
+    if !source.is_null() && plan.dataset_version != 1 {
+        return Err(CliError::usage("Pinned benchmarks require a clean first import. Use --dataset-version 1 for the original benchmark or import it into a fresh dataset."));
+    }
     if a.plan {
+        if !source.is_null() {
+            out.line("The sampler will verify the pinned import before allocating a model.");
+        }
         out.line(format!(
             "{} · {} tasks · {} models · dataset version {}",
             req.dataset,

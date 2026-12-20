@@ -20,8 +20,7 @@ pub(super) struct Inputs {
     compose_contexts: BTreeMap<PathBuf, Vec<[u8; 32]>>,
 }
 
-// Keep byte digests compatible with existing paper forks. Record the mode
-// separately so a chmod alone is visible in the launch plan.
+// Track file contents and executable bits separately so a chmod is visible.
 #[derive(Default)]
 pub(super) struct Fingerprints {
     pub hashes: BTreeMap<String, String>,
@@ -54,6 +53,21 @@ impl Inputs {
 
     pub(super) fn file(&mut self, path: PathBuf) {
         self.files.insert(path, Kind::File);
+    }
+
+    pub(super) fn runtime(&mut self, root: &Path) -> CliResult<()> {
+        for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
+            !matches!(
+                e.file_name().to_str(),
+                Some("__pycache__" | ".venv" | ".git")
+            )
+        }) {
+            let path = entry.map_err(walk_error)?.into_path();
+            if path.is_file() && !path.extension().is_some_and(|ext| ext == "pyc") {
+                self.file(path);
+            }
+        }
+        Ok(())
     }
 
     fn task(&mut self, task: &ParsedTask, suite: &Path) -> CliResult<()> {
@@ -344,19 +358,20 @@ pub(super) fn environment_inputs(
     root: &Path,
     external_dataset: bool,
 ) -> CliResult<(&'static str, Inputs)> {
-    let adapter = || {
+    let adapter = |standalone: bool| {
         let mut files = Inputs::from_files([root.join("environment.py")]);
-        if !external_dataset {
-            files.file(root.join("tasks.jsonl"));
+        let rows = root.join("tasks.jsonl");
+        if !external_dataset || (!standalone && rows.try_exists()?) {
+            files.file(rows);
         }
-        files
+        Ok::<_, CliError>(files)
     };
     let manifest = root.join("task.toml");
     if !manifest.exists()
         && !root.join("instruction.md").exists()
         && root.join("environment.py").is_file()
     {
-        return Ok(("python", adapter()));
+        return Ok(("python", adapter(false)?));
     }
 
     let (tasks, _) = envs_verify::validate_directory_native(root)?;
@@ -379,7 +394,7 @@ pub(super) fn environment_inputs(
                 match value.as_str() {
                     Some("python") => {
                         runtime = "harbor-python";
-                        files = adapter();
+                        files = adapter(super::standalone_adapter(&config))?;
                     }
                     Some("sandbox") => {}
                     _ => {
