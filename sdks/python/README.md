@@ -247,27 +247,7 @@ All exceptions inherit from `grad.GradError`. HTTP errors subclass `grad.GradAPI
 | `TrainerOpError` | Trainer op failed on the worker (e.g. `trainer_lost`, `op_failed`) |
 | `PaginationLoopError` | Server repeated a pagination cursor |
 
-### Reuse an evaluation
-
-A dataset holds records. An environment defines what an agent can do and how to score a trajectory. A benchmark fixes a set of evaluation choices. Each call to `run` starts a separate eval against those choices.
-
-~~~python
-from dataclasses import replace
-import grad
-
-math = grad.Benchmark("math", dataset="math500", dataset_version=1)
-short = replace(math, max_tokens=256)
-with grad.Grad() as client:
-    result = short.run(client, ["qwen/qwen3.5-2b"], limit=8).wait()
-~~~
-
-For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. Pass `solver` to construct a policy for each model, or pass ready policies to `run`. Keep the process running through `wait()` for local scoring.
-
-`grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.
-
-For sampler evaluations on Grad Cloud, supply a workspace API key through the environment or an API-key profile. A browser login alone cannot authenticate the Python driver. The CLI uses uv by default. To use your own interpreter, point `GRAD_PYTHON` to a virtual environment’s Python executable with `grad-sdk` installed. Benchmark code runs in Python isolated mode, which excludes user site packages and `PYTHONPATH`.
-
-## Tasks and attempts
+### Tasks and attempts
 
 ```python
 import grad
@@ -309,3 +289,23 @@ under test. Keep datasets, credentials, tests and solutions outside agent
 mounts and image build contexts. For hostile agents use a separate verifier
 sandbox with a restricted output handoff. In-container Harbor tests assume
 the agent has stopped and the container is trusted during grading.
+
+### Reuse an evaluation
+
+A dataset holds records. An environment defines what an agent can do and how to score a trajectory. A benchmark fixes a set of evaluation choices. Each call to `run` starts a separate eval against those choices.
+
+~~~python
+from dataclasses import replace
+import grad
+
+math = grad.Benchmark("math", dataset="math500", dataset_version=1)
+short = replace(math, max_tokens=256)
+with grad.Grad() as client:
+    result = short.run(client, ["qwen/qwen3.5-2b"], limit=8).wait()
+~~~
+
+For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. Pass `solver` to construct a policy for each model, or pass ready policies to `run`. Keep the process running through `wait()` for local scoring.
+
+`grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.
+
+For sampler evaluations on Grad Cloud, supply a workspace API key through the environment or an API-key profile. A browser login alone cannot authenticate the Python driver. The CLI uses uv by default. To use your own interpreter, point `GRAD_PYTHON` to a virtual environment’s Python executable with `grad-sdk` installed. Benchmark code runs in Python isolated mode, which excludes user site packages and `PYTHONPATH`.
