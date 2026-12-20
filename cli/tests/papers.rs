@@ -163,11 +163,8 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         let result = run(home.path(), &args);
         assert_eq!(result["paper"], *paper);
         let root = home.path().join(slug);
-        let lock: Value =
-            serde_json::from_slice(&fs::read(root.join("grad.lock")).unwrap()).unwrap();
-        assert_eq!(lock["revision"], result["revision"]);
         assert_eq!(result["revision"], list["revision"]);
-        assert!(lock["files"]["train.py"].is_string());
+        assert!(!root.join("grad.lock").exists());
         assert_eq!(
             fs::read(root.join("training.py")).unwrap(),
             fs::read(repo.path().join("papers/_shared/training.py")).unwrap()
@@ -216,19 +213,20 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         assert!(root.join("docs/assets/fork-with-grad.svg").is_file());
         let plan = run(&root, &["train", "--plan"]);
         assert_eq!(plan["paper"], *paper);
-        assert_eq!(plan["revision"], lock["revision"]);
-        assert_eq!(plan["changed_files"], serde_json::json!([]));
-        assert_eq!(plan["input_sha256"]["train.py"], lock["files"]["train.py"]);
+        assert!(plan.get("changed_files").is_none());
+        assert!(plan.get("revision").is_none());
+        assert!(plan["input_sha256"]["train.py"].is_string());
         assert_eq!(
             run(&root, &["train", "--local", "--plan"])["target"],
             "local"
         );
+        // Old checkout metadata must not interfere with local edits.
+        fs::write(root.join("grad.lock"), "obsolete").unwrap();
         fs::write(root.join("train.py"), "local edits").unwrap();
         let edited = run(&root, &["train", "--plan"]);
-        assert_eq!(edited["changed_files"], serde_json::json!(["train.py"]));
         assert_ne!(
             edited["input_sha256"]["train.py"],
-            lock["files"]["train.py"]
+            plan["input_sha256"]["train.py"]
         );
         assert!(!invoke(home.path(), &args).status.success());
         assert_eq!(
@@ -538,6 +536,7 @@ fn independent_pulls_do_not_require_a_paper() {
             &[kind, "pull", name, "--source", source, "--out", kind],
         );
         assert!(home.path().join(kind).join(file).is_file());
+        assert!(!home.path().join(kind).join("grad.lock").exists());
     }
     for slug in ["../bad", "missing", "grad/../a"] {
         assert!(
@@ -1942,7 +1941,6 @@ fn executable_bit_changes_affect_benchmarks_and_forked_papers() {
     let after = run(&paper, &["train", "--plan"]);
     assert_eq!(before["input_sha256"], after["input_sha256"]);
     assert_ne!(before["input_execute_bits"], after["input_execute_bits"]);
-    assert_eq!(after["changed_files"], serde_json::json!(["train.py"]));
 }
 
 #[test]
@@ -2242,6 +2240,7 @@ fn datasets_pull_without_auth_and_changes_invalidate_the_plan() {
             "datasets/preferences",
         ],
     );
+    assert!(!root.join("datasets/preferences/grad.lock").exists());
     let path = root.join("paper.toml");
     let manifest = fs::read_to_string(&path).unwrap().replace(
         "environment = \"math-reasoning\"",
@@ -2350,7 +2349,7 @@ fn paper_assets_preserve_nested_directories_and_readmes_are_optional() {
 }
 
 #[test]
-fn paper_fork_locks_resolved_build_contexts_separately_from_file_bytes() {
+fn paper_plan_tracks_resolved_build_contexts_separately_from_file_bytes() {
     let source = source_repo();
     let repo = source.path();
     let task = repo.join("environments/math-reasoning");
@@ -2393,13 +2392,7 @@ fn paper_fork_locks_resolved_build_contexts_separately_from_file_bytes() {
     let key = "environments/math-reasoning/environment/compose.yaml";
     let args = ["train", "--plan"];
     let first = run(&root, &args);
-    let lock: Value = serde_json::from_slice(&fs::read(root.join("grad.lock")).unwrap()).unwrap();
     assert!(first["compose_context_sha256"][key].is_string());
-    assert_eq!(
-        lock["compose_context_sha256"],
-        first["compose_context_sha256"]
-    );
-    assert_eq!(first["changed_files"], serde_json::json!([]));
     let out = grad(&root)
         .env("GRAD_CONTEXT_REF", "service:lib_b")
         .arg("--json")
@@ -2414,16 +2407,11 @@ fn paper_fork_locks_resolved_build_contexts_separately_from_file_bytes() {
         changed["compose_context_sha256"][key],
         first["compose_context_sha256"][key]
     );
-    assert_eq!(changed["changed_files"], serde_json::json!([key]));
-    let mut legacy = lock;
-    legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("compose_context_sha256");
-    fs::write(root.join("grad.lock"), legacy.to_string()).unwrap();
-    assert_eq!(run(&root, &args)["changed_files"], serde_json::json!([]));
     fs::write(root.join(key), "services:\n  main:\n    image: alpine").unwrap();
-    assert_eq!(run(&root, &args)["changed_files"], serde_json::json!([key]));
+    assert_ne!(
+        run(&root, &args)["input_sha256"][key],
+        first["input_sha256"][key]
+    );
 }
 
 #[test]

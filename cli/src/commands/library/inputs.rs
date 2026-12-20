@@ -21,7 +21,7 @@ pub(super) struct Inputs {
 }
 
 // Keep byte digests compatible with existing paper forks. Record the mode
-// separately so a chmod alone is visible in both grad.lock and a launch plan.
+// separately so a chmod alone is visible in the launch plan.
 #[derive(Default)]
 pub(super) struct Fingerprints {
     pub hashes: BTreeMap<String, String>,
@@ -147,15 +147,7 @@ impl Inputs {
         Ok(())
     }
 
-    pub(super) fn record_fork_contexts(&mut self, env: &Path) {
-        // Forking is allowed before local settings or build inputs exist.
-        // An unresolved manifest will show as changed on the first valid plan.
-        if let Ok((_, inputs)) = environment_inputs(env) {
-            self.compose_contexts.extend(inputs.compose_contexts);
-        }
-    }
-
-    pub(super) fn fingerprints(self, root: &Path) -> CliResult<Fingerprints> {
+    pub(super) fn fingerprints(self) -> CliResult<Fingerprints> {
         let mut result = Fingerprints {
             compose_variables: self.compose_variables.into_iter().collect(),
             compose_imports: self.compose_imports,
@@ -163,7 +155,7 @@ impl Inputs {
             ..Fingerprints::default()
         };
         for (path, kind) in self.files {
-            let name = portable(path.strip_prefix(root).expect("input under root"))?;
+            let name = portable(&path)?;
             let bits = kind.execute_bits(&path)?;
             if bits != 0 {
                 result.execute_bits.insert(name.clone(), bits);

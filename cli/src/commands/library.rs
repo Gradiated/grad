@@ -320,10 +320,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     for name in &p.benchmarks {
         sources.file(Path::new("benchmarks").join(name).join("benchmark.toml"));
     }
-    let inputs = sources.fingerprints(Path::new(""))?;
-    let lock = checkout::Lock::read()?;
-    let revision = lock.as_ref().map(|l| l.revision.as_str());
-    let changed = lock.as_ref().map(|l| l.changed_files(&inputs));
+    let inputs = sources.fingerprints()?;
     let mut protocols = Vec::new();
     for b in &p.benchmarks {
         protocols.push(benchmark(&Path::new("benchmarks").join(b))?);
@@ -345,7 +342,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     let plan = json!({
         "paper": p, "experiment":experiment,"target": target, "protocols": protocols,
         "driver": PAPER_DRIVER, "environment_runtime": runtime, "estimated_cost_usd": null, "local_teacher": local_teacher,
-        "revision":revision, "input_sha256":inputs.hashes, "changed_files":changed,
+        "input_sha256":inputs.hashes,
         "input_execute_bits":inputs.execute_bits, "input_links":inputs.links,
         "compose_path_variables": inputs.compose_variables,
         "compose_context_sha256": inputs.compose_context_sha256,
@@ -399,14 +396,6 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             if p.steps == 1 { "step" } else { "steps" },
             p.max_tokens
         ));
-        if let (Some(rev), Some(files)) = (revision, changed) {
-            let details = if files.is_empty() {
-                "original inputs".into()
-            } else {
-                format!("edited {}", files.join(", "))
-            };
-            ctx.out.line(format!("Source: {:.8} · {details}", rev));
-        }
         if let Some(name) = &p.dataset {
             ctx.out
                 .line(format!("Dataset: datasets/{name}/train.jsonl"));

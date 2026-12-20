@@ -122,7 +122,7 @@ impl Inputs {
         boundary: &Path,
         create: bool,
     ) -> CliResult<()> {
-        // Keep the logical name used by grad.lock, including aliases, without
+        // Keep the logical input path, including aliases, without
         // inserting a spurious "./" for a mount of the entire project.
         if source.is_empty()
             || source.starts_with(['/', '~'])
