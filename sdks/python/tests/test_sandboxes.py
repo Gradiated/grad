@@ -449,6 +449,36 @@ class DockerProviderUnitTests(unittest.TestCase):
             self.assertTrue(any("-v" in c and "--remove-orphans" in c for c in down_cmds))
             self.assertEqual(removed, ["old_cid", "grad-sbx-stale"])
 
+    def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
+        spec = SandboxSpec(
+            compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
+            env={"CONTEXT": "./task"},
+        )
+
+        def exercise(failure: str | None) -> None:
+            with mock.patch.dict(os.environ, {"CONTEXT": "./host", "RECIPE": "original"}):
+                calls: list[str] = []
+
+                def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    step = next(name for name in ("up", "ps", "down") if name in cmd)
+                    calls.append(step)
+                    self.assertEqual(kwargs["env"]["CONTEXT"], "./task")
+                    self.assertEqual(kwargs["env"]["RECIPE"], "original")
+                    os.environ["RECIPE"] = "changed"
+                    return subprocess.CompletedProcess(cmd, int(step == failure), b"container\n", b"")
+
+                with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run):
+                    if failure:
+                        with self.assertRaises(SandboxError):
+                            DockerProvider().create(spec)
+                    else:
+                        DockerProvider().create(spec).close()
+                self.assertEqual(calls, ["up", "down"] if failure == "up" else ["up", "ps", "down"])
+
+        for failure in (None, "up", "ps"):
+            with self.subTest(failure=failure):
+                exercise(failure)
+
     def test_exec_timeout_and_closed_guard(self) -> None:
         sb = DockerSandbox(sandbox_id="sbx_t", container_id="cid_t", spec=SandboxSpec(image="alpine", network="full"))
         with mock.patch(

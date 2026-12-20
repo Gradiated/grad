@@ -1027,6 +1027,7 @@ class DockerSandbox(Sandbox):
         docker_bin: str = "docker",
         compose_project: str | None = None,
         compose_files: Sequence[str] = (),
+        compose_env: Mapping[str, str] | None = None,
         temp_dir: Path | None = None,
     ) -> None:
         self.id = sandbox_id
@@ -1035,6 +1036,7 @@ class DockerSandbox(Sandbox):
         self._docker_bin = docker_bin
         self._compose_project = compose_project
         self._compose_files = list(compose_files)
+        self._compose_env = compose_env
         self._temp_dir = temp_dir
         self._bridges: list[_ExecProxyBridge] = []
         self._close_lock = threading.Lock()
@@ -1278,7 +1280,7 @@ class DockerSandbox(Sandbox):
                 for cf in self._compose_files:
                     cmd.extend(["-f", cf])
                 cmd.extend(["down", "-v", "--remove-orphans", "--rmi", "local"])
-                subprocess.run(cmd, capture_output=True, check=False, timeout=60.0)
+                subprocess.run(cmd, capture_output=True, env=self._compose_env, check=False, timeout=60.0)
             else:
                 subprocess.run(
                     [self._docker_bin, "rm", "-f", self.container_id],
@@ -1533,6 +1535,7 @@ class DockerProvider(SandboxProvider):
         wait_timeout = max(10, int(min(spec.timeout_s, 300.0)))
         up_cmd.extend(["up", "-d", "--wait", "--wait-timeout", str(wait_timeout)])
 
+        # Compose interpolates the manifest again on ps and down, including rollback.
         compose_env = os.environ.copy()
         compose_env.update(spec.env)
 
@@ -1541,7 +1544,7 @@ class DockerProvider(SandboxProvider):
             if up_proc.returncode != 0:
                 err = up_proc.stderr.decode("utf-8", errors="replace").strip()
                 out = up_proc.stdout.decode("utf-8", errors="replace").strip()
-                self._teardown_compose(project, compose_files, temp_dir)
+                self._teardown_compose(project, compose_files, temp_dir, compose_env)
                 raise SandboxError(
                     f"docker compose up failed for project {project}: {err or out}",
                     code="docker_compose_failed",
@@ -1551,11 +1554,11 @@ class DockerProvider(SandboxProvider):
             for cf in compose_files:
                 ps_cmd.extend(["-f", cf])
             ps_cmd.extend(["ps", "-q", primary])
-            ps_proc = subprocess.run(ps_cmd, capture_output=True, check=False)
+            ps_proc = subprocess.run(ps_cmd, capture_output=True, env=compose_env, check=False)
             container_ids = [line.strip() for line in ps_proc.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
             if ps_proc.returncode != 0 or not container_ids:
                 err = ps_proc.stderr.decode("utf-8", errors="replace").strip()
-                self._teardown_compose(project, compose_files, temp_dir)
+                self._teardown_compose(project, compose_files, temp_dir, compose_env)
                 raise SandboxError(
                     f"Could not find running container for Compose primary_service {primary!r}: {err}",
                     code="docker_compose_failed",
@@ -1568,21 +1571,24 @@ class DockerProvider(SandboxProvider):
                 docker_bin=self.docker_bin,
                 compose_project=project,
                 compose_files=compose_files,
+                compose_env=compose_env,
                 temp_dir=temp_dir,
             )
         except SandboxError:
             raise
         except OSError as exc:
-            self._teardown_compose(project, compose_files, temp_dir)
+            self._teardown_compose(project, compose_files, temp_dir, compose_env)
             raise SandboxError(f"Failed to invoke docker compose: {exc}", code="docker_unavailable") from exc
 
-    def _teardown_compose(self, project: str, compose_files: Sequence[str], temp_dir: Path | None) -> None:
+    def _teardown_compose(
+        self, project: str, compose_files: Sequence[str], temp_dir: Path | None, compose_env: Mapping[str, str]
+    ) -> None:
         cmd = [self.docker_bin, "compose", "-p", project]
         for cf in compose_files:
             cmd.extend(["-f", cf])
         cmd.extend(["down", "-v", "--remove-orphans", "--rmi", "local"])
         try:
-            subprocess.run(cmd, capture_output=True, check=False, timeout=60.0)
+            subprocess.run(cmd, capture_output=True, env=compose_env, check=False, timeout=60.0)
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
