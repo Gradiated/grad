@@ -2,7 +2,7 @@ use std::process::Stdio;
 
 use tokio::io::AsyncWriteExt;
 
-use super::{CliError, CliResult, Ctx};
+use super::{CliError, CliResult, Ctx, PAPER_DRIVER};
 
 pub(crate) enum Driver<'a> {
     Paper { torch: bool },
@@ -87,12 +87,11 @@ pub(crate) async fn run_python(
             "benchmark.py"
         }
         Driver::Paper { .. } => {
-            let script = "train.py";
             if let Some(profile) = &ctx.global.profile {
                 cmd.env("GRADIATED_PROFILE", profile);
             }
-            cmd.args(["-c", include_str!("supervise.py"), script]);
-            script
+            cmd.args(["-c", include_str!("supervise.py"), PAPER_DRIVER]);
+            PAPER_DRIVER
         }
     };
     #[cfg(unix)]

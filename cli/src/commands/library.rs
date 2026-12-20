@@ -9,6 +9,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+const PAPER_DRIVER: &str = "train.py";
+
 mod checkout;
 mod driver;
 mod inputs;
@@ -304,7 +306,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     }
     for name in [
         "paper.toml",
-        "train.py",
+        PAPER_DRIVER,
         "paper_runtime.py",
         "requirements.txt",
     ] {
@@ -342,7 +344,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     };
     let plan = json!({
         "paper": p, "experiment":experiment,"target": target, "protocols": protocols,
-        "driver": "train.py", "environment_runtime": runtime, "estimated_cost_usd": null, "local_teacher": local_teacher,
+        "driver": PAPER_DRIVER, "environment_runtime": runtime, "estimated_cost_usd": null, "local_teacher": local_teacher,
         "revision":revision, "input_sha256":inputs.hashes, "changed_files":changed,
         "input_execute_bits":inputs.execute_bits, "input_links":inputs.links,
         "compose_path_variables": inputs.compose_variables,
@@ -430,12 +432,12 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             "Total trainer budget: ${:.2} (cap, not an estimate)",
             p.max_cost_usd
         ));
-        ctx.out.line("This plan reads files only. Python validates variant names and arguments before opening a trainer.");
+        ctx.out.line("This plan reads files only. It does not run Python or validate variant names against your code.");
         if unsupported_target {
             ctx.out.warn(target_help);
         } else {
             ctx.out.line(format!(
-                "Review train.py before running: grad{profile} train{target_flag}{experiment_flag}{flags}"
+                "Review {PAPER_DRIVER} before running: grad{profile} train{target_flag}{experiment_flag}{flags}"
             ));
         }
         if let Some(path) = local_teacher {

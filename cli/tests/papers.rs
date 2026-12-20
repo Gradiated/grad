@@ -412,7 +412,10 @@ fn cloud_plan_keeps_the_endpoint_in_suggested_commands() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("This plan reads files only"), "{text}");
+    assert!(
+        text.contains("does not run Python or validate variant names"),
+        "{text}"
+    );
     assert!(
         text.contains("grad train --cloud --experiment ablation"),
         "{text}"
@@ -576,12 +579,8 @@ finally:
 "#,
     )
     .unwrap();
-    let mut cli = Command::new(assert_cmd::cargo::cargo_bin!("grad"))
-        .current_dir(&root)
-        .env("XDG_CONFIG_HOME", dir.path())
-        .env("GRAD_TELEMETRY_DISABLED", "1")
+    let mut cli = grad(&root)
         .env("GRAD_PYTHON", "python3")
-        .env_remove("GRADIATED_API_KEY")
         .stderr(std::process::Stdio::null())
         .arg("train")
         .spawn()
