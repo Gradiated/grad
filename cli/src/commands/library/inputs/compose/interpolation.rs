@@ -1,6 +1,54 @@
 //! Compose substitutions in local paths. Never evaluate shell commands.
 use super::{BTreeSet, CliError, CliResult, Project};
 
+#[derive(Clone)]
+pub(super) struct DefaultValue {
+    value: String,
+    dependencies: BTreeSet<String>,
+}
+
+// Defer interpolation to the project's lookup. dotenvy strips one backslash
+// outside single quotes, while expand_at treats $$ as a literal dollar.
+fn defer_dollars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote = None;
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '#') if out.is_empty() || out.ends_with(char::is_whitespace) => {
+                out.push(c);
+                for ch in chars.by_ref() {
+                    out.push(ch);
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                out.push(c);
+            }
+            (Some(q), _) if c == q => {
+                quote = None;
+                out.push(c);
+            }
+            (Some('\''), '$') => out.push_str("$$"),
+            (Some('\''), _) => out.push(c),
+            (Some('"'), '\\') if chars.next_if_eq(&'$').is_some() => out.push_str(r"\$\$"),
+            (None, '\\') if chars.peek() == Some(&'$') => out.push_str(r"\\"),
+            (_, '\\') => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            (_, '$') => out.push_str(r"\$"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 impl Project<'_> {
     pub(super) fn expand(&self, value: &str) -> CliResult<String> {
         let mut names = BTreeSet::new();
@@ -26,23 +74,27 @@ impl Project<'_> {
         text: &str,
         inherited: &BTreeSet<String>,
     ) -> CliResult<()> {
-        // Let dotenvy handle quoting, comments and multiline records, but defer
-        // substitutions to our project-scoped lookup. A backslash before $
-        // survives only inside single quotes, where Compose treats $ literally.
-        let escaped = text
-            .trim_start_matches('\u{feff}')
-            .replace("\\$", "$$")
-            .replace('$', "\\$");
+        let escaped = defer_dollars(text);
         for pair in dotenvy::from_read_iter(escaped.as_bytes()) {
             let (name, value) =
                 pair.map_err(|_| CliError::usage("Invalid Compose environment file"))?;
             if !inherited.contains(&name) {
-                let expanded = self
-                    .expand_at(&value.replace("\\$", "$$"), 0, &mut BTreeSet::new())
-                    .map_err(|_| {
-                        CliError::usage("Invalid variable expression in Compose environment file")
+                let mut dependencies = BTreeSet::new();
+                let value = self
+                    .expand_at(&value, 0, &mut dependencies)
+                    .map_err(|error| {
+                        CliError::usage(format!(
+                            "Compose environment variable {name}: {}",
+                            error.message
+                        ))
                     })?;
-                self.defaults.insert(name, expanded);
+                self.defaults.insert(
+                    name,
+                    DefaultValue {
+                        value,
+                        dependencies,
+                    },
+                );
             }
         }
         Ok(())
@@ -88,7 +140,11 @@ impl Project<'_> {
                 .get(name)
                 .cloned()
                 .or_else(|| std::env::var(name).ok())
-                .or_else(|| self.defaults.get(name).cloned());
+                .or_else(|| {
+                    let default = self.defaults.get(name)?;
+                    names.extend(default.dependencies.iter().cloned());
+                    Some(default.value.clone())
+                });
             if braced {
                 let (op, tail) = split_expression(rest)?;
                 rest = tail;
@@ -133,4 +189,46 @@ fn split_expression(value: &str) -> CliResult<(&str, &str)> {
         }
     }
     Err(CliError::usage("Unclosed Compose path variable"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, collections::BTreeMap, path::Path};
+
+    #[test]
+    fn env_file_dollars_follow_compose_quoting() {
+        let vars = BTreeMap::from([("BASE".to_owned(), "selected".to_owned())]);
+        let mut project = Project {
+            dir: ".".into(),
+            root: Path::new("."),
+            suite: Path::new("."),
+            boundary: ".".into(),
+            task_env: &vars,
+            defaults: BTreeMap::new(),
+            variables: &RefCell::default(),
+        };
+        project
+            .read_defaults(
+                r#"
+# A comment with an apostrophe shouldn't change quoting
+ONE='a\$BASE'
+TWO="a\$BASE"
+THREE=a\$BASE
+FOUR='a$BASE'
+FIVE=a$BASE
+SIX="a$BASE"
+SEVEN='a\\$BASE'
+EIGHT="a\\$BASE"
+"#,
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            project
+                .expand("$ONE $TWO $THREE $FOUR $FIVE $SIX $SEVEN $EIGHT")
+                .unwrap(),
+            r"a\$BASE a$BASE a\selected a$BASE aselected aselected a\\$BASE a\selected"
+        );
+    }
 }

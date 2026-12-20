@@ -3,9 +3,11 @@
 
 use grad_sdk::Environment;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use toml::Value as TomlVal;
 
 use crate::commands::Ctx;
 use crate::output::{CliError, CliResult, EXIT_ERROR};
@@ -20,6 +22,7 @@ const COMPOSE_FILENAMES: [&str; 4] = [
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ParsedTask {
+    pub manifest_sha256: Option<String>,
     pub name: String,
     pub path: PathBuf,
     pub mode: String, // "dockerfile" | "compose" | "image" | "sandbox"
@@ -53,198 +56,71 @@ pub struct StructuralTaskSummary {
     pub has_solution: bool,
 }
 
-/// Minimal, zero-dependency TOML subset parser covering Harbor `task.toml`.
-#[derive(Debug, Default)]
-struct SimpleToml {
-    sections: BTreeMap<String, BTreeMap<String, TomlVal>>,
-}
+struct TaskConfig(toml::Table);
 
-#[derive(Debug, Clone)]
-enum TomlVal {
-    Str(String),
-    Float(f64),
-    Bool(bool),
-    Array(Vec<String>),
-}
-
-impl SimpleToml {
-    fn parse(text: &str) -> std::result::Result<Self, String> {
-        let mut doc = Self::default();
-        let mut section = String::new();
-        for (idx, raw_line) in text.lines().enumerate() {
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') {
-                if !line.ends_with(']') || line.starts_with("[[") {
-                    return Err(format!(
-                        "line {}: unsupported TOML header '{}'",
-                        idx + 1,
-                        line
-                    ));
-                }
-                section = line[1..line.len() - 1].trim().to_string();
-                doc.sections.entry(section.clone()).or_default();
-                continue;
-            }
-            let Some((raw_key, raw_val)) = line.split_once('=') else {
-                return Err(format!(
-                    "line {}: expected key = value, got '{}'",
-                    idx + 1,
-                    line
-                ));
-            };
-            let key = raw_key
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .to_string();
-            if key.is_empty() {
-                return Err(format!("line {}: empty key", idx + 1));
-            }
-            let val = parse_toml_value(raw_val.trim(), idx + 1)?;
-            doc.sections
-                .entry(section.clone())
-                .or_default()
-                .insert(key, val);
-        }
-        Ok(doc)
+impl TaskConfig {
+    fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        text.parse().map(Self)
     }
 
     fn get(&self, section: &str, key: &str) -> Option<&TomlVal> {
-        self.sections.get(section)?.get(key)
+        self.0.get(section)?.get(key)
     }
 
     fn get_str(&self, section: &str, key: &str) -> Option<String> {
-        match self.get(section, key)? {
-            TomlVal::Str(s) => Some(s.clone()),
-            _ => None,
-        }
+        self.get(section, key)?.as_str().map(str::to_owned)
     }
 
     fn get_f64(&self, section: &str, key: &str) -> Option<f64> {
-        match self.get(section, key)? {
-            TomlVal::Float(v) => Some(*v),
-            _ => None,
-        }
+        let v = self.get(section, key)?;
+        v.as_float().or_else(|| v.as_integer().map(|n| n as f64))
     }
 
     fn get_bool(&self, section: &str, key: &str) -> Option<bool> {
-        match self.get(section, key)? {
-            TomlVal::Bool(b) => Some(*b),
-            _ => None,
-        }
+        self.get(section, key)?.as_bool()
     }
 
     fn get_str_array(&self, section: &str, key: &str) -> Vec<String> {
-        match self.get(section, key) {
-            Some(TomlVal::Array(arr)) => arr.clone(),
-            _ => Vec::new(),
+        self.get(section, key)
+            .and_then(TomlVal::as_array)
+            .into_iter()
+            .flatten()
+            .map(config_string)
+            .collect()
+    }
+
+    // The CLI owns the ID for both selection and execution. Keep ordinary
+    // names verbatim and use a stable TOML spelling for structured names.
+    fn task_name(&self) -> Option<String> {
+        match self.get("metadata", "name")? {
+            TomlVal::String(s) => (!s.is_empty()).then(|| s.clone()),
+            TomlVal::Integer(0) | TomlVal::Boolean(false) => None,
+            TomlVal::Float(f) if *f == 0.0 => None,
+            TomlVal::Boolean(true) => Some("True".into()),
+            TomlVal::Array(a) if a.is_empty() => None,
+            TomlVal::Table(t) if t.is_empty() => None,
+            v => Some(v.to_string()),
         }
     }
 }
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '#' && !in_single && !in_double {
-            return &line[..i];
-        }
+fn config_string(value: &TomlVal) -> String {
+    match value {
+        TomlVal::String(s) => s.clone(),
+        TomlVal::Array(items) => items
+            .iter()
+            .map(config_string)
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => value.to_string(),
     }
-    line
-}
-
-fn parse_toml_value(raw: &str, line_no: usize) -> std::result::Result<TomlVal, String> {
-    if raw == "true" {
-        return Ok(TomlVal::Bool(true));
-    }
-    if raw == "false" {
-        return Ok(TomlVal::Bool(false));
-    }
-    if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
-        || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
-    {
-        if raw.starts_with('"') {
-            if let Ok(s) = serde_json::from_str::<String>(raw) {
-                return Ok(TomlVal::Str(s));
-            }
-        }
-        return Ok(TomlVal::Str(raw[1..raw.len() - 1].to_string()));
-    }
-    if raw.starts_with('[') && raw.ends_with(']') {
-        let inner = raw[1..raw.len() - 1].trim();
-        let mut items = Vec::new();
-        if !inner.is_empty() {
-            for part in split_top_level_commas(inner) {
-                let p = part.trim();
-                if p.is_empty() {
-                    continue;
-                }
-                match parse_toml_value(p, line_no)? {
-                    TomlVal::Str(s) => items.push(s),
-                    TomlVal::Float(v) => items.push(v.to_string()),
-                    TomlVal::Bool(b) => items.push(b.to_string()),
-                    TomlVal::Array(_) => {}
-                }
-            }
-        }
-        return Ok(TomlVal::Array(items));
-    }
-    if let Ok(v) = raw.replace('_', "").parse::<f64>() {
-        if v.is_finite() {
-            return Ok(TomlVal::Float(v));
-        }
-    }
-    Err(format!("line {}: invalid TOML value '{}'", line_no, raw))
-}
-
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == ',' && !in_single && !in_double {
-            out.push(&s[start..i]);
-            start = i + 1;
-        }
-    }
-    out.push(&s[start..]);
-    out
 }
 
 fn parse_memory_mb(val: Option<&TomlVal>, default: u64) -> u64 {
     match val {
-        Some(TomlVal::Float(v)) if *v > 0.0 => (*v).round() as u64,
-        Some(TomlVal::Str(s)) => {
+        Some(TomlVal::Integer(v)) if *v > 0 => *v as u64,
+        Some(TomlVal::Float(v)) if v.is_finite() && *v > 0.0 => (*v).round() as u64,
+        Some(TomlVal::String(s)) => {
             let clean = s.trim().to_ascii_lowercase();
             let digits: String = clean
                 .chars()
@@ -362,19 +238,26 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         )));
     }
 
-    let parsed = SimpleToml::parse(&toml_text)
-        .map_err(|e| CliError::usage(format!("invalid TOML in {}: {}", toml_path.display(), e)))?;
-
-    // Harbor takes the resolved directory name for absent or falsey names.
-    // Read the original TOML type so integer IDs don't round through f64.
-    let config: toml::Value = toml::from_str(&toml_text)
-        .map_err(|_| CliError::usage(format!("Invalid TOML in {}", toml_path.display())))?;
-    let name = match config.get("metadata").and_then(|v| v.get("name")) {
-        Some(toml::Value::String(name)) if !name.is_empty() => name.clone(),
-        Some(toml::Value::Integer(value)) if *value != 0 => value.to_string(),
-        Some(toml::Value::Float(value)) if *value != 0.0 => format!("{value:?}"),
-        Some(toml::Value::Boolean(true)) => "True".into(),
-        _ => dir
+    let parsed = TaskConfig::parse(&toml_text).map_err(|e| {
+        // Report the location without printing a line containing task secrets.
+        let line = e.span().map(|span| {
+            toml_text
+                .bytes()
+                .take(span.start)
+                .filter(|b| *b == b'\n')
+                .count()
+                + 1
+        });
+        let location = line.map(|n| format!(" at line {n}")).unwrap_or_default();
+        CliError::usage(format!(
+            "Invalid TOML in {}{location}: {}",
+            toml_path.display(),
+            e.message()
+        ))
+    })?;
+    let name = match parsed.task_name() {
+        Some(name) => name,
+        None => dir
             .canonicalize()?
             .file_name()
             .and_then(|s| s.to_str())
@@ -390,7 +273,11 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         .get_f64("verifier", "timeout_sec")
         .or_else(|| parsed.get_f64("verifier", "timeout_s"))
         .unwrap_or(300.0);
-    if agent_timeout_s <= 0.0 || verifier_timeout_s <= 0.0 {
+    if !agent_timeout_s.is_finite()
+        || !verifier_timeout_s.is_finite()
+        || agent_timeout_s <= 0.0
+        || verifier_timeout_s <= 0.0
+    {
         return Err(CliError::usage(format!(
             "{}: timeouts must be positive numbers",
             toml_path.display()
@@ -401,7 +288,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         .get_f64("environment", "cpus")
         .or_else(|| parsed.get_f64("environment", "cpu"))
         .unwrap_or(2.0);
-    if cpus <= 0.0 {
+    if !cpus.is_finite() || cpus <= 0.0 {
         return Err(CliError::usage(format!(
             "{}: environment.cpus must be positive",
             toml_path.display()
@@ -501,18 +388,13 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         .or_else(|| dockerfile.as_deref().and_then(detect_dockerfile_workdir))
         .unwrap_or_else(|| "/workspace".into());
 
-    let mut env = BTreeMap::new();
-    if let Some(env_tbl) = parsed.sections.get("environment.env") {
-        for (k, v) in env_tbl {
-            let s = match v {
-                TomlVal::Str(x) => x.clone(),
-                TomlVal::Float(x) => x.to_string(),
-                TomlVal::Bool(x) => x.to_string(),
-                TomlVal::Array(x) => x.join(","),
-            };
-            env.insert(k.clone(), s);
-        }
-    }
+    let env = parsed
+        .get("environment", "env")
+        .and_then(TomlVal::as_table)
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), config_string(v)))
+        .collect();
 
     let mode = if compose_file.is_some() {
         "compose"
@@ -530,6 +412,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
 
     let has_image = image.is_some();
     Ok(ParsedTask {
+        manifest_sha256: Some(hex::encode(Sha256::digest(toml_text.as_bytes()))),
         name,
         path: dir.to_path_buf(),
         mode,
@@ -626,6 +509,7 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
         let tests_dir = root.join("tests");
         let solution_dir = root.join("solution");
         tasks.push(ParsedTask {
+            manifest_sha256: None,
             name,
             path: root.to_path_buf(),
             mode: if compose_file.is_some() {
@@ -809,7 +693,7 @@ mod tests {
 
     #[test]
     fn toml_parser_memory_compose_workdir_and_native_validation_branches() {
-        let doc = SimpleToml::parse(
+        let doc = TaskConfig::parse(
             r#"
             # top comment
             version = "1.0"
@@ -838,26 +722,26 @@ mod tests {
             vec!["a.com", "b,c.com", "42", "true"]
         );
 
-        assert!(SimpleToml::parse("[[array_table]]\n").is_err());
-        assert!(SimpleToml::parse("not_a_kv\n").is_err());
-        assert!(SimpleToml::parse(" = 1\n").is_err());
-        assert!(SimpleToml::parse("x = invalid_bareword\n").is_err());
+        assert!(TaskConfig::parse("[[array_table]]\n").is_ok());
+        assert!(TaskConfig::parse("not_a_kv\n").is_err());
+        assert!(TaskConfig::parse(" = 1\n").is_err());
+        assert!(TaskConfig::parse("x = invalid_bareword\n").is_err());
 
         assert_eq!(parse_memory_mb(Some(&TomlVal::Float(512.0)), 1024), 512);
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("2g".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("2g".into())), 1024),
             2048
         );
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("2048k".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("2048k".into())), 1024),
             2
         );
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("512m".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("512m".into())), 1024),
             512
         );
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("bogus".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("bogus".into())), 1024),
             1024
         );
         assert_eq!(parse_memory_mb(None, 1024), 1024);

@@ -19,7 +19,7 @@ struct Project<'a> {
     suite: &'a Path,
     boundary: PathBuf,
     task_env: &'a BTreeMap<String, String>,
-    defaults: BTreeMap<String, String>,
+    defaults: BTreeMap<String, interpolation::DefaultValue>,
     variables: &'a RefCell<BTreeSet<String>>,
 }
 

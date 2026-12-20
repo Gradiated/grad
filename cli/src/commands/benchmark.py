@@ -6,6 +6,7 @@ import re
 import sys
 import uuid
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 import grad
@@ -83,9 +84,12 @@ def harbor_environment(client, spec, request, stack):
     for selected in spec["selection"]:
         path = Path(selected["path"])
         loaded = grad.load_harbor(path)
-        if len(loaded) != 1 or loaded[0].path != path or loaded[0].name != selected["name"]:
+        manifest_hash = hashlib.sha256((path / "task.toml").read_bytes()).hexdigest()
+        if len(loaded) != 1 or loaded[0].path != path or manifest_hash != selected["manifest_sha256"]:
             raise ValueError(f"Harbor task {path} differs from the plan. Run grad eval --plan again.")
-        tasks.append(loaded[0])
+        # A non-string metadata.name has different reprs in Python and TOML.
+        # Keep the CLI's ID for the environment and uploaded records alike.
+        tasks.append(replace(loaded[0], name=selected["name"]))
     # The installed SDK may predate the CLI's glob parser. Fail before
     # opening a paid session if it cannot pack a verifier or build context.
     from grad.sandboxes.base import DockerIgnore

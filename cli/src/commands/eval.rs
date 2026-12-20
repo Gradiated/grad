@@ -703,7 +703,7 @@ async fn harbor_eval(
     }
     let mut selection = Vec::with_capacity(count);
     for task in &tasks {
-        selection.push(json!({"name": task.name, "path": task.path.canonicalize()?}));
+        selection.push(json!({"name": task.name, "path": task.path.canonicalize()?, "manifest_sha256": task.manifest_sha256}));
     }
     let digest = super::library::task_digest(root, &tasks)?;
     let harbor = json!({

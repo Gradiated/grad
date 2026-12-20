@@ -645,26 +645,42 @@ import re
 grad = sys.modules["grad"]
 matcher = Mock()
 sys.modules["grad.sandboxes.base"] = SimpleNamespace(DockerIgnore=matcher)
-selection = [{"path": "a", "name": "a"}]
+from dataclasses import dataclass
+import hashlib, tempfile
+
+@dataclass(frozen=True)
+class HarborTask:
+    name: str
+    path: Path
+    instruction: str
+    tests_dir: Path
+    spec: object
+
+tmp = tempfile.TemporaryDirectory()
+root = Path(tmp.name).resolve()
+manifest = root / "task.toml"
+manifest.write_text("[metadata]\nname=['x']")
+selection = [{"path": str(root), "name": '["x"]', "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()}]
 spec = {"selection":selection, "max_turns":3, "tools":"bash", "tasks_sha256":"abc"}
-task = SimpleNamespace(name="a", path=Path("a"), instruction="Fix it", metadata={"answer":"private"},
-                       tests_dir=Path("a/tests"), spec=SimpleNamespace(compose_file=Path("a/environment/compose.yaml"),dockerfile=None))
+task = HarborTask("['x']", root, "Fix it", root / "tests",
+                  SimpleNamespace(compose_file=root / "environment/compose.yaml",dockerfile=None))
 grad.load_harbor = Mock(return_value=[task])
 provider = Mock()
-grad.HarborEnvironment = lambda tasks, **kwargs: SimpleNamespace(provider=provider)
+grad.HarborEnvironment = Mock(return_value=SimpleNamespace(provider=provider))
 client.datasets = Mock()
 client.datasets.push.return_value = SimpleNamespace(name="uploaded", version=5)
 req = {"dataset": "repair", "limit": 1, "idempotency_key": "retry"}
 with ExitStack() as stack:
     benchmark["harbor_environment"](client, spec, req, stack)
 assert client.datasets.push.call_args.args[1] == [
-    {"id": "a", "messages": [{"role": "user", "content": "Fix it"}]}
+    {"id": '["x"]', "messages": [{"role": "user", "content": "Fix it"}]}
 ]
 assert (req["name"], req["dataset"], req["dataset_version"]) == ("repair", "uploaded", 5)
 provider.close.assert_called_once_with()
-grad.load_harbor.assert_called_once_with(Path("a"))
-assert matcher.from_file.call_args_list[0].args[0] == Path("a/tests/.dockerignore")
-assert matcher.from_file.call_args_list[1].args[0] == Path("a/environment/.dockerignore").resolve()
+grad.load_harbor.assert_called_once_with(root)
+assert grad.HarborEnvironment.call_args.args[0][0].name == '["x"]'
+assert matcher.from_file.call_args_list[0].args[0] == root / "tests/.dockerignore"
+assert matcher.from_file.call_args_list[1].args[0] == root / "environment/.dockerignore"
 client.datasets.push.reset_mock()
 matcher.from_file.side_effect = [None, re.error("invalid character class")]
 with ExitStack() as stack:
@@ -674,7 +690,7 @@ with ExitStack() as stack:
         assert "environment" in str(exc) and "SDK compatibility" in str(exc)
     else:
         raise AssertionError("invalid verifier rules passed preflight")
-task.name = "renamed"
+manifest.write_text("[metadata]\nname='renamed'")
 with ExitStack() as stack:
     try:
         benchmark["harbor_environment"](client, spec, req, stack)
@@ -2224,10 +2240,34 @@ fn harbor_selection_pins_ids_and_resolved_directories() {
     let select = || run(root, &args)["harbor"]["selection"][0].take();
     let two = root.join("tasks/two");
     fs::write(two.join("task.toml"), "[metadata]\nname=1").unwrap();
+    let selected = select();
+    assert_eq!(selected["name"], "1");
     assert_eq!(
-        select(),
-        serde_json::json!({"name":"1","path":two.canonicalize().unwrap()})
+        selected["path"],
+        serde_json::json!(two.canonicalize().unwrap())
     );
+    assert_eq!(selected["manifest_sha256"].as_str().unwrap().len(), 64);
+    for value in [
+        "2024-01-01",
+        "[\n'x',\n]",
+        "{ x = 1 }",
+        "1e16",
+        "1e-5",
+        "nan",
+    ] {
+        fs::write(two.join("task.toml"), format!("[metadata]\nname={value}")).unwrap();
+        let suite = run(root, &args[..6]);
+        let task = suite["harbor"]["selection"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["path"] == serde_json::json!(two.canonicalize().unwrap()))
+            .unwrap();
+        assert_ne!(task["name"], "two", "{value}");
+        assert_ne!(task["manifest_sha256"], selected["manifest_sha256"]);
+    }
+    fs::write(two.join("task.toml"), "[metadata]\nname=1\nname=2").unwrap();
+    assert_error(root, &args, "line 3: duplicate key");
     fs::write(two.join("task.toml"), "[metadata]\nname='   '").unwrap();
     assert_eq!(select()["name"], "   ");
     fs::write(two.join("task.toml"), "[metadata]\nname='one'").unwrap();
@@ -2276,6 +2316,10 @@ fn compose_environment_files_use_task_and_parent_overrides_and_exact_hints() {
     fs::write(env.join(".env"), "GRAD_BASE_DIR=parent").unwrap();
     let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
     let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    assert_eq!(
+        run(root, &args)["harbor"]["compose_path_variables"],
+        serde_json::json!(["GRAD_BASE_DIR", "GRAD_LITERAL", "GRAD_WORKER_CTX"])
+    );
     let initial = digest();
     fs::write(worker.join("parent/item"), "edited").unwrap();
     assert_ne!(initial, digest());
@@ -2290,6 +2334,28 @@ fn compose_environment_files_use_task_and_parent_overrides_and_exact_hints() {
     let literal = digest();
     fs::write(worker.join("$GRAD_BASE_DIR/item"), "edited").unwrap();
     assert_ne!(literal, digest());
+    fs::write(
+        env.join("last.env"),
+        "GRAD_WORKER_CTX=${GRAD_BASE_DIR}/missing",
+    )
+    .unwrap();
+    assert_error(
+        root,
+        &args,
+        "Check Compose path variables: GRAD_BASE_DIR, GRAD_WORKER_CTX",
+    );
+    fs::write(
+        env.join("last.env"),
+        "GRAD_WORKER_CTX=${GRAD_MISSING:?sensitive}",
+    )
+    .unwrap();
+    assert_error(root, &args, "GRAD_WORKER_CTX: Set GRAD_MISSING");
+    fs::write(env.join("last.env"), "GRAD_WORKER_CTX=${GRAD_MISSING").unwrap();
+    assert_error(
+        root,
+        &args,
+        "GRAD_WORKER_CTX: Unclosed Compose path variable",
+    );
     fs::write(env.join("compose.yaml"), "services:\n  main:\n    image: alpine\n    volumes: ['./src:${DIR:-/dir}']\n  worker:\n    build: ${GRAD_BASE_DIR}/missing").unwrap();
     let output = invoke(root, &args);
     let error = String::from_utf8_lossy(&output.stderr);
