@@ -7,6 +7,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+## [0.8.0] - 2026-12-20
+
+- Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).
+
+- Load JSONL tasks with `grad.load_tasks` or run native Harbor tasks. Each rollout gets its own state. The Python SDK supports editable benchmark graders and pinned evaluation datasets ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- The Cloud API can read an allowlisted live view of a workspace run or interactive trainer over the private listener with the `runs:share` scope ([#274](https://github.com/Gradiated/grad/pull/274)).
+
 - Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
