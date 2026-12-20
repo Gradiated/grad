@@ -1,5 +1,6 @@
 """Access to a CLI-owned login. The CLI alone rotates refresh tokens."""
 
+from concurrent.futures import Future
 import json
 import os
 import subprocess
@@ -34,6 +35,7 @@ class CliLogin:
         self._session = session
         self._lock = threading.Lock()
         self._token = ""
+        self._pending: Future[str] | None = None
         self._renew_at = 0.0
 
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
@@ -47,37 +49,60 @@ class CliLogin:
                 raise TimeoutError("timed out")
             if now < self._renew_at and self._token != rejected:
                 return self._token
-            self._renew_at = 0.0
-            try:
-                result = subprocess.run(
-                    [_windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad", *self._args],
-                    env={**os.environ, "GRAD_SDK_SESSION": self._session},
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=65,
-                    check=True,
-                )
-                grant = json.loads(result.stdout)
-                token, ttl = grant["access_token"], grant["expires_in"]
-                if (
-                    not isinstance(token, str)
-                    or not token.startswith("grada_")
-                    or any(c.isspace() for c in token)
-                    or type(ttl) is not int
-                    or not 0 < ttl <= 300
-                ):
-                    raise ValueError
-            except (
-                OSError,
-                subprocess.SubprocessError,
-                KeyError,
-                TypeError,
-                ValueError,
-            ):
-                raise GradConfigError(ERROR) from None
-            self._token = token
-            self._renew_at = now + max(0, ttl - 30)
-            return token
+            pending = self._pending
+            if pending is None:
+                pending = Future()
+                # One exchange outlives individual HTTP deadlines. Never kill a
+                # CLI halfway through persisting a rotated refresh token.
+                worker = threading.Thread(target=self._refresh, args=(pending, now), daemon=True)
+                worker.start()
+                self._pending = pending
+                self._renew_at = 0.0
         finally:
             self._lock.release()
+        return pending.result(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+
+    def _refresh(self, pending: Future[str], started: float) -> None:
+        try:
+            token, ttl = self._exchange()
+        except BaseException as exc:
+            with self._lock:
+                self._pending = None
+                pending.set_exception(exc)
+            return
+        with self._lock:
+            self._token = token
+            self._renew_at = started + max(0, ttl - 30)
+            self._pending = None
+            pending.set_result(token)
+
+    def _exchange(self) -> tuple[str, int]:
+        try:
+            result = subprocess.run(
+                [_windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad", *self._args],
+                env={**os.environ, "GRAD_SDK_SESSION": self._session},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=65,
+                check=True,
+            )
+            grant = json.loads(result.stdout)
+            token, ttl = grant["access_token"], grant["expires_in"]
+            if (
+                not isinstance(token, str)
+                or not token.startswith("grada_")
+                or any(c.isspace() for c in token)
+                or type(ttl) is not int
+                or not 0 < ttl <= 300
+            ):
+                raise ValueError
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            raise GradConfigError(ERROR) from None
+        return token, ttl

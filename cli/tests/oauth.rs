@@ -1946,3 +1946,27 @@ fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 3);
 }
+
+#[test]
+fn unrelated_unauthorized_does_not_rotate_login() {
+    let srv = MockServer::start(move |_: &Recorded| Reply::json(401, json!({})));
+    let sb = Sandbox::new("sdk-rejected");
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let out = sb
+        .grad()
+        .env("GRAD_SDK_SESSION", "session-a")
+        .args([
+            "__sdk-credential",
+            "--profile=work",
+            &format!("--base-url={}", srv.url),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+}

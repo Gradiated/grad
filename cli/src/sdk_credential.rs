@@ -67,7 +67,11 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
             .await
             .map_err(|_| ())?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && !force {
-            continue;
+            let reason = response.json::<serde_json::Value>().await.map_err(|_| ())?;
+            if reason["error"] == "invalid_token" {
+                continue;
+            }
+            return Err(());
         }
         if response.status() != reqwest::StatusCode::OK {
             return Err(());

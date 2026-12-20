@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -44,6 +45,23 @@ class HelperTests(unittest.TestCase):
             self.assertIsNone(resolve_config(base_url="http://localhost:8000").api_key)
             os.environ["GRADIATED_API_KEY"] = "grad_env"
             self.assertEqual(resolve_config().api_key, "grad_env")
+
+    def test_slow_rotation_outlives_request_deadline_and_is_reused(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        finish = threading.Event()
+
+        def renew():
+            finish.wait(3)
+            return "grada_fixture", 60
+
+        with patch.object(login, "_exchange", side_effect=renew) as exchange:
+            try:
+                with self.assertRaises(TimeoutError):
+                    login.token(deadline=time.monotonic() + 0.05)
+            finally:
+                finish.set()
+            self.assertEqual(login.token(), "grada_fixture")
+            exchange.assert_called_once()
 
     def test_expired_waiter_never_starts_an_exchange(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
