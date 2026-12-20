@@ -148,8 +148,10 @@ def evaluate(config):
     refs = request.pop("models")
     with ExitStack() as stack:
         client = stack.enter_context(
-            grad.Grad(base_url=config["base_url"], api_key=config["api_key"])
+            grad.Grad(base_url=config["base_url"], api_key=config.get("api_key"))
         )
+        if config.get("sdk_session") and client.config.login_session != config["sdk_session"]:
+            sys.exit("Grad login changed. Retry the evaluation.")
         models = [resolve_model(client, ref) for ref in refs]
         if config.get("harbor"):
             env = harbor_environment(client, config["harbor"], request, stack)

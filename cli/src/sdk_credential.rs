@@ -1,0 +1,70 @@
+// The SDK sends profile coordinates, never a bearer. Only return the downscoped
+// result through the pipe, outside telemetry, JSON envelopes and error output.
+use crate::{commands::Ctx, oauth};
+use serde::Deserialize;
+use std::{io::IsTerminal, sync::Arc, time::Duration};
+
+#[derive(Deserialize, serde::Serialize)]
+struct Credential {
+    access_token: String,
+    expires_in: u64,
+}
+
+pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
+    if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
+        return Err(());
+    }
+    let id = std::env::var("GRAD_SDK_SESSION").map_err(|_| ())?;
+    let (mut token, binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
+    if id.is_empty()
+        || binding.session_id.as_deref() != Some(&id)
+        || ctx.global.profile.is_none()
+        || ctx.global.base_url.as_deref() != Some(&binding.base_url)
+    {
+        return Err(());
+    }
+    let url = grad_sdk::config::validate_base_url(&binding.base_url).map_err(|_| ())?;
+    if url.scheme() != "https" && !grad_sdk::config::is_loopback(&binding.base_url) {
+        return Err(());
+    }
+    let endpoint = format!("{}/api/auth/grad/sdk-token", binding.base_url);
+    let binding = Arc::new(binding);
+    let http = oauth::build_http(Duration::from_secs(15));
+    for force in [false, true] {
+        match oauth::refresh_login_token(
+            ctx.global.clone(),
+            binding.clone(),
+            force,
+            Some(token.clone()),
+        )
+        .await
+        .map_err(|_| ())?
+        {
+            Some(fresh) => token = fresh,
+            None if force => return Err(()),
+            None => (),
+        }
+        let response = http
+            .post(&endpoint)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|_| ())?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && !force {
+            continue;
+        }
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(());
+        }
+        let grant = response.json::<Credential>().await.map_err(|_| ())?;
+        if !(1..=300).contains(&grant.expires_in)
+            || !grant.access_token.starts_with("grada_")
+            || grant.access_token == token
+            || grant.access_token.chars().any(char::is_whitespace)
+        {
+            return Err(());
+        }
+        return serde_json::to_writer(std::io::stdout().lock(), &grant).map_err(|_| ());
+    }
+    Err(())
+}

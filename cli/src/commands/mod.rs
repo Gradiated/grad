@@ -85,7 +85,7 @@ impl Ctx {
         if let Some(p) = &self.global.profile {
             b = b.profile(p);
         }
-        // The SDK sends API keys only; a `grad login` session is the CLI's to send.
+        // The CLI can use the full login directly. Other SDK clients receive a training grant.
         if self.global.api_key.is_none() {
             if let Some((token, binding)) = self.login_session()? {
                 let global = self.global.clone();
@@ -132,7 +132,9 @@ impl Ctx {
     }
 
     /// The `(access_token, binding)` of the selected profile's `grad login` session.
-    fn login_session(&self) -> CliResult<Option<(String, crate::oauth::LoginSessionBinding)>> {
+    pub(crate) fn login_session(
+        &self,
+    ) -> CliResult<Option<(String, crate::oauth::LoginSessionBinding)>> {
         let resolved = grad_sdk::config::resolve(&grad_sdk::config::ConfigInputs {
             base_url: self.global.base_url.clone(),
             profile: self.global.profile.clone(),

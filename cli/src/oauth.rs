@@ -142,7 +142,7 @@ struct DeviceAuthorizationResponse {
     interval: Option<u64>,
 }
 
-fn build_http(timeout: Duration) -> reqwest::Client {
+pub(crate) fn build_http(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
@@ -1311,7 +1311,7 @@ pub struct LoginSessionBinding {
     pub base_url: String,
     pub session_id: Option<String>,
     pub request_inference: bool,
-    profile_name: String,
+    pub(crate) profile_name: String,
     pub identity: Option<TokenIdentity>,
     /// Fallback positive binding for legacy opaque-token profiles that have neither
     /// `oauth_session_id` nor JWT identity claims.

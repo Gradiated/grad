@@ -1841,3 +1841,67 @@ fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() 
         "must never send workspace B's bearer token during workspace A's deploy: {seen:?}"
     );
 }
+
+#[test]
+fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
+    let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
+        ("POST", "/oauth/token") => {
+            assert_eq!(form_map(r)["refresh_token"], "rt_initial");
+            Reply::json(
+                200,
+                json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
+            )
+        }
+        ("POST", "/api/auth/grad/sdk-token") => match r.header("authorization") {
+            Some("Bearer grada_old") => Reply::json(401, json!({"error":"invalid_token"})),
+            Some("Bearer grada_rotated") => Reply::json(
+                200,
+                json!({"access_token":"grada_training","expires_in":290,"extra":"private"}),
+            ),
+            _ => Reply::json(403, json!({})),
+        },
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk");
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let issue = |session: &str, url: &str| {
+        sb.grad()
+            .env("GRAD_SDK_SESSION", session)
+            .args([
+                "__sdk-credential",
+                "--profile=work",
+                &format!("--base-url={url}"),
+            ])
+            .output()
+            .unwrap()
+    };
+    for out in [
+        issue("session-b", &srv.url),
+        issue("session-a", "https://other.invalid"),
+    ] {
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 0);
+    let out = issue("session-a", &srv.url);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"access_token":"grada_training","expires_in":290})
+    );
+    let saved = sb.read_config();
+    assert_eq!(saved["profiles"]["work"]["refresh_token"], "rt_next");
+    assert_eq!(saved["profiles"]["work"]["access_token"], "grada_rotated");
+    assert!(issue("session-a", &srv.url).status.success());
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 3);
+}

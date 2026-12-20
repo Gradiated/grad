@@ -32,6 +32,7 @@ from typing import IO, Any
 
 import httpx
 
+from ._login import CliLogin
 from ._config import ResolvedConfig, is_loopback
 from ._errors import (
     APIConnectionError,
@@ -158,6 +159,7 @@ class Transport:
         default_headers: Mapping[str, str] | None = None,
     ) -> None:
         self.config = config
+        self._login = CliLogin(config.base_url, config.profile, config.login_session) if config.login_session else None
         self.base_url = config.base_url
         self.timeout = timeout
         self.retry = retry or RetryPolicy()
@@ -253,7 +255,7 @@ class Transport:
             )
             body = json.dumps({"code": "unexpected_redirect", "title": "Unexpected redirect", "detail": detail}).encode()
         hint = None
-        if resp.status_code == 401 and not self.config.api_key:
+        if resp.status_code == 401 and not self.config.api_key and not self._login:
             hint = "No API key was sent: set GRADIATED_API_KEY or pass Grad(api_key=...)."
         return error_from_response(status=resp.status_code, headers=resp.headers, body=body, method=method, url=url, hint=hint)
 
@@ -266,12 +268,20 @@ class Transport:
         timeout: float,
         body: bytes | None = None,
         fileobj: IO[bytes] | None = None,
+        auth: bool = True,
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
+        has_auth = any(name.lower() == "authorization" for name in headers)
+        login = self._login if auth and not has_auth and url.startswith(self.base_url + "/") else None
+        rejected: str | None = None
+        token = ""
         attempt = 0
         while True:
+            if login:
+                token = login.token(rejected)
+                headers["Authorization"] = f"Bearer {token}"
             content: bytes | Iterator[bytes] | None = body
             if fileobj is not None:
                 if start is not None:
@@ -289,6 +299,10 @@ class Transport:
                 raise self.connection_error(method, url, exc) from exc
             if resp.is_success:
                 return resp
+            if resp.status_code == 401 and login and replayable and rejected is None:
+                resp.close()
+                rejected = token
+                continue
             try:
                 data = resp.read()
             except httpx.TransportError:
@@ -339,7 +353,7 @@ class Transport:
             extra=headers,
             auth=auth,
         )
-        resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, body=body)
+        resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, body=body, auth=auth)
         data = self._read(method, url, resp)
         if not data.strip() or resp.status_code in (204, 205):
             return None
@@ -389,7 +403,7 @@ class Transport:
         target = self.url(url)
         hdrs = self._headers(accept="*/*", content_type="application/octet-stream", extra=headers, auth=False)
         hdrs["Content-Length"] = str(length)
-        self._read(method, target, self._execute(method, target, headers=hdrs, timeout=timeout or self.timeout, fileobj=fileobj))
+        self._read(method, target, self._execute(method, target, headers=hdrs, timeout=timeout or self.timeout, fileobj=fileobj, auth=False))
 
 
 # --------------------------------------------------------------------------------------

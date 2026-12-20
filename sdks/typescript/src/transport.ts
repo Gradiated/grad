@@ -465,6 +465,7 @@ export type Sleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 export interface TransportOptions {
   baseURL: string;
   /** A key, or a resolver (called once per request) for lazily loaded credentials. */
+  login?: import("./login.js").CliLogin | undefined;
   apiKey?: string | (() => Promise<string | undefined>) | undefined;
   timeoutMs?: number | undefined;
   maxRetries?: number | undefined;
@@ -565,6 +566,7 @@ const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 export class Transport implements TransportLike {
   readonly baseURL: string;
   private readonly origin: string;
+  readonly #login: TransportOptions["login"];
   readonly #apiKey: TransportOptions["apiKey"];
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
@@ -591,6 +593,7 @@ export class Transport implements TransportLike {
     this.baseURL = options.baseURL.replace(/\/+$/, "");
     this.origin = parsed.origin;
     this.#apiKey = options.apiKey;
+    this.#login = options.login;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
     const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -677,6 +680,8 @@ export class Transport implements TransportLike {
     const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
     const userSignal = options?.signal;
     const { headers, authed } = await this.headersFor(spec, options);
+    const login = headers.has("Authorization") ? undefined : this.#login;
+    let rejected: string | undefined;
     const keyed = headers.has("Idempotency-Key");
     const idempotent = IDEMPOTENT.has(method) || keyed;
     const body: BodyInit | undefined = spec.json === undefined ? (spec.body as BodyInit | undefined) : JSON.stringify(spec.json);
@@ -685,6 +690,11 @@ export class Transport implements TransportLike {
 
     for (let attempt = 0; ; attempt += 1) {
       if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
+      if (login) {
+        if (new URL(url).origin !== this.origin) throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
+        headers.set("Authorization", "Bearer " + await login.token(rejected));
+        if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
+      }
       const controller = new AbortController();
       const onUserAbort = () => controller.abort(userSignal?.reason);
       userSignal?.addEventListener("abort", onUserAbort, { once: true });
@@ -742,6 +752,14 @@ export class Transport implements TransportLike {
         );
       }
 
+      if (response.status === 401 && login && !rejected && !(body instanceof ReadableStream)) {
+        done();
+        await response.body?.cancel().catch(() => undefined);
+        rejected = headers.get("Authorization")!.slice(7);
+        attempt -= 1;
+        continue;
+      }
+
       if (!response.ok) {
         let text = "";
         try {
@@ -750,7 +768,7 @@ export class Transport implements TransportLike {
           // Body unreadable; the status alone still classifies the error.
         }
         done();
-        const error = makeAPIError(response.status, response.headers, text, { method, url: redactURL(url), apiKeyConfigured: authed });
+        const error = makeAPIError(response.status, response.headers, text, { method, url: redactURL(url), apiKeyConfigured: authed || !!login });
         // 409 + Retry-After on a keyed request: the first attempt is still running server-side.
         const inProgress = response.status === 409 && keyed && error.retryAfterMs !== undefined;
         // 429 queue_limit is the workspace's queued-jobs cap, not rate limiting: never retried.

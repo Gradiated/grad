@@ -46,7 +46,9 @@ fn benchmark_api_key(config: &grad_sdk::ResolvedConfig) -> CliResult<&str> {
         && config.api_key_source != grad_sdk::ConfigSource::Argument
         && !grad_sdk::config::is_loopback(&config.base_url)
     {
-        return Err(CliError::usage("Sampler evaluations need a Grad API key. Set GRADIATED_API_KEY or use a saved API-key profile before --wait."));
+        return Err(CliError::usage(
+            "Run `grad login` or set GRADIATED_API_KEY before --wait.",
+        ));
     }
     Ok(key.unwrap_or_default())
 }
@@ -69,13 +71,48 @@ pub(crate) async fn run_python(
         }
         cmd
     };
+    // Bind the driver to the same login, even if the default profile changes
+    // while uv installs packages. Never forward the CLI's own bearer.
+    let mut use_login = false;
+    if plan["target"] != "local" && ctx.global.api_key.is_none() {
+        if let Some((token, binding)) = ctx.login_session()? {
+            if let Driver::Benchmark(client) = &driver {
+                if client.base_url() != binding.base_url
+                    || client.current_token().as_ref() != Some(&token)
+                {
+                    return Err(CliError::usage("The login changed. Retry the evaluation."));
+                }
+            }
+            let session = binding.session_id.ok_or_else(|| {
+                CliError::usage("Run `grad login` again to use this profile with the SDK.")
+            })?;
+            plan["sdk_session"] = session.into();
+            cmd.env("GRADIATED_PROFILE", binding.profile_name);
+            let exe = std::env::current_exe()?;
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let paths = exe
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .into_iter()
+                .chain(std::env::split_paths(&path));
+            cmd.env(
+                "PATH",
+                std::env::join_paths(paths)
+                    .map_err(|_| CliError::usage("Cannot add Grad to PATH."))?,
+            );
+            use_login = true;
+        }
+    }
     let script = match driver {
         Driver::Benchmark(client) => {
             // Use the exact client selection that planned the eval. Pass it only
             // over stdin to the isolated, bundled evaluator, never to paper code.
             plan["base_url"] = client.base_url().into();
-            plan["api_key"] = benchmark_api_key(client.resolved_config())?.into();
-            cmd.env_remove("GRADIATED_PROFILE").args([
+            if !use_login {
+                plan["api_key"] = benchmark_api_key(client.resolved_config())?.into();
+                cmd.env_remove("GRADIATED_PROFILE");
+            }
+            cmd.args([
                 "-I",
                 "-c",
                 concat!(

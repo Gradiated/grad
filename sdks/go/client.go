@@ -169,13 +169,15 @@ type configFile struct {
 // configProfile is the part of a config profile the SDK reads: an API key and its server.
 // OAuth tokens that `grad login` saves are for the CLI only; the SDK ignores them.
 type configProfile struct {
+	Name    string `json:"-"`
+	Session string `json:"oauth_session_id"`
 	BaseURL string `json:"base_url"`
 	APIKey  string `json:"api_key"`
 }
 
 // MissingKeyMessage is the error the SDK gives when no API key is configured for a remote server.
 func MissingKeyMessage(baseURL string) string {
-	return "No API key for " + baseURL + ": use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+	return "No API key for " + baseURL + ": run grad login, use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
 }
 
 func normalizeBaseURL(raw string) string {
@@ -254,14 +256,15 @@ func readProfile(path, profile string, explicitFile, explicitProfile bool) (conf
 		}
 		return configProfile{}, nil
 	}
+	p.Name = target
 	return p, nil
 }
 
 // NewClient builds a client. Every SDK and the CLI share one precedence for each setting:
 // the option, then the selected profile (WithProfile or GRADIATED_PROFILE), then
 // GRADIATED_API_KEY / GRADIATED_BASE_URL, then the default profile of the config file, then
-// https://api.gradiated.com. The credential is always an API key: a profile's api_key counts,
-// and OAuth tokens saved by `grad login` do not. A key saved in a profile is only sent to that
+// https://api.gradiated.com. When no key applies, a saved login can supply
+// a short-lived training grant through the CLI. A key saved in a profile is only sent to that
 // profile's base URL, and a trailing /v1 on the base URL is dropped. Configuration errors (bad
 // URL, unreadable config file, no API key for a remote server) are returned by the first call
 // rather than here, before anything is sent; WithAPIKey("") talks to a server without auth.
@@ -360,7 +363,11 @@ func NewClient(opts ...Option) *Client {
 		missingKey = &GradError{Code: "login_token_not_api_key", Message: "The API key is a `grad login` token (" + apiKey[:6] + "…), not an API key: create a key (`grad keys create`, or in the console) and pass it with grad.WithAPIKey or GRADIATED_API_KEY."}
 		apiKey = ""
 	}
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
+	var login func(context.Context, string) (string, error)
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && fileProf.Session != "" && path == DefaultConfigPath(os.Getenv) {
+		login = cliLogin(baseURL, fileProf.Name, fileProf.Session)
+	}
+	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
 		msg := MissingKeyMessage(baseURL)
 		if fileKey != "" && !sameOwner {
 			msg += fmt.Sprintf(" (the key saved in profile '%s' belongs to %s, so it was not sent)", profile, owner)
@@ -378,6 +385,7 @@ func NewClient(opts ...Option) *Client {
 		tcfg := generated.Config{
 			BaseURL:    baseURL,
 			APIKey:     apiKey,
+			Login:      login,
 			HTTPClient: c.httpClient,
 			Timeout:    s.timeout,
 			MaxRetries: s.maxRetries,

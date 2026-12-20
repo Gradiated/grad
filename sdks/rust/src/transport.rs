@@ -332,6 +332,7 @@ impl Transport {
         if req.auth
             && !req.absolute
             && self.current_token().is_none()
+            && self.token_refresher.is_none()
             && !self.no_auth
             && !crate::config::is_loopback(&self.base_url)
         {
@@ -608,8 +609,10 @@ impl Transport {
                     skip_proactive_refresh = false;
                 } else if let Some(refresher) = &self.token_refresher {
                     let current = self.current_token();
-                    if let Ok(Some(fresh)) = (refresher.0)(false, current).await {
-                        self.set_live_token(fresh);
+                    match (refresher.0)(false, current).await {
+                        Ok(Some(fresh)) => self.set_live_token(fresh),
+                        Err(msg) if self.api_key.is_none() => return Err(Error::Config(msg)),
+                        _ => (),
                     }
                 }
             }

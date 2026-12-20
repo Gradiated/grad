@@ -7,9 +7,7 @@
   it is used for whatever the arguments and the environment leave unset.
 * The default base URL is Gradiated Cloud, ``https://api.gradiated.com``.
 
-The only credential the SDK sends is an API key. A profile's OAuth session (the ``grad``
-CLI's ``access_token`` / ``refresh_token``) is never read: such a profile counts as having
-no key.
+With no key, use the matching CLI session through the Grad credential helper.
 """
 
 from __future__ import annotations
@@ -83,6 +81,7 @@ class ResolvedConfig:
     api_key: str | None
     profile: str
     sources: dict[str, str] = field(default_factory=dict)
+    login_session: str | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         key = "None" if self.api_key is None else f"'{_mask(self.api_key)}'"
@@ -148,7 +147,7 @@ def _load_profile(path: Path, profile: str | None, *, required: bool) -> tuple[s
 def missing_key_message(base_url: str) -> str:
     """The error every SDK and the CLI give when no API key is configured for a remote server."""
     return (
-        f"No API key for {base_url}: pass api_key=, set {ENV_API_KEY}, "
+        f"No API key for {base_url}: run grad login, pass api_key=, set {ENV_API_KEY}, "
         f"or export {ENV_PROFILE}=local to use a `grad local up` stack."
     )
 
@@ -181,8 +180,7 @@ def resolve_config(
     4. the ``default`` profile of the grad config file;
     5. ``https://api.gradiated.com``.
 
-    The credential is an API key; a profile's OAuth tokens are ignored, so a profile that
-    holds only those has no key. A key saved in a profile is only sent to that profile's
+    API keys take precedence over a CLI login. A key saved in a profile is only sent to that profile's
     own base URL. A selected profile that does not exist is an error. ``api_key=""``
     explicitly disables authentication (for auth-less servers). When no key is found and
     the server is not on loopback, this raises :class:`GradConfigError` before any
@@ -235,8 +233,12 @@ def resolve_config(
         resolved_key = resolved_key.strip()
         if any(ch.isspace() for ch in resolved_key):
             raise GradConfigError("The API key contains whitespace; check GRADIATED_API_KEY.")
+    session = _opt_str(entry, "oauth_session_id") if same_owner and resolved_key is None and path == default_config_path(os.environ) else None
+    expected_session = env.get("GRAD_SDK_SESSION")
+    if expected_session and expected_session != session and require_key:
+        raise GradConfigError("Grad login changed. Retry the command.")
     if not resolved_key:
-        if require_key and resolved_key is None and not is_loopback(normalized):
+        if not session and require_key and resolved_key is None and not is_loopback(normalized):
             note = ""
             if file_key and not same_owner:
                 note = f" (the key saved in profile '{name}' belongs to {owner}, so it was not sent)"
@@ -248,4 +250,4 @@ def resolve_config(
             f"The API key is a `grad login` token ({resolved_key[:6]}…), not an API key: create a key "
             "(`grad keys create`, or in the console) and pass it as api_key= or GRADIATED_API_KEY."
         )
-    return ResolvedConfig(base_url=normalized, api_key=resolved_key, profile=name, sources=sources)
+    return ResolvedConfig(base_url=normalized, api_key=resolved_key, profile=name, sources=sources, login_session=session)

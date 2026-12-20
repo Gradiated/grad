@@ -1,0 +1,36 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { expect, it, vi } from "vitest";
+import { Grad } from "../src/client.js";
+
+it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once on 401", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-login-"));
+  const url = "https://training.example";
+  const seen: (string | null)[] = [];
+  try {
+    for (const name of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) {
+      vi.stubEnv(name, undefined);
+    }
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", url);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    mkdirSync(join(home, "gradiated"));
+    writeFileSync(join(home, "gradiated/config.json"), JSON.stringify({
+      default_profile: "work", profiles: { work: { base_url: url, oauth_session_id: "fixture-session" } },
+    }));
+    const fetch = (async (_url, init) => {
+      const auth = new Headers(init?.headers).get("authorization");
+      seen.push(auth);
+      return Response.json({ data: [] }, { status: auth === "Bearer grada_rejected" ? 401 : 200 });
+    }) as typeof globalThis.fetch;
+    const client = new Grad({ fetch, maxRetries: 0 });
+    expect((await client.config()).apiKeySource).toBe("login");
+    for (let i = 0; i < 3; i++) await client.models.list();
+    await new Grad({ fetch, apiKey: "grad_key" }).models.list();
+    expect(seen).toEqual(["Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key"]);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

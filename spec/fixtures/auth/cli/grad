@@ -1,0 +1,17 @@
+#!/bin/sh
+# Fake CLI for the four SDKs. First grant is near expiry, second is rejected.
+set -eu
+test "$#" = 3
+test "$1" = __sdk-credential
+test "$2" = --profile=work
+test "$3" = "--base-url=$TEST_GRAD_URL"
+test "$GRAD_SDK_SESSION" = fixture-session
+state="$XDG_CONFIG_HOME/exchange"
+case "$(cat "$state" 2>/dev/null || true)" in
+  "") token=short; ttl=10 ;;
+  short) token=rejected; ttl=300 ;;
+  rejected) token=current; ttl=300 ;;
+  *) exit 1 ;;
+esac
+echo "$token" > "$state"
+printf '{"access_token":"grada_%s","expires_in":%s}\n' "$token" "$ttl"

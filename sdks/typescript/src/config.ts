@@ -6,6 +6,7 @@ export const DEFAULT_BASE_URL = "https://api.gradiated.com";
 export interface ProfileConfig {
   baseURL?: string | undefined;
   apiKey?: string | undefined;
+  login?: { profile: string; session: string };
 }
 
 const isNode = (): boolean =>
@@ -28,7 +29,7 @@ export const defaultConfigPath = (): string | undefined => {
 /**
  * Reads one profile from the CLI config file. Missing file -> undefined; a
  * malformed file is an error (so a typo never silently drops credentials).
- * Only `base_url` and `api_key` are read: OAuth tokens saved by `grad login`
+ * Read the server, API key and login identifier. OAuth tokens saved by `grad login`
  * belong to the CLI and are ignored. Node only: in a browser there is no config file.
  */
 export const loadProfile = async (
@@ -62,8 +63,10 @@ export const loadProfile = async (
   const record = entry as Record<string, unknown>;
   const baseURL = optStr(record.base_url);
   const apiKey = optStr(record.api_key);
+  const session = optStr(record.oauth_session_id);
   return {
     ...(baseURL !== undefined ? { baseURL } : {}),
+    ...(session ? { login: { profile: resolvedProfile, session } } : {}),
     ...(apiKey !== undefined ? { apiKey } : {}),
   };
 };
@@ -85,7 +88,7 @@ export const validateBaseURL = (baseURL: string): void => {
 
 /** The error every SDK and the CLI give when no API key is configured for a remote server. */
 export const missingKeyMessage = (baseURL: string): string =>
-  `No API key for ${baseURL}: pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
+  `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
 
 /** True when the URL points at this machine (local stacks often run without auth). */
 export const isLoopback = (baseURL: string): boolean => {

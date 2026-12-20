@@ -12,6 +12,7 @@ pub mod download;
 pub mod error;
 pub mod events;
 mod format;
+mod login;
 #[rustfmt::skip]
 pub mod generated;
 pub mod models;
@@ -214,7 +215,10 @@ impl ClientBuilder {
 
     /// Resolve configuration and build the client.
     pub fn build(self) -> Result<Client> {
-        let resolved = config::resolve(&self.inputs)?;
+        let (resolved, session) = config::resolve_with_login(&self.inputs)?;
+        let token_refresher = self
+            .token_refresher
+            .or_else(|| session.map(|id| login::refresher(&resolved, id)));
         if !self.login_token {
             config::refuse_login_tokens(resolved.api_key.as_deref())?;
         }
@@ -224,11 +228,9 @@ impl ClientBuilder {
             self.read_timeout.unwrap_or(Duration::from_secs(120)),
             transport::pool_idle_timeout(&resolved.base_url),
         );
-        let live_token = self
-            .token_refresher
+        let live_token = token_refresher
             .as_ref()
-            .and_then(|_| resolved.api_key.clone())
-            .map(|t| Arc::new(RwLock::new(t)));
+            .map(|_| Arc::new(RwLock::new(resolved.api_key.clone().unwrap_or_default())));
         Ok(Client {
             transport: transport::Transport {
                 http,
@@ -237,7 +239,7 @@ impl ClientBuilder {
                 api_key: resolved.api_key.clone(),
                 live_token,
                 is_login_token: self.login_token,
-                token_refresher: self.token_refresher,
+                token_refresher,
                 timeout: self.timeout.unwrap_or(DEFAULT_TIMEOUT),
                 max_retries: self.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
                 retry_base: self.retry_base.unwrap_or(Duration::from_millis(500)),

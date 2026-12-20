@@ -104,7 +104,7 @@ fn oauth_profile_for(cfg: &config::ResolvedConfig) -> Option<Profile> {
             .and_then(|f| f.profiles.get(pname).cloned())
             .filter(|p| p.api_key.is_none() && p.has_oauth()),
         // Unset: no token yet (it will refresh); Argument: the login's token,
-        // which the CLI passes itself (the SDK sends API keys only).
+        // which the CLI passes directly.
         Source::Unset | Source::Argument => cfg
             .config_path
             .as_deref()

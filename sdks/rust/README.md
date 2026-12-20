@@ -8,6 +8,8 @@ Rust SDK for `grad`: push datasets, preview and launch fine-tuning runs, stream 
 ```bash
 cargo add grad-sdk serde_json
 cargo add tokio --features macros,rt-multi-thread
+grad login                       # for Cloud
+# Or use a local server instead
 grad local up -d                  # local stack with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY
 ```
@@ -126,7 +128,9 @@ let pick = router.select(&messages, grad::SelectOptions::default()).await?;     
 
 ## Configuration, retries, and errors
 
-Configuration resolves in standard order: `Client::builder()` options → selected profile (`GRADIATED_PROFILE`) → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile → `https://api.gradiated.com`. The credential is an API key (`grad_…`): `.api_key(…)`, `GRADIATED_API_KEY`, or a profile's `api_key`. The SDK never uses a `grad login` session; that is the CLI's. A saved key is only sent to its profile's base URL.
+Run `grad login` once and keep `grad` on your PATH. `Client::new()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
+
+Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login.
 
 Requests default to a 60 s per-attempt timeout (downloads, uploads, and SSE streams use connect/idle timeouts) and retry twice with jittered backoff on `408`, `429`, and `5xx`, reusing one `Idempotency-Key` per `POST`. A `Retry-After` over 60 s or `429 queue_limit` returns immediately.
 

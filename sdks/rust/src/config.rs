@@ -11,7 +11,7 @@
 //!
 //! A key read from a profile is only ever sent to that profile's own base URL,
 //! so overriding the URL never leaks a saved key to another server. Every SDK
-//! and the CLI share this precedence. Without a key for a non-loopback server,
+//! and the CLI share this precedence. Without a key or matching CLI login for a non-loopback server,
 //! requests fail before anything is sent ([`missing_key_message`]); an
 //! explicitly empty key talks to a server without authentication.
 
@@ -37,8 +37,8 @@ pub const ENV_PROFILE: &str = "GRADIATED_PROFILE";
 /// Name of the profile used when none is selected.
 pub const DEFAULT_PROFILE: &str = "default";
 
-/// One saved profile. The SDK reads only `base_url` and `api_key`; the OAuth
-/// fields are the `grad` CLI's login, which only the CLI sends.
+/// One saved profile. The SDK can use a session identifier to request a training grant.
+/// Only the CLI sends the original OAuth tokens.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -518,7 +518,7 @@ pub fn refuse_login_tokens(api_key: Option<&str>) -> Result<()> {
 
 pub fn missing_key_message(base_url: &str) -> String {
     format!(
-        "No API key for {}: pass an API key, set {}, or export {}=local to use a `grad local up` stack.",
+        "No API key for {}: run grad login, pass an API key, set {}, or export {}=local to use a `grad local up` stack.",
         base_url, ENV_API_KEY, ENV_PROFILE
     )
 }
@@ -570,6 +570,12 @@ pub fn validate_base_url(url: &str) -> Result<reqwest::Url> {
 
 /// Resolve the configuration from arguments, environment and config file.
 pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
+    Ok(resolve_with_login(inputs)?.0)
+}
+
+pub(crate) fn resolve_with_login(
+    inputs: &ConfigInputs,
+) -> Result<(ResolvedConfig, Option<String>)> {
     let env = |name: &str| -> Option<String> {
         if inputs.ignore_env {
             None
@@ -664,15 +670,34 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
         (None, Source::Unset)
     };
 
-    Ok(ResolvedConfig {
-        base_url,
-        base_url_source,
-        api_key,
-        api_key_source,
-        profile: profile_name,
-        config_path,
-        note,
-    })
+    // Only the CLI's own config can designate a login. Never borrow a
+    // session across servers or override an explicitly anonymous client.
+    let login = if api_key_source == Source::Unset
+        && config_path == ConfigFile::default_path()
+        && normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL)) == base_url
+    {
+        profile.and_then(|p| {
+            p.extra
+                .get("oauth_session_id")?
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    Ok((
+        ResolvedConfig {
+            base_url,
+            base_url_source,
+            api_key,
+            api_key_source,
+            profile: profile_name,
+            config_path,
+            note,
+        },
+        login,
+    ))
 }
 
 #[cfg(test)]
@@ -717,7 +742,7 @@ mod tests {
         assert!(!is_loopback("https://api.gradiated.com"));
         assert_eq!(
             missing_key_message("https://x"),
-            "No API key for https://x: pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+            "No API key for https://x: run grad login, pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
         );
     }
 

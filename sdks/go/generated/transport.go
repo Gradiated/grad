@@ -337,6 +337,8 @@ type Config struct {
 	BaseURL string
 	// APIKey is sent as a bearer token when non-empty.
 	APIKey string
+	// Login returns a short-lived credential, replacing rejected grants on 401.
+	Login func(context.Context, string) (string, error)
 	// HTTPClient is cloned; its CheckRedirect is replaced so redirects are handled by the transport.
 	HTTPClient *http.Client
 	// Timeout bounds each attempt until the response headers (and, for JSON, the body). Default 60 s.
@@ -359,6 +361,7 @@ type Transport struct {
 	baseURL    string
 	origin     string
 	apiKey     string
+	login      func(context.Context, string) (string, error)
 	httpClient *http.Client
 	timeout    time.Duration
 	maxRetries int
@@ -385,6 +388,7 @@ func NewTransport(cfg Config) (*Transport, error) {
 		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
 		origin:     parsed.Scheme + "://" + parsed.Host,
 		apiKey:     cfg.APIKey,
+		login:      cfg.Login,
 		httpClient: &client,
 		timeout:    cfg.Timeout,
 		maxRetries: DefaultMaxRetries,
@@ -616,10 +620,22 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 	keyed := idemKey != "" || o.header.Get("Idempotency-Key") != ""
 	retrySafe := idempotent[method] || keyed
 	authed := spec.Upload == nil && !spec.Presigned
+	var rejected string
 
 	for try := 0; ; try++ {
 		if err := ctx.Err(); err != nil {
 			return nil, &GradError{Code: "aborted", Message: fmt.Sprintf("%s %s was cancelled: %v", method, shown, err), Cause: err}
+		}
+		key := t.apiKey
+		if authed && t.login != nil {
+			if originOf(target) != t.origin {
+				return nil, &GradError{Code: "login_origin", Message: "Grad login requires the configured origin."}
+			}
+			fresh, err := t.login(ctx, rejected)
+			if err != nil {
+				return nil, err
+			}
+			key = fresh
 		}
 		attemptCtx, cancel := context.WithCancelCause(ctx)
 		timer := time.AfterFunc(timeout, func() { cancel(errTimeout) })
@@ -657,8 +673,8 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			accept = "application/json"
 		}
 		req.Header.Set("Accept", accept)
-		if t.apiKey != "" && authed {
-			req.Header.Set("Authorization", "Bearer "+t.apiKey)
+		if key != "" && authed {
+			req.Header.Set("Authorization", "Bearer "+key)
 		}
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -722,7 +738,12 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			resp.Body.Close()
 			timer.Stop()
 			cancel(nil)
-			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, t.apiKey != "")
+			if resp.StatusCode == http.StatusUnauthorized && authed && t.login != nil && rejected == "" && req.Header.Get("Authorization") == "Bearer "+key {
+				rejected = key
+				try--
+				continue
+			}
+			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, key != "")
 			delay, hinted := ParseRetryAfter(resp.Header, time.Now())
 			// 409 + Retry-After on a keyed request: the first attempt is still running server-side.
 			inProgress := resp.StatusCode == http.StatusConflict && keyed && hinted

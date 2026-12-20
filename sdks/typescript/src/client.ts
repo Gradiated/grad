@@ -1,3 +1,4 @@
+import { CliLogin } from "./login.js";
 import { ApiClient } from "./generated/client.js";
 import type { WhoamiResponse } from "./generated/models.js";
 import {
@@ -67,7 +68,8 @@ export interface GradOptions {
 export interface ResolvedConfig {
   baseURL: string;
   apiKey: string | undefined;
-  apiKeySource: "option" | "env" | "config" | "none";
+  login: CliLogin | undefined;
+  apiKeySource: "login" | "option" | "env" | "config" | "none";
   /** Set when no key is configured for a non-loopback server: every request fails with it. */
   missingKey?: string | undefined;
 }
@@ -94,8 +96,7 @@ const checkOptions = (options: GradOptions): void => {
  * options, then the selected profile's `api_key` (`profile` or GRADIATED_PROFILE), then
  * GRADIATED_API_KEY / GRAD_API_KEY and GRADIATED_BASE_URL, then the profile's `api_key`,
  * then https://api.gradiated.com. A key saved in a profile is only sent to that profile's
- * own base URL. The only credential is an API key: OAuth tokens saved by `grad login`
- * are never read or sent.
+ * own base URL. In Node, a matching CLI login is the fallback when no key applies.
  */
 const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
   const explicit = options.profile ?? readEnv("GRADIATED_PROFILE");
@@ -134,14 +135,18 @@ const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
     );
   }
   let missingKey: string | undefined;
-  if (apiKey === undefined && !isLoopback(baseURL)) {
+  const login = apiKey === undefined && sameOwner && profile?.login && path === defaultConfigPath()
+    ? new CliLogin(baseURL, profile.login.profile, profile.login.session)
+    : undefined;
+  if (login) apiKeySource = "login";
+  if (!login && apiKey === undefined && !isLoopback(baseURL)) {
     const note =
       profile?.apiKey !== undefined && !sameOwner
         ? ` (the key saved in profile '${name}' belongs to ${owner}, so it was not sent)`
         : "";
     missingKey = missingKeyMessage(baseURL) + note;
   }
-  return { baseURL, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey };
+  return { baseURL, login, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey };
 };
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
@@ -161,6 +166,7 @@ class LazyTransport implements TransportLike {
       transport: new Transport({
         baseURL: config.baseURL,
         apiKey: config.apiKey,
+        login: config.login,
         timeoutMs: this.#options.timeoutMs,
         maxRetries: this.#options.maxRetries,
         fetch: this.#options.fetch,

@@ -32,9 +32,8 @@ class Grad:
     Configuration precedence (the same in every SDK and the CLI): explicit arguments >
     the selected profile (``profile=`` or ``GRADIATED_PROFILE``) > ``GRADIATED_API_KEY`` /
     ``GRADIATED_BASE_URL`` > the ``default`` profile of the grad config file >
-    ``https://api.gradiated.com``. The credential is an API key (a profile's ``api_key``;
-    OAuth tokens saved by ``grad login`` are not used). Without a key for a remote server
-    it raises :class:`GradConfigError` before sending anything.
+    ``https://api.gradiated.com``. API keys take precedence. Otherwise a matching
+    ``grad login`` profile supplies short-lived training credentials via the CLI.
 
     Args:
         api_key: API key (``""`` for servers without authentication).

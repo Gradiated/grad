@@ -352,6 +352,8 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 
 ## SDKs and CLI
 
+Run `grad login` once. The Python, Node.js, Go and Rust SDKs use your workspace for training and evaluation and ask the CLI to renew access automatically. For CI, set `GRADIATED_API_KEY` instead.
+
 | Client | Install | Docs |
 | --- | --- | --- |
 | Python | `pip install grad-sdk` ([PyPI](https://pypi.org/project/grad-sdk/)) | [`sdks/python/README.md`](sdks/python/README.md) |

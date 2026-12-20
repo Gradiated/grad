@@ -51,7 +51,14 @@ def check_compose_support(plan):
         )
 
 
-check_compose_support(json.loads(sys.stdin.getvalue()))
+plan = json.loads(sys.stdin.getvalue())
+if plan.get("sdk_session"):
+    from grad._config import ResolvedConfig
+
+    if not hasattr(ResolvedConfig, "login_session"):
+        sys.exit("This Grad SDK predates CLI login support. Set GRAD_PYTHON to a Python with the updated grad-sdk installed.")
+    os.environ["GRAD_SDK_SESSION"] = plan["sdk_session"]
+check_compose_support(plan)
 
 # Paper drivers are editable files. The isolated benchmark is appended inline.
 if len(sys.argv) > 1:

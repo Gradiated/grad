@@ -356,7 +356,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     let unsupported_target = ctx.global.base_url.is_some()
         || ctx.global.api_key.is_some()
         || (a.direct && ctx.global.profile.as_deref().is_some_and(|s| s != "local"));
-    let target_help = "Use a saved API-key profile or GRADIATED_API_KEY for papers. --local requires the local profile.";
+    let target_help = "Run `grad login`, use a saved API-key profile or set GRADIATED_API_KEY for papers. --local requires the local profile.";
     if a.plan {
         let profile = ctx
             .global

@@ -47,7 +47,7 @@ directory printed by the CLI. The resumed run writes to a new directory.
 
 ## Managed runs
 
-Use your Cloud credentials or start the local server for the managed API.
+Sign in once with `grad login` for Cloud. For a local server, run the following commands instead.
 
 ```bash
 grad local up -d
@@ -228,7 +228,9 @@ Configuration resolves in the same order across all SDKs and the CLI:
 4. `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json`
 5. `https://api.gradiated.com`
 
-The credential is an API key: `api_key=`, `GRADIATED_API_KEY`, or a profile's `api_key`. The SDK has no token logic: it never reads, refreshes or sends the OAuth session `grad login` saves for the CLI, so a profile that holds only that session counts as having no key. A key saved in a profile is only sent to that profile's own base URL. A missing key for a non-loopback server raises `GradConfigError` before sending any request (pass `api_key=""` for an unauthenticated dev server). Optional client settings: `timeout=` (default 60 s per attempt) and `max_retries=` (default 2).
+Run `grad login` once and keep `grad` on your PATH. `Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
+
+Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. Pass `api_key=""` for an unauthenticated server. Optional settings include `timeout=` (default 60 seconds per attempt) and `max_retries=` (default 2).
 
 ## Errors
 
@@ -265,4 +267,4 @@ For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. 
 
 `grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.
 
-For sampler evaluations on Grad Cloud, supply a workspace API key through the environment or an API-key profile. A browser login alone cannot authenticate the Python driver. The CLI uses uv by default. To use your own interpreter, point `GRAD_PYTHON` to a virtual environment’s Python executable with `grad-sdk` installed. Benchmark code runs in Python isolated mode, which excludes user site packages and `PYTHONPATH`.
+Sampler evaluations on Grad Cloud reuse your CLI login. The CLI uses uv by default. To use your own interpreter, point `GRAD_PYTHON` to a virtual environment’s Python executable with `grad-sdk` installed. Benchmark code runs in Python isolated mode, which excludes user site packages and `PYTHONPATH`.

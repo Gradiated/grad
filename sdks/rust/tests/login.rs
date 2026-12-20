@@ -1,0 +1,70 @@
+#![cfg(unix)]
+mod support;
+use grad::Client;
+use serde_json::json;
+use std::{
+    env, fs,
+    sync::{Arc, Mutex},
+};
+use support::mock::{MockServer, Reply};
+
+#[tokio::test]
+async fn renews_sdk_grant_before_expiry_and_once_on_401() {
+    // This test binary has one test because it owns the process environment.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let server = MockServer::start(move |r| {
+        let auth = r.header("authorization").unwrap_or_default();
+        record.lock().unwrap().push(auth.to_owned());
+        Reply::json(
+            if auth == "Bearer grada_rejected" {
+                401
+            } else {
+                200
+            },
+            json!({"data":[]}),
+        )
+    });
+    let home = env::temp_dir().join(format!("grad-login-{}", std::process::id()));
+    fs::create_dir_all(home.join("gradiated")).unwrap();
+    let config = json!({"default_profile":"work","profiles":{"work":{"base_url":server.url,"oauth_session_id":"fixture-session"}}});
+    fs::write(home.join("gradiated/config.json"), config.to_string()).unwrap();
+    for var in [
+        "GRADIATED_API_KEY",
+        "GRAD_API_KEY",
+        "GRADIATED_BASE_URL",
+        "GRADIATED_PROFILE",
+    ] {
+        env::remove_var(var);
+    }
+    env::set_var("XDG_CONFIG_HOME", &home);
+    env::set_var("TEST_GRAD_URL", &server.url);
+    env::set_var(
+        "PATH",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../spec/fixtures/auth/cli:/bin:/usr/bin"
+        ),
+    );
+    let client = Client::new();
+    for _ in 0..3 {
+        client.models().list().await.unwrap();
+    }
+    Client::new()
+        .with_api_key("grad_key")
+        .models()
+        .list()
+        .await
+        .unwrap();
+    fs::remove_dir_all(home).unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "Bearer grada_short",
+            "Bearer grada_rejected",
+            "Bearer grada_current",
+            "Bearer grada_current",
+            "Bearer grad_key"
+        ]
+    );
+}

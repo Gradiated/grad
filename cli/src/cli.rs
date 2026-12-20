@@ -64,6 +64,7 @@ const HIDDEN_ROOT_COMMANDS: &[&str] = &[
     "proxy",
     "tools",
     "__telemetry-send",
+    "__sdk-credential",
 ];
 
 pub const G_LOGO: [&str; 6] = [
@@ -702,6 +703,8 @@ GRAD_TELEMETRY_DISABLED=1).")]
     /// Internal detached worker that delivers one anonymous telemetry event
     #[command(name = "__telemetry-send", hide = true)]
     InternalTelemetrySend,
+    #[command(name = "__sdk-credential", hide = true)]
+    InternalSdkCredential,
 }
 
 #[derive(Subcommand, Debug)]

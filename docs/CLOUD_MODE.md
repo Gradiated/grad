@@ -62,7 +62,7 @@ Keep scoped issuance enabled on any product API rollback.
 Bearer tokens on `/v1` are resolved in order:
 
 1. **`gradr_` refresh tokens**: `401 invalid_token` before any lookup. Refresh tokens are only ever sent to the token endpoint.
-2. **`grada_` access tokens** for the training audience are verified locally against `GRAD_CLOUD_JWKS_URL`. For both direct and MCP-delegated user tokens, grad-server checks workspace membership and role through `public.grad_lookup_member_v1`. See the access token rules below.
+2. **`grada_` access tokens** for the training audience are verified locally against `GRAD_CLOUD_JWKS_URL`. For direct, SDK and MCP user tokens, grad-server checks workspace membership and role through `public.grad_lookup_member_v1`. See the access token rules below.
 3. **Bare JWTs** are no longer accepted as session credentials on `/v1`. The old `GRAD_CLOUD_LEGACY_USER_JWTS` setting has no effect. If a previous login returns `401`, run `grad login` again or refresh the console session. Internal service JWTs belong on the private listener only.
 4. **Worker credentials** (`static`, `kubernetes`, or `lease`).
 5. **`grad_` API keys** looked up by digest with `public.grad_lookup_key_v1`.
@@ -105,7 +105,8 @@ The product API issues them ([`docs/AUTH_TOKENS.md`](https://github.com/Gradiate
 - `grada_` + a JWT, sent via `Authorization: Bearer` (never cookies). The header has `alg` exactly `ES256`, `typ` exactly `at+jwt` and a `kid`; then `iss = GRAD_CLOUD_JWT_ISSUER`, `aud` exactly `GRAD_CLOUD_TRAINING_AUDIENCE` (one audience), `exp` within 60 s skew, `iat` at most 60 s ahead, and `exp - iat` at most 600 s.
 - Both direct and delegated user tokens require UUIDs for the user (`sub`), workspace (`ws`) and organization (`org`). Service subjects (`sub = service:<name>`) are rejected on the public API.
 - Direct tokens require a `client_id` allowed by `GRAD_CLOUD_USER_CLIENTS`, the `training` scope and no `act` claim.
-- The only accepted delegation has `client_id` and `act.sub` both set to `service:mcp` and exactly one token scope, `training:mcp`. Even for admins, this grants only `datasets:read`, `datasets:write`, `runs:read`, `runs:write` and `artifacts:read`. These permissions apply to every route that accepts them. For example, `runs:read` permits reading workspace usage and `runs:write` permits creating evals.
+- A direct CLI login can request a training grant at `POST /api/auth/grad/sdk-token`. The CLI uses the selected profile and its refresh lock. The SDK receives a bearer valid for at most five minutes with `client_id=grad-sdk`, no actor and exactly `training:sdk`. This grants dataset, run and artifact read/write access even when the member is an admin. It cannot authorize API key management or another exchange.
+- The only accepted delegation with an actor has `client_id` and `act.sub` both set to `service:mcp` and exactly one token scope, `training:mcp`. Even for admins, this grants only `datasets:read`, `datasets:write`, `runs:read`, `runs:write` and `artifacts:read`. These permissions apply to every route that accepts them. For example, `runs:read` permits reading workspace usage and `runs:write` permits creating evals.
 - The token carries no role. Each request reads the user's membership of `ws` through the product's membership function, cached at most 15 s per replica, so a removed member loses access, and a demoted admin loses admin rights, within 15 s. A lookup outage answers `503 auth_unavailable` (no stale membership is served).
 
 ```sql

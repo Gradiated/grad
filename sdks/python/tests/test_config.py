@@ -50,7 +50,7 @@ class ConfigTests(unittest.TestCase):
         text = str(ctx.exception)
         self.assertIn("GRADIATED_API_KEY", text)
         self.assertIn("api_key=", text)
-        self.assertNotIn("grad login", text)
+        self.assertIn("grad login", text)
         self.assertIn(DEFAULT_BASE_URL, text)
 
     def test_loopback_and_explicit_empty_key_need_no_key(self) -> None:
@@ -114,7 +114,7 @@ class ConfigTests(unittest.TestCase):
             resolve_config(env=self.env)
         self.assertEqual(
             str(ctx.exception),
-            "No API key for https://api.gradiated.com: pass api_key=, set GRADIATED_API_KEY, "
+            "No API key for https://api.gradiated.com: run grad login, pass api_key=, set GRADIATED_API_KEY, "
             "or export GRADIATED_PROFILE=local to use a `grad local up` stack.",
         )
 
