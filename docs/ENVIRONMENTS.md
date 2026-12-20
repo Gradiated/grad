@@ -395,15 +395,20 @@ workdir = "/workspace"
 ```
 
 Use integer MiB for resource limits. Docker requires at least 6 MiB of RAM.
-Harbor rounds quoted sizes such as "512k" to the nearest MiB and sets a floor
-of 1 MiB for disk and shared memory. Unrecognized strings such as "2 gigabytes"
+Harbor truncates numeric limits and rounds quoted sizes such as "512k" to the
+nearest MiB, with ties going to the even integer. Both forms have a 1 MiB
+minimum for disk and shared memory. Unrecognized strings such as "2 gigabytes"
 use the SDK defaults of 2048 MiB for RAM, 10240 MiB for disk and 64 MiB for
 shared memory. Omit the shared memory setting to leave it to Docker.
 
-Review Compose projects before running them locally. Harbor and `grad envs shell`
-pass `[environment.env]` to the host Compose process. Task values take precedence
-over your shell variables when Compose resolves paths and service settings.
-Quote values such as `RATE = "1e-05"` when the exact spelling matters.
+Review Compose projects before running them locally. Task variables take
+precedence over shell variables for project settings such as a build directory.
+The host keeps control of executable lookup, the dynamic loader and Docker
+configuration. Set container-specific values such as `PATH` directly in the
+service's `environment` block. For Compose interpolation use scalar values in
+`[environment.env]`. Quote lists and tables if you need their exact text.
+If a task defines host settings, Grad checks that the Python SDK can filter
+them before starting a run. Remove the settings or use an updated SDK.
 
 - **Context packing:** `grad envs push` and `DockerProvider` honor `.dockerignore` (root and `environment/.dockerignore`), strip `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, and secrets (`.env`, `*.pem`, `*.key`), preserve executable `+x` mode bits on all files, and cap compressed bundles at **64 MiB**.
 - **Non-root `USER` images:** `DockerProvider` creates target directories (`/solution`, `/tests`, `/logs/verifier`) as root with world-readable/writable permissions so non-root container users execute verifiers reliably.

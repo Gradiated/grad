@@ -30,14 +30,21 @@ threading.Thread(target=watch_cli, daemon=True).start()
 # Older SDKs only validate and limit services in the root Compose document.
 # Stop before a paper opens a trainer or an evaluation pushes its dataset.
 def check_compose_support(plan):
-    if (plan.get("harbor") or plan).get("requires_compose_imports"):
-        from grad import DockerProvider
+    task = plan.get("harbor") or plan
+    if not (task.get("requires_compose_imports") or task.get("requires_compose_env_filter")):
+        return
+    from grad import DockerProvider
 
-        if not getattr(DockerProvider, "supports_compose_imports", False):
-            sys.exit(
-                "Compose include and extends need a Grad SDK that validates imported services. "
-                "Set GRAD_PYTHON to a Python environment with the updated SDK or define all services in the root manifest."
-            )
+    if task.get("requires_compose_env_filter") and not getattr(DockerProvider, "filters_compose_env", False):
+        sys.exit(
+            "This task sets host Docker variables. Remove those settings from [environment.env] "
+            "or set GRAD_PYTHON to an SDK that filters Compose variables."
+        )
+    if task.get("requires_compose_imports") and not getattr(DockerProvider, "supports_compose_imports", False):
+        sys.exit(
+            "Compose include and extends need a Grad SDK that validates imported services. "
+            "Set GRAD_PYTHON to a Python environment with the updated SDK or define all services in the root manifest."
+        )
 
 
 check_compose_support(json.loads(sys.stdin.getvalue()))

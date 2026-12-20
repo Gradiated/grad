@@ -40,6 +40,7 @@ pub struct ParsedTask {
     pub agent_timeout_s: f64,
     pub verifier_timeout_s: f64,
     pub env: toml::Table,
+    pub filtered_compose_env: bool,
     pub has_tests: bool,
     pub has_solution: bool,
     pub tests_dir: PathBuf,
@@ -150,6 +151,41 @@ impl TaskConfig {
     }
 }
 
+// Compose runs on the host. A task may supply project variables, but only
+// the caller chooses the executable, loader, Docker daemon and client config.
+// Keep this in sync with _compose_task_variable in the Python Docker provider.
+fn compose_task_variable(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    !name.is_empty()
+        && !name.contains(['=', '\0'])
+        && !matches!(
+            name.as_str(),
+            "PATH"
+                | "PATHEXT"
+                | "HOME"
+                | "USERPROFILE"
+                | "SYSTEMROOT"
+                | "COMSPEC"
+                | "ENV"
+                | "BASH_ENV"
+                | "SHELL"
+                | "IFS"
+        )
+        && ![
+            "LD_",
+            "DYLD_",
+            "DOCKER_",
+            "COMPOSE_",
+            "BUILDKIT_",
+            "BUILDX_",
+            "XDG_",
+            "GIT_",
+            "SSH_",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 // These scalar types have an unambiguous Python str() spelling.
 pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
     match value {
@@ -158,6 +194,13 @@ pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
         // Python switches to scientific notation outside this range.
         TomlVal::Float(n) if *n == 0.0 || (1e-4..1e16).contains(&n.abs()) => {
             serde_json::Number::from_f64(*n).map(|value| value.to_string())
+        }
+        TomlVal::Float(n) if n.is_finite() => {
+            // Python always signs the exponent and pads it to at least two digits.
+            let scientific = format!("{n:e}");
+            let (mantissa, exponent) = scientific.split_once('e')?;
+            let exponent = exponent.parse::<i32>().ok()?;
+            Some(format!("{mantissa}e{exponent:+03}"))
         }
         TomlVal::Boolean(b) => Some(if *b { "True" } else { "False" }.into()),
         _ => None,
@@ -441,13 +484,15 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         .or_else(|| dockerfile.as_deref().and_then(detect_dockerfile_workdir))
         .unwrap_or_else(|| "/workspace".into());
 
-    let env = parsed
+    let mut env = parsed
         .get("environment", "env")
         .and_then(TomlVal::as_table)
         .cloned()
         .unwrap_or_default();
 
+    let original_env_len = env.len();
     let mode = if compose_file.is_some() {
+        env.retain(|name, _| compose_task_variable(name));
         "compose"
     } else if image.is_some() {
         "image"
@@ -485,6 +530,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         workdir,
         agent_timeout_s,
         verifier_timeout_s,
+        filtered_compose_env: env.len() != original_env_len,
         env,
         has_tests,
         has_solution,
@@ -583,6 +629,7 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
             agent_timeout_s: 600.0,
             verifier_timeout_s: 300.0,
             env: toml::Table::new(),
+            filtered_compose_env: false,
             has_tests: tests_dir.join("test.sh").is_file(),
             has_solution: solution_dir.join("solve.sh").is_file(),
             tests_dir,

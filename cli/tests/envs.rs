@@ -516,7 +516,16 @@ fn envs_shell_local_docker_and_compose() {
 
     std::fs::write(
         sb.path("comp-shell/task.toml"),
-        "[environment.env]\nGRAD_TEST_CTX = 'worker'\nRATE = 0.5\n",
+        r#"[environment.env]
+GRAD_TEST_CTX = 'worker'
+RATE = 0.5
+THRESHOLD = 1e-5
+UNUSED = [1, 2]
+OPTIONS = { enabled = true }
+PATH = '/container-only'
+DOCKER_CONTEXT = 'task'
+COMPOSE_PROJECT_NAME = 'task'
+"#,
     )
     .unwrap();
 
@@ -548,7 +557,7 @@ fn envs_shell_local_docker_and_compose() {
         &fake_docker,
         &format!(
             r#"#!/bin/sh
-echo "$@ $GRAD_TEST_CTX $RATE" >> "{}"
+echo "$@ $GRAD_TEST_CTX $RATE $THRESHOLD" >> "{}"
 case "$1" in
   build)
     [ "$FAKE_FAIL" = "build" ] && exit 1
@@ -567,6 +576,9 @@ case "$1" in
     exit 0
     ;;
   compose)
+    [ "$PATH" != "/container-only" ] || exit 2
+    [ "$DOCKER_CONTEXT" != "task" ] || exit 2
+    [ "$COMPOSE_PROJECT_NAME" != "task" ] || exit 2
     if echo "$@" | grep -q " up "; then
       [ "$FAKE_FAIL" = "compose_up" ] && exit 1
     fi
@@ -625,7 +637,15 @@ exit 0
     // Compose mode (`up -d --build`, `exec -T`, `down -v --remove-orphans --rmi local`).
     let (code, stdout, stderr) = run(
         sb.grad(None)
-            .env("GRAD_DOCKER", &fake_docker)
+            .env("GRAD_DOCKER", "fake-docker")
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(sb.path("bin"))
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            )
             .env("GRAD_TEST_CTX", "wrong"),
         &["envs", "shell", "./comp-shell", "--json"],
     );
@@ -638,7 +658,7 @@ exit 0
         .collect();
     assert_eq!(compose.len(), 3);
     for line in compose {
-        assert!(line.ends_with(" worker 0.5"), "{line}");
+        assert!(line.ends_with(" worker 0.5 1e-05"), "{line}");
     }
     assert!(log_text2.contains("down -v --remove-orphans --rmi local"));
 
@@ -683,7 +703,7 @@ exit 0
     assert_eq!(code, 0, "{stderr}");
     std::fs::write(
         multi.join("a/task.toml"),
-        "[environment]\nimage='alpine'\n[environment.env]\nVAR=1e-5",
+        "[environment]\nimage='alpine'\n[environment.env]\nVAR=[1, 2]",
     )
     .unwrap();
     let (code, _, stderr) = run(

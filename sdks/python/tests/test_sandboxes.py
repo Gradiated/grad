@@ -515,16 +515,20 @@ services:
         self.assertEqual(first.args[0], retry.args[0] + ["--no-env-resolution"])
 
     def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
+        protected = ("PATH", "Home", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "DOCKER_HOST", "DOCKER_CONFIG", "COMPOSE_FILE")
         spec = SandboxSpec(
             compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
-            env={"CONTEXT": "./task"},
+            env={"CONTEXT": "./task", **dict.fromkeys(protected, "task")},
         )
 
         def exercise(failure: str | None) -> None:
-            with mock.patch.dict(os.environ, {"CONTEXT": "./host", "RECIPE": "original"}):
+            host = {"CONTEXT": "./host", "RECIPE": "original", "DOCKER_HOST": "caller"}
+            with mock.patch.dict(os.environ, host):
                 calls: list[str] = []
 
                 def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    for key in protected:
+                        self.assertEqual(kwargs["env"].get(key), os.environ.get(key))
                     if "config" in cmd:
                         return subprocess.CompletedProcess(cmd, 0, b'{"services":{"main":{}}}', b"")
                     step = next(name for name in ("up", "ps", "down") if name in cmd)

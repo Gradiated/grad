@@ -110,13 +110,16 @@ impl Drop for ComposeProject<'_> {
 fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> CliResult {
     let docker = docker_bin();
     let mut env = Vec::new();
+    // Compose can ignore unrelated structured settings. The planner checks
+    // path dependencies, while docker run needs a string for every -e flag.
     for (name, value) in &task.env {
-        let text = harbor_scalar(value).ok_or_else(|| {
-            CliError::usage(format!(
+        if let Some(text) = harbor_scalar(value) {
+            env.push((name.as_str(), text));
+        } else if task.mode != "compose" {
+            return Err(CliError::usage(format!(
                 "Quote environment.env.{name} in task.toml to specify its exact shell value"
-            ))
-        })?;
-        env.push((name.as_str(), text));
+            )));
+        }
     }
 
     let suffix = random_hex(6);

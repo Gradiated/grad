@@ -1410,7 +1410,9 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
         ("0.5", "0.5"),
         ("1.0", "1.0"),
         ("0.0001", "0.0001"),
-        ("'1e-05'", "1e-05"),
+        ("1e-5", "1e-05"),
+        ("-1.25e-10", "-1.25e-10"),
+        ("1e16", "1e+16"),
     ] {
         fs::write(
             &manifest,
@@ -1429,7 +1431,7 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
             assert_eq!(selected, digest(), "{value}");
         }
     }
-    for value in ["1e-5", "['x']", "{x = 1}", "2024-01-01"] {
+    for value in ["nan", "['x']", "{x = 1}", "2024-01-01"] {
         fs::write(&manifest, format!("[environment.env]\nCTX = {value}")).unwrap();
         assert_error(root, &args, "Quote environment.env.CTX");
     }
@@ -1446,7 +1448,7 @@ fn compose_runtime_settings_only_need_exact_spelling_when_used_in_paths() {
     fs::create_dir(env.join("worker")).unwrap();
     fs::write(
         task.join("task.toml"),
-        "[environment]\ngpus=false\n[environment.env]\nTHRESHOLD=1e-5",
+        "[environment]\ngpus=false\n[environment.env]\nTHRESHOLD=[1, 2]",
     )
     .unwrap();
     fs::write(
@@ -1513,7 +1515,8 @@ fn harbor_rejects_nonfinite_resources_before_launch() {
         "shm_size_mb=0.2",
     ] {
         fs::write(&manifest, format!("[environment]\n{setting}")).unwrap();
-        run(root, &args);
+        let plan = run(root, &args);
+        assert!(plan["harbor"]["tasks_sha256"].is_string(), "{setting}");
     }
     for key in ["memory_mb", "memory"] {
         for value in ["0", "-1", "0.2", "'0'"] {
@@ -2435,7 +2438,11 @@ fn limited_harbor_eval_only_requires_imports_for_selected_tasks() {
     let root = dir.path();
     harbor_suite(root);
     let task = root.join("tasks/one");
-    fs::write(task.join("task.toml"), "[metadata]\nname='zzz'").unwrap();
+    fs::write(
+        task.join("task.toml"),
+        "[metadata]\nname='zzz'\n[environment.env]\nPATH='/container-only'",
+    )
+    .unwrap();
     let env = task.join("environment");
     fs::write(
         env.join("compose.yaml"),
@@ -2457,14 +2464,12 @@ fn limited_harbor_eval_only_requires_imports_for_selected_tasks() {
         "--limit",
         "1",
     ];
-    assert_eq!(
-        run(root, &args)["harbor"]["requires_compose_imports"],
-        false
-    );
-    assert_eq!(
-        run(root, &args[..6])["harbor"]["requires_compose_imports"],
-        true
-    );
+    let limited = run(root, &args);
+    let all = run(root, &args[..6]);
+    for key in ["requires_compose_imports", "requires_compose_env_filter"] {
+        assert_eq!(limited["harbor"][key], false);
+        assert_eq!(all["harbor"][key], true);
+    }
 }
 
 #[cfg(unix)]

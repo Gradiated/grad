@@ -1306,12 +1306,25 @@ class DockerSandbox(Sandbox):
                 self._temp_dir = None
 
 
+def _compose_task_variable(name: str) -> bool:
+    """Keep host executable, loader and Docker settings under caller control."""
+    key = name.upper()
+    return (
+        bool(key)
+        and "=" not in key
+        and "\0" not in key
+        and key not in {"PATH", "PATHEXT", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "ENV", "BASH_ENV", "SHELL", "IFS"}
+        and not key.startswith(("LD_", "DYLD_", "DOCKER_", "COMPOSE_", "BUILDKIT_", "BUILDX_", "XDG_", "GIT_", "SSH_"))
+    )
+
+
 class DockerProvider(SandboxProvider):
     """Provisions isolated sandboxes using the local ``docker`` and ``docker compose`` CLI."""
 
     name = "docker"
     supports_compose = True
     supports_compose_imports = True
+    filters_compose_env = True
     supports_snapshots = True
 
     def __init__(
@@ -1529,7 +1542,7 @@ class DockerProvider(SandboxProvider):
 
         # Compose interpolates the manifest again on ps and down, including rollback.
         compose_env = os.environ.copy()
-        compose_env.update(spec.env)
+        compose_env.update((key, value) for key, value in spec.env.items() if _compose_task_variable(key))
         try:
             # Check literal host paths first. Compose resolves YAML merges,
             # includes and extensions before we validate and limit every service.

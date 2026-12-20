@@ -297,9 +297,14 @@ fn python_bin() -> String {
     std::env::var("GRAD_PYTHON").unwrap_or_else(|_| "python3".into())
 }
 
-fn probe_python_sdk(python: &str) -> CliResult<()> {
+fn probe_python_sdk(python: &str, needs_filter: bool) -> CliResult<()> {
+    let probe = if needs_filter {
+        "import grad.cli, grad, sys; sys.exit(0 if getattr(grad.DockerProvider, 'filters_compose_env', False) else 42)"
+    } else {
+        "import grad.cli"
+    };
     let check = Command::new(python)
-        .args(["-c", "import grad.cli"])
+        .args(["-c", probe])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -311,6 +316,11 @@ fn probe_python_sdk(python: &str) -> CliResult<()> {
             )
             .hint("Install the Python SDK (`pip install grad-sdk`) or set GRAD_PYTHON.")
         })?;
+    if needs_filter && check.code() == Some(42) {
+        return Err(CliError::usage(
+            "This task sets host Docker variables. Remove those settings from [environment.env] or set GRAD_PYTHON to an SDK that filters Compose variables.",
+        ));
+    }
     if !check.success() {
         return Err(CliError::new(
             EXIT_ERROR,
@@ -325,11 +335,11 @@ fn probe_python_sdk(python: &str) -> CliResult<()> {
 fn run_python_envs(
     ctx: &Ctx,
     args: &[String],
-    extra_env: &[(&str, String)],
+    needs_filter: bool,
     failure_code: &str,
 ) -> CliResult {
     let python = python_bin();
-    probe_python_sdk(&python)?;
+    probe_python_sdk(&python, needs_filter)?;
 
     let mut cmd = Command::new(&python);
     cmd.args(["-m", "grad.cli", "envs"]).args(args);
@@ -338,9 +348,6 @@ fn run_python_envs(
         if let Some(key) = c.current_token() {
             cmd.env("GRADIATED_API_KEY", key);
         }
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
     }
 
     if ctx.out.json {
@@ -507,7 +514,12 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(ctx, &args, &[], "oracle_failed")
+    run_python_envs(
+        ctx,
+        &args,
+        tasks.iter().any(|task| task.filtered_compose_env),
+        "oracle_failed",
+    )
 }
 
 async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
@@ -545,5 +557,5 @@ async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(ctx, &args, &[], "import_harbor_failed")
+    run_python_envs(ctx, &args, false, "import_harbor_failed")
 }
