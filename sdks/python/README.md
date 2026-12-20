@@ -230,7 +230,9 @@ Configuration resolves in the same order across all SDKs and the CLI:
 
 Run `grad login` once and keep `grad` on your PATH. `Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
 
-Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. Pass `api_key=""` for an unauthenticated server. Optional settings include `timeout=` (default 60 seconds per attempt) and `max_retries=` (default 2).
+Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. Pass `api_key=""` for an unauthenticated server.
+
+The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). Ordinary SDK requests can also wait for CLI login renewal, which has a separate 65-second limit. Deployed model and router calls stop waiting at their own deadline while the CLI finishes saving the renewed login.
 
 ## Errors
 

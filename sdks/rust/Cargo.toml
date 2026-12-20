@@ -31,7 +31,7 @@ schemars = { version = "1", features = ["preserve_order"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
-tokio = { version = "1", features = ["time", "fs", "rt", "sync", "process"] }
+tokio = { version = "1", features = ["time", "fs", "rt", "sync", "process", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 
 [target.'cfg(unix)'.dependencies]

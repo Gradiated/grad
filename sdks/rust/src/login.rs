@@ -5,7 +5,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{process::Command, sync::Mutex, time::timeout};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    sync::Mutex,
+    time::timeout,
+};
 
 const ERROR: &str = "Grad login unavailable. Set GRADIATED_API_KEY to continue.";
 
@@ -16,20 +21,41 @@ struct Grant {
 }
 
 async fn exchange(args: [String; 2], session: String) -> Option<Grant> {
-    let output = Command::new("grad")
+    let mut child = Command::new("grad")
         .arg("__sdk-credential")
         .args(args)
         .env("GRAD_SDK_SESSION", session)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .ok()?;
-    if !output.status.success() {
+    read_grant(&mut child, Duration::from_secs(65)).await
+}
+
+async fn read_grant(child: &mut Child, limit: Duration) -> Option<Grant> {
+    let mut output = Vec::new();
+    let result = timeout(limit, async {
+        let stdout = child.stdout.take()?;
+        stdout.take(65537).read_to_end(&mut output).await.ok()?;
+        if output.len() > 65536 {
+            return None;
+        }
+        child.wait().await.ok()
+    })
+    .await;
+    let Ok(Some(status)) = result else {
+        // The private runtime exits after this exchange. Reap the child here
+        // instead of leaving cleanup to the next tick of that runtime.
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return None;
+    };
+    if !status.success() {
         return None;
     }
-    let grant: Grant = serde_json::from_slice(&output.stdout).ok()?;
+    let grant: Grant = serde_json::from_slice(&output).ok()?;
     ((1..=300).contains(&grant.expires_in)
         && grant.access_token.starts_with("grada_")
         && !grant.access_token.chars().any(char::is_whitespace))
@@ -64,9 +90,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                     else {
                         return;
                     };
-                    let Ok(Some(grant)) = runtime.block_on(async {
-                        timeout(Duration::from_secs(65), exchange(args, session)).await
-                    }) else {
+                    let Some(grant) = runtime.block_on(exchange(args, session)) else {
                         return;
                     };
                     let renew_at = now + Duration::from_secs(grant.expires_in.saturating_sub(30));
@@ -77,4 +101,20 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
             receive.await.map(Some).map_err(|_| ERROR.to_owned())
         })
     }))
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
+    let mut child = Command::new("sleep")
+        .arg("30")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    assert!(read_grant(&mut child, Duration::from_millis(25))
+        .await
+        .is_none());
+    assert!(child.id().is_none());
+    assert!(!child.try_wait().unwrap().unwrap().success());
 }

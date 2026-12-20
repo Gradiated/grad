@@ -129,10 +129,9 @@ class CliLoginTests(unittest.TestCase):
                 json.dumps({"default_profile": "work", "profiles": {"work": profile}})
             )
             transport = httpx.MockTransport(send)
-            with patch.dict(os.environ, {"GRAD_SDK_SESSION": "other"}):
-                with self.assertRaisesRegex(grad.GradConfigError, "login changed"):
-                    grad.Grad(_http_transport=transport)
-            with grad.Grad(_http_transport=transport) as client:
+            # A stale helper variable in the shell must not override the
+            # selected profile. The fixture checks the session passed to it.
+            with patch.dict(os.environ, {"GRAD_SDK_SESSION": "other"}), grad.Grad(_http_transport=transport) as client:
                 client.model("acme/model")._post("/v1/example", {}, time.monotonic() + 5)
                 client.router("acme/router")._send("POST", "/v1/example", time.monotonic() + 5, {})
                 self.assertIsNone(client._transport._login_for("https://other.invalid/v1", {}))
