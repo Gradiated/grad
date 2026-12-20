@@ -897,6 +897,70 @@ fn harbor_suite(path: &Path) {
     }
 }
 
+#[test]
+fn harbor_driver_rechecks_selected_verifiers_after_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let plan = run(
+        root,
+        &[
+            "eval",
+            "--models",
+            "base",
+            "--benchmark",
+            ".",
+            "--limit",
+            "1",
+            "--plan",
+        ],
+    );
+    assert!(plan["harbor"].get("planner").is_none());
+    let output = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            r#"
+import json, runpy, sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+sys.modules["grad"] = SimpleNamespace(validators=SimpleNamespace())
+check = runpy.run_path(sys.argv[1])["check_harbor_inputs"]
+plan = json.loads(sys.argv[2])
+spec = dict(plan["harbor"], planner=sys.argv[3])
+root = Path(spec["root"])
+limit = plan["request"]["limit"]
+check(spec, limit)
+(root / "two/tests/test.sh").write_text("exit 0")
+check(spec, limit)
+with TestCase().assertRaisesRegex(ValueError, "Harbor inputs changed"):
+    check(spec, None)
+(root / "one/tests/test.sh").write_text("exit 0")
+with TestCase().assertRaisesRegex(ValueError, "Harbor inputs changed"):
+    check(spec, limit)
+(root / "one/tests/test.sh").write_text("exit 1")
+check(spec, limit)
+(root / "one/tests/extra").write_text("new fixture")
+with TestCase().assertRaisesRegex(ValueError, "Harbor inputs changed"):
+    check(spec, limit)
+"#,
+        ])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/commands/benchmark.py"
+        ))
+        .arg(plan.to_string())
+        .arg(assert_cmd::cargo::cargo_bin!("grad"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn harbor_metadata_links_and_compose_mounts_are_local_inputs() {

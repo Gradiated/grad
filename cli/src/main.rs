@@ -86,6 +86,14 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    if let [_, command, root, limit] = argv.as_slice() {
+        if command == "__harbor-inputs" {
+            return match commands::eval::recheck_harbor(root.as_ref(), limit) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            };
+        }
+    }
     if argv.len() == 2 && argv[1] == "__telemetry-send" {
         telemetry::close_inherited_fds();
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()

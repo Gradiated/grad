@@ -74,6 +74,32 @@ class Files(grad.Environment):
 
 
 class Episodes(unittest.TestCase):
+    def test_wire_fixture_round_trip(self):
+        task = grad.Task(prompt="restore", seed={"fixture": "v1"}, metadata={"test": "private"})
+        row = task.to_dict()
+        self.assertEqual(grad.Task.from_dict(row), task)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            path.write_text(json.dumps(row))
+            (restored,) = grad.load_tasks(path)
+            self.assertEqual(restored.seed, task.seed)
+            self.assertEqual(restored.metadata, task.metadata)
+            self.assertEqual(restored.to_dict(), row)
+            row["seed"] = {"fixture": "v2"}
+            path.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "rows.jsonl:1: provide seed"):
+                grad.load_tasks(path)
+
+    def test_turn_limit_must_be_a_positive_integer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            for turns in (0, -1, True, 1.25, "2", None):
+                path.write_text("\n" + json.dumps({"prompt": "go", "max_turns": turns}))
+                with self.assertRaisesRegex(ValueError, "rows.jsonl:2: max_turns"):
+                    grad.load_tasks(path)
+            path.write_text(json.dumps({"prompt": "go", "max_turns": 2}))
+            self.assertEqual(grad.load_tasks(path)[0].max_turns, 2)
+
     def test_bad_fixture_does_not_abort_other_tasks(self):
         broken = grad.Task(prompt="broken", metadata={"lock": threading.Lock()})
         valid = grad.Task(prompt="valid")

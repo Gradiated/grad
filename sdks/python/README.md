@@ -266,6 +266,8 @@ commit or database snapshot. The loader leaves these references inert. An
 environment's trusted `setup(task, rollout_id)` restores the public fixture into
 a fresh handle per attempt. Copy files or create a separate database per attempt.
 Use copyable task data. Open connections and other live resources in `setup`.
+Custom fixture descriptors can implement Python's `__deepcopy__` to produce
+independent state for each attempt.
 A task that cannot be copied produces a failed attempt and leaves other tasks running.
 A copied path still points to the same file. Never reuse a writable checkout,
 database, host bind or named volume between attempts.
