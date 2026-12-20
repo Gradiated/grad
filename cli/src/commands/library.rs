@@ -11,6 +11,13 @@ use serde_json::json;
 
 const PAPER_DRIVER: &str = "train.py";
 
+// Only an explicitly self-contained adapter can leave its package data behind.
+fn standalone_adapter(task: &toml::Value) -> bool {
+    let spec = task.get("metadata").and_then(|v| v.get("openfrontier"));
+    let field = |key: &str| spec.and_then(|v| v.get(key)).and_then(|v| v.as_str());
+    field("runtime") == Some("python") && field("adapter") == Some("environment.py")
+}
+
 mod checkout;
 mod driver;
 mod inputs;
@@ -146,7 +153,7 @@ impl Paper {
 #[serde(deny_unknown_fields)]
 struct BenchmarkSource {
     repo: String,
-    config: String,
+    config: Option<String>,
     revision: String,
     split: String,
     score: String,
@@ -201,7 +208,8 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
             || b.sampler_max_cost_usd.is_none()
             || source.revision.len() != 40
             || !source.revision.bytes().all(|c| c.is_ascii_hexdigit())
-            || [&source.repo, &source.config, &source.split, &source.score]
+            || source.config.as_ref().is_some_and(|s| s.trim().is_empty())
+            || [&source.repo, &source.split, &source.score]
                 .iter()
                 .any(|s| s.trim().is_empty())
             || !matches!(
@@ -209,7 +217,7 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
                 "math_equivalence" | "final_number" | "choice" | "ifeval"
             )
         {
-            return Err(CliError::usage("A pinned direct benchmark needs a sampler budget, repo, config, split, full revision, score and supported validator."));
+            return Err(CliError::usage("A pinned direct benchmark needs a sampler budget, repo, split, full revision, score and supported validator. Omit config when the source has none."));
         }
     }
     if b.sampler_max_cost_usd
@@ -363,12 +371,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     // runtime, including comparisons invoked directly as Python entrypoints.
     let runtime_dir = Path::new("runtime");
     if runtime_dir.join("driver.py").is_file() {
-        for entry in fs::read_dir(runtime_dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|ext| ext == "py") {
-                sources.file(path);
-            }
-        }
+        sources.runtime(runtime_dir)?;
     } else {
         sources.file("paper_runtime.py".into());
     }

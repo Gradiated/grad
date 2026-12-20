@@ -276,7 +276,7 @@ fn paired_python_fork_contains_one_editable_dataset() {
     let root = dir.path().join("dr-grpo");
     let env = root.join("environments/math-reasoning");
     assert!(env.join("environment.py").is_file());
-    assert_eq!(fs::read_dir(env).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&env).unwrap().count(), 1);
     let data = "datasets/math-reasoning/train.jsonl";
     let args = ["train", "--plan"];
     let first = run(&root, &args);
@@ -286,6 +286,55 @@ fn paired_python_fork_contains_one_editable_dataset() {
     let edited = run(&root, &args);
     assert_ne!(first["input_sha256"][data], edited["input_sha256"][data]);
     assert_eq!(first["protocols"], edited["protocols"]);
+
+    // Older projects can read both the supplied dataset and adjacent fixtures.
+    fs::write(env.join("tasks.jsonl"), "{}").unwrap();
+    let rows = "environments/math-reasoning/tasks.jsonl";
+    let old = run(&root, &args);
+    assert!(old["input_sha256"][rows].is_string());
+    fs::write(env.join("tasks.jsonl"), r#"{"prompt":"legacy fixture"}"#).unwrap();
+    assert_ne!(
+        old["input_sha256"][rows],
+        run(&root, &args)["input_sha256"][rows]
+    );
+}
+
+#[test]
+fn plan_tracks_nested_runtime_inputs_and_legacy_adapter_rows() {
+    let home = fork_dr_grpo();
+    let root = home.path().join("dr-grpo");
+    let config = root.join("paper.toml");
+    let paper = fs::read_to_string(&config).unwrap();
+    fs::write(config, format!("dataset='preferences'\n{paper}")).unwrap();
+    fs::create_dir_all(root.join("datasets/preferences")).unwrap();
+    fs::write(root.join("datasets/preferences/train.jsonl"), "{}").unwrap();
+    let env = root.join("environments/math-reasoning");
+    fs::create_dir_all(env.join("tests")).unwrap();
+    fs::create_dir_all(env.join("environment")).unwrap();
+    fs::write(env.join("instruction.md"), "Write a file.").unwrap();
+    fs::write(env.join("environment/Dockerfile"), "FROM python:3.12-slim").unwrap();
+    fs::write(env.join("tests/test.sh"), "exit 1").unwrap();
+    let manifest = env.join("task.toml");
+    fs::write(&manifest, "[metadata.openfrontier]\nruntime='python'").unwrap();
+    fs::create_dir_all(root.join("runtime/losses/__pycache__")).unwrap();
+    fs::write(root.join("runtime/driver.py"), "").unwrap();
+    let fixture = "runtime/losses/defaults.json";
+    fs::write(root.join(fixture), "{}").unwrap();
+    let bytecode = "runtime/losses/__pycache__/custom.pyc";
+    fs::write(root.join(bytecode), "").unwrap();
+    let rows = "environments/math-reasoning/tasks.jsonl";
+    let plan = || run(&root, &["train", "--plan"])["input_sha256"].clone();
+    let before = plan();
+    assert!(before[fixture].is_string() && before[bytecode].is_null());
+    assert!(before[rows].is_string());
+    fs::write(root.join(rows), r#"{"prompt":"new"}"#).unwrap();
+    assert_ne!(before[rows], plan()[rows]);
+    fs::write(
+        manifest,
+        "[metadata.openfrontier]\nruntime='python'\nadapter='environment.py'",
+    )
+    .unwrap();
+    assert!(plan()[rows].is_null());
 }
 
 #[test]
@@ -682,6 +731,7 @@ for base in (None, "", " "):
         raise AssertionError("accepted an artifact with no base model")
 
 from contextlib import ExitStack
+from unittest import TestCase
 from unittest.mock import Mock
 from pathlib import Path
 import re
@@ -690,17 +740,40 @@ grad.Environment = lambda **kw: kw
 grad.Rubric = lambda items: items
 grad.Scorer = lambda name, fn: fn
 source = dict(repo="openai/gsm8k", config="main", split="test", revision="a"*40, validator="final_number", score="correct")
-dataset = SimpleNamespace(metadata={"benchmark": dict(source), "rubric": [{"validator":"final_number", "name":"correct"}]})
-env = benchmark["environment"](dataset, source)
+client.datasets = Mock()
+client.imports = Mock()
+entry = SimpleNamespace(version=1, state="ready", kind="import", job_id="imp_1")
+appended = SimpleNamespace(version=2, state="ready", kind="push", job_id=None)
+client.datasets.versions.return_value = [appended, entry]
+job = SimpleNamespace(dataset="gsm8k", dataset_version=1, status="completed",
+                      imported_count=1319, dropped_count=0,
+                      source=dict(source, benchmark="gsm8k", kind="hf"))
+client.imports.get.return_value = job
+env = benchmark["environment"](client, "gsm8k", 1, source)
+client.imports.get.assert_called_once_with("imp_1")
+client.datasets.get.assert_not_called()
 assert env["rubric"][0](SimpleNamespace(text="Total: 1,000", expected_output="1000"))
 assert not env["rubric"][0](SimpleNamespace(text="Total: 10", expected_output="1000"))
-dataset.metadata["benchmark"]["split"] = "train"
-try:
-    benchmark["environment"](dataset, source)
-except ValueError as exc:
-    assert "pinned source" in str(exc)
-else:
-    raise AssertionError("training split accepted for evaluation")
+def reject(version=1):
+    with TestCase().assertRaises(ValueError):
+        benchmark["environment"](client, "gsm8k", version, source)
+reject(2)
+entry.kind = "push"
+reject()
+entry.kind = "import"
+job.dataset_version = 2
+reject()
+job.dataset_version = 1
+job.source["split"] = "train"
+reject()
+job.source["split"] = "test"
+job.source["limit"] = 10
+reject()
+job.source.pop("limit")
+job.source.pop("config")
+benchmark["environment"](client, "gsm8k", 1, dict(source, config=None))
+client.datasets.get.return_value = SimpleNamespace(metadata={"rubric":[{"validator":"final_number", "name":"correct"}]})
+benchmark["environment"](client, "custom", 2)
 matcher = Mock()
 sys.modules["grad.sandboxes.base"] = SimpleNamespace(DockerIgnore=matcher)
 from dataclasses import dataclass

@@ -412,8 +412,11 @@ def load_tasks(path: str | Path) -> list[Task]:
     never mounts a dataset, downloads a revision or executes row contents.
     """
     tasks = []
-    with Path(path).open(encoding="utf-8") as source:
+    seen = set()
+    with Path(path).open(encoding="utf-8-sig") as source:
         for index, line in enumerate(source, 1):
+            if not line.strip():
+                continue
             try:
                 row = json.loads(line)
                 if not isinstance(row, dict):
@@ -428,6 +431,9 @@ def load_tasks(path: str | Path) -> list[Task]:
                     raise ValueError("provide one prompt or messages")
                 if task.id is None:
                     task.id = str(index)
+                if task.id in seen:
+                    raise ValueError(f"duplicate task id {task.id!r}")
+                seen.add(task.id)
                 tasks.append(task)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"{path}:{index}: {exc}") from exc

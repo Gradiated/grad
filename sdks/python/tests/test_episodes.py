@@ -74,6 +74,29 @@ class Files(grad.Environment):
 
 
 class Episodes(unittest.TestCase):
+    def test_bad_fixture_does_not_abort_other_tasks(self):
+        broken = grad.Task(prompt="broken", metadata={"lock": threading.Lock()})
+        valid = grad.Task(prompt="valid")
+        rubric = grad.Rubric([grad.Scorer("ok", fn=lambda t: 1.0)])
+        groups = grad.Environment(max_turns=1, rubric=rubric).rollout_groups(
+            Writer(), [broken, valid], group_size=2, max_concurrency=2
+        )
+        results = {group[0].task_index: group for group in groups}
+        for result in results[0]:
+            self.assertTrue(result.failed)
+            self.assertIn("copyable", result.error)
+        self.assertTrue(all(not t.failed for t in results[1]))
+
+    def test_task_rows_keep_line_numbers_and_reject_duplicate_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            rows = '\ufeff  \n{"prompt":"a"}\n\n{"prompt":"b"}\n\n'
+            path.write_text(rows, encoding="utf-8")
+            self.assertEqual([t.id for t in grad.load_tasks(path)], ["2", "4"])
+            path.write_text(rows + '{"id":"2","prompt":"c"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "rows.jsonl:6: duplicate task id"):
+                grad.load_tasks(path)
+
     def test_isolated_handles(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

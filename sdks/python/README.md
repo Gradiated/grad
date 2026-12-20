@@ -267,6 +267,8 @@ Use `seed` for starting conditions, for example a fixture ID and a pinned Git
 commit or database snapshot. The loader leaves these references inert. An
 environment's trusted `setup(task, rollout_id)` restores the public fixture into
 a fresh handle per attempt. Copy files or create a separate database per attempt.
+Use copyable task data. Open connections and other live resources in `setup`.
+A task that cannot be copied produces a failed attempt and leaves other tasks running.
 A copied path still points to the same file. Never reuse a writable checkout,
 database, host bind or named volume between attempts.
 
@@ -280,7 +282,9 @@ hung thread to finish or guarantee cleanup after process death.
 
 For a self-contained Harbor package use the same rollout call with
 `env = grad.HarborEnvironment.from_source("path/to/task-or-suite")`.
-Install `harbor==0.30.0` for local `dataset.toml` exports. Grad checks manifest
+Pass a directory to discover editable tasks, even if it contains a manifest.
+To enforce a local export, install `harbor==0.30.0` and pass the file itself
+(`grad.load_harbor("path/to/dataset.toml")`). Grad checks manifest
 order, names and digests against sibling directories or `tasks/<short-name>`.
 Fetch registry tasks first. Pass no separate training rows. Grad holds back
 `tests/` until grading and reserves `solution/` for the oracle.
@@ -307,6 +311,10 @@ with grad.Grad() as client:
 ~~~
 
 For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. Pass `solver` to construct a policy for each model, or pass ready policies to `run`. Keep the process running through `wait()` for local scoring.
+
+Commit the fork in Git before editing it. The CLI reports the source revision at checkout and fingerprints local inputs when you run. Remove any generated `grad.lock` files from earlier preview checkouts, including nested environments, before comparing fingerprints.
+
+For a direct benchmark with a pinned source, import the full benchmark once into a fresh dataset. Grad checks version 1 against its completed import before opening a sampler. Later versions may include appended rows. Use `--dataset-version 1` to select the original import and `--limit` on the evaluation for a shorter test.
 
 `grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.
 
