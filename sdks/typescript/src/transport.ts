@@ -464,8 +464,9 @@ export type Sleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 export interface TransportOptions {
   baseURL: string;
+  /** Resolve a short-lived bearer. On 401 replace only the rejected grant. */
+  login?: { token(rejected?: string): Promise<string> } | undefined;
   /** A key, or a resolver (called once per request) for lazily loaded credentials. */
-  login?: import("./login.js").CliLogin | undefined;
   apiKey?: string | (() => Promise<string | undefined>) | undefined;
   timeoutMs?: number | undefined;
   maxRetries?: number | undefined;
