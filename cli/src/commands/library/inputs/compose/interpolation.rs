@@ -292,25 +292,31 @@ EIGHT="a\\$BASE"
                 &BTreeSet::new(),
             )
             .unwrap();
-        assert_eq!(project.expand("$CACHE").unwrap(), r"C:\logs\\");
-        assert_eq!(project.expand("$ODD").unwrap(), r"left\\'right");
+        // A lookup would give the caller's shell precedence over these defaults.
         assert!(!project.defaults.contains_key("GRAD_UNSET_TEST"));
-        assert!(
-            matches!(&project.defaults["GRAD_EMPTY_TEST"].value, Expansion::Text(text) if text.is_empty())
-        );
-        assert_eq!(
-            project.expand("$COLOR $CTX $LABEL").unwrap(),
-            "#it's selected/ctx it's plain text"
-        );
-        assert_eq!(
-            project.expand("$NOTE $QUOTED $SINGLE").unwrap(),
-            "first\nsecond $BASE it's selected it's $BASE"
-        );
-        assert_eq!(
-            project
-                .expand("$ONE $TWO $THREE $FOUR $FIVE $SIX $SEVEN $EIGHT")
-                .unwrap(),
-            r"a\$BASE a$BASE a\selected a$BASE aselected aselected a\\$BASE a\selected"
-        );
+        for (key, expected) in [
+            ("GRAD_EMPTY_TEST", ""),
+            ("COLOR", "#it's"),
+            ("CACHE", r"C:\logs\\"),
+            ("ODD", r"left\\'right"),
+            ("CTX", "selected/ctx"),
+            ("LABEL", "it's plain text"),
+            ("NOTE", "first\nsecond $BASE"),
+            ("QUOTED", "it's selected"),
+            ("SINGLE", "it's $BASE"),
+            ("ONE", r"a\$BASE"),
+            ("TWO", "a$BASE"),
+            ("THREE", r"a\selected"),
+            ("FOUR", "a$BASE"),
+            ("FIVE", "aselected"),
+            ("SIX", "aselected"),
+            ("SEVEN", r"a\\$BASE"),
+            ("EIGHT", r"a\selected"),
+        ] {
+            let Expansion::Text(actual) = &project.defaults[key].value else {
+                panic!("expected a string for {key}");
+            };
+            assert_eq!(actual, expected, "{key}");
+        }
     }
 }
