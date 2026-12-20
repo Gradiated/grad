@@ -346,8 +346,10 @@ instead, passing the original settings if you supplied them.
 client.evals.resume(eval_id, env=env, models=models).wait()
 ```
 
-If neither setting was recorded, the SDK validates the options with the
-policy and runs missing cells without adding settings to uploaded outputs.
+Only evaluations missing **both** keys are unpinned. A stored key with a
+legacy `null` value uses its default (`"auto"` or `False`). For unpinned
+evaluations the SDK validates the options with the policy and runs missing
+cells without adding unverified settings to uploaded outputs.
 With `policies.OpenAI`, omitting
 `preserve_thinking` on these evals forwards all prior reasoning as in 0.7.
 Passing `True` does the same. Explicit `False` removes reasoning from earlier
@@ -363,6 +365,13 @@ to check the settings its endpoint implements and use `extra_body` or `turn`
 to send any required options. Grad reuses the saved settings and runs only
 missing cells. If you cannot confirm how the endpoint handled earlier samples,
 start a fresh eval with endpoint defaults.
+
+**Updating a preview adapter** — If your override took only `thinking` and
+`preserve_thinking`, add the `pinned` keyword argument before upgrading.
+For unpinned resumes, `pinned=False` and either omitted option arrives as
+`None`. Handle those values according to your endpoint’s original behavior.
+If the adapter requires explicit options, pass the original values to
+`resume`. For pinned evaluations the hook gets a mode and a boolean.
 
 ## Running an editable example
 

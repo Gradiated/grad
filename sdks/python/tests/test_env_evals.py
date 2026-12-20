@@ -516,12 +516,42 @@ class EnvEvalClient(unittest.TestCase):
         client, _ = wire_env_eval_client(server)
         with OpenAI("m", base_url="http://x/v1") as policy:
             ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
-            server.evals[ev.id]["env"].update(thinking=None, preserve_thinking=None)
+            server.evals[ev.id]["env"].pop("thinking")
+            server.evals[ev.id]["env"].pop("preserve_thinking")
             with mock.patch.object(policy, "validate_eval_settings", side_effect=ValueError("unsupported")) as validate:
                 for preserve in (None, False, True):
                     with self.assertRaisesRegex(ValueError, "unsupported"):
                         client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=preserve)
                     validate.assert_called_with(thinking=None, preserve_thinking=preserve, pinned=False)
+        self.assertFalse(server.post_batches)
+
+    def test_explicit_nulls_in_stored_env_confirm_server_defaults(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        for saved in ({"thinking": None}, {"preserve_thinking": None}, {"thinking": None, "preserve_thinking": None}):
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            config = server.evals[ev.id]["env"]
+            config.pop("thinking")
+            config.pop("preserve_thinking")
+            config.update(saved)
+            with self.assertRaisesRegex(ValueError, "preserve_thinking=False"):
+                client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True)
+            client.evals.resume(ev.id, env=calc_env(), models=[policy]).wait()
+            row = server.post_batches[-1][0]
+            self.assertEqual(row["thinking"], "auto")
+            self.assertIs(row["preserve_thinking"], False)
+
+    def test_unpinned_create_replay_requires_explicit_resume(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="old")
+        server.evals[ev.id]["env"].pop("thinking")
+        server.evals[ev.id]["env"].pop("preserve_thinking")
+        with self.assertRaisesRegex(ValueError, f"{ev.id}.*Resume it by ID"):
+            client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="old")
+        self.assertEqual(policy.calls, 0)
         self.assertFalse(server.post_batches)
 
     def test_openai_pinned_resume_requires_a_capable_endpoint_adapter(self) -> None:

@@ -184,14 +184,19 @@ def _eval_thinking(
     saved_preserve = config.get("preserve_thinking")
     # Only explicit resume by ID can supply an unrecorded legacy mode.
     # An idempotent create must never reinterpret a previously saved request.
-    pinned = saved_mode is not None or saved_preserve is not None
-    if resume and not pinned:
+    # Match the server's thinking_settings even for old raw clients that
+    # stored explicit nulls. Only absent keys mean an unpinned evaluation.
+    if "thinking" not in config and "preserve_thinking" not in config:
+        if not resume:
+            raise ValueError(f"Eval {ev.id} has no saved thinking settings. Resume it by ID with the original options.")
         return mode, preserve, False
-    if mode is not None and mode != (saved_mode or "auto"):
+    saved_mode = saved_mode or "auto"
+    saved_preserve = saved_preserve or False
+    if mode is not None and mode != saved_mode:
         raise ValueError(f"Eval {ev.id} was created with thinking={saved_mode!r}.")
-    if preserve is not None and preserve != (saved_preserve or False):
+    if preserve is not None and preserve != saved_preserve:
         raise ValueError(f"Eval {ev.id} was created with preserve_thinking={saved_preserve!r}.")
-    return saved_mode or "auto", saved_preserve or False, pinned
+    return saved_mode, saved_preserve, True
 
 
 def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:

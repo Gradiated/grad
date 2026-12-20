@@ -593,6 +593,14 @@ mod tests {
         for (env, mode, preserve) in [
             (json!({"thinking":"off"}), "off", false),
             (json!({"preserve_thinking":true}), "auto", true),
+            // Older raw clients could store nulls. New creates reject them.
+            (json!({"thinking":null}), "auto", false),
+            (json!({"preserve_thinking":null}), "auto", false),
+            (
+                json!({"thinking":null,"preserve_thinking":null}),
+                "auto",
+                false,
+            ),
         ] {
             let eval = json!({"env":env});
             let row = json!({"thinking":mode,"preserve_thinking":preserve});
