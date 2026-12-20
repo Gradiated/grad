@@ -77,7 +77,7 @@ fn project(run: &Value, points: &Value, interactive: bool) -> Value {
         })
         .collect();
     json!({
-        "id": run["id"], "name": run["name"], "model": config["model"], "recipe": recipe,
+        "workspace_id": run["workspace_id"], "id": run["id"], "name": run["name"], "model": config["model"], "recipe": recipe,
         "status": run["status"], "step": run[if interactive {"step"} else {"current_step"}],
         "total_steps": run["total_steps"], "learning_rate": config["lr"].as_f64(),
         "adapter": config["adapter"]["kind"].as_str(), "batch_size": config["batch_size"].as_u64(),
@@ -94,7 +94,8 @@ pub(super) async fn read(
     crate::cloud::service(&state, &headers, &ws, &["runs:share"]).await?;
     let missing = || Problem::missing("run", "run_not_found", &id);
     let response = if id.starts_with("trn_") {
-        let trainer = state.store.trainer(&ws, &id).await?;
+        let (owner, mut trainer) = state.store.trainer_with_workspace(&ws, &id).await?;
+        trainer["workspace_id"] = owner.into();
         project(&trainer, &trainer["logged_metrics"], true)
     } else if id.starts_with("run_") {
         let run = state.store.run(&ws, &id).await?.ok_or_else(missing)?;
@@ -107,6 +108,9 @@ pub(super) async fn read(
     } else {
         return Err(missing());
     };
+    if response["workspace_id"] != ws || response["id"] != id {
+        return Err(missing());
+    }
     Ok(([(CACHE_CONTROL, "no-store")], Json(response)))
 }
 
@@ -115,22 +119,24 @@ mod tests {
     use super::*;
     #[test]
     fn only_selected_fields_are_visible() {
-        let run = json!({"id":"run_id","current_step":3,"error":"private","resolved_config":{"model":"base","loggers":["private"]},"eval_report":{"eval_loss":0.1,"examples":["private"]}});
+        let run = json!({"workspace_id":"a","id":"run_id","current_step":3,"error":"private","resolved_config":{"model":"base","loggers":["private"]},"eval_report":{"eval_loss":0.1,"examples":["private"]}});
         let out = project(
             &run,
             &json!([{"step":3,"loss":0.2,"answer":"private"}]),
             false,
         );
+        assert_eq!(out["workspace_id"], "a");
         assert_eq!(out["metrics"], json!([{"step":3,"loss":0.2}]));
         assert_eq!(out["scores"], json!({"eval_loss":0.1}));
         assert!(!out.to_string().contains("private"));
-        let trainer = json!({"id":"trn_id","model":"small","step":2});
+        let trainer = json!({"workspace_id":"b","id":"trn_id","model":"small","step":2});
         let out = project(
             &trainer,
             &json!([{"step":2,"metrics":{"reward":1,"secret":1}},{"step":3,"metrics":{"other":2}}]),
             true,
         );
         assert_eq!(out["metrics"], json!([{"step":2,"reward":1}]));
+        assert_eq!(out["workspace_id"], "b");
         assert_eq!(out["model"], "small");
     }
 }

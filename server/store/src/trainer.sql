@@ -24,7 +24,7 @@ SELECT jsonb_build_object(
     'template_revision',t.info->'template_revision', 'stop_token_ids',t.info->'stop_token_ids', 'queue_message',NULL,
     'from_artifact',t.from_artifact_id, 'from_checkpoint',t.from_checkpoint_id,
     'last_checkpoint',t.state_checkpoint_id, 'error',j.last_error, 'created_at',j.created_at, 'closed_at',t.closed_at
-)
+), j.workspace_id
 FROM grad_jobs j JOIN grad_trainers t USING (id)
 CROSS JOIN LATERAL (
     SELECT count(*) FILTER (WHERE lane='train') AS pending_ops,
