@@ -52,7 +52,12 @@ impl Inputs {
         let mut seen = BTreeSet::new();
         while let Some((path, project)) = pending.pop() {
             let dir = &project.dir;
-            if !seen.insert((path.clone(), dir.clone())) {
+            let identity = if self.check_shell_env {
+                (path.canonicalize()?, dir.canonicalize()?)
+            } else {
+                (path.clone(), dir.clone())
+            };
+            if !seen.insert(identity) {
                 continue;
             }
             let doc = self.compose_document(&path)?;
@@ -113,20 +118,20 @@ impl Inputs {
         if !path.is_file() {
             return Err(CliError::usage("Expected a regular Compose manifest"));
         }
-        let mut doc: Value = serde_norway::from_str(&fs::read_to_string(path)?).map_err(|e| {
+        let invalid = |e: serde_norway::Error| {
             if self.check_shell_env {
-                CliError::usage("Invalid Compose YAML in local project")
+                // Both the path and the offending text can contain private values.
+                let location = e
+                    .location()
+                    .map(|pos| format!(" at line {}, column {}", pos.line(), pos.column()))
+                    .unwrap_or_default();
+                CliError::usage(format!("Invalid Compose YAML in local project{location}"))
             } else {
                 CliError::usage(format!("Invalid Compose YAML: {e}"))
             }
-        })?;
-        doc.apply_merge().map_err(|e| {
-            if self.check_shell_env {
-                CliError::usage("Invalid Compose YAML in local project")
-            } else {
-                CliError::usage(format!("Invalid Compose YAML: {e}"))
-            }
-        })?;
+        };
+        let mut doc: Value = serde_norway::from_str(&fs::read_to_string(path)?).map_err(invalid)?;
+        doc.apply_merge().map_err(invalid)?;
         self.file(path.to_owned());
         Ok(doc)
     }
@@ -359,7 +364,12 @@ impl Project<'_> {
             } else {
                 base_dir.clone()
             };
-            if !seen.insert((manifest.clone(), name.clone())) {
+            let identity = if inputs.check_shell_env {
+                manifest.canonicalize()?
+            } else {
+                manifest.clone()
+            };
+            if !seen.insert((identity, name.clone())) {
                 return Err(CliError::usage("Circular Compose service inheritance"));
             }
             let doc = inputs.compose_document(&manifest)?;

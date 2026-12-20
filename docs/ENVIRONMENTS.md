@@ -407,13 +407,24 @@ The host keeps control of executable lookup, the dynamic loader and Docker
 configuration. Set container-specific values such as `PATH` directly in the
 service's `environment` block. For Compose interpolation use scalar values in
 `[environment.env]`. Quote lists and tables if you need their exact text.
-Grad reserves Docker, Compose, BuildKit, Buildx, Git, SSH, XDG and loader
-variable prefixes for the host. Project exceptions include `DOCKER_IMAGE`,
-`DOCKER_IMAGE_TAG`, `DOCKER_IMAGE_NAME`, `GIT_SHA`, `GIT_COMMIT`, `GIT_BRANCH`,
-`GIT_TAG` and `COMPOSE_VERSION`. Grad reports ignored keys. For tasks with
-reserved keys, exceptions or dotted or dashed variable names, set `GRAD_PYTHON`
-to a Python interpreter with a Grad SDK supporting Compose environment policy
-v2. Grad checks this before starting training, evaluation or oracle verification.
+Grad rejects reserved host settings in Compose tasks before launch, even
+when a setting looks unused. Otherwise an imported service could silently
+pick up a different value from the host. For example, rename a task's
+`DOCKER_PRIVATE` to `APP_PRIVATE` in both `task.toml` and the manifest.
+
+The Docker, Compose, BuildKit, Buildx, Git, SSH, XDG and loader prefixes are
+reserved with these exceptions. The CLI checks the minimum SDK policy before
+training, evaluation and oracle verification. Newer policies include earlier
+ones. Set `GRAD_PYTHON` to the interpreter with the updated Grad SDK.
+
+- **v2** supports `DOCKER_IMAGE`, `DOCKER_IMAGE_TAG`, `DOCKER_IMAGE_NAME`,
+  `GIT_SHA`, `GIT_COMMIT`, `GIT_BRANCH`, `GIT_TAG`, `COMPOSE_VERSION` and
+  variable names containing dots or dashes.
+- **v3** adds `DOCKER_REGISTRY`, `DOCKER_TAG`, `GIT_REPO`, `GIT_REF` and `SSH_PORT`.
+
+`grad envs shell` can use a sibling Compose project on your machine.
+For a portable train or eval plan, keep imported manifests inside the project
+so Grad can fingerprint them with the task.
 
 - **Context packing:** `grad envs push` and `DockerProvider` honor `.dockerignore` (root and `environment/.dockerignore`), strip `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, and secrets (`.env`, `*.pem`, `*.key`), preserve executable `+x` mode bits on all files, and cap compressed bundles at **64 MiB**.
 - **Non-root `USER` images:** `DockerProvider` creates target directories (`/solution`, `/tests`, `/logs/verifier`) as root with world-readable/writable permissions so non-root container users execute verifiers reliably.

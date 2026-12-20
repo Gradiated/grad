@@ -297,14 +297,16 @@ fn python_bin() -> String {
     std::env::var("GRAD_PYTHON").unwrap_or_else(|_| "python3".into())
 }
 
-fn probe_python_sdk(python: &str, needs_filter: bool) -> CliResult<()> {
-    let probe = if needs_filter {
-        "import grad.cli, grad, sys; sys.exit(0 if getattr(getattr(grad, 'DockerProvider', None), 'compose_env_filter_version', None) == 2 else 42)"
+fn probe_python_sdk(python: &str, min_policy: u8) -> CliResult<()> {
+    let probe = if min_policy > 0 {
+        "import grad.cli, grad, sys
+version = getattr(getattr(grad, 'DockerProvider', None), 'compose_env_filter_version', None)
+sys.exit(0 if isinstance(version, int) and version >= int(sys.argv[1]) else 42)"
     } else {
         "import grad.cli"
     };
     let check = Command::new(python)
-        .args(["-c", probe])
+        .args(["-c", probe, &min_policy.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -316,10 +318,10 @@ fn probe_python_sdk(python: &str, needs_filter: bool) -> CliResult<()> {
             )
             .hint("Install the Python SDK (`pip install grad-sdk`) or set GRAD_PYTHON.")
         })?;
-    if needs_filter && check.code() == Some(42) {
-        return Err(CliError::usage(
-            "This task needs Compose environment policy v2. Set GRAD_PYTHON to an updated Grad SDK or rename the affected [environment.env] keys.",
-        ));
+    if min_policy > 0 && check.code() == Some(42) {
+        return Err(CliError::usage(format!(
+            "This task needs Compose environment policy v{min_policy} or newer. Set GRAD_PYTHON to an updated Grad SDK or rename the affected [environment.env] keys."
+        )));
     }
     if !check.success() {
         return Err(CliError::new(
@@ -332,14 +334,9 @@ fn probe_python_sdk(python: &str, needs_filter: bool) -> CliResult<()> {
     Ok(())
 }
 
-fn run_python_envs(
-    ctx: &Ctx,
-    args: &[String],
-    needs_filter: bool,
-    failure_code: &str,
-) -> CliResult {
+fn run_python_envs(ctx: &Ctx, args: &[String], min_policy: u8, failure_code: &str) -> CliResult {
     let python = python_bin();
-    probe_python_sdk(&python, needs_filter)?;
+    probe_python_sdk(&python, min_policy)?;
 
     let mut cmd = Command::new(&python);
     cmd.args(["-m", "grad.cli", "envs"]).args(args);
@@ -464,6 +461,11 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         }
     }
 
+    let mut min_policy = 0;
+    for task in tasks {
+        min_policy = min_policy.max(task.compose_env_policy()?);
+    }
+
     if !run_exec {
         let summaries: Vec<StructuralTaskSummary> = tasks
             .iter()
@@ -514,12 +516,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(
-        ctx,
-        &args,
-        tasks.iter().any(ParsedTask::requires_compose_env_filter),
-        "oracle_failed",
-    )
+    run_python_envs(ctx, &args, min_policy, "oracle_failed")
 }
 
 async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
@@ -557,5 +554,5 @@ async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(ctx, &args, false, "import_harbor_failed")
+    run_python_envs(ctx, &args, 0, "import_harbor_failed")
 }

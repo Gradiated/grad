@@ -17,7 +17,7 @@ pub(super) struct Inputs {
     compose_variables: BTreeSet<String>,
     compose_imports: bool,
     check_shell_env: bool,
-    filtered_compose_env: bool,
+    min_compose_policy: u8,
     compose_contexts: BTreeMap<PathBuf, Vec<[u8; 32]>>,
 }
 
@@ -30,7 +30,7 @@ pub(super) struct Fingerprints {
     pub links: BTreeSet<String>,
     pub compose_variables: Vec<String>,
     pub compose_imports: bool,
-    pub filtered_compose_env: bool,
+    pub min_compose_policy: u8,
     pub compose_context_sha256: BTreeMap<String, String>,
 }
 
@@ -88,7 +88,7 @@ impl Inputs {
             }
         }
         if let Some(compose) = &task.compose_file {
-            self.filtered_compose_env |= task.requires_compose_env_filter();
+            self.min_compose_policy = self.min_compose_policy.max(task.compose_env_policy()?);
             self.compose(compose, suite, &task.env)?;
         } else {
             self.tree(&environment, Tree::Upload)?;
@@ -174,7 +174,7 @@ impl Inputs {
         let mut result = Fingerprints {
             compose_variables: self.compose_variables.into_iter().collect(),
             compose_imports: self.compose_imports,
-            filtered_compose_env: self.filtered_compose_env,
+            min_compose_policy: self.min_compose_policy,
             ..Fingerprints::default()
         };
         for (path, kind) in self.files {
@@ -332,7 +332,7 @@ pub(crate) struct TaskDigest {
     pub sha256: String,
     pub compose_variables: Vec<String>,
     pub compose_imports: bool,
-    pub filtered_compose_env: bool,
+    pub min_compose_policy: u8,
 }
 
 /// Identify task inputs independently of the checkout location.
@@ -357,7 +357,7 @@ pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<TaskDi
         sha256: hex::encode(hash.finalize()),
         compose_variables: inputs.compose_variables.into_iter().collect(),
         compose_imports: inputs.compose_imports,
-        filtered_compose_env: inputs.filtered_compose_env,
+        min_compose_policy: inputs.min_compose_policy,
     })
 }
 

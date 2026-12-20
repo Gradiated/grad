@@ -31,15 +31,17 @@ threading.Thread(target=watch_cli, daemon=True).start()
 # Stop before a paper opens a trainer or an evaluation pushes its dataset.
 def check_compose_support(plan):
     task = plan.get("harbor") or plan
-    if not (task.get("requires_compose_imports") or task.get("requires_compose_env_filter")):
+    minimum = task.get("min_compose_env_filter_version", 2 if task.get("requires_compose_env_filter") else 0)
+    if not (task.get("requires_compose_imports") or minimum):
         return
     import grad
 
     provider = getattr(grad, "DockerProvider", None)
 
-    if task.get("requires_compose_env_filter") and getattr(provider, "compose_env_filter_version", None) != 2:
+    version = getattr(provider, "compose_env_filter_version", None)
+    if minimum and not (isinstance(version, int) and version >= minimum):
         sys.exit(
-            "This task needs Compose environment policy v2. Set GRAD_PYTHON to an updated Grad SDK "
+            f"This task needs Compose environment policy v{minimum} or newer. Set GRAD_PYTHON to an updated Grad SDK "
             "or rename the affected [environment.env] keys."
         )
     if task.get("requires_compose_imports") and not getattr(provider, "supports_compose_imports", False):

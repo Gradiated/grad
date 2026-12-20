@@ -77,7 +77,12 @@ impl Project<'_> {
             if let Some(items) = doc[section].as_mapping() {
                 for item in items.values() {
                     if let Some(source) = item["environment"].as_str() {
-                        self.check_shell_name(&self.expand(source)?)?;
+                        // Compose may supply extra values via COMPOSE_ENV_FILES.
+                        if let Ok(Expansion::Text(name)) =
+                            self.expand_at(source, 0, &mut BTreeSet::new(), false)
+                        {
+                            self.check_shell_name(&name)?;
+                        }
                     }
                 }
             }
@@ -121,26 +126,9 @@ impl Project<'_> {
             Value::Tagged(tag) => self.check_shell_values(&tag.value)?,
             Value::String(text) if text.contains('$') => {
                 let mut names = BTreeSet::new();
-                // An earlier invalid or required expression must not hide a
-                // later task reference. Retain normal fallback semantics when
-                // expansion succeeds.
-                if self.expand_at(text, 0, &mut names).is_err() {
-                    let mut rest = text.as_str();
-                    while let Some((_, tail)) = rest.split_once('$') {
-                        if let Some(literal) = tail.strip_prefix('$') {
-                            rest = literal;
-                            continue;
-                        }
-                        rest = tail.strip_prefix('{').unwrap_or(tail);
-                        let name = rest
-                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                            .next()
-                            .unwrap();
-                        if !name.is_empty() {
-                            names.insert(name.to_owned());
-                        }
-                    }
-                }
+                // Leave missing required values to Compose, but still check
+                // subsequent expressions and only their active branches.
+                let _ = self.expand_at(text, 0, &mut names, true);
                 for name in names {
                     self.check_shell_name(&name)?;
                 }
@@ -161,7 +149,7 @@ impl Project<'_> {
 
     pub(super) fn expand(&self, value: &str) -> CliResult<String> {
         let mut names = BTreeSet::new();
-        let result = self.expand_at(value, 0, &mut names)?;
+        let result = self.expand_at(value, 0, &mut names, false)?;
         self.variables.borrow_mut().extend(names);
         match result {
             Expansion::Text(text) => Ok(text),
@@ -173,7 +161,7 @@ impl Project<'_> {
 
     pub(super) fn path_hint(&self, expression: &str, error: CliError) -> CliError {
         let mut names = BTreeSet::new();
-        let _ = self.expand_at(expression, 0, &mut names);
+        let _ = self.expand_at(expression, 0, &mut names, false);
         if names.is_empty() {
             return error;
         }
@@ -216,7 +204,7 @@ impl Project<'_> {
             if !inherited.contains(name) {
                 let mut dependencies = BTreeSet::new();
                 let value = self
-                    .expand_at(&value, 0, &mut dependencies)
+                    .expand_at(&value, 0, &mut dependencies, false)
                     .map_err(|error| {
                         CliError::usage(format!(
                             "Compose environment variable {name}: {}",
@@ -254,6 +242,7 @@ impl Project<'_> {
         value: &str,
         depth: usize,
         names: &mut BTreeSet<String>,
+        names_only: bool,
     ) -> CliResult<Expansion> {
         if depth > 64 {
             return Err(CliError::usage("Too many nested Compose path expressions"));
@@ -296,14 +285,14 @@ impl Project<'_> {
                 };
                 if let Some(default) = op.strip_prefix('-') {
                     if var.is_none() {
-                        var = Some(self.expand_at(default, depth + 1, names)?);
+                        var = Some(self.expand_at(default, depth + 1, names, names_only)?);
                     }
                 } else if let Some(alternate) = op.strip_prefix('+') {
                     if var.is_some() {
-                        var = Some(self.expand_at(alternate, depth + 1, names)?);
+                        var = Some(self.expand_at(alternate, depth + 1, names, names_only)?);
                     }
                 } else if op.starts_with('?') {
-                    if var.is_none() {
+                    if var.is_none() && !names_only {
                         return Err(CliError::usage(format!("Set {name} for this Compose path")));
                     }
                 } else if !op.is_empty() {

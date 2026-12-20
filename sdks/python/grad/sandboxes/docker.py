@@ -19,7 +19,6 @@ import threading
 import time
 import urllib.parse
 import uuid
-import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -1307,7 +1306,7 @@ class DockerSandbox(Sandbox):
                 self._temp_dir = None
 
 
-# Compose environment policy v2, shared with the CLI in envs_verify.rs.
+# Compose environment policy, shared with the CLI in envs_verify.rs.
 _COMPOSE_HOST_KEYS = frozenset((
     "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SHELL", "IFS", "ENV", "BASH_ENV", "COMSPEC", "SYSTEMROOT", "WINDIR",
     "PROGRAMDATA", "PROGRAMFILES", "PROGRAMW6432", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
@@ -1317,6 +1316,7 @@ _COMPOSE_HOST_KEYS = frozenset((
 ))
 _HOST_PREFIXES = ("LD_", "DYLD_", "DOCKER_", "COMPOSE_", "BUILDKIT_", "BUILDX_", "XDG_", "GIT_", "SSH_")
 _PROJECT_EXCEPTIONS = (
+    "DOCKER_REGISTRY", "DOCKER_TAG", "GIT_REPO", "GIT_REF", "SSH_PORT",
     "DOCKER_IMAGE", "DOCKER_IMAGE_TAG", "DOCKER_IMAGE_NAME", "GIT_SHA", "GIT_COMMIT", "GIT_BRANCH", "GIT_TAG", "COMPOSE_VERSION",
 )
 
@@ -1335,7 +1335,8 @@ class DockerProvider(SandboxProvider):
     supports_compose = True
     supports_compose_imports = True
     filters_compose_env = True
-    compose_env_filter_version = 2
+    # Minimums are cumulative. v3 adds registry, tag, repository, ref and port keys to v2.
+    compose_env_filter_version = 3
     supports_snapshots = True
 
     def __init__(
@@ -1529,6 +1530,14 @@ class DockerProvider(SandboxProvider):
 
     def _create_compose(self, spec: SandboxSpec, *, rollout_id: str | None) -> DockerSandbox:
         del rollout_id
+        task_env = dict(spec.env)
+        for key in task_env:
+            if not _compose_task_variable(key):
+                raise SandboxError(
+                    f"Reserved or invalid Compose key {key!r}. Rename it and its references "
+                    "or set it in the service's environment block.",
+                    code="invalid_spec",
+                )
         short_id = uuid.uuid4().hex[:12]
         sandbox_id = f"sbx_{short_id}"
         project = f"grad-sbx-{short_id}"
@@ -1554,13 +1563,7 @@ class DockerProvider(SandboxProvider):
         # Compose interpolates the manifest again on ps and down, including rollback.
         compose_env = os.environ.copy()
         try:
-            ignored = [key for key in spec.env if not _compose_task_variable(key)]
-            if ignored:
-                warnings.warn(
-                    f"Ignoring reserved or invalid Compose keys {ignored!r}. Rename them to use them as project variables.",
-                    stacklevel=3,
-                )
-            compose_env.update((key, value) for key, value in spec.env.items() if key not in ignored)
+            compose_env.update(task_env)
             # Check literal host paths first. Compose resolves YAML merges,
             # includes and extensions before we validate and limit every service.
             validate_compose_yaml(compose_text, project_dir=project_dir)

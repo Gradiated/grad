@@ -499,6 +499,44 @@ test "$4" = "verify" && test "$5" = "$EXPECTED_TASK" && test "$6" = "--oracle" &
 }
 
 #[test]
+fn oracle_checks_minimum_compose_policy_before_starting_python_driver() {
+    let sb = Sandbox::new("compose-policy");
+    let (code, _, stderr) = run(sb.grad(None), &["envs", "init", "example", "--compose"]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::create_dir(sb.path("grad")).unwrap();
+    std::fs::write(
+        sb.path("grad/__init__.py"),
+        "import os\nclass DockerProvider:\n    compose_env_filter_version = int(os.environ['POLICY'])\n",
+    )
+    .unwrap();
+    std::fs::write(sb.path("grad/cli.py"), "print('oracle started')").unwrap();
+    for (key, minimum) in [("GIT_SHA", 2), ("DOCKER_REGISTRY", 3)] {
+        std::fs::write(
+            sb.path("example/task.toml"),
+            format!("[environment.env]\n{key}='sample'\n"),
+        )
+        .unwrap();
+        for version in [minimum - 1, minimum, minimum + 1] {
+            let (code, stdout, stderr) = run(
+                sb.grad(None)
+                    .env("GRAD_PYTHON", "python3")
+                    .env("PYTHONPATH", &sb.dir)
+                    .env("POLICY", version.to_string()),
+                &["envs", "verify", "./example", "--oracle"],
+            );
+            if version < minimum {
+                assert_eq!(code, 2, "{stderr}");
+                assert!(stderr.contains(&format!("policy v{minimum}")), "{stderr}");
+                assert!(!stdout.contains("oracle started"));
+            } else {
+                assert_eq!(code, 0, "{stderr}");
+                assert!(stdout.contains("oracle started"));
+            }
+        }
+    }
+}
+
+#[test]
 fn envs_shell_local_docker_and_compose() {
     let sb = Sandbox::new("shell-all");
 
@@ -522,25 +560,16 @@ RATE = 0.5
 THRESHOLD = 1e-5
 UNUSED = [1, 2]
 OPTIONS = { enabled = true }
-PATH = '/container-only'
-DOCKER_CONTEXT = 'task'
-COMPOSE_PROJECT_NAME = 'task'
+DOCKER_REGISTRY = 'registry.test'
+DOCKER_TAG = 'latest'
+GIT_REPO = 'sample'
+GIT_REF = 'main'
+SSH_PORT = 2222
 DOCKER_IMAGE_TAG = 'v2'
 GIT_SHA = 'abc'
 BASE_SERVICE = 'worker'
 'app.mode' = 'sample'
 'app-mode' = 'sample'
-COMPOSE_COMPATIBILITY = 'task'
-BUILDX_NO_DEFAULT_ATTESTATIONS = 'task'
-BUILDKIT_FUTURE_CONTROL = 'task'
-GIT_TEMPLATE_DIR = 'task'
-XDG_STATE_HOME = 'task'
-SSH_FUTURE_CONTROL = 'task'
-GODEBUG = 'task'
-PROGRAMDATA = 'task'
-HTTPS_PROXY = 'task'
-SSL_CERT_FILE = 'task'
-'ſſh_auth_sock' = 'task'
 "#,
     )
     .unwrap();
@@ -594,9 +623,10 @@ case "$1" in
   compose)
     [ "$PATH" != "/container-only" ] || exit 2
     [ "$DOCKER_CONTEXT" = "caller" ] || exit 2
-    [ "$COMPOSE_PROJECT_NAME" = "caller" ] || exit 2
+    [ "$COMPOSE_PROJECT_NAME" != "task" ] || exit 2
     [ "$DOCKER_IMAGE_TAG" = "v2" ] || exit 2
     [ "$GIT_SHA" = "abc" ] || exit 2
+    [ "$DOCKER_REGISTRY $DOCKER_TAG $GIT_REPO $GIT_REF $SSH_PORT" = "registry.test latest sample main 2222" ] || exit 2
     [ "$GODEBUG $PROGRAMDATA $HTTPS_PROXY $SSL_CERT_FILE" = "caller caller caller caller" ] || exit 2
     if echo "$@" | grep -q " up "; then
       [ "$FAKE_FAIL" = "compose_up" ] && exit 1
@@ -680,28 +710,12 @@ exit 0
                 )
                 .unwrap(),
             )
-            .env("GRAD_TEST_CTX", "wrong"),
+            .env("GRAD_TEST_CTX", "wrong")
+            .env("DOCKER_REGISTRY", "wrong"),
         &["envs", "shell", "./comp-shell", "--json"],
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["mode"], "compose");
-    let data = parse_data(&stdout);
-    let ignored = data["ignored_environment_keys"].as_array().unwrap();
-    assert!(ignored.contains(&json!("ſſh_auth_sock")));
-    assert!(ignored.contains(&json!("DOCKER_CONTEXT")));
-    for key in [
-        "COMPOSE_COMPATIBILITY",
-        "BUILDX_NO_DEFAULT_ATTESTATIONS",
-        "BUILDKIT_FUTURE_CONTROL",
-        "GIT_TEMPLATE_DIR",
-        "XDG_STATE_HOME",
-        "SSH_FUTURE_CONTROL",
-    ] {
-        assert!(ignored.contains(&json!(key)), "{key}");
-    }
-    for key in ["GIT_SHA", "app.mode", "app-mode"] {
-        assert!(!ignored.contains(&json!(key)), "{key}");
-    }
     let log_text2 = std::fs::read_to_string(&docker_log).unwrap();
     let compose: Vec<_> = log_text2
         .lines()
@@ -713,6 +727,36 @@ exit 0
     }
     assert!(log_text2.contains("down -v --remove-orphans --rmi local"));
 
+    let task_file = sb.path("comp-shell/task.toml");
+    let settings = std::fs::read_to_string(&task_file).unwrap();
+    for key in [
+        "PATH",
+        "DOCKER_CONTEXT",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_COMPATIBILITY",
+        "BUILDX_NO_DEFAULT_ATTESTATIONS",
+        "BUILDKIT_FUTURE_CONTROL",
+        "GIT_TEMPLATE_DIR",
+        "XDG_STATE_HOME",
+        "SSH_FUTURE_CONTROL",
+        "GODEBUG",
+        "PROGRAMDATA",
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+        "ſſh_auth_sock",
+    ] {
+        std::fs::write(&task_file, format!("{settings}\n'{key}' = 'private-value'")).unwrap();
+        let (code, _, stderr) = run(
+            compose_cmd().env("GRAD_DOCKER", &fake_docker),
+            &["envs", "shell", "./comp-shell", "--json"],
+        );
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.contains(key) && !stderr.contains("private-value"),
+            "{stderr}"
+        );
+    }
+    std::fs::write(&task_file, settings).unwrap();
     let manifest = sb.path("comp-shell/environment/docker-compose.yaml");
     let original = std::fs::read(&manifest).unwrap();
     for field in [
@@ -757,11 +801,20 @@ exit 0
 services:
   main:
     extends: {file: ../../shared/base.yaml, service: '${BASE_SERVICE}'}
+    labels:
+      selector: "${GRAD_REQUIRED_23:?}/${BASE_SERVICE:-${UNUSED}}"
+      project: "${COMPOSE_PROJECT_NAME:-${OPTIONS}}"
+configs:
+  from_file: {environment: "${GRAD_EXTRA_KEY_23:?required}"}
 "#,
     )
     .unwrap();
     let (code, _, stderr) = run(
-        compose_cmd().env("GRAD_DOCKER", &fake_docker),
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env_remove("GRAD_REQUIRED_23")
+            .env_remove("GRAD_EXTRA_KEY_23")
+            .env_remove("COMPOSE_PROJECT_NAME"),
         &["envs", "shell", "./comp-shell", "--json"],
     );
     assert_eq!(code, 0, "{stderr}");

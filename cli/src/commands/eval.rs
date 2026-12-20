@@ -728,7 +728,8 @@ async fn harbor_eval(
         "root":harbor_path(root)?, "selection":selection, "max_turns": turns, "tools":tools,
         "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,
         "requires_compose_imports":digest.compose_imports,
-        "requires_compose_env_filter":digest.filtered_compose_env,
+        "requires_compose_env_filter":digest.min_compose_policy > 0,
+        "min_compose_env_filter_version":digest.min_compose_policy,
     });
     if a.plan {
         ctx.out.line(format!(

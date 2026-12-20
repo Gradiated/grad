@@ -514,7 +514,7 @@ services:
         first, retry = docker.call_args_list
         self.assertEqual(first.args[0], retry.args[0] + ["--no-env-resolution"])
 
-    def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
+    def test_compose_rejects_reserved_task_keys_before_invoking_docker(self) -> None:
         protected = (
             "PATH", "Home", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "DOCKER_HOST", "DOCKER_CONFIG", "COMPOSE_FILE",
             "ProgramData", "PROGRAMFILES", "HTTPS_PROXY", "http_proxy", "NO_PROXY", "SSL_CERT_DIR", "SSL_CERT_FILE",
@@ -522,24 +522,38 @@ services:
             "BUILDX_CPU_PROFILE", "GIT_TEMPLATE_DIR", "XDG_STATE_HOME", "BUILDKIT_FUTURE_CONTROL",
             "SSH_FUTURE_CONTROL", "DOCKER_FUTURE_CONTROL",
         )
-        self.assertEqual(DockerProvider.compose_env_filter_version, 2)
+        for name in protected:
+            with self.subTest(key=name), mock.patch("grad.sandboxes.docker.subprocess.run") as docker:
+                spec = SandboxSpec(
+                    compose_yaml="services:\n  main:\n    image: alpine\n",
+                    env={name: "private-value"},
+                )
+                with self.assertRaises(SandboxError) as error:
+                    DockerProvider().create(spec)
+                self.assertEqual(error.exception.code, "invalid_spec")
+                self.assertIn(name, str(error.exception))
+                self.assertNotIn("private-value", str(error.exception))
+                docker.assert_not_called()
+
+    def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
+        self.assertGreaterEqual(DockerProvider.compose_env_filter_version, 3)
         project = {
             "CONTEXT": "./task", "DOCKER_IMAGE_TAG": "v2", "GIT_SHA": "abc", "COMPOSE_VERSION": "test",
-            "app.mode": "sample", "app-mode": "sample",
+            "DOCKER_REGISTRY": "registry.test", "DOCKER_TAG": "latest", "GIT_REPO": "sample",
+            "GIT_REF": "main", "SSH_PORT": "2222", "app.mode": "sample", "app-mode": "sample",
         }
         spec = SandboxSpec(
             compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
-            env={**project, **dict.fromkeys(protected, "task")},
+            env=project,
         )
 
         def exercise(failure: str | None) -> None:
-            host = {"CONTEXT": "./host", "RECIPE": "original", "DOCKER_HOST": "caller"}
+            host = {"CONTEXT": "./host", "DOCKER_REGISTRY": "wrong", "RECIPE": "original", "DOCKER_HOST": "caller"}
             with mock.patch.dict(os.environ, host):
                 calls: list[str] = []
 
                 def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
-                    for key in protected:
-                        self.assertEqual(kwargs["env"].get(key), os.environ.get(key))
+                    self.assertEqual(kwargs["env"]["DOCKER_HOST"], "caller")
                     for key, value in project.items():
                         self.assertEqual(kwargs["env"][key], value)
                     if "config" in cmd:
@@ -551,16 +565,12 @@ services:
                     os.environ["RECIPE"] = "changed"
                     return subprocess.CompletedProcess(cmd, int(step == failure), b"container\n", b"")
 
-                with (
-                    mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run),
-                    self.assertWarnsRegex(UserWarning, "Ignoring reserved.*DOCKER_HOST") as warning,
-                ):
+                with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run):
                     if failure:
                         with self.assertRaises(SandboxError):
                             DockerProvider().create(spec)
                     else:
                         DockerProvider().create(spec).close()
-                self.assertEqual(Path(warning.filename).name, "test_sandboxes.py")
                 self.assertEqual(calls, ["up", "down"] if failure == "up" else ["up", "ps", "down"])
 
         for failure in (None, "up", "ps"):

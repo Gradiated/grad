@@ -343,6 +343,11 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             .unwrap_or(id)
             .to_owned()
     });
+    let min_policy = if runtime == "harbor-sandbox" {
+        inputs.min_compose_policy
+    } else {
+        0
+    };
     let plan = json!({
         "paper": p, "experiment":experiment,"target": target, "protocols": protocols,
         "driver": "train.py", "environment_runtime": runtime, "estimated_cost_usd": null, "local_teacher": local_teacher,
@@ -351,7 +356,8 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         "compose_path_variables": inputs.compose_variables,
         "compose_context_sha256": inputs.compose_context_sha256,
         "requires_compose_imports": runtime == "harbor-sandbox" && inputs.compose_imports,
-        "requires_compose_env_filter": runtime == "harbor-sandbox" && inputs.filtered_compose_env,
+        "requires_compose_env_filter": min_policy > 0,
+        "min_compose_env_filter_version": min_policy,
     });
     let unsupported_target = ctx.global.base_url.is_some()
         || ctx.global.api_key.is_some()

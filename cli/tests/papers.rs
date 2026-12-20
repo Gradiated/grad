@@ -1448,6 +1448,24 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
         run(root, &args)["harbor"]["requires_compose_env_filter"],
         true
     );
+    assert_eq!(
+        run(root, &args)["harbor"]["min_compose_env_filter_version"],
+        2
+    );
+    fs::write(
+        &manifest,
+        "[environment.env]\nDOCKER_REGISTRY='v2'\nGIT_REF='abc'\nGIT_SHA='abc'",
+    )
+    .unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    build: ${DOCKER_REGISTRY}/${GIT_REF}",
+    )
+    .unwrap();
+    assert_eq!(
+        run(root, &args)["harbor"]["min_compose_env_filter_version"],
+        3
+    );
     let before = digest();
     fs::write(env.join("v2/abc/Dockerfile"), "FROM scratch").unwrap();
     assert_ne!(digest(), before);
@@ -1457,6 +1475,12 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
         "services:\n  main:\n    build: ${CTX}",
     )
     .unwrap();
+    fs::write(
+        &manifest,
+        "[environment.env]\nDOCKER_PRIVATE='private-value'",
+    )
+    .unwrap();
+    assert_error(root, &args, "reserved or invalid Compose key");
     for value in ["nan", "['x']", "{x = 1}", "2024-01-01"] {
         fs::write(&manifest, format!("[environment.env]\nCTX = {value}")).unwrap();
         assert_error(root, &args, "Quote environment.env.CTX");
@@ -2466,7 +2490,7 @@ fn limited_harbor_eval_only_requires_imports_for_selected_tasks() {
     let task = root.join("tasks/one");
     fs::write(
         task.join("task.toml"),
-        "[metadata]\nname='zzz'\n[environment.env]\nPATH='/container-only'",
+        "[metadata]\nname='zzz'\n[environment.env]\nGIT_SHA='abc'",
     )
     .unwrap();
     let env = task.join("environment");

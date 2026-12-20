@@ -40,7 +40,6 @@ pub struct ParsedTask {
     pub agent_timeout_s: f64,
     pub verifier_timeout_s: f64,
     pub env: toml::Table,
-    pub filtered_compose_env: Vec<String>,
     pub has_tests: bool,
     pub has_solution: bool,
     pub tests_dir: PathBuf,
@@ -151,7 +150,7 @@ impl TaskConfig {
     }
 }
 
-// Compose environment policy v2. Keep the provider, probe and supervisor
+// Compose environment policy. Keep the provider, probe and supervisor
 // in sync when changing which task settings reach a host process.
 const COMPOSE_HOST_KEYS: &str = "
 PATH PATHEXT HOME USERPROFILE HOMEDRIVE HOMEPATH SHELL IFS ENV BASH_ENV COMSPEC SYSTEMROOT WINDIR
@@ -170,7 +169,7 @@ const HOST_PREFIXES: &[&str] = &[
     "GIT_",
     "SSH_",
 ];
-const PROJECT_EXCEPTIONS: &[&str] = &[
+const PROJECT_KEYS_V2: &[&str] = &[
     "DOCKER_IMAGE",
     "DOCKER_IMAGE_TAG",
     "DOCKER_IMAGE_NAME",
@@ -181,34 +180,46 @@ const PROJECT_EXCEPTIONS: &[&str] = &[
     "COMPOSE_VERSION",
 ];
 
-fn compose_task_variable(name: &str) -> bool {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-    {
-        return false;
-    }
-    let key = name.to_ascii_uppercase();
-    PROJECT_EXCEPTIONS.contains(&key.as_str())
-        || (!HOST_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
-            && !COMPOSE_HOST_KEYS
-                .split_ascii_whitespace()
-                .any(|host| key == host))
-}
+const PROJECT_KEYS_V3: &[&str] = &[
+    "DOCKER_REGISTRY",
+    "DOCKER_TAG",
+    "GIT_REPO",
+    "GIT_REF",
+    "SSH_PORT",
+];
 
 impl ParsedTask {
-    pub fn requires_compose_env_filter(&self) -> bool {
-        // Earlier SDKs dropped the exceptions and dotted/dashed keys, even
-        // when they advertised the original boolean filtering capability.
-        self.compose_file.is_some()
-            && (!self.filtered_compose_env.is_empty()
-                || self.env.keys().any(|key| {
-                    key.contains(['.', '-'])
-                        || PROJECT_EXCEPTIONS
-                            .iter()
-                            .any(|name| name.eq_ignore_ascii_case(key))
-                }))
+    /// Validate only selected tasks. A reserved setting must never silently
+    /// fall back to a host value, even through an included file or .env alias.
+    pub fn compose_env_policy(&self) -> CliResult<u8> {
+        if self.compose_file.is_none() {
+            return Ok(0);
+        }
+        let mut minimum = 0;
+        for name in self.env.keys() {
+            let key = name.to_ascii_uppercase();
+            if PROJECT_KEYS_V3.contains(&key.as_str()) {
+                minimum = 3;
+            } else if PROJECT_KEYS_V2.contains(&key.as_str()) {
+                minimum = minimum.max(2);
+            } else if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                || HOST_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+                || COMPOSE_HOST_KEYS
+                    .split_ascii_whitespace()
+                    .any(|host| key == host)
+            {
+                return Err(CliError::usage(format!(
+                    "Task '{}': reserved or invalid Compose key {name:?} in [environment.env]. Rename it and its references or set it in the service's environment block.",
+                    self.name
+                )));
+            } else if name.contains(['.', '-']) {
+                minimum = minimum.max(2);
+            }
+        }
+        Ok(minimum)
     }
 }
 
@@ -525,21 +536,13 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         .or_else(|| dockerfile.as_deref().and_then(detect_dockerfile_workdir))
         .unwrap_or_else(|| "/workspace".into());
 
-    let mut env = parsed
+    let env = parsed
         .get("environment", "env")
         .and_then(TomlVal::as_table)
         .cloned()
         .unwrap_or_default();
 
-    let mut filtered_compose_env = Vec::new();
     let mode = if compose_file.is_some() {
-        env.retain(|name, _| {
-            let allowed = compose_task_variable(name);
-            if !allowed {
-                filtered_compose_env.push(name.to_owned());
-            }
-            allowed
-        });
         "compose"
     } else if image.is_some() {
         "image"
@@ -577,7 +580,6 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         workdir,
         agent_timeout_s,
         verifier_timeout_s,
-        filtered_compose_env,
         env,
         has_tests,
         has_solution,
@@ -610,12 +612,6 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
     if !harbor_dirs.is_empty() {
         for dir in harbor_dirs {
             let task = parse_harbor_task_dir(&dir)?;
-            if !task.filtered_compose_env.is_empty() {
-                warnings.push(format!(
-                    "Task '{}' ignores reserved or invalid Compose keys {:?}. Rename them to use them as project variables.",
-                    task.name, task.filtered_compose_env
-                ));
-            }
             if !task.has_tests {
                 warnings.push(format!(
                     "Task '{}' has no tests/test.sh verifier script.",
@@ -682,7 +678,6 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
             agent_timeout_s: 600.0,
             verifier_timeout_s: 300.0,
             env: toml::Table::new(),
-            filtered_compose_env: Vec::new(),
             has_tests: tests_dir.join("test.sh").is_file(),
             has_solution: solution_dir.join("solve.sh").is_file(),
             tests_dir,
