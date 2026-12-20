@@ -2,7 +2,6 @@
 
 import json
 import os
-import select
 import subprocess
 import sys
 import tempfile
@@ -199,6 +198,50 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(login.token(), "grada_next")
             exchange.assert_called_once()
 
+    def test_interrupt_after_result_cannot_replay_a_rejected_grant(self):
+        for timed in (False, True):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+
+            def interrupted_finish(pending):
+                pending.set_result("grada_old")
+                raise KeyboardInterrupt
+
+            with self.subTest(timed=timed), patch.object(
+                login, "_exchange", side_effect=[("grada_old", 60), ("grada_new", 60)]
+            ):
+                with patch.object(login, "_finish", side_effect=interrupted_finish), self.assertRaises(KeyboardInterrupt):
+                    login.token()
+                deadline = time.monotonic() + 2 if timed else None
+                self.assertEqual(login.token(rejected="grada_old", deadline=deadline), "grada_new")
+
+    def test_training_waits_for_publication_before_using_saved_grant(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        # A renewal has saved its result but has not yet finished notifying callers.
+        pending = login._pending = Future()
+        login._save(("grada_new", 60), time.monotonic())
+        with patch.object(pending, "result", return_value="grada_new") as wait:
+            self.assertEqual(login.token(), "grada_new")
+            wait.assert_called_once()
+
+    def test_interrupted_worker_start_cannot_launch_an_untracked_helper(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        workers = []
+        start = threading.Thread.start
+
+        def interrupted_start(worker):
+            workers.append(worker)
+            start(worker)
+            raise KeyboardInterrupt
+
+        with patch.object(login, "_exchange", return_value=("grada_new", 60)) as exchange:
+            with patch.object(threading.Thread, "start", interrupted_start), self.assertRaises(KeyboardInterrupt):
+                login.token(deadline=time.monotonic() + 2)
+            workers[0].join(timeout=2)
+            self.assertFalse(workers[0].is_alive())
+            exchange.assert_not_called()
+            self.assertEqual(login.token(), "grada_new")
+            exchange.assert_called_once()
+
     def test_worker_start_failure_is_a_retryable_login_error(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with patch("grad._login.threading.Thread.start", side_effect=RuntimeError), self.assertRaises(grad.GradConfigError):
@@ -255,8 +298,21 @@ class HelperTests(unittest.TestCase):
 class CliLoginTests(unittest.TestCase):
     def test_pipe_read_without_poll(self):
         with subprocess.Popen([sys.executable, "-c", "print('ok')"], stdout=subprocess.PIPE) as child:
-            with patch.dict(sys.modules, {"select": SimpleNamespace(select=select.select)}):
+            with patch.dict(sys.modules, {"select": SimpleNamespace()}):
                 self.assertEqual(_read_output(child, time.monotonic() + 3), b"ok\n")
+
+    def test_second_interrupt_reaps_the_helper(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch("grad._login.subprocess.Popen") as popen, patch(
+            "grad._login._read_output", side_effect=[KeyboardInterrupt, KeyboardInterrupt]
+        ):
+            child = popen.return_value.__enter__.return_value
+            child.returncode = None
+            with self.assertRaises(KeyboardInterrupt):
+                login.token()
+            child.kill.assert_called_once()
+            child.wait.assert_called_once()
+            self.assertIsNone(login._pending)
 
     def test_notebook_interrupt_allows_the_helper_to_finish_before_retry(self):
         fake_cli = Path(__file__).resolve().parents[3] / "spec/fixtures/auth/cli"

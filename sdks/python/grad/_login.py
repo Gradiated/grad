@@ -42,6 +42,9 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
         poller = select.poll() if hasattr(select, "poll") else None
         if poller is not None:
             poller.register(fd, select.POLLIN)
+        else:
+            # select() cannot handle high-numbered file descriptors.
+            os.set_blocking(fd, False)
 
     while len(data) <= 65536:
         remaining = until - time.monotonic()
@@ -56,12 +59,12 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
                 if size == 0:
                     time.sleep(min(0.01, remaining))
                     continue
-            elif poller is None:
-                if not select.select([fd], [], [], remaining)[0]:
-                    raise subprocess.TimeoutExpired("grad", 65)
-            elif not poller.poll(remaining * 1000):
+            elif poller is not None and not poller.poll(remaining * 1000):
                 raise subprocess.TimeoutExpired("grad", 65)
             chunk = os.read(fd, size)
+        except BlockingIOError:
+            time.sleep(min(0.01, remaining))
+            continue
         except BrokenPipeError:
             break
         if not chunk:
@@ -86,6 +89,13 @@ class CliLogin:
         self._grant: tuple[str, float] | None = None
         self._pending: Future[str | None] | None = None
 
+    def _in_flight(self) -> Future[str | None] | None:
+        # An interrupt can land after notification but before detachment.
+        # A completed future must never bypass expiry or a rejected grant.
+        if self._pending is not None and self._pending.done():
+            self._pending = None
+        return self._pending
+
     def _cached(self, now: float, rejected: str | None) -> str | None:
         if self._grant is None:
             return None
@@ -100,10 +110,10 @@ class CliLogin:
             if deadline is None:
                 with self._lock:
                     now = time.monotonic()
-                    if cached := self._cached(now, rejected):
-                        return cached
-                    pending = self._pending
+                    pending = self._in_flight()
                     if pending is None:
+                        if cached := self._cached(now, rejected):
+                            return cached
                         owner = pending = Future()
                         self._grant = None
                         self._pending = pending
@@ -139,8 +149,8 @@ class CliLogin:
             now = time.monotonic()
             if now >= deadline:
                 raise TimeoutError("timed out")
-            if self._pending is not None:
-                return self._pending
+            if active := self._in_flight():
+                return active
             pending: Future[str | None] = Future()
             if cached := self._cached(now, rejected):
                 pending.set_result(cached)
@@ -172,6 +182,11 @@ class CliLogin:
 
     def _refresh(self, pending: Future[str | None], started: float) -> None:
         try:
+            # Timed callers start a worker under this lock. If the caller was
+            # interrupted before registering it, do not rotate the login.
+            with self._lock:
+                if self._pending is not pending:
+                    return
             grant = self._exchange()
             with self._lock:
                 if self._pending is pending:
@@ -198,10 +213,15 @@ class CliLogin:
                 output = _read_output(child, until)
             except (KeyboardInterrupt, SystemExit):
                 # Let the CLI finish saving its rotated login before unwinding.
+                # A partial response cannot be validated, so discard the drain.
                 try:
                     _read_output(child, until)
                 except Exception:
-                    child.kill()
+                    pass
+                finally:
+                    if child.returncode is None:
+                        child.kill()
+                        child.wait()
                 raise
             except Exception:
                 child.kill()
