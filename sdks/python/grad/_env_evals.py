@@ -287,12 +287,19 @@ def create_env_eval(
                 raise ValueError("Pass dataset= (a dataset name) or tasks=[Task, ...], or give the environment tasks=.")
             listed = tasks_of(tasks if tasks is not None else env.tasks)
             eval_name = h.check_slug(name or "agent-eval", "eval name")
-            records = [t.to_dict() | ({"id": t.id} if t.id else {}) for t in listed]
             # Push appends. Isolate each selection, but keep explicit retries stable.
             key = idempotency_key or uuid.uuid4().hex
             fingerprint = hashlib.sha256(json.dumps([key, eval_name]).encode())
-            for record in records:
-                fingerprint.update(json.dumps(record, default=str).encode())
+            records: list[dict[str, Any]] = []
+            for task in listed:
+                record = task.to_dict()
+                if task.id:
+                    record["id"] = task.id
+                # Use the same key order on the wire and in the retry identity,
+                # including nested fixture and grading metadata.
+                encoded = json.dumps(record, sort_keys=True, allow_nan=False)
+                fingerprint.update(encoded.encode())
+                records.append(json.loads(encoded))
             digest = fingerprint.hexdigest()[:24]
             dataset = f"{eval_name[:33]}-tasks-{digest}"
             uploaded = client.datasets.push(dataset, records, idempotency_key=f"tasks-{digest}")
