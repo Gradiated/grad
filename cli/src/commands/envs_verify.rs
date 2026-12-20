@@ -365,15 +365,22 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
     let parsed = SimpleToml::parse(&toml_text)
         .map_err(|e| CliError::usage(format!("invalid TOML in {}: {}", toml_path.display(), e)))?;
 
-    let default_name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("task")
-        .to_string();
-    let name = parsed
-        .get_str("metadata", "name")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(default_name);
+    // Harbor takes the resolved directory name for absent or falsey names.
+    // Read the original TOML type so integer IDs don't round through f64.
+    let config: toml::Value = toml::from_str(&toml_text)
+        .map_err(|_| CliError::usage(format!("Invalid TOML in {}", toml_path.display())))?;
+    let name = match config.get("metadata").and_then(|v| v.get("name")) {
+        Some(toml::Value::String(name)) if !name.is_empty() => name.clone(),
+        Some(toml::Value::Integer(value)) if *value != 0 => value.to_string(),
+        Some(toml::Value::Float(value)) if *value != 0.0 => format!("{value:?}"),
+        Some(toml::Value::Boolean(true)) => "True".into(),
+        _ => dir
+            .canonicalize()?
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("task")
+            .to_owned(),
+    };
 
     let agent_timeout_s = parsed
         .get_f64("agent", "timeout_sec")

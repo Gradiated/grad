@@ -2860,7 +2860,7 @@ impl DockerIgnore {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             // A plain file named "environment" has no nested ignore file.
-            Err(_) if path.parent().is_some_and(Path::is_file) => return Ok(Self::default()),
+            Err(_) if path.ancestors().skip(1).any(Path::is_file) => return Ok(Self::default()),
             Err(e) => return Err(Error::io(path, e)),
         }
         let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
@@ -2969,7 +2969,7 @@ fn compile_ignore_pattern(pattern: &str) -> Result<regex_lite::Regex, regex_lite
                             continue;
                         }
                     }
-                    if c == '[' {
+                    if c == '[' || c == '\\' {
                         expr.push('\\');
                     }
                     expr.push(c);
@@ -3286,6 +3286,12 @@ mod env_bundle_tests {
         // A regular file named environment cannot contain a nested .dockerignore.
         std::fs::write(src.join("environment"), "notes").unwrap();
         pack_environment_dir(&src).unwrap();
+        assert!(
+            DockerIgnore::from_file(&src.join("environment/sub/.dockerignore"))
+                .unwrap()
+                .rules
+                .is_empty()
+        );
         std::fs::remove_file(src.join("environment")).unwrap();
         std::fs::create_dir_all(src.join("environment/bin")).unwrap();
         std::fs::create_dir_all(src.join("environment/ignored_sub")).unwrap();

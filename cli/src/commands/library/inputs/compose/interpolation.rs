@@ -1,12 +1,59 @@
 //! Compose substitutions in local paths. Never evaluate shell commands.
-use super::{CliError, CliResult, Project};
+use super::{BTreeSet, CliError, CliResult, Project};
 
 impl Project<'_> {
     pub(super) fn expand(&self, value: &str) -> CliResult<String> {
-        self.expand_at(value, 0)
+        let mut names = BTreeSet::new();
+        let result = self.expand_at(value, 0, &mut names)?;
+        self.variables.borrow_mut().extend(names);
+        Ok(result)
     }
 
-    fn expand_at(&self, value: &str, depth: usize) -> CliResult<String> {
+    pub(super) fn path_hint(&self, expression: &str, error: CliError) -> CliError {
+        let mut names = BTreeSet::new();
+        let _ = self.expand_at(expression, 0, &mut names);
+        if names.is_empty() {
+            return error;
+        }
+        error.hint(format!(
+            "Check Compose path variables: {}",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ))
+    }
+
+    pub(super) fn read_defaults(
+        &mut self,
+        text: &str,
+        inherited: &BTreeSet<String>,
+    ) -> CliResult<()> {
+        // Let dotenvy handle quoting, comments and multiline records, but defer
+        // substitutions to our project-scoped lookup. A backslash before $
+        // survives only inside single quotes, where Compose treats $ literally.
+        let escaped = text
+            .trim_start_matches('\u{feff}')
+            .replace("\\$", "$$")
+            .replace('$', "\\$");
+        for pair in dotenvy::from_read_iter(escaped.as_bytes()) {
+            let (name, value) =
+                pair.map_err(|_| CliError::usage("Invalid Compose environment file"))?;
+            if !inherited.contains(&name) {
+                let expanded = self
+                    .expand_at(&value.replace("\\$", "$$"), 0, &mut BTreeSet::new())
+                    .map_err(|_| {
+                        CliError::usage("Invalid variable expression in Compose environment file")
+                    })?;
+                self.defaults.insert(name, expanded);
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_at(
+        &self,
+        value: &str,
+        depth: usize,
+        names: &mut BTreeSet<String>,
+    ) -> CliResult<String> {
         if depth > 64 {
             return Err(CliError::usage("Too many nested Compose path expressions"));
         }
@@ -34,7 +81,7 @@ impl Project<'_> {
                 .unwrap_or(expression.len());
             let name = &expression[..end];
             rest = &expression[end..];
-            self.variables.borrow_mut().insert(name.to_owned());
+            names.insert(name.to_owned());
             // The provider overlays task variables on the process environment.
             let mut var = self
                 .task_env
@@ -53,11 +100,11 @@ impl Project<'_> {
                 };
                 if let Some(default) = op.strip_prefix('-') {
                     if var.is_none() {
-                        var = Some(self.expand_at(default, depth + 1)?);
+                        var = Some(self.expand_at(default, depth + 1, names)?);
                     }
                 } else if let Some(alternate) = op.strip_prefix('+') {
                     if var.is_some() {
-                        var = Some(self.expand_at(alternate, depth + 1)?);
+                        var = Some(self.expand_at(alternate, depth + 1, names)?);
                     }
                 } else if op.starts_with('?') {
                     if var.is_none() {

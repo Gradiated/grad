@@ -676,7 +676,7 @@ async fn harbor_eval(
     {
         return Err(CliError::usage("Harbor uses task verifiers. Use positive limits, samples and token budgets without rubric or gate overrides."));
     }
-    let (tasks, _) = super::envs_verify::validate_directory_native(root)?;
+    let (mut tasks, _) = super::envs_verify::validate_directory_native(root)?;
     if tasks.is_empty()
         || tasks.iter().any(|t| {
             !t.has_tests
@@ -688,13 +688,26 @@ async fn harbor_eval(
             "Each Harbor task needs task.toml, instruction.md and tests/test.sh.",
         ));
     }
-    let count = a.limit.map_or(tasks.len(), |n| tasks.len().min(n as usize));
-    // Match benchmark.py's selection before checking provider capabilities.
-    let mut tasks = tasks;
-    tasks.sort_by(|a, b| a.name.cmp(&b.name));
-    let digest = super::library::task_digest(root, &tasks[..count])?;
+    // Select once. The driver loads exactly these directories and verifies
+    // their IDs instead of rediscovering, sorting and limiting the suite.
+    tasks.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+    if let Some(limit) = a.limit {
+        tasks.truncate(limit as usize);
+    }
+    let count = tasks.len();
+    if let Some(pair) = tasks.windows(2).find(|pair| pair[0].name == pair[1].name) {
+        return Err(CliError::usage(format!(
+            "Duplicate Harbor task name: {}",
+            pair[0].name
+        )));
+    }
+    let mut selection = Vec::with_capacity(count);
+    for task in &tasks {
+        selection.push(json!({"name": task.name, "path": task.path.canonicalize()?}));
+    }
+    let digest = super::library::task_digest(root, &tasks)?;
     let harbor = json!({
-        "root":root.canonicalize()?, "max_turns": turns, "tools":tools,
+        "root":root.canonicalize()?, "selection":selection, "max_turns": turns, "tools":tools,
         "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,
         "requires_compose_imports":digest.compose_imports,
     });

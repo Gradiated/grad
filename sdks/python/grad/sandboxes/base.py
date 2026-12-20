@@ -103,7 +103,8 @@ def _compile_dockerignore_pattern(pattern: str) -> re.Pattern[str]:
                     end += 1
                     members.append(re.escape(pattern[end]))
                 else:
-                    members.append(pattern[end])
+                    member = pattern[end]
+                    members.append(member if member == "-" or (member == "^" and not members and not negate) else re.escape(member))
                 end += 1
             if end == n:
                 parts.append(re.escape(ch))

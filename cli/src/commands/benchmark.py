@@ -79,22 +79,28 @@ def resolve_model(client, ref):
 
 def harbor_environment(client, spec, request, stack):
     """Keep local paths, private metadata, verifiers and solutions off the wire."""
-    tasks = sorted(grad.load_harbor(spec["root"]), key=lambda task: task.name)
-    tasks = tasks[: request.get("limit")]
+    tasks = []
+    for selected in spec["selection"]:
+        path = Path(selected["path"])
+        loaded = grad.load_harbor(path)
+        if len(loaded) != 1 or loaded[0].path != path or loaded[0].name != selected["name"]:
+            raise ValueError(f"Harbor task {path} differs from the plan. Run grad eval --plan again.")
+        tasks.append(loaded[0])
     # The installed SDK may predate the CLI's glob parser. Fail before
     # opening a paid session if it cannot pack a verifier or build context.
     from grad.sandboxes.base import DockerIgnore
 
     for task in tasks:
         roots = [task.tests_dir]
-        if task.spec.dockerfile:
-            roots.append(Path(task.spec.dockerfile).resolve().parent)
+        manifest = task.spec.compose_file or task.spec.dockerfile
+        if manifest:
+            roots.append(Path(manifest).resolve().parent)
         for directory in roots:
             try:
                 DockerIgnore.from_file(directory / ".dockerignore")
             except re.error as exc:
                 raise ValueError(
-                    f"Cannot parse {directory}/.dockerignore. Update grad-sdk or simplify the pattern."
+                    f"Cannot parse {directory}/.dockerignore. Check the pattern and SDK compatibility."
                 ) from exc
     env = grad.HarborEnvironment(
         tasks, tools=spec["tools"], max_turns=spec["max_turns"]

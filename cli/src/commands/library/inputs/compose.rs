@@ -132,7 +132,8 @@ impl Inputs {
             return Err(CliError::usage("The Harbor sandbox requires a literal relative Compose mount inside the project. Absolute and home-relative paths are unsupported."));
         }
         let mut root = project.to_owned();
-        let imported = project.canonicalize()? != boundary;
+        let declaring_dir = project.canonicalize()?;
+        let imported = declaring_dir != boundary;
         for part in Path::new(source).components() {
             match part {
                 std::path::Component::Normal(name) => root.push(name),
@@ -168,7 +169,7 @@ impl Inputs {
             return Ok(());
         }
         if root != project && root.is_symlink() {
-            if root.canonicalize()? == boundary {
+            if root.canonicalize()? == declaring_dir {
                 return Err(CliError::usage(format!("Recursive Compose mount {source}")));
             }
             self.files.insert(root.clone(), Kind::Link);
@@ -257,43 +258,20 @@ impl Project<'_> {
                 paths.push(path);
             }
         }
-        // A single parser lets later files reference earlier variables.
-        // Separate files even when the previous one has no trailing newline.
-        let mut combined = Vec::new();
+        let inherited = self.defaults.keys().cloned().collect();
         for path in paths {
             let path = compose_input(self.suite, self.root, &path)?;
-            let bytes = fs::read(&path)
+            let text = fs::read_to_string(&path)
                 .map_err(|_| CliError::usage("Cannot read Compose environment file"))?;
-            combined.extend_from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
-            combined.push(b'\n');
+            self.read_defaults(&text, &inherited)?;
             inputs.file(path);
-        }
-        let defaults = dotenvy::from_read_iter(combined.as_slice())
-            .collect::<Result<BTreeMap<_, _>, _>>()
-            .map_err(|_| CliError::usage("Invalid Compose environment file"))?;
-        for (name, value) in defaults {
-            self.defaults.entry(name).or_insert(value);
         }
         Ok(())
     }
 
     fn input(&self, path: &Path, expression: &str) -> CliResult<PathBuf> {
-        compose_input(self.suite, self.root, path).map_err(|error| {
-            let variables = self.variables.borrow();
-            let names: Vec<_> = variables
-                .iter()
-                .filter(|name| expression.contains(name.as_str()))
-                .map(String::as_str)
-                .collect();
-            if names.is_empty() || !expression.contains('$') {
-                error
-            } else {
-                error.hint(format!(
-                    "Check Compose path variables: {}",
-                    names.join(", ")
-                ))
-            }
-        })
+        compose_input(self.suite, self.root, path)
+            .map_err(|error| self.path_hint(expression, error))
     }
 
     fn import(&self, dir: &Path, name: &str) -> CliResult<PathBuf> {

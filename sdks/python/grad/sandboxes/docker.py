@@ -401,6 +401,10 @@ def _unquote_yaml_scalar(raw: str) -> str:
 
 def _parse_yaml_value(raw: str) -> Any:
     s = raw.strip()
+    # Compose's merge tags can prefix flow values as well as block lists.
+    # Inspect literal replacement mounts before resolving the complete model.
+    if s.startswith(("!override ", "!reset ")):
+        s = s.split(None, 1)[1]
     if not s or s in ("null", "Null", "NULL", "~"):
         return None
     if s in ("true", "True", "TRUE"):
@@ -483,6 +487,8 @@ def _parse_yaml_block(lines: list[tuple[int, str]], idx: int, base_indent: int) 
             continue
         key, val_str = kv
         idx += 1
+        if val_str in ("!override", "!reset"):
+            val_str = ""
         if val_str in ("|", ">", "|-", ">-", "|+", ">+"):
             block_lines: list[str] = []
             while idx < len(lines) and lines[idx][0] > map_indent:
@@ -555,7 +561,8 @@ def _validate_relative_bind_source(svc_name: str, source: str, project_dir: Path
             code="unsafe_compose_spec",
         )
     parts = PurePosixPath(source).parts
-    if not parts or any(part == ".." for part in parts):
+    # "." is the project itself, including normalized binds from subprojects.
+    if any(part == ".." for part in parts):
         raise SandboxError(
             f"Compose service {svc_name!r} uses path-escaping bind mount {source!r} in 'volumes'.",
             status=422,
@@ -1473,6 +1480,10 @@ class DockerProvider(SandboxProvider):
         ]
         try:
             result = subprocess.run(cmd, capture_output=True, env=env, timeout=60, check=False)
+            if result.returncode and b"--no-env-resolution" in result.stderr and b"unknown flag" in result.stderr:
+                # Earlier Compose v2 can render JSON without this optimization.
+                # Still validate the resolved services, including YAML merges.
+                result = subprocess.run(cmd[:-1], capture_output=True, env=env, timeout=60, check=False)
             if result.returncode:
                 raise SandboxError("Could not resolve Compose services. Check 'docker compose config' locally.", code="invalid_spec")
             doc = json.loads(result.stdout)

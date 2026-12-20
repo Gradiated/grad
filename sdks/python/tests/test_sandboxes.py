@@ -495,6 +495,25 @@ services:
         docker.assert_called_once()
         self.assertIn("config", docker.call_args.args[0])
 
+    def test_tagged_volume_lists_still_check_literal_mounts(self) -> None:
+        template = "services:\n  main:\n    extends: {file: base.yaml, service: app}\n    volumes: "
+        for mounts in ("!reset []", "!override ['./data:/data']", "!override\n      - .:/project"):
+            self.assertEqual(validate_compose_yaml(template + mounts), ["main"])
+        for mounts in ("!override ['../outside:/data']", "!override\n      - /outside:/data"):
+            with self.assertRaises(SandboxError):
+                validate_compose_yaml(template + mounts)
+
+    def test_older_compose_still_validates_rendered_services(self) -> None:
+        spec = SandboxSpec(compose_yaml="services:\n  main:\n    image: alpine\n")
+        unsupported = subprocess.CompletedProcess([], 1, b"", b"unknown flag: --no-env-resolution")
+        rendered = subprocess.CompletedProcess([], 0, b'{"services":{"main":{"network_mode":"host"}}}', b"")
+        with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=[unsupported, rendered]) as docker:
+            with self.assertRaises(SandboxError) as error:
+                DockerProvider().create(spec)
+        self.assertEqual(error.exception.code, "unsafe_compose_spec")
+        first, retry = docker.call_args_list
+        self.assertEqual(first.args[0], retry.args[0] + ["--no-env-resolution"])
+
     def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
         spec = SandboxSpec(
             compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
@@ -785,6 +804,15 @@ class Batch3SandboxUnitTests(unittest.TestCase):
             with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
                 self.assertIn("artifact1.txt", tf.getnames())
                 self.assertNotIn("artifact].txt", tf.getnames())
+
+    def test_non_posix_class_backslashes_are_literal(self) -> None:
+        from grad.sandboxes.base import DockerIgnore
+
+        with mock.patch("grad.sandboxes.base.os.name", "nt"):
+            rules = DockerIgnore.from_text(r"out[\d].txt")
+        self.assertTrue(rules.is_ignored("outd.txt"))
+        self.assertTrue(rules.is_ignored("out\\.txt"))
+        self.assertFalse(rules.is_ignored("out1.txt"))
 
     def test_dockerignore_and_compressed_64mib_cap(self) -> None:
         from grad.sandboxes.base import DockerIgnore, MAX_CONTEXT_BYTES, pack_directory_tar_gz
