@@ -9,6 +9,7 @@ record's own fields.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,7 @@ __all__ = [
     "PreferencePair",
     "Record",
     "Task",
+    "load_tasks",
     "TokenSegment",
     "Trajectory",
     "TrajectoryInput",
@@ -400,6 +402,38 @@ class Triplet:
         if self.metadata is not None:
             out["metadata"] = self.metadata
         return out
+
+
+def load_tasks(path: str | Path) -> list[Task]:
+    """Read JSONL tasks. Only prompt/messages go to the policy.
+
+    Use seed for initial state or pinned fixture references. Trusted setup
+    materializes those references into an attempt-local handle. The runner
+    never mounts a dataset, downloads a revision or executes row contents.
+    """
+    tasks = []
+    with Path(path).open(encoding="utf-8") as source:
+        for index, line in enumerate(source, 1):
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("expected an object")
+                task = Task.from_dict(row)
+                # Additional columns (e.g. rejected answers) are private by default.
+                for key in row.keys() - {"prompt", "messages", "answer", "expected_output", "id", "max_turns", "seed", "metadata"}:
+                    if key in task.metadata:
+                        raise ValueError(f"duplicate metadata key {key}")
+                    task.metadata[key] = row[key]
+                if bool(task.prompt and task.prompt.strip()) == bool(task.messages):
+                    raise ValueError("provide one prompt or messages")
+                if task.id is None:
+                    task.id = str(index)
+                tasks.append(task)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{path}:{index}: {exc}") from exc
+    if not tasks:
+        raise ValueError(f"{path}: empty task dataset")
+    return tasks
 
 
 @dataclass

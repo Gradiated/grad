@@ -232,17 +232,38 @@ impl Library {
         Ok(())
     }
 
+    // Only trim packages that explicitly declare a self-contained Python file.
+    // Older adapters may import helpers or read files from their Harbor package.
+    fn standalone_adapter(&self, path: &str) -> CliResult<bool> {
+        let manifest = format!("{path}/task.toml");
+        if !self.is_file(&manifest) {
+            return Ok(false);
+        }
+        let raw = self.read(&manifest)?;
+        let task: toml::Value = toml::from_str(&String::from_utf8_lossy(&raw))
+            .map_err(|e| CliError::usage(format!("{manifest}: {e}")))?;
+        let spec = task.get("metadata").and_then(|v| v.get("openfrontier"));
+        let field = |key: &str| spec.and_then(|v| v.get(key)).and_then(|v| v.as_str());
+        Ok(field("runtime") == Some("python") && field("adapter") == Some("environment.py"))
+    }
+
     fn checkout(&self, name: &str, root: &Path) -> CliResult<Paper> {
         let paper = self.paper(name)?;
         self.copy("papers/_shared/", root)?;
         self.copy(&format!("papers/{name}/"), root)?;
         let mut paths = std::collections::BTreeSet::new();
+        let mut adapters = std::collections::BTreeSet::new();
         for selected in
             std::iter::once(None).chain(paper.experiments.keys().map(|name| Some(name.as_str())))
         {
             let config = paper.clone().select(selected)?;
             if let Some(env) = config.environment {
-                paths.insert(format!("environments/{env}"));
+                let path = format!("environments/{env}");
+                if config.dataset.is_some() && self.standalone_adapter(&path)? {
+                    adapters.insert(path);
+                } else {
+                    paths.insert(path);
+                }
             }
             if let Some(data) = config.dataset {
                 paths.insert(format!("datasets/{data}"));
@@ -250,6 +271,11 @@ impl Library {
             for benchmark in config.benchmarks {
                 paths.insert(format!("benchmarks/{benchmark}"));
             }
+        }
+        // An experiment without a separate dataset still needs the entire package.
+        for path in adapters.difference(&paths) {
+            let file = format!("{path}/environment.py");
+            self.write_file(&file, &file, root)?;
         }
         for path in paths {
             self.copy(&format!("{path}/"), &root.join(path))?;
@@ -361,7 +387,11 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
                     "Review prepare.py, then run uv run prepare.py".to_string()
                 }
             } else if staging.join("task.toml").is_file() {
-                let packer = "papers/_shared/pack_harbor.py";
+                let packer = if lib.is_file("environments/pack_harbor.py") {
+                    "environments/pack_harbor.py"
+                } else {
+                    "papers/_shared/pack_harbor.py"
+                };
                 if staging.join("tasks.jsonl").is_file()
                     && lib.is_file(packer)
                     && !staging.join("pack_harbor.py").exists()

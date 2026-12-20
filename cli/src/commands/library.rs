@@ -144,7 +144,24 @@ impl Paper {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct BenchmarkSource {
+    repo: String,
+    config: String,
+    revision: String,
+    split: String,
+    score: String,
+    validator: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Benchmark {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<BenchmarkSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interaction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aggregation: Option<String>,
     dataset: String,
     samples: i64,
     temperature: f64,
@@ -167,6 +184,34 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
     let b: Benchmark = library_toml::from_str(&raw)
         .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
     validate_slug(&b.dataset)?;
+    let mode = if b.harbor_max_turns.is_some() {
+        "harbor"
+    } else {
+        "direct"
+    };
+    if b.interaction.as_deref().is_some_and(|s| s != mode)
+        || b.aggregation.as_deref().is_some_and(|s| s != "mean")
+    {
+        return Err(CliError::usage(format!(
+            "Expected {mode} interaction and mean aggregation"
+        )));
+    }
+    if let Some(source) = &b.source {
+        if mode != "direct"
+            || b.sampler_max_cost_usd.is_none()
+            || source.revision.len() != 40
+            || !source.revision.bytes().all(|c| c.is_ascii_hexdigit())
+            || [&source.repo, &source.config, &source.split, &source.score]
+                .iter()
+                .any(|s| s.trim().is_empty())
+            || !matches!(
+                source.validator.as_str(),
+                "math_equivalence" | "final_number" | "choice" | "ifeval"
+            )
+        {
+            return Err(CliError::usage("A pinned direct benchmark needs a sampler budget, repo, config, split, full revision, score and supported validator."));
+        }
+    }
     if b.sampler_max_cost_usd
         .is_some_and(|x| !x.is_finite() || x <= 0.)
     {
@@ -199,7 +244,7 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
 }
 
 pub(super) enum BenchmarkRun {
-    Imported(Option<f64>),
+    Imported(Option<f64>, serde_json::Value),
     Harbor {
         root: PathBuf,
         turns: u32,
@@ -241,7 +286,12 @@ pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Ben
             budget,
         }
     } else {
-        BenchmarkRun::Imported(b.sampler_max_cost_usd)
+        if b.source.is_some()
+            && (a.env.is_some() || a.dataset.as_ref().is_some_and(|d| d != &b.dataset))
+        {
+            return Err(CliError::usage("This benchmark pins its own dataset. Use --dataset without --benchmark for custom records."));
+        }
+        BenchmarkRun::Imported(b.sampler_max_cost_usd, json!(b.source))
     };
     a.dataset.get_or_insert(b.dataset);
     a.temperature.get_or_insert(b.temperature);
@@ -293,7 +343,9 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     p.validate()?;
     let experiment = a.experiment.as_deref().unwrap_or("default");
     let (runtime, mut sources) = match &p.environment {
-        Some(name) => inputs::environment_inputs(&Path::new("environments").join(name))?,
+        Some(name) => {
+            inputs::environment_inputs(&Path::new("environments").join(name), p.dataset.is_some())?
+        }
         None => ("dataset", inputs::Inputs::default()),
     };
     if let Some(name) = &p.dataset {
@@ -304,17 +356,26 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         }
         sources.file(Path::new("datasets").join(name).join("train.jsonl"));
     }
-    for name in [
-        "paper.toml",
-        PAPER_DRIVER,
-        "paper_runtime.py",
-        "requirements.txt",
-    ] {
+    for name in ["paper.toml", PAPER_DRIVER, "requirements.txt"] {
         sources.file(name.into());
     }
-    for helper in ["post_training.py", "training.py", "experiments.py"] {
-        if Path::new(helper).exists() {
-            sources.file(helper.into());
+    // A plan never imports user Python. Record sibling scripts and the shared
+    // runtime, including comparisons invoked directly as Python entrypoints.
+    let runtime_dir = Path::new("runtime");
+    if runtime_dir.join("driver.py").is_file() {
+        for entry in fs::read_dir(runtime_dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "py") {
+                sources.file(path);
+            }
+        }
+    } else {
+        sources.file("paper_runtime.py".into());
+    }
+    for entry in fs::read_dir(".")? {
+        let path = PathBuf::from(entry?.file_name());
+        if path.extension().is_some_and(|ext| ext == "py") && path.is_file() {
+            sources.file(path);
         }
     }
     for name in &p.benchmarks {
@@ -486,6 +547,44 @@ experiments = { trial = { variants = ["one"], }, }
     }
 
     #[test]
+    fn pinned_benchmarks_reject_incomplete_or_conflicting_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("benchmark.toml");
+        let body = r#"
+dataset="held-out"
+interaction="direct"
+aggregation="mean"
+samples=1
+temperature=0.0
+max_tokens=512
+sampler_max_cost_usd=1.0
+[source]
+repo="example/data"
+revision="0000000000000000000000000000000000000000"
+split="test"
+config="default"
+validator="choice"
+score="correct"
+"#;
+        fs::write(&path, body).unwrap();
+        assert!(benchmark(&path).is_ok());
+        let mut args = EvalRunArgs {
+            dataset: Some("training".into()),
+            ..Default::default()
+        };
+        assert!(apply_benchmark(&path, &mut args).is_err());
+        for (old, new) in [
+            ("00000000", "HEAD"),
+            ("direct", "harbor"),
+            ("mean", "sum"),
+            ("choice", "unknown"),
+        ] {
+            fs::write(&path, body.replace(old, new)).unwrap();
+            assert!(benchmark(&path).is_err());
+        }
+    }
+
+    #[test]
     fn sampler_budget_is_explicit_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("benchmark.toml");
@@ -501,7 +600,7 @@ experiments = { trial = { variants = ["one"], }, }
         };
         assert!(matches!(
             apply_benchmark(&path, &mut args).unwrap(),
-            BenchmarkRun::Imported(Some(1.5))
+            BenchmarkRun::Imported(Some(1.5), _)
         ));
         assert_eq!(args.dataset.as_deref(), Some("custom"));
     }

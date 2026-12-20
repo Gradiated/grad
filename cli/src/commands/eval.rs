@@ -560,6 +560,7 @@ async fn sampler_eval(
     a: &EvalRunArgs,
     req: PlanEvalRequest,
     budget: f64,
+    source: Value,
 ) -> CliResult {
     let out = &ctx.out;
     if req.rubric.is_some()
@@ -605,6 +606,7 @@ async fn sampler_eval(
         return out.done(&json!({
             "request": req,
             "dataset_version": plan.dataset_version,
+            "source": source, "interaction": "direct", "aggregation": "mean",
             "tasks": plan.estimated_tasks,
             "sampler_max_cost_usd": budget,
         }));
@@ -616,6 +618,7 @@ async fn sampler_eval(
     }
     let mut input = serde_json::to_value(req).unwrap();
     input["dataset_version"] = json!(plan.dataset_version);
+    input["benchmark_source"] = source;
     run_sampler(ctx, c, a, input, budget, Value::Null).await
 }
 
@@ -631,6 +634,17 @@ async fn run_sampler(
     if let Some(key) = &a.idempotency_key {
         input["idempotency_key"] = json!(key);
     }
+    // Keep reproducibility inputs in the result. Do not copy credentials,
+    // retry keys, local paths or the contents of hidden tests into it.
+    let protocol = json!({
+        "interaction": if harbor.is_null() { "direct" } else { "harbor" },
+        "aggregation": "mean", "source": input["benchmark_source"],
+        "dataset": input["dataset"], "dataset_version": input["dataset_version"],
+        "tasks_sha256": harbor["tasks_sha256"], "max_turns": harbor["max_turns"],
+        "tools": harbor["tools"], "samples": input["samples"], "limit": input["limit"],
+        "temperature": input["temperature"], "max_tokens": input["max_tokens"],
+        "thinking": "off",
+    });
     let result = super::library::run_python(
         ctx,
         super::library::Driver::Benchmark(c),
@@ -652,7 +666,7 @@ async fn run_sampler(
             format!("Some answers failed. See grad evals get {id}"),
         ));
     }
-    out.done(&json!({"eval":ev,"sampler_cost_usd":result["cost_usd"]}))
+    out.done(&json!({"eval":ev,"protocol":protocol,"sampler_cost_usd":result["cost_usd"]}))
 }
 
 // A UTF-8 symlink can resolve to a non-UTF-8 directory. Validate the
@@ -726,7 +740,7 @@ async fn harbor_eval(
     let digest = super::library::task_digest(root, &tasks)?;
     let harbor = json!({
         "root":harbor_path(root)?, "selection":selection, "max_turns": turns, "tools":tools,
-        "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,
+        "interaction":"harbor", "aggregation":"mean", "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,
         "requires_compose_imports":digest.compose_imports,
         "requires_compose_env_filter":digest.min_compose_policy > 0,
         "min_compose_env_filter_version":digest.min_compose_policy,
@@ -775,10 +789,10 @@ async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
     } else {
         None
     };
-    let sampler_budget = if let Some(path) = a.benchmark.take() {
+    let sampler = if let Some(path) = a.benchmark.take() {
         use super::library::BenchmarkRun;
         match super::library::apply_benchmark(&path, &mut a)? {
-            BenchmarkRun::Imported(budget) => budget,
+            BenchmarkRun::Imported(budget, source) => budget.map(|cap| (cap, source)),
             BenchmarkRun::Harbor {
                 root,
                 turns,
@@ -802,8 +816,8 @@ async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
         None => None,
     };
     let req = build_request(&a, baseline_eval)?;
-    if let Some(budget) = sampler_budget {
-        return sampler_eval(ctx, &c, &a, req, budget).await;
+    if let Some((budget, source)) = sampler {
+        return sampler_eval(ctx, &c, &a, req, budget, source).await;
     }
     if a.plan {
         let plan = c.evals().plan(&req).await?;
