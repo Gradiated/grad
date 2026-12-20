@@ -234,7 +234,7 @@ Explicit API keys, environment keys and saved profile keys take precedence over 
 
 The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). Ordinary SDK requests, including metadata reads such as `model.versions()`, can also wait for CLI login renewal. The helper has 65 seconds after it starts. Other callers wait up to 70 seconds from the start of renewal, or until their own earlier deadline.
 
-When an ordinary request runs the CLI inline, Ctrl-C gives the CLI time to save the updated login. A third Ctrl-C or an explicit process exit stops the helper. If that interrupts a save you may need to run `grad login` again. For inference, Ctrl-C interrupts the caller while renewal runs in a background thread. Keep Python running for that renewal to finish.
+When an ordinary request runs the CLI inline, Ctrl-C or a Python `SystemExit` gives the CLI the remainder of its timeout to save the updated login. A third Ctrl-C, another interrupt during exit, or a `SystemExit` during that save forces a stop. If that interrupts a save you may need to run `grad login` again. For inference, Ctrl-C interrupts the caller while renewal runs in a background thread. Keep Python running for that renewal to finish.
 
 Inference requests stop waiting at their deadline while the CLI finishes saving the renewed login. When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
 

@@ -33,10 +33,11 @@ class _Renewal(Future[str | None]):
         super().__init__()
         # Bound followers' waits separately from the lifetime of the CLI.
         self.until = time.monotonic() + _HELPER_TIMEOUT + 5
-        # Leave a full helper budget for a late start. A stalled worker
-        # cannot keep a client unusable indefinitely.
+        # Leave a full helper budget for a late start before reclaiming
+        # an abandoned handoff. A live exchange still has exclusive ownership.
         self.retire_at = self.until + _HELPER_TIMEOUT + 5
         self.helper_lock = threading.Lock()
+        self.worker: threading.Thread | None = None
         self.dispatched = False
 
 
@@ -103,10 +104,10 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
     return data
 
 
-def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float) -> None:
-    # Rotation may already have consumed the old credential. Allow one more
-    # Ctrl-C during the save. A third forces a stop, as does an explicit exit.
-    for _ in range(2):
+def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exiting: bool) -> None:
+    # Rotation may already have consumed the old credential. Give the CLI
+    # one chance to finish on exit, and tolerate one extra Ctrl-C otherwise.
+    for _ in range(1 if exiting else 2):
         if child.returncode is not None or time.monotonic() >= until:
             return
         try:
@@ -156,13 +157,14 @@ class CliLogin:
             f"--base-url={base_url}",
         ]
         self._session = session
+        self._grant: tuple[str, float] | None = None
         self._reset()
         _logins.add(self)
 
     def _reset(self) -> None:
-        # A fork inherits locks and grants, but not the renewing thread.
+        # A cached grant keeps its original expiry across fork. Locks and
+        # pending work belong to threads that may exist only in the parent.
         self._lock = threading.RLock()
-        self._grant: tuple[str, float] | None = None
         self._pending: _Renewal | None = None
 
     def _in_flight(self) -> _Renewal | None:
@@ -172,9 +174,14 @@ class CliLogin:
         if pending is None:
             return None
         if not pending.done():
-            limit = pending.retire_at if pending.helper_lock.locked() else pending.until
-            if self._grant is None and time.monotonic() < limit:
-                return pending
+            if self._grant is None:
+                now = time.monotonic()
+                if now < pending.until:
+                    return pending
+                if pending.helper_lock.locked() and (
+                    now < pending.retire_at or (pending.worker is not None and pending.worker.is_alive())
+                ):
+                    return pending
             pending.set_result(self._grant[0] if self._grant else None)
         self._pending = None
         return None
@@ -239,7 +246,14 @@ class CliLogin:
                 if not pending.helper_lock.locked() or now >= pending.until:
                     acquired = None
                     try:
-                        acquired = lock.acquire(blocking=False)
+                        # At the follower limit, let a publisher already in
+                        # the critical section finish within the caller budget.
+                        grace = 0.01 if now >= pending.until else 0.0
+                        if deadline is not None:
+                            grace = min(grace, max(0.0, deadline - time.monotonic()))
+                        acquired = lock.acquire(timeout=grace)
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError("timed out") from None
                         if acquired and self._pending is pending:
                             self._in_flight()
                     finally:
@@ -275,6 +289,7 @@ class CliLogin:
                 with self._lock:
                     if self._pending is not pending:
                         return
+                    pending.worker = threading.current_thread()
                 grant = self._exchange(pending)
                 with self._lock:
                     if self._pending is pending:
@@ -306,9 +321,11 @@ class CliLogin:
             output = _read_output(child, until)
             if child.returncode:
                 raise ValueError
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, SystemExit) as exc:
             if child is not None:
-                _drain_after_interrupt(child, min(time.monotonic() + _HELPER_TIMEOUT, until))
+                _drain_after_interrupt(
+                    child, min(time.monotonic() + _HELPER_TIMEOUT, until), exiting=isinstance(exc, SystemExit)
+                )
             raise
         finally:
             if child is not None:

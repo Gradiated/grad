@@ -295,7 +295,34 @@ class HelperTests(unittest.TestCase):
                 login.token(deadline=time.monotonic() + 1)
             self.assertFalse(lock._is_owned())
 
-    def test_stalled_helper_is_retired_at_hard_limit(self):
+    def test_waiter_allows_publication_at_renewal_limit(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        pending = login._pending = _Renewal()
+        lock = login._lock
+        acquisitions = []
+
+        def acquire(*, timeout):
+            acquisitions.append(timeout)
+            if len(acquisitions) == 2:
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 0.01)
+                login._save(("grada_new", 60), time.monotonic())
+            return lock.acquire(timeout=timeout)
+
+        wait = pending.result
+
+        def at_limit(timeout=None):
+            pending.until = time.monotonic()
+            return wait(timeout=0)
+
+        with patch.object(login, "_lock", SimpleNamespace(acquire=acquire, release=lock.release)), patch.object(
+            pending, "result", side_effect=at_limit
+        ):
+            self.assertEqual(login.token(), "grada_new")
+        self.assertTrue(pending.done())
+        self.assertIsNone(login._pending)
+
+    def test_abandoned_handoff_is_retired_at_hard_limit(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         stale = login._pending = _Renewal()
         stale.until = stale.retire_at = time.monotonic() - 1
@@ -318,7 +345,7 @@ class HelperTests(unittest.TestCase):
             try:
                 self.assertTrue(started.wait(1))
                 pending = login._pending
-                pending.until = time.monotonic() - 1
+                pending.until = pending.retire_at = time.monotonic() - 1
                 for deadline in (None, time.monotonic() + 2):
                     with self.assertRaises(grad.GradConfigError):
                         login.token(deadline=deadline)
@@ -406,14 +433,26 @@ class HelperTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "posix", "uses the shared shell fixture")
 class CliLoginTests(unittest.TestCase):
     def test_fork_resets_inherited_login_locks(self):
-        login = CliLogin("https://training.example", "work", "fixture-session")
-        pending = login._pending = _Renewal()
-        with login._lock, pending.helper_lock:
-            pid = os.fork()
-            if pid == 0:
-                os._exit(int(login._lock._is_owned() or login._pending is not None))
-            self.assertEqual(os.waitpid(pid, 0)[1], 0)
-            self.assertIs(login._pending, pending)
+        # Fork a single-threaded interpreter even when the suite runs in parallel.
+        code = """
+import os, signal, time
+from grad._login import CliLogin, _Renewal
+login = CliLogin("https://training.example", "work", "fixture-session")
+pending = login._pending = _Renewal()
+login._save(("grada_cached", 60), time.monotonic())
+with login._lock, pending.helper_lock:
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(3)
+        assert not login._lock._is_owned() and login._pending is None
+        assert login.token() == "grada_cached"
+        assert login._cached(time.monotonic(), "grada_cached") is None
+        assert login._cached(time.monotonic() + 61, None) is None
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+    assert login._pending is pending
+"""
+        subprocess.run([sys.executable, "-Werror", "-c", code], check=True, timeout=10)
 
     def test_pipe_read_without_poll(self):
         with subprocess.Popen([sys.executable, "-c", "print('ok')"], stdout=subprocess.PIPE) as child:
@@ -428,7 +467,9 @@ class CliLoginTests(unittest.TestCase):
                 raise SystemExit(143)
             return interrupt
 
-        with patch("grad._login.subprocess.Popen") as popen:
+        with patch("grad._login.subprocess.Popen") as popen, patch(
+            "grad._login._read_output", side_effect=subprocess.TimeoutExpired("grad", 65)
+        ):
             child = popen.return_value
             child.returncode = None
             trace = sys.gettrace()
@@ -471,8 +512,28 @@ class CliLoginTests(unittest.TestCase):
             self.assertEqual(children[0].returncode, 0)
             self.assertEqual(len({call.args[1] for call in read.call_args_list}), 1)
 
+    def test_system_exit_allows_a_pending_save(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch("grad._login.subprocess.Popen") as popen:
+            child = popen.return_value
+            child.returncode = None
+
+            def terminate_then_save(process, until):
+                if read.call_count == 1:
+                    raise SystemExit(143)
+                process.returncode = 0
+
+            with patch("grad._login._read_output", side_effect=terminate_then_save) as read:
+                with self.assertRaises(SystemExit) as caught:
+                    login.token()
+            self.assertEqual(caught.exception.code, 143)
+            self.assertEqual(read.call_count, 2)
+            child.kill.assert_not_called()
+            child.stdout.close.assert_called_once()
+            self.assertIsNone(login._pending)
+
     def test_forced_stop_and_system_exit_during_drain(self):
-        for signals in ([KeyboardInterrupt] * 3, [KeyboardInterrupt, SystemExit(143)], [SystemExit(143)]):
+        for signals in ([KeyboardInterrupt] * 3, [KeyboardInterrupt, SystemExit(143)], [SystemExit(143)] * 2):
             login = CliLogin("https://training.example", "work", "fixture-session")
             with self.subTest(count=len(signals)), patch("grad._login.subprocess.Popen") as popen, patch(
                 "grad._login._read_output", side_effect=signals
