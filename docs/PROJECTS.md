@@ -95,9 +95,31 @@ contains aggregate results matched to final release labels in the workspace.
 Only compare scores from the same evaluation ID. These files have SHA-256
 digests in run.json. Export uses the latest 500 metric events and 20 matching
 evaluations. A second export of the same name uses the run ID if available.
-Source is optional, with file digests and copies under source/. Reconstruct the
-captured inputs there if the checkout has moved. Branching with --from runs
-the edited working tree. This flag belongs to compatible drivers.
+Source is optional, with file digests and copies under source/. The launch ID
+ties together the variants started by a single script invocation.
+
+### Fork a result from a clone
+
+Run these commands from the project directory containing `runs/baseline`.
+Use an export that includes source. The checkout can be on a different commit.
+
+```sh
+grad fork . --run baseline --out ../original
+grad fork . --run baseline --step 32 --out ../from-32
+```
+
+Both commands verify each exported source file and create an editable directory
+without running Python, fetching weights or requiring a login. The first copies
+only the captured inputs. The second also selects the recorded variant, driver,
+data cursor and checkpoint in ignored `.grad/fork.json`. It carries no workspace
+association. The driver checks access and state availability when training
+starts. A checkpoint reference in Git cannot grant that access.
+
+Use `grad run train.py --from baseline@32` in the original project instead
+when you want to run the **current** working tree against the recorded state.
+Both continuation paths require a compatible driver. Verify the source and
+its dependencies before running it. A digest only detects a mismatch with
+the record, and a snapshot can only restore files the author captured.
 
 A checkpoint with capability `reference` requires access to the matching
 retained backend object. `trainer_state` archives are available to self-hosted

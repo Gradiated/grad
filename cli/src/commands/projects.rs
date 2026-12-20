@@ -305,20 +305,25 @@ fn resolve<'a>(runs: &'a [Value], name: &str) -> CliResult<&'a Value> {
     Ok(r)
 }
 
+fn check_source_path(name: &str) -> CliResult {
+    if name.len() > 256
+        || !name.split('/').all(|s| valid(s) && !s.ends_with('.'))
+        || ![".py", ".jsonl", ".md", ".txt", ".json", ".toml", ".lock"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+    {
+        return Err(CliError::usage("Invalid project source path."));
+    }
+    Ok(())
+}
+
 fn checkout(root: &Path, files: &Value) -> CliResult {
     let files = files
         .as_object()
         .filter(|v| v.keys().any(|name| name.ends_with(".py")) && v.len() <= 256)
         .ok_or_else(|| CliError::usage("No runnable source in this publication."))?;
     for (name, content) in files {
-        if name.len() > 256
-            || !name.split('/').all(|s| valid(s) && !s.ends_with('.'))
-            || ![".py", ".jsonl", ".md", ".txt", ".json", ".toml", ".lock"]
-                .iter()
-                .any(|ext| name.ends_with(ext))
-        {
-            return Err(CliError::usage("Invalid project source path."));
-        }
+        check_source_path(name)?;
         let path = root.join(name);
         fs::create_dir_all(path.parent().unwrap())?;
         use std::io::Write;
@@ -332,6 +337,17 @@ fn checkout(root: &Path, files: &Value) -> CliResult {
     Ok(())
 }
 pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u32>) -> CliResult {
+    if a.name == "." {
+        if a.library.source.is_some() {
+            return Err(CliError::usage(
+                "Run records use the current project. Omit --source.",
+            ));
+        }
+        let name = run.ok_or_else(|| CliError::usage("Use grad fork . --run NAME [--step N]."))?;
+        let (r, metadata) = repository::from_record(&name, step)?;
+        let origin = format!("run/{}", label(&r["id"]));
+        return materialize(ctx, a.out, &origin, r, None, metadata);
+    }
     let url = url::Url::parse(&a.name).ok();
     let from_link = url.is_some();
     if run.is_some() && step.is_none() {
@@ -412,7 +428,7 @@ pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u
             selected = Some(item);
         }
     }
-    let mut r = if let Some(id) = &publication {
+    let r = if let Some(id) = &publication {
         if !valid(id) {
             return Err(CliError::usage("Invalid publication."));
         }
@@ -423,12 +439,27 @@ pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u
     if step.is_some_and(|s| r["checkpoint"]["step"] != s) {
         return Err(CliError::usage("This link does not authorize that step."));
     }
+    let metadata = (step.is_some() || from_link).then(|| {
+        let src = &r["source"];
+        json!({"base_url":base,"workspace_id":link.as_ref().map(|v|&v["workspace_id"]),"publication_id":publication,"parent_id":r["id"],"checkpoint_id":r["checkpoint"]["id"],"step":r["checkpoint"]["step"],"metrics":r["metrics"],"settings":src["settings"],"variant":src["variant"],"cursor":src["cursor"],"driver":src["driver"]})
+    });
+    materialize(ctx, a.out, &origin, r, link, metadata)
+}
+
+fn materialize(
+    ctx: &Ctx,
+    out: Option<PathBuf>,
+    origin: &str,
+    mut r: Value,
+    link: Option<Value>,
+    metadata: Option<Value>,
+) -> CliResult {
     let src = r["source"].take();
     let name = src["settings"]["name"]
         .as_str()
         .filter(|s| valid(s))
         .unwrap_or("project");
-    let dest = a.out.unwrap_or_else(|| PathBuf::from(name));
+    let dest = out.unwrap_or_else(|| PathBuf::from(name));
     if dest.try_exists()? || dest.is_symlink() {
         return Err(CliError::usage(
             "Destination exists. Choose a new --out directory.",
@@ -446,12 +477,11 @@ pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u
     if !script.ends_with(".py") || script.starts_with('-') || src["files"].get(script).is_none() {
         return Err(CliError::usage("The captured entrypoint is unavailable."));
     }
-    source(&root, &origin, src["revision"].as_str().unwrap_or_default())?;
+    source(&root, origin, src["revision"].as_str().unwrap_or_default())?;
     if let Some(v) = &link {
         save_new(&root.join(".grad/project.json"), v)?;
     }
-    if step.is_some() || from_link {
-        let metadata = json!({"base_url":base,"workspace_id":link.as_ref().map(|v|&v["workspace_id"]),"publication_id":publication,"parent_id":r["id"],"checkpoint_id":r["checkpoint"]["id"],"step":r["checkpoint"]["step"],"metrics":r["metrics"],"settings":src["settings"],"variant":src["variant"],"cursor":src["cursor"],"driver":src["driver"]});
+    if let Some(metadata) = metadata {
         save_new(&root.join(".grad/fork.json"), &metadata)?;
         ctx.out.line(format!(
             "Checkpoint   {} · step {}",
@@ -460,7 +490,12 @@ pub async fn fork(ctx: &Ctx, a: LibraryPull, run: Option<String>, step: Option<u
         ));
     }
     fs::rename(root, &dest)?;
-    ctx.out.line(format!("Source       {}\nDataset      {}\nDestination  {}\nReview the code before running it.\n  cd {}\n  grad run {} --check",label(&src["revision"]),label(&src["settings"]["dataset"]),dest.display(),super::deploy::shell_quote(&dest.to_string_lossy()),script));
+    let check = if src["driver"].is_string() {
+        " --check"
+    } else {
+        ""
+    };
+    ctx.out.line(format!("Source       {}\nDataset      {}\nDestination  {}\nReview the code before running it.\n  cd {}\n  grad run {}{check}",label(&src["revision"]),label(&src["settings"]["dataset"]),dest.display(),super::deploy::shell_quote(&dest.to_string_lossy()),script));
     ctx.out
         .done(&json!({"path":dest,"parent":r["id"],"step":r["checkpoint"]["step"]}))
 }

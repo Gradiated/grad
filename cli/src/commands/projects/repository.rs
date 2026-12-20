@@ -170,6 +170,91 @@ pub(super) fn records(root: &Path) -> CliResult<Vec<Value>> {
     Ok(rows)
 }
 
+/// Read only the files named by the export, never the current working source.
+pub(super) fn from_record(name: &str, step: Option<u32>) -> CliResult<(Value, Option<Value>)> {
+    let root = here()?;
+    let rows = records(&root)?;
+    let mut run = resolve(&rows, name)?.clone();
+    let folder = run["record"]
+        .as_str()
+        .filter(|s| valid(s))
+        .ok_or_else(|| CliError::usage("Invalid run directory."))?;
+    let source = root.join("runs").join(folder).join("source");
+    let mut launch = run["launch"].take();
+    let hashes = launch["files"]
+        .as_object()
+        .filter(|files| !files.is_empty() && files.len() <= 256)
+        .ok_or_else(|| {
+            CliError::usage(
+                "No source in this record. Export the original run with --include-source.",
+            )
+        })?;
+    if source.is_symlink() || !source.is_dir() {
+        return Err(CliError::usage("Expected a regular source directory."));
+    }
+    let mut files = json!({});
+    let mut remaining = 800_000;
+    for (name, hash) in hashes {
+        super::check_source_path(name)?;
+        let mut path = source.clone();
+        for component in name.split('/') {
+            path.push(component);
+            if path.is_symlink() {
+                return Err(CliError::usage(
+                    "Linked files are not allowed in exported source.",
+                ));
+            }
+        }
+        let bytes = input(&path)?;
+        if bytes.len() > remaining || *hash != digest(&bytes) {
+            return Err(CliError::usage(
+                "Exported source exceeds 800 KB or fails its digest check.",
+            ));
+        }
+        remaining -= bytes.len();
+        files[name] = String::from_utf8(bytes)
+            .map_err(|_| CliError::usage("Expected UTF-8 source."))?
+            .into();
+    }
+    launch["files"] = files;
+    let mut metadata = None;
+    if let Some(step) = step {
+        let matches: Vec<_> = run["checkpoints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|cp| {
+                cp["step"] == step
+                    && cp["format"] == "trainer_state"
+                    && cp["cursor"].is_u64()
+                    && cp["driver"].is_string()
+                    && cp["id"].as_str().is_some_and(valid)
+            })
+            .collect();
+        let [state] = matches.as_slice() else {
+            return Err(CliError::usage("Expected one training checkpoint with a driver and cursor at this step. Omit --step for source only."));
+        };
+        if !launch["settings"].is_object()
+            || !launch["variant"].is_string()
+            || !run["model"].is_string()
+        {
+            return Err(CliError::usage(
+                "Missing checkpoint launch settings. Omit --step for source only.",
+            ));
+        }
+        launch["settings"]["model"] = run["model"].clone();
+        launch["driver"] = state["driver"].clone();
+        metadata = Some(json!({
+            "resource":state, "parent_id":run["id"], "checkpoint_id":state["id"],
+            "step":step,"metrics":run["metrics"],"settings":launch["settings"],
+            "variant":launch["variant"],"cursor":state["cursor"],"driver":state["driver"]
+        }));
+        run["checkpoint"] = (*state).clone();
+    }
+    run["source"] = launch;
+    Ok((run, metadata))
+}
+
 pub(in crate::commands) async fn export(
     ctx: &Ctx,
     run: String,
@@ -261,7 +346,9 @@ pub(in crate::commands) async fn export(
         doc[k] = r[k].take();
     }
     let mut launch = json!({});
-    for k in ["script", "revision", "variant", "python", "sdk", "dirty"] {
+    for k in [
+        "id", "script", "revision", "variant", "python", "sdk", "dirty",
+    ] {
         launch[k] = r["launch"][k].clone();
     }
     for key in ["group_size", "max_tokens", "steps", "seed"] {
@@ -269,7 +356,7 @@ pub(in crate::commands) async fn export(
             launch["settings"][key] = r["launch"]["settings"][key].clone();
         }
     }
-    for key in ["dataset", "environment", "rows_sha256"] {
+    for key in ["name", "dataset", "environment", "rows_sha256"] {
         if let Some(value) = r["launch"]["settings"][key].as_str().filter(|s| valid(s)) {
             launch["settings"][key] = value.into();
         }

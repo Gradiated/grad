@@ -401,8 +401,8 @@ Use grad runs to manage existing training runs.")]
         /// GitHub branch or tag (defaults to the repository's default branch)
         #[arg(long = "ref", conflicts_with_all = ["run", "step", "source"])]
         git_ref: Option<String>,
-        /// Run name or ID with a retained checkpoint
-        #[arg(long, requires = "step")]
+        /// Run name or ID. Use "." as the project for an exported local run
+        #[arg(long)]
         run: Option<String>,
         /// Branch after this completed optimizer step
         #[arg(long)]
