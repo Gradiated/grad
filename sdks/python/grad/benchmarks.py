@@ -7,6 +7,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from .recipes import _thinking
+
 if TYPE_CHECKING:
     from ._models import Eval
     from .client import Grad
@@ -48,6 +50,10 @@ class Benchmark:
             not self.dataset or self.dataset_version < 1
         ):
             raise ValueError("dataset_version needs a dataset and a positive version")
+        if self.thinking is not None:
+            if self.env is None:
+                raise ValueError("thinking requires an agent evaluation with env")
+            _thinking(self.thinking)
         if self.env is None:
             if (
                 not self.dataset

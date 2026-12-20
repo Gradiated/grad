@@ -273,6 +273,20 @@ class EnvEvalClient(unittest.TestCase):
                 self.assertEqual(seen[-2:], [(task.id, index, True), (task.id, index, False)])
         self.assertEqual(len(server.datasets), 2)
 
+    def test_benchmark_rejects_unsupported_thinking_before_execution(self) -> None:
+        with self.assertRaisesRegex(ValueError, "thinking requires"):
+            grad.Benchmark("calc", dataset="calc", thinking="off")
+        with self.assertRaisesRegex(ValueError, "thinking must"):
+            grad.Benchmark("calc", dataset="calc", env=calc_env(), thinking="high")
+
+    def test_invalid_task_metadata_reports_the_row_before_upload(self) -> None:
+        server = FakeEnvEvalServer()
+        client, _ = wire_env_eval_client(server)
+        task = Task(prompt="p", metadata={"score": float("nan")})
+        with self.assertRaisesRegex(ValueError, "Task 2 cannot be encoded"):
+            grad.Benchmark("calc", env=calc_env(), tasks=[TASKS[0], task]).run(client, [CalcPolicy()])
+        self.assertFalse(server.datasets)
+
     def test_local_task_retries_reuse_the_upload(self) -> None:
         server = FakeEnvEvalServer()
         client, _ = wire_env_eval_client(server)
@@ -280,9 +294,11 @@ class EnvEvalClient(unittest.TestCase):
             for keys in (("x", "y"), ("y", "x")):
                 task = Task.from_dict(TASKS[0].to_dict())
                 task.metadata = {k: {v: v for v in keys} for k in keys}
+                task.metadata["paths"] = {1: Path("fixture"), "other": "ok"}
                 test = grad.Benchmark("calc", env=calc_env(), tasks=[task, *TASKS[1:]])
                 test.run(client, [CalcPolicy()], idempotency_key="ci-42")
             first, retry = push.call_args_list
+            self.assertEqual(first.args[1][0]["metadata"]["paths"]["1"], "fixture")
             self.assertEqual(first, retry)
             self.assertEqual(json.dumps(first.args[1]), json.dumps(retry.args[1]))
         self.assertEqual(len(server.datasets), 1)
