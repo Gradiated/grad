@@ -5,7 +5,7 @@ use tokio::io::AsyncWriteExt;
 use super::{CliError, CliResult, Ctx};
 
 pub(crate) enum Driver<'a> {
-    Paper { script: &'a str, torch: bool },
+    Paper { torch: bool },
     Benchmark(&'a grad_sdk::Client),
 }
 
@@ -23,7 +23,7 @@ impl Driver<'_> {
                     concat!("grad-sdk>=0.7.0,<=", env!("CARGO_PKG_VERSION")),
                 ]);
             }
-            Self::Paper { torch, .. } => {
+            Self::Paper { torch } => {
                 cmd.args(["--with-requirements", "requirements.txt"]);
                 if local_teacher {
                     cmd.args(["--with", "torch>=2.2", "--with", "transformers>=5.23,<6"]);
@@ -86,7 +86,8 @@ pub(crate) async fn run_python(
             ]);
             "benchmark.py"
         }
-        Driver::Paper { script, .. } => {
+        Driver::Paper { .. } => {
+            let script = "train.py";
             if let Some(profile) = &ctx.global.profile {
                 cmd.env("GRADIATED_PROFILE", profile);
             }

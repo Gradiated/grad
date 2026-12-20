@@ -2812,12 +2812,6 @@ pub struct PageArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum PapersCmd {
-    /// Run check.py in this fork with synthetic responses (executes local code)
-    Check {
-        /// Check the variants and inputs of one named experiment
-        #[arg(long)]
-        experiment: Option<String>,
-    },
     /// List available examples and their dependencies
     List(LibrarySource),
     /// Copy an example, its environment and benchmark definitions into an editable directory

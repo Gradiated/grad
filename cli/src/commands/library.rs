@@ -1,5 +1,5 @@
 //! Public, source-only checkouts. Pin one Git tree for the whole operation.
-//! Training and checking execute local code. Listing, pulling and planning are data-only.
+//! Training executes local code. Listing, pulling and planning are data-only.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -248,16 +248,8 @@ pub(super) fn apply_benchmark(path: &Path, a: &mut EvalRunArgs) -> CliResult<Ben
     Ok(run)
 }
 
-pub async fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
+pub fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
     match cmd {
-        PapersCmd::Check { experiment } => {
-            let paper =
-                Paper::parse(&fs::read_to_string("paper.toml").map_err(|_| {
-                    CliError::usage("Run grad papers check inside a paper checkout.")
-                })?)?;
-            let paper = paper.select(experiment.as_deref())?;
-            execute(ctx, "check.py", paper.torch, json!({"paper":paper})).await
-        }
         PapersCmd::Fork(a) => pull(ctx, Resource::Paper, a),
         PapersCmd::List(src) => checkout::list(ctx, src),
     }
@@ -457,21 +449,9 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     if unsupported_target {
         return Err(CliError::usage(target_help));
     }
-    execute(ctx, "train.py", p.torch, plan).await
-}
+    let result = run_python(ctx, Driver::Paper { torch: p.torch }, plan).await?;
 
-async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) -> CliResult {
-    let result = run_python(ctx, Driver::Paper { script, torch }, plan).await?;
-    if let Some(checked) = result["checked"].as_array() {
-        let variants = checked
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect::<Vec<_>>();
-        ctx.out.line(format!(
-            "Checked {} with synthetic responses.",
-            variants.join(", ")
-        ));
-    } else if let Some(path) = result["path"].as_str() {
+    if let Some(path) = result["path"].as_str() {
         ctx.out.line(format!("Saved plan and results in {path}"));
         if let Some(import) = result["import_once"].as_str() {
             ctx.out

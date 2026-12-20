@@ -1257,7 +1257,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         },
         Command::Papers { action } => CommandMeta {
             command: match action {
-                crate::cli::PapersCmd::Check { .. } => "papers check",
                 crate::cli::PapersCmd::List(_) => "papers list",
                 crate::cli::PapersCmd::Fork(_) => "papers fork",
             },

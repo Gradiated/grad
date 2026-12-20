@@ -121,12 +121,7 @@ benchmarks = ["gsm8k"]
     for name in ["train.py", "experiments.py"] {
         write(&format!("papers/dr-grpo/{name}"), "# example");
     }
-    for name in [
-        "training.py",
-        "paper_runtime.py",
-        "check.py",
-        "requirements.txt",
-    ] {
+    for name in ["training.py", "paper_runtime.py", "requirements.txt"] {
         write(&format!("papers/_shared/{name}"), "# shared");
     }
     write("datasets/preferences/train.jsonl", "{}");
@@ -173,7 +168,6 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         assert_eq!(lock["revision"], result["revision"]);
         assert_eq!(result["revision"], list["revision"]);
         assert!(lock["files"]["train.py"].is_string());
-        assert!(root.join("check.py").is_file());
         assert_eq!(
             fs::read(root.join("training.py")).unwrap(),
             fs::read(repo.path().join("papers/_shared/training.py")).unwrap()
@@ -568,7 +562,7 @@ fn paper_driver_unwinds_when_cli_is_killed() {
     );
     let root = dir.path().join("dr-grpo");
     fs::write(
-        root.join("check.py"),
+        root.join("train.py"),
         r#"
 import json, sys, time
 from pathlib import Path
@@ -588,7 +582,7 @@ finally:
         .env("GRAD_PYTHON", "python3")
         .env_remove("GRADIATED_API_KEY")
         .stderr(std::process::Stdio::null())
-        .args(["papers", "check"])
+        .arg("train")
         .spawn()
         .unwrap();
     let appeared = |file: &str| {
