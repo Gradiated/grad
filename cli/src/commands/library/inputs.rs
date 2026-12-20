@@ -75,10 +75,11 @@ impl Inputs {
             .filter_entry(|e| {
                 let path = e.path();
                 let relative = path.strip_prefix(root).unwrap();
-                // The SDK treats dangling links as files. Apply exclusions before
-                // resolving those links, including explicitly ignored virtualenvs.
                 match mode {
-                    Tree::Upload => !exclusions.excludes(relative, path.is_dir()),
+                    Tree::Upload => {
+                        e.path_is_symlink()
+                            || !exclusions.excludes(relative, e.file_type().is_dir())
+                    }
                     Tree::ComposeBuild => {
                         !exclusions.excludes_compose_build(relative, e.file_type().is_dir())
                     }
@@ -90,8 +91,10 @@ impl Inputs {
                 continue;
             }
             if entry.path_is_symlink() {
-                if mode == Tree::Upload {
-                    check_upload_link(entry.path(), &boundary)?;
+                if mode == Tree::Upload
+                    && !include_upload_link(entry.path(), root, &boundary, &exclusions)?
+                {
+                    continue;
                 }
                 // Docker contexts and tar uploads preserve the link itself.
                 // Keep a direct read (e.g. task.toml) if one is already recorded.
@@ -147,17 +150,35 @@ fn resolve_link(path: &Path, remaining: &mut usize) -> std::io::Result<PathBuf> 
     Ok(resolved)
 }
 
-fn check_upload_link(path: &Path, boundary: &Path) -> CliResult<()> {
-    let target = resolve_link(path, &mut 40)
-        .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
-    ensure_within(path, &target, boundary)?;
-    if target.is_dir() {
+// Match the Python tar packer. It checks directory links before
+// .dockerignore, but applies file exclusions even to dangling links.
+fn include_upload_link(
+    path: &Path,
+    root: &Path,
+    boundary: &Path,
+    exclusions: &grad_sdk::ArchiveExclusions,
+) -> CliResult<bool> {
+    let relative = path.strip_prefix(root).unwrap();
+    if path.is_dir() {
+        if grad_sdk::ArchiveExclusions::skips_directory(relative) {
+            return Ok(false);
+        }
+        checked_target(path, boundary)?;
+        if exclusions.excludes(relative, true) {
+            return Ok(false);
+        }
         return Err(CliError::usage(format!(
             "Directory symlink {} cannot be included in the sandbox upload. Copy the directory into the task or link the whole upload root.",
             path.display()
         )));
     }
-    Ok(())
+    if exclusions.excludes(relative, false) {
+        return Ok(false);
+    }
+    let target = resolve_link(path, &mut 40)
+        .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
+    ensure_within(path, &target, boundary)?;
+    Ok(true)
 }
 
 fn checked_target(path: &Path, boundary: &Path) -> CliResult<()> {

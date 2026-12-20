@@ -2803,15 +2803,21 @@ impl ArchiveExclusions {
         self.ignored(relative, is_dir)
     }
 
-    /// Check a path relative to the upload root before following a file link.
-    /// Keep directories traversable if a negation could re-include a child.
-    pub fn excludes(&self, relative: &Path, is_dir: bool) -> bool {
+    /// The sandbox skips these directories before validating any links.
+    pub fn skips_directory(relative: &Path) -> bool {
         let name = relative.file_name().unwrap_or_default().to_string_lossy();
+        ENV_SKIP_DIRS.contains(&name.as_ref())
+    }
+
+    /// Check a path relative to the upload root. Directory links outside
+    /// the default skips must be validated before applying these rules.
+    pub fn excludes(&self, relative: &Path, is_dir: bool) -> bool {
         if is_dir {
-            if ENV_SKIP_DIRS.contains(&name.as_ref()) {
+            if Self::skips_directory(relative) {
                 return true;
             }
-        } else if is_sensitive_env_file(&name) {
+        } else if is_sensitive_env_file(&relative.file_name().unwrap_or_default().to_string_lossy())
+        {
             return true;
         }
         self.ignored(relative, is_dir)

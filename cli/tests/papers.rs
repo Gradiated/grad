@@ -903,6 +903,32 @@ fn harbor_archive_exclusions_apply_before_link_validation() {
     assert_error(root, &args, ".venv");
 }
 
+#[cfg(unix)]
+#[test]
+fn verifier_checks_directory_links_before_dockerignore_but_after_default_skips() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let tests = root.join("tasks/one/tests");
+    let link = tests.join("fixtures");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    fs::create_dir(tests.join("data")).unwrap();
+    fs::write(tests.join(".dockerignore"), "fixtures/\nignored.txt\n").unwrap();
+    let initial = digest();
+    symlink("../environment", tests.join(".venv")).unwrap();
+    symlink("../task.toml", tests.join("ignored.txt")).unwrap();
+    symlink("data", &link).unwrap();
+    assert_eq!(digest(), initial);
+    fs::remove_file(&link).unwrap();
+    symlink("../environment", &link).unwrap();
+    assert_error(root, &args, "tests/fixtures links outside");
+    let mut wait = args;
+    wait[5] = "--wait";
+    assert_error(root, &wait, "tests/fixtures links outside");
+}
+
 #[test]
 fn harbor_plan_counts_local_tasks_before_auth_or_execution() {
     let dir = tempfile::tempdir().unwrap();
