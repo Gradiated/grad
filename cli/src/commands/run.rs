@@ -25,7 +25,7 @@ fn python(script: &Path) -> CliResult<Command> {
         return Ok(uv);
     }
     for dir in script.ancestors().skip(1) {
-        if dir.join("pyproject.toml").is_file() || dir.join("uv.toml").is_file() {
+        if dir.join("pyproject.toml").is_file() {
             uv.arg("--project").arg(dir).arg("python");
             return Ok(uv);
         }

@@ -78,6 +78,8 @@ fn fixture(link: &str) -> tempfile::TempDir {
             "papers/example/train.py",
             "raise RuntimeError('do not run while forking')",
         ),
+        ("papers/example/paper.toml", "# optional metadata"),
+        ("papers/example/runtime/__init__.py", ""),
         ("benchmarks/math/benchmark.py", "import grad"),
         ("environments/math/task.toml", "version='1.0'"),
         ("datasets/math/train.jsonl", "original"),
@@ -265,6 +267,7 @@ fn run_selects_the_scripts_dependencies() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
+    fs::write(root.join("uv.toml"), "").unwrap();
     fs::write(root.join("requirements.txt"), "").unwrap();
     assert!(invoke().starts_with("run --no-project --with-requirements "));
     fs::write(root.join("nested/pyproject.toml"), "").unwrap();

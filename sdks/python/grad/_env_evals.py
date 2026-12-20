@@ -291,13 +291,19 @@ def create_env_eval(
             key = idempotency_key or uuid.uuid4().hex
             fingerprint = hashlib.sha256(json.dumps([key, eval_name]).encode())
             records: list[dict[str, Any]] = []
-            for task in listed:
+            for position, task in enumerate(listed, 1):
                 record = task.to_dict()
                 if task.id:
                     record["id"] = task.id
                 # Use the same key order on the wire and in the retry identity,
                 # including nested fixture and grading metadata.
-                encoded = json.dumps(record, sort_keys=True, allow_nan=False)
+                try:
+                    # Match datasets.push conversion before sorting (JSON keys
+                    # become strings and e.g. Path values become text).
+                    wire = json.loads(json.dumps(record, default=str, allow_nan=False))
+                    encoded = json.dumps(wire, sort_keys=True)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Task {position} cannot be encoded for dataset upload: {exc}") from exc
                 fingerprint.update(encoded.encode())
                 records.append(json.loads(encoded))
             digest = fingerprint.hexdigest()[:24]

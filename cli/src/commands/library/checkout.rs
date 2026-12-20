@@ -265,7 +265,9 @@ impl Library {
                 "Unknown project '{name}'. Run grad papers list."
             )));
         }
+        let runtime = format!("{prefix}runtime/");
         if self.is_file(&format!("{prefix}paper.toml"))
+            && !self.paths().any(|path| path.starts_with(&runtime))
             && !self
                 .files
                 .contains_key(format!("{prefix}runtime").as_bytes())
