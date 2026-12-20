@@ -7,46 +7,56 @@ pub(super) struct DefaultValue {
     dependencies: BTreeSet<String>,
 }
 
-// Defer interpolation to the project's lookup. dotenvy strips one backslash
-// outside single quotes, while expand_at treats $$ as a literal dollar.
-fn defer_dollars(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut quote = None;
-    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (None, '#') if out.is_empty() || out.ends_with(char::is_whitespace) => {
-                out.push(c);
-                for ch in chars.by_ref() {
-                    out.push(ch);
-                    if ch == '\n' {
-                        break;
+// Compose only opens quotes at the start of a value. In particular,
+// COLOR=#it's is a literal value and cannot affect the following line.
+// Return the raw expression for expand_at, escaping literal dollars as $$.
+fn env_value(raw: &str, lines: &mut std::str::Lines<'_>) -> CliResult<String> {
+    let raw = raw.trim_start();
+    let Some(quote @ ('\'' | '"')) = raw.chars().next() else {
+        return Ok(raw
+            .split_once(" #")
+            .map_or(raw, |(s, _)| s)
+            .trim_end()
+            .to_owned());
+    };
+
+    let mut value = String::new();
+    let mut line = &raw[1..];
+    loop {
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == quote {
+                let tail = chars.collect::<String>();
+                if !tail.trim().is_empty() && !tail.trim_start().starts_with('#') {
+                    return Err(CliError::usage(
+                        "Unexpected text after quoted Compose value",
+                    ));
+                }
+                return Ok(value);
+            }
+            match (quote, c) {
+                ('\'', '$') => value.push_str("$$"),
+                ('\'', '\\') if chars.next_if_eq(&'\'').is_some() => value.push('\''),
+                ('"', '\\') => match chars.next() {
+                    Some('$') => value.push_str("$$"),
+                    Some('n') => value.push('\n'),
+                    Some('r') => value.push('\r'),
+                    Some('t') => value.push('\t'),
+                    Some(c @ ('"' | '\\')) => value.push(c),
+                    Some(c) => {
+                        value.push('\\');
+                        value.push(c);
                     }
-                }
+                    None => value.push('\\'),
+                },
+                _ => value.push(c),
             }
-            (None, '\'' | '"') => {
-                quote = Some(c);
-                out.push(c);
-            }
-            (Some(q), _) if c == q => {
-                quote = None;
-                out.push(c);
-            }
-            (Some('\''), '$') => out.push_str("$$"),
-            (Some('\''), _) => out.push(c),
-            (Some('"'), '\\') if chars.next_if_eq(&'$').is_some() => out.push_str(r"\$\$"),
-            (None, '\\') if chars.peek() == Some(&'$') => out.push_str(r"\\"),
-            (_, '\\') => {
-                out.push(c);
-                if let Some(next) = chars.next() {
-                    out.push(next);
-                }
-            }
-            (_, '$') => out.push_str(r"\$"),
-            _ => out.push(c),
         }
+        line = lines
+            .next()
+            .ok_or_else(|| CliError::usage("Unclosed quoted Compose value"))?;
+        value.push('\n');
     }
-    out
 }
 
 impl Project<'_> {
@@ -74,11 +84,32 @@ impl Project<'_> {
         text: &str,
         inherited: &BTreeSet<String>,
     ) -> CliResult<()> {
-        let escaped = defer_dollars(text);
-        for pair in dotenvy::from_read_iter(escaped.as_bytes()) {
-            let (name, value) =
-                pair.map_err(|_| CliError::usage("Invalid Compose environment file"))?;
-            if !inherited.contains(&name) {
+        let mut lines = text.trim_start_matches('\u{feff}').lines();
+        while let Some(line) = lines.next() {
+            let line = line.trim_start();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let line = line
+                .strip_prefix("export")
+                .filter(|s| s.starts_with(char::is_whitespace))
+                .map(str::trim_start)
+                .unwrap_or(line);
+            let (name, raw) = line
+                .split_once(['=', ':'])
+                .map_or((line, None), |(key, value)| (key, Some(value)));
+            let name = name.trim_end();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            {
+                return Err(CliError::usage("Invalid Compose environment variable name"));
+            }
+            // Bare keys inherit the existing value. KEY= explicitly sets an empty value.
+            let Some(raw) = raw else { continue };
+            let value = env_value(raw, &mut lines)?;
+            if !inherited.contains(name) {
                 let mut dependencies = BTreeSet::new();
                 let value = self
                     .expand_at(&value, 0, &mut dependencies)
@@ -89,7 +120,7 @@ impl Project<'_> {
                         ))
                     })?;
                 self.defaults.insert(
-                    name,
+                    name.to_owned(),
                     DefaultValue {
                         value,
                         dependencies,
@@ -104,14 +135,9 @@ impl Project<'_> {
         // Harbor overlays task variables on the shell using Python str().
         // Only require explicit spelling when a value affects interpolation.
         if let Some(value) = self.task_env.get(name) {
-            return match value {
-                toml::Value::String(s) => Ok(Some(s.clone())),
-                toml::Value::Integer(n) => Ok(Some(n.to_string())),
-                toml::Value::Boolean(b) => Ok(Some(if *b { "True" } else { "False" }.into())),
-                _ => Err(CliError::usage(format!(
-                    "Quote environment.env.{name} in task.toml to specify its exact Compose value"
-                ))),
-            };
+            return crate::commands::envs_verify::harbor_scalar(value).map(Some).ok_or_else(|| {
+                CliError::usage(format!("Quote environment.env.{name} in task.toml to specify its exact Compose value"))
+            });
         }
         Ok(std::env::var(name).ok().or_else(|| {
             let default = self.defaults.get(name)?;
@@ -222,6 +248,15 @@ mod tests {
             .read_defaults(
                 r#"
 # A comment with an apostrophe shouldn't change quoting
+COLOR=#it's
+GRAD_UNSET_TEST
+GRAD_EMPTY_TEST=
+CTX=$BASE/ctx
+LABEL=it's plain text # ignored '
+export NOTE='first
+second $BASE'
+QUOTED="it's $BASE" # ignored '
+SINGLE='it\'s $BASE'
 ONE='a\$BASE'
 TWO="a\$BASE"
 THREE=a\$BASE
@@ -234,6 +269,16 @@ EIGHT="a\\$BASE"
                 &BTreeSet::new(),
             )
             .unwrap();
+        assert!(!project.defaults.contains_key("GRAD_UNSET_TEST"));
+        assert_eq!(project.defaults["GRAD_EMPTY_TEST"].value, "");
+        assert_eq!(
+            project.expand("$COLOR $CTX $LABEL").unwrap(),
+            "#it's selected/ctx it's plain text"
+        );
+        assert_eq!(
+            project.expand("$NOTE $QUOTED $SINGLE").unwrap(),
+            "first\nsecond $BASE it's selected it's $BASE"
+        );
         assert_eq!(
             project
                 .expand("$ONE $TWO $THREE $FOUR $FIVE $SIX $SEVEN $EIGHT")

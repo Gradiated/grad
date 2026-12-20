@@ -427,6 +427,34 @@ exit 0
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("PASS vtask"));
 
+    // A structured TOML name has a different spelling in Python. Only pass
+    // the selected directory to the SDK, without filtering by name a second time.
+    let task = sb.path("suite/typed");
+    std::fs::create_dir_all(&task).unwrap();
+    std::fs::write(
+        task.join("task.toml"),
+        "[metadata]\nname=['x']\n[environment]\nimage='alpine'",
+    )
+    .unwrap();
+    std::fs::write(task.join("instruction.md"), "Fix it").unwrap();
+    let select_py = sb.path("bin/select-python");
+    write_exec(
+        &select_py,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then exit 0; fi
+test "$4" = "verify" && test "$5" = "$EXPECTED_TASK" && test "$6" = "--oracle" && test "$#" -eq 6
+"#,
+    );
+    let (code, _, stderr) = run(
+        sb.grad(None)
+            .env("GRAD_PYTHON", &select_py)
+            .env("EXPECTED_TASK", task.canonicalize().unwrap()),
+        &[
+            "envs", "verify", "./suite", "--task", r#"["x"]"#, "--oracle",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
     // Oracle failure via Python: single JSON envelope, NO misleading `grad-sdk` hint!
     let (code, _, stderr) = run(
         sb.grad(None)

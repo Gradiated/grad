@@ -476,16 +476,27 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     }
 
     // Local Docker verification delegates to Python SDK `grad.cli envs verify` with single-envelope JSON & no misleading hints.
-    let mut args = vec!["verify".to_string(), root.to_string_lossy().into_owned()];
+    // Select once by CLI ID. Python can format typed TOML names differently.
+    let target = if let Some(name) = a.task {
+        let [task] = tasks.as_slice() else {
+            return Err(CliError::usage(format!(
+                "Ambiguous Harbor task name: {name}"
+            )));
+        };
+        task.path.canonicalize()?
+    } else {
+        root
+    };
+    let path = target
+        .into_os_string()
+        .into_string()
+        .map_err(|_| CliError::usage("Use UTF-8 task paths"))?;
+    let mut args = vec!["verify".to_string(), path];
     if a.oracle {
         args.push("--oracle".into());
     }
     if a.check_baseline {
         args.push("--check-baseline".into());
-    }
-    if let Some(task) = a.task {
-        args.push("--task".into());
-        args.push(task);
     }
     if ctx.out.json {
         args.push("--json".into());

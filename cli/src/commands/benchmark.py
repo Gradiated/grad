@@ -83,10 +83,14 @@ def harbor_environment(client, spec, request, stack):
     tasks = []
     for selected in spec["selection"]:
         path = Path(selected["path"])
+        manifest = path / "task.toml"
+        before = manifest.read_bytes()
+        mismatch = f"Harbor task {path} differs from the plan. Run grad eval --plan again."
+        if hashlib.sha256(before).hexdigest() != selected["manifest_sha256"]:
+            raise ValueError(mismatch)
         loaded = grad.load_harbor(path)
-        manifest_hash = hashlib.sha256((path / "task.toml").read_bytes()).hexdigest()
-        if len(loaded) != 1 or loaded[0].path != path or manifest_hash != selected["manifest_sha256"]:
-            raise ValueError(f"Harbor task {path} differs from the plan. Run grad eval --plan again.")
+        if len(loaded) != 1 or loaded[0].path != path or manifest.read_bytes() != before:
+            raise ValueError(mismatch)
         # A non-string metadata.name has different reprs in Python and TOML.
         # Keep the CLI's ID for the environment and uploaded records alike.
         tasks.append(replace(loaded[0], name=selected["name"]))

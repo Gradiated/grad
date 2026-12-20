@@ -70,22 +70,51 @@ impl TaskConfig {
         self.get(section, key)?.as_str().map(str::to_owned)
     }
 
-    fn get_f64(&self, section: &str, key: &str) -> Option<f64> {
-        let v = self.get(section, key)?;
-        v.as_float().or_else(|| v.as_integer().map(|n| n as f64))
+    fn positive_number(
+        &self,
+        section: &str,
+        keys: [&str; 2],
+        default: f64,
+        path: &Path,
+    ) -> CliResult<f64> {
+        for key in keys {
+            let Some(v) = self.get(section, key) else {
+                continue;
+            };
+            let number = match v {
+                TomlVal::Float(n) => Some(*n),
+                TomlVal::Integer(n) => Some(*n as f64),
+                TomlVal::Boolean(b) => Some(f64::from(*b)),
+                TomlVal::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            return number.filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| {
+                CliError::usage(format!(
+                    "{}: {section}.{key} must be a positive finite number",
+                    path.display()
+                ))
+            });
+        }
+        Ok(default)
     }
 
     fn get_bool(&self, section: &str, key: &str) -> Option<bool> {
         self.get(section, key)?.as_bool()
     }
 
-    fn get_str_array(&self, section: &str, key: &str) -> Vec<String> {
-        self.get(section, key)
-            .and_then(TomlVal::as_array)
-            .into_iter()
-            .flatten()
-            .map(config_string)
-            .collect()
+    fn egress_allowlist(&self) -> CliResult<Vec<String>> {
+        let mut hosts = Vec::new();
+        if let Some(TomlVal::Array(items)) = self.get("environment", "egress_allowlist") {
+            for item in items {
+                let text = harbor_scalar(item).ok_or_else(|| {
+                    CliError::usage("Use strings for environment.egress_allowlist entries")
+                })?;
+                if !text.trim().is_empty() {
+                    hosts.push(text.trim().to_owned());
+                }
+            }
+        }
+        Ok(hosts)
     }
 
     // The CLI owns the ID for both selection and execution. Keep ordinary
@@ -100,6 +129,16 @@ impl TaskConfig {
             TomlVal::Table(t) if t.is_empty() => None,
             v => Some(v.to_string()),
         }
+    }
+}
+
+// These scalar types have an unambiguous Python str() spelling.
+pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
+    match value {
+        TomlVal::String(s) => Some(s.clone()),
+        TomlVal::Integer(n) => Some(n.to_string()),
+        TomlVal::Boolean(b) => Some(if *b { "True" } else { "False" }.into()),
+        _ => None,
     }
 }
 
@@ -264,35 +303,10 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
             .to_owned(),
     };
 
-    let agent_timeout_s = parsed
-        .get_f64("agent", "timeout_sec")
-        .or_else(|| parsed.get_f64("agent", "timeout_s"))
-        .unwrap_or(600.0);
-    let verifier_timeout_s = parsed
-        .get_f64("verifier", "timeout_sec")
-        .or_else(|| parsed.get_f64("verifier", "timeout_s"))
-        .unwrap_or(300.0);
-    if !agent_timeout_s.is_finite()
-        || !verifier_timeout_s.is_finite()
-        || agent_timeout_s <= 0.0
-        || verifier_timeout_s <= 0.0
-    {
-        return Err(CliError::usage(format!(
-            "{}: timeouts must be positive numbers",
-            toml_path.display()
-        )));
-    }
-
-    let cpus = parsed
-        .get_f64("environment", "cpus")
-        .or_else(|| parsed.get_f64("environment", "cpu"))
-        .unwrap_or(2.0);
-    if !cpus.is_finite() || cpus <= 0.0 {
-        return Err(CliError::usage(format!(
-            "{}: environment.cpus must be positive",
-            toml_path.display()
-        )));
-    }
+    let timeouts = ["timeout_sec", "timeout_s"];
+    let agent_timeout_s = parsed.positive_number("agent", timeouts, 600.0, &toml_path)?;
+    let verifier_timeout_s = parsed.positive_number("verifier", timeouts, 300.0, &toml_path)?;
+    let cpus = parsed.positive_number("environment", ["cpus", "cpu"], 2.0, &toml_path)?;
     // Resolve aliases before validation, just as the Harbor loader does.
     let resource = |key: &str, alias: &str| -> CliResult<Option<&TomlVal>> {
         for name in [key, alias] {
@@ -314,6 +328,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
     let gpu = match resource("gpus", "gpu")? {
         None => Some(0),
         Some(TomlVal::Integer(v)) => u32::try_from(*v).ok(),
+        Some(TomlVal::Boolean(v)) => Some(u32::from(*v)),
         Some(TomlVal::Float(v)) if (0.0..=u32::MAX as f64).contains(v) => Some(*v as u32),
         Some(TomlVal::String(s)) => s.trim().parse::<u32>().ok(),
         _ => None,
@@ -346,7 +361,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
     } else {
         "none".to_string()
     };
-    let egress_allowlist = parsed.get_str_array("environment", "egress_allowlist");
+    let egress_allowlist = parsed.egress_allowlist()?;
 
     let image = parsed
         .get_str("environment", "docker_image")
@@ -699,6 +714,31 @@ mod tests {
     }
 
     #[test]
+    fn harbor_numeric_strings_and_booleans_follow_sdk_precedence() {
+        let dir = TempEnvDir::new("grad-numeric-config").unwrap();
+        let root = &dir.path;
+        std::fs::write(root.join("instruction.md"), "Fix it").unwrap();
+        let manifest = root.join("task.toml");
+        std::fs::write(&manifest, "[environment]\nimage='alpine'\ncpus='0.5'\ngpu=true\n[verifier]\ntimeout_sec='900'\ntimeout_s=10\n[agent]\ntimeout_s=true").unwrap();
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.cpus, 0.5);
+        assert_eq!(task.gpu, 1);
+        assert_eq!(task.verifier_timeout_s, 900.0);
+        assert_eq!(task.agent_timeout_s, 1.0);
+        for value in ["'0'", "'nan'", "false", "'broken'"] {
+            std::fs::write(
+                &manifest,
+                format!("[environment]\nimage='alpine'\ncpus={value}\ncpu=2"),
+            )
+            .unwrap();
+            assert!(parse_harbor_task_dir(root)
+                .unwrap_err()
+                .message
+                .contains("environment.cpus"));
+        }
+    }
+
+    #[test]
     fn toml_parser_memory_compose_workdir_and_native_validation_branches() {
         let doc = TaskConfig::parse(
             r#"
@@ -722,11 +762,15 @@ mod tests {
             doc.get_str("metadata", "desc").as_deref(),
             Some("escaped \"quote\" # not comment")
         );
-        assert_eq!(doc.get_f64("environment", "cpus"), Some(20.0));
+        assert_eq!(
+            doc.positive_number("environment", ["cpus", "cpu"], 2.0, Path::new("task.toml"))
+                .unwrap(),
+            20.0
+        );
         assert_eq!(doc.get_bool("environment", "allow_internet"), Some(true));
         assert_eq!(
-            doc.get_str_array("environment", "egress_allowlist"),
-            vec!["a.com", "b,c.com", "42", "true"]
+            doc.egress_allowlist().unwrap(),
+            vec!["a.com", "b,c.com", "42", "True"]
         );
 
         assert!(TaskConfig::parse("[[array_table]]\n").is_ok());

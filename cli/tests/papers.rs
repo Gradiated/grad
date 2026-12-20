@@ -695,14 +695,22 @@ for directory in ("tests", "environment"):
             assert str(root / directory / ".dockerignore") in str(exc) and "SDK compatibility" in str(exc)
         else:
             raise AssertionError("invalid SDK archive rules passed preflight")
-manifest.write_text("[metadata]\nname='renamed'")
-with ExitStack() as stack:
-    try:
-        benchmark["harbor_environment"](client, spec, req, stack)
-    except ValueError as exc:
-        assert "differs from the plan" in str(exc)
-    else:
-        raise AssertionError("ran a task with the wrong identity")
+def edit_during_load(path):
+    manifest.write_text("[metadata]\nname='renamed'")
+    return [task]
+
+grad.load_harbor.reset_mock()
+grad.load_harbor.side_effect = edit_during_load
+# The first attempt sees a concurrent edit. The second must stop before loading.
+for attempt in range(2):
+    with ExitStack() as stack:
+        try:
+            benchmark["harbor_environment"](client, spec, req, stack)
+        except ValueError as exc:
+            assert "differs from the plan" in str(exc)
+        else:
+            raise AssertionError("ran a task with the wrong identity")
+    grad.load_harbor.assert_called_once_with(root)
 client.datasets.push.assert_not_called()
 "#,
         )
@@ -1293,6 +1301,39 @@ fn compose_context_fallback_preserves_literal_dollars() {
         serde_json::json!(["GRAD_TEST_CTX"])
     );
     fs::write(context.join("Dockerfile"), "FROM scratch").unwrap();
+    assert_ne!(before["tasks_sha256"], plan()["tasks_sha256"]);
+}
+
+#[test]
+fn compose_unquoted_apostrophes_cannot_change_later_substitutions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::create_dir_all(env.join("src/ctx")).unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    build: ${GRAD_CTX}",
+    )
+    .unwrap();
+    fs::write(
+        env.join(".env"),
+        "COLOR=#it's\nGRAD_BASE=src\nGRAD_CTX=$GRAD_BASE/ctx",
+    )
+    .unwrap();
+    let plan = || {
+        run(
+            root,
+            &["eval", "--models", "base", "--benchmark", ".", "--plan"],
+        )["harbor"]
+            .take()
+    };
+    let before = plan();
+    assert_eq!(
+        before["compose_path_variables"],
+        serde_json::json!(["GRAD_BASE", "GRAD_CTX"])
+    );
+    fs::write(env.join("src/ctx/input"), "change").unwrap();
     assert_ne!(before["tasks_sha256"], plan()["tasks_sha256"]);
 }
 
