@@ -2834,7 +2834,7 @@ impl ArchiveExclusions {
     }
 }
 
-/// Parsed `.dockerignore` rule set supporting comments, `!` negation, `*`, `?`, and `**`.
+/// Parsed `.dockerignore` rule set supporting comments, `!` negation, `*`, `?`, `**` and bracket classes.
 #[derive(Debug, Clone, Default)]
 struct DockerIgnore {
     rules: Vec<DockerIgnoreRule>,
@@ -2843,14 +2843,17 @@ struct DockerIgnore {
 #[derive(Debug, Clone)]
 struct DockerIgnoreRule {
     negated: bool,
-    pattern: String,
+    pattern: regex_lite::Regex,
     dir_only: bool,
 }
 
 impl DockerIgnore {
     fn from_file(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_text(&text),
+        if !path.is_file() {
+            return Self::default();
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Self::from_text(&String::from_utf8_lossy(&bytes)),
             Err(_) => Self::default(),
         }
     }
@@ -2876,9 +2879,12 @@ impl DockerIgnore {
             if cleaned.is_empty() || cleaned == "." {
                 continue;
             }
+            let Ok(pattern) = compile_ignore_pattern(&cleaned) else {
+                continue;
+            };
             rules.push(DockerIgnoreRule {
                 negated,
-                pattern: cleaned,
+                pattern,
                 dir_only,
             });
         }
@@ -2899,7 +2905,7 @@ impl DockerIgnore {
             if rule.dir_only && !is_dir && !norm.contains('/') {
                 continue;
             }
-            if dockerignore_matches(&rule.pattern, norm) {
+            if rule.pattern.is_match(norm) {
                 ignored = !rule.negated;
             }
         }
@@ -2913,74 +2919,51 @@ fn normalize_ignore_pattern(raw: &str) -> String {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        parts.push(seg);
+        if seg == ".." && parts.last().is_some_and(|p| *p != "..") {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
     }
     parts.join("/")
 }
 
-fn dockerignore_matches(pattern: &str, path: &str) -> bool {
-    let pat_segs: Vec<&str> = pattern.split('/').collect();
-    let path_segs: Vec<&str> = path.split('/').collect();
-    if match_segments(&pat_segs, &path_segs) {
-        return true;
-    }
-    // Also match directory prefixes: e.g. `build` ignores `build/out.js`.
-    for prefix_len in 1..path_segs.len() {
-        if match_segments(&pat_segs, &path_segs[..prefix_len]) {
-            return true;
-        }
-    }
-    false
-}
-
-fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    if pat.is_empty() {
-        return path.is_empty();
-    }
-    if pat[0] == "**" {
-        if pat.len() == 1 {
-            return true;
-        }
-        for i in 0..=path.len() {
-            if match_segments(&pat[1..], &path[i..]) {
-                return true;
+// Match grad.sandboxes.base._compile_dockerignore_pattern, including
+// directory prefixes, ** across path separators and negated character classes.
+fn compile_ignore_pattern(pattern: &str) -> Result<regex_lite::Regex, regex_lite::Error> {
+    let mut expr = String::from("^");
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                if chars.next_if_eq(&'/').is_some() {
+                    expr.push_str("(?:.+/)?");
+                } else {
+                    expr.push_str(".*");
+                }
             }
-        }
-        return false;
-    }
-    if path.is_empty() {
-        return false;
-    }
-    glob_segment_match(pat[0], path[0]) && match_segments(&pat[1..], &path[1..])
-}
-
-fn glob_segment_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_p: Option<usize> = None;
-    let mut star_t: usize = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            pi += 1;
-            star_t = ti;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
+            '*' => expr.push_str("[^/]*"),
+            '?' => expr.push_str("[^/]"),
+            '[' if chars.clone().any(|c| c == ']') => {
+                expr.push('[');
+                if chars.next_if_eq(&'!').is_some() {
+                    expr.push('^');
+                }
+                for c in chars.by_ref() {
+                    if c == '[' {
+                        expr.push('\\');
+                    }
+                    expr.push(c);
+                    if c == ']' {
+                        break;
+                    }
+                }
+            }
+            literal => expr.push_str(&regex_lite::escape(&literal.to_string())),
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    expr.push_str("(?:/.*)?$");
+    regex_lite::Regex::new(&expr)
 }
 
 /// Safely pack a local environment directory (or read an existing `.tar.gz`) into a deterministic
@@ -3236,6 +3219,21 @@ fn collect_env_files(
 #[cfg(test)]
 mod env_bundle_tests {
     use super::*;
+
+    #[test]
+    fn ignore_classes_and_recursive_globs_match_python_archives() {
+        let rules = DockerIgnore::from_text("*.txt\n!keep[12].txt\n**/run[!0-3].log\nout**.tmp\n");
+        for (path, ignored) in [
+            ("keep1.txt", false),
+            ("keep2.txt", false),
+            ("keep3.txt", true),
+            ("run1.log", false),
+            ("sub/run4.log", true),
+            ("out/nested/file.tmp", true),
+        ] {
+            assert_eq!(rules.is_ignored(path, false), ignored, "{path}");
+        }
+    }
 
     #[test]
     fn pack_and_unpack_honor_dockerignore_preserve_exec_mode_and_reject_traversal() {

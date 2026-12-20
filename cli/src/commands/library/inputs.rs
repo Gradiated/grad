@@ -1,4 +1,6 @@
 //! Inputs shared by paper training plans and Harbor evaluation fingerprints.
+mod compose;
+
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -52,6 +54,10 @@ impl Inputs {
             self.compose(compose, suite)?;
         } else {
             self.tree(&environment, Tree::Upload)?;
+            // Docker reads the recipe even if COPY cannot see it.
+            if let Some(recipe) = &task.dockerfile {
+                self.file(recipe.clone());
+            }
         }
         self.tree(&task.tests_dir, Tree::Upload)?;
         self.tree(&task.solution_dir, Tree::Upload)
@@ -290,162 +296,4 @@ pub(super) fn environment_inputs(root: &Path) -> CliResult<(&'static str, Inputs
         files.task(&task, root)?;
     }
     Ok((runtime, files))
-}
-
-// Compose reads local mounts directly, independently of archive exclusions.
-// Select declared paths before walking so an unrelated virtualenv or cache
-// cannot invalidate an image-only project.
-impl Inputs {
-    fn compose(&mut self, manifest: &Path, suite: &Path) -> CliResult<()> {
-        use serde_norway::Value;
-        let dir = manifest.parent().unwrap();
-        let boundary = dir.canonicalize()?;
-        let mut doc: Value = serde_norway::from_str(&fs::read_to_string(manifest)?)
-            .map_err(|e| CliError::usage(format!("{}: {e}", manifest.display())))?;
-        doc.apply_merge()
-            .map_err(|e| CliError::usage(format!("{}: {e}", manifest.display())))?;
-        self.file(manifest.to_owned());
-        if dir.join(".env").is_file() {
-            self.compose_file(suite, dir, ".env", true)?;
-        }
-        let services = doc["services"]
-            .as_mapping()
-            .ok_or_else(|| CliError::usage("Missing Compose services"))?;
-        for service in services.values() {
-            for key in ["env_file", "label_file"] {
-                if let Some(value) = service.get(key) {
-                    let entries = value
-                        .as_sequence()
-                        .map(Vec::as_slice)
-                        .unwrap_or(std::slice::from_ref(value));
-                    for entry in entries {
-                        if let Some(name) = entry.as_str().or_else(|| entry["path"].as_str()) {
-                            self.compose_file(
-                                suite,
-                                dir,
-                                name,
-                                entry["required"].as_bool().unwrap_or(true),
-                            )?;
-                        }
-                    }
-                }
-            }
-            if let Some(build) = service.get("build") {
-                let context = build
-                    .as_str()
-                    .or_else(|| build["context"].as_str())
-                    .unwrap_or(".");
-                let root = compose_input(suite, dir, &dir.join(context))?;
-                self.tree(&root, Tree::ComposeBuild)?;
-                if let Some(name) = build["dockerfile"].as_str() {
-                    self.file(compose_input(suite, dir, &root.join(name))?);
-                }
-            }
-            if let Some(mounts) = service["volumes"].as_sequence() {
-                for mount in mounts {
-                    let source = if let Some(short) = mount.as_str() {
-                        short
-                            .split_once(':')
-                            .map(|(src, _)| src.trim())
-                            .filter(|src| src.starts_with('.') || src.starts_with('/'))
-                    } else if mount["type"].as_str() == Some("bind") {
-                        mount["source"].as_str()
-                    } else {
-                        None
-                    };
-                    if let Some(source) = source {
-                        self.compose_bind(dir, source, &boundary)?;
-                    }
-                }
-            }
-        }
-        for key in ["configs", "secrets"] {
-            if let Some(items) = doc[key].as_mapping() {
-                for item in items.values() {
-                    if let Some(name) = item["file"].as_str() {
-                        self.compose_file(suite, dir, name, true)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn compose_file(
-        &mut self,
-        suite: &Path,
-        dir: &Path,
-        name: &str,
-        required: bool,
-    ) -> CliResult<()> {
-        let path = dir.join(name);
-        if !required && !path.try_exists()? {
-            return Ok(());
-        }
-        self.file(compose_input(suite, dir, &path)?);
-        Ok(())
-    }
-
-    fn compose_bind(&mut self, project: &Path, source: &str, boundary: &Path) -> CliResult<()> {
-        // Keep the logical name used by grad.lock, including aliases, without
-        // inserting a spurious "./" for a mount of the entire project.
-        let mut root = project.to_owned();
-        for part in Path::new(source).components() {
-            match part {
-                std::path::Component::Normal(name) => root.push(name),
-                std::path::Component::CurDir => {}
-                _ => {
-                    return Err(CliError::usage(format!(
-                        "Use a relative Compose mount inside the project: {source}"
-                    )));
-                }
-            }
-        }
-        checked_target(&root, boundary)?;
-        for entry in walkdir::WalkDir::new(&root)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| {
-                e.depth() == 0
-                    || !e.file_type().is_dir()
-                    || !matches!(
-                        e.file_name().to_str(),
-                        Some(".git" | ".venv" | "__pycache__")
-                    )
-            })
-        {
-            let entry = entry.map_err(walk_error)?;
-            if entry.path_is_symlink() && entry.path() != project {
-                checked_target(entry.path(), boundary)?;
-                if entry.file_type().is_dir() {
-                    self.0.insert(entry.path().to_owned(), Kind::Link);
-                }
-            }
-            if !entry.file_type().is_dir() {
-                self.file(entry.into_path());
-            }
-        }
-        Ok(())
-    }
-}
-
-// Build contexts, env files and configs may live above environment/. Use
-// checkout-relative names even if the task or project is itself a link.
-fn compose_input(suite: &Path, project: &Path, path: &Path) -> CliResult<PathBuf> {
-    let target = path
-        .canonicalize()
-        .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
-    for base in [project, project.parent().unwrap(), suite] {
-        if let Ok(rel) = target.strip_prefix(base.canonicalize()?) {
-            return Ok(if rel.as_os_str().is_empty() {
-                base.to_owned()
-            } else {
-                base.join(rel)
-            });
-        }
-    }
-    Err(CliError::usage(format!(
-        "Compose input {} is outside the task suite",
-        path.display()
-    )))
 }

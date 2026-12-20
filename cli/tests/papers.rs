@@ -753,6 +753,159 @@ fn harbor_metadata_links_and_compose_mounts_are_local_inputs() {
 }
 
 #[test]
+fn harbor_recipe_and_reincluded_fixtures_are_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let tests = task.join("tests");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    fs::write(tests.join(".dockerignore"), "*.txt\n!keep[12].txt\n").unwrap();
+    fs::write(env.join(".dockerignore"), "Dockerfile\n").unwrap();
+    let first = digest();
+    fs::write(tests.join("keep3.txt"), "unused").unwrap();
+    assert_eq!(first, digest());
+    fs::write(tests.join("keep1.txt"), "verified").unwrap();
+    let fixture = digest();
+    assert_ne!(first, fixture);
+    fs::write(env.join("Dockerfile"), "FROM alpine").unwrap();
+    assert_ne!(fixture, digest());
+    fs::write(env.join("compose.yaml"), "services:\n  main:\n    build: .").unwrap();
+    let compose = digest();
+    fs::write(env.join("Dockerfile"), "FROM scratch").unwrap();
+    assert_ne!(compose, digest());
+}
+
+#[test]
+fn compose_imports_track_the_selected_services_local_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    let base = env.join("support");
+    fs::create_dir(&base).unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let manifest = env.join("compose.yaml");
+    fs::write(
+        &manifest,
+        r#"include:
+  - metrics.yaml
+services:
+  main:
+    extends:
+      file: support/base.yaml
+      service: worker
+"#,
+    )
+    .unwrap();
+    fs::write(
+        env.join("metrics.yaml"),
+        "services:\n  metrics:\n    image: alpine",
+    )
+    .unwrap();
+    let inherited = base.join("base.yaml");
+    let config = r#"services:
+  worker:
+    image: alpine
+    env_file: ${GRAD_PAPERS_TEST_SETTINGS:-default.env}
+  unused:
+    image: alpine
+    env_file: missing.env
+"#;
+    fs::write(&inherited, config).unwrap();
+    fs::write(base.join("default.env"), "MODE=one").unwrap();
+    let before = digest();
+    fs::write(base.join("default.env"), "MODE=two").unwrap();
+    let updated = digest();
+    assert_ne!(before, updated);
+    fs::write(
+        &inherited,
+        config.replace("image: alpine", "image: busybox"),
+    )
+    .unwrap();
+    assert_ne!(updated, digest());
+    fs::write(env.join(".env"), "GRAD_PAPERS_TEST_SETTINGS=custom.env").unwrap();
+    fs::write(base.join("custom.env"), "MODE=custom").unwrap();
+    let custom = digest();
+    fs::write(base.join("default.env"), "MODE=unused").unwrap();
+    assert_eq!(custom, digest());
+    fs::write(base.join("custom.env"), "MODE=updated").unwrap();
+    let revised = digest();
+    assert_ne!(custom, revised);
+    fs::write(
+        env.join("metrics.yaml"),
+        "services:\n  metrics:\n    image: busybox",
+    )
+    .unwrap();
+    assert_ne!(revised, digest());
+    fs::write(
+        env.join(".env"),
+        "GRAD_PAPERS_TEST_SETTINGS=../../../../../private-value",
+    )
+    .unwrap();
+    assert_error(root, &args, "Cannot resolve Compose input");
+    assert!(!String::from_utf8_lossy(&invoke(root, &args).stderr).contains("private-value"));
+    fs::write(
+        &manifest,
+        "services:\n  main:\n    extends:\n      file: ../task.toml\n      service: x",
+    )
+    .unwrap();
+    assert_error(root, &args, "inside the project");
+}
+
+#[test]
+fn compose_bind_creation_is_deferred_to_docker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let manifest = env.join("compose.yaml");
+    fs::write(
+        &manifest,
+        "services:\n  main:\n    image: alpine\n    volumes: ['./build/output:/output']",
+    )
+    .unwrap();
+    let before = digest();
+    let output = env.join("build/output");
+    assert!(!output.exists());
+    fs::create_dir_all(&output).unwrap();
+    assert_eq!(before, digest());
+    fs::write(output.join("data"), "value").unwrap();
+    assert_ne!(before, digest());
+    let long = r#"services:
+  main:
+    image: alpine
+    volumes:
+      - type: bind
+        source: ./absent
+        target: /output
+        bind:
+          create_host_path: false
+"#;
+    fs::write(&manifest, long).unwrap();
+    assert_error(root, &args, "absent");
+    fs::write(&manifest, long.replace("false", "true")).unwrap();
+    digest();
+    assert!(!env.join("absent").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../tests", env.join("other")).unwrap();
+        fs::write(
+            &manifest,
+            long.replace("false", "true")
+                .replace("absent", "other/absent"),
+        )
+        .unwrap();
+        assert_error(root, &args, "links outside");
+    }
+}
+
+#[test]
 fn compose_build_tracks_parent_and_shared_inputs_but_skips_local_caches() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
