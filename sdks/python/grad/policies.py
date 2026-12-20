@@ -174,11 +174,17 @@ class OpenAI:
         """Close the HTTP connections."""
         self._client.close()
 
-    def validate_eval_settings(self, *, thinking: str, preserve_thinking: bool) -> None:
-        """Check pinned settings before sampling. Endpoint adapters can override this alongside turn()."""
-        if thinking != "auto" or preserve_thinking:
+    def validate_eval_settings(
+        self, *, thinking: str | None, preserve_thinking: bool | None, pinned: bool
+    ) -> None:
+        """Check settings before sampling. On legacy resume, omitted options stay unset.
+
+        A legacy request can forward earlier reasoning without guaranteeing
+        the endpoint retains it. Forced modes always require endpoint support.
+        """
+        if thinking not in (None, "auto") or (pinned and preserve_thinking):
             raise ValueError(
-                "policies.OpenAI cannot enforce thinking='on', thinking='off' or preserve_thinking=True. "
+                "policies.OpenAI cannot enforce forced thinking modes or pinned preserve_thinking=True. "
                 "To resume, use a policy for the same model and label that implements the saved settings. "
                 "Otherwise start a new eval with endpoint defaults."
             )
