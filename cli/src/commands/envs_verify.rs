@@ -85,11 +85,23 @@ fn diagnostic_key(key: &str) -> String {
     {
         return key.to_owned();
     }
-    // JSON string escaping also works for TOML basic keys, except that
-    // TOML requires DEL to be escaped too.
-    serde_json::Value::from(key)
-        .to_string()
-        .replace('\u{7f}', "\\u007F")
+    // Keep printable text readable. Rust detects non-printing characters
+    // (including bidi controls), but TOML uses fixed-width Unicode escapes.
+    let mut quoted = String::from("\"");
+    for c in key.chars() {
+        match c {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '\'' => quoted.push(c),
+            _ if c.escape_debug().len() == 1 => quoted.push(c),
+            _ if c as u32 <= 0xffff => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => quoted.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 fn unsupported_datetime(value: &TomlVal) -> Option<String> {
@@ -902,6 +914,26 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_keys_round_trip_through_toml() {
+        for key in [
+            "",
+            "a.b",
+            "l'été",
+            "日本語",
+            "a\\b",
+            "\n\t",
+            "\u{2066}",
+            "\u{e0001}",
+        ] {
+            let rendered = diagnostic_key(key);
+            let table: toml::Table = format!("{rendered} = true").parse().unwrap();
+            assert!(table.contains_key(key), "{rendered}");
+        }
+        assert_eq!(diagnostic_key("l'été"), "\"l'été\"");
+        assert_eq!(diagnostic_key("\u{e0001}"), r#""\U000e0001""#);
+    }
+
+    #[test]
     fn datetime_errors_distinguish_literal_keys_from_dotted_paths() {
         for (source, expected) in [
             (
@@ -914,7 +946,10 @@ options.when = 2024-01-01"#,
                 r#""a.b" = [{ "time zone" = 23:59:60 }]"#,
                 r#""a.b"[0]."time zone""#,
             ),
-            (r#""\u007F" = 0000-01-01"#, r#""\u007F""#),
+            (
+                r#""\u001F\u007F\u009B\u202E" = 0000-01-01"#,
+                r#""\u001f\u007f\u009b\u202e""#,
+            ),
             (r#"a-b.'x"y' = 0000-01-01"#, r#"a-b."x\"y""#),
         ] {
             let error = TaskConfig::parse(source).err().expect("invalid datetime");
