@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -116,6 +116,33 @@ class HelperTests(unittest.TestCase):
                 exchange.side_effect = None
                 exchange.return_value = ("grada_next", 60)
                 self.assertEqual(login.token(), "grada_next")
+
+    def test_interrupt_after_publication_cannot_strand_a_waiter(self):
+        for deadline in (None, float("inf")):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            pending = login._pending = Future()
+            waiting = threading.Event()
+            condition = pending._condition
+            wait = condition.wait
+
+            def entered(timeout=None):
+                waiting.set()
+                return wait(timeout)
+
+            with self.subTest(deadline=deadline), ThreadPoolExecutor(1) as pool:
+                try:
+                    with patch.object(condition, "wait", side_effect=entered):
+                        follower = pool.submit(login.token, deadline=deadline)
+                        self.assertTrue(waiting.wait(2))
+                    # Interrupt after marking the result complete, before waking waiters.
+                    with patch.object(condition, "notify_all", side_effect=KeyboardInterrupt):
+                        with self.assertRaises(KeyboardInterrupt):
+                            pending.set_result("grada_fixture")
+                    self.assertEqual(follower.result(timeout=2), "grada_fixture")
+                finally:
+                    # Even a regression must let the test executor shut down.
+                    with condition:
+                        condition.notify_all()
 
     def test_interrupted_training_login_leaves_no_waiters_or_cached_grant(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -246,7 +273,7 @@ class CliLoginTests(unittest.TestCase):
                     self.assertEqual(client.models.list(), [])
             # The helper now exits with an error. Never send an anonymous request.
             with grad.Grad(_http_transport=transport) as client:
-                with self.assertRaisesRegex(grad.GradConfigError, "GRADIATED_API_KEY"):
+                with self.assertRaisesRegex(grad.GradConfigError, "grad login"):
                     client.models.list()
                 with self.assertRaises(grad.DeployedModelError) as failed:
                     client.model("acme/model")._post("/v1/example", {}, time.monotonic() + 5)

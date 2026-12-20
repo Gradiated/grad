@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ._errors import GradConfigError
 
-ERROR = "Grad login unavailable. Set GRADIATED_API_KEY to continue."
+ERROR = "Grad login unavailable. Retry the request. If it keeps failing, run grad login."
 
 
 def _windows_cli(path: str) -> str:
@@ -37,7 +37,10 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
 
         handle = msvcrt.get_osfhandle(fd)
     else:
-        os.set_blocking(fd, False)
+        import select
+
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
 
     while len(data) <= 65536:
         remaining = until - time.monotonic()
@@ -52,10 +55,9 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
                 if size == 0:
                     time.sleep(min(0.01, remaining))
                     continue
+            elif not poller.poll(remaining * 1000):
+                raise subprocess.TimeoutExpired("grad", 65)
             chunk = os.read(fd, size)
-        except BlockingIOError:
-            time.sleep(min(0.01, remaining))
-            continue
         except BrokenPipeError:
             break
         if not chunk:
@@ -106,7 +108,16 @@ class CliLogin:
             if owner is not None and not owner.done():
                 self._fail(owner)
 
-        token = pending.result(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+        # Ctrl-C can interrupt Future.set_result after it marks the result
+        # complete but before it wakes waiters. Recheck even without a deadline.
+        while True:
+            wait = 0.25 if deadline is None else min(0.25, max(0.0, deadline - time.monotonic()))
+            try:
+                token = pending.result(timeout=wait)
+                break
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
         if token is None:
             raise GradConfigError(ERROR)
         return token
@@ -152,8 +163,7 @@ class CliLogin:
                 self._save(grant, started)
                 self._pending = None
                 pending.set_result(self._token)
-        except Exception:
-            # A broken helper must not leak its output or exception to callers.
+        except GradConfigError:
             pass
         finally:
             if not pending.done():
@@ -198,6 +208,7 @@ class CliLogin:
         except (
             OSError,
             subprocess.SubprocessError,
+            RecursionError,
             KeyError,
             TypeError,
             ValueError,
