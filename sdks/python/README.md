@@ -329,11 +329,13 @@ The Grad 0.8 Python SDK pins `thinking="auto"` and `preserve_thinking=False`
 by default. Resume reuses the saved settings. To change them, start a new eval.
 Raw clients must confirm both fields on each output for a pinned eval.
 
-`policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It keeps
+`policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It forwards
 `reasoning_content` for the current user request, including intermediate tool
-calls. Set `preserve_thinking=True` to also send reasoning from earlier user
-requests. The policy leaves inline text in `content` untouched. Custom policies
-must honor the settings in each turn request.
+calls, and leaves inline text in `content` untouched. An OpenAI-compatible
+endpoint can discard earlier reasoning when rendering the chat. Evaluations
+using this policy reject `preserve_thinking=True` and forced thinking modes
+before sampling. Use a trainer snapshot or a custom policy that implements
+those settings if your comparison depends on them.
 
 **Upgrading from 0.7** — The new fields change the create request. Replaying a
 pre-upgrade idempotency key with `create` can return a conflict. Resume by ID
