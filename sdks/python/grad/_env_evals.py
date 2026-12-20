@@ -168,12 +168,12 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
     return out, owned
 
 
-def _check_thinking_policy(policies: Sequence[Any], mode: str | None, preserve: bool | None) -> None:
-    if mode in (None, "auto") and not preserve:
+def _check_thinking_policy(policies: Sequence[Any], mode: str | None) -> None:
+    if mode in (None, "auto"):
         return
     if any(isinstance(policy, OpenAI) for policy in policies):
         raise ValueError(
-            "policies.OpenAI cannot enforce thinking or preserve_thinking. "
+            "policies.OpenAI cannot enforce thinking='on' or thinking='off'. "
             "Use the endpoint defaults or a policy that implements these settings."
         )
 
@@ -187,7 +187,7 @@ def _eval_thinking(
     # Only explicit resume by ID can supply an unrecorded legacy mode.
     # An idempotent create must never reinterpret a previously saved request.
     if resume and saved_mode is None and saved_preserve is None:
-        return mode or "auto", preserve or False
+        return mode, preserve
     if mode is not None and mode != (saved_mode or "auto"):
         raise ValueError(f"Eval {ev.id} was created with thinking={saved_mode!r}.")
     if preserve is not None and preserve != (saved_preserve or False):
@@ -321,7 +321,7 @@ def create_env_eval(
         effort = _reasoning_effort(reasoning_effort)
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
-        _check_thinking_policy(policies, thinking_mode, preserve_thinking)
+        _check_thinking_policy(policies, thinking_mode)
         if baseline is not None and baseline_eval is not None:
             raise ValueError("Pass either baseline= or baseline_eval=, not both.")
         rubric = _rubric(env)
@@ -389,7 +389,7 @@ def create_env_eval(
             body["gate"] = gate.to_wire()
         ev = Eval.from_api(client.wire.create_eval(body, idempotency_key=idempotency_key), client)
         thinking_mode, preserve_thinking = _eval_thinking(ev, thinking_mode, preserve_thinking)
-        _check_thinking_policy(policies, thinking_mode, preserve_thinking)
+        _check_thinking_policy(policies, thinking_mode)
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,
@@ -442,7 +442,7 @@ def resume_env_eval(
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
         thinking_mode, preserve_thinking = _eval_thinking(ev, thinking_mode, preserve_thinking, resume=True)
-        _check_thinking_policy(policies, thinking_mode, preserve_thinking)
+        _check_thinking_policy(policies, thinking_mode)
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,

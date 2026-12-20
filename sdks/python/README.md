@@ -319,22 +319,31 @@ For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. 
 
 Local task selections are uploaded to your workspace as a separate dataset per
 evaluation, including references and metadata. The eval pins the version returned
-by the upload. Reuse an `idempotency_key` to resume the same selection, or pass
-a named dataset and version to share a fixed test set across many evaluations.
+by the upload. Reuse an `idempotency_key` for an identical request on the same
+SDK version. To share a fixed test set across evaluations, pass a named dataset
+and version.
 
-The Grad 0.8 Python SDK pins the thinking mode for new agent evals, including the defaults
-(`"auto"` and `False`). Resume reuses those settings. To change modes, start
-a new eval. The built-in OpenAI policy supports only endpoint defaults.
-Custom policies must honor the settings in each turn request. Upgrade the SDK
-before submitting outputs to any pinned eval. Raw clients must confirm both
-settings on every output, including defaults.
+The Grad 0.8 Python SDK pins `thinking="auto"` and `preserve_thinking=False`
+by default. Resume reuses the saved settings. To change them, start a new eval.
+Raw clients must confirm both fields on each output for a pinned eval.
 
-For an older eval with neither setting recorded, resume by ID and pass the
-original values, for example `client.evals.resume(id, env=env, models=models,
-thinking="off", preserve_thinking=False).wait()`. Grad cannot infer the original
-mode. Older evals stay unverified, even if a newer SDK finishes them.
-Pass the original settings on each resume. To compare with a pinned eval,
-rerun the baseline with the new SDK and a fresh idempotency key.
+`policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It keeps
+`reasoning_content` for the current user request, including intermediate tool
+calls. Set `preserve_thinking=True` to also send reasoning from earlier user
+requests. The policy leaves inline text in `content` untouched. Custom policies
+must honor the settings in each turn request.
+
+**Upgrading from 0.7** — The new fields change the create request. Replaying a
+pre-upgrade idempotency key with `create` can return a conflict. Resume by ID
+instead, passing the original settings if you supplied them.
+
+```python
+client.evals.resume(eval_id, env=env, models=models).wait()
+```
+
+If neither setting was recorded, omitted arguments stay unset and Grad cannot
+verify earlier samples. To compare against a pinned eval, rerun the baseline
+with a fresh idempotency key.
 
 ## Running an editable example
 
@@ -356,7 +365,8 @@ Review scripts and dependencies before running them. An ordinary script without
 these safeguards can start paid work even if you pass it a flag called `--plan`.
 
 Grad uses uv for inline script dependencies, a project or a requirements file.
-Otherwise it uses a nearby virtual environment, the active one or system Python.
+Otherwise it prefers a nearby virtual environment, then the active one. If neither
+exists, a standalone `uv.toml` selects uv. Without one Grad uses system Python.
 Set `GRAD_PYTHON` to use a specific interpreter with dependencies already installed.
 From an activated environment, `python train.py --check` works too.
 

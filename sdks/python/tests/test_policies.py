@@ -36,15 +36,23 @@ def completion(message: dict[str, Any], finish_reason: str = "stop", **usage: An
 
 class OpenAIPolicy(unittest.TestCase):
     def test_strip_prior_reasoning_only_when_requested(self) -> None:
-        history = [{"role": "assistant", "content": "result", "reasoning_content": "scratch"}]
+        call = {"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": "{}"}}
+        history = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "result", "reasoning_content": "earlier"},
+            {"role": "user", "content": "second"},
+            {"role": "assistant", "tool_calls": [call], "reasoning_content": "current"},
+            {"role": "tool", "content": "2", "tool_call_id": "c1"},
+        ]
         reply = completion({"role": "assistant", "content": "done"}, "stop")
         transport, seen = endpoint([reply, reply, reply])
         with policies.OpenAI("m", base_url="http://inference.test/v1", transport=transport) as policy:
             for preserve in (False, None, True):
                 policy.turn(TurnRequest(messages=history, preserve_thinking=preserve))
-                sent = json.loads(seen[-1].content)["messages"][0]
-                self.assertEqual(sent.get("reasoning_content"), None if preserve is False else "scratch")
-                self.assertEqual(history[0]["reasoning_content"], "scratch")
+                sent = json.loads(seen[-1].content)["messages"]
+                self.assertEqual(sent[1].get("reasoning_content"), None if preserve is False else "earlier")
+                self.assertEqual(sent[3]["reasoning_content"], "current")
+                self.assertEqual(history[1]["reasoning_content"], "earlier")
 
     def test_a_turn_sends_the_chat_and_parses_the_reply(self) -> None:
         call = {"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": '{"expression": "1+1"}'}}

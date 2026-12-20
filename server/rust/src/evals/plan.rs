@@ -367,13 +367,7 @@ pub(crate) async fn prepare(
     }
     if let Some(config) = &mut request.env {
         crate::trainers::reasoning_effort(config)?;
-        if config
-            .get("thinking")
-            .is_some_and(|mode| !matches!(mode.as_str(), Some("auto" | "on" | "off")))
-            || config
-                .get("preserve_thinking")
-                .is_some_and(|value| !value.is_boolean())
-        {
+        if !valid_thinking_fields(config) {
             return Err(Problem::invalid(
                 "Expected thinking to be auto, on, or off and preserve_thinking to be a boolean.",
             ));
@@ -387,15 +381,9 @@ pub(crate) async fn prepare(
                 "An environment needs a name and 1 to 256 maximum turns.",
             ));
         }
-        // A client that supplied neither field cannot attest to either setting.
-        // Leave those evaluations unpinned for legacy clients.
-        if config.get("thinking").is_some() || config.get("preserve_thinking").is_some() {
-            if config.get("thinking").is_none() {
-                config["thinking"] = json!("auto");
-            }
-            if config.get("preserve_thinking").is_none() {
-                config["preserve_thinking"] = json!(false);
-            }
+        if let Some((mode, preserve)) = thinking_settings(config) {
+            config["thinking"] = json!(mode);
+            config["preserve_thinking"] = json!(preserve);
         }
         if request.models.iter().any(|id| {
             !id.bytes()
@@ -686,21 +674,51 @@ pub(crate) async fn prepare(
     Ok((response, config))
 }
 
+pub(super) fn valid_thinking_fields(value: &Value) -> bool {
+    value
+        .get("thinking")
+        .is_none_or(|mode| matches!(mode.as_str(), Some("auto" | "on" | "off")))
+        && value.get("preserve_thinking").is_none_or(Value::is_boolean)
+}
+
+// A partial pin implies the default for its counterpart. With no pins,
+// the client never attested to a protocol and neither value can be inferred.
+pub(super) fn thinking_settings(env: &Value) -> Option<(&str, bool)> {
+    if env.get("thinking").is_none() && env.get("preserve_thinking").is_none() {
+        return None;
+    }
+    Some((
+        env["thinking"].as_str().unwrap_or("auto"),
+        env["preserve_thinking"].as_bool().unwrap_or(false),
+    ))
+}
+
 fn same_environment(a: &Value, b: &Value) -> bool {
-    [
-        "fingerprint",
-        "max_turns",
-        "reasoning_effort",
-        "thinking",
-        "preserve_thinking",
-    ]
-    .iter()
-    .all(|key| a[*key] == b[*key])
+    ["fingerprint", "max_turns", "reasoning_effort"]
+        .iter()
+        .all(|key| a[*key] == b[*key])
+        && thinking_settings(a) == thinking_settings(b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_environment_pins_use_the_missing_fields_default() {
+        let off = json!({"thinking":"off"});
+        let keep = json!({"preserve_thinking":true});
+        assert!(same_environment(
+            &off,
+            &json!({"thinking":"off","preserve_thinking":false})
+        ));
+        assert!(same_environment(
+            &keep,
+            &json!({"thinking":"auto","preserve_thinking":true})
+        ));
+        assert!(!same_environment(&off, &keep));
+        assert!(!same_environment(&off, &json!({})));
+    }
 
     #[test]
     fn legacy_environment_matches_only_unpinned_settings() {

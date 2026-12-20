@@ -198,7 +198,12 @@ print("Gate passed:", ev.gate.passed, "exit code:", ev.gate.exit_code)
 1. **Preflight check:** `create` validates `requirements`, builds tool schemas, and runs `setup` + `teardown` on the first task before creating the server eval (`awaiting_outputs`).
 2. **Local rollouts & upload:** `ev.wait()` executes missing `(model, task_index, sample_index)` cells, runs local scorers (`Scorer`, `StatefulScorer`, `GroupScorer`, validators), and posts outputs and trajectories in batches.
 3. **Finalization & judges:** once all cells arrive, `grad-server` either finalizes immediately or runs any `Judge` items over the posted trajectories on eval workers.
-4. **Resuming:** re-running with the same `idempotency_key` (automatically `$GITHUB_RUN_ID` in GitHub Actions) or calling `client.evals.resume(eval_id, env=env, models=...)` / `grad eval --env ... --resume EVAL_ID` runs only missing cells.
+4. **Resuming:** repeating an identical request with the same `idempotency_key` (automatically `$GITHUB_RUN_ID` in GitHub Actions) or calling `client.evals.resume(eval_id, env=env, models=...)` / `grad eval --env ... --resume EVAL_ID` runs only missing cells.
+
+Grad 0.8 includes thinking settings in the Python SDK’s creation request, even
+for defaults. After upgrading, use `--resume EVAL_ID` for a 0.7 run. Reusing the
+old creation key with a different request returns a conflict. A baseline without
+recorded settings must be rerun before pairing it with a pinned evaluation.
 
 ### Regression gates
 
