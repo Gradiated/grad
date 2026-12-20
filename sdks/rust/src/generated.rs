@@ -1065,11 +1065,26 @@ pub struct EvalEnvConfig {
     pub name: String,
     /// Maximum agent turns per rollout.
     pub max_turns: i64,
+    /// Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<EvalEnvConfigThinking>,
+    /// Whether to keep thinking from previous turns during a rollout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+}
+
+string_enum! {
+    /// Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+    EvalEnvConfigThinking {
+        Auto => "auto",
+        On => "on",
+        Off => "off",
+    }
 }
 
 /// Generated from the OpenAPI schema `EvalGateInput`.

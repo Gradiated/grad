@@ -467,7 +467,7 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
 
 async fn env_eval(api: &Api) {
     let body = json!({"name":"agent-test","dataset":"quiz","models":["base","candidate"],
-        "env":{"name":"arithmetic","max_turns":2},"baseline":"base","gate":{"max_drop":0.1,"rule":"delta"},
+        "env":{"name":"arithmetic","max_turns":2,"thinking":"off","preserve_thinking":false},"baseline":"base","gate":{"max_drop":0.1,"rule":"delta"},
         "rubric":[{"kind":"code","name":"correct"}]});
     let plan = check(api.post("/evals/plan", &body), 200).await;
     assert_eq!(plan["estimated_tasks"], 2);
@@ -485,6 +485,16 @@ async fn env_eval(api: &Api) {
     )
     .await;
     assert_eq!(created["id"], again["id"]);
+    assert_eq!(created["env"]["thinking"], "off");
+    assert_eq!(created["env"]["preserve_thinking"], false);
+    for (field, bad) in [
+        ("thinking", json!("high")),
+        ("preserve_thinking", json!("false")),
+    ] {
+        let mut invalid = body.clone();
+        invalid["env"][field] = bad;
+        check(api.post("/evals/plan", &invalid), 422).await;
+    }
     let id = created["id"].as_str().unwrap();
     assert_eq!(created["status"], "awaiting_outputs");
     let complete = format!("/evals/{id}/complete");

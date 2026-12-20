@@ -1912,6 +1912,8 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         env: Some(EvalEnvConfig {
             name: "calc_env:env".into(),
             max_turns: 4,
+            thinking: Some(EvalEnvConfigThinking::Off),
+            preserve_thinking: Some(false),
             reasoning_effort: Some(ReasoningEffort::Low),
             fingerprint: Some("sha256:abc".into()),
         }),
@@ -1936,6 +1938,10 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         srv.last("POST", "/v1/evals").unwrap().json()["env"]["reasoning_effort"],
         "low"
     );
+
+    let env = &srv.last("POST", "/v1/evals").unwrap().json()["env"];
+    assert_eq!(env["thinking"], "off");
+    assert_eq!(env["preserve_thinking"], false);
 
     let keys = c
         .evals()

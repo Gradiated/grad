@@ -765,6 +765,10 @@ export interface EvalEnvConfig {
   name: string;
   /** Maximum agent turns per rollout. */
   maxTurns: number;
+  /** Thinking mode used by the rollout policy. Resuming the evaluation retains this setting. */
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Whether to keep thinking from previous turns during a rollout. */
+  preserveThinking?: boolean | undefined;
   reasoningEffort?: ReasoningEffort | undefined;
   /** Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval. */
   fingerprint?: string | undefined;

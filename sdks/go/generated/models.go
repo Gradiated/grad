@@ -1591,11 +1591,25 @@ type EvalEnvConfig struct {
 	// Name Display name of the client environment (`module:attr`).
 	Name string `json:"name"`
 	// MaxTurns Maximum agent turns per rollout.
-	MaxTurns        int              `json:"max_turns"`
-	ReasoningEffort *ReasoningEffort `json:"reasoning_effort,omitempty"`
+	MaxTurns int `json:"max_turns"`
+	// Thinking Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+	Thinking *EvalEnvConfigThinking `json:"thinking,omitempty"`
+	// PreserveThinking Whether to keep thinking from previous turns during a rollout.
+	PreserveThinking *bool            `json:"preserve_thinking,omitempty"`
+	ReasoningEffort  *ReasoningEffort `json:"reasoning_effort,omitempty"`
 	// Fingerprint Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
 	Fingerprint *string `json:"fingerprint,omitempty"`
 }
+
+// EvalEnvConfigThinking Thinking mode used by the rollout policy. Resuming the evaluation retains this setting.
+type EvalEnvConfigThinking string
+
+// Values of EvalEnvConfigThinking.
+const (
+	EvalEnvConfigThinkingAuto EvalEnvConfigThinking = "auto"
+	EvalEnvConfigThinkingOn   EvalEnvConfigThinking = "on"
+	EvalEnvConfigThinkingOff  EvalEnvConfigThinking = "off"
+)
 
 // EvalGateInput is generated from the OpenAPI schema.
 type EvalGateInput struct {

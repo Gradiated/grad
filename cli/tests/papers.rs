@@ -78,6 +78,8 @@ fn fixture(link: &str) -> tempfile::TempDir {
             "papers/example/train.py",
             "raise RuntimeError('do not run while forking')",
         ),
+        ("papers/legacy/train.py", "pass"),
+        ("papers/legacy/paper.toml", ""),
         ("papers/example/paper.toml", "# optional metadata"),
         ("papers/example/runtime/__init__.py", ""),
         ("benchmarks/math/benchmark.py", "import grad"),
@@ -133,6 +135,14 @@ fn fork_materializes_only_selected_committed_files() {
     let source = repo.path().to_str().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
+    let list = run(root, &["papers", "list", "--source", source]);
+    assert_eq!(list["papers"].as_array().unwrap().len(), 1);
+    assert_eq!(list["papers"][0]["name"], "example");
+    assert_error(
+        root,
+        &["fork", "openfrontier/legacy", "--source", source],
+        "old paper driver",
+    );
     let args = ["fork", "openfrontier/example", "--source", source];
     let data = run(root, &args);
     assert_eq!(data["next"], "grad run train.py --check");
