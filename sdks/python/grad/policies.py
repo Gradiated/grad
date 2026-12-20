@@ -174,6 +174,15 @@ class OpenAI:
         """Close the HTTP connections."""
         self._client.close()
 
+    def validate_eval_settings(self, *, thinking: str, preserve_thinking: bool) -> None:
+        """Check pinned settings before sampling. Endpoint adapters can override this alongside turn()."""
+        if thinking != "auto" or preserve_thinking:
+            raise ValueError(
+                "policies.OpenAI cannot enforce thinking='on', thinking='off' or preserve_thinking=True. "
+                "To resume, use a policy for the same model and label that implements the saved settings. "
+                "Otherwise start a new eval with endpoint defaults."
+            )
+
     def turn(self, request: TurnRequest) -> TurnResult:
         """One ``/chat/completions`` call."""
         body: dict[str, Any] = dict(self.extra_body) if self.extra_body else {}

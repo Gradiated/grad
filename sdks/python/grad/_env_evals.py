@@ -169,13 +169,9 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
 
 
 def _check_thinking_policy(policies: Sequence[Any], mode: str | None, preserve: bool | None) -> None:
-    if mode in (None, "auto") and not preserve:
-        return
-    if any(isinstance(policy, OpenAI) for policy in policies):
-        raise ValueError(
-            "policies.OpenAI cannot enforce thinking='on', thinking='off' or preserve_thinking=True. "
-            "Use the endpoint defaults or a policy that implements these settings."
-        )
+    for policy in policies:
+        if isinstance(policy, OpenAI):
+            policy.validate_eval_settings(thinking=mode or "auto", preserve_thinking=preserve or False)
 
 
 def _eval_thinking(
@@ -442,7 +438,10 @@ def resume_env_eval(
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
         thinking_mode, preserve_thinking = _eval_thinking(ev, thinking_mode, preserve_thinking, resume=True)
-        _check_thinking_policy(policies, thinking_mode, preserve_thinking)
+        # A 0.7 eval accepts the original rollout options without certifying a
+        # protocol for earlier cells. Either saved field makes the eval pinned.
+        if "thinking" in env_info or "preserve_thinking" in env_info:
+            _check_thinking_policy(policies, thinking_mode, preserve_thinking)
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,

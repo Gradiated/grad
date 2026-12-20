@@ -329,7 +329,7 @@ The Grad 0.8 Python SDK pins `thinking="auto"` and `preserve_thinking=False`
 by default. Resume reuses the saved settings. To change them, start a new eval.
 Raw clients must confirm both fields on each output for a pinned eval.
 
-`policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It forwards
+In pinned evals, `policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It forwards
 `reasoning_content` for the current user request, including intermediate tool
 calls, and leaves inline text in `content` untouched. An OpenAI-compatible
 endpoint can discard earlier reasoning when rendering the chat. Evaluations
@@ -345,9 +345,21 @@ instead, passing the original settings if you supplied them.
 client.evals.resume(eval_id, env=env, models=models).wait()
 ```
 
-If neither setting was recorded, omitted arguments stay unset and Grad cannot
-verify earlier samples. To compare against a pinned eval, rerun the baseline
-with a fresh idempotency key.
+If neither setting was recorded, resume accepts the original rollout options
+without verifying earlier samples. With `policies.OpenAI`, omitting
+`preserve_thinking` on these evals forwards all prior reasoning as in 0.7.
+Passing `True` does the same. Explicit `False` removes reasoning from earlier
+user turns. To compare against a pinned eval, rerun the baseline with a fresh
+idempotency key.
+
+**Finishing a preview eval with saved `preserve_thinking=True`** — Verify that
+the original endpoint retained reasoning across turns. Use the same resume
+call above with an endpoint adapter in `models` that uses the original model,
+label and settings. An `OpenAI` subclass can override `validate_eval_settings`
+to check the settings its endpoint implements and use `extra_body` or `turn`
+to send any required options. Grad reuses the saved settings and runs only
+missing cells. If you cannot confirm how the endpoint handled earlier samples,
+start a fresh eval with endpoint defaults.
 
 ## Running an editable example
 

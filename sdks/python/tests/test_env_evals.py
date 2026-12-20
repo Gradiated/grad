@@ -480,6 +480,50 @@ class EnvEvalClient(unittest.TestCase):
         self.assertNotIn("thinking", server.post_batches[-1][0])
         self.assertNotIn("preserve_thinking", server.post_batches[-1][0])
 
+    def test_openai_legacy_resume_accepts_original_options_without_pinning(self) -> None:
+        from test_policies import completion, endpoint
+
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        transport, seen = endpoint([completion({"role": "assistant", "content": "2"})])
+        with OpenAI("m", base_url="http://x/v1", transport=transport) as policy:
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            config = server.evals[ev.id]["env"]
+            config.pop("thinking")
+            config.pop("preserve_thinking")
+            resumed = client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True).wait()
+        self.assertEqual(resumed.status, "completed")
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("thinking", resumed.raw["env"])
+        self.assertNotIn("preserve_thinking", resumed.raw["env"])
+
+    def test_openai_pinned_resume_requires_a_capable_endpoint_adapter(self) -> None:
+        from test_policies import completion, endpoint
+
+        class HistoryEndpoint(OpenAI):
+            def validate_eval_settings(self, *, thinking: str, preserve_thinking: bool) -> None:
+                if thinking != "auto" or not preserve_thinking or not (self.extra_body or {}).get("preserve_thinking"):
+                    raise ValueError("This endpoint always preserves history")
+
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        transport, seen = endpoint([completion({"role": "assistant", "content": "2"})])
+        with OpenAI("m", base_url="http://x/v1", transport=transport) as policy:
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            config = server.evals[ev.id]["env"]
+            config.pop("thinking")
+            config["preserve_thinking"] = True
+            with self.assertRaisesRegex(ValueError, "To resume"):
+                client.evals.resume(ev.id, env=calc_env(), models=[policy])
+            self.assertFalse(seen)
+        with HistoryEndpoint(
+            "m", base_url="http://x/v1", transport=transport, extra_body={"preserve_thinking": True}
+        ) as adapter:
+            resumed = client.evals.resume(ev.id, env=calc_env(), models=[adapter]).wait()
+        self.assertEqual(resumed.status, "completed")
+        self.assertIs(json.loads(seen[0].content)["preserve_thinking"], True)
+        self.assertIs(server.post_batches[-1][0]["preserve_thinking"], True)
+
     def test_openai_keeps_tool_reasoning_without_pinning_prior_user_turns(self) -> None:
         from test_policies import completion, endpoint
 
