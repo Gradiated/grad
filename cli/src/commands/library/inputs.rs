@@ -15,6 +15,8 @@ use crate::commands::envs_verify::{self, ParsedTask};
 pub(super) struct Inputs {
     files: BTreeMap<PathBuf, Kind>,
     compose_variables: BTreeSet<String>,
+    compose_imports: bool,
+    compose_contexts: BTreeMap<PathBuf, Vec<[u8; 32]>>,
 }
 
 // Keep byte digests compatible with existing paper forks. Record the mode
@@ -25,6 +27,7 @@ pub(super) struct Fingerprints {
     pub execute_bits: BTreeMap<String, u32>,
     pub links: BTreeSet<String>,
     pub compose_variables: Vec<String>,
+    pub compose_imports: bool,
 }
 
 #[derive(PartialEq)]
@@ -93,7 +96,12 @@ impl Inputs {
             Tree::Upload => grad_sdk::ArchiveExclusions::from_root(root),
             Tree::ComposeBuild(ignore) => grad_sdk::ArchiveExclusions::for_compose_build(ignore),
         }
-        .map_err(|e| CliError::usage(e.to_string()))?;
+        .map_err(|e| match (&mode, &e) {
+            (Tree::ComposeBuild(_), grad_sdk::Error::Io { .. }) => {
+                CliError::usage("Cannot read Compose .dockerignore")
+            }
+            _ => CliError::usage(e.to_string()),
+        })?;
         let boundary = root.canonicalize()?;
         let entries = walkdir::WalkDir::new(root)
             .min_depth(1)
@@ -112,7 +120,10 @@ impl Inputs {
                 }
             });
         for entry in entries {
-            let entry = entry.map_err(walk_error)?;
+            let entry = entry.map_err(|e| match mode {
+                Tree::ComposeBuild(_) => CliError::usage("Cannot read Compose build context"),
+                Tree::Upload => walk_error(e),
+            })?;
             if entry.file_type().is_dir() {
                 continue;
             }
@@ -135,6 +146,7 @@ impl Inputs {
     pub(super) fn fingerprints(self, root: &Path) -> CliResult<Fingerprints> {
         let mut result = Fingerprints {
             compose_variables: self.compose_variables.into_iter().collect(),
+            compose_imports: self.compose_imports,
             ..Fingerprints::default()
         };
         for (path, kind) in self.files {
@@ -274,8 +286,14 @@ impl Kind {
     }
 }
 
+pub(crate) struct TaskDigest {
+    pub sha256: String,
+    pub compose_variables: Vec<String>,
+    pub compose_imports: bool,
+}
+
 /// Identify task inputs independently of the checkout location.
-pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<(String, Vec<String>)> {
+pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<TaskDigest> {
     let mut inputs = Inputs::default();
     for task in tasks {
         inputs.task(task, root)?;
@@ -287,11 +305,19 @@ pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<(Strin
         hash.update([0]);
         hash.update(kind.execute_bits(&path)?.to_le_bytes());
         hash.update(kind.hash(&path)?);
+        if let Some(contexts) = inputs.compose_contexts.get(&path) {
+            hash.update(b"\0compose-contexts\0");
+            hash.update((contexts.len() as u64).to_le_bytes());
+            for reference in contexts {
+                hash.update(reference);
+            }
+        }
     }
-    Ok((
-        hex::encode(hash.finalize()),
-        inputs.compose_variables.into_iter().collect(),
-    ))
+    Ok(TaskDigest {
+        sha256: hex::encode(hash.finalize()),
+        compose_variables: inputs.compose_variables.into_iter().collect(),
+        compose_imports: inputs.compose_imports,
+    })
 }
 
 // A plain Harbor task runs in a sandbox. OpenFrontier packages may also

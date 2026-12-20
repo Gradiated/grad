@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Harbor evaluation fingerprints now include executable permissions and resolved Compose build inputs. Keep the same CLI version when retrying an evaluation with an idempotency key ([#274](https://github.com/Gradiated/grad/pull/274)).
+
 - Harbor plans now reject nested directory links that sandbox uploads omit. Copy the directory or link the whole upload root ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.

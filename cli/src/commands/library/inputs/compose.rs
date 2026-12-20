@@ -8,16 +8,19 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{checked_target, walk_error, CliError, CliResult, Inputs, Kind, Tree};
+use super::{checked_target, CliError, CliResult, Inputs, Kind, Tree};
 use serde_norway::Value;
+use sha2::{Digest, Sha256};
 
+#[derive(Clone)]
 struct Project<'a> {
+    dir: PathBuf,
     root: &'a Path,
     suite: &'a Path,
     boundary: PathBuf,
     task_env: &'a BTreeMap<String, String>,
     defaults: BTreeMap<String, String>,
-    variables: RefCell<BTreeSet<String>>,
+    variables: &'a RefCell<BTreeSet<String>>,
 }
 
 impl Inputs {
@@ -28,67 +31,52 @@ impl Inputs {
         task_env: &BTreeMap<String, String>,
     ) -> CliResult<()> {
         let root = manifest.parent().unwrap();
-        let boundary = root.canonicalize()?;
+        let variables = RefCell::default();
         let mut project = Project {
+            dir: root.to_owned(),
             root,
             suite,
-            boundary,
+            boundary: root.canonicalize()?,
             task_env,
             defaults: BTreeMap::new(),
-            variables: RefCell::default(),
+            variables: &variables,
         };
-        let env = root.join(".env");
-        if env.is_file() {
-            let path = compose_input(suite, root, &env)?;
-            self.file(path.clone());
-            // Read project defaults without changing this process's environment.
-            project.defaults = dotenvy::from_path_iter(path)
-                .map_err(|_| CliError::usage("Cannot read Compose .env"))?
-                .collect::<Result<_, _>>()
-                .map_err(|_| CliError::usage("Invalid project .env for Compose"))?;
-        }
-        let result = self.collect_compose(&project, manifest);
-        let variables = project.variables.into_inner();
-        // IO errors in included files, symlinks and context walks can contain
-        // resolved paths. Report the names the user can check, never the values.
-        if result.is_err() && !variables.is_empty() {
-            return Err(CliError::usage(format!(
-                "Cannot resolve Compose input. Check path variables {} and use local paths inside the task suite. Copy the file into the bundle or link the whole directory.",
-                variables.into_iter().collect::<Vec<_>>().join(", ")
-            )));
-        }
-        self.compose_variables.extend(variables);
-        result
+        project.load_defaults(self, None, root)?;
+        self.collect_compose(project, manifest)?;
+        self.compose_variables.extend(variables.into_inner());
+        Ok(())
     }
 
-    fn collect_compose(&mut self, project: &Project<'_>, manifest: &Path) -> CliResult<()> {
-        let mut pending = vec![(manifest.to_owned(), project.root.to_owned())];
+    fn collect_compose(&mut self, project: Project<'_>, manifest: &Path) -> CliResult<()> {
+        let mut pending = vec![(manifest.to_owned(), project)];
         let mut seen = BTreeSet::new();
-        while let Some((path, dir)) = pending.pop() {
+        while let Some((path, project)) = pending.pop() {
+            let dir = &project.dir;
             if !seen.insert((path.clone(), dir.clone())) {
                 continue;
             }
             let doc = self.compose_document(&path)?;
-            if let Some(includes) = doc["include"].as_sequence() {
+            if let Some(value) = doc.get("include") {
+                self.compose_imports = true;
+                let includes = value
+                    .as_sequence()
+                    .ok_or_else(|| CliError::usage("Expected a list of Compose includes"))?;
                 for include in includes {
-                    let files = include.get("path").unwrap_or(include);
-                    let mut base = include["project_directory"]
-                        .as_str()
-                        .map(|name| {
-                            // The manifest stays in the project, but its working
-                            // directory can be a sibling within the task suite.
-                            let path = build_path(&dir.canonicalize()?, &project.expand(name)?)?;
-                            compose_input(project.suite, project.root, &path)
+                    let files = entries(include.get("path").unwrap_or(include))
+                        .iter()
+                        .map(|file| {
+                            let name = file.as_str().ok_or_else(|| {
+                                CliError::usage("Expected a Compose include path")
+                            })?;
+                            project.import(dir, name)
                         })
-                        .transpose()?;
-                    for file in entries(files).iter().filter_map(Value::as_str) {
-                        let file = project.import(&dir, file)?;
-                        let project_dir =
-                            base.get_or_insert_with(|| file.parent().unwrap().to_owned());
-                        if !project_dir.is_dir() {
-                            return Err(CliError::usage("Expected a Compose project directory"));
-                        }
-                        pending.push((file, project_dir.clone()));
+                        .collect::<CliResult<Vec<_>>>()?;
+                    let first = files
+                        .first()
+                        .ok_or_else(|| CliError::usage("Empty Compose include"))?;
+                    let child = project.included(self, include, first)?;
+                    for file in files {
+                        pending.push((file, child.clone()));
                     }
                 }
             }
@@ -99,14 +87,14 @@ impl Inputs {
                     .as_mapping()
                     .ok_or_else(|| CliError::usage("Expected a Compose services mapping"))?;
                 for service in services.values() {
-                    project.service(self, &path, &dir, service)?;
+                    project.service(self, &path, dir, service)?;
                 }
             }
             for key in ["configs", "secrets"] {
                 if let Some(items) = doc[key].as_mapping() {
                     for item in items.values() {
                         if let Some(name) = item["file"].as_str() {
-                            project.file(self, &dir, name, true)?;
+                            project.file(self, dir, name, true)?;
                         }
                     }
                 }
@@ -120,9 +108,9 @@ impl Inputs {
             return Err(CliError::usage("Expected a regular Compose manifest"));
         }
         let mut doc: Value = serde_norway::from_str(&fs::read_to_string(path)?)
-            .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
+            .map_err(|e| CliError::usage(format!("Invalid Compose YAML: {e}")))?;
         doc.apply_merge()
-            .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
+            .map_err(|e| CliError::usage(format!("Invalid Compose YAML: {e}")))?;
         self.file(path.to_owned());
         Ok(doc)
     }
@@ -164,23 +152,20 @@ impl Inputs {
                     .parent()
                     .ok_or_else(|| CliError::usage("Invalid bind source"))?;
             }
-            checked_target(parent, boundary)?;
+            check_bind(parent, boundary, source)?;
             if !parent.is_dir() {
                 return Err(CliError::usage("Compose bind parent must be a directory"));
             }
             return Ok(());
         }
-        checked_target(&root, boundary)?;
+        check_bind(&root, boundary, source)?;
         if !root.is_dir() {
             self.file(root);
             return Ok(());
         }
         if root != project && root.is_symlink() {
             if root.canonicalize()? == boundary {
-                return Err(CliError::usage(format!(
-                    "Recursive Compose mount {}",
-                    root.display()
-                )));
+                return Err(CliError::usage(format!("Recursive Compose mount {source}")));
             }
             self.files.insert(root.clone(), Kind::Link);
         }
@@ -188,7 +173,8 @@ impl Inputs {
         // Nested links are visible as links inside the container, not as the
         // contents of their targets on the host (e.g. .venv/bin/python).
         for entry in walkdir::WalkDir::new(&root).min_depth(1) {
-            let entry = entry.map_err(walk_error)?;
+            let entry = entry
+                .map_err(|_| CliError::usage(format!("Cannot read Compose mount {source}")))?;
             if entry.path_is_symlink() {
                 self.files.entry(entry.into_path()).or_insert(Kind::Link);
             } else if !entry.file_type().is_dir() {
@@ -199,6 +185,18 @@ impl Inputs {
     }
 }
 
+// Use the original expression in diagnostics. Resolved paths can contain
+// values supplied by the shell or a private environment file.
+fn check_bind(path: &Path, boundary: &Path, source: &str) -> CliResult<()> {
+    let target = path
+        .canonicalize()
+        .map_err(|e| CliError::usage(format!("Cannot resolve Compose mount {source}: {e}")))?;
+    if !target.starts_with(boundary) {
+        return Err(CliError::usage(format!("Compose mount {source} links outside the project. Copy the file into the bundle or link the whole directory.")));
+    }
+    Ok(())
+}
+
 fn entries(value: &Value) -> &[Value] {
     value
         .as_sequence()
@@ -207,6 +205,65 @@ fn entries(value: &Value) -> &[Value] {
 }
 
 impl Project<'_> {
+    fn included(&self, inputs: &mut Inputs, include: &Value, first: &Path) -> CliResult<Self> {
+        let dir = if let Some(name) = include["project_directory"].as_str() {
+            let path = build_path(&self.boundary, &self.expand(name)?)?;
+            compose_input(self.suite, self.root, &path)?
+        } else {
+            first.parent().unwrap().to_owned()
+        };
+        if !dir.is_dir() {
+            return Err(CliError::usage("Expected a Compose project directory"));
+        }
+        let mut child = Self {
+            boundary: dir.canonicalize()?,
+            dir,
+            ..self.clone()
+        };
+        child.load_defaults(inputs, include.get("env_file"), &self.dir)?;
+        Ok(child)
+    }
+
+    // Explicit env files are relative to the including project. The implicit
+    // .env belongs to the child. Parent variables win over the child's defaults.
+    fn load_defaults(
+        &mut self,
+        inputs: &mut Inputs,
+        files: Option<&Value>,
+        parent: &Path,
+    ) -> CliResult<()> {
+        let mut paths = Vec::new();
+        if let Some(files) = files {
+            for file in entries(files) {
+                let name = file
+                    .as_str()
+                    .ok_or_else(|| CliError::usage("Expected a Compose include env_file path"))?;
+                paths.push(parent.join(self.expand(name)?));
+            }
+        } else {
+            let path = self.dir.join(".env");
+            if path.try_exists()? {
+                paths.push(path);
+            }
+        }
+        let mut defaults = BTreeMap::new();
+        for path in paths {
+            let path = compose_input(self.suite, self.root, &path)?;
+            let vars = dotenvy::from_path_iter(&path)
+                .map_err(|_| CliError::usage("Cannot read Compose environment file"))?;
+            for pair in vars {
+                let (name, value) =
+                    pair.map_err(|_| CliError::usage("Invalid Compose environment file"))?;
+                defaults.insert(name, value);
+            }
+            inputs.file(path);
+        }
+        for (name, value) in defaults {
+            self.defaults.entry(name).or_insert(value);
+        }
+        Ok(())
+    }
+
     fn import(&self, dir: &Path, name: &str) -> CliResult<PathBuf> {
         let path = dir.join(self.expand(name)?);
         checked_target(&path, &self.boundary).map_err(|_| {
@@ -276,6 +333,7 @@ impl Project<'_> {
         service: &Value,
     ) -> CliResult<()> {
         let layers = self.service_layers(inputs, path, dir, service)?;
+        inputs.compose_imports |= layers.len() > 1;
         // Merge base to child. File lists accumulate, mounts replace by
         // destination, and the context and Dockerfile override independently.
         let mut has_build = false;
@@ -305,6 +363,11 @@ impl Project<'_> {
                     context = Some((dir.as_path(), name));
                 }
                 if let Some(extra) = build.get("additional_contexts") {
+                    if let Value::Tagged(tag) = extra {
+                        if tag.tag == "reset" || tag.tag == "override" {
+                            additional.clear();
+                        }
+                    }
                     for (key, value) in additional_contexts(extra)? {
                         additional.insert(key, (dir, value));
                     }
@@ -329,8 +392,19 @@ impl Project<'_> {
             let (base, name) = context.unwrap_or((dir, "."));
             self.build(inputs, base, name, recipe, inline)?;
         }
-        for (dir, name) in additional.values() {
+        for (key, (dir, name)) in additional {
             let value = self.expand(name)?;
+            // Different references can use the same local files. Keep only a
+            // digest of each effective mapping, never its interpolated value.
+            let mut reference = Sha256::new();
+            reference.update(key);
+            reference.update([0]);
+            reference.update(&value);
+            inputs
+                .compose_contexts
+                .entry(path.to_owned())
+                .or_default()
+                .push(reference.finalize().into());
             // Images, other services and remote references have no local tree.
             if is_remote(&value)
                 || value.starts_with("service:")
@@ -379,14 +453,7 @@ impl Project<'_> {
             let create = mount["bind"]["create_host_path"]
                 .as_bool()
                 .unwrap_or(mount.as_str().is_some());
-            let base = dir.canonicalize()?;
-            let boundary = if base.starts_with(&self.boundary) {
-                &self.boundary
-            } else {
-                // An included sibling is its own project for relative mounts.
-                &base
-            };
-            inputs.compose_bind(dir, source, boundary, create)?;
+            inputs.compose_bind(dir, source, &self.boundary, create)?;
         }
         Ok(())
     }
@@ -460,6 +527,9 @@ fn is_remote(context: &str) -> bool {
 }
 
 fn additional_contexts(value: &Value) -> CliResult<Vec<(&str, &str)>> {
+    if matches!(value, Value::Tagged(tag) if tag.tag == "reset") {
+        return Ok(Vec::new());
+    }
     let invalid = || {
         CliError::usage("Declare additional_contexts as a mapping or a list of name=path entries")
     };
@@ -506,7 +576,7 @@ fn build_path(base: &Path, name: &str) -> CliResult<PathBuf> {
 fn compose_input(suite: &Path, project: &Path, path: &Path) -> CliResult<PathBuf> {
     let target = path
         .canonicalize()
-        .map_err(|e| CliError::usage(format!("Cannot resolve {}: {e}", path.display())))?;
+        .map_err(|e| CliError::usage(format!("Cannot resolve Compose input: {e}")))?;
     for base in [project, project.parent().unwrap(), suite] {
         if let Ok(rel) = target.strip_prefix(base.canonicalize()?) {
             return Ok(if rel.as_os_str().is_empty() {
@@ -516,8 +586,5 @@ fn compose_input(suite: &Path, project: &Path, path: &Path) -> CliResult<PathBuf
             });
         }
     }
-    Err(CliError::usage(format!(
-        "Compose input {} is outside the task suite",
-        path.display()
-    )))
+    Err(CliError::usage("Cannot resolve Compose input outside the task suite. Copy the file into the bundle or link the whole directory."))
 }

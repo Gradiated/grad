@@ -2,6 +2,7 @@
 
 import _thread
 import io
+import json
 import os
 import runpy
 import signal
@@ -25,6 +26,21 @@ def watch_cli():
 # Present the same one-document stdin to existing and edited paper drivers.
 sys.stdin = io.StringIO(sys.stdin.readline())
 threading.Thread(target=watch_cli, daemon=True).start()
+
+# Older SDKs only validate and limit services in the root Compose document.
+# Stop before a paper opens a trainer or an evaluation pushes its dataset.
+def check_compose_support(plan):
+    if (plan.get("harbor") or plan).get("requires_compose_imports"):
+        from grad import DockerProvider
+
+        if not getattr(DockerProvider, "supports_compose_imports", False):
+            sys.exit(
+                "Compose include and extends need a Grad SDK that validates imported services. "
+                "Set GRAD_PYTHON to a Python environment with the updated SDK or define all services in the root manifest."
+            )
+
+
+check_compose_support(json.loads(sys.stdin.getvalue()))
 
 # Paper drivers are editable files. The isolated benchmark is appended inline.
 if len(sys.argv) > 1:

@@ -449,6 +449,34 @@ class DockerProviderUnitTests(unittest.TestCase):
             self.assertTrue(any("-v" in c and "--remove-orphans" in c for c in down_cmds))
             self.assertEqual(removed, ["old_cid", "grad-sbx-stale"])
 
+    def test_compose_validates_and_limits_imported_services_before_launch(self) -> None:
+        spec = SandboxSpec(
+            compose_yaml="include: [worker.yaml]\nservices:\n  main:\n    image: alpine\n",
+            env={"WORKER": "sidecar"},
+        )
+        provider = DockerProvider(pids_limit=123)
+        rendered = {"services": {"main": {"image": "alpine"}, "sidecar": {"image": "alpine"}}}
+
+        def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            self.assertEqual(kwargs["env"]["WORKER"], "sidecar")
+            if "config" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rendered).encode(), b"")
+            if "up" in cmd:
+                override = Path(next(path for path in cmd if path.endswith("grad-override.yaml"))).read_text()
+                self.assertIn('"sidecar":', override)
+                self.assertEqual(override.count("pids_limit: 123"), 2)
+            return subprocess.CompletedProcess(cmd, 0, b"container\n", b"")
+
+        with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run) as docker:
+            provider.create(spec).close()
+            self.assertEqual(docker.call_count, 4)
+            docker.reset_mock()
+            rendered["services"]["sidecar"]["network_mode"] = "host"
+            with self.assertRaises(SandboxError) as error:
+                provider.create(spec)
+            self.assertEqual(error.exception.code, "unsafe_compose_spec")
+            docker.assert_called_once()
+
     def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
         spec = SandboxSpec(
             compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",

@@ -247,23 +247,25 @@ impl Library {
 
     fn copy(&self, prefix: &str, to: &Path) -> CliResult<()> {
         self.check_directory(prefix.trim_end_matches('/'))?;
-        let mut found = false;
-        for raw in self
+        // Validate the selected package before writing its first blob. Git
+        // paths are bytes and lossy decoding could alias two distinct files.
+        let paths = self
             .files
             .keys()
             .filter(|s| s.starts_with(prefix.as_bytes()))
-        {
-            let path = std::str::from_utf8(raw).map_err(|_| {
-                CliError::usage(format!(
-                    "Non-UTF-8 path in {prefix}. Rename it before pulling."
-                ))
-            })?;
-            let rel = &path[prefix.len()..];
-            self.write_file(path, rel, to)?;
-            found = true;
-        }
-        if !found {
+            .map(|raw| {
+                std::str::from_utf8(raw).map_err(|_| {
+                    CliError::usage(format!(
+                        "Non-UTF-8 path in {prefix}. Rename it before pulling."
+                    ))
+                })
+            })
+            .collect::<CliResult<Vec<_>>>()?;
+        if paths.is_empty() {
             return Err(CliError::usage(format!("Missing {prefix} in OpenFrontier")));
+        }
+        for path in paths {
+            self.write_file(path, &path[prefix.len()..], to)?;
         }
         Ok(())
     }

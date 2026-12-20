@@ -652,7 +652,10 @@ def validate_compose_yaml(
     Rejects host-escape directives and host-path bind mounts outside ``project_dir``
     with ``SandboxError(..., status=422, code="unsafe_compose_spec")``.
     """
-    parsed = _parse_compose_document(compose_yaml)
+    return _validate_compose_document(_parse_compose_document(compose_yaml), project_dir, allow_ports)
+
+
+def _validate_compose_document(parsed: Mapping[str, Any], project_dir: Path | None, allow_ports: bool) -> list[str]:
     raw_services = parsed.get("services")
     if not isinstance(raw_services, Mapping) or not raw_services:
         raise SandboxError("compose_yaml must define a non-empty 'services' mapping.", status=400, code="invalid_spec")
@@ -1301,6 +1304,7 @@ class DockerProvider(SandboxProvider):
 
     name = "docker"
     supports_compose = True
+    supports_compose_imports = True
     supports_snapshots = True
 
     def __init__(
@@ -1458,6 +1462,36 @@ class DockerProvider(SandboxProvider):
             docker_bin=self.docker_bin,
         )
 
+    def _resolve_compose_imports(
+        self, project: str, manifest: Path, env: Mapping[str, str]
+    ) -> dict[str, Any]:
+        # Inspect the effective services before creating containers. Do not write
+        # the rendered document or echo it in errors: it may contain private values.
+        cmd = [
+            self.docker_bin, "compose", "-p", project, "-f", str(manifest),
+            "config", "--format", "json", "--no-env-resolution",
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, env=env, timeout=60, check=False)
+            if result.returncode:
+                raise SandboxError("Could not resolve Compose imports. Check 'docker compose config' locally.", code="invalid_spec")
+            doc = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise SandboxError("Could not read the resolved Compose project.", code="docker_compose_failed") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict):
+            raise SandboxError("Expected resolved Compose services.", code="invalid_spec")
+        # Compose normalizes local binds to absolute paths. Restore project-relative
+        # paths for the same checks we apply to the root file, without widening it.
+        root = manifest.parent.resolve()
+        for service in doc["services"].values():
+            for volume in service.get("volumes") or []:
+                if volume.get("type") == "bind":
+                    source = Path(volume["source"]).resolve()
+                    if not source.is_relative_to(root):
+                        raise SandboxError("Imported Compose bind leaves the project.", status=422, code="unsafe_compose_spec")
+                    volume["source"] = str(source.relative_to(root))
+        return doc
+
     def _create_compose(self, spec: SandboxSpec, *, rollout_id: str | None) -> DockerSandbox:
         del rollout_id
         short_id = uuid.uuid4().hex[:12]
@@ -1482,9 +1516,17 @@ class DockerProvider(SandboxProvider):
             project_dir = compose_path.parent
             compose_files.append(str(compose_path))
 
+        # Compose interpolates the manifest again on ps and down, including rollback.
+        compose_env = os.environ.copy()
+        compose_env.update(spec.env)
         try:
             parsed_compose = _parse_compose_document(compose_text)
-            services = validate_compose_yaml(compose_text, project_dir=project_dir, allow_ports=True)
+            services = _validate_compose_document(parsed_compose, project_dir, True)
+            if "include" in parsed_compose or any(
+                "extends" in (service or {}) for service in parsed_compose["services"].values()
+            ):
+                parsed_compose = self._resolve_compose_imports(project, compose_path, compose_env)
+                services = _validate_compose_document(parsed_compose, project_dir, True)
         except Exception:
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1534,10 +1576,6 @@ class DockerProvider(SandboxProvider):
             up_cmd.extend(["-f", cf])
         wait_timeout = max(10, int(min(spec.timeout_s, 300.0)))
         up_cmd.extend(["up", "-d", "--wait", "--wait-timeout", str(wait_timeout)])
-
-        # Compose interpolates the manifest again on ps and down, including rollback.
-        compose_env = os.environ.copy()
-        compose_env.update(spec.env)
 
         try:
             up_proc = subprocess.run(up_cmd, capture_output=True, env=compose_env, check=False)

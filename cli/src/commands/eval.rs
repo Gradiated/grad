@@ -689,18 +689,25 @@ async fn harbor_eval(
         ));
     }
     let count = a.limit.map_or(tasks.len(), |n| tasks.len().min(n as usize));
-    let (digest, variables) = super::library::task_digest(root, &tasks)?;
-    let harbor = json!({"root":root.canonicalize()?, "max_turns": turns, "tools":tools, "tasks_sha256":digest, "compose_path_variables":variables});
+    let digest = super::library::task_digest(root, &tasks)?;
+    let harbor = json!({
+        "root":root.canonicalize()?, "max_turns": turns, "tools":tools,
+        "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,
+        "requires_compose_imports":digest.compose_imports,
+    });
     if a.plan {
         ctx.out.line(format!(
             "{} · {count} local Harbor tasks · {tools} · up to {turns} turns · ${budget:.2} sampler cap",
             req.dataset
         ));
-        if !variables.is_empty() {
-            ctx.out
-                .line(format!("Compose path variables: {}", variables.join(", ")));
+        if !digest.compose_variables.is_empty() {
+            ctx.out.line(format!(
+                "Compose path variables: {}",
+                digest.compose_variables.join(", ")
+            ));
         }
-        ctx.out.line(format!("Task files SHA-256: {digest}"));
+        ctx.out
+            .line(format!("Task files SHA-256: {}", digest.sha256));
         ctx.out.line("Review the Docker builds, services and tests before --wait. Task instructions and eval outputs go to your workspace.");
         return ctx.out.done(
             &json!({"request":req,"harbor":harbor,"tasks":count,"sampler_max_cost_usd":budget}),

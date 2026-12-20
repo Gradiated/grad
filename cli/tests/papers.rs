@@ -356,8 +356,11 @@ fn non_utf8_git_paths_only_block_their_own_package() {
         input.write_all(suffix).unwrap();
         input.write_all(b"\0").unwrap();
     }
+    write!(input, "100644 {blob}\tdatasets/broken/bad-").unwrap();
+    input.write_all(b"\xff\0").unwrap();
     drop(input);
     assert!(child.wait().unwrap().success());
+
     commit(repo.path());
     let list = run(dir, &["papers", "list", "--source", source]);
     assert!(list["papers"]
@@ -372,6 +375,12 @@ fn non_utf8_git_paths_only_block_their_own_package() {
         "Non-UTF-8 path in benchmarks/gsm8k/",
     );
     assert!(!dir.join("gsm8k").exists());
+    assert_error(
+        dir,
+        &["datasets", "pull", "broken", "--source", source],
+        "Non-UTF-8 path in datasets/broken/",
+    );
+    assert!(!dir.join("broken").exists());
     assert_error(
         dir,
         &["papers", "fork", "dr-grpo", "--source", source],
@@ -1058,6 +1067,153 @@ services:
     )
     .unwrap();
     assert_error(root, &args, "outside the task suite");
+}
+
+#[test]
+fn compose_include_scopes_defaults_and_imports_to_the_child_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let worker = task.join("worker");
+    for name in ["src", "src2", "explicit"] {
+        fs::create_dir_all(worker.join(name)).unwrap();
+    }
+    let manifest = r#"include:
+  - path: extra.yaml
+    project_directory: ../worker
+services:
+  main:
+    image: alpine
+"#;
+    fs::write(env.join("compose.yaml"), manifest).unwrap();
+    fs::write(env.join("extra.yaml"), "include: [nested.yaml]\nservices:\n  extra:\n    extends: {file: base.yaml, service: base}").unwrap();
+    fs::write(
+        worker.join("nested.yaml"),
+        "services:\n  sidecar:\n    image: alpine",
+    )
+    .unwrap();
+    fs::write(
+        worker.join("base.yaml"),
+        "services:\n  base:\n    build: ${GRAD_WORKER_CTX:-src}",
+    )
+    .unwrap();
+    fs::write(worker.join(".env"), "GRAD_WORKER_CTX=src2").unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    assert_eq!(run(root, &args)["harbor"]["requires_compose_imports"], true);
+    let before = digest();
+    fs::write(worker.join("src/unused"), "v1").unwrap();
+    assert_eq!(before, digest());
+    fs::write(worker.join("src2/input"), "v1").unwrap();
+    let with_input = digest();
+    assert_ne!(before, with_input);
+    fs::write(worker.join(".env"), "GRAD_WORKER_CTX=src2\nOTHER=1").unwrap();
+    assert_ne!(with_input, digest());
+    fs::write(
+        env.join("compose.yaml"),
+        manifest.replace(
+            "../worker",
+            "../worker\n    env_file: [first.env, last.env]",
+        ),
+    )
+    .unwrap();
+    fs::write(env.join("first.env"), "GRAD_WORKER_CTX=missing").unwrap();
+    fs::write(env.join("last.env"), "GRAD_WORKER_CTX=explicit").unwrap();
+    let explicit = digest();
+    fs::write(worker.join("explicit/input"), "v1").unwrap();
+    assert_ne!(explicit, digest());
+    fs::write(env.join(".env"), "GRAD_WORKER_CTX=src").unwrap();
+    let inherited = digest();
+    fs::write(worker.join("explicit/input"), "v2").unwrap();
+    assert_eq!(inherited, digest());
+    fs::write(env.join("first.env"), "OTHER=1").unwrap();
+    assert_ne!(inherited, digest());
+    fs::write(
+        worker.join("nested.yaml"),
+        "include: [../environment/extra.yaml]",
+    )
+    .unwrap();
+    assert_error(root, &args, "inside the project");
+}
+
+#[test]
+fn compose_named_contexts_track_references_and_resets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::create_dir(env.join("src")).unwrap();
+    fs::write(
+        env.join("base.yaml"),
+        "services:\n  base:\n    build:\n      additional_contexts: {old: ./missing}",
+    )
+    .unwrap();
+    let manifest = r#"services:
+  main:
+    extends: {file: base.yaml, service: base}
+    build:
+      context: src
+      additional_contexts: !reset []
+    volumes:
+      - ./tools:/tools
+"#;
+    fs::write(env.join("compose.yaml"), manifest).unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let before = run(root, &args);
+    fs::write(env.join("tools"), "do not skip the rest of the layer").unwrap();
+    assert_ne!(
+        before["harbor"]["tasks_sha256"],
+        run(root, &args)["harbor"]["tasks_sha256"]
+    );
+    fs::write(
+        env.join("compose.yaml"),
+        manifest.replace("!reset []", "!override {lib: '${GRAD_LIB}'}"),
+    )
+    .unwrap();
+    let plan = |reference: &str| {
+        let out = grad(root)
+            .env("GRAD_LIB", reference)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(reference));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["harbor"]["tasks_sha256"]
+            .take()
+    };
+    assert_ne!(plan("service:lib_a"), plan("service:lib_b"));
+}
+
+#[test]
+fn compose_variables_do_not_hide_unrelated_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let manifest = r#"services:
+  main:
+    image: alpine
+    volumes: ['./tools:${GRAD_DEST:-/tools}']
+  worker:
+    build: https://example.com/x.tar
+"#;
+    fs::write(env.join("compose.yaml"), manifest).unwrap();
+    assert_error(root, &args, "Remote Compose build contexts");
+    fs::write(
+        env.join("compose.yaml"),
+        manifest.replace("https://example.com/x.tar", "."),
+    )
+    .unwrap();
+    fs::write(env.join(".dockerignore"), "ok\n!keep[z-a].txt").unwrap();
+    assert_error(root, &args, "Invalid .dockerignore pattern on line 2");
 }
 
 #[test]

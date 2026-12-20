@@ -2858,7 +2858,14 @@ impl DockerIgnore {
                     "Expected a regular .dockerignore file".into(),
                 ))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(Self::default())
+            }
             Err(e) => return Err(Error::io(path, e)),
         }
         let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
@@ -2959,7 +2966,14 @@ fn compile_ignore_pattern(pattern: &str) -> Result<regex_lite::Regex, regex_lite
                 if chars.next_if_eq(&'!').is_some() {
                     expr.push('^');
                 }
-                for c in chars.by_ref() {
+                while let Some(c) = chars.next() {
+                    // In a Unix glob, an escaped ']' is a class member.
+                    if c == '\\' && cfg!(unix) {
+                        if let Some(escaped) = chars.next() {
+                            expr.push_str(&regex_lite::escape(&escaped.to_string()));
+                            continue;
+                        }
+                    }
                     if c == '[' {
                         expr.push('\\');
                     }
@@ -3246,6 +3260,14 @@ mod env_bundle_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn escaped_closing_bracket_is_a_literal_class_member() {
+        let rules = DockerIgnore::from_text(r"artifact[\]].txt").unwrap();
+        assert!(rules.is_ignored("artifact].txt", false));
+        assert!(!rules.is_ignored("artifact1.txt", false));
+    }
+
     #[test]
     fn invalid_dockerignore_negations_cannot_silently_drop_files() {
         for rule in ["!keep[]1].txt", "!keep[z-a].txt"] {
@@ -3265,6 +3287,11 @@ mod env_bundle_tests {
                 .as_nanos()
         ));
         let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // A regular file named environment cannot contain a nested .dockerignore.
+        std::fs::write(src.join("environment"), "notes").unwrap();
+        pack_environment_dir(&src).unwrap();
+        std::fs::remove_file(src.join("environment")).unwrap();
         std::fs::create_dir_all(src.join("environment/bin")).unwrap();
         std::fs::create_dir_all(src.join("environment/ignored_sub")).unwrap();
         std::fs::write(

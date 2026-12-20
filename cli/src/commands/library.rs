@@ -349,6 +349,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
         "revision":revision, "input_sha256":inputs.hashes, "changed_files":changed,
         "input_execute_bits":inputs.execute_bits, "input_links":inputs.links,
         "compose_path_variables": inputs.compose_variables,
+        "requires_compose_imports": runtime == "harbor-sandbox" && inputs.compose_imports,
     });
     let unsupported_target = ctx.global.base_url.is_some()
         || ctx.global.api_key.is_some()
