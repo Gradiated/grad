@@ -175,7 +175,7 @@ def train(trainer, tasks, *, steps=4):
     supervise(trainer, tasks, steps, examples)
 ```
 
-For more control, call `rollouts` and `update` inside your own loop. Subclass `grad.Environment` for stateful interactions or `grad.losses.CustomLoss` for a new differentiable loss. A [paper fork](https://github.com/Gradiated/OpenFrontier/tree/main/papers) includes an editable copy of these helpers in `training.py`.
+For more control, call `rollouts` and `update` inside your own loop. Subclass `grad.Environment` for stateful interactions or `grad.losses.CustomLoss` for a new differentiable loss. [Paper forks](https://github.com/Gradiated/OpenFrontier/tree/main/papers) import these helpers from `grad.training`. Replace any helper with a local function.
 
 ### Custom losses (`grad-sdk[torch]`)
 
@@ -268,3 +268,46 @@ For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. 
 `grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.
 
 Sampler evaluations on Grad Cloud reuse your CLI login. The CLI uses uv by default. To use your own interpreter, point `GRAD_PYTHON` to a virtual environment’s Python executable with `grad-sdk` installed. Benchmark code runs in Python isolated mode, which excludes user site packages and `PYTHONPATH`.
+
+## Tasks and attempts
+
+```python
+import grad
+
+tasks = grad.load_tasks("datasets/math-reasoning/train.jsonl")
+env = grad.Environment(tasks=tasks, max_turns=1, rubric=grad.Rubric([
+    grad.Scorer("exact", fn=lambda t: float(t.text.strip() == t.expected_output))
+]))
+groups = env.rollout_groups(policy, env.tasks, group_size=8)
+```
+
+Supply a policy such as an open trainer. A row can be as small as
+`{"prompt":"2+2?","answer":"4"}`. Only the prompt or messages become input turns.
+Use `seed` for starting conditions, for example a fixture ID and a pinned Git
+commit or database snapshot. The loader leaves these references inert. An
+environment's trusted `setup(task, rollout_id)` restores the public fixture into
+a fresh handle per attempt. Copy files or create a separate database per attempt.
+A copied path still points to the same file. Never reuse a writable checkout,
+database, host bind or named volume between attempts.
+
+Keep grading data in `expected_output` and `metadata` (including extra columns).
+Only return public state from setup. Tools and `step` operate on that handle
+across turns. `evaluate(handle, trajectory)` has the reference and runs before
+teardown on a completed attempt. Clean up partial allocations if setup raises.
+The runner tears down returned handles on completion, failure, cancellation
+and timeout, including late synchronous setup returns. Python cannot force a
+hung thread to finish or guarantee cleanup after process death.
+
+For a self-contained Harbor package use the same rollout call with
+`env = grad.HarborEnvironment.from_source("path/to/task-or-suite")`.
+Install `harbor==0.30.0` for local `dataset.toml` exports. Grad checks manifest
+order, names and digests against sibling directories or `tasks/<short-name>`.
+Fetch registry tasks first. Pass no separate training rows. Grad holds back
+`tests/` until grading and reserves `solution/` for the oracle.
+
+Run only trusted Python, images and task packages. The prompt boundary does
+not sandbox Python, shell tools, persistent background processes or the code
+under test. Keep datasets, credentials, tests and solutions outside agent
+mounts and image build contexts. For hostile agents use a separate verifier
+sandbox with a restricted output handoff. In-container Harbor tests assume
+the agent has stopped and the container is trusted during grading.

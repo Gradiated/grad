@@ -340,8 +340,17 @@ pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<TaskDi
 
 // A plain Harbor task runs in a sandbox. OpenFrontier packages may also
 // declare a Python adapter for in-process, per-example training.
-pub(super) fn environment_inputs(root: &Path) -> CliResult<(&'static str, Inputs)> {
-    let adapter = || Inputs::from_files([root.join("environment.py"), root.join("tasks.jsonl")]);
+pub(super) fn environment_inputs(
+    root: &Path,
+    external_dataset: bool,
+) -> CliResult<(&'static str, Inputs)> {
+    let adapter = || {
+        let mut files = Inputs::from_files([root.join("environment.py")]);
+        if !external_dataset {
+            files.file(root.join("tasks.jsonl"));
+        }
+        files
+    };
     let manifest = root.join("task.toml");
     if !manifest.exists()
         && !root.join("instruction.md").exists()

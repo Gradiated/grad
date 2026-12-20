@@ -134,7 +134,7 @@ from .recipes import (
     SFTRecipe,
 )
 from .media import Audio, Image, MediaItem, audio_part, extract_media, image_part
-from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
+from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet, load_tasks
 from .router import RouterPolicy
 from ._router_input import RouterFormat
 from .routing import Router, RouterError, RouterInfo, RouterSelection
@@ -443,6 +443,7 @@ __all__ = [
     "SandboxTimeoutError",
     "init_harbor_task",
     "load_harbor",
+    "load_tasks",
     "sandboxes",
     "swebench_to_harbor",
     "Answers",

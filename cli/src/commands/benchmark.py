@@ -46,7 +46,7 @@ def final_number(trajectory):
     return answer is not None and expected is not None and abs(answer - expected) < 1e-6
 
 
-def environment(dataset):
+def environment(dataset, source=None):
     checks = {
         "math_equivalence": validators.MathEquivalence(),
         "choice": choice,
@@ -59,10 +59,17 @@ def environment(dataset):
             "Sampler benchmarks require a math_equivalence, final_number, choice or ifeval dataset. Check the benchmark import."
         )
     item = items[0]
+    version = "benchmark-direct-v1"
+    if source:
+        origin = dataset.metadata.get("benchmark") or {}
+        if any(origin.get(k) != source[k] for k in ("repo", "config", "split", "revision")):
+            raise ValueError("Imported benchmark does not match the pinned source. Check the dataset and split before sampling.")
+        item = {"name": source["score"], "validator": source["validator"]}
+        version += "-" + hashlib.sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()[:16]
     return grad.Environment(
         max_turns=1,
         rubric=grad.Rubric([grad.Scorer(item["name"], fn=checks[item["validator"]])]),
-        version="benchmark-direct-v1",
+        version=version,
     )
 
 
@@ -123,7 +130,7 @@ def harbor_environment(client, spec, request, stack):
                     f"Cannot parse {directory}/.dockerignore. Check the pattern and SDK compatibility."
                 ) from exc
     env = grad.HarborEnvironment(
-        tasks, tools=spec["tools"], max_turns=spec["max_turns"]
+        tasks, tools=spec["tools"], max_turns=spec["max_turns"], version="harbor-" + spec["tasks_sha256"]
     )
     stack.callback(env.provider.close)
     records = [
@@ -156,7 +163,8 @@ def evaluate(config):
         if config.get("harbor"):
             env = harbor_environment(client, config["harbor"], request, stack)
         else:
-            env = environment(client.datasets.get(request["dataset"]))
+            source = request.pop("benchmark_source", None)
+            env = environment(client.datasets.get(request["dataset"]), source)
         # Reuse a single sampler for adapters on the same base, including on one GPU.
         bases = {m if isinstance(m, str) else m.base_model for m in models}
         samplers = {}

@@ -165,9 +165,14 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         let root = home.path().join(slug);
         assert_eq!(result["revision"], list["revision"]);
         assert!(!root.join("grad.lock").exists());
+        let helper = if root.join("runtime/driver.py").exists() {
+            "runtime/driver.py"
+        } else {
+            "training.py"
+        };
         assert_eq!(
-            fs::read(root.join("training.py")).unwrap(),
-            fs::read(repo.path().join("papers/_shared/training.py")).unwrap()
+            fs::read(root.join(helper)).unwrap(),
+            fs::read(repo.path().join("papers/_shared").join(helper)).unwrap()
         );
         assert!(root.join("requirements.txt").is_file());
         if slug == "dr-grpo" {
@@ -236,6 +241,51 @@ fn every_paper_forks_and_plans_without_credentials_or_python() {
         fs::write(root.join("paper.toml"), "unexpected = 42").unwrap();
         assert!(!invoke(&root, &["train", "--plan"]).status.success());
     }
+}
+
+#[test]
+fn paired_python_fork_contains_one_editable_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = source_repo();
+    let src = repo.path();
+    if std::env::var_os("OPENFRONTIER_TEST_REPO").is_none() {
+        let config = src.join("papers/dr-grpo/paper.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(config, format!("dataset='math-reasoning'\n{text}")).unwrap();
+        let data = src.join("datasets/math-reasoning");
+        fs::create_dir(&data).unwrap();
+        fs::write(data.join("train.jsonl"), "{}").unwrap();
+        fs::write(
+            src.join("environments/math-reasoning/task.toml"),
+            "[metadata.openfrontier]\nruntime='python'\nadapter='environment.py'",
+        )
+        .unwrap();
+        git(src, &["add", "."]);
+        commit(src);
+    }
+    run(
+        dir.path(),
+        &[
+            "papers",
+            "fork",
+            "dr-grpo",
+            "--source",
+            src.to_str().unwrap(),
+        ],
+    );
+    let root = dir.path().join("dr-grpo");
+    let env = root.join("environments/math-reasoning");
+    assert!(env.join("environment.py").is_file());
+    assert_eq!(fs::read_dir(env).unwrap().count(), 1);
+    let data = "datasets/math-reasoning/train.jsonl";
+    let args = ["train", "--plan"];
+    let first = run(&root, &args);
+    assert_eq!(first["environment_runtime"], "python");
+    assert!(first["input_sha256"][data].is_string());
+    fs::write(root.join(data), r#"{"prompt":"2+2","answer":"4"}"#).unwrap();
+    let edited = run(&root, &args);
+    assert_ne!(first["input_sha256"][data], edited["input_sha256"][data]);
+    assert_eq!(first["protocols"], edited["protocols"]);
 }
 
 #[test]
@@ -609,7 +659,7 @@ fn benchmark_resolves_artifacts_before_opening_samplers() {
             r#"
 import runpy, sys
 from types import SimpleNamespace
-sys.modules["grad"] = SimpleNamespace(validators=None)
+sys.modules["grad"] = SimpleNamespace(validators=SimpleNamespace(MathEquivalence=lambda: None, IFEval=lambda: None))
 benchmark = runpy.run_path(sys.argv[1])
 resolve = benchmark["resolve_model"]
 choice = benchmark["choice"]
@@ -636,6 +686,21 @@ from unittest.mock import Mock
 from pathlib import Path
 import re
 grad = sys.modules["grad"]
+grad.Environment = lambda **kw: kw
+grad.Rubric = lambda items: items
+grad.Scorer = lambda name, fn: fn
+source = dict(repo="openai/gsm8k", config="main", split="test", revision="a"*40, validator="final_number", score="correct")
+dataset = SimpleNamespace(metadata={"benchmark": dict(source), "rubric": [{"validator":"final_number", "name":"correct"}]})
+env = benchmark["environment"](dataset, source)
+assert env["rubric"][0](SimpleNamespace(text="Total: 1,000", expected_output="1000"))
+assert not env["rubric"][0](SimpleNamespace(text="Total: 10", expected_output="1000"))
+dataset.metadata["benchmark"]["split"] = "train"
+try:
+    benchmark["environment"](dataset, source)
+except ValueError as exc:
+    assert "pinned source" in str(exc)
+else:
+    raise AssertionError("training split accepted for evaluation")
 matcher = Mock()
 sys.modules["grad.sandboxes.base"] = SimpleNamespace(DockerIgnore=matcher)
 from dataclasses import dataclass

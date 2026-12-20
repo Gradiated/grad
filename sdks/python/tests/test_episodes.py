@@ -1,0 +1,154 @@
+"""The same starting record can back many independent attempts."""
+
+import json
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+import _fakes  # noqa: F401
+import grad
+from grad.policies import TurnResult
+
+
+class Writer:
+    label = "writer"
+
+    def info(self):
+        return {"label": self.label}
+
+    def turn(self, request):
+        if "private" in repr(request):
+            raise AssertionError("policy received grading data")
+        text = "read" if request.tokens else "write"
+        return TurnResult(
+            message={"role": "assistant", "content": text},
+            text=text,
+            prompt_tokens=[*(request.tokens or []), 1],
+            tokens=[2],
+            logprobs=[-0.1],
+        )
+
+
+class Files(grad.Environment):
+    max_turns = 2
+
+    def __init__(self, root, count):
+        super().__init__()
+        self.root = root
+        self.barrier = threading.Barrier(count, timeout=5)
+        self.graded = []
+        self.fail = False
+
+    def setup(self, task, rollout_id):
+        file = self.root / rollout_id / "state"
+        file.parent.mkdir()
+        file.write_text(task.seed["initial"]["value"])
+        task.seed["initial"]["value"] = "dirty"
+        return file
+
+    def step(self, file, action):
+        if action.text == "write":
+            if file.read_text() != "clean":
+                raise ValueError("dirty initial state")
+            file.write_text(file.parent.name)
+            self.barrier.wait()
+            if self.fail:
+                raise RuntimeError("interrupted write")
+            return grad.Observation(text=file.read_text())
+        return grad.Observation(done=True)
+
+    def evaluate(self, file, trajectory):
+        self.graded.append(file)
+        return float(
+            list(file.parent.iterdir()) == [file]
+            and file.read_text() == trajectory.rollout_id
+            and trajectory.messages[-2]["content"] == trajectory.rollout_id
+            and trajectory.expected_output == "private reference"
+            and trajectory.metadata["test"] == "private test"
+        )
+
+    def teardown(self, file):
+        shutil.rmtree(file.parent)
+
+
+class Episodes(unittest.TestCase):
+    def test_isolated_handles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data.jsonl"
+            data.write_text(
+                json.dumps(
+                    dict(
+                        prompt="Change your file",
+                        answer="private reference",
+                        metadata={"test": "private test"},
+                        seed={"initial": {"value": "clean"}},
+                    )
+                )
+            )
+            tasks = grad.load_tasks(data)
+            env = Files(root, 8)
+            (group,) = env.rollout_groups(
+                Writer(), tasks, group_size=8, max_concurrency=8
+            )
+            self.assertEqual([t.reward for t in group], [1] * 8)
+            self.assertEqual(len(set(env.graded)), 8)
+            self.assertEqual(tasks[0].seed["initial"]["value"], "clean")
+            env.barrier = threading.Barrier(1)
+            for env.fail in (True, False):
+                [[result]] = env.rollout_groups(Writer(), tasks, group_size=1)
+                self.assertEqual(result.failed, env.fail)
+                self.assertEqual(list(root.iterdir()), [data])
+            self.assertEqual(result.reward, 1)
+
+    def test_setup_returning_after_timeout_is_closed(self):
+        release, closed = threading.Event(), threading.Event()
+
+        class Slow(grad.Environment):
+            def setup(self, task, rollout_id):
+                release.wait(5)
+                return "resource"
+
+            def teardown(self, handle):
+                closed.set()
+
+        try:
+            [[result]] = Slow().rollout_groups(
+                Writer(), [grad.Task(prompt="wait")], group_size=1, timeout_s=0.1
+            )
+            self.assertEqual(result.finish_reason, "timeout")
+        finally:
+            release.set()
+        self.assertTrue(closed.wait(2))
+
+    def test_private_columns_and_initial_conditions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            path.write_text(
+                json.dumps(
+                    {
+                        "id": "q",
+                        "prompt": "fix",
+                        "answer": "secret",
+                        "tests": ["private"],
+                        "seed": {"commit": "a" * 40},
+                    }
+                )
+            )
+            (task,) = grad.load_tasks(path)
+            self.assertEqual(task.id, "q")
+            self.assertEqual(task.metadata, {"tests": ["private"]})
+            self.assertEqual(
+                task.prompt_messages(), [{"role": "user", "content": "fix"}]
+            )
+            self.assertEqual(task.seed, {"commit": "a" * 40})
+
+    def test_invalid_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bad.jsonl"
+            for value in ("", "[]", "{}", "{"):
+                path.write_text(value)
+                with self.assertRaisesRegex(ValueError, "bad.jsonl"):
+                    grad.load_tasks(path)
