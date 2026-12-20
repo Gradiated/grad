@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date, time as datetime_time
 from decimal import Decimal
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import _helpers as h
 from ._errors import GradError
@@ -183,31 +183,40 @@ def _stored_thinking(ev: Eval) -> tuple[str, bool] | None:
         return None
     mode = config.get("thinking")
     preserve = config.get("preserve_thinking")
-    if mode not in ("auto", "on", "off"):
-        mode = None
-    if not isinstance(preserve, bool):
-        preserve = None
+    if mode not in (None, "auto", "on", "off"):
+        return None
+    if preserve is not None and not isinstance(preserve, bool):
+        return None
     if mode is None and preserve is None:
         return None
     return mode or "auto", preserve or False
 
 
+_SettingsSource = Literal["pinned", "legacy", "missing"]
+
+
 def _eval_thinking(
     ev: Eval, mode: str | None, preserve: bool | None, *, resume: bool = False
-) -> tuple[str | None, bool | None, bool]:
+) -> tuple[str | None, bool | None, _SettingsSource]:
     saved = _stored_thinking(ev)
     if saved is None:
-        if resume:
-            return mode, preserve, False
-        # A create response may omit the submitted settings. Return the handle
-        # and recheck the refreshed eval and any prior outputs before sampling.
-        return mode or "auto", preserve or False, True
+        if ev.raw.get("env") is not None:
+            if resume:
+                return mode, preserve, "legacy"
+            return mode or "auto", preserve or False, "legacy"
+        if resume and mode is None and preserve is None:
+            raise ValueError(
+                f"Eval {ev.id} response omitted env. Pass the original thinking and preserve_thinking options to resume."
+            )
+        # A missing env cannot distinguish a hidden pin from an older server.
+        # Validate the submitted options and check the refreshed view at wait().
+        return mode or "auto", preserve or False, "missing"
     saved_mode, saved_preserve = saved
     if mode is not None and mode != saved_mode:
         raise ValueError(f"Eval {ev.id} was created with thinking={saved_mode!r}.")
     if preserve is not None and preserve != saved_preserve:
         raise ValueError(f"Eval {ev.id} was created with preserve_thinking={saved_preserve!r}.")
-    return saved_mode, saved_preserve, True
+    return saved_mode, saved_preserve, "pinned"
 
 
 def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:
@@ -403,8 +412,8 @@ def create_env_eval(
                 raise ValueError("A gate compares against a baseline: pass baseline= (one of the models) or baseline_eval=.")
             body["gate"] = gate.to_wire()
         ev = Eval.from_api(client.wire.create_eval(body, idempotency_key=idempotency_key), client)
-        thinking_mode, preserve_thinking, confirm = _eval_thinking(ev, thinking_mode, preserve_thinking)
-        _check_thinking_policy(policies, thinking_mode, preserve_thinking, pinned=confirm)
+        thinking_mode, preserve_thinking, source = _eval_thinking(ev, thinking_mode, preserve_thinking)
+        _check_thinking_policy(policies, thinking_mode, preserve_thinking, pinned=source != "legacy")
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,
@@ -416,7 +425,8 @@ def create_env_eval(
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             seed=seed,
-            confirm_settings=confirm,
+            settings_source=source,
+            resume=False,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
             reasoning_effort=_eval_effort(ev, effort, policies),
@@ -457,8 +467,8 @@ def resume_env_eval(
         raw_env = ev.raw.get("env")
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
-        thinking_mode, preserve_thinking, pinned = _eval_thinking(ev, thinking_mode, preserve_thinking, resume=True)
-        _check_thinking_policy(policies, thinking_mode, preserve_thinking, pinned=pinned)
+        thinking_mode, preserve_thinking, source = _eval_thinking(ev, thinking_mode, preserve_thinking, resume=True)
+        _check_thinking_policy(policies, thinking_mode, preserve_thinking, pinned=source != "legacy")
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,
@@ -470,7 +480,8 @@ def resume_env_eval(
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             seed=seed,
-            confirm_settings=pinned,
+            settings_source=source,
+            resume=True,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
             reasoning_effort=_eval_effort(ev, effort, policies),
@@ -517,7 +528,8 @@ class _EnvEvalRun:
         max_concurrency: int,
         timeout_s: float,
         seed: int | None,
-        confirm_settings: bool,
+        settings_source: _SettingsSource,
+        resume: bool,
         thinking: str | None = None,
         preserve_thinking: bool | None = None,
         reasoning_effort: str | None = None,
@@ -531,7 +543,9 @@ class _EnvEvalRun:
         self.max_concurrency = max_concurrency
         self.timeout_s = timeout_s
         self.seed = seed
-        self.confirm_settings = confirm_settings
+        self.settings_source = settings_source
+        self.resume = resume
+        self.confirm_settings = False
         self.thinking = thinking
         self.preserve_thinking = preserve_thinking
         self.reasoning_effort = reasoning_effort
@@ -606,13 +620,20 @@ class _EnvEvalRun:
         has_group_scorers = rubric is not None and bool(rubric.group_scorers)
         if total > 0:
             saved = _stored_thinking(ev)
-            if saved is None and done and self.confirm_settings:
+            if saved is not None and saved != (self.thinking, self.preserve_thinking):
+                raise ValueError(f"Eval {ev.id} settings changed. Resume it by ID before sampling.")
+            # A refresh can omit settings already confirmed by create or resume.
+            verified = self.settings_source == "pinned" or saved is not None
+            if not verified and done and not self.resume:
                 raise ValueError(
                     f"Eval {ev.id} already has outputs without saved thinking settings. "
                     "Resume it by ID with the original options."
                 )
-            if saved is not None and (not self.confirm_settings or saved != (self.thinking, self.preserve_thinking)):
-                raise ValueError(f"Eval {ev.id} settings changed. Resume it by ID before sampling.")
+            # A visible legacy env never gets confirmations. A missing env
+            # may hide a pin, so send the create or explicit resume options.
+            self.confirm_settings = verified or (self.settings_source == "missing" and ev.raw.get("env") is None)
+            if self.confirm_settings and self.settings_source == "legacy":
+                _check_thinking_policy(policies, self.thinking, self.preserve_thinking, pinned=True)
             existing_partial: dict[tuple[str, int], dict[int, Trajectory]] = {}
             if has_group_scorers and done:
                 partial_keys: set[tuple[str, int]] = set()

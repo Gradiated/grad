@@ -574,6 +574,8 @@ mod tests {
             json!({"thinking":null}),
             json!({"preserve_thinking":null}),
             json!({"thinking":null,"preserve_thinking":null}),
+            json!({"thinking":"high","preserve_thinking":false}),
+            json!({"thinking":"auto","preserve_thinking":1}),
         ] {
             assert!(confirm_settings(&json!({"env":env}), &[json!({})]).is_ok());
         }

@@ -344,18 +344,26 @@ instead, passing the original settings if you supplied them.
 client.evals.resume(eval_id, env=env, models=models).wait()
 ```
 
-Legacy evaluations with no valid saved thinking settings are unpinned,
-including those with only `null` values. One valid setting pins both, with
-the default for its missing counterpart. A fresh evaluation can use the
-submitted settings if the server omits them from the response. If an
-unpinned evaluation already has some outputs, `wait()` on a replayed
-creation stops before sampling. Resume by ID with the original options.
-Unpinned resumes leave unverifiable settings out of uploaded outputs.
+**Baseline compatibility** — Older evaluations with only missing or `null`
+settings, or with any invalid setting, are unverified. These baselines can
+now fail with `baseline_mismatch` even if a preview build accepted them.
+Rerun the baseline with a fresh idempotency key before pairing it with a
+pinned evaluation. One valid setting pins both when the other is absent or
+`null`, using the default for that counterpart.
+
+Unverified evaluations omit both confirmations on every upload. If an
+evaluation already has outputs and its settings cannot be verified,
+`wait()` on a replayed creation stops before sampling. Resume by ID with
+the original options. When a server or proxy hides the entire `env` field,
+pass the original `thinking` and `preserve_thinking` values to `resume` so
+the SDK can confirm them on each new output. An omitted counterpart takes
+its default. Check the original request first because the SDK cannot verify
+hidden settings before sampling.
+
 With `policies.OpenAI`, omitting
-`preserve_thinking` on these evals forwards all prior reasoning as in 0.7.
+`preserve_thinking` on a visible unpinned eval forwards all prior reasoning as in 0.7.
 Passing `True` does the same. Explicit `False` removes reasoning from earlier
-user turns. To compare against a pinned eval, rerun the baseline with a fresh
-idempotency key.
+user turns.
 
 **Finishing a preview eval with saved `preserve_thinking=True`** — Verify that
 the original endpoint retained reasoning across turns. Use the same resume
