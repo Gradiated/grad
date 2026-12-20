@@ -508,6 +508,15 @@ async fn env_eval(api: &Api) {
         }
     }
     let path = format!("/evals/{id}/outputs");
+    // Older clients cannot silently mix unconfirmed outputs into a pinned eval.
+    check(api.post(&path, &json!({"outputs":rows})), 422).await;
+    for row in &mut rows {
+        row["thinking"] = json!("off");
+        row["preserve_thinking"] = json!(false);
+    }
+    rows[3]["thinking"] = json!("on");
+    check(api.post(&path, &json!({"outputs":rows})), 422).await;
+    rows[3]["thinking"] = json!("off");
     for expected in [4, 0] {
         let posted = check(api.post(&path, &json!({"outputs":rows})), 200).await;
         assert_eq!(posted["accepted"], expected);

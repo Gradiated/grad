@@ -116,7 +116,7 @@ export const CODEC: CodecTable = {
   "CheckpointEvalResult": { o: [["checkpointId", "checkpoint_id", 0], ["evalId", "eval_id", 0], ["datasetVersion", "dataset_version", 0], ["costUsd", "cost_usd", 0]] },
   "CheckpointEvent": { o: [["runId", "run_id", 0], ["checkpointId", "checkpoint_id", 0], ["evalScore", "eval_score", 0]] },
   "CispoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
-  "ClientEvalOutputInput": { o: [["taskIndex", "task_index", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["expectedOutput", "expected_output", 0], ["trajectory", "trajectory", "EvalTrajectory"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
+  "ClientEvalOutputInput": { o: [["preserveThinking", "preserve_thinking", 0], ["taskIndex", "task_index", 0], ["taskId", "task_id", 0], ["sampleIndex", "sample_index", 0], ["expectedOutput", "expected_output", 0], ["trajectory", "trajectory", "EvalTrajectory"], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
   "CompletedEvent": { o: [["runId", "run_id", 0], ["run", "run", "Run"]] },
   "CreateApiKeyRequest": { o: [["expiresAt", "expires_at", 0]] },
   "CreateArtifactImportRequest": { o: [["source", "source", "ArtifactImportSource"], ["baseModel", "base_model", 0]] },

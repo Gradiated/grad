@@ -322,10 +322,15 @@ evaluation, including references and metadata. The eval pins the version returne
 by the upload. Reuse an `idempotency_key` to resume the same selection, or pass
 a named dataset and version to share a fixed test set across many evaluations.
 
-Agent evals save `thinking` and `preserve_thinking` with the evaluation. A resume
-uses the stored values. To change either setting, start a new evaluation with a
-fresh key. Older evaluations with no recorded mode cannot establish which
-setting was originally used.
+Agent evals save explicit `thinking` and `preserve_thinking` settings. Resume
+reuses them and each output confirms them. Upgrade older clients before
+submitting to a pinned eval. To change settings, start a new evaluation.
+
+For an older eval with neither setting recorded, resume by ID and pass the
+original values, for example `client.evals.resume(id, env=env, models=models,
+thinking="off", preserve_thinking=False).wait()`. Grad cannot infer the original
+mode. Baseline comparisons treat omitted settings as `"auto"` and `False`.
+If the original settings are uncertain, start a new eval with a fresh key.
 
 ## Running an editable example
 

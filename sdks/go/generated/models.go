@@ -457,19 +457,33 @@ type ClearTrainerSessionsResponse struct {
 
 // ClientEvalOutputInput is generated from the OpenAPI schema.
 type ClientEvalOutputInput struct {
-	Model          string                      `json:"model"`
-	TaskIndex      int                         `json:"task_index"`
-	TaskID         string                      `json:"task_id"`
-	SampleIndex    int                         `json:"sample_index"`
-	Record         map[string]any              `json:"record"`
-	Input          []map[string]any            `json:"input"`
-	Output         *string                     `json:"output"`
-	ExpectedOutput any                         `json:"expected_output,omitempty"`
-	Scores         map[string]float64          `json:"scores,omitempty"`
-	Error          *string                     `json:"error,omitempty"`
-	Trajectory     *EvalTrajectory             `json:"trajectory,omitempty"`
-	Usage          *ClientEvalOutputInputUsage `json:"usage,omitempty"`
+	// Thinking Confirm the mode used for this rollout. Required if the evaluation pins thinking.
+	Thinking *ClientEvalOutputInputThinking `json:"thinking,omitempty"`
+	// PreserveThinking Confirm whether previous thinking was retained. Required if the evaluation pins preserve_thinking.
+	PreserveThinking *bool                       `json:"preserve_thinking,omitempty"`
+	Model            string                      `json:"model"`
+	TaskIndex        int                         `json:"task_index"`
+	TaskID           string                      `json:"task_id"`
+	SampleIndex      int                         `json:"sample_index"`
+	Record           map[string]any              `json:"record"`
+	Input            []map[string]any            `json:"input"`
+	Output           *string                     `json:"output"`
+	ExpectedOutput   any                         `json:"expected_output,omitempty"`
+	Scores           map[string]float64          `json:"scores,omitempty"`
+	Error            *string                     `json:"error,omitempty"`
+	Trajectory       *EvalTrajectory             `json:"trajectory,omitempty"`
+	Usage            *ClientEvalOutputInputUsage `json:"usage,omitempty"`
 }
+
+// ClientEvalOutputInputThinking Confirm the mode used for this rollout. Required if the evaluation pins thinking.
+type ClientEvalOutputInputThinking string
+
+// Values of ClientEvalOutputInputThinking.
+const (
+	ClientEvalOutputInputThinkingAuto ClientEvalOutputInputThinking = "auto"
+	ClientEvalOutputInputThinkingOn   ClientEvalOutputInputThinking = "on"
+	ClientEvalOutputInputThinkingOff  ClientEvalOutputInputThinking = "off"
+)
 
 // ClientEvalOutputInputUsage is generated from the OpenAPI schema.
 type ClientEvalOutputInputUsage struct {
