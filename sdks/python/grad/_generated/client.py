@@ -245,6 +245,8 @@ ClearTrainerSessionsResponse = TypedDict(
 ClientEvalOutputInput = TypedDict(
     "ClientEvalOutputInput",
     {
+        "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
+        "preserve_thinking": "NotRequired[bool]",
         "model": "str",
         "task_index": "int",
         "task_id": "str",
@@ -745,6 +747,8 @@ EvalEnvConfig = TypedDict(
     {
         "name": "str",
         "max_turns": "int",
+        "thinking": "NotRequired[Literal['auto', 'on', 'off']]",
+        "preserve_thinking": "NotRequired[bool]",
         "reasoning_effort": "NotRequired[ReasoningEffort]",
         "fingerprint": "NotRequired[str]",
     },
@@ -3283,7 +3287,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ClaimJobRequest": frozenset({"capabilities", "device", "gpu", "kinds", "lease_seconds", "recipes", "worker_id"}),
     "ClaimJobResponse": frozenset({"job", "protocol"}),
     "ClearTrainerSessionsResponse": frozenset({"cleared"}),
-    "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "record", "sample_index", "scores", "task_id", "task_index", "trajectory", "usage"}),
+    "ClientEvalOutputInput": frozenset({"error", "expected_output", "input", "model", "output", "preserve_thinking", "record", "sample_index", "scores", "task_id", "task_index", "thinking", "trajectory", "usage"}),
     "CloseTrainerRequest": frozenset({"abort"}),
     "CompleteTrainerJobRequest": frozenset({"attempt", "dataset_result", "error", "error_code", "eval_report", "examples", "fold", "format", "import_summary", "manifest", "reason", "retry_after_seconds", "status", "stop_reason", "tokens_processed", "upload_id", "worker_id"}),
     "CompleteTrainerJobResponse": frozenset({"artifact", "artifact_import", "eval", "import", "job_id", "kind", "run", "status", "trainer"}),
@@ -3322,7 +3326,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
     "EnvironmentTaskMeta": frozenset({"cpus", "instruction_summary", "memory_mb", "name", "requires_compose", "timeout_s"}),
     "EvalBaselineRef": frozenset({"id", "model"}),
-    "EvalEnvConfig": frozenset({"fingerprint", "max_turns", "name", "reasoning_effort"}),
+    "EvalEnvConfig": frozenset({"fingerprint", "max_turns", "name", "preserve_thinking", "reasoning_effort", "thinking"}),
     "EvalGateInput": frozenset({"max_drop", "rule"}),
     "EvalGateResult": frozenset({"max_drop", "min_detectable_drop", "paired_tasks", "passed", "regressed", "rule"}),
     "EvalModelSummary": frozenset({"by_scorer", "ci_high", "ci_low", "cost_per_1k_tasks_usd", "errors", "mean_turns", "model", "overall", "pass_at_k", "tasks", "tokens_per_task", "vs_baseline"}),

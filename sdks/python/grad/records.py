@@ -9,6 +9,7 @@ record's own fields.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,7 @@ __all__ = [
     "PreferencePair",
     "Record",
     "Task",
+    "load_tasks",
     "TokenSegment",
     "Trajectory",
     "TrajectoryInput",
@@ -402,6 +404,52 @@ class Triplet:
         return out
 
 
+def load_tasks(path: str | Path) -> list[Task]:
+    """Read JSONL tasks. Only prompt/messages go to the policy.
+
+    Use seed for initial state or pinned fixture references. Trusted setup
+    materializes those references into an attempt-local handle. The runner
+    never mounts a dataset, downloads a revision or executes row contents.
+    """
+    tasks = []
+    seen = set()
+    with Path(path).open(encoding="utf-8-sig") as source:
+        for index, line in enumerate(source, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("expected an object")
+                if "max_turns" in row:
+                    turns = row["max_turns"]
+                    if type(turns) is not int or turns < 1:
+                        raise ValueError("max_turns must be a positive integer")
+                if "seed" in row and not isinstance(row["seed"], dict):
+                    raise ValueError("seed must be an object")
+                task = Task.from_dict(row)
+                if "seed" in row and isinstance(task.metadata.get("seed"), dict):
+                    raise ValueError("provide seed or metadata.seed, not both")
+                # Additional columns (e.g. rejected answers) are private by default.
+                for key in sorted(row.keys() - {"prompt", "messages", "answer", "expected_output", "id", "max_turns", "seed", "metadata"}):
+                    if key in task.metadata:
+                        raise ValueError(f"duplicate metadata key {key}")
+                    task.metadata[key] = row[key]
+                if bool(task.prompt and task.prompt.strip()) == bool(task.messages):
+                    raise ValueError("provide one prompt or messages")
+                if task.id is None:
+                    task.id = str(index)
+                if task.id in seen:
+                    raise ValueError(f"duplicate task id {task.id!r}")
+                seen.add(task.id)
+                tasks.append(task)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{path}:{index}: {exc}") from exc
+    if not tasks:
+        raise ValueError(f"{path}: empty task dataset")
+    return tasks
+
+
 @dataclass
 class Task:
     """A prompt to attempt, for evaluations and environment rollouts.
@@ -424,12 +472,18 @@ class Task:
         prompt = data.get("prompt")
         messages = data.get("messages")
         max_turns = data.get("max_turns")
+        metadata = dict(data.get("metadata") or {})
+        seed = data.get("seed")
+        # Task.to_dict stores fixtures in metadata on the dataset wire. Keep
+        # the column intact for graders that read the original record.
+        if "seed" not in data and isinstance(metadata.get("seed"), Mapping):
+            seed = metadata["seed"]
         return cls(
             prompt=prompt if isinstance(prompt, str) else None,
             messages=[dict(m) for m in messages] if isinstance(messages, list) else (prompt if isinstance(prompt, list) else None),
             expected_output=data.get("expected_output", data.get("answer")),
-            seed=dict(data.get("seed") or {}),
-            metadata=dict(data.get("metadata") or {}),
+            seed=dict(seed or {}),
+            metadata=metadata,
             max_turns=int(max_turns) if isinstance(max_turns, (int, float)) and not isinstance(max_turns, bool) else None,
             id=id or (str(data["id"]) if data.get("id") is not None else None),
         )

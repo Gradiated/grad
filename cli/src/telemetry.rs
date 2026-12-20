@@ -1134,6 +1134,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             ..Default::default()
         },
         Command::Datasets { action } => match action {
+            DatasetsCmd::Pull(_) => CommandMeta {
+                command: "datasets pull",
+                command_group: "data",
+                ..Default::default()
+            },
             DatasetsCmd::List { .. } => CommandMeta {
                 command: "datasets list",
                 command_group: "data",
@@ -1249,6 +1254,29 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 command_group: "data",
                 ..Default::default()
             },
+        },
+        Command::Run { .. } => CommandMeta {
+            command: "run",
+            command_group: "run",
+            ..Default::default()
+        },
+        Command::Fork(_) => CommandMeta {
+            command: "papers fork",
+            command_group: "papers",
+            ..Default::default()
+        },
+        Command::Papers { action } => CommandMeta {
+            command: match action {
+                crate::cli::PapersCmd::List(_) => "papers list",
+                crate::cli::PapersCmd::Fork(_) => "papers fork",
+            },
+            command_group: "papers",
+            ..Default::default()
+        },
+        Command::Benchmarks { .. } => CommandMeta {
+            command: "benchmarks pull",
+            command_group: "benchmarks",
+            ..Default::default()
         },
         Command::Envs { action } => CommandMeta {
             command: match action {

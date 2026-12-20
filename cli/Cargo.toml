@@ -34,6 +34,8 @@ serde_norway = "0.9"
 sha2 = "0.10"
 subtle = "2.6"
 tempfile = "3"
+# Harbor targets Python 3.11's TOML 1.0 grammar and insertion-ordered tables.
+toml = { version = "0.8.23", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "signal", "sync", "time", "fs", "net", "io-util"] }
 unicode-width = "0.2"
 url = "2.5"

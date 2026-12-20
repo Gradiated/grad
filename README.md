@@ -20,6 +20,7 @@
   <a href="https://gradiated.com/docs/training/"><b>Docs</b></a> ·
   <a href="#quickstart"><b>Quickstart</b></a> ·
   <a href="#recipes"><b>Recipes</b></a> ·
+  <a href="https://github.com/Gradiated/OpenFrontier"><b>Papers</b></a> ·
   <a href="#interactive-trainers-and-rl"><b>Trainers &amp; RL</b></a> ·
   <a href="#self-hosting"><b>Self-hosting</b></a>
 </p>

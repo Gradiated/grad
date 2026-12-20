@@ -1065,11 +1065,26 @@ pub struct EvalEnvConfig {
     pub name: String,
     /// Maximum agent turns per rollout.
     pub max_turns: i64,
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<EvalEnvConfigThinking>,
+    /// Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+}
+
+string_enum! {
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+    EvalEnvConfigThinking {
+        Auto => "auto",
+        On => "on",
+        Off => "off",
+    }
 }
 
 /// Generated from the OpenAPI schema `EvalGateInput`.
@@ -1827,6 +1842,8 @@ string_enum! {
         Openbookqa => "openbookqa",
         CommonsenseQa => "commonsense_qa",
         Math500 => "math500",
+        Aime24 => "aime24",
+        Aime25 => "aime25",
         Ifeval => "ifeval",
     }
 }

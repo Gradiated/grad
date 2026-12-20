@@ -345,6 +345,7 @@ fn envs_pull_verify_structural_registered_ref_and_python_paths() {
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["ok"], true);
+    assert_eq!(parse_data(&stdout)["tasks"][0]["path"], "vtask@v1");
 
     // SHA-256 mismatch on downloaded registered ref fails closed.
     let (code, _, stderr) = run(
@@ -427,6 +428,34 @@ exit 0
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("PASS vtask"));
 
+    // A structured TOML name has a different spelling in Python. Only pass
+    // the selected directory to the SDK, without filtering by name a second time.
+    let task = sb.path("suite/typed");
+    std::fs::create_dir_all(&task).unwrap();
+    std::fs::write(
+        task.join("task.toml"),
+        "[metadata]\nname=['x']\n[environment]\nimage='alpine'",
+    )
+    .unwrap();
+    std::fs::write(task.join("instruction.md"), "Fix it").unwrap();
+    let select_py = sb.path("bin/select-python");
+    write_exec(
+        &select_py,
+        r#"#!/bin/sh
+if [ "$1" = "-c" ]; then exit 0; fi
+test "$4" = "verify" && test "$5" = "$EXPECTED_TASK" && test "$6" = "--oracle" && test "$#" -eq 6
+"#,
+    );
+    let (code, _, stderr) = run(
+        sb.grad(None)
+            .env("GRAD_PYTHON", &select_py)
+            .env("EXPECTED_TASK", task.canonicalize().unwrap()),
+        &[
+            "envs", "verify", "./suite", "--task", r#"["x"]"#, "--oracle",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+
     // Oracle failure via Python: single JSON envelope, NO misleading `grad-sdk` hint!
     let (code, _, stderr) = run(
         sb.grad(None)
@@ -471,6 +500,207 @@ exit 0
 }
 
 #[test]
+fn harbor_rejects_settings_python_cannot_parse_before_shell_or_oracle() {
+    let sb = Sandbox::new("harbor-toml");
+    let (code, _, stderr) = run(sb.grad(None), &["envs", "init", "example", "--compose"]);
+    assert_eq!(code, 0, "{stderr}");
+    for value in [
+        "{ a = 1, }",
+        "16:01",
+        "24:00:00",
+        "00:60:00",
+        "23:59:60",
+        "0000-01-01",
+        "[{ t = 23:59:60 }]",
+    ] {
+        std::fs::write(
+            sb.path("example/task.toml"),
+            format!("[environment.env]\nOPTIONS = {value}"),
+        )
+        .unwrap();
+        for args in [
+            &["envs", "shell", "./example", "--json"][..],
+            &["envs", "verify", "./example", "--oracle", "--json"],
+        ] {
+            let (code, _, stderr) = run(
+                sb.grad(None)
+                    .env("GRAD_PYTHON", "/missing")
+                    .env("GRAD_DOCKER", "/missing"),
+                args,
+            );
+            assert_eq!(code, 2, "{value}: {stderr}");
+            assert!(stderr.contains("Invalid TOML"), "{value}: {stderr}");
+            if value.starts_with('[') {
+                assert!(stderr.contains("environment.env.OPTIONS[0].t"), "{stderr}");
+            }
+        }
+    }
+}
+
+fn serve_suite(sb: &Sandbox) -> (MockServer, MockServer) {
+    let bundle = grad_sdk::pack_environment_dir(&sb.path("suite")).unwrap();
+    let digest = grad_sdk::sha256_hex(&bundle);
+    let storage = MockServer::start(move |_| Reply::Full {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/gzip".into())],
+        body: bundle.clone(),
+    });
+    let bundle_url = format!("{}/bundle/suite.tar.gz", storage.url);
+    let api = MockServer::start(move |r| match r.path() {
+        "/v1/environments/suite%40v2" => {
+            let mut env = sample_env("suite", "v2");
+            env["bundle_sha256"] = json!(digest);
+            env["bundle_url"] = json!(bundle_url);
+            Reply::json(200, env)
+        }
+        _ => Reply::problem(404, "not_found", "missing"),
+    });
+    (storage, api)
+}
+
+#[test]
+fn registered_verify_preserves_the_single_task_directory() {
+    let sb = Sandbox::new("wrapped-task");
+    std::fs::create_dir_all(sb.path("suite/nested/environment")).unwrap();
+    std::fs::write(sb.path("suite/nested/instruction.md"), "Fix it").unwrap();
+    std::fs::write(
+        sb.path("suite/nested/environment/compose.yaml"),
+        "services:\n  main: {image: alpine}",
+    )
+    .unwrap();
+    for value in ["0000-01-01", "'private-path'"] {
+        std::fs::write(
+            sb.path("suite/nested/task.toml"),
+            format!("[environment.env]\nPATH = {value}"),
+        )
+        .unwrap();
+        let (_storage, api) = serve_suite(&sb);
+        let (code, _, stderr) = run(
+            sb.grad(Some(&api.url)),
+            &["envs", "verify", "suite@v2", "--json"],
+        );
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("suite@v2/nested/task.toml"), "{stderr}");
+        assert!(!stderr.contains("grad-env-"), "{stderr}");
+        if value == "0000-01-01" {
+            assert!(stderr.contains("environment.env.PATH"), "{stderr}");
+        } else {
+            let result: Value = serde_json::from_str(&stderr).unwrap();
+            assert_eq!(
+                result["error"]["details"]["tasks"][0]["path"],
+                "suite@v2/nested"
+            );
+        }
+    }
+}
+
+#[test]
+fn structural_verify_reports_all_compose_migrations_before_execution() {
+    let sb = Sandbox::new("compose-upgrade");
+    for name in ["first", "second", "valid"] {
+        let path = format!("suite/{name}");
+        std::fs::create_dir_all(sb.path(&format!("{path}/environment"))).unwrap();
+        let key = if name == "valid" { "APP_PATH" } else { "PATH" };
+        std::fs::write(
+            sb.path(&format!("{path}/task.toml")),
+            format!("[metadata]\nname='shared'\n[environment.env]\n{key}='private-path'"),
+        )
+        .unwrap();
+        std::fs::write(sb.path(&format!("{path}/instruction.md")), "Fix it").unwrap();
+        std::fs::write(
+            sb.path(&format!("{path}/environment/compose.yaml")),
+            "services:\n  main: {image: alpine}",
+        )
+        .unwrap();
+    }
+    let (code, stdout, stderr) = run(sb.grad(None), &["envs", "verify", "./suite", "--json"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stdout.is_empty());
+    let data: Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(data["ok"], false);
+    let tasks = data["error"]["details"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 3);
+    for task in tasks {
+        let path = std::path::Path::new(task["path"].as_str().unwrap());
+        if path.ends_with("valid") {
+            assert!(task.get("error").is_none());
+        } else {
+            let error = task["error"].as_str().unwrap();
+            assert!(error.contains("reserved or invalid Compose key"));
+            assert!(error.contains(&path.join("task.toml").display().to_string()));
+        }
+    }
+    assert!(!stderr.contains("private-path"));
+    let (code, stdout, stderr) = run(sb.grad(None), &["envs", "verify", "./suite"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(stdout.matches("FAIL ").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("OK   shared").count(), 1);
+    let stdout = stdout.replace(std::path::MAIN_SEPARATOR, "/");
+    assert!(stdout.contains("first/task.toml") && stdout.contains("second/task.toml"));
+    let (_storage, api) = serve_suite(&sb);
+    let (code, _, stderr) = run(
+        sb.grad(Some(&api.url)),
+        &["envs", "verify", "suite@v2", "--json"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    let result: Value = serde_json::from_str(&stderr).unwrap();
+    for task in result["error"]["details"]["tasks"].as_array().unwrap() {
+        assert!(task["path"].as_str().unwrap().starts_with("suite@v2/"));
+    }
+    assert!(
+        stderr.contains("suite@v2/first/task.toml") && stderr.contains("suite@v2/second/task.toml")
+    );
+    assert!(!stderr.contains("grad-env-"));
+    let (code, _, stderr) = run(
+        sb.grad(None).env("GRAD_PYTHON", "/missing-python"),
+        &["envs", "verify", "./suite", "--oracle"],
+    );
+    assert_eq!(code, 2);
+    assert!(
+        stderr.contains("reserved or invalid Compose key"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn oracle_checks_minimum_compose_policy_before_starting_python_driver() {
+    let sb = Sandbox::new("compose-policy");
+    let (code, _, stderr) = run(sb.grad(None), &["envs", "init", "example", "--compose"]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::create_dir(sb.path("grad")).unwrap();
+    std::fs::write(
+        sb.path("grad/__init__.py"),
+        "import os\nclass DockerProvider:\n    compose_env_filter_version = int(os.environ['POLICY'])\n",
+    )
+    .unwrap();
+    std::fs::write(sb.path("grad/cli.py"), "print('oracle started')").unwrap();
+    for (key, minimum) in [("GIT_SHA", 2), ("DOCKER_REGISTRY", 3)] {
+        std::fs::write(
+            sb.path("example/task.toml"),
+            format!("[environment.env]\n{key}='sample'\n"),
+        )
+        .unwrap();
+        for version in [minimum - 1, minimum, minimum + 1] {
+            let (code, stdout, stderr) = run(
+                sb.grad(None)
+                    .env("GRAD_PYTHON", "python3")
+                    .env("PYTHONPATH", &sb.dir)
+                    .env("POLICY", version.to_string()),
+                &["envs", "verify", "./example", "--oracle"],
+            );
+            if version < minimum {
+                assert_eq!(code, 2, "{stderr}");
+                assert!(stderr.contains(&format!("policy v{minimum}")), "{stderr}");
+                assert!(!stdout.contains("oracle started"));
+            } else {
+                assert_eq!(code, 0, "{stderr}");
+                assert!(stdout.contains("oracle started"));
+            }
+        }
+    }
+}
+
+#[test]
 fn envs_shell_local_docker_and_compose() {
     let sb = Sandbox::new("shell-all");
 
@@ -479,12 +709,38 @@ fn envs_shell_local_docker_and_compose() {
     assert_eq!(code, 0, "stderr: {stderr}");
     std::fs::write(
         sb.path("df-shell/task.toml"),
-        "version = \"1.0\"\n[metadata]\nname = \"df-shell\"\n[environment]\ncpus = 1\nmemory_mb = 512\nshm_size_mb = 128\nallow_internet = true\nworkdir = \"/workspace\"\n[environment.env]\nFOO = \"bar\"\n",
+        "version = \"1.0\"\n[metadata]\nname = \"df-shell\"\n[environment]\ncpus = 1\nmemory_mb = 512\nshm_size_mb = 128\nallow_internet = true\nworkdir = \"/workspace\"\n[environment.env]\nFOO = \"bar\"\nDEBUG = true\nCACHE = false\nTHRESHOLD = 0.5\n",
     )
     .unwrap();
 
     let (code, _, _) = run(sb.grad(None), &["envs", "init", "comp-shell", "--compose"]);
     assert_eq!(code, 0);
+
+    std::fs::write(
+        sb.path("comp-shell/task.toml"),
+        r#"[environment.env]
+GRAD_TEST_CTX = 'worker'
+RATE = 0.5
+THRESHOLD = 1e-5
+UNUSED = [1, 2]
+OPTIONS = { enabled = true }
+MIXED = { z = "it's fine", a = [true, 0.125, -inf, nan], nested = { ok = false } }
+WHEN = 2025-02-01T04:05:06.0789Z
+DAY = 2025-02-01
+CLOCK = 16:01:02.010
+DOCKER_REGISTRY = 'registry.test'
+DOCKER_TAG = 'latest'
+GIT_REPO = 'sample'
+GIT_REF = 'main'
+SSH_PORT = 2222
+DOCKER_IMAGE_TAG = 'v2'
+GIT_SHA = 'abc'
+BASE_SERVICE = 'worker'
+'app.mode' = 'sample'
+'app-mode' = 'sample'
+"#,
+    )
+    .unwrap();
 
     let img_dir = sb.path("img-shell");
     std::fs::create_dir_all(&img_dir).unwrap();
@@ -514,7 +770,7 @@ fn envs_shell_local_docker_and_compose() {
         &fake_docker,
         &format!(
             r#"#!/bin/sh
-echo "$@" >> "{}"
+echo "$@ $GRAD_TEST_CTX $RATE $THRESHOLD" >> "{}"
 case "$1" in
   build)
     [ "$FAKE_FAIL" = "build" ] && exit 1
@@ -533,6 +789,18 @@ case "$1" in
     exit 0
     ;;
   compose)
+    [ "$PATH" != "/container-only" ] || exit 2
+    [ "$DOCKER_CONTEXT" = "caller" ] || exit 2
+    [ "$COMPOSE_PROJECT_NAME" != "task" ] || exit 2
+    [ "$DOCKER_IMAGE_TAG" = "v2" ] || exit 2
+    [ "$GIT_SHA" = "abc" ] || exit 2
+    [ "$OPTIONS" = "{{'enabled': True}}" ] || exit 2
+    [ "$UNUSED" = "[1, 2]" ] || exit 2
+    [ "$MIXED" = "{{'z': \"it's fine\", 'a': [True, 0.125, -inf, nan], 'nested': {{'ok': False}}}}" ] || exit 2
+    [ "$WHEN" = "2025-02-01 04:05:06.078900+00:00" ] || exit 2
+    [ "$DAY $CLOCK" = "2025-02-01 16:01:02.010000" ] || exit 2
+    [ "$DOCKER_REGISTRY $DOCKER_TAG $GIT_REPO $GIT_REF $SSH_PORT" = "registry.test latest sample main 2222" ] || exit 2
+    [ "$GODEBUG $PROGRAMDATA $HTTPS_PROXY $SSL_CERT_FILE" = "caller caller caller caller" ] || exit 2
     if echo "$@" | grep -q " up "; then
       [ "$FAKE_FAIL" = "compose_up" ] && exit 1
     fi
@@ -558,6 +826,9 @@ exit 0
     assert!(log_text.contains("build -t grad-shell-img-"));
     assert!(log_text.contains("--shm-size 128m"));
     assert!(log_text.contains("-e FOO=bar"));
+    assert!(log_text.contains("-e DEBUG=True"));
+    assert!(log_text.contains("-e THRESHOLD=0.5"));
+    assert!(log_text.contains("-e CACHE=False"));
     assert!(log_text.contains("rm -f cid_fake_123"));
     assert!(log_text.contains("rmi -f grad-shell-img-"));
 
@@ -585,16 +856,159 @@ exit 0
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["exit_code"], 0);
 
+    let compose_cmd = || {
+        let mut cmd = sb.grad(None);
+        cmd.env("GRAD_PYTHON", "python3");
+        for key in [
+            "DOCKER_CONTEXT",
+            "COMPOSE_PROJECT_NAME",
+            "GODEBUG",
+            "PROGRAMDATA",
+            "HTTPS_PROXY",
+            "SSL_CERT_FILE",
+        ] {
+            cmd.env(key, "caller");
+        }
+        cmd
+    };
+
     // Compose mode (`up -d --build`, `exec -T`, `down -v --remove-orphans --rmi local`).
     let (code, stdout, stderr) = run(
-        sb.grad(None).env("GRAD_DOCKER", &fake_docker),
+        compose_cmd()
+            .env("GRAD_DOCKER", "fake-docker")
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(sb.path("bin"))
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            )
+            .env("GRAD_TEST_CTX", "wrong")
+            .env("DOCKER_REGISTRY", "wrong"),
         &["envs", "shell", "./comp-shell", "--json"],
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["mode"], "compose");
     let log_text2 = std::fs::read_to_string(&docker_log).unwrap();
-    assert!(log_text2.contains("compose -p grad-shell-"));
+    let compose: Vec<_> = log_text2
+        .lines()
+        .filter(|line| line.starts_with("compose -p grad-shell-"))
+        .collect();
+    assert_eq!(compose.len(), 3);
+    for line in compose {
+        assert!(line.ends_with(" worker 0.5 1e-05"), "{line}");
+    }
     assert!(log_text2.contains("down -v --remove-orphans --rmi local"));
+
+    let task_file = sb.path("comp-shell/task.toml");
+    let settings = std::fs::read_to_string(&task_file).unwrap();
+    for key in [
+        "PATH",
+        "DOCKER_CONTEXT",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_COMPATIBILITY",
+        "BUILDX_NO_DEFAULT_ATTESTATIONS",
+        "BUILDKIT_FUTURE_CONTROL",
+        "GIT_TEMPLATE_DIR",
+        "XDG_STATE_HOME",
+        "SSH_FUTURE_CONTROL",
+        "GODEBUG",
+        "PROGRAMDATA",
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+        "ſſh_auth_sock",
+    ] {
+        std::fs::write(&task_file, format!("{settings}\n'{key}' = 'private-value'")).unwrap();
+        let (code, _, stderr) = run(
+            compose_cmd().env("GRAD_DOCKER", &fake_docker),
+            &["envs", "shell", "./comp-shell", "--json"],
+        );
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.contains(key) && !stderr.contains("private-value"),
+            "{stderr}"
+        );
+    }
+    std::fs::write(&task_file, &settings).unwrap();
+    let manifest = sb.path("comp-shell/environment/docker-compose.yaml");
+    let original = std::fs::read(&manifest).unwrap();
+    // The Docker double checks that every command receives the SDK values.
+    // The caller can supply a config source indirectly through COMPOSE_ENV_FILES.
+    let defaults = sb.path("project.env");
+    std::fs::write(&defaults, "SOURCE_KEY=OPTIONS\n").unwrap();
+    std::fs::write(
+        &manifest,
+        r#"services:
+  main:
+    image: alpine
+    environment: [UNUSED]
+    labels:
+      selector: "${COMPOSE_PROJECT_NAME:?}/${BASE_SERVICE:-${UNUSED}}"
+configs:
+  from_file: {environment: "${SOURCE_KEY:?required}"}
+"#,
+    )
+    .unwrap();
+    // A nested date and non-ASCII string need the Python repr fallback.
+    std::fs::write(
+        &task_file,
+        format!("\u{feff}{settings}\nDATES=[2026-03-05]\nLABELS=['café']\n"),
+    )
+    .unwrap();
+    let (code, _, stderr) = run(
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("GRAD_PYTHON", "/missing-python")
+            .env("OPTIONS", "host"),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(
+        stderr.contains("environment.env.DATES")
+            && stderr.contains("environment.env.LABELS")
+            && stderr.contains("GRAD_PYTHON"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&docker_log).unwrap(), log_text2);
+    let (code, stdout, stderr) = run(
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("COMPOSE_ENV_FILES", &defaults)
+            .env("OPTIONS", "host")
+            .env("UNUSED", "host"),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(parse_data(&stdout)["ignored_environment_keys"], json!([]));
+    std::fs::write(&task_file, &settings).unwrap();
+    let (code, _, stderr) = run(
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("GRAD_PYTHON", "/missing-python")
+            .env("COMPOSE_ENV_FILES", &defaults)
+            .env("OPTIONS", "host")
+            .env("UNUSED", "host"),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    let quoted = settings
+        .replace("UNUSED = [1, 2]", "UNUSED = '[1, 2]'")
+        .replace(
+            "OPTIONS = { enabled = true }",
+            r#"OPTIONS = "{'enabled': True}""#,
+        );
+    std::fs::write(&task_file, quoted).unwrap();
+    let (code, _, stderr) = run(
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("GRAD_PYTHON", "/missing-python")
+            .env("COMPOSE_ENV_FILES", &defaults),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(&task_file, settings).unwrap();
+    std::fs::write(manifest, original).unwrap();
 
     // Multi-task selection & error paths.
     let (code, _, stderr) = run(
@@ -618,6 +1032,35 @@ exit 0
     assert_eq!(code, 0);
     assert_eq!(parse_data(&stdout)["task"], "a");
 
+    // Structural and executable checks must select the same task.
+    std::fs::write(
+        multi.join("b/task.toml"),
+        "[metadata]\nname='a'\n[environment]\nimage='alpine'",
+    )
+    .unwrap();
+    for args in [
+        &["envs", "verify", "./multi-suite", "--task", "a"][..],
+        &["envs", "verify", "./multi-suite", "--task", "a", "--oracle"],
+        &["envs", "shell", "./multi-suite", "--task", "a"],
+    ] {
+        let (code, _, stderr) = run(sb.grad(None).env("GRAD_DOCKER", &fake_docker), args);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("Ambiguous Harbor task name: a"), "{stderr}");
+    }
+    let (code, _, stderr) = run(sb.grad(None), &["envs", "verify", "./multi-suite/a"]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(
+        multi.join("a/task.toml"),
+        "[environment]\nimage='alpine'\n[environment.env]\nVAR=[1, 2]",
+    )
+    .unwrap();
+    let (code, _, stderr) = run(
+        sb.grad(None).env("GRAD_DOCKER", &fake_docker),
+        &["envs", "shell", "./multi-suite/a"],
+    );
+    assert_eq!(code, 2);
+    assert!(stderr.contains("Quote environment.env.VAR"), "{stderr}");
+
     // Docker failure paths (build fail, run fail, compose up fail).
     let (code, _, _) = run(
         sb.grad(None)
@@ -636,7 +1079,7 @@ exit 0
     assert_ne!(code, 0);
 
     let (code, _, _) = run(
-        sb.grad(None)
+        compose_cmd()
             .env("GRAD_DOCKER", &fake_docker)
             .env("FAKE_FAIL", "compose_up"),
         &["envs", "shell", "./comp-shell"],

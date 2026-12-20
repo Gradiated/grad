@@ -123,6 +123,13 @@ Rollouts and agent evals accept any `Policy`:
 | `trainer.snapshot()` (`grad.Snapshot`) | Samples against frozen snapshot weights | Yes |
 | `policies.OpenAI(model, base_url=..., api_key=...)` | Any OpenAI-compatible `/chat/completions` server (vLLM, SGLang, Cloud gateway) | No (evals only) |
 
+For pinned agent evaluations, `policies.OpenAI` uses the endpoint’s thinking mode
+(`"auto"`). It forwards `reasoning_content` within the current user request so
+the model can finish tool calls. The endpoint controls how it renders earlier
+turns. For `preserve_thinking=True` or a forced thinking mode, use a trainer
+snapshot or a custom policy that implements the requested behavior. Direct
+rollouts pass options to the policy without validating an eval protocol.
+
 ## RL training loop
 
 ```python
@@ -198,7 +205,18 @@ print("Gate passed:", ev.gate.passed, "exit code:", ev.gate.exit_code)
 1. **Preflight check:** `create` validates `requirements`, builds tool schemas, and runs `setup` + `teardown` on the first task before creating the server eval (`awaiting_outputs`).
 2. **Local rollouts & upload:** `ev.wait()` executes missing `(model, task_index, sample_index)` cells, runs local scorers (`Scorer`, `StatefulScorer`, `GroupScorer`, validators), and posts outputs and trajectories in batches.
 3. **Finalization & judges:** once all cells arrive, `grad-server` either finalizes immediately or runs any `Judge` items over the posted trajectories on eval workers.
-4. **Resuming:** re-running with the same `idempotency_key` (automatically `$GITHUB_RUN_ID` in GitHub Actions) or calling `client.evals.resume(eval_id, env=env, models=...)` / `grad eval --env ... --resume EVAL_ID` runs only missing cells.
+4. **Resuming:** repeating an identical request with the same `idempotency_key` (automatically `$GITHUB_RUN_ID` in GitHub Actions) or calling `client.evals.resume(eval_id, env=env, models=...)` / `grad eval --env ... --resume EVAL_ID` runs only missing cells.
+
+Grad 0.8 includes thinking settings in the Python SDK’s creation request, even
+for defaults. After upgrading, use `--resume EVAL_ID` for a 0.7 run. Reusing the
+old creation key with a different request returns a conflict. A baseline without
+recorded settings must be rerun before pairing it with a pinned evaluation.
+
+When resuming an unpinned 0.7 eval, `policies.OpenAI` forwards all prior
+reasoning if `preserve_thinking` is omitted or true. For a preview eval that
+saved `preserve_thinking=True`, resume with an adapter for the same model and
+label that enforces the saved settings. If the original endpoint’s behavior
+is unknown, start a new eval. See the [Python upgrade guide](../sdks/python/README.md).
 
 ### Regression gates
 
@@ -328,6 +346,10 @@ grad envs verify ./fix-bug
 # Verify baseline (reward == 0 before solve.sh) + oracle (reward == 1 after solve.sh) locally in Docker
 grad envs verify ./fix-bug --oracle --check-baseline
 
+# --task selects one unique name. For duplicate names, pass the task directory directly.
+grad envs verify ./suite --task fix-bug --oracle
+grad envs verify ./suite/fix-bug --oracle
+
 # Open an interactive shell inside a local Docker sandbox (cleaned up on exit)
 grad envs shell ./fix-bug
 grad envs shell fix-bug@v1
@@ -389,6 +411,67 @@ allow_internet = false      # sets network = "none" (default); set true or netwo
 workdir = "/workspace"
 # docker_image = "python:3.12-slim"  # optional alternative to environment/Dockerfile
 ```
+
+Use integer MiB for resource limits. Docker requires at least 6 MiB of RAM.
+Harbor truncates numeric limits and rounds quoted sizes such as "512k" to the
+nearest MiB, with ties going to the even integer. Both forms have a 1 MiB
+minimum for disk and shared memory. Unrecognized strings such as "2 gigabytes"
+use the SDK defaults of 2048 MiB for RAM, 10240 MiB for disk and 64 MiB for
+shared memory. Omit the shared memory setting to leave it to Docker.
+
+Keep credentials out of `task.toml`. Grad includes the file in shared bundles,
+and for Dockerfile and image tasks `grad envs shell` passes environment values
+on the Docker command line where other local users may see them.
+
+Review Compose projects before running them locally. Task variables take
+precedence over shell variables for project settings such as a build directory.
+The host keeps control of executable lookup, the dynamic loader and Docker
+configuration. Set container-specific values such as `PATH` directly in the
+service's `environment` block. For Compose interpolation use scalar values in
+`[environment.env]`. Quote lists and tables if you need their exact text.
+Grad rejects reserved host settings in Compose tasks before launch, even
+when a setting looks unused. Otherwise an imported service could silently
+pick up a different value from the host. For example, rename a task's
+`DOCKER_PRIVATE` to `APP_PRIVATE` in both `task.toml` and the manifest.
+
+The Docker, Compose, BuildKit, Buildx, Git, SSH, XDG and loader prefixes are
+reserved with these exceptions. The CLI checks the minimum SDK policy before
+training, evaluation and oracle verification. Newer policies include earlier
+ones. Set `GRAD_PYTHON` to the interpreter with the updated Grad SDK.
+
+- **v2** supports `DOCKER_IMAGE`, `DOCKER_IMAGE_TAG`, `DOCKER_IMAGE_NAME`,
+  `GIT_SHA`, `GIT_COMMIT`, `GIT_BRANCH`, `GIT_TAG`, `COMPOSE_VERSION` and
+  variable names containing dots or dashes.
+- **v3** adds `DOCKER_REGISTRY`, `DOCKER_TAG`, `GIT_REPO`, `GIT_REF` and `SSH_PORT`.
+
+#### Migrating an existing Compose task
+
+Upgrade the Grad CLI and Python SDK together. In particular, the preview CLI
+at `463d6ba` accepted only policy v2 and needs an update to run with v3.
+Run `grad envs verify ./suite` to check every task for reserved settings.
+If any task fails this check, Grad exits with code 2. In JSON mode, find all
+task paths and individual errors under `error.details.tasks`. Older
+versions could ignore the task value and use a host value instead. Execution
+now stops on those settings, including in the Python SDK.
+
+Move container-only settings such as `PATH` from `[environment.env]` to the
+service's `environment` block. For a configurable proxy, name the task setting
+`APP_PROXY` and set `HTTPS_PROXY: "${APP_PROXY}"` in the service. For a
+registered task, pull the bundle, edit it, run `grad envs verify ./task --oracle`,
+then push a new version and update the run to use it. Existing versions are immutable.
+
+`grad envs shell` passes every Compose task setting to Docker. Most settings
+work without Python, including tables, lists and dates. A list or table
+containing a date, time, non-ASCII text or control character needs Python
+3.11+ for the SDK's exact formatting. Set `GRAD_PYTHON` or provide `python3`
+on your path. Grad checks even apparently unused settings because Compose
+can refer to them through other files. Quote these settings as strings for
+a Python-free shell or when using them in build paths that Grad fingerprints
+offline.
+
+`grad envs shell` can use a sibling Compose project on your machine.
+For a portable train or eval plan, keep imported manifests inside the project
+so Grad can fingerprint them with the task.
 
 - **Context packing:** `grad envs push` and `DockerProvider` honor `.dockerignore` (root and `environment/.dockerignore`), strip `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, and secrets (`.env`, `*.pem`, `*.key`), preserve executable `+x` mode bits on all files, and cap compressed bundles at **64 MiB**.
 - **Non-root `USER` images:** `DockerProvider` creates target directories (`/solution`, `/tests`, `/logs/verifier`) as root with world-readable/writable permissions so non-root container users execute verifiers reliably.

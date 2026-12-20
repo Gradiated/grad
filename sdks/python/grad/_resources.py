@@ -262,7 +262,9 @@ class Datasets(_Resource):
     ) -> Dataset:
         chunk_sizes: list[int] = []
         with tempfile.TemporaryFile() as raw_fh:
-            with gzip.GzipFile(fileobj=raw_fh, mode="wb") as gz_fh:
+            # The compressed bytes determine the upload ID. A retry must not
+            # incorporate the wall clock or a platform-specific temp filename.
+            with gzip.GzipFile(filename="", fileobj=raw_fh, mode="wb", mtime=0) as gz_fh:
                 for chunk in chain((first_chunk, second_chunk), rest_chunks):
                     chunk_sizes.append(len(chunk))
                     for rec in chunk:
@@ -427,7 +429,7 @@ class Datasets(_Resource):
         """Import a built-in benchmark (``"gsm8k"``, ``"mmlu"``, ``"mmlu_pro"``,
         ``"arc_challenge"``, ``"arc_easy"``, ``"hellaswag"``, ``"winogrande"``,
         ``"truthfulqa_mc1"``, ``"boolq"``, ``"openbookqa"``, ``"commonsense_qa"``,
-        ``"math500"``, ``"ifeval"``)
+        ``"math500"``, ``"aime24"``, ``"aime25"``, ``"ifeval"``)
         from Hugging Face at a pinned revision, with fixed prompts and its answer check: an eval
         on the dataset without ``rubric=`` scores with it. ``limit`` takes the first N problems;
         the dataset is named ``<benchmark>-<limit>`` (or ``<benchmark>``) unless ``name`` is given.

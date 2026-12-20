@@ -4821,8 +4821,8 @@ fn ui_and_view_open_exactly_the_cloud_console_links_the_server_returns() {
     for (args, tail) in [
         (vec!["ui"], "home"),
         (vec!["runs", "view", "run_1"], "r/run_1"),
-        (vec!["run", "view", "support-sft"], "r/run_2"),
-        (vec!["run", "view", "grpo-math"], "t/trn_7"),
+        (vec!["runs", "view", "support-sft"], "r/run_2"),
+        (vec!["runs", "view", "grpo-math"], "t/trn_7"),
         (vec!["datasets", "view", "support-prod"], "d/support-prod"),
         (vec!["eval", "view", "sql"], "e/eval_1"),
         (vec!["evals", "view", "eval_1"], "e/eval_1"),

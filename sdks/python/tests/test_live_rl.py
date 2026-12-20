@@ -539,6 +539,8 @@ class RLLiveTests(_LiveCase):
                 partial = [
                     {
                         "model": "calc-good",
+                        "thinking": "auto",
+                        "preserve_thinking": False,
                         "task_index": i,
                         "task_id": records[i]["id"],
                         "sample_index": 0,

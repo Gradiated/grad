@@ -84,16 +84,22 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
 
 impl Store {
     pub async fn trainer(&self, ws: &str, id: &str) -> Result<Value> {
+        Ok(self.trainer_with_workspace(ws, id).await?.1)
+    }
+
+    /// Return the stored owner alongside the public trainer projection for internal reads.
+    pub async fn trainer_with_workspace(&self, ws: &str, id: &str) -> Result<(String, Value)> {
         let sql = format!(
             "{} AND j.workspace_id=$1 AND j.id=$2",
             include_str!("../trainer.sql")
         );
         let client = self.client().await?;
-        let mut trainer: Value = client
+        let row = client
             .query_opt(&sql, &[&ws, &id])
             .await?
-            .ok_or(StoreError::NotFound)?
-            .try_get(0)?;
+            .ok_or(StoreError::NotFound)?;
+        let mut trainer: Value = row.try_get(0)?;
+        let owner: String = row.try_get(1)?;
         let mut points = client
             .query(
                 "SELECT jsonb_build_object('step',step,'metrics',metrics,'timestamp',timestamp)
@@ -106,7 +112,7 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         points.reverse();
         trainer["logged_metrics"] = Value::Array(points);
-        Ok(trainer)
+        Ok((owner, trainer))
     }
 
     pub async fn trainer_checkpoint(&self, ws: &str, id: &str) -> Result<Value> {

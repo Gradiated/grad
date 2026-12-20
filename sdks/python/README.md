@@ -161,6 +161,22 @@ with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
 - **RL environments & distillation:** pair a trainer with `grad.environments.Tools`, `grad.MCP`, `grad.ContextCompactor`, `snap.endpoint()` (`TrainerEndpoint`), and `grad.distillation` (`OnPolicyDistiller`, `PromptDistiller`, `SelfDistiller`). See [docs/ENVIRONMENTS.md](../../docs/ENVIRONMENTS.md) and [`examples/README.md`](../../examples/README.md).
 - **Context manager cleanup:** exiting the `with` block drains queued ops, saves the final checkpoint (`trainer.last_checkpoint`), and releases the GPU; exiting on an exception aborts pending ops.
 
+### Compose a training loop
+
+[grad.training](grad/training.py) works with an open trainer and ordinary Python functions. For example, change the examples a task produces without changing how Grad batches them or updates the model.
+
+```python
+from grad.training import supervise
+
+def examples(task):
+    yield task.prompt, task.expected_output
+
+def train(trainer, tasks, *, steps=4):
+    supervise(trainer, tasks, steps, examples)
+```
+
+For more control, call `rollouts` and `update` inside your own loop. Subclass `grad.Environment` for stateful interactions or `grad.losses.CustomLoss` for a new differentiable loss. [Paper forks](https://github.com/Gradiated/OpenFrontier/tree/main/papers) import these helpers from `grad.training`. Replace any helper with a local function.
+
 ### Custom losses (`grad-sdk[torch]`)
 
 Subclass `losses.CustomLoss` to compute any differentiable PyTorch loss over per-token log-probs locally - no user code runs on GPU workers:
@@ -230,3 +246,173 @@ All exceptions inherit from `grad.GradError`. HTTP errors subclass `grad.GradAPI
 | `RunFailedError` / `EvalFailedError` / `ImportFailedError` / `ArtifactImportFailedError` / `WaitTimeoutError` | Terminal failure or timeout during `.wait()` |
 | `TrainerOpError` | Trainer op failed on the worker (e.g. `trainer_lost`, `op_failed`) |
 | `PaginationLoopError` | Server repeated a pagination cursor |
+
+### Tasks and attempts
+
+```python
+import grad
+
+tasks = grad.load_tasks("datasets/math-reasoning/train.jsonl")
+env = grad.Environment(tasks=tasks, max_turns=1, rubric=grad.Rubric([
+    grad.Scorer("exact", fn=lambda t: float(t.text.strip() == t.expected_output))
+]))
+groups = env.rollout_groups(policy, env.tasks, group_size=8)
+```
+
+Supply a policy such as an open trainer. A row can be as small as
+`{"prompt":"2+2?","answer":"4"}`. Only the prompt or messages become input turns.
+Use `seed` for starting conditions, for example a fixture ID and a pinned Git
+commit or database snapshot. The loader leaves these references inert. An
+environment's trusted `setup(task, rollout_id)` restores the public fixture into
+a fresh handle per attempt. Copy files or create a separate database per attempt.
+Use copyable task data. Open connections and other live resources in `setup`.
+Custom fixture descriptors can implement Python's `__deepcopy__` to produce
+independent state for each attempt.
+A task that cannot be copied produces a failed attempt and leaves other tasks running.
+A copied path still points to the same file. Never reuse a writable checkout,
+database, host bind or named volume between attempts.
+
+When you pass local tasks to a benchmark, Grad uploads them as JSON. Paths,
+dates, times, UUIDs and finite decimals become strings. Convert custom objects
+explicitly and sort sets into lists. The SDK rejects unsupported values and
+keys that collide in JSON (such as `1` and `"1"`) before uploading any rows.
+
+Keep grading data in `expected_output` and `metadata` (including extra columns).
+Only return public state from setup. Tools and `step` operate on that handle
+across turns. `evaluate(handle, trajectory)` has the reference and runs before
+teardown on a completed attempt. Clean up partial allocations if setup raises.
+The runner tears down returned handles on completion, failure, cancellation
+and timeout, including late synchronous setup returns. Python cannot force a
+hung thread to finish or guarantee cleanup after process death.
+
+For a self-contained Harbor package use the same rollout call with
+`env = grad.HarborEnvironment.from_source("path/to/task-or-suite")`.
+Pass a directory to discover editable tasks, even if it contains a manifest.
+To enforce a local export, install `harbor==0.30.0` and pass the file itself
+(`grad.load_harbor("path/to/dataset.toml")`). Grad checks manifest
+order, names and digests against sibling directories or `tasks/<short-name>`.
+Fetch registry tasks first. Pass no separate training rows. Grad holds back
+`tests/` until grading and reserves `solution/` for the oracle.
+
+Run only trusted Python, images and task packages. The prompt boundary does
+not sandbox Python, shell tools, persistent background processes or the code
+under test. Keep datasets, credentials, tests and solutions outside agent
+mounts and image build contexts. For hostile agents use a separate verifier
+sandbox with a restricted output handoff. In-container Harbor tests assume
+the agent has stopped and the container is trusted during grading.
+
+### Reuse an evaluation
+
+A dataset holds records. An environment defines what an agent can do and how to score a trajectory. A benchmark fixes a set of evaluation choices. Each call to `run` starts a separate eval against those choices.
+
+~~~python
+from dataclasses import replace
+import grad
+
+math = grad.Benchmark("math", dataset="math500", dataset_version=1)
+short = replace(math, max_tokens=256)
+with grad.Grad() as client:
+    result = short.run(client, ["qwen/qwen3.5-2b"], limit=8).wait()
+~~~
+
+For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. Pass `solver` to construct a policy for each model, or pass ready policies to `run`. Keep the process running through `wait()` for local scoring.
+
+Local task selections are uploaded to your workspace as a separate dataset per
+evaluation, including references and metadata. The eval pins the version returned
+by the upload. Reuse an `idempotency_key` for an identical request on the same
+SDK version. To share a fixed test set across evaluations, pass a named dataset
+and version.
+
+The Grad 0.8 Python SDK pins `thinking="auto"` and `preserve_thinking=False`
+by default. Resume reuses the saved turn limit and reasoning settings.
+If you pass `max_turns` again, it must match the saved limit. To change
+these settings, start a new eval.
+Raw clients must confirm both fields on each output for a pinned eval.
+
+In pinned evals, `policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It forwards
+`reasoning_content` for the current user request, including intermediate tool
+calls, and leaves inline text in `content` untouched. An OpenAI-compatible
+endpoint can discard earlier reasoning when rendering the chat. This policy
+rejects forced thinking modes on every evaluation, including legacy resumes.
+Pinned evaluations also reject `preserve_thinking=True` before sampling.
+Use a trainer snapshot or a custom policy that implements
+those settings if your comparison depends on them.
+
+**Upgrading from 0.7** — The new fields change the create request. Replaying a
+pre-upgrade idempotency key with `create` can return a conflict. Resume by ID
+instead, passing the original settings if you supplied them.
+
+```python
+client.evals.resume(eval_id, env=env, models=models).wait()
+```
+
+**Baseline compatibility** — Older evaluations with only missing or `null`
+settings can pair only with other unpinned evaluations. One valid setting
+pins both when the other is absent or `null`, using the default for that
+counterpart. A malformed setting lets an older evaluation finish without
+confirmations but disqualifies it as a baseline. If you see
+`baseline_mismatch`, rerun the baseline with a fresh idempotency key and
+the same settings as the candidate.
+
+Unverified evaluations omit both confirmations on every upload. If an
+evaluation already has outputs and its settings cannot be verified,
+`wait()` on a replayed creation stops before sampling. Resume by ID with
+the original options. If a proxy hides the entire `env` field, the SDK
+checks again when `wait()` refreshes the evaluation. If neither response
+includes the environment, you can still read completed results. To sample
+missing cells, restore the complete response and resume by ID so the SDK
+can recover the saved settings, including reasoning effort. After a failed
+`wait()`, use `resume` with the original models to acquire fresh snapshots.
+
+With `policies.OpenAI`, omitting
+`preserve_thinking` on a visible unpinned eval forwards all prior reasoning as in 0.7.
+Passing `True` does the same. Explicit `False` removes reasoning from earlier
+user turns.
+
+**Finishing a preview eval with saved `preserve_thinking=True`** — Verify that
+the original endpoint retained reasoning across turns. Use the same resume
+call above with an endpoint adapter in `models` that uses the original model,
+label and settings. An `OpenAI` subclass can override
+`validate_eval_settings(*, thinking, preserve_thinking, pinned)`
+to check the settings its endpoint implements and use `extra_body` or `turn`
+to send any required options. Grad reuses the saved settings and runs only
+missing cells. If you cannot confirm how the endpoint handled earlier samples,
+start a fresh eval with endpoint defaults.
+
+**Updating a preview adapter** — If your override took only `thinking` and
+`preserve_thinking`, add the `pinned` keyword argument before upgrading.
+For unpinned resumes, `pinned=False` and either omitted option arrives as
+`None`. Handle those values according to your endpoint’s original behavior.
+If the adapter requires explicit options, pass the original values to
+`resume`. For pinned evaluations the hook gets a mode and a boolean.
+
+## Running an editable example
+
+Install Git, uv and the Grad CLI. Run `grad papers list` to browse the public catalog.
+The CLI reads the Git tree and caches the names for five minutes. Pass `--source DIR`
+to read the latest commit in a local OpenFrontier clone instead.
+
+```sh
+grad fork openfrontier/dr-grpo
+cd dr-grpo
+grad run train.py --check
+grad run ablation.py --plan
+```
+
+`grad run` launches a trusted Python file. Everything after its path goes to the script,
+including `--check` and `--plan`. These OpenFrontier scripts use synthetic responses
+for the check and bind Python arguments for the plan. Both execute local code.
+Review scripts and dependencies before running them. An ordinary script without
+these safeguards can start paid work even if you pass it a flag called `--plan`.
+
+Grad uses uv for inline script dependencies, a project or a requirements file.
+Otherwise it prefers a nearby virtual environment, then the active one. If neither
+exists, a standalone `uv.toml` selects uv. Without one Grad uses system Python.
+Set `GRAD_PYTHON` to use a specific interpreter with dependencies already installed.
+From an activated environment, `python train.py --check` works too.
+
+Use `grad datasets pull openfrontier/preferences`, `grad envs pull openfrontier/math-reasoning`
+or `grad benchmarks pull openfrontier/math500` independently. Inspect `benchmark.py` and
+its grader before running it. For old preview forks, start with a fresh fork and
+copy your edits to the Python functions and training rows. Use Git to track changes.
+`grad runs` manages existing runs. `grad train` and `grad eval` keep their managed workflows.

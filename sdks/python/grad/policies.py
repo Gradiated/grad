@@ -174,13 +174,36 @@ class OpenAI:
         """Close the HTTP connections."""
         self._client.close()
 
+    def validate_eval_settings(
+        self, *, thinking: str | None, preserve_thinking: bool | None, pinned: bool
+    ) -> None:
+        """Check settings before sampling. On unpinned resume, either option can be None.
+
+        A legacy request can forward earlier reasoning without guaranteeing
+        the endpoint retains it. Forced modes always require endpoint support.
+        """
+        if thinking not in (None, "auto") or (pinned and preserve_thinking):
+            raise ValueError(
+                "policies.OpenAI cannot enforce forced thinking modes or pinned preserve_thinking=True. "
+                "To resume, use a policy for the same model and label that implements the saved or requested settings. "
+                "Otherwise start a new eval with endpoint defaults."
+            )
+
     def turn(self, request: TurnRequest) -> TurnResult:
         """One ``/chat/completions`` call."""
         body: dict[str, Any] = dict(self.extra_body) if self.extra_body else {}
+        messages = [_wire_message(m) for m in request.messages]
+        if request.preserve_thinking is False:
+            # Tool calls and their results are part of the current user turn.
+            # Some endpoints require the assistant's reasoning to continue it.
+            last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=0)
+            for message in messages[:last_user]:
+                if message.get("role") == "assistant":
+                    message.pop("reasoning_content", None)
         body.update(
             {
                 "model": self.model,
-                "messages": [_wire_message(m) for m in request.messages],
+                "messages": messages,
                 "max_tokens": request.max_tokens,
                 "temperature": request.temperature,
                 "top_p": request.top_p,

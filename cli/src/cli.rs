@@ -19,11 +19,14 @@ pub fn help_styles() -> clap::builder::Styles {
 pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Data & integrations",
-        &["datasets", "integrations", "sources"],
+        &["datasets", "integrations", "sources", "benchmarks"],
     ),
     (
         "Training",
         &[
+            "run",
+            "fork",
+            "papers",
             "train",
             "serve",
             "runs",
@@ -365,7 +368,34 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: DatasetsCmd,
     },
 
-    /// Build, push, pull, and verify Harbor & sandbox environments
+    /// Run a trusted Python file using uv or an existing Python environment
+    #[command(after_help = "Examples:
+  grad run train.py --check
+  grad run benchmarks/gsm8k/benchmark.py --latest
+
+Arguments after FILE go to the script. The script controls what --plan and --check do.
+Use grad runs to manage existing training runs.")]
+    Run {
+        #[arg(value_name = "FILE", required = true, num_args = 1.., trailing_var_arg = true)]
+        /// Python file followed by any script arguments
+        command: Vec<String>,
+    },
+    /// Copy an editable Python project from OpenFrontier (e.g. openfrontier/dr-grpo)
+    Fork(LibraryPull),
+
+    /// List or fork editable training examples from OpenFrontier
+    Papers {
+        #[command(subcommand)]
+        action: PapersCmd,
+    },
+
+    /// Pull editable Python benchmarks
+    Benchmarks {
+        #[command(subcommand)]
+        action: BenchmarksCmd,
+    },
+
+    /// Pull public Python environments or manage registered Harbor bundles
     #[command(hide = true, aliases = ["env", "environment", "environments"])]
     Envs {
         #[command(subcommand)]
@@ -395,9 +425,7 @@ Examples:
     },
 
     /// Manage training runs and interactive trainers
-    #[command(
-        alias = "run",
-        after_help = "\
+    #[command(after_help = "\
 Examples:
   grad runs list
   grad runs list --kind interactive
@@ -410,8 +438,7 @@ Examples:
 Create interactive trainers and send ops from an SDK (client.trainers.create(...));
 see docs/TRAINER_API.md. An idle trainer pauses ($0/hr: state saved, no GPU held)
 and resumes on its next op; `grad runs stop` / `cancel` closes it and keeps its
-final state as a checkpoint."
-    )]
+final state as a checkpoint.")]
     Runs {
         #[command(subcommand)]
         action: RunsCmd,
@@ -930,6 +957,8 @@ pub enum ModelsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum DatasetsCmd {
+    /// Copy an OpenFrontier training dataset from Git without uploading it
+    Pull(LibraryPull),
     /// List datasets (newest first)
     #[command(alias = "ls")]
     List {
@@ -1219,10 +1248,10 @@ expected_output, tools, query, positive, negatives, scores, label, id, group_id,
     },
     /// Import a built-in benchmark at a pinned revision (evals on it default to its answer check)
     #[command(after_help = "\
-Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval. Example:
+Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, aime24, aime25, ifeval. Example:
   grad datasets import benchmark gsm8k --limit 200")]
     Benchmark {
-        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval)
+        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, aime24, aime25, ifeval)
         benchmark: String,
         /// Import the first N problems (the same ones every time)
         #[arg(long)]
@@ -1576,7 +1605,7 @@ Examples:
 Examples:
   grad runs view support-sft
   grad runs view latest                 # the newest run or interactive trainer
-  grad run view trn_7c2e4a91b03d5f6e8a1c2b3d
+  grad runs view trn_7c2e4a91b03d5f6e8a1c2b3d
   grad runs view run_01J9X --no-open    # print the URL
 
 `latest` is the newest that `grad runs list` shows; a run named `latest` opens by its id.
@@ -2771,6 +2800,38 @@ pub struct PageArgs {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum PapersCmd {
+    /// List available examples
+    List(LibrarySource),
+    /// Copy an example, its environment and benchmark definitions into an editable directory
+    Fork(LibraryPull),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BenchmarksCmd {
+    /// Copy a Python benchmark (e.g. openfrontier/math500)
+    Pull(LibraryPull),
+}
+
+#[derive(Args, Debug)]
+pub struct LibrarySource {
+    /// Read HEAD of a local OpenFrontier Git checkout instead of the public default branch
+    #[arg(long, value_name = "DIR")]
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryPull {
+    /// Public library name, e.g. dr-grpo
+    pub name: String,
+    /// New directory for this checkout
+    #[arg(short, long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub library: LibrarySource,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum EnvsCmd {
     /// Scaffold a Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`)
     Init(EnvInitArgs),
@@ -2906,7 +2967,9 @@ pub struct EnvPushArgs {
 
 #[derive(Args, Debug)]
 pub struct EnvPullArgs {
-    /// Registered environment ref (`env_...`, `name@version`, or `name@latest`)
+    #[command(flatten)]
+    pub library: LibrarySource,
+    /// Public grad/NAME or registered environment ref (`env_...`, `name@version`, or `name@latest`)
     #[arg(value_name = "REF")]
     pub reference: String,
     /// Destination directory to unpack the environment bundle into (default: `./<name>`)

@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- Agent evals now pin thinking settings. After upgrading, resume a 0.7 eval by ID with `--resume EVAL_ID`. Replaying a previous creation key can return a conflict ([migration notes](docs/ENVIRONMENTS.md#execution-lifecycle)).
+
+- **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
+
 - `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
 
 ## [0.7.1] - 2026-12-19

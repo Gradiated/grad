@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::envs_verify::{
-    download_registered_env, validate_directory_native, ParsedTask, TempEnvDir,
+    download_registered_env, harbor_scalar, validate_directory_native, ParsedTask, TempEnvDir,
 };
 use super::Ctx;
 use crate::cli::EnvShellArgs;
@@ -31,30 +31,19 @@ pub async fn shell(ctx: &Ctx, a: EnvShellArgs) -> CliResult {
         }
     }
 
-    let task = select_task(tasks, a.task.as_deref())?;
-    run_local_docker_shell(ctx, &task, &a)
-}
-
-fn select_task(tasks: Vec<ParsedTask>, requested: Option<&str>) -> CliResult<ParsedTask> {
-    if let Some(name) = requested {
-        if let Some(found) = tasks.iter().find(|t| t.name == name) {
-            return Ok(found.clone());
-        }
-        let avail: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
+    let task = if let Some(name) = a.task.as_deref() {
+        super::envs::named_task(&tasks, name)?
+    } else if let [only] = tasks.as_slice() {
+        only
+    } else {
+        let avail: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
         return Err(CliError::usage(format!(
-            "task '{}' not found (available: {})",
-            name,
+            "multiple tasks found ({}); pass `--task <name>` to select one",
             avail.join(", ")
         )));
-    }
-    if tasks.len() == 1 {
-        return Ok(tasks.into_iter().next().unwrap());
-    }
-    let avail: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
-    Err(CliError::usage(format!(
-        "multiple tasks found ({}); pass `--task <name>` to select one",
-        avail.join(", ")
-    )))
+    };
+    task.compose_env_policy()?;
+    run_local_docker_shell(ctx, task, &a)
 }
 
 fn docker_bin() -> String {
@@ -68,7 +57,6 @@ struct LocalContainerGuard {
     docker: String,
     container_id: Option<String>,
     temp_image: Option<String>,
-    compose_project: Option<(String, PathBuf)>,
 }
 
 impl Drop for LocalContainerGuard {
@@ -87,35 +75,187 @@ impl Drop for LocalContainerGuard {
                 .stderr(Stdio::null())
                 .status();
         }
-        if let Some((project, file)) = self.compose_project.take() {
-            let _ = Command::new(&self.docker)
-                .args([
-                    "compose",
-                    "-p",
-                    &project,
-                    "-f",
-                    &file.to_string_lossy(),
-                    "down",
-                    "-v",
-                    "--remove-orphans",
-                    "--rmi",
-                    "local",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+    }
+}
+
+struct ComposeProject<'a> {
+    docker: &'a str,
+    name: String,
+    file: &'a Path,
+    env: Vec<(&'a str, String)>,
+}
+
+impl ComposeProject<'_> {
+    fn command(&self, action: &str) -> Command {
+        // Compose re-interpolates the project on every invocation, even down.
+        let mut cmd = Command::new(self.docker);
+        cmd.envs(self.env.iter().map(|(key, value)| (key, value)))
+            .args(["compose", "-p", &self.name, "-f"])
+            .arg(self.file)
+            .arg(action);
+        cmd
+    }
+}
+
+impl Drop for ComposeProject<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .command("down")
+            .args(["-v", "--remove-orphans", "--rmi", "local"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+// No task setting may disappear: Compose can read it indirectly via
+// COMPOSE_ENV_FILES, an imported service or a config source.
+fn shell_environment(task: &ParsedTask) -> CliResult<Vec<(&str, String)>> {
+    let mut env = Vec::new();
+    let mut unsupported = Vec::new();
+    for (name, value) in &task.env {
+        let text = if task.mode == "compose" {
+            compose_value(value, false)
+        } else {
+            harbor_scalar(value)
+        };
+        match text {
+            Some(text) => env.push((name.as_str(), text)),
+            None => unsupported.push(format!("environment.env.{name}")),
         }
     }
+    if unsupported.is_empty() {
+        return Ok(env);
+    }
+    let keys = unsupported.join(", ");
+    if task.mode != "compose" {
+        return Err(CliError::usage(format!(
+            "Quote {keys} in task.toml to specify their exact shell values"
+        )));
+    }
+    compose_environment(task, &keys)
+}
+
+// Python str(list) and str(dict) use repr for their contents. Limit native
+// rendering to spellings that do not depend on Python's Unicode tables or
+// datetime repr. For all other inputs use the same conversion as Harbor.
+fn compose_value(value: &toml::Value, nested: bool) -> Option<String> {
+    use toml::Value;
+    match value {
+        Value::Array(items) => {
+            let parts = items
+                .iter()
+                .map(|v| compose_value(v, true))
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("[{}]", parts.join(", ")))
+        }
+        Value::Table(items) => {
+            let parts = items
+                .iter()
+                .map(|(key, value)| {
+                    Some(format!(
+                        "{}: {}",
+                        quoted_ascii(key)?,
+                        compose_value(value, true)?
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("{{{}}}", parts.join(", ")))
+        }
+        Value::String(s) if nested => quoted_ascii(s),
+        Value::Float(n) if n.is_nan() => Some("nan".into()),
+        Value::Float(n) if n.is_infinite() => Some(n.to_string()),
+        Value::Datetime(d) if !nested => {
+            let mut text = d.date.map(|date| date.to_string()).unwrap_or_default();
+            if let Some(t) = d.time {
+                if d.date.is_some() {
+                    text.push(' ');
+                }
+                text.push_str(&format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second));
+                let micros = t.nanosecond / 1000;
+                if micros != 0 {
+                    text.push_str(&format!(".{micros:06}"));
+                }
+            }
+            if let Some(offset) = d.offset {
+                text.push_str(&offset.to_string().replace('Z', "+00:00"));
+            }
+            Some(text)
+        }
+        _ => harbor_scalar(value),
+    }
+}
+
+fn quoted_ascii(s: &str) -> Option<String> {
+    if !s.bytes().all(|c| (b' '..=b'~').contains(&c)) {
+        return None;
+    }
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace(quote, &format!("\\{quote}"));
+    Some(format!("{quote}{escaped}{quote}"))
+}
+
+fn compose_environment<'a>(task: &'a ParsedTask, keys: &str) -> CliResult<Vec<(&'a str, String)>> {
+    // Read the same bytes as structural validation and only accept the keys
+    // approved by compose_env_policy. Never put task values in argv or errors.
+    let script = r#"
+import hashlib, json, sys, tomllib
+raw = sys.stdin.buffer.read()
+if hashlib.sha256(raw).hexdigest() != sys.argv[1]:
+    sys.exit(42)
+try:
+    env = tomllib.loads(raw.decode("utf-8-sig"))["environment"]["env"]
+except (tomllib.TOMLDecodeError, KeyError, TypeError):
+    sys.exit(43)
+print(json.dumps({key: str(value) for key, value in env.items()}))
+"#;
+    let invalid = || {
+        CliError::usage(format!(
+            "Compose requires an exact value for every setting, including indirect references. \
+             Quote {keys} in task.toml or set GRAD_PYTHON to Python 3.11 or newer."
+        ))
+    };
+    let manifest = std::fs::File::open(task.path.join("task.toml"))?;
+    let hash = task.manifest_sha256.as_deref().ok_or_else(invalid)?;
+    let output = Command::new(super::envs::python_bin())
+        .args(["-I", "-S", "-c", script, hash])
+        .stdin(manifest)
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| invalid())?;
+    if output.status.code() == Some(42) {
+        return Err(CliError::usage(
+            "task.toml changed during validation. Retry the shell command.",
+        ));
+    }
+    if output.status.code() == Some(43) {
+        return Err(CliError::usage(
+            "Python could not parse task.toml. Check the TOML syntax and [environment.env] table.",
+        ));
+    }
+    if !output.status.success() {
+        return Err(invalid());
+    }
+    let mut values: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&output.stdout).map_err(|_| invalid())?;
+    task.env
+        .keys()
+        .map(|name| {
+            let value = values.remove(name).ok_or_else(invalid)?;
+            Ok((name.as_str(), value))
+        })
+        .collect()
 }
 
 fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> CliResult {
     let docker = docker_bin();
-    let mut guard = LocalContainerGuard {
-        docker: docker.clone(),
-        container_id: None,
-        temp_image: None,
-        compose_project: None,
-    };
+    let env = shell_environment(task)?;
     let suffix = random_hex(6);
 
     if task.mode == "compose" {
@@ -125,20 +265,15 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
                 "compose task is missing compose file path",
             ));
         };
-        let project = format!("grad-shell-{}", suffix);
-        guard.compose_project = Some((project.clone(), compose_file.clone()));
-
-        let up = Command::new(&docker)
-            .args([
-                "compose",
-                "-p",
-                &project,
-                "-f",
-                &compose_file.to_string_lossy(),
-                "up",
-                "-d",
-                "--build",
-            ])
+        let project = ComposeProject {
+            docker: &docker,
+            name: format!("grad-shell-{suffix}"),
+            file: compose_file,
+            env,
+        };
+        let up = project
+            .command("up")
+            .args(["-d", "--build"])
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
@@ -159,15 +294,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
 
         let service = task.primary_service.as_deref().unwrap_or("main");
         let shell_bin = a.shell.clone().unwrap_or_else(|| "sh".into());
-        let mut cmd = Command::new(&docker);
-        cmd.args([
-            "compose",
-            "-p",
-            &project,
-            "-f",
-            &compose_file.to_string_lossy(),
-            "exec",
-        ]);
+        let mut cmd = project.command("exec");
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             cmd.arg("-T");
         }
@@ -184,14 +311,20 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
                     format!("docker compose exec failed: {}", e),
                 )
             })?;
-        drop(guard);
+        drop(project);
         return ctx.out.done(&json!({
             "task": task.name,
             "mode": "compose",
+            "ignored_environment_keys": [],
             "exit_code": status.code().unwrap_or(0),
         }));
     }
 
+    let mut guard = LocalContainerGuard {
+        docker: docker.clone(),
+        container_id: None,
+        temp_image: None,
+    };
     let image = if let Some(df) = &task.dockerfile {
         let tag = format!("grad-shell-img-{}", suffix);
         let ctx_dir = df.parent().unwrap_or(&task.path);
@@ -256,8 +389,8 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
     if let Some(shm) = task.shm_size_mb {
         run.args(["--shm-size", &format!("{}m", shm)]);
     }
-    for (k, v) in &task.env {
-        run.args(["-e", &format!("{}={}", k, v)]);
+    for (name, value) in env {
+        run.args(["-e", &format!("{name}={value}")]);
     }
     run.args([&image, "sleep", "infinity"]);
     let out = run.output().map_err(|e| {
@@ -321,6 +454,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
     ctx.out.done(&json!({
         "task": task.name,
         "mode": "docker",
+        "ignored_environment_keys": [],
         "exit_code": status.code().unwrap_or(0),
     }))
 }
