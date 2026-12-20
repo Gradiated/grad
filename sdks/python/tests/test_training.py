@@ -115,6 +115,22 @@ class TrainingTests(unittest.TestCase):
         group = [SimpleNamespace(failed=False, reward=0.1) for _ in range(3)]
         self.assertEqual(tr.group_ppo([group]), ([], None))
 
+    def test_zero_credit_rollouts_contribute_to_the_mean(self):
+        single = self.env.rollout_groups.return_value[0][0]
+        zero = grad.Trajectory(reward=0.0, finish_reason="done", segments=single.segments)
+        ties = [single] * 4
+        mixed = [single, zero, single, zero]
+        batch, loss = tr.group_ppo([ties, ties, ties, mixed])
+        self.assertEqual(len(batch), 4)
+        self.assertEqual(loss.scale, 1 / 16)
+
+        # A custom estimator can also assign zero within a mixed group.
+        failed = SimpleNamespace(failed=True)
+        batch, loss = tr.group_ppo([[single, failed], [single, single, zero, failed]],
+                                   lambda rows: [1.0, 0.0, -1.0])
+        self.assertEqual(len(batch), 2)
+        self.assertEqual(loss.scale, 1 / 3)
+
     def test_context_reset_does_not_increase_rollout_weight(self):
         single = self.env.rollout_groups.return_value[0][0]
         split = grad.Trajectory(
@@ -131,7 +147,7 @@ class TrainingTests(unittest.TestCase):
         )
         ties = [SimpleNamespace(failed=False, reward=0.1) for _ in range(3)]
         batch, loss = tr.group_ppo([ties, [split, single]])
-        self.assertEqual(loss.scale, 0.5)
+        self.assertEqual(loss.scale, 1 / 5)
         self.assertEqual([sum(d.weights) for d in batch], [1 / 3, 2 / 3, 1.0])
         self.assertEqual(batch[1].weights, [0.0, 1 / 3, 1 / 3])
 

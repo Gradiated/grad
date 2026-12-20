@@ -53,6 +53,14 @@ def normalized_ppo(
     """
     if not batch:
         raise ValueError("Provide a non-empty batch")
+    _normalize_response_weights(batch, budget)
+    # Explicit scale prevents the trainer from renormalizing the token weights.
+    return losses.PPO(scale=1 / len(batch))
+
+
+def _normalize_response_weights(
+    batch: Sequence[_Weighted | Iterable[_Weighted]], budget: int | None
+) -> None:
     # Validate every rollout before modifying any datum. A caller can then
     # correct a malformed row and retry without scaling earlier rows twice.
     updates: list[tuple[_Weighted, list[float]]] = []
@@ -89,8 +97,6 @@ def normalized_ppo(
         )
     for datum, normalized in updates:
         datum.weights = normalized
-    # Explicit scale prevents the trainer from renormalizing the token weights.
-    return losses.PPO(scale=1 / len(batch))
 
 
 def centered(values: Sequence[float]) -> list[float]:
@@ -110,13 +116,16 @@ def group_ppo(
 
     The default centers rewards within each prompt. Pass a function of the
     trajectories to experiment with lengths, tool calls or a different baseline.
-    Groups with fewer than two usable responses and zero-credit rows are skipped.
+    Failed attempts and groups with fewer than two usable responses are excluded.
+    Zero-credit responses count toward the mean but need no backward pass.
     """
     responses = []
+    rollout_count = 0
     for group in groups:
         valid = [t for t in group if not t.failed]
         if len(valid) < 2:
             continue
+        rollout_count += len(valid)
         values = (
             credit(valid)
             if credit is not None
@@ -127,7 +136,10 @@ def group_ppo(
                 raise ValueError("Advantages must be finite")
             if value:
                 responses.append(grad.Datum.from_trajectory(trajectory, value))
-    loss = normalized_ppo(responses) if responses else None
+    if not responses:
+        return [], None
+    _normalize_response_weights(responses, budget=None)
+    loss = losses.PPO(scale=1 / rollout_count)
     return [datum for response in responses for datum in response], loss
 
 

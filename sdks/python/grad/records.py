@@ -474,9 +474,10 @@ class Task:
         max_turns = data.get("max_turns")
         metadata = dict(data.get("metadata") or {})
         seed = data.get("seed")
-        # Task.to_dict stores fixtures in metadata on the dataset wire.
+        # Task.to_dict stores fixtures in metadata on the dataset wire. Keep
+        # the column intact for graders that read the original record.
         if "seed" not in data and isinstance(metadata.get("seed"), Mapping):
-            seed = metadata.pop("seed")
+            seed = metadata["seed"]
         return cls(
             prompt=prompt if isinstance(prompt, str) else None,
             messages=[dict(m) for m in messages] if isinstance(messages, list) else (prompt if isinstance(prompt, list) else None),
