@@ -33,6 +33,8 @@ mod events;
 mod jobs;
 mod migrations;
 mod page;
+mod projects;
+mod publications;
 mod runs;
 
 pub use datasets::DatasetRecords;

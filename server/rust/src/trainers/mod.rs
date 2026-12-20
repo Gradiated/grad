@@ -167,9 +167,12 @@ async fn create(
     Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let ws = user.require("runs:write")?;
+    crate::projects::resolve(&state, ws, &mut body).await?;
     fields(
         &body,
         &[
+            "project_id",
+            "launch",
             "name",
             "model",
             "from_artifact",

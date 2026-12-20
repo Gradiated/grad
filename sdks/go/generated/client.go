@@ -354,6 +354,36 @@ func (c *Client) CreateIntegration(ctx context.Context, body *CreateIntegrationR
 	return &out, nil
 }
 
+// CreateProject calls POST /v1/projects.
+//
+// Create a workspace project or return the existing project with matching origin.
+func (c *Client) CreateProject(ctx context.Context, body *CreateProjectRequest, opts ...RequestOption) (*TrainingProject, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreateProject: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/projects", Body: body}
+	var out TrainingProject
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// CreatePublication calls POST /v1/publications.
+//
+// Share live metrics. Forks also grant perpetual copies of reviewed code and selected state.
+func (c *Client) CreatePublication(ctx context.Context, body *CreatePublicationRequest, opts ...RequestOption) (map[string]any, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreatePublication: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/publications", Body: body}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // CreateRun calls POST /v1/runs.
 //
 // Create and enqueue a training run (pins the dataset version).
@@ -497,6 +527,22 @@ func (c *Client) DownloadArtifact(ctx context.Context, id string, opts ...Reques
 	}
 	spec := RequestSpec{Method: "GET", Path: "/v1/artifacts/" + p0 + "/download", Accept: "application/octet-stream"}
 	return c.T.DoStream(ctx, spec, opts...)
+}
+
+// ExportCheckpointState calls GET /v1/checkpoints/{id}/state.
+//
+// Read a verified trainer state archive up to 20 MiB as a self-hosted administrator.
+func (c *Client) ExportCheckpointState(ctx context.Context, id string, opts ...RequestOption) (map[string]any, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/checkpoints/" + p0 + "/state"}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // FilterDataset calls POST /v1/datasets/{name}/filter.
@@ -768,6 +814,28 @@ func (c *Client) GetMedia(ctx context.Context, id string, opts ...RequestOption)
 	return &out, nil
 }
 
+// GetPublication calls GET /v1/publications/{id}.
+//
+// Read an active chart or explicitly approved source.
+func (c *Client) GetPublication(ctx context.Context, id string, params *GetPublicationParams, opts ...RequestOption) (map[string]any, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.Source != nil {
+			q.Add("source", FormatScalar(*params.Source))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/publications/" + p0, Query: q}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GetRun calls GET /v1/runs/{id}.
 //
 // Get a training run.
@@ -884,6 +952,40 @@ func (c *Client) GetUsageSummary(ctx context.Context, params *GetUsageSummaryPar
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ImportCheckpointState calls POST /v1/checkpoint-imports.
+//
+// Import trusted trainer state into a self-hosted administrator's workspace.
+func (c *Client) ImportCheckpointState(ctx context.Context, body *map[string]any, opts ...RequestOption) (map[string]any, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "ImportCheckpointState: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/checkpoint-imports", Body: body}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ImportPublication calls POST /v1/projects/{project}/forks.
+//
+// Copy authorized state into a project without starting training.
+func (c *Client) ImportPublication(ctx context.Context, project string, body *ImportPublicationRequest, opts ...RequestOption) (map[string]any, error) {
+	p0, err := EscapePathParam("project", project)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "ImportPublication: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/projects/" + p0 + "/forks", Body: body}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListAPIKeys calls GET /v1/keys.
@@ -1249,6 +1351,88 @@ func (c *Client) ListIntegrations(ctx context.Context, params *ListIntegrationsP
 		return nil, err
 	}
 	return &out, nil
+}
+
+// ListProjectRuns calls GET /v1/projects/{project}/runs.
+//
+// Inspect up to 100 recent executions and 500 metric points per execution.
+func (c *Client) ListProjectRuns(ctx context.Context, project string, params *ListProjectRunsParams, opts ...RequestOption) (*ListProjectRunsResponse, error) {
+	p0, err := EscapePathParam("project", project)
+	if err != nil {
+		return nil, err
+	}
+	q := url.Values{}
+	if params != nil {
+		if params.RunID != nil {
+			q.Add("run_id", FormatScalar(*params.RunID))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/projects/" + p0 + "/runs", Query: q}
+	var out ListProjectRunsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListProjects calls GET /v1/projects.
+//
+// List projects in this workspace with counts excluding sample-only trainers.
+func (c *Client) ListProjects(ctx context.Context, opts ...RequestOption) (*ListProjectsResponse, error) {
+	spec := RequestSpec{Method: "GET", Path: "/v1/projects"}
+	var out ListProjectsResponse
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListPublicProjects calls GET /v1/public-projects/{owner}.
+//
+// Discover project slugs with listed publications.
+func (c *Client) ListPublicProjects(ctx context.Context, owner string, opts ...RequestOption) (map[string]any, error) {
+	p0, err := EscapePathParam("owner", owner)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/public-projects/" + p0}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListPublicRuns calls GET /v1/public-projects/{owner}/{project}.
+//
+// Discover listed publications in a public project.
+func (c *Client) ListPublicRuns(ctx context.Context, owner string, project string, opts ...RequestOption) (map[string]any, error) {
+	p0, err := EscapePathParam("owner", owner)
+	if err != nil {
+		return nil, err
+	}
+	p1, err := EscapePathParam("project", project)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/public-projects/" + p0 + "/" + p1}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListPublications calls GET /v1/publications.
+//
+// List live links for workspace administrators.
+func (c *Client) ListPublications(ctx context.Context, opts ...RequestOption) (map[string]any, error) {
+	spec := RequestSpec{Method: "GET", Path: "/v1/publications"}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListRunCheckpoints calls GET /v1/runs/{id}/checkpoints.
@@ -1806,6 +1990,22 @@ func (c *Client) RevokeAPIKey(ctx context.Context, id string, opts ...RequestOpt
 		return nil, err
 	}
 	return &out, nil
+}
+
+// RevokePublication calls POST /v1/publications/{id}/revoke.
+//
+// Block new views and copies without invalidating previously authorized copies.
+func (c *Client) RevokePublication(ctx context.Context, id string, opts ...RequestOption) (map[string]any, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/publications/" + p0 + "/revoke"}
+	var out map[string]any
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // SampleTrainerSnapshot calls POST /v1/trainers/{id}/snapshots/{seq}/sample.

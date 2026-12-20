@@ -247,6 +247,7 @@ impl Store {
                 config["label_eval_id"] = json!(label_id);
             }
             self.check_admission(&tx, workspace, "train").await?;
+            crate::projects::record(&tx, workspace, &id, plan).await?;
             let created = tx.execute(
                 "INSERT INTO grad_runs (id,name,dataset_id,dataset_name,dataset_version,recipe_kind,resolved_config,max_cost_usd,price_per_million_tokens,total_steps,price_version)
                  SELECT $1,$2,id,name,$4,$5,$6,$7,$8,$9,$11 FROM grad_datasets WHERE id=$3 AND workspace_id=$10 AND ready_version >= $4",

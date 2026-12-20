@@ -2184,6 +2184,12 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlanRunRequest {
+    /// Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<BTreeMap<String, Value>>,
     /// Dataset to train on. The run pins its current version.
     pub dataset: String,
     /// Run name; the artifact it produces is released as `name@version`.
@@ -3182,6 +3188,9 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
+    /// Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Run id (`run_` and 24 hex characters).
     pub id: String,
     pub workspace_id: String,
@@ -3676,6 +3685,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Trainer {
+    /// Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// `trn_` and 24 hex.
     pub id: String,
     pub name: String,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import itertools
 import json
 import os
@@ -445,6 +446,19 @@ def language_model_prefix(model: Any) -> str:
     return next(name for name, module in model.named_modules() if module is decoder)
 
 
+def model_digest(resolved: ResolvedModel) -> str | None:
+    """Identify a local model by its contents across machines, independent of its mount path."""
+    if not Path(resolved.repo).is_absolute():
+        return None
+    h = hashlib.sha256()
+    for path in sorted(resolved.path.rglob("*")):
+        if path.is_file() and not any(p.startswith(".") for p in path.relative_to(resolved.path).parts):
+            h.update(path.relative_to(resolved.path).as_posix().encode() + b"\0")
+            with path.open("rb") as stream:
+                h.update(hashlib.file_digest(stream, "sha256").digest())
+    return h.hexdigest()
+
+
 def validate_lora_adapter_dir(
     adapter_dir: Path, adapter: dict[str, Any], resolved: ResolvedModel, *, model: Any = None
 ) -> dict[str, Any]:
@@ -465,7 +479,12 @@ def validate_lora_adapter_dir(
         raise RecipeConfigError(
             f"The starting artifact is not a LoRA adapter with rank {expected['rank']} and alpha {expected['alpha']}."
         )
-    if config.get("base_model_name_or_path") != resolved.repo:
+    state_file = adapter_dir / "trainer_state" / "engine.json"
+    saved = json.loads(state_file.read_text()) if state_file.is_file() else {}
+    if saved.get("model_digest"):
+        if saved.get("model") != resolved.model_id or saved["model_digest"] != model_digest(resolved):
+            raise RecipeConfigError("The checkpoint's base model files differ from the selected local model.")
+    elif config.get("base_model_name_or_path") != resolved.repo:
         raise RecipeConfigError(
             f"The starting adapter was trained on '{config.get('base_model_name_or_path')}', not '{resolved.repo}'."
         )

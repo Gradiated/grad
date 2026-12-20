@@ -353,6 +353,16 @@ export interface CreateIntegrationRequest {
   credentials?: IntegrationCredentials | undefined;
 }
 
+export interface CreateProjectRequest {
+  slug: string;
+  name?: string | undefined;
+  origin?: string | undefined;
+  /** Informational owner/repository. Grants no access. */
+  repository?: string | undefined;
+  directory?: string | undefined;
+  gitRef?: string | undefined;
+}
+
 export interface CreateSourceRequest {
   provider: SourceProvider;
   /** Five-field cron in UTC (`*\/15 * * * *`); minute resolution, so it fires at most once a minute (a seconds field is rejected). Leave it out to sync only on request. */
@@ -380,6 +390,10 @@ export interface CreateTrainerEndpointTokenRequest {
 }
 
 export interface CreateTrainerRequest {
+  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  projectId?: string | undefined;
+  /** Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB. */
+  launch?: Record<string, unknown> | undefined;
   /** A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
   mode?: TrainerMode | undefined;
@@ -1591,6 +1605,10 @@ export interface PlanEvalResponse {
 }
 
 export interface PlanRunRequest {
+  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  projectId?: string | undefined;
+  /** Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB. */
+  launch?: Record<string, unknown> | undefined;
   /** Dataset to train on. The run pins its current version. */
   dataset: string;
   /** Run name; the artifact it produces is released as `name@version`. */
@@ -1676,6 +1694,31 @@ export interface PpoLoss {
   scale?: number | undefined;
   clipLow?: number | undefined;
   clipHigh?: number | undefined;
+}
+
+export interface ProjectExecution {
+  id: string;
+  projectId: string;
+  kind: string;
+  name: string | null;
+  status: string;
+  model?: string | null | undefined;
+  step?: number | undefined;
+  totalSteps?: number | null | undefined;
+  parentArtifact?: string | null | undefined;
+  evaluations?: Array<Record<string, unknown>> | undefined;
+  parentId?: string | null | undefined;
+  finalArtifact?: string | null | undefined;
+  parentPublication?: string | null | undefined;
+  parentProjectId?: string | null | undefined;
+  parentStep?: number | null | undefined;
+  parentCheckpoint?: string | null | undefined;
+  costUsd?: number | undefined;
+  createdAt?: string | undefined;
+  finishedAt?: string | null | undefined;
+  launch?: Record<string, unknown> | null | undefined;
+  checkpoints?: Array<Record<string, unknown>> | undefined;
+  metrics?: Array<Record<string, unknown>> | undefined;
 }
 
 export interface PromoteCheckpointRequest {
@@ -2142,6 +2185,8 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
   id: string;
   workspaceId: string;
@@ -2616,6 +2661,8 @@ export interface TrainableModel {
 }
 
 export interface Trainer {
+  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  projectId?: string | undefined;
   /** `trn_` and 24 hex. */
   id: string;
   name: string;
@@ -2887,6 +2934,20 @@ export interface TrainerUsage {
   costUsd: number;
   promptTokens?: number | undefined;
   sampledTokens?: number | undefined;
+}
+
+export interface TrainingProject {
+  id: string;
+  workspaceId: string;
+  slug: string;
+  name: string;
+  runCount?: number | undefined;
+  active?: number | undefined;
+  lastActivity?: string | null | undefined;
+  origin?: string | null | undefined;
+  repository?: string | null | undefined;
+  directory?: string | null | undefined;
+  gitRef?: string | null | undefined;
 }
 
 export interface TrajectoryInput {

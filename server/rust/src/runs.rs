@@ -144,6 +144,9 @@ async fn resolve(
     mut request: Value,
     legacy: Option<(u64, String)>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
+    crate::projects::resolve(state, ws, &mut request).await?;
+    let project = request.as_object_mut().and_then(|o| o.remove("project_id"));
+    let launch = request.as_object_mut().and_then(|o| o.remove("launch"));
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
         .as_str()
@@ -219,6 +222,12 @@ async fn resolve(
             .as_array_mut()
             .ok_or_else(Problem::internal)?;
         warnings.insert(0, Value::from(notice.as_ref()));
+    }
+    if let Some(id) = project {
+        plan["project_id"] = id;
+    }
+    if let Some(launch) = launch {
+        plan["launch"] = launch;
     }
     Ok((dataset, plan, labels))
 }

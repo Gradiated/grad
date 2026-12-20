@@ -27,6 +27,7 @@ import type {
   CreateEnvironmentRequest,
   CreateImportRequest,
   CreateIntegrationRequest,
+  CreateProjectRequest,
   CreateSourceRequest,
   CreateTrainerEndpointTokenRequest,
   CreateTrainerRequest,
@@ -62,6 +63,7 @@ import type {
   PostEvalOutputsResponse,
   PostEvalScoresRequest,
   PostEvalScoresResponse,
+  ProjectExecution,
   PromoteCheckpointRequest,
   PromoteModelVersion,
   PublishModelVersion,
@@ -89,6 +91,7 @@ import type {
   TrainerOp,
   TrainerRenderRequest,
   TrainerSessionsResponse,
+  TrainingProject,
   UpdateCheckpointRequest,
   UpdateIntegrationRequest,
   UpdateSourceRequest,
@@ -124,9 +127,10 @@ export const CODEC: CodecTable = {
   "CreateEnvironmentRequest": { o: [["uploadId", "upload_id", 0], ["bundleTarGzB64", "bundle_tar_gz_b64", 0], ["defaultSpec", "default_spec", 0]] },
   "CreateImportRequest": { o: [["source", "source", "ImportSource"]] },
   "CreateIntegrationRequest": { o: [["credentials", "credentials", "IntegrationCredentials"]] },
+  "CreateProjectRequest": { o: [["gitRef", "git_ref", 0]] },
   "CreateSourceRequest": { o: [["sampleRate", "sample_rate", 0], ["maxRecordsPerSync", "max_records_per_sync", 0], ["maxRecordsPerDay", "max_records_per_day", 0], ["versionInterval", "version_interval", 0]] },
   "CreateTrainerEndpointTokenRequest": { o: [["snapshotSeq", "snapshot_seq", 0], ["ttlS", "ttl_s", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0]] },
-  "CreateTrainerRequest": { o: [["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["adapter", "adapter", "TrainerAdapter"], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["totalSteps", "total_steps", 0]] },
+  "CreateTrainerRequest": { o: [["projectId", "project_id", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["adapter", "adapter", "TrainerAdapter"], ["maxCostUsd", "max_cost_usd", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["autosaveEvery", "autosave_every", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["totalSteps", "total_steps", 0]] },
   "CreateUploadRequest": { o: [["sizeBytes", "size_bytes", 0]] },
   "CreatedApiKey": { o: [["key", "key", "ApiKey"]] },
   "Dataset": { o: [["workspaceId", "workspace_id", 0], ["readyVersion", "ready_version", 0], ["recordCount", "record_count", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["consoleUrl", "console_url", 0]] },
@@ -182,12 +186,13 @@ export const CODEC: CodecTable = {
   "PlanCostBreakdown": { o: [["trainUsd", "train_usd", 0], ["teacherUsd", "teacher_usd", 0], ["evalUsd", "eval_usd", 0]] },
   "PlanEvalRequest": { o: [["baselineEval", "baseline_eval", 0], ["gate", "gate", "EvalGateInput"], ["env", "env", "EvalEnvConfig"], ["datasetVersion", "dataset_version", 0], ["maxTokens", "max_tokens", 0], ["passThreshold", "pass_threshold", 0]] },
   "PlanEvalResponse": { o: [["taskSourceKind", "task_source_kind", 0], ["datasetVersion", "dataset_version", 0], ["estimatedTasks", "estimated_tasks", 0], ["estimatedModelCalls", "estimated_model_calls", 0], ["estimatedJudgeCalls", "estimated_judge_calls", 0], ["estimatedCostUsd", "estimated_cost_usd", 0], ["judgeModels", "judge_models", 0], ["localScorers", "local_scorers", 0], ["passThreshold", "pass_threshold", 0]] },
-  "PlanRunRequest": { o: [["recipe", "recipe", "RecipeSpec"], ["split", "split", "SplitSpec"], ["maxCostUsd", "max_cost_usd", 0]] },
+  "PlanRunRequest": { o: [["projectId", "project_id", 0], ["recipe", "recipe", "RecipeSpec"], ["split", "split", "SplitSpec"], ["maxCostUsd", "max_cost_usd", 0]] },
   "PlanRunResponse": { o: [["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["datasetVersion", "dataset_version", 0], ["usableRecords", "usable_records", 0], ["totalRecords", "total_records", 0], ["estimatedSteps", "estimated_steps", 0], ["estimatedTokens", "estimated_tokens", 0], ["estimatedCostUsd", "estimated_cost_usd", 0], ["estimatedDurationS", "estimated_duration_s", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["trainedTokenFraction", "trained_token_fraction", 0], ["labeling", "labeling", { o: [["estimatedModelCalls", "estimated_model_calls", 0], ["estimatedJudgeCalls", "estimated_judge_calls", 0], ["estimatedCostUsd", "estimated_cost_usd", 0]] }], ["teacher", "teacher", { o: [["pricePerMillionTokens", "price_per_million_tokens", 0], ["estimatedTokens", "estimated_tokens", 0], ["estimatedCostUsd", "estimated_cost_usd", 0]] }], ["costBreakdown", "cost_breakdown", "PlanCostBreakdown"], ["routerSummary", "router_summary", "RouterPlanSummary"]] },
   "PostEvalOutputsRequest": { o: [["outputs", "outputs", { a: "ClientEvalOutputInput" }]] },
   "PostEvalScoresRequest": { o: [["scores", "scores", { a: { o: [["outputId", "output_id", 0]] } }]] },
   "PostEvalScoresResponse": { o: [["pendingLocalScores", "pending_local_scores", 0]] },
   "PpoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
+  "ProjectExecution": { o: [["projectId", "project_id", 0], ["totalSteps", "total_steps", 0], ["parentArtifact", "parent_artifact", 0], ["parentId", "parent_id", 0], ["finalArtifact", "final_artifact", 0], ["parentPublication", "parent_publication", 0], ["parentProjectId", "parent_project_id", 0], ["parentStep", "parent_step", 0], ["parentCheckpoint", "parent_checkpoint", 0], ["costUsd", "cost_usd", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
   "PromoteModelVersion": { o: [["versionId", "version_id", 0]] },
   "PushDatasetRequest": { o: [["records", "records", { a: "DatasetRecord" }], ["uploadId", "upload_id", 0]] },
   "RecipeSpec": { o: [["adapter", "adapter", "AdapterSpec"], ["lrScale", "lr_scale", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["maxQualityDrop", "max_quality_drop", 0], ["scoreRange", "score_range", 0], ["contextText", "context_text", 0], ["numTokens", "num_tokens", 0], ["rollout", "rollout", "RolloutSpec"], ["optimizer", "optimizer", "OptimizerSpec"], ["evalEvery", "eval_every", 0], ["loss", "loss", "LossSpec"], ["matryoshkaDims", "matryoshka_dims", 0], ["queryPrefix", "query_prefix", 0], ["docPrefix", "doc_prefix", 0], ["maxSeqLen", "max_seq_len", 0], ["maxNewTokens", "max_new_tokens", 0], ["slotToken", "slot_token", 0], ["validatorPattern", "validator_pattern", 0], ["systemPrompt", "system_prompt", 0], ["groupSize", "group_size", 0], ["maxTokens", "max_tokens", 0], ["klCoef", "kl_coef", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0], ["skipZeroVar", "skip_zero_var", 0], ["maxSteps", "max_steps", 0], ["loggers", "loggers", { a: "LoggerSpec" }]] },
@@ -209,7 +214,7 @@ export const CODEC: CodecTable = {
   "RouterReport": { o: [["backbone", "backbone", { o: [["servingRevision", "serving_revision", 0], ["maxSeqLen", "max_seq_len", 0]] }], ["data", "data", { o: [["maskedPairs", "masked_pairs", 0], ["completeReportPrompts", "complete_report_prompts", 0]] }], ["training", "training", { o: [["lrGrid", "lr_grid", 0], ["bestEpoch", "best_epoch", 0], ["epochsRun", "epochs_run", 0], ["maxEpochs", "max_epochs", 0], ["earlyStopped", "early_stopped", 0], ["curves", "curves", { a: { o: [["epochs", "epochs", { a: { o: [["trainLoss", "train_loss", 0], ["selectionLoss", "selection_loss", 0]] } }]] } }]] }], ["calibration", "calibration", { o: [["all", "all", { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } }], ["candidates", "candidates", { m: { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } } }]] }]] },
   "RouterSessionSkew": { o: [["uniqueSessions", "unique_sessions", 0], ["topSessionShare", "top_session_share", 0], ["maxSessionRecords", "max_session_records", 0]] },
   "RouterSplitCounts": { o: [["trainGroups", "train_groups", 0], ["selectionGroups", "selection_groups", 0], ["heldoutGroups", "heldout_groups", 0]] },
-  "Run": { o: [["workspaceId", "workspace_id", 0], ["datasetId", "dataset_id", 0], ["datasetName", "dataset_name", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["maxCostUsd", "max_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["tokensProcessed", "tokens_processed", 0], ["costUsd", "cost_usd", 0], ["currentStep", "current_step", 0], ["totalSteps", "total_steps", 0], ["maxAttempts", "max_attempts", 0], ["phaseSince", "phase_since", 0], ["lastInterruption", "last_interruption", "RunInterruption"], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["queueMessage", "queue_message", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["latestMetric", "latest_metric", "MetricPoint"], ["evalReport", "eval_report", "EvalReport"], ["checkpointEvals", "checkpoint_evals", { a: "CheckpointEvalResult" }], ["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["finishedAt", "finished_at", 0], ["consoleUrl", "console_url", 0]] },
+  "Run": { o: [["projectId", "project_id", 0], ["workspaceId", "workspace_id", 0], ["datasetId", "dataset_id", 0], ["datasetName", "dataset_name", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["maxCostUsd", "max_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["tokensProcessed", "tokens_processed", 0], ["costUsd", "cost_usd", 0], ["currentStep", "current_step", 0], ["totalSteps", "total_steps", 0], ["maxAttempts", "max_attempts", 0], ["phaseSince", "phase_since", 0], ["lastInterruption", "last_interruption", "RunInterruption"], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["queueMessage", "queue_message", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["latestMetric", "latest_metric", "MetricPoint"], ["evalReport", "eval_report", "EvalReport"], ["checkpointEvals", "checkpoint_evals", { a: "CheckpointEvalResult" }], ["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["finishedAt", "finished_at", 0], ["consoleUrl", "console_url", 0]] },
   "RunCounts": { o: [["byStatus", "by_status", { o: [["stoppedBudget", "stopped_budget", 0], ["stoppedBalance", "stopped_balance", 0]] }]] },
   "RunEvent": { d: ["type", { "phase": "PhaseEvent", "metric": "MetricEvent", "checkpoint": "CheckpointEvent", "attempt": "AttemptEvent", "warning": "WarningEvent", "log": "LogEvent", "completed": "CompletedEvent" }] },
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
@@ -236,7 +241,7 @@ export const CODEC: CodecTable = {
   "SyncSourceRequest": { o: [["manifest", "manifest", "SourceManifest"]] },
   "TopLogprob": { o: [["tokenId", "token_id", 0]] },
   "TrainableModel": { o: [["hfRepo", "hf_repo", 0], ["defaultFor", "default_for", 0], ["pricePerMillionTokensUsd", "price_per_million_tokens_usd", 0], ["maxContextTokens", "max_context_tokens", 0], ["templateRevision", "template_revision", 0], ["calibratedLrs", "calibrated_lrs", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["defaultPooling", "default_pooling", 0]] },
-  "Trainer": { o: [["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["totalSteps", "total_steps", 0], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["loggedMetrics", "logged_metrics", 0], ["consoleUrl", "console_url", 0]] },
+  "Trainer": { o: [["projectId", "project_id", 0], ["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["totalSteps", "total_steps", 0], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["loggedMetrics", "logged_metrics", 0], ["consoleUrl", "console_url", 0]] },
   "TrainerAdapter": { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] },
   "TrainerEndpointTokenResponse": { o: [["expiresAt", "expires_at", 0], ["trainerId", "trainer_id", 0], ["snapshotSeq", "snapshot_seq", 0], ["openaiBaseUrl", "openai_base_url", 0], ["anthropicBaseUrl", "anthropic_base_url", 0]] },
   "TrainerLoss": { d: ["type", { "cross_entropy": 0, "linear": 0, "importance_sampling": 0, "ppo": "PpoLoss", "cispo": "CispoLoss", "dro": 0, "stable_reinforce": "StableReinforceLoss", "simpo": 0, "orpo": 0, "kto": "KtoLoss", "npo": 0, "kl_anchor": 0 }] },
@@ -249,6 +254,7 @@ export const CODEC: CodecTable = {
   "TrainerSessionTrajectory": { o: [["rolloutId", "rollout_id", 0], ["sessionId", "session_id", 0], ["segments", "segments", { a: "TrainerSessionSegment" }], ["finishReason", "finish_reason", 0], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
   "TrainerSessionsResponse": { o: [["data", "data", { a: "TrainerSessionTrajectory" }]] },
   "TrainerUsage": { o: [["costUsd", "cost_usd", 0], ["promptTokens", "prompt_tokens", 0], ["sampledTokens", "sampled_tokens", 0]] },
+  "TrainingProject": { o: [["workspaceId", "workspace_id", 0], ["runCount", "run_count", 0], ["lastActivity", "last_activity", 0], ["gitRef", "git_ref", 0]] },
   "TrajectoryInput": { o: [["messages", "messages", { a: "ChatMessage" }]] },
   "TrajectoryOutput": { o: [["turns", "turns", { a: "ChatMessage" }]] },
   "UpdateCheckpointRequest": { o: [["ttlS", "ttl_s", 0]] },
@@ -274,10 +280,29 @@ export interface CountRunsParams {
   q?: string | undefined;
 }
 
+export type CreatePublicationRequest = {
+  runIds: Array<string>;
+  compareParent?: boolean | undefined;
+  reviewed?: boolean | undefined;
+  listed?: boolean | undefined;
+  checkpointId?: string | undefined;
+  finalArtifact?: string | undefined;
+};
+
+export type CreatePublicationResponse = Record<string, unknown>;
+
+export type ExportCheckpointStateResponse = Record<string, unknown>;
+
 export interface GetEnvironmentParams {
   /** When true, include a short-lived presigned S3 download URL (`bundle_url`) for the `.tar.gz` bundle. */
   includeBundleUrl?: boolean | undefined;
 }
+
+export interface GetPublicationParams {
+  source?: boolean | undefined;
+}
+
+export type GetPublicationResponse = Record<string, unknown>;
 
 export interface GetTrainerOpParams {
   /** Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed. */
@@ -291,6 +316,16 @@ export interface GetUsageSummaryParams {
   to?: string | undefined;
   groupBy?: "day" | "week" | "month" | "model" | "recipe" | "kind" | undefined;
 }
+
+export type ImportCheckpointStateRequest = Record<string, unknown>;
+
+export type ImportCheckpointStateResponse = Record<string, unknown>;
+
+export type ImportPublicationRequest = {
+  publicationId: string;
+};
+
+export type ImportPublicationResponse = Record<string, unknown>;
 
 export interface ListApiKeysParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
@@ -477,6 +512,26 @@ export type ListIntegrationsResponse = {
   nextCursor: string | null;
 };
 
+export interface ListProjectRunsParams {
+  /** Select one run by ID to include its private source snapshot. */
+  runId?: string | undefined;
+}
+
+export type ListProjectRunsResponse = {
+  projectId: string;
+  data: Array<ProjectExecution>;
+};
+
+export type ListProjectsResponse = {
+  data: Array<TrainingProject>;
+};
+
+export type ListPublicProjectsResponse = Record<string, unknown>;
+
+export type ListPublicRunsResponse = Record<string, unknown>;
+
+export type ListPublicationsResponse = Record<string, unknown>;
+
 export interface ListRunCheckpointsParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
@@ -609,6 +664,8 @@ export type ListUsageResponse = {
   /** Pass back as `cursor` for the next page; null on the last page (every list endpoint). */
   nextCursor: string | null;
 };
+
+export type RevokePublicationResponse = Record<string, unknown>;
 
 export type WaitTrainerOpsResponse = {
   data: Array<TrainerOp>;
@@ -832,6 +889,26 @@ export class ApiClient {
   }
 
   /**
+   * Create a workspace project or return the existing project with matching origin
+   *
+   * `POST /v1/projects`
+   */
+  async createProject(body: CreateProjectRequest, options?: RequestOptions): Promise<TrainingProject> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/projects`, json: convertKeys(CODEC, "CreateProjectRequest", body, "encode") }, options);
+    return convertKeys(CODEC, "TrainingProject", data, "decode") as TrainingProject;
+  }
+
+  /**
+   * Share live metrics. Forks also grant perpetual copies of reviewed code and selected state.
+   *
+   * `POST /v1/publications`
+   */
+  async createPublication(body: CreatePublicationRequest, options?: RequestOptions): Promise<CreatePublicationResponse> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/publications`, json: convertKeys(CODEC, { o: [["runIds", "run_ids", 0], ["compareParent", "compare_parent", 0], ["checkpointId", "checkpoint_id", 0], ["finalArtifact", "final_artifact", 0]] }, body, "encode") }, options);
+    return data as CreatePublicationResponse;
+  }
+
+  /**
    * Create and enqueue a training run (pins the dataset version)
    *
    * `POST /v1/runs`
@@ -925,6 +1002,16 @@ export class ApiClient {
    */
   downloadArtifact(id: string, options?: StreamOptions): Promise<RawResponse> {
     return this.transport.raw({ method: "GET", path: `/v1/artifacts/${encodePathParam(id, "id")}/download`, accept: "application/octet-stream" }, options);
+  }
+
+  /**
+   * Read a verified trainer state archive up to 20 MiB as a self-hosted administrator
+   *
+   * `GET /v1/checkpoints/{id}/state`
+   */
+  async exportCheckpointState(id: string, options?: RequestOptions): Promise<ExportCheckpointStateResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/checkpoints/${encodePathParam(id, "id")}/state` }, options);
+    return data as ExportCheckpointStateResponse;
   }
 
   /**
@@ -1088,6 +1175,16 @@ export class ApiClient {
   }
 
   /**
+   * Read an active chart or explicitly approved source
+   *
+   * `GET /v1/publications/{id}`
+   */
+  async getPublication(id: string, params?: GetPublicationParams, options?: RequestOptions): Promise<GetPublicationResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/publications/${encodePathParam(id, "id")}`, query: [["source", params?.source]] }, options);
+    return data as GetPublicationResponse;
+  }
+
+  /**
    * Get a training run
    *
    * `GET /v1/runs/{id}`
@@ -1145,6 +1242,26 @@ export class ApiClient {
   async getUsageSummary(params?: GetUsageSummaryParams, options?: RequestOptions): Promise<UsageSummary> {
     const data = await this.transport.json({ method: "GET", path: `/v1/usage/summary`, query: [["from", params?.from], ["to", params?.to], ["group_by", params?.groupBy]] }, options);
     return convertKeys(CODEC, "UsageSummary", data, "decode") as UsageSummary;
+  }
+
+  /**
+   * Import trusted trainer state into a self-hosted administrator's workspace
+   *
+   * `POST /v1/checkpoint-imports`
+   */
+  async importCheckpointState(body: ImportCheckpointStateRequest, options?: RequestOptions): Promise<ImportCheckpointStateResponse> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/checkpoint-imports`, json: body }, options);
+    return data as ImportCheckpointStateResponse;
+  }
+
+  /**
+   * Copy authorized state into a project without starting training
+   *
+   * `POST /v1/projects/{project}/forks`
+   */
+  async importPublication(project: string, body: ImportPublicationRequest, options?: RequestOptions): Promise<ImportPublicationResponse> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/projects/${encodePathParam(project, "project")}/forks`, json: convertKeys(CODEC, { o: [["publicationId", "publication_id", 0]] }, body, "encode") }, options);
+    return data as ImportPublicationResponse;
   }
 
   /**
@@ -1285,6 +1402,56 @@ export class ApiClient {
   async listIntegrations(params?: ListIntegrationsParams, options?: RequestOptions): Promise<ListIntegrationsResponse> {
     const data = await this.transport.json({ method: "GET", path: `/v1/integrations`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["provider", params?.provider]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "Integration" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListIntegrationsResponse;
+  }
+
+  /**
+   * Inspect up to 100 recent executions and 500 metric points per execution
+   *
+   * `GET /v1/projects/{project}/runs`
+   */
+  async listProjectRuns(project: string, params?: ListProjectRunsParams, options?: RequestOptions): Promise<ListProjectRunsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/projects/${encodePathParam(project, "project")}/runs`, query: [["run_id", params?.runId]] }, options);
+    return convertKeys(CODEC, { o: [["projectId", "project_id", 0], ["data", "data", { a: "ProjectExecution" }]] }, data, "decode") as ListProjectRunsResponse;
+  }
+
+  /**
+   * List projects in this workspace with counts excluding sample-only trainers
+   *
+   * `GET /v1/projects`
+   */
+  async listProjects(options?: RequestOptions): Promise<ListProjectsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/projects` }, options);
+    return convertKeys(CODEC, { o: [["data", "data", { a: "TrainingProject" }]] }, data, "decode") as ListProjectsResponse;
+  }
+
+  /**
+   * Discover project slugs with listed publications
+   *
+   * `GET /v1/public-projects/{owner}`
+   */
+  async listPublicProjects(owner: string, options?: RequestOptions): Promise<ListPublicProjectsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/public-projects/${encodePathParam(owner, "owner")}` }, options);
+    return data as ListPublicProjectsResponse;
+  }
+
+  /**
+   * Discover listed publications in a public project
+   *
+   * `GET /v1/public-projects/{owner}/{project}`
+   */
+  async listPublicRuns(owner: string, project: string, options?: RequestOptions): Promise<ListPublicRunsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/public-projects/${encodePathParam(owner, "owner")}/${encodePathParam(project, "project")}` }, options);
+    return data as ListPublicRunsResponse;
+  }
+
+  /**
+   * List live links for workspace administrators
+   *
+   * `GET /v1/publications`
+   */
+  async listPublications(options?: RequestOptions): Promise<ListPublicationsResponse> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/publications` }, options);
+    return data as ListPublicationsResponse;
   }
 
   /**
@@ -1532,6 +1699,16 @@ export class ApiClient {
   async revokeApiKey(id: string, options?: RequestOptions): Promise<ApiKey> {
     const data = await this.transport.json({ method: "DELETE", path: `/v1/keys/${encodePathParam(id, "id")}` }, options);
     return convertKeys(CODEC, "ApiKey", data, "decode") as ApiKey;
+  }
+
+  /**
+   * Block new views and copies without invalidating previously authorized copies
+   *
+   * `POST /v1/publications/{id}/revoke`
+   */
+  async revokePublication(id: string, options?: RequestOptions): Promise<RevokePublicationResponse> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/publications/${encodePathParam(id, "id")}/revoke` }, options);
+    return data as RevokePublicationResponse;
   }
 
   /**

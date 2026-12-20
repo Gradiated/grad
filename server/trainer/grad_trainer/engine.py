@@ -1085,8 +1085,12 @@ class LoraEngine:
         shutil.rmtree(state / "snapshots", ignore_errors=True)
         for seq, weights in self.snapshots.items():
             tc.save_named(weights, state / "snapshots" / str(seq))
+        if not hasattr(self, "_model_digest"):
+            self._model_digest = tc.model_digest(self.resolved)
         meta = {
             "version": 1,
+            "model_digest": self._model_digest,
+            "model_revision": self.resolved.revision,
             "step": self.step,
             "pending_calls": self.pending_calls,
             "last_applied_seq": last_applied_seq,
@@ -1105,6 +1109,8 @@ class LoraEngine:
             meta = json.loads((state / STATE_FILE).read_text())
         except (OSError, json.JSONDecodeError) as exc:
             raise RecipeConfigError("The checkpoint has no trainer state; resume from a trainer's save_state.") from exc
+        if meta.get("model_revision") is not None and meta["model_revision"] != self.resolved.revision:
+            raise RecipeConfigError("The checkpoint uses a different model revision.")
         if meta.get("model") != self.resolved.model_id:
             raise RecipeConfigError(f"The checkpoint was saved by a {meta.get('model')} trainer, not {self.resolved.model_id}.")
         if not self.sample_only:

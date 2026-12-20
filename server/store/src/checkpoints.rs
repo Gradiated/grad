@@ -38,6 +38,8 @@ impl Store {
                     ELSE $5 || jsonb_strip_nulls(jsonb_build_object('metric_name',manifest->'metric_name',
                         'metric_mode',manifest->'metric_mode')) END
                 WHERE workspace_id=$1 AND id=$2 AND kind='checkpoint'
+                    AND NOT (recipe_kind='trainer' AND trainer_id IS NULL)
+                    AND NOT EXISTS(SELECT 1 FROM grad_fork_grants WHERE workspace_id=$1 AND checkpoint_id=$2)
                     AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())",
                 &[&ws,&id,&patch.get("ttl_s").is_some(),&ttl,&patch.get("metadata")]).await?;
         }

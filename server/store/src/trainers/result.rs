@@ -267,6 +267,7 @@ async fn export(
     manifest["format"] = "peft_lora".into();
     manifest["trainer_id"] = id.into();
     manifest["trainer_seq"] = seq.into();
+    manifest["step"] = t["step"].clone();
     manifest["provenance"] = json!({"source":"trainer","trainer_id":id});
     manifest
         .as_object_mut()

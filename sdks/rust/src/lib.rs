@@ -463,6 +463,45 @@ impl Client {
         self.transport.json(transport::Req::get("/v1/whoami")).await
     }
 
+    /// Small training state archives for self-hosted administrators.
+    pub async fn export_state(&self, id: &str) -> Result<serde_json::Value> {
+        util::check_path_param("id", id)?;
+        self.transport
+            .json(transport::Req::get(format!(
+                "/v1/checkpoints/{}/state",
+                util::encode_segment(id)
+            )))
+            .await
+    }
+
+    /// Create a project or resolve the same slug and origin.
+    pub async fn create_project(&self, slug: &str) -> Result<serde_json::Value> {
+        self.transport
+            .json(transport::Req::post("/v1/projects").json(serde_json::json!({"slug":slug})))
+            .await
+    }
+
+    pub async fn projects(&self) -> Result<serde_json::Value> {
+        self.transport
+            .json(transport::Req::get("/v1/projects"))
+            .await
+    }
+
+    /// The selected execution includes its private launch inputs.
+    pub async fn project_runs(
+        &self,
+        project: &str,
+        run: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        util::check_path_param("project", project)?;
+        let path = format!("/v1/projects/{}/runs", util::encode_segment(project));
+        let mut req = transport::Req::get(path);
+        if let Some(id) = run {
+            req = req.param("run_id", id);
+        }
+        self.transport.json(req).await
+    }
+
     pub fn models(&self) -> Models<'_> {
         Models { c: self }
     }
