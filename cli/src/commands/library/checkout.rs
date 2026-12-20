@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::json;
 
-use super::{validate_slug, CliError, CliResult, Ctx, Paper};
+use super::{validate_slug, CliError, CliResult, Ctx};
 use crate::cli::{LibraryPull, LibrarySource};
 
 fn git(dir: &Path, args: &[&str]) -> CliResult<Vec<u8>> {
@@ -37,6 +37,7 @@ fn git(dir: &Path, args: &[&str]) -> CliResult<Vec<u8>> {
 
 enum Entry {
     File { id: String, executable: bool },
+    Link(String),
     Unsupported(&'static str),
 }
 
@@ -44,6 +45,7 @@ impl Entry {
     fn file(&self, path: &str) -> CliResult<(&str, bool)> {
         match self {
             Self::File { id, executable } => Ok((id, *executable)),
+            Self::Link(_) => Err(CliError::usage(format!("Unsupported symlink at {path}"))),
             Self::Unsupported(kind) => Err(CliError::usage(format!(
                 "Unsupported {kind} at {path}. Commit regular files in the library before pulling."
             ))),
@@ -59,23 +61,23 @@ struct Library {
 }
 
 impl Library {
-    fn open(source: LibrarySource) -> CliResult<Self> {
+    fn open(source: LibrarySource, names_only: bool) -> CliResult<Self> {
         let temp = tempfile::tempdir()?;
         let root = if let Some(root) = source.source {
             root
         } else {
-            git(
-                temp.path(),
-                &[
-                    "clone",
-                    "--quiet",
-                    "--depth=1",
-                    "--no-tags",
-                    "--no-checkout",
-                    "https://github.com/Gradiated/OpenFrontier.git",
-                    ".",
-                ],
-            )?;
+            let mut args = vec![
+                "clone",
+                "--quiet",
+                "--depth=1",
+                "--no-tags",
+                "--no-checkout",
+            ];
+            if names_only {
+                args.push("--filter=blob:none");
+            }
+            args.extend(["https://github.com/Gradiated/OpenFrontier.git", "."]);
+            git(temp.path(), &args)?;
             temp.path().to_owned()
         };
         let revision = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"])?)
@@ -114,8 +116,8 @@ impl Library {
                     id: id.into(),
                     executable: meta.starts_with("100755 "),
                 }
-            } else if meta.starts_with("120000 ") {
-                Entry::Unsupported("symlink")
+            } else if let Some(id) = meta.strip_prefix("120000 blob ") {
+                Entry::Link(id.into())
             } else if meta.starts_with("160000 ") {
                 Entry::Unsupported("submodule")
             } else {
@@ -161,39 +163,13 @@ impl Library {
         Ok(())
     }
 
-    fn paper(&self, name: &str) -> CliResult<Paper> {
-        self.check_directory(&format!("papers/{name}"))?;
-        let path = format!("papers/{name}/paper.toml");
-        if !self.files.contains_key(path.as_bytes()) {
-            return Err(CliError::usage(format!(
-                "Unknown paper '{name}'. Run grad papers list."
-            )));
-        }
-        let p = Paper::parse(&String::from_utf8_lossy(&self.read(&path)?))?;
-        if p.name != name {
-            return Err(CliError::usage(format!(
-                "{path}: name must match the directory"
-            )));
-        }
-        Ok(p)
-    }
-
     fn write_file(&self, path: &str, rel: &str, to: &Path) -> CliResult<()> {
         let (id, executable) = self.file(path)?;
-        if rel.contains('\\')
-            || rel.split('/').any(|p| {
-                p.is_empty()
-                    || p == ".."
-                    || p == "."
-                    || p.eq_ignore_ascii_case(".git")
-                    || p.contains(':')
-            })
-        {
-            return Err(CliError::usage("Invalid path in library"));
-        }
+        validate_path(rel)?;
         let dest = to.join(rel);
         fs::create_dir_all(dest.parent().unwrap())?;
-        fs::write(&dest, git(&self.root, &["cat-file", "blob", id])?)?;
+        use std::io::Write;
+        fs::File::create_new(&dest)?.write_all(&git(&self.root, &["cat-file", "blob", id])?)?;
         // Harbor verifiers and reference solutions can be executable scripts.
         if executable {
             #[cfg(unix)]
@@ -208,6 +184,13 @@ impl Library {
     }
 
     fn copy(&self, prefix: &str, to: &Path) -> CliResult<()> {
+        self.copy_tree(prefix, to, 0)
+    }
+
+    fn copy_tree(&self, prefix: &str, to: &Path, depth: usize) -> CliResult<()> {
+        if depth > 3 {
+            return Err(CliError::usage("Too many nested library links"));
+        }
         self.check_directory(prefix.trim_end_matches('/'))?;
         // Validate the selected package before writing its first blob. Git
         // paths are bytes and lossy decoding could alias two distinct files.
@@ -227,60 +210,72 @@ impl Library {
             return Err(CliError::usage(format!("Missing {prefix} in OpenFrontier")));
         }
         for path in paths {
-            self.write_file(path, &path[prefix.len()..], to)?;
+            let rel = &path[prefix.len()..];
+            if let Some(Entry::Link(id)) = self.files.get(path.as_bytes()) {
+                // A link in a project selects another tracked file or package.
+                // Only read blobs from this Git tree. Never create links on disk.
+                let target = self.link_target(path, id)?;
+                if self.is_file(&target) {
+                    self.write_file(&target, rel, to)?;
+                } else {
+                    validate_path(rel)?;
+                    self.copy_tree(&format!("{target}/"), &to.join(rel), depth + 1)?;
+                }
+            } else {
+                self.write_file(path, rel, to)?;
+            }
         }
         Ok(())
     }
 
-    // Only trim packages that explicitly declare a self-contained Python file.
-    // Older adapters may import helpers or read files from their Harbor package.
-    fn standalone_adapter(&self, path: &str) -> CliResult<bool> {
-        let manifest = format!("{path}/task.toml");
-        if !self.is_file(&manifest) {
-            return Ok(false);
+    fn link_target(&self, path: &str, id: &str) -> CliResult<String> {
+        let invalid = || {
+            CliError::usage(format!("Unsupported symlink at {path}. Link directly to a shared resource inside the repository."))
+        };
+        let bytes = git(&self.root, &["cat-file", "blob", id])?;
+        let link = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let mut parts: Vec<_> = path.split('/').collect();
+        parts.pop();
+        for part in link.split('/') {
+            match part {
+                ".." => {
+                    parts.pop().ok_or_else(invalid)?;
+                }
+                "" | "." => return Err(invalid()),
+                name => parts.push(name),
+            }
         }
-        let raw = self.read(&manifest)?;
-        let task: toml::Value = toml::from_str(&String::from_utf8_lossy(&raw))
-            .map_err(|e| CliError::usage(format!("{manifest}: {e}")))?;
-        Ok(super::standalone_adapter(&task))
+        let target = parts.join("/");
+        validate_path(&target)?;
+        if !matches!(
+            parts.as_slice(),
+            ["papers", "_shared", _, ..] | ["datasets" | "environments" | "benchmarks", _, ..]
+        ) || (!self.is_file(&target)
+            && !self.paths().any(|p| p.starts_with(&format!("{target}/"))))
+        {
+            return Err(invalid());
+        }
+        Ok(target)
     }
 
-    fn checkout(&self, name: &str, root: &Path) -> CliResult<Paper> {
-        let paper = self.paper(name)?;
-        self.copy("papers/_shared/", root)?;
-        self.copy(&format!("papers/{name}/"), root)?;
-        let mut paths = std::collections::BTreeSet::new();
-        let mut adapters = std::collections::BTreeSet::new();
-        for selected in
-            std::iter::once(None).chain(paper.experiments.keys().map(|name| Some(name.as_str())))
+    fn checkout(&self, name: &str, root: &Path) -> CliResult<()> {
+        let prefix = format!("papers/{name}/");
+        if !self.is_file(&format!("{prefix}train.py")) {
+            return Err(CliError::usage(format!(
+                "Unknown project '{name}'. Run grad papers list."
+            )));
+        }
+        if self.is_file(&format!("{prefix}paper.toml"))
+            && !self
+                .files
+                .contains_key(format!("{prefix}runtime").as_bytes())
         {
-            let config = paper.clone().select(selected)?;
-            if let Some(env) = config.environment {
-                let path = format!("environments/{env}");
-                if config.dataset.is_some() && self.standalone_adapter(&path)? {
-                    adapters.insert(path);
-                } else {
-                    paths.insert(path);
-                }
-            }
-            if let Some(data) = config.dataset {
-                paths.insert(format!("datasets/{data}"));
-            }
-            for benchmark in config.benchmarks {
-                paths.insert(format!("benchmarks/{benchmark}"));
-            }
+            return Err(CliError::usage("This checkout uses the old paper driver. Use a current OpenFrontier checkout or the matching preview CLI."));
         }
-        // An experiment without a separate dataset still needs the entire package.
-        for path in adapters.difference(&paths) {
-            let file = format!("{path}/environment.py");
-            self.write_file(&file, &file, root)?;
-        }
-        for path in paths {
-            self.copy(&format!("{path}/"), &root.join(path))?;
-        }
+        self.copy(&prefix, root)?;
         let readme = root.join("README.md");
         if !readme.try_exists()? {
-            return Ok(paper);
+            return Ok(());
         }
         let text = fs::read_to_string(&readme)?;
         for file in self.paths().filter(|s| {
@@ -292,38 +287,98 @@ impl Library {
             self.write_file(file, file, root)?;
         }
         fs::write(readme, text.replace("../../", "./"))?;
-        Ok(paper)
+        Ok(())
+    }
+}
+
+fn validate_path(rel: &str) -> CliResult<()> {
+    if rel.contains('\\')
+        || rel.split('/').any(|p| {
+            p.is_empty()
+                || p == ".."
+                || p == "."
+                || p.eq_ignore_ascii_case(".git")
+                || p.contains(':')
+        })
+    {
+        return Err(CliError::usage("Invalid path in library"));
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Index {
+    revision: String,
+    names: Vec<String>,
+}
+
+impl Index {
+    fn cached(path: &Path) -> Option<Self> {
+        let age = path.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+        if age.as_secs() >= 300 {
+            return None;
+        }
+        let index: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        index
+            .names
+            .iter()
+            .all(|n| validate_slug(n).is_ok())
+            .then_some(index)
+    }
+
+    fn show(&self, ctx: &Ctx) -> CliResult {
+        let papers: Vec<_> = self
+            .names
+            .iter()
+            .map(|name| {
+                ctx.out.line(name);
+                json!({"name": name})
+            })
+            .collect();
+        ctx.out
+            .done(&json!({"revision": self.revision, "papers": papers}))
     }
 }
 
 pub(super) fn list(ctx: &Ctx, src: LibrarySource) -> CliResult {
-    let lib = Library::open(src)?;
-    let mut list = Vec::new();
-    for path in lib.paths() {
-        if let Some(name) = path
-            .strip_prefix("papers/")
-            .and_then(|s| s.strip_suffix("/paper.toml"))
-        {
-            let p = match lib.paper(name) {
-                Ok(p) => p,
-                Err(err) => {
-                    ctx.out.warn(format!("Skipping {name}: {}", err.message));
-                    continue;
+    // Cache only the public list. Forks and local checkouts always read Git HEAD.
+    let cache = if src.source.is_none() {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("grad/openfrontier-papers.json"))
+    } else {
+        None
+    };
+    if let Some(index) = cache.as_deref().and_then(Index::cached) {
+        return index.show(ctx);
+    }
+    let lib = Library::open(src, true)?;
+    let names = lib
+        .paths()
+        .filter_map(|path| {
+            let name = path.strip_prefix("papers/")?.strip_suffix("/train.py")?;
+            (validate_slug(name).is_ok() && lib.is_file(path)).then(|| name.to_owned())
+        })
+        .collect();
+    let index = Index {
+        revision: lib.revision.clone(),
+        names,
+    };
+    if let Some(path) = cache {
+        if let Some(dir) = path.parent() {
+            if fs::create_dir_all(dir).is_ok() {
+                if let Ok(mut temp) = tempfile::NamedTempFile::new_in(dir) {
+                    if serde_json::to_writer(&mut temp, &index).is_ok() {
+                        let _ = temp.persist(&path);
+                    }
                 }
-            };
-            ctx.out.line(format!(
-                "{name:15} {}   {}",
-                p.model,
-                p.environment
-                    .as_deref()
-                    .or(p.dataset.as_deref())
-                    .unwrap_or_default()
-            ));
-            list.push(p);
+            }
         }
     }
-    ctx.out
-        .done(&json!({"revision":lib.revision,"papers":list}))
+    index.show(ctx)
 }
 
 #[derive(Clone, Copy)]
@@ -346,7 +401,11 @@ impl Resource {
 }
 
 pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
-    let name = a.name.strip_prefix("grad/").unwrap_or(&a.name);
+    let name = a
+        .name
+        .strip_prefix("openfrontier/")
+        .or_else(|| a.name.strip_prefix("grad/"))
+        .unwrap_or(&a.name);
     validate_slug(name)?;
     let dest = a.out.unwrap_or_else(|| PathBuf::from(name));
     if dest.try_exists()? || dest.is_symlink() {
@@ -355,7 +414,7 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             dest.display()
         )));
     }
-    let lib = Library::open(a.library)?;
+    let lib = Library::open(a.library, false)?;
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -368,22 +427,15 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
     fs::create_dir(&directory)?;
     let staging = directory.as_path();
     let source = format!("{}/{name}", kind.directory());
-    let (paper, next) = match kind {
-        Resource::Paper => (
-            Some(lib.checkout(name, staging)?),
-            "grad train --plan".to_string(),
-        ),
+    let next = match kind {
+        Resource::Paper => {
+            lib.checkout(name, staging)?;
+            "grad run train.py --check"
+        }
         Resource::Dataset | Resource::Environment | Resource::Benchmark => {
             lib.copy(&format!("{source}/"), staging)?;
-            let next = if matches!(kind, Resource::Benchmark) {
-                let protocol = super::benchmark(staging)?;
-                if protocol.harbor_max_turns.is_none() {
-                    format!("grad datasets import benchmark {}", protocol.dataset)
-                } else if staging.join("tasks").is_dir() {
-                    "grad envs verify tasks".to_string()
-                } else {
-                    "Review prepare.py, then run uv run prepare.py".to_string()
-                }
+            if matches!(kind, Resource::Benchmark) && staging.join("benchmark.py").is_file() {
+                "grad run benchmark.py --help"
             } else if staging.join("task.toml").is_file() {
                 let packer = if lib.is_file("environments/pack_harbor.py") {
                     "environments/pack_harbor.py"
@@ -396,36 +448,16 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
                 {
                     fs::write(staging.join("pack_harbor.py"), lib.read(packer)?)?;
                 }
-                "grad envs verify .".to_string()
+                "grad envs verify ."
             } else {
-                "See README.md".to_string()
-            };
-            (None, next)
+                "See README.md"
+            }
         }
     };
     fs::rename(staging, &dest)?;
     ctx.out
         .line(format!("{name} · OpenFrontier@{:.8}", lib.revision));
-    let mut result = json!({"path":dest,"name":name,"revision":lib.revision,"next":next});
-    if let Some(paper) = paper {
-        ctx.out.line(format!(
-            "  train.py · {} on {}",
-            paper.variants.join(" / "),
-            paper.model
-        ));
-        if let Some(name) = &paper.dataset {
-            ctx.out.line(format!("  datasets/{name}/train.jsonl"));
-        }
-        if let Some(name) = &paper.environment {
-            ctx.out.line(format!("  environments/{name}"));
-        }
-        for benchmark in &paper.benchmarks {
-            ctx.out.line(format!("  benchmarks/{benchmark}"));
-        }
-        ctx.out
-            .line("  Edit train.py to change the method. No compute started.\n");
-        result["paper"] = json!(paper);
-    }
+    let result = json!({"path":dest,"name":name,"revision":lib.revision,"next":next});
     ctx.out.line(format!(
         "  cd {}\n  {next}",
         crate::commands::deploy::shell_quote(&dest.to_string_lossy())

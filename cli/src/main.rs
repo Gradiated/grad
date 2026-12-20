@@ -32,6 +32,8 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
+        Command::Run { command } => run::run(ctx, std::path::Path::new(&command[0]), &command[1..]),
+        Command::Fork(a) => library::pull(ctx, library::Resource::Paper, a),
         Command::Papers { action } => library::papers(ctx, action),
         Command::Benchmarks {
             action: cli::BenchmarksCmd::Pull(a),
@@ -86,14 +88,6 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
-    if let [_, command, root, limit] = argv.as_slice() {
-        if command == "__harbor-inputs" {
-            return match commands::eval::recheck_harbor(root.as_ref(), limit) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(_) => ExitCode::FAILURE,
-            };
-        }
-    }
     if argv.len() == 2 && argv[1] == "__telemetry-send" {
         telemetry::close_inherited_fds();
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -276,15 +270,9 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
 
 #[cfg(not(unix))]
 async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
-    let command = dispatch(cli, ctx);
-    tokio::pin!(command);
     tokio::select! {
-        r = &mut command => r,
+        r = dispatch(cli, &ctx) => r,
         _ = tokio::signal::ctrl_c() => {
-            // Console children receive Ctrl+C too. Give them time to close trainers.
-            if ctx.shutdown.send(()).is_ok() {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(30), &mut command).await;
-            }
             let msg = commands::interrupt_message().unwrap_or_else(|| "interrupted".into());
             Err(CliError::interrupted(msg))
         }

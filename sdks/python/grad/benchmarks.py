@@ -35,6 +35,7 @@ class Benchmark:
     temperature: float = 0.0
     max_tokens: int = 1024
     max_turns: int | None = None
+    thinking: str | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip() or (
@@ -65,11 +66,11 @@ class Benchmark:
                 raise ValueError("The task selection is empty")
             object.__setattr__(self, "tasks", tuple(self.tasks))
         if (
-            self.samples < 1
-            or self.max_tokens < 1
-            or (self.max_turns is not None and self.max_turns < 1)
+            type(self.samples) is not int or not 1 <= self.samples <= 32
+            or type(self.max_tokens) is not int or not 1 <= self.max_tokens <= 32768
+            or (self.max_turns is not None and (type(self.max_turns) is not int or self.max_turns < 1))
         ):
-            raise ValueError("Use positive sample, turn and token counts")
+            raise ValueError("Use 1–32 samples, 1–32768 tokens and a positive turn count")
         if not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2:
             raise ValueError("Use a temperature between 0 and 2")
 
@@ -86,9 +87,9 @@ class Benchmark:
         if (
             not models
             or isinstance(models, (str, bytes))
-            or (limit is not None and limit < 1)
+            or (limit is not None and (type(limit) is not int or not 1 <= limit <= 100000))
         ):
-            raise ValueError("Pass a list of models and a positive limit")
+            raise ValueError("Pass a list of models and a limit of 1–100000")
         policies = [self.solver(m) for m in models] if self.solver else models
         return client.evals.create(
             name=self.name,
@@ -99,6 +100,7 @@ class Benchmark:
             tasks=self.tasks,
             rubric=self.rubric,
             max_turns=self.max_turns,
+            thinking=self.thinking,
             samples=self.samples,
             temperature=self.temperature,
             max_tokens=self.max_tokens,

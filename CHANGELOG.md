@@ -7,13 +7,9 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Browse OpenFrontier with `grad papers list` and copy an example with `grad papers fork`. We removed `grad papers check` from the early preview. Use `grad train --plan` to inspect settings without running Python ([#274](https://github.com/Gradiated/grad/pull/274)).
+- Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
-
-- Harbor evaluation fingerprints now include executable permissions and resolved Compose build inputs. Keep the same CLI version when retrying an evaluation with an idempotency key ([#274](https://github.com/Gradiated/grad/pull/274)).
-
-- Harbor plans now reject nested directory links that sandbox uploads omit. Copy the directory or link the whole upload root ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
 

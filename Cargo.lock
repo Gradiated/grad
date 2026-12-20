@@ -1721,7 +1721,6 @@ dependencies = [
  "grad-runtime",
  "grad-sdk",
  "hex",
- "libc",
  "ratatui",
  "regex",
  "reqwest",
@@ -1735,10 +1734,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
- "toml 0.9.12+spec-1.1.0",
  "unicode-width",
  "url",
- "walkdir",
 ]
 
 [[package]]

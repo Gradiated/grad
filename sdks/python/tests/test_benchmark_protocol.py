@@ -38,6 +38,8 @@ class BenchmarkTests(unittest.TestCase):
             {"env": grad.Environment()},
             {"dataset": "a", "solver": str},
             {"dataset": "a", "dataset_version": 0},
+            {"dataset": "a", "samples": 33},
+            {"dataset": "a", "max_tokens": 32769},
             {"dataset": "a", "env": grad.Environment(), "rubric": "label"},
         ):
             with self.assertRaises(ValueError):

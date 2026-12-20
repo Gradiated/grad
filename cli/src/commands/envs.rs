@@ -139,7 +139,7 @@ async fn push(ctx: &Ctx, a: EnvPushArgs) -> CliResult {
 }
 
 async fn pull(ctx: &Ctx, a: EnvPullArgs) -> CliResult {
-    if a.reference.starts_with("grad/") {
+    if a.reference.starts_with("grad/") || a.reference.starts_with("openfrontier/") {
         return super::library::pull(
             ctx,
             super::library::Resource::Environment,
@@ -152,7 +152,7 @@ async fn pull(ctx: &Ctx, a: EnvPullArgs) -> CliResult {
     }
     if a.library.source.is_some() {
         return Err(CliError::usage(
-            "Use --source with a public grad/NAME environment.",
+            "Use --source with a public openfrontier/NAME environment.",
         ));
     }
     let default_name = a
