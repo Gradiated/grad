@@ -177,7 +177,7 @@ class OpenAI:
     def validate_eval_settings(
         self, *, thinking: str | None, preserve_thinking: bool | None, pinned: bool
     ) -> None:
-        """Check settings before sampling. On legacy resume, omitted options stay unset.
+        """Check settings before sampling. On unpinned resume, either option can be None.
 
         A legacy request can forward earlier reasoning without guaranteeing
         the endpoint retains it. Forced modes always require endpoint support.
@@ -185,7 +185,7 @@ class OpenAI:
         if thinking not in (None, "auto") or (pinned and preserve_thinking):
             raise ValueError(
                 "policies.OpenAI cannot enforce forced thinking modes or pinned preserve_thinking=True. "
-                "To resume, use a policy for the same model and label that implements the saved settings. "
+                "To resume, use a policy for the same model and label that implements the requested settings. "
                 "Otherwise start a new eval with endpoint defaults."
             )
 

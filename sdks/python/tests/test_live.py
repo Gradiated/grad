@@ -133,7 +133,7 @@ class SelfHostedLiveTests(_LiveCase):
     def test_readme_snippets_run(self) -> None:
         # The SDK README's Python blocks, run as written (the quickstart uses the dev model).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-        blocks = re.findall(r"```python\n(.*?)```", readme, flags=re.S)
+        blocks = [body for _, body in re.findall(r"^(```|~~~)python\n(.*?)^\1$", readme, flags=re.M | re.S)]
         # Compile every example, including those that require external services,
         # caller-supplied data or the separate CPU and torch worker tests.
         for block in blocks:
@@ -154,6 +154,7 @@ class SelfHostedLiveTests(_LiveCase):
         example("class MeanLogprob(")
         example("client.router(")
         example("grad.load_tasks(")
+        example("grad.Benchmark(")
         example("client.evals.resume(")
         code = example('client.datasets.push("sql-quickstart"')
         events = example("run.events(follow=True)")
