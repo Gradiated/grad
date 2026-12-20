@@ -77,18 +77,32 @@ class Episodes(unittest.TestCase):
     def test_wire_fixture_round_trip(self):
         task = grad.Task(prompt="restore", seed={"fixture": "v1"}, metadata={"test": "private"})
         row = task.to_dict()
-        self.assertEqual(grad.Task.from_dict(row), task)
+        self.assertEqual(grad.Task.from_dict(row).to_dict(), row)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "rows.jsonl"
             path.write_text(json.dumps(row))
             (restored,) = grad.load_tasks(path)
             self.assertEqual(restored.seed, task.seed)
-            self.assertEqual(restored.metadata, task.metadata)
+            self.assertEqual(restored.metadata, row["metadata"])
             self.assertEqual(restored.to_dict(), row)
             row["seed"] = {"fixture": "v2"}
             path.write_text(json.dumps(row))
             with self.assertRaisesRegex(ValueError, "rows.jsonl:1: provide seed"):
                 grad.load_tasks(path)
+
+    def test_seed_metadata_is_available_to_the_grader(self):
+        row = {"prompt": "go", "metadata": {"seed": {"repo": "private fixture"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rows.jsonl"
+            path.write_text(json.dumps(row))
+            (task,) = grad.load_tasks(path)
+        self.assertEqual(task.seed, row["metadata"]["seed"])
+        self.assertEqual(task.to_dict(), row)
+        rubric = grad.Rubric([grad.Scorer("ok", fn=lambda t: float(t.metadata["seed"]["repo"] == "private fixture"))])
+        env = grad.Environment(max_turns=1, rubric=rubric)
+        [[trajectory]] = env.rollout_groups(Writer(), [task], group_size=1)
+        self.assertFalse(trajectory.failed)
+        self.assertEqual(trajectory.reward, 1.0)
 
     def test_turn_limit_must_be_a_positive_integer(self):
         with tempfile.TemporaryDirectory() as tmp:
