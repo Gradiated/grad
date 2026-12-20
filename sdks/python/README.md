@@ -332,9 +332,10 @@ Raw clients must confirm both fields on each output for a pinned eval.
 In pinned evals, `policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It forwards
 `reasoning_content` for the current user request, including intermediate tool
 calls, and leaves inline text in `content` untouched. An OpenAI-compatible
-endpoint can discard earlier reasoning when rendering the chat. Evaluations
-using this policy reject `preserve_thinking=True` and forced thinking modes
-before sampling. Use a trainer snapshot or a custom policy that implements
+endpoint can discard earlier reasoning when rendering the chat. This policy
+rejects forced thinking modes on every evaluation, including legacy resumes.
+Pinned evaluations also reject `preserve_thinking=True` before sampling.
+Use a trainer snapshot or a custom policy that implements
 those settings if your comparison depends on them.
 
 **Upgrading from 0.7** — The new fields change the create request. Replaying a
@@ -345,8 +346,9 @@ instead, passing the original settings if you supplied them.
 client.evals.resume(eval_id, env=env, models=models).wait()
 ```
 
-If neither setting was recorded, resume accepts the original rollout options
-without verifying earlier samples. With `policies.OpenAI`, omitting
+If neither setting was recorded, the SDK validates the options with the
+policy and runs missing cells without adding settings to uploaded outputs.
+With `policies.OpenAI`, omitting
 `preserve_thinking` on these evals forwards all prior reasoning as in 0.7.
 Passing `True` does the same. Explicit `False` removes reasoning from earlier
 user turns. To compare against a pinned eval, rerun the baseline with a fresh
@@ -355,7 +357,8 @@ idempotency key.
 **Finishing a preview eval with saved `preserve_thinking=True`** — Verify that
 the original endpoint retained reasoning across turns. Use the same resume
 call above with an endpoint adapter in `models` that uses the original model,
-label and settings. An `OpenAI` subclass can override `validate_eval_settings`
+label and settings. An `OpenAI` subclass can override
+`validate_eval_settings(*, thinking, preserve_thinking, pinned)`
 to check the settings its endpoint implements and use `extra_body` or `turn`
 to send any required options. Grad reuses the saved settings and runs only
 missing cells. If you cannot confirm how the endpoint handled earlier samples,

@@ -460,9 +460,12 @@ class EnvEvalClient(unittest.TestCase):
             ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
             server.evals[ev.id]["env"].pop("thinking")
             server.evals[ev.id]["env"].pop("preserve_thinking")
-            client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking=mode, preserve_thinking=preserve).wait()
-            self.assertEqual(server.post_batches[-1][0]["thinking"], mode)
-            self.assertIs(server.post_batches[-1][0]["preserve_thinking"], preserve)
+            with mock.patch.object(policy, "turn", wraps=policy.turn) as turn:
+                client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking=mode, preserve_thinking=preserve).wait()
+            self.assertEqual(turn.call_args.args[0].thinking, mode)
+            self.assertIs(turn.call_args.args[0].preserve_thinking, preserve)
+            self.assertNotIn("thinking", server.post_batches[-1][0])
+            self.assertNotIn("preserve_thinking", server.post_batches[-1][0])
 
     def test_legacy_resume_leaves_unspecified_settings_untouched(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
@@ -491,17 +494,43 @@ class EnvEvalClient(unittest.TestCase):
             config = server.evals[ev.id]["env"]
             config.pop("thinking")
             config.pop("preserve_thinking")
+            for mode in ("on", "off"):
+                with self.assertRaisesRegex(ValueError, "OpenAI cannot enforce"):
+                    client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking=mode, preserve_thinking=True)
+            self.assertFalse(seen)
+            self.assertFalse(server.post_batches)
             resumed = client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True).wait()
         self.assertEqual(resumed.status, "completed")
         self.assertEqual(len(seen), 1)
+        body = json.loads(seen[0].content)
+        self.assertEqual(body["model"], "m")
+        self.assertNotIn("thinking", body)
+        self.assertNotIn("preserve_thinking", body)
+        self.assertNotIn("thinking", server.post_batches[-1][0])
+        self.assertNotIn("preserve_thinking", server.post_batches[-1][0])
         self.assertNotIn("thinking", resumed.raw["env"])
         self.assertNotIn("preserve_thinking", resumed.raw["env"])
+
+    def test_legacy_resume_validates_adapter_with_unset_and_explicit_options(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        with OpenAI("m", base_url="http://x/v1") as policy:
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            server.evals[ev.id]["env"].update(thinking=None, preserve_thinking=None)
+            with mock.patch.object(policy, "validate_eval_settings", side_effect=ValueError("unsupported")) as validate:
+                for preserve in (None, False, True):
+                    with self.assertRaisesRegex(ValueError, "unsupported"):
+                        client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=preserve)
+                    validate.assert_called_with(thinking=None, preserve_thinking=preserve, pinned=False)
+        self.assertFalse(server.post_batches)
 
     def test_openai_pinned_resume_requires_a_capable_endpoint_adapter(self) -> None:
         from test_policies import completion, endpoint
 
         class HistoryEndpoint(OpenAI):
-            def validate_eval_settings(self, *, thinking: str, preserve_thinking: bool) -> None:
+            def validate_eval_settings(
+                self, *, thinking: str | None, preserve_thinking: bool | None, pinned: bool
+            ) -> None:
                 if thinking != "auto" or not preserve_thinking or not (self.extra_body or {}).get("preserve_thinking"):
                     raise ValueError("This endpoint always preserves history")
 

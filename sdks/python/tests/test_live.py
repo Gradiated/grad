@@ -142,15 +142,26 @@ class SelfHostedLiveTests(_LiveCase):
         def example(marker: str) -> str:
             matches = [block for block in blocks if marker in block]
             self.assertEqual(len(matches), 1, f"Expected one README example containing {marker!r}")
+            blocks.remove(matches[0])
             return matches[0]
 
+        # Account for examples covered outside this self-hosted quickstart.
         example("local.train(")
+        example("client.integrations.create(")
+        example("DPORecipe(model=sft.artifact)")
+        example("losses.CrossEntropy(")
+        example("from grad.training import supervise")
+        example("class MeanLogprob(")
+        example("client.router(")
         example("grad.load_tasks(")
         example("client.evals.resume(")
+        code = example('client.datasets.push("sql-quickstart"')
+        events = example("run.events(follow=True)")
+        self.assertFalse(blocks, "Classify each new README Python example and check how it runs")
+
         cwd = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, cwd)
-        code = example('client.datasets.push("sql-quickstart"')
         self.assertIn(f'SFTRecipe(model="{LLM}")', code)
         scope: dict[str, Any] = {"__name__": "readme"}
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -159,7 +170,7 @@ class SelfHostedLiveTests(_LiveCase):
         self.assertIn("completed sql-helper@", out.getvalue())
         # The events block follows the finished run: its stored events, then `completed`.
         with contextlib.redirect_stdout(io.StringIO()) as events_out:
-            exec(compile(example("run.events(follow=True)"), "README.md", "exec"), scope)
+            exec(compile(events, "README.md", "exec"), scope)
         self.assertIn("queued", events_out.getvalue())
         self.assertIn("completed", events_out.getvalue().splitlines()[-1])
         self.assertTrue((self.tmp / "sql-helper-bundle.grad.tar.gz").is_file())
