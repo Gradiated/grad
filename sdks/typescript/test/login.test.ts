@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
 import { windowsCli } from "../src/login.js";
@@ -17,7 +17,8 @@ it("resolves the Windows helper only from absolute PATH entries outside the work
     await expect(windowsCli({ Path: `.;${root};${bin}` })).resolves.toBe(join(bin, "grad.exe"));
     await expect(windowsCli({ PATH: `.;${root}` })).rejects.toThrow("unavailable");
     if (process.platform === "win32") {
-      await expect(windowsCli({ PATH: bin.replace(/^[a-z]:/i, "") })).rejects.toThrow("unavailable");
+      const rooted = "\\" + bin.slice(win32.parse(bin).root.length);
+      await expect(windowsCli({ PATH: rooted })).rejects.toThrow("unavailable");
     }
   } finally {
     vi.restoreAllMocks();

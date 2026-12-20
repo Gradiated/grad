@@ -129,6 +129,23 @@ def client(cloud: Cloud, **kwargs: Any) -> Grad:
 
 
 class DecideTests(unittest.TestCase):
+    def test_login_error_is_independent_of_contract_cache(self) -> None:
+        for cached in (False, True):
+            cloud = Cloud()
+            with self.subTest(cached=cached), client(cloud) as sdk:
+                triage = sdk.decision("support-triage", schema=TRIAGE)
+                if cached:
+                    triage.decide(TICKET)
+                cloud.seen.clear()
+                login = mock.Mock()
+                login.token.side_effect = grad.GradConfigError("Login unavailable")
+                with mock.patch.object(sdk._transport, "_login_for", return_value=login):
+                    with self.assertRaises(grad.DeployedModelError) as failed:
+                        triage.decide(TICKET, default={})
+                self.assertEqual(failed.exception.code, "login_unavailable")
+                self.assertIs(failed.exception.__cause__, login.token.side_effect)
+                self.assertFalse(cloud.seen)
+
     def test_boolean_threshold_does_not_change_score_or_request(self) -> None:
         def decision(_: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"answers": {"escalate": {"type": "noul", "noul": 0.229}}, "latency_ms": 32.5}, headers={"x-typesafe-request-id": "decision-request"})
