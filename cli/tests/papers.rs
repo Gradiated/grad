@@ -277,9 +277,21 @@ fn run_selects_the_scripts_dependencies() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
-    fs::write(root.join("uv.toml"), "").unwrap();
+    fs::write(root.join("nested/uv.toml"), "").unwrap();
+    fs::write(root.join("nested/.python-version"), "3.12").unwrap();
+    let selected = format!("--project {} python", root.join("nested").display());
+    assert!(invoke().starts_with(&format!("run --no-project {selected} ")));
     fs::write(root.join("requirements.txt"), "").unwrap();
     assert!(invoke().starts_with("run --no-project --with-requirements "));
+    fs::create_dir_all(root.join("nested/.venv/bin")).unwrap();
+    let local = root.join("nested/.venv/bin/python");
+    fs::write(&local, "#!/bin/sh\necho local\n").unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(invoke().trim(), "local");
+    fs::write(root.join("nested/requirements.txt"), "").unwrap();
+    let requirements = invoke();
+    assert!(requirements.starts_with("run --no-project --with-requirements "));
+    assert!(requirements.contains(&selected));
     fs::write(root.join("nested/pyproject.toml"), "").unwrap();
     assert!(invoke().starts_with("run --project "));
     fs::write(script, "# /// script\n# dependencies = []\n# ///").unwrap();

@@ -24,6 +24,7 @@ fn python(script: &Path) -> CliResult<Command> {
         uv.arg("--script");
         return Ok(uv);
     }
+    let mut uv_settings = None;
     for dir in script.ancestors().skip(1) {
         if dir.join("pyproject.toml").is_file() {
             uv.arg("--project").arg(dir).arg("python");
@@ -33,6 +34,8 @@ fn python(script: &Path) -> CliResult<Command> {
         if requirements.is_file() {
             uv.args(["--no-project", "--with-requirements"])
                 .arg(requirements)
+                .arg("--project")
+                .arg(dir)
                 .arg("python");
             return Ok(uv);
         }
@@ -40,9 +43,20 @@ fn python(script: &Path) -> CliResult<Command> {
         if local.is_file() {
             return Ok(Command::new(local));
         }
+        // A standalone uv.toml configures uv but doesn't declare dependencies.
+        // Keep looking for a containing project or virtual environment.
+        if uv_settings.is_none() && dir.join("uv.toml").is_file() {
+            uv_settings = Some(dir);
+        }
         if dir.join(".git").exists() {
             break;
         }
+    }
+    if let Some(dir) = uv_settings {
+        uv.args(["--no-project", "--project"])
+            .arg(dir)
+            .arg("python");
+        return Ok(uv);
     }
     if let Some(active) = env::var_os("VIRTUAL_ENV") {
         return Ok(Command::new(interpreter(Path::new(&active))));
