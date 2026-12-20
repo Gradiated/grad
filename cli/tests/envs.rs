@@ -499,6 +499,48 @@ test "$4" = "verify" && test "$5" = "$EXPECTED_TASK" && test "$6" = "--oracle" &
 }
 
 #[test]
+fn structural_verify_reports_all_compose_migrations_before_execution() {
+    let sb = Sandbox::new("compose-upgrade");
+    for name in ["first", "second"] {
+        let path = format!("suite/{name}");
+        std::fs::create_dir_all(sb.path(&format!("{path}/environment"))).unwrap();
+        std::fs::write(
+            sb.path(&format!("{path}/task.toml")),
+            "[environment.env]\nPATH='private-path'",
+        )
+        .unwrap();
+        std::fs::write(sb.path(&format!("{path}/instruction.md")), "Fix it").unwrap();
+        std::fs::write(
+            sb.path(&format!("{path}/environment/compose.yaml")),
+            "services:\n  main: {image: alpine}",
+        )
+        .unwrap();
+    }
+    let (code, stdout, stderr) = run(sb.grad(None), &["envs", "verify", "./suite", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let data = parse_data(&stdout);
+    assert_eq!(data["tasks"].as_array().unwrap().len(), 2);
+    let warnings = data["warnings"].to_string();
+    for name in ["first", "second"] {
+        assert!(warnings.contains(name));
+    }
+    assert_eq!(
+        warnings.matches("reserved or invalid Compose key").count(),
+        2
+    );
+    assert!(!warnings.contains("private-path"));
+    let (code, _, stderr) = run(
+        sb.grad(None).env("GRAD_PYTHON", "/missing-python"),
+        &["envs", "verify", "./suite", "--oracle"],
+    );
+    assert_eq!(code, 2);
+    assert!(
+        stderr.contains("reserved or invalid Compose key"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn oracle_checks_minimum_compose_policy_before_starting_python_driver() {
     let sb = Sandbox::new("compose-policy");
     let (code, _, stderr) = run(sb.grad(None), &["envs", "init", "example", "--compose"]);
@@ -626,6 +668,8 @@ case "$1" in
     [ "$COMPOSE_PROJECT_NAME" != "task" ] || exit 2
     [ "$DOCKER_IMAGE_TAG" = "v2" ] || exit 2
     [ "$GIT_SHA" = "abc" ] || exit 2
+    [ "$OPTIONS" = "{{'enabled': True}}" ] || exit 2
+    [ "$UNUSED" = "[1, 2]" ] || exit 2
     [ "$DOCKER_REGISTRY $DOCKER_TAG $GIT_REPO $GIT_REF $SSH_PORT" = "registry.test latest sample main 2222" ] || exit 2
     [ "$GODEBUG $PROGRAMDATA $HTTPS_PROXY $SSL_CERT_FILE" = "caller caller caller caller" ] || exit 2
     if echo "$@" | grep -q " up "; then
@@ -685,6 +729,7 @@ exit 0
 
     let compose_cmd = || {
         let mut cmd = sb.grad(None);
+        cmd.env("GRAD_PYTHON", "python3");
         for key in [
             "DOCKER_CONTEXT",
             "COMPOSE_PROJECT_NAME",
@@ -756,79 +801,65 @@ exit 0
             "{stderr}"
         );
     }
-    std::fs::write(&task_file, settings).unwrap();
+    std::fs::write(&task_file, &settings).unwrap();
     let manifest = sb.path("comp-shell/environment/docker-compose.yaml");
     let original = std::fs::read(&manifest).unwrap();
-    for field in [
-        r"build: ${UNUSED:-wrong}",
-        r"image: demo:${OPTIONS}",
-        "environment: [UNUSED]",
-        "environment: {OPTIONS: null}",
-        r"image: ${GRAD_REQUIRED_23:?}/${OPTIONS}",
-        "image: alpine\nsecrets:\n  tok: {environment: OPTIONS}",
-        "image: alpine\nconfigs:\n  data: {environment: UNUSED}",
-    ] {
-        std::fs::write(&manifest, format!("services:\n  main:\n    {field}\n")).unwrap();
-        let (code, _, stderr) = run(
-            compose_cmd()
-                .env("GRAD_DOCKER", &fake_docker)
-                .env_remove("GRAD_REQUIRED_23")
-                .env("UNUSED", "wrong"),
-            &["envs", "shell", "./comp-shell", "--json"],
-        );
-        assert_eq!(code, 2, "{stderr}");
-        assert!(stderr.contains("Quote environment.env."), "{stderr}");
-    }
-    assert_eq!(std::fs::read_to_string(&docker_log).unwrap(), log_text2);
-    let shared = sb.path("shared");
-    std::fs::create_dir(&shared).unwrap();
-    std::fs::write(
-        shared.join("base.yaml"),
-        "services:\n  worker: {image: alpine}",
-    )
-    .unwrap();
-    std::fs::write(
-        shared.join("extra.yaml"),
-        "services:\n  sidecar: {image: alpine}",
-    )
-    .unwrap();
-    std::fs::write(shared.join("extra.env"), "MODE=test").unwrap();
+    // The Docker double checks that every command receives the SDK values.
+    // The caller can supply a config source indirectly through COMPOSE_ENV_FILES.
+    let defaults = sb.path("project.env");
+    std::fs::write(&defaults, "SOURCE_KEY=OPTIONS\n").unwrap();
     std::fs::write(
         &manifest,
-        r#"include:
-  - path: ../../shared/extra.yaml
-    env_file: ../../shared/extra.env
-services:
+        r#"services:
   main:
-    extends: {file: ../../shared/base.yaml, service: '${BASE_SERVICE}'}
+    image: alpine
+    environment: [UNUSED]
     labels:
-      selector: "${GRAD_REQUIRED_23:?}/${BASE_SERVICE:-${UNUSED}}"
-      project: "${COMPOSE_PROJECT_NAME:-${OPTIONS}}"
+      selector: "${COMPOSE_PROJECT_NAME:?}/${BASE_SERVICE:-${UNUSED}}"
 configs:
-  from_file: {environment: "${GRAD_EXTRA_KEY_23:?required}"}
+  from_file: {environment: "${SOURCE_KEY:?required}"}
 "#,
     )
     .unwrap();
     let (code, _, stderr) = run(
         compose_cmd()
             .env("GRAD_DOCKER", &fake_docker)
-            .env_remove("GRAD_REQUIRED_23")
-            .env_remove("GRAD_EXTRA_KEY_23")
-            .env_remove("COMPOSE_PROJECT_NAME"),
-        &["envs", "shell", "./comp-shell", "--json"],
-    );
-    assert_eq!(code, 0, "{stderr}");
-    std::fs::write(
-        shared.join("extra.yaml"),
-        "services:\n  sidecar: {image: alpine}\nconfigs:\n  data: {environment: UNUSED}",
-    )
-    .unwrap();
-    let (code, _, stderr) = run(
-        compose_cmd().env("GRAD_DOCKER", &fake_docker),
+            .env("GRAD_PYTHON", "/missing-python")
+            .env("OPTIONS", "host"),
         &["envs", "shell", "./comp-shell", "--json"],
     );
     assert_eq!(code, 2, "{stderr}");
-    assert!(stderr.contains("Quote environment.env.UNUSED"), "{stderr}");
+    assert!(
+        stderr.contains("Quote environment.env.") && stderr.contains("GRAD_PYTHON"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&docker_log).unwrap(), log_text2);
+    let (code, stdout, stderr) = run(
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("COMPOSE_ENV_FILES", &defaults)
+            .env("OPTIONS", "host")
+            .env("UNUSED", "host"),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(parse_data(&stdout)["ignored_environment_keys"], json!([]));
+    let quoted = settings
+        .replace("UNUSED = [1, 2]", "UNUSED = '[1, 2]'")
+        .replace(
+            "OPTIONS = { enabled = true }",
+            r#"OPTIONS = "{'enabled': True}""#,
+        );
+    std::fs::write(&task_file, quoted).unwrap();
+    let (code, _, stderr) = run(
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("GRAD_PYTHON", "/missing-python")
+            .env("COMPOSE_ENV_FILES", &defaults),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(&task_file, settings).unwrap();
     std::fs::write(manifest, original).unwrap();
 
     // Multi-task selection & error paths.

@@ -52,18 +52,10 @@ impl Inputs {
         let mut seen = BTreeSet::new();
         while let Some((path, project)) = pending.pop() {
             let dir = &project.dir;
-            let identity = if self.check_shell_env {
-                (path.canonicalize()?, dir.canonicalize()?)
-            } else {
-                (path.clone(), dir.clone())
-            };
-            if !seen.insert(identity) {
+            if !seen.insert((path.clone(), dir.clone())) {
                 continue;
             }
             let doc = self.compose_document(&path)?;
-            if self.check_shell_env {
-                project.check_shell_document(&doc)?;
-            }
             if let Some(value) = doc.get("include") {
                 self.compose_imports = true;
                 let includes = value
@@ -76,7 +68,7 @@ impl Inputs {
                             let name = file.as_str().ok_or_else(|| {
                                 CliError::usage("Expected a Compose include path")
                             })?;
-                            project.import(self, dir, name)
+                            project.import(dir, name)
                         })
                         .collect::<CliResult<Vec<_>>>()?;
                     let first = files
@@ -98,9 +90,6 @@ impl Inputs {
                     project.service(self, &path, dir, service)?;
                 }
             }
-            if self.check_shell_env {
-                continue;
-            }
             for key in ["configs", "secrets"] {
                 if let Some(items) = doc[key].as_mapping() {
                     for item in items.values() {
@@ -118,20 +107,10 @@ impl Inputs {
         if !path.is_file() {
             return Err(CliError::usage("Expected a regular Compose manifest"));
         }
-        let invalid = |e: serde_norway::Error| {
-            if self.check_shell_env {
-                // Both the path and the offending text can contain private values.
-                let location = e
-                    .location()
-                    .map(|pos| format!(" at line {}, column {}", pos.line(), pos.column()))
-                    .unwrap_or_default();
-                CliError::usage(format!("Invalid Compose YAML in local project{location}"))
-            } else {
-                CliError::usage(format!("Invalid Compose YAML: {e}"))
-            }
-        };
-        let mut doc: Value = serde_norway::from_str(&fs::read_to_string(path)?).map_err(invalid)?;
-        doc.apply_merge().map_err(invalid)?;
+        let mut doc: Value = serde_norway::from_str(&fs::read_to_string(path)?)
+            .map_err(|e| CliError::usage(format!("Invalid Compose YAML: {e}")))?;
+        doc.apply_merge()
+            .map_err(|e| CliError::usage(format!("Invalid Compose YAML: {e}")))?;
         self.file(path.to_owned());
         Ok(doc)
     }
@@ -234,11 +213,7 @@ impl Project<'_> {
     fn included(&self, inputs: &mut Inputs, include: &Value, first: &Path) -> CliResult<Self> {
         let dir = if let Some(name) = include["project_directory"].as_str() {
             let path = build_path(&self.dir.canonicalize()?, &self.expand(name)?)?;
-            if inputs.check_shell_env {
-                path
-            } else {
-                self.input(&path, name)?
-            }
+            self.input(&path, name)?
         } else {
             first.parent().unwrap().to_owned()
         };
@@ -285,16 +260,7 @@ impl Project<'_> {
         }
         let inherited = self.defaults.keys().cloned().collect();
         for path in paths {
-            let path = if inputs.check_shell_env {
-                if !path.is_file() {
-                    return Err(CliError::usage(
-                        "Expected a regular Compose environment file",
-                    ));
-                }
-                path
-            } else {
-                compose_input(self.suite, self.root, &path)?
-            };
+            let path = compose_input(self.suite, self.root, &path)?;
             let text = fs::read_to_string(&path)
                 .map_err(|_| CliError::usage("Cannot read Compose environment file"))?;
             self.read_defaults(&text, &inherited)?;
@@ -308,14 +274,8 @@ impl Project<'_> {
             .map_err(|error| self.path_hint(expression, error))
     }
 
-    fn import(&self, inputs: &Inputs, dir: &Path, name: &str) -> CliResult<PathBuf> {
-        let resolved = self.expand(name)?;
-        // Local Compose may use a sibling project. Only offline plans must
-        // confine imported files to the fingerprinted project.
-        if inputs.check_shell_env {
-            return build_path(dir, &resolved);
-        }
-        let path = dir.join(resolved);
+    fn import(&self, dir: &Path, name: &str) -> CliResult<PathBuf> {
+        let path = dir.join(self.expand(name)?);
         checked_target(&path, &self.boundary).map_err(|_| {
             CliError::usage(format!(
                 "Expected local Compose import {name} inside the project"
@@ -359,26 +319,18 @@ impl Project<'_> {
                 .ok_or_else(|| CliError::usage("Missing extends.service"))?;
             let name = self.expand(name)?;
             let parent_dir = if let Some(file) = base["file"].as_str() {
-                manifest = self.import(inputs, base_dir, file)?;
+                manifest = self.import(base_dir, file)?;
                 manifest.parent().unwrap().to_owned()
             } else {
                 base_dir.clone()
             };
-            let identity = if inputs.check_shell_env {
-                manifest.canonicalize()?
-            } else {
-                manifest.clone()
-            };
-            if !seen.insert((identity, name.clone())) {
+            if !seen.insert((manifest.clone(), name.clone())) {
                 return Err(CliError::usage("Circular Compose service inheritance"));
             }
             let doc = inputs.compose_document(&manifest)?;
             let parent = doc["services"]
                 .get(name.as_str())
                 .ok_or_else(|| CliError::usage("Missing inherited Compose service"))?;
-            if inputs.check_shell_env {
-                self.check_shell_values(parent)?;
-            }
             layers.push((parent_dir, parent.clone()));
         }
         Ok(layers)
@@ -392,11 +344,6 @@ impl Project<'_> {
         service: &Value,
     ) -> CliResult<()> {
         let layers = self.service_layers(inputs, path, dir, service)?;
-        // Shell validation only needs the substitutions in the loaded
-        // manifests, not a walk of unrelated mounts and build contexts.
-        if inputs.check_shell_env {
-            return Ok(());
-        }
         inputs.compose_imports |= layers.len() > 1;
         // Merge base to child. File lists accumulate, mounts replace by
         // destination, and the context and Dockerfile override independently.

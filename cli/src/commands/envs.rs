@@ -293,7 +293,7 @@ fn print_environment(out: &Out, e: &Environment) {
     out.kv(&fields);
 }
 
-fn python_bin() -> String {
+pub(super) fn python_bin() -> String {
     std::env::var("GRAD_PYTHON").unwrap_or_else(|_| "python3".into())
 }
 
@@ -447,7 +447,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     };
 
     // Always run pure-Rust structural validation first (zero Python needed).
-    let (all_tasks, warnings) = validate_directory_native(&root)?;
+    let (all_tasks, mut warnings) = validate_directory_native(&root)?;
     let selected = a
         .task
         .as_deref()
@@ -455,15 +455,19 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         .transpose()?;
     let tasks = selected.map(std::slice::from_ref).unwrap_or(&all_tasks);
 
+    let mut min_policy = 0;
+    for task in tasks {
+        match task.compose_env_policy() {
+            Ok(minimum) => min_policy = min_policy.max(minimum),
+            Err(err) if !run_exec => warnings.push(err.message),
+            Err(err) => return Err(err),
+        }
+    }
+
     if !ctx.out.json {
         for w in &warnings {
             eprintln!("warning: {}", w);
         }
-    }
-
-    let mut min_policy = 0;
-    for task in tasks {
-        min_policy = min_policy.max(task.compose_env_policy()?);
     }
 
     if !run_exec {

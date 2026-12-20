@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
+
 - Harbor evaluation fingerprints now include executable permissions and resolved Compose build inputs. Keep the same CLI version when retrying an evaluation with an idempotency key ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - Harbor plans now reject nested directory links that sandbox uploads omit. Copy the directory or link the whole upload root ([#274](https://github.com/Gradiated/grad/pull/274)).

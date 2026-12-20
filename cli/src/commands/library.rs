@@ -15,7 +15,7 @@ mod inputs;
 pub(super) mod latest;
 pub use checkout::{pull, Resource};
 pub(super) use driver::{run_python, Driver};
-pub(super) use inputs::{check_compose_shell, task_digest};
+pub(super) use inputs::task_digest;
 
 use super::{envs::validate_slug, Ctx};
 use crate::{

@@ -71,85 +71,9 @@ fn env_value(raw: &str, lines: &mut std::str::Lines<'_>) -> CliResult<String> {
 }
 
 impl Project<'_> {
-    pub(super) fn check_shell_document(&self, doc: &super::Value) -> CliResult<()> {
-        self.check_shell_values(doc)?;
-        for section in ["secrets", "configs"] {
-            if let Some(items) = doc[section].as_mapping() {
-                for item in items.values() {
-                    if let Some(source) = item["environment"].as_str() {
-                        // Compose may supply extra values via COMPOSE_ENV_FILES.
-                        if let Ok(Expansion::Text(name)) =
-                            self.expand_at(source, 0, &mut BTreeSet::new(), false)
-                        {
-                            self.check_shell_name(&name)?;
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn check_shell_values(&self, value: &super::Value) -> CliResult<()> {
-        use super::Value;
-        match value {
-            Value::Mapping(map) => {
-                for (key, item) in map {
-                    // List and null entries can pass through variables without a $.
-                    if matches!(key.as_str(), Some("environment" | "args")) {
-                        if let Some(keys) = item.as_sequence() {
-                            for name in keys
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .filter(|s| !s.contains('='))
-                            {
-                                self.check_shell_name(name)?;
-                            }
-                        } else if let Some(keys) = item.as_mapping() {
-                            for (name, value) in keys {
-                                if value.is_null() {
-                                    if let Some(name) = name.as_str() {
-                                        self.check_shell_name(name)?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    self.check_shell_values(item)?;
-                }
-            }
-            Value::Sequence(items) => {
-                for item in items {
-                    self.check_shell_values(item)?;
-                }
-            }
-            Value::Tagged(tag) => self.check_shell_values(&tag.value)?,
-            Value::String(text) if text.contains('$') => {
-                let mut names = BTreeSet::new();
-                // Leave missing required values to Compose, but still check
-                // subsequent expressions and only their active branches.
-                let _ = self.expand_at(text, 0, &mut names, true);
-                for name in names {
-                    self.check_shell_name(&name)?;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn check_shell_name(&self, name: &str) -> CliResult<()> {
-        if let Some(Expansion::NeedsQuote(key)) = self.lookup(name, &mut BTreeSet::new()) {
-            return Err(CliError::usage(format!(
-                "Quote environment.env.{key} in task.toml to specify its exact Compose value"
-            )));
-        }
-        Ok(())
-    }
-
     pub(super) fn expand(&self, value: &str) -> CliResult<String> {
         let mut names = BTreeSet::new();
-        let result = self.expand_at(value, 0, &mut names, false)?;
+        let result = self.expand_at(value, 0, &mut names)?;
         self.variables.borrow_mut().extend(names);
         match result {
             Expansion::Text(text) => Ok(text),
@@ -161,7 +85,7 @@ impl Project<'_> {
 
     pub(super) fn path_hint(&self, expression: &str, error: CliError) -> CliError {
         let mut names = BTreeSet::new();
-        let _ = self.expand_at(expression, 0, &mut names, false);
+        let _ = self.expand_at(expression, 0, &mut names);
         if names.is_empty() {
             return error;
         }
@@ -204,7 +128,7 @@ impl Project<'_> {
             if !inherited.contains(name) {
                 let mut dependencies = BTreeSet::new();
                 let value = self
-                    .expand_at(&value, 0, &mut dependencies, false)
+                    .expand_at(&value, 0, &mut dependencies)
                     .map_err(|error| {
                         CliError::usage(format!(
                             "Compose environment variable {name}: {}",
@@ -242,7 +166,6 @@ impl Project<'_> {
         value: &str,
         depth: usize,
         names: &mut BTreeSet<String>,
-        names_only: bool,
     ) -> CliResult<Expansion> {
         if depth > 64 {
             return Err(CliError::usage("Too many nested Compose path expressions"));
@@ -285,14 +208,14 @@ impl Project<'_> {
                 };
                 if let Some(default) = op.strip_prefix('-') {
                     if var.is_none() {
-                        var = Some(self.expand_at(default, depth + 1, names, names_only)?);
+                        var = Some(self.expand_at(default, depth + 1, names)?);
                     }
                 } else if let Some(alternate) = op.strip_prefix('+') {
                     if var.is_some() {
-                        var = Some(self.expand_at(alternate, depth + 1, names, names_only)?);
+                        var = Some(self.expand_at(alternate, depth + 1, names)?);
                     }
                 } else if op.starts_with('?') {
-                    if var.is_none() && !names_only {
+                    if var.is_none() {
                         return Err(CliError::usage(format!("Set {name} for this Compose path")));
                     }
                 } else if !op.is_empty() {

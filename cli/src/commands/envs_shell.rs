@@ -43,7 +43,7 @@ pub async fn shell(ctx: &Ctx, a: EnvShellArgs) -> CliResult {
         )));
     };
     task.compose_env_policy()?;
-    run_local_docker_shell(ctx, task, &a, &root)
+    run_local_docker_shell(ctx, task, &a)
 }
 
 fn docker_bin() -> String {
@@ -108,26 +108,72 @@ impl Drop for ComposeProject<'_> {
     }
 }
 
-fn run_local_docker_shell(
-    ctx: &Ctx,
-    task: &ParsedTask,
-    a: &EnvShellArgs,
-    root: &Path,
-) -> CliResult {
-    let docker = docker_bin();
+// Use the SDK's tomllib + str conversion for structured settings. Passing
+// every value to Compose also handles indirect references in env files,
+// configs and secrets without trying to interpret the project here.
+fn shell_environment(task: &ParsedTask) -> CliResult<Vec<(&str, String)>> {
     let mut env = Vec::new();
-    // Compose can ignore unrelated structured settings. The planner checks
-    // path dependencies, while docker run needs a string for every -e flag.
     for (name, value) in &task.env {
         if let Some(text) = harbor_scalar(value) {
             env.push((name.as_str(), text));
-        } else if task.mode != "compose" {
+        } else if task.mode == "compose" {
+            return compose_environment(task, name);
+        } else {
             return Err(CliError::usage(format!(
                 "Quote environment.env.{name} in task.toml to specify its exact shell value"
             )));
         }
     }
+    Ok(env)
+}
 
+fn compose_environment<'a>(task: &'a ParsedTask, key: &str) -> CliResult<Vec<(&'a str, String)>> {
+    // Read the same bytes as structural validation and only accept the keys
+    // approved by compose_env_policy. Never put task values in argv or errors.
+    let script = r#"
+import hashlib, json, sys, tomllib
+raw = sys.stdin.buffer.read()
+if hashlib.sha256(raw).hexdigest() != sys.argv[1]:
+    sys.exit(42)
+env = tomllib.loads(raw.decode("utf-8"))["environment"]["env"]
+print(json.dumps({key: str(value) for key, value in env.items()}))
+"#;
+    let invalid = || {
+        CliError::usage(format!(
+            "Cannot render Compose task variables. Quote environment.env.{key} in task.toml \
+             or set GRAD_PYTHON to Python 3.11 or newer."
+        ))
+    };
+    let manifest = std::fs::File::open(task.path.join("task.toml"))?;
+    let hash = task.manifest_sha256.as_deref().ok_or_else(invalid)?;
+    let output = Command::new(super::envs::python_bin())
+        .args(["-I", "-S", "-c", script, hash])
+        .stdin(manifest)
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| invalid())?;
+    if output.status.code() == Some(42) {
+        return Err(CliError::usage(
+            "task.toml changed during validation. Retry the shell command.",
+        ));
+    }
+    if !output.status.success() {
+        return Err(invalid());
+    }
+    let mut values: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&output.stdout).map_err(|_| invalid())?;
+    task.env
+        .keys()
+        .map(|name| {
+            let value = values.remove(name).ok_or_else(invalid)?;
+            Ok((name.as_str(), value))
+        })
+        .collect()
+}
+
+fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> CliResult {
+    let docker = docker_bin();
+    let env = shell_environment(task)?;
     let suffix = random_hex(6);
 
     if task.mode == "compose" {
@@ -137,19 +183,9 @@ fn run_local_docker_shell(
                 "compose task is missing compose file path",
             ));
         };
-        let name = format!("grad-shell-{suffix}");
-        if env.len() != task.env.len() {
-            // Compose supplies the -p value during interpolation.
-            let mut vars = task.env.clone();
-            vars.insert(
-                "COMPOSE_PROJECT_NAME".into(),
-                toml::Value::String(name.clone()),
-            );
-            super::library::check_compose_shell(compose_file, &root.canonicalize()?, &vars)?;
-        }
         let project = ComposeProject {
             docker: &docker,
-            name,
+            name: format!("grad-shell-{suffix}"),
             file: compose_file,
             env,
         };
@@ -197,6 +233,7 @@ fn run_local_docker_shell(
         return ctx.out.done(&json!({
             "task": task.name,
             "mode": "compose",
+            "ignored_environment_keys": [],
             "exit_code": status.code().unwrap_or(0),
         }));
     }

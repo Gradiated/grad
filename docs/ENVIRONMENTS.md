@@ -422,6 +422,26 @@ ones. Set `GRAD_PYTHON` to the interpreter with the updated Grad SDK.
   variable names containing dots or dashes.
 - **v3** adds `DOCKER_REGISTRY`, `DOCKER_TAG`, `GIT_REPO`, `GIT_REF` and `SSH_PORT`.
 
+#### Migrating an existing Compose task
+
+Upgrade the Grad CLI and Python SDK together. In particular, the preview CLI
+at `463d6ba` accepted only policy v2 and needs an update to run with v3.
+Run `grad envs verify ./suite` to list tasks with reserved settings. Older
+versions could ignore the task value and use a host value instead. Execution
+now stops on those settings, including in the Python SDK.
+
+Move container-only settings such as `PATH` from `[environment.env]` to the
+service's `environment` block. For a configurable proxy, name the task setting
+`APP_PROXY` and set `HTTPS_PROXY: "${APP_PROXY}"` in the service. For a
+registered task, pull the bundle, edit it, run `grad envs verify ./task --oracle`,
+then push a new version and update the run to use it. Existing versions are immutable.
+
+`grad envs shell` passes every Compose task setting to Docker. Scalar settings
+work without Python. Lists, tables, dates and nonfinite numbers use the same
+text conversion as the SDK and require Python 3.11+ via `GRAD_PYTHON` or
+`python3`. Quote these values as strings for a Python-free shell or when
+using them in build paths that Grad fingerprints offline.
+
 `grad envs shell` can use a sibling Compose project on your machine.
 For a portable train or eval plan, keep imported manifests inside the project
 so Grad can fingerprint them with the task.

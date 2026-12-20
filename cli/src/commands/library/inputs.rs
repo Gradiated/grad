@@ -16,7 +16,6 @@ pub(super) struct Inputs {
     files: BTreeMap<PathBuf, Kind>,
     compose_variables: BTreeSet<String>,
     compose_imports: bool,
-    check_shell_env: bool,
     min_compose_policy: u8,
     compose_contexts: BTreeMap<PathBuf, Vec<[u8; 32]>>,
 }
@@ -43,20 +42,6 @@ enum Tree<'a> {
 enum Kind {
     File,
     Link,
-}
-
-// A shell does not have the Python SDK to stringify structured task values.
-// Reuse the planner's project traversal so imports and .env aliases count too.
-pub(crate) fn check_compose_shell(
-    manifest: &Path,
-    suite: &Path,
-    env: &toml::Table,
-) -> CliResult<()> {
-    Inputs {
-        check_shell_env: true,
-        ..Inputs::default()
-    }
-    .compose(manifest, suite, env)
 }
 
 impl Inputs {
