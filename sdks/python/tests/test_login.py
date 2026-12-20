@@ -73,7 +73,7 @@ class HelperTests(unittest.TestCase):
             started, release = threading.Event(), threading.Event()
             joined = threading.Barrier(8, action=release.set, timeout=5)
 
-            def renew():
+            def renew(_pending):
                 started.set()
                 release.wait(6)
                 if isinstance(outcome, BaseException):
@@ -159,7 +159,7 @@ class HelperTests(unittest.TestCase):
             login = CliLogin("https://training.example", "work", "fixture-session")
             worker = []
 
-            def broken():
+            def broken(_pending):
                 worker.append(threading.current_thread())
                 raise AttributeError("private helper details")
 
@@ -261,19 +261,41 @@ class HelperTests(unittest.TestCase):
                 with patch.object(login, "_exchange", return_value=("grada_next", 60)):
                     self.assertEqual(login.token(rejected="grada_new"), "grada_next")
 
-    def test_interrupted_waiter_releases_login_lock(self):
+    def test_interrupt_at_lock_entry_does_not_depend_on_traceback_collection(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        for timeout in (0, 1):
-            with self.assertRaises(KeyboardInterrupt), login._guard(timeout) as acquired:
-                self.assertTrue(acquired)
+
+        def interrupt(frame, event, arg):
+            if frame.f_code is CliLogin.token.__code__ and event == "line" and login._lock.locked():
                 raise KeyboardInterrupt
-            self.assertFalse(login._lock.locked())
+            return interrupt
+
+        for deadline in (None, time.monotonic() + 2):
+            trace = sys.gettrace()
+            try:
+                sys.settrace(interrupt)
+                login.token(deadline=deadline)
+            except KeyboardInterrupt as exc:
+                self.assertIsNotNone(exc.__traceback__)
+                self.assertFalse(login._lock.locked())
+            else:
+                self.fail("did not interrupt lock entry")
+            finally:
+                sys.settrace(trace)
+
+    def test_stalled_helper_is_retired_at_hard_limit(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        stale = login._pending = _Renewal()
+        stale.until = stale.retire_at = time.monotonic() - 1
+        with stale.helper_lock, patch.object(login, "_exchange", return_value=("grada_new", 60)):
+            self.assertEqual(login.token(), "grada_new")
+            self.assertIsNone(stale.result(timeout=0))
+        self.assertIsNone(login._pending)
 
     def test_expired_waiter_cannot_retire_a_running_helper(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         started, release = threading.Event(), threading.Event()
 
-        def slow_start():
+        def slow_start(_pending):
             started.set()
             release.wait(3)
             return "grada_new", 60
@@ -326,7 +348,7 @@ class HelperTests(unittest.TestCase):
         finish = threading.Event()
         started = threading.Event()
 
-        def renew():
+        def renew(_pending):
             started.set()
             finish.wait(3)
             return "grada_fixture", 60
@@ -368,6 +390,16 @@ class HelperTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "uses the shared shell fixture")
 class CliLoginTests(unittest.TestCase):
+    def test_fork_resets_inherited_login_locks(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        pending = login._pending = _Renewal()
+        with login._lock, pending.helper_lock:
+            pid = os.fork()
+            if pid == 0:
+                os._exit(int(login._lock.locked() or login._pending is not None))
+            self.assertEqual(os.waitpid(pid, 0)[1], 0)
+            self.assertIs(login._pending, pending)
+
     def test_pipe_read_without_poll(self):
         with subprocess.Popen([sys.executable, "-c", "print('ok')"], stdout=subprocess.PIPE) as child:
             with patch.dict(sys.modules, {"select": SimpleNamespace()}):
@@ -402,12 +434,12 @@ class CliLoginTests(unittest.TestCase):
             self.assertEqual(len({call.args[1] for call in read.call_args_list}), 1)
 
     def test_forced_stop_and_system_exit_during_drain(self):
-        for signals in ([KeyboardInterrupt, KeyboardInterrupt, KeyboardInterrupt], [KeyboardInterrupt, SystemExit(143)]):
+        for signals in ([KeyboardInterrupt] * 3, [KeyboardInterrupt, SystemExit(143)], [SystemExit(143)]):
             login = CliLogin("https://training.example", "work", "fixture-session")
             with self.subTest(count=len(signals)), patch("grad._login.subprocess.Popen") as popen, patch(
                 "grad._login._read_output", side_effect=signals
             ) as read:
-                child = popen.return_value.__enter__.return_value
+                child = popen.return_value
                 child.returncode = None
                 if isinstance(signals[-1], SystemExit):
                     with self.assertRaises(SystemExit) as caught:
@@ -418,7 +450,8 @@ class CliLoginTests(unittest.TestCase):
                         login.token()
                 self.assertEqual(read.call_count, len(signals))
                 child.kill.assert_called_once()
-                child.wait.assert_called_once()
+                child.wait.assert_called_once_with(timeout=1)
+                popen.return_value.__exit__.assert_not_called()
                 self.assertIsNone(login._pending)
 
     def test_drain_failure_does_not_replace_the_original_interrupt(self):
@@ -426,7 +459,7 @@ class CliLoginTests(unittest.TestCase):
         with patch("grad._login.subprocess.Popen") as popen, patch(
             "grad._login._read_output", side_effect=[KeyboardInterrupt, subprocess.TimeoutExpired("grad", 65)]
         ):
-            child = popen.return_value.__enter__.return_value
+            child = popen.return_value
             child.returncode = None
             child.wait.side_effect = OSError
             with self.assertRaises(KeyboardInterrupt):
