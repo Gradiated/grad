@@ -525,34 +525,71 @@ class EnvEvalClient(unittest.TestCase):
                     validate.assert_called_with(thinking=None, preserve_thinking=preserve, pinned=False)
         self.assertFalse(server.post_batches)
 
-    def test_explicit_nulls_in_stored_env_confirm_server_defaults(self) -> None:
+    def test_legacy_nulls_and_invalid_fields_do_not_pin_default_settings(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
         policy = CalcPolicy()
-        for saved in ({"thinking": None}, {"preserve_thinking": None}, {"thinking": None, "preserve_thinking": None}):
+        for saved in (
+            {"thinking": None}, {"preserve_thinking": None}, {"thinking": None, "preserve_thinking": None},
+            {"thinking": True, "preserve_thinking": "false"}, {"thinking": "high"}, ["malformed"],
+        ):
             ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
-            config = server.evals[ev.id]["env"]
-            config.pop("thinking")
-            config.pop("preserve_thinking")
-            config.update(saved)
-            with self.assertRaisesRegex(ValueError, "preserve_thinking=False"):
-                client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True)
+            server.evals[ev.id]["env"] = saved
+            with mock.patch.object(policy, "turn", wraps=policy.turn) as turn:
+                client.evals.resume(ev.id, env=calc_env(), models=[policy]).wait()
+            self.assertIsNone(turn.call_args.args[0].thinking)
+            self.assertIsNone(turn.call_args.args[0].preserve_thinking)
+            self.assertNotIn("thinking", server.post_batches[-1][0])
+            self.assertNotIn("preserve_thinking", server.post_batches[-1][0])
+
+    def test_partial_pins_default_only_the_missing_setting(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        for mode, preserve, expected in [(None, False, "auto"), ("on", None, "on")]:
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            server.evals[ev.id]["env"].update(thinking=mode, preserve_thinking=preserve)
             client.evals.resume(ev.id, env=calc_env(), models=[policy]).wait()
             row = server.post_batches[-1][0]
-            self.assertEqual(row["thinking"], "auto")
+            self.assertEqual(row["thinking"], expected)
             self.assertIs(row["preserve_thinking"], False)
+
+    def test_fresh_create_without_echoed_settings_uses_submitted_options(self) -> None:
+        class NoEchoServer(FakeEnvEvalServer):
+            def _eval_view(self, ev: dict[str, Any]) -> dict[str, Any]:
+                result = super()._eval_view(ev)
+                result.pop("env")
+                return result
+
+        server = NoEchoServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], thinking="off")
+        self.assertIn(ev.id, server.evals)
+        with mock.patch.object(policy, "turn", wraps=policy.turn) as turn:
+            self.assertEqual(ev.wait().status, "completed")
+        self.assertEqual(turn.call_args.args[0].thinking, "off")
+        self.assertIs(turn.call_args.args[0].preserve_thinking, False)
+        self.assertEqual(server.post_batches[-1][0]["thinking"], "off")
+        self.assertIs(server.post_batches[-1][0]["preserve_thinking"], False)
 
     def test_unpinned_create_replay_requires_explicit_resume(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
         policy = CalcPolicy()
-        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="old")
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], samples=2, idempotency_key="old")
         server.evals[ev.id]["env"].pop("thinking")
-        server.evals[ev.id]["env"].pop("preserve_thinking")
+        server.evals[ev.id]["env"]["preserve_thinking"] = None
+        server.outputs[ev.id][(ev.models[0], 0, 0)] = {"model": ev.models[0], "scores": {"correct": 1.0}}
+        retry = client.evals.create(env=calc_env(), dataset="calc", models=[policy], samples=2, idempotency_key="old")
+        self.assertEqual(retry.id, ev.id)
         with self.assertRaisesRegex(ValueError, f"{ev.id}.*Resume it by ID"):
-            client.evals.create(env=calc_env(), dataset="calc", models=[policy], idempotency_key="old")
+            retry.wait()
         self.assertEqual(policy.calls, 0)
         self.assertFalse(server.post_batches)
+        resumed = client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True).wait()
+        self.assertEqual(resumed.status, "completed")
+        self.assertEqual([row["sample_index"] for row in server.post_batches[-1]], [1])
 
     def test_openai_pinned_resume_requires_a_capable_endpoint_adapter(self) -> None:
         from test_policies import completion, endpoint
