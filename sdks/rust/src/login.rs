@@ -20,8 +20,8 @@ struct Grant {
     expires_in: u64,
 }
 
-async fn exchange(args: [String; 2], session: String) -> Option<Grant> {
-    let mut child = Command::new("grad")
+fn start(args: [String; 2], session: String) -> Option<Child> {
+    Command::new("grad")
         .arg("__sdk-credential")
         .args(args)
         .env("GRAD_SDK_SESSION", session)
@@ -30,8 +30,16 @@ async fn exchange(args: [String; 2], session: String) -> Option<Grant> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
-    read_grant(&mut child, Duration::from_secs(65)).await
+        .ok()
+}
+
+async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option<Grant>)) {
+    finish(read_grant(child, limit).await);
+    // The callback consumes the reply channel and cache guard. Keep the
+    // private runtime alive to reap a slow child without blocking any caller.
+    if child.id().is_some() {
+        let _ = child.wait().await;
+    }
 }
 
 async fn read_grant(child: &mut Child, limit: Duration) -> Option<Grant> {
@@ -46,10 +54,7 @@ async fn read_grant(child: &mut Child, limit: Duration) -> Option<Grant> {
     })
     .await;
     let Ok(Some(status)) = result else {
-        // The private runtime exits after this exchange. Reap the child here
-        // instead of leaving cleanup to the next tick of that runtime.
         let _ = child.start_kill();
-        let _ = child.wait().await;
         return None;
     };
     if !status.success() {
@@ -90,12 +95,20 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                     else {
                         return;
                     };
-                    let Some(grant) = runtime.block_on(exchange(args, session)) else {
-                        return;
-                    };
-                    let renew_at = now + Duration::from_secs(grant.expires_in.saturating_sub(30));
-                    *cached = Some((grant.access_token.clone(), renew_at));
-                    let _ = send.send(grant.access_token);
+                    runtime.block_on(async move {
+                        let Some(mut child) = start(args, session) else {
+                            return;
+                        };
+                        exchange(&mut child, Duration::from_secs(65), move |grant| {
+                            if let Some(grant) = grant {
+                                let renew_at =
+                                    now + Duration::from_secs(grant.expires_in.saturating_sub(30));
+                                *cached = Some((grant.access_token.clone(), renew_at));
+                                let _ = send.send(grant.access_token);
+                            }
+                        })
+                        .await;
+                    });
                 })
                 .map_err(|_| ERROR.to_owned())?;
             receive.await.map(Some).map_err(|_| ERROR.to_owned())
@@ -112,9 +125,12 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    assert!(read_grant(&mut child, Duration::from_millis(25))
-        .await
-        .is_none());
+    let (send, receive) = tokio::sync::oneshot::channel();
+    exchange(&mut child, Duration::from_millis(25), move |grant| {
+        send.send(grant.is_none()).unwrap();
+    })
+    .await;
+    assert!(receive.await.unwrap());
     assert!(child.id().is_none());
     assert!(!child.try_wait().unwrap().unwrap().success());
 }

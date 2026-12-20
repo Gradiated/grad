@@ -198,7 +198,8 @@ class Router:
         come from the router's metadata: loaded in the background under its own budget
         (``INFO_LOAD_TIMEOUT``), refreshed every 5 minutes while the cached copy keeps serving.
         Passing ``candidates`` to the handle makes every call a single round trip. ``timeout``
-        (seconds, default the router's) is a hard deadline for the whole call. On any failure it
+        (seconds, default the router's) bounds selection. With no known fallback the first
+        metadata lookup gets up to five seconds before that timer starts. On any failure it
         returns the router's ``fallback`` with ``fallback=True`` and logs a warning;
         ``strict=True`` raises :class:`RouterError` instead. The fallback is always one this call
         allows: ``fallback`` if given, else the router's, else (when ``candidates`` leaves the

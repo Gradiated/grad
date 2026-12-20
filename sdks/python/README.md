@@ -232,7 +232,9 @@ Run `grad login` once and keep `grad` on your PATH. `Grad()` uses your selected 
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. Pass `api_key=""` for an unauthenticated server.
 
-The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). Ordinary SDK requests can also wait for CLI login renewal, which has a separate 65-second limit. Deployed model and router calls stop waiting at their own deadline while the CLI finishes saving the renewed login.
+The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). Ordinary SDK requests, including metadata reads such as `model.versions()`, can also wait for CLI login renewal, which has a separate 65-second limit.
+
+Inference requests stop waiting at their deadline while the CLI finishes saving the renewed login. When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
 
 ## Errors
 
