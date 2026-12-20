@@ -1255,6 +1255,16 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 ..Default::default()
             },
         },
+        Command::Run { .. } => CommandMeta {
+            command: "run",
+            command_group: "run",
+            ..Default::default()
+        },
+        Command::Fork(_) => CommandMeta {
+            command: "papers fork",
+            command_group: "papers",
+            ..Default::default()
+        },
         Command::Papers { action } => CommandMeta {
             command: match action {
                 crate::cli::PapersCmd::List(_) => "papers list",

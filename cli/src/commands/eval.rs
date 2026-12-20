@@ -552,321 +552,17 @@ fn env_eval(ctx: &Ctx, a: &EvalRunArgs) -> CliResult {
     }
 }
 
-/// Imported protocols can request a bounded sampler instead of a separately
-/// deployed inference endpoint. Both paths persist an ordinary Grad eval.
-async fn sampler_eval(
-    ctx: &Ctx,
-    c: &grad_sdk::Client,
-    a: &EvalRunArgs,
-    req: PlanEvalRequest,
-    budget: f64,
-    source: Value,
-) -> CliResult {
-    let out = &ctx.out;
-    if req.rubric.is_some()
-        || req.gate.is_some()
-        || req.baseline_eval.is_some()
-        || req.pass_threshold.is_some()
-    {
-        return Err(CliError::usage("Sampler benchmarks use the imported answer check. Use --dataset for custom rubric, threshold or gate options."));
-    }
-    let mut preview = req.clone();
-    preview.env = Some(grad_sdk::generated::EvalEnvConfig {
-        name: "Environment".into(),
-        max_turns: 1,
-        ..Default::default()
-    });
-    let plan = c.evals().plan(&preview).await.map_err(|err| {
-        let error = CliError::from(err);
-        if error.code == "dataset_not_found"
-            && serde_json::from_value::<grad_sdk::generated::ImportSourceBenchmark>(json!(
-                req.dataset
-            ))
-            .is_ok()
-        {
-            error.hint(format!(
-                "Import it once in the same workspace with grad datasets import benchmark {}.",
-                req.dataset
-            ))
-        } else {
-            error
-        }
-    })?;
-    if !source.is_null() && plan.dataset_version != 1 {
-        return Err(CliError::usage("Pinned benchmarks require a clean first import. Use --dataset-version 1 for the original benchmark or import it into a fresh dataset."));
-    }
-    if a.plan {
-        if !source.is_null() {
-            out.line("The sampler will verify the pinned import before allocating a model.");
-        }
-        out.line(format!(
-            "{} · {} tasks · {} models · dataset version {}",
-            req.dataset,
-            plan.estimated_tasks,
-            req.models.len(),
-            plan.dataset_version
-        ));
-        out.line(format!(
-            "Sampler budget: ${budget:.2} total. Run with --wait and keep this terminal open."
-        ));
-        return out.done(&json!({
-            "request": req,
-            "dataset_version": plan.dataset_version,
-            "source": source, "interaction": "direct", "aggregation": "mean",
-            "tasks": plan.estimated_tasks,
-            "sampler_max_cost_usd": budget,
-        }));
-    }
-    if !a.wait {
-        return Err(CliError::usage(
-            "Sampler benchmarks run in this terminal. Add --wait, or --plan to preview.",
-        ));
-    }
-    let mut input = serde_json::to_value(req).unwrap();
-    input["dataset_version"] = json!(plan.dataset_version);
-    input["benchmark_source"] = source;
-    run_sampler(ctx, c, a, input, budget, Value::Null).await
-}
-
-async fn run_sampler(
-    ctx: &Ctx,
-    c: &grad_sdk::Client,
-    a: &EvalRunArgs,
-    mut input: Value,
-    budget: f64,
-    harbor: Value,
-) -> CliResult {
-    let out = &ctx.out;
-    if let Some(key) = &a.idempotency_key {
-        input["idempotency_key"] = json!(key);
-    }
-    let result = super::library::run_python(
-        ctx,
-        super::library::Driver::Benchmark(c),
-        json!({"request":input,"budget":budget,"timeout":a.timeout,"harbor":harbor}),
-    )
-    .await?;
-    let id = result["id"]
-        .as_str()
-        .ok_or_else(|| CliError::usage("Missing benchmark evaluation id"))?;
-    let ev = c.evals().get(id).await?;
-    // Keep reproducibility inputs in the result. Do not copy credentials,
-    // retry keys, local paths or the contents of hidden tests into it.
-    let protocol = json!({
-        "interaction": if harbor.is_null() { "direct" } else { "harbor" },
-        "aggregation": "mean", "source": input["benchmark_source"],
-        // Harbor uploads selected instructions under a fresh dataset name.
-        "dataset":ev.task_source.dataset, "dataset_version":ev.task_source.version,
-        "tasks_sha256": harbor["tasks_sha256"], "max_turns": harbor["max_turns"],
-        "tools": harbor["tools"], "samples": input["samples"], "limit": input["limit"],
-        "temperature": input["temperature"], "max_tokens": input["max_tokens"],
-        "thinking": "off",
-    });
-    print_summary(out, &ev);
-    out.line(format!(
-        "Sampler cost: {}",
-        usd(result["cost_usd"].as_f64().unwrap_or_default())
-    ));
-    if ev.summary.iter().any(|m| m.errors > 0) {
-        return Err(CliError::general(
-            "benchmark_failed",
-            format!("Some answers failed. See grad evals get {id}"),
-        ));
-    }
-    out.done(&json!({"eval":ev,"protocol":protocol,"sampler_cost_usd":result["cost_usd"]}))
-}
-
-// A UTF-8 symlink can resolve to a non-UTF-8 directory. Validate the
-// resolved path before serializing it for the Python driver.
-fn harbor_path(path: &Path) -> CliResult<String> {
-    path.canonicalize()?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| {
-            CliError::usage(format!(
-                "Use UTF-8 task paths. {} resolves to a non-UTF-8 directory.",
-                path.display()
-            ))
-        })
-}
-
-#[derive(serde::Serialize)]
-struct HarborInputs {
-    root: String,
-    selection: Vec<Value>,
-    tasks_sha256: String,
-    compose_path_variables: Vec<String>,
-    requires_compose_imports: bool,
-    requires_compose_env_filter: bool,
-    min_compose_env_filter_version: u8,
-}
-
-// The bundled Python driver calls this same offline planner after sampler
-// startup. No credentials, model resolution or Python execution are needed.
-pub(crate) fn recheck_harbor(root: &Path, limit: &str) -> CliResult {
-    let limit = match limit {
-        "all" => None,
-        n => Some(
-            n.parse()
-                .map_err(|_| CliError::usage("Invalid task limit"))?,
-        ),
-    };
-    let inputs = harbor_inputs(root, limit)?;
-    println!(
-        "{}",
-        json!({"tasks_sha256": inputs.tasks_sha256, "selection": inputs.selection})
-    );
-    Ok(())
-}
-
-fn harbor_inputs(root: &Path, limit: Option<usize>) -> CliResult<HarborInputs> {
-    let (mut tasks, _) = super::envs_verify::validate_directory_native(root)?;
-    if tasks.is_empty()
-        || tasks.iter().any(|t| {
-            !t.has_tests
-                || !t.path.join("task.toml").is_file()
-                || !t.path.join("instruction.md").is_file()
-        })
-    {
-        return Err(CliError::usage(
-            "Each Harbor task needs task.toml, instruction.md and tests/test.sh.",
-        ));
-    }
-    // Select once. The driver loads exactly these directories and verifies
-    // their IDs instead of rediscovering, sorting and limiting the suite.
-    tasks.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
-    if let Some(limit) = limit {
-        tasks.truncate(limit);
-    }
-    let count = tasks.len();
-    if let Some(pair) = tasks.windows(2).find(|pair| pair[0].name == pair[1].name) {
-        return Err(CliError::usage(format!(
-            "Duplicate Harbor task name: {}",
-            pair[0].name
-        )));
-    }
-    let mut selection = Vec::with_capacity(count);
-    for task in &tasks {
-        selection.push(json!({
-            "name": task.name,
-            "path": harbor_path(&task.path)?,
-            "manifest_sha256": task.manifest_sha256,
-        }));
-    }
-    let digest = super::library::task_digest(root, &tasks)?;
-    Ok(HarborInputs {
-        root: harbor_path(root)?,
-        selection,
-        tasks_sha256: digest.sha256,
-        compose_path_variables: digest.compose_variables,
-        requires_compose_imports: digest.compose_imports,
-        requires_compose_env_filter: digest.min_compose_policy > 0,
-        min_compose_env_filter_version: digest.min_compose_policy,
-    })
-}
-
-async fn harbor_eval(
-    ctx: &Ctx,
-    selected: Option<grad_sdk::Client>,
-    a: &EvalRunArgs,
-    root: &std::path::Path,
-    turns: u32,
-    tools: &str,
-    budget: f64,
-) -> CliResult {
-    let req = build_request(a, None)?;
-    if req.rubric.is_some()
-        || req.gate.is_some()
-        || a.baseline_eval.is_some()
-        || req.pass_threshold.is_some()
-        || [a.limit, a.max_tokens, a.samples]
-            .into_iter()
-            .flatten()
-            .any(|v| v < 1)
-    {
-        return Err(CliError::usage("Harbor uses task verifiers. Use positive limits, samples and token budgets without rubric or gate overrides."));
-    }
-    let inputs = harbor_inputs(root, a.limit.map(|n| n as usize))?;
-    let mut harbor = json!(inputs);
-    harbor["interaction"] = json!("harbor");
-    harbor["aggregation"] = json!("mean");
-    harbor["max_turns"] = json!(turns);
-    harbor["tools"] = json!(tools);
-    if a.plan {
-        let count = inputs.selection.len();
-        ctx.out.line(format!(
-            "{} · {count} local Harbor tasks · {tools} · up to {turns} turns · ${budget:.2} sampler cap",
-            req.dataset
-        ));
-        let variables = &inputs.compose_path_variables;
-        if !variables.is_empty() {
-            ctx.out
-                .line(format!("Compose path variables: {}", variables.join(", ")));
-        }
-        ctx.out
-            .line(format!("Task files SHA-256: {}", inputs.tasks_sha256));
-        ctx.out.line("Review the Docker builds, services and tests before --wait. Task instructions and eval outputs go to your workspace.");
-        return ctx.out.done(
-            &json!({"request":req,"harbor":harbor,"tasks":count,"sampler_max_cost_usd":budget}),
-        );
-    }
-    if !a.wait {
-        return Err(CliError::usage(
-            "Review the local Harbor tasks with --plan, then run with --wait.",
-        ));
-    }
-    let c = match selected {
-        Some(c) => c,
-        None => ctx.client().await?,
-    };
-    harbor["planner"] = json!(std::env::current_exe()?);
-    run_sampler(
-        ctx,
-        &c,
-        a,
-        serde_json::to_value(req).unwrap(),
-        budget,
-        harbor,
-    )
-    .await
-}
-
-async fn create_eval(ctx: &Ctx, mut a: EvalRunArgs) -> CliResult {
-    let selected = if a.latest {
-        Some(super::library::latest::select(ctx, &mut a).await?)
-    } else {
-        None
-    };
-    let sampler = if let Some(path) = a.benchmark.take() {
-        use super::library::BenchmarkRun;
-        match super::library::apply_benchmark(&path, &mut a)? {
-            BenchmarkRun::Imported(budget, source) => budget.map(|cap| (cap, source)),
-            BenchmarkRun::Harbor {
-                root,
-                turns,
-                tools,
-                budget,
-            } => return harbor_eval(ctx, selected, &a, &root, turns, &tools, budget).await,
-        }
-    } else {
-        None
-    };
+async fn create_eval(ctx: &Ctx, a: EvalRunArgs) -> CliResult {
     if a.env.is_some() {
         return env_eval(ctx, &a);
     }
     let out = &ctx.out;
-    let c = match selected {
-        Some(c) => c,
-        None => ctx.client().await?,
-    };
+    let c = ctx.client().await?;
     let baseline_eval = match &a.baseline_eval {
         Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
         None => None,
     };
     let req = build_request(&a, baseline_eval)?;
-    if let Some((budget, source)) = sampler {
-        return sampler_eval(ctx, &c, &a, req, budget, source).await;
-    }
     if a.plan {
         let plan = c.evals().plan(&req).await?;
         print_plan(out, &plan);
@@ -1093,7 +789,17 @@ pub async fn evals(ctx: &Ctx, cmd: EvalsCmd) -> CliResult {
     let out = &ctx.out;
     match cmd {
         EvalsCmd::Create(a) => create_eval(ctx, *a).await,
-        EvalsCmd::Plan(a) => create_eval(ctx, (*a).into()).await,
+        EvalsCmd::Plan(a) => {
+            let c = ctx.client().await?;
+            let a = EvalRunArgs::from(*a);
+            let baseline_eval = match &a.baseline_eval {
+                Some(raw) => Some(resolve_baseline_eval(&c, raw).await?),
+                None => None,
+            };
+            let plan = c.evals().plan(&build_request(&a, baseline_eval)?).await?;
+            print_plan(out, &plan);
+            out.done(&plan)
+        }
         EvalsCmd::View { id, open } => {
             let c = ctx.client().await?;
             crate::commands::ui::view_eval(ctx, &c, &id, &open).await

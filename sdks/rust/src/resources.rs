@@ -2779,63 +2779,6 @@ fn is_sensitive_env_file(name: &str) -> bool {
 const MAX_ENV_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENV_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Default exclusions and local Docker ignore rules for one sandbox archive.
-#[derive(Debug, Clone)]
-pub struct ArchiveExclusions(DockerIgnore);
-
-impl ArchiveExclusions {
-    /// Read the rules at the root of the directory being uploaded.
-    pub fn from_root(root: &Path) -> Result<Self> {
-        DockerIgnore::from_file(&root.join(".dockerignore")).map(Self)
-    }
-
-    /// Docker cleans trailing slashes before matching build inputs. The
-    /// Python uploader instead treats those patterns as directory-only.
-    pub fn for_compose_build(path: &Path) -> Result<Self> {
-        let mut ignore = DockerIgnore::from_file(path)?;
-        for rule in &mut ignore.rules {
-            rule.dir_only = false;
-        }
-        Ok(Self(ignore))
-    }
-
-    /// A declared local Docker build context uses its own rules, with no
-    /// sandbox archive defaults. COPY can read even vendored tool directories.
-    pub fn excludes_compose_build(&self, relative: &Path, is_dir: bool) -> bool {
-        self.ignored(relative, is_dir)
-    }
-
-    /// The sandbox skips these directories before validating any links.
-    pub fn skips_directory(relative: &Path) -> bool {
-        let name = relative.file_name().unwrap_or_default().to_string_lossy();
-        ENV_SKIP_DIRS.contains(&name.as_ref())
-    }
-
-    /// Check a path relative to the upload root. Directory links outside
-    /// the default skips must be validated before applying these rules.
-    pub fn excludes(&self, relative: &Path, is_dir: bool) -> bool {
-        if is_dir {
-            if Self::skips_directory(relative) {
-                return true;
-            }
-        } else if is_sensitive_env_file(&relative.file_name().unwrap_or_default().to_string_lossy())
-        {
-            return true;
-        }
-        self.ignored(relative, is_dir)
-    }
-
-    fn ignored(&self, relative: &Path, is_dir: bool) -> bool {
-        if is_dir && self.0.has_negations() {
-            return false;
-        }
-        let path = relative
-            .to_string_lossy()
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        self.0.is_ignored(&path, is_dir)
-    }
-}
-
 /// Parsed `.dockerignore` rule set supporting comments, `!` negation, `*`, `?`, `**` and bracket classes.
 #[derive(Debug, Clone, Default)]
 struct DockerIgnore {

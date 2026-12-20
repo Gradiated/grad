@@ -319,10 +319,32 @@ evaluation, including references and metadata. The eval pins the version returne
 by the upload. Reuse an `idempotency_key` to resume the same selection, or pass
 a named dataset and version to share a fixed test set across many evaluations.
 
-Commit the fork in Git before editing it. The CLI reports the source revision at checkout and fingerprints local inputs when you run. Remove any generated `grad.lock` files from earlier preview checkouts, including nested environments, before comparing fingerprints.
+## Running an editable example
 
-For a direct benchmark with a pinned source, import the full benchmark once into a fresh dataset. Grad checks version 1 against its completed import before opening a sampler. Later versions may include appended rows. Use `--dataset-version 1` to select the original import and `--limit` on the evaluation for a shorter test.
+Install Git, uv and the Grad CLI. Run `grad papers list` to browse the public catalog.
+The CLI reads the Git tree and caches the names for five minutes. Pass `--source DIR`
+to read the latest commit in a local OpenFrontier clone instead.
 
-`grad datasets pull grad/preferences` checks out editable training records. `grad envs pull grad/math-reasoning` and `grad benchmarks pull grad/math500` work independently. To get all the inputs for an experiment, use `grad papers fork dr-grpo`.
+```sh
+grad fork openfrontier/dr-grpo
+cd dr-grpo
+grad run train.py --check
+grad run ablation.py --plan
+```
 
-Sampler evaluations on Grad Cloud reuse your CLI login. The CLI uses uv by default. To use your own interpreter, point `GRAD_PYTHON` to a virtual environment’s Python executable with `grad-sdk` installed. Benchmark code runs in Python isolated mode, which excludes user site packages and `PYTHONPATH`.
+`grad run` launches a trusted Python file. Everything after its path goes to the script,
+including `--check` and `--plan`. These OpenFrontier scripts use synthetic responses
+for the check and bind Python arguments for the plan. Both execute local code.
+Review scripts and dependencies before running them. An ordinary script without
+these safeguards can start paid work even if you pass it a flag called `--plan`.
+
+Grad uses uv for inline script dependencies, a project or a requirements file.
+Otherwise it uses a nearby virtual environment, the active one or system Python.
+Set `GRAD_PYTHON` to use a specific interpreter with dependencies already installed.
+From an activated environment, `python train.py --check` works too.
+
+Use `grad datasets pull openfrontier/preferences`, `grad envs pull openfrontier/math-reasoning`
+or `grad benchmarks pull openfrontier/math500` independently. Inspect `benchmark.py` and
+its grader before running it. For old preview forks, start with a fresh fork and
+copy your edits to the Python functions and training rows. Use Git to track changes.
+`grad runs` manages existing runs. `grad train` and `grad eval` keep their managed workflows.

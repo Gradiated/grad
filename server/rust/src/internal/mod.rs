@@ -3,6 +3,7 @@
 mod cloud;
 mod kubernetes;
 mod leases;
+mod shared_run;
 
 use crate::{
     auth::Worker,
