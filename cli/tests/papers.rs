@@ -779,6 +779,99 @@ fn harbor_recipe_and_reincluded_fixtures_are_inputs() {
 }
 
 #[test]
+fn compose_build_uses_the_selected_recipes_ignore_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    let context = env.join("src");
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    build:
+      context: ./src
+      dockerfile: ${GRAD_PAPERS_TEST_RECIPE:-../Dockerfile.worker}
+"#,
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let recipe = env.join("Dockerfile.worker");
+    let ignore = env.join("Dockerfile.worker.dockerignore");
+    fs::write(&recipe, "FROM scratch").unwrap();
+    fs::write(context.join(".dockerignore"), "fixture\n").unwrap();
+    let input = context.join("fixture");
+    let first = digest();
+    fs::write(&input, "one").unwrap();
+    assert_eq!(digest(), first);
+    fs::write(&ignore, "unused\n").unwrap();
+    let before = digest();
+    fs::write(&input, "two").unwrap();
+    let changed = digest();
+    assert_ne!(before, changed);
+    fs::write(&ignore, "unused\nother\n").unwrap();
+    let rules = digest();
+    assert_ne!(changed, rules, "the selected rules file is itself an input");
+    fs::write(&recipe, "FROM alpine").unwrap();
+    assert_ne!(rules, digest());
+    fs::write(env.join(".env"), "GRAD_PAPERS_TEST_RECIPE=../Dockerfile\n").unwrap();
+    let default = digest();
+    fs::write(&input, "three").unwrap();
+    assert_eq!(
+        default,
+        digest(),
+        "the default recipe uses the context rules"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn compose_cleans_context_before_following_links_and_includes_bound_tools() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::create_dir_all(env.join("other/nested")).unwrap();
+    symlink("other/nested", env.join("work")).unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    build: work/..
+    volumes:
+      - ./app:/app
+"#,
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let before = digest();
+    fs::write(env.join("project-input"), "used by COPY").unwrap();
+    assert_ne!(before, digest());
+    let tools = env.join("app/.venv/bin");
+    fs::create_dir_all(&tools).unwrap();
+    fs::write(tools.join("tool"), "v1").unwrap();
+    symlink("/usr/bin/python3", tools.join("python")).unwrap();
+    let original = digest();
+    fs::write(tools.join("tool"), "v2").unwrap();
+    assert_ne!(original, digest());
+
+    // A linked environment can mount its whole project as a directory.
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    image: alpine\n    volumes: ['./:/workspace']",
+    )
+    .unwrap();
+    let mounted = digest();
+    fs::rename(&env, root.join("shared")).unwrap();
+    symlink("../../shared", &env).unwrap();
+    assert_eq!(mounted, digest());
+}
+
+#[test]
 fn compose_imports_track_the_selected_services_local_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

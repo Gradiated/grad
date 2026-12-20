@@ -2786,7 +2786,12 @@ pub struct ArchiveExclusions(DockerIgnore);
 impl ArchiveExclusions {
     /// Read the rules at the root of the directory being uploaded.
     pub fn from_root(root: &Path) -> Self {
-        Self(DockerIgnore::from_file(&root.join(".dockerignore")))
+        Self::from_ignore_file(&root.join(".dockerignore"))
+    }
+
+    /// Read rules selected by the build, including Dockerfile-specific files.
+    pub fn from_ignore_file(path: &Path) -> Self {
+        Self(DockerIgnore::from_file(path))
     }
 
     /// Compose builds read local dependencies directly. Keep node_modules

@@ -15,9 +15,9 @@ use crate::commands::envs_verify::{self, ParsedTask};
 pub(super) struct Inputs(BTreeMap<PathBuf, Kind>);
 
 #[derive(PartialEq)]
-enum Tree {
+enum Tree<'a> {
     Upload,
-    ComposeBuild,
+    ComposeBuild(&'a Path),
 }
 
 enum Kind {
@@ -63,7 +63,7 @@ impl Inputs {
         self.tree(&task.solution_dir, Tree::Upload)
     }
 
-    fn tree(&mut self, root: &Path, mode: Tree) -> CliResult<()> {
+    fn tree(&mut self, root: &Path, mode: Tree<'_>) -> CliResult<()> {
         if !root.try_exists()? && !root.is_symlink() {
             return Ok(());
         }
@@ -73,7 +73,10 @@ impl Inputs {
                 root.display()
             )));
         }
-        let exclusions = grad_sdk::ArchiveExclusions::from_root(root);
+        let exclusions = match mode {
+            Tree::Upload => grad_sdk::ArchiveExclusions::from_root(root),
+            Tree::ComposeBuild(ignore) => grad_sdk::ArchiveExclusions::from_ignore_file(ignore),
+        };
         let boundary = root.canonicalize()?;
         let entries = walkdir::WalkDir::new(root)
             .min_depth(1)
@@ -86,7 +89,7 @@ impl Inputs {
                         e.path_is_symlink()
                             || !exclusions.excludes(relative, e.file_type().is_dir())
                     }
-                    Tree::ComposeBuild => {
+                    Tree::ComposeBuild(_) => {
                         !exclusions.excludes_compose_build(relative, e.file_type().is_dir())
                     }
                 }

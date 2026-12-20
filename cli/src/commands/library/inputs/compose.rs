@@ -133,26 +133,27 @@ impl Inputs {
             return Ok(());
         }
         checked_target(&root, boundary)?;
-        for entry in walkdir::WalkDir::new(&root)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| {
-                e.depth() == 0
-                    || !e.file_type().is_dir()
-                    || !matches!(
-                        e.file_name().to_str(),
-                        Some(".git" | ".venv" | "__pycache__")
-                    )
-            })
-        {
-            let entry = entry.map_err(walk_error)?;
-            if entry.path_is_symlink() && entry.path() != project {
-                checked_target(entry.path(), boundary)?;
-                if entry.file_type().is_dir() {
-                    self.0.insert(entry.path().to_owned(), Kind::Link);
-                }
+        if !root.is_dir() {
+            self.file(root);
+            return Ok(());
+        }
+        if root != project && root.is_symlink() {
+            if root.canonicalize()? == boundary {
+                return Err(CliError::usage(format!(
+                    "Recursive Compose mount {}",
+                    root.display()
+                )));
             }
-            if !entry.file_type().is_dir() {
+            self.0.insert(root.clone(), Kind::Link);
+        }
+        // Docker resolves the bind source, then exposes its entire tree.
+        // Nested links are visible as links inside the container, not as the
+        // contents of their targets on the host (e.g. .venv/bin/python).
+        for entry in walkdir::WalkDir::new(&root).min_depth(1) {
+            let entry = entry.map_err(walk_error)?;
+            if entry.path_is_symlink() {
+                self.0.entry(entry.into_path()).or_insert(Kind::Link);
+            } else if !entry.file_type().is_dir() {
                 self.file(entry.into_path());
             }
         }
@@ -221,22 +222,7 @@ impl Project<'_> {
             }
         }
         if let Some(build) = service.get("build") {
-            let context = build
-                .as_str()
-                .or_else(|| build["context"].as_str())
-                .unwrap_or(".");
-            let root = self.input(&dir.join(self.expand(context)?), context)?;
-            inputs.tree(&root, Tree::ComposeBuild)?;
-            if let Some(name) = build["dockerfile"].as_str() {
-                self.file(inputs, &root, name, true)?;
-            } else if build.get("dockerfile_inline").is_none() {
-                for name in ["Dockerfile", "dockerfile"] {
-                    if root.join(name).is_file() {
-                        self.file(inputs, &root, name, true)?;
-                        break;
-                    }
-                }
-            }
+            self.build(inputs, dir, build)?;
         }
         if let Some(mounts) = service["volumes"].as_sequence() {
             for mount in mounts {
@@ -264,6 +250,46 @@ impl Project<'_> {
             }
         }
         Ok(())
+    }
+
+    fn build(&self, inputs: &mut Inputs, dir: &Path, build: &Value) -> CliResult<()> {
+        let context = build
+            .as_str()
+            .or_else(|| build["context"].as_str())
+            .unwrap_or(".");
+        let location = build_path(dir, &self.expand(context)?)?;
+        let root = self.input(&location, context)?;
+        let mut ignore = root.join(".dockerignore");
+        if build.get("dockerfile_inline").is_none() {
+            let explicit = build["dockerfile"].as_str();
+            let name = explicit.unwrap_or("Dockerfile");
+            let mut recipe = build_path(&location, &self.expand(name)?)?;
+            if explicit.is_none() && !recipe.is_file() {
+                recipe = location.join("dockerfile");
+            }
+            if explicit.is_some() || recipe.is_file() {
+                let input = self.input(&recipe, name)?;
+                if !input.is_file() {
+                    return Err(CliError::usage(format!(
+                        "Expected a regular Dockerfile for {name}"
+                    )));
+                }
+                inputs.file(input);
+                // The selected recipe can be outside the context. Its rules
+                // replace the context rules for this service only.
+                let mut specific = recipe.into_os_string();
+                specific.push(".dockerignore");
+                let specific = PathBuf::from(specific);
+                if specific.is_file() {
+                    ignore = specific;
+                }
+            }
+        }
+        if ignore.is_file() {
+            ignore = self.input(&ignore, context)?;
+            inputs.file(ignore.clone());
+        }
+        inputs.tree(&root, Tree::ComposeBuild(&ignore))
     }
 
     fn expand(&self, value: &str) -> CliResult<String> {
@@ -317,6 +343,20 @@ impl Project<'_> {
         result.push_str(rest);
         Ok(result)
     }
+}
+
+// Compose cleans paths lexically. In "work/..", work may be absent or a
+// symlink. Resolving it before removing ".." would select the wrong context.
+fn build_path(base: &Path, name: &str) -> CliResult<PathBuf> {
+    let mut clean = PathBuf::new();
+    for component in std::path::absolute(base.join(name))?.components() {
+        if component == std::path::Component::ParentDir {
+            clean.pop();
+        } else {
+            clean.push(component);
+        }
+    }
+    Ok(clean)
 }
 
 // Build contexts, env files and configs may live above environment/. Use
