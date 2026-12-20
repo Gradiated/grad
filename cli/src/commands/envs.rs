@@ -411,15 +411,21 @@ fn run_python_envs(
     Ok(())
 }
 
-fn filter_tasks(tasks: Vec<ParsedTask>, task_filter: Option<&str>) -> CliResult<Vec<ParsedTask>> {
-    let Some(name) = task_filter else {
-        return Ok(tasks);
+pub(super) fn named_task<'a>(tasks: &'a [ParsedTask], name: &str) -> CliResult<&'a ParsedTask> {
+    let mut matches = tasks.iter().filter(|task| task.name == name);
+    let Some(task) = matches.next() else {
+        let available: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
+        return Err(CliError::usage(format!(
+            "task '{name}' not found (available: {})",
+            available.join(", ")
+        )));
     };
-    let filtered: Vec<ParsedTask> = tasks.into_iter().filter(|t| t.name == name).collect();
-    if filtered.is_empty() {
-        return Err(CliError::usage(format!("task '{}' not found", name)));
+    if matches.next().is_some() {
+        return Err(CliError::usage(format!(
+            "Ambiguous Harbor task name: {name}. Pass the task directory directly."
+        )));
     }
-    Ok(filtered)
+    Ok(task)
 }
 
 async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
@@ -438,7 +444,12 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
 
     // Always run pure-Rust structural validation first (zero Python needed).
     let (all_tasks, warnings) = validate_directory_native(&root)?;
-    let tasks = filter_tasks(all_tasks, a.task.as_deref())?;
+    let selected = a
+        .task
+        .as_deref()
+        .map(|name| named_task(&all_tasks, name))
+        .transpose()?;
+    let tasks = selected.map(std::slice::from_ref).unwrap_or(&all_tasks);
 
     if !ctx.out.json {
         for w in &warnings {
@@ -477,12 +488,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
 
     // Local Docker verification delegates to Python SDK `grad.cli envs verify` with single-envelope JSON & no misleading hints.
     // Select once by CLI ID. Python can format typed TOML names differently.
-    let target = if let Some(name) = a.task {
-        let [task] = tasks.as_slice() else {
-            return Err(CliError::usage(format!(
-                "Ambiguous Harbor task name: {name}"
-            )));
-        };
+    let target = if let Some(task) = selected {
         task.path.canonicalize()?
     } else {
         root

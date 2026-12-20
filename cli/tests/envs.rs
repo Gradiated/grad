@@ -507,7 +507,7 @@ fn envs_shell_local_docker_and_compose() {
     assert_eq!(code, 0, "stderr: {stderr}");
     std::fs::write(
         sb.path("df-shell/task.toml"),
-        "version = \"1.0\"\n[metadata]\nname = \"df-shell\"\n[environment]\ncpus = 1\nmemory_mb = 512\nshm_size_mb = 128\nallow_internet = true\nworkdir = \"/workspace\"\n[environment.env]\nFOO = \"bar\"\n",
+        "version = \"1.0\"\n[metadata]\nname = \"df-shell\"\n[environment]\ncpus = 1\nmemory_mb = 512\nshm_size_mb = 128\nallow_internet = true\nworkdir = \"/workspace\"\n[environment.env]\nFOO = \"bar\"\nDEBUG = true\nCACHE = false\n",
     )
     .unwrap();
 
@@ -586,6 +586,8 @@ exit 0
     assert!(log_text.contains("build -t grad-shell-img-"));
     assert!(log_text.contains("--shm-size 128m"));
     assert!(log_text.contains("-e FOO=bar"));
+    assert!(log_text.contains("-e DEBUG=True"));
+    assert!(log_text.contains("-e CACHE=False"));
     assert!(log_text.contains("rm -f cid_fake_123"));
     assert!(log_text.contains("rmi -f grad-shell-img-"));
 
@@ -645,6 +647,35 @@ exit 0
     );
     assert_eq!(code, 0);
     assert_eq!(parse_data(&stdout)["task"], "a");
+
+    // Structural and executable checks must select the same task.
+    std::fs::write(
+        multi.join("b/task.toml"),
+        "[metadata]\nname='a'\n[environment]\nimage='alpine'",
+    )
+    .unwrap();
+    for args in [
+        &["envs", "verify", "./multi-suite", "--task", "a"][..],
+        &["envs", "verify", "./multi-suite", "--task", "a", "--oracle"],
+        &["envs", "shell", "./multi-suite", "--task", "a"],
+    ] {
+        let (code, _, stderr) = run(sb.grad(None).env("GRAD_DOCKER", &fake_docker), args);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("Ambiguous Harbor task name: a"), "{stderr}");
+    }
+    let (code, _, stderr) = run(sb.grad(None), &["envs", "verify", "./multi-suite/a"]);
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(
+        multi.join("a/task.toml"),
+        "[environment]\nimage='alpine'\n[environment.env]\nVAR=1e-5",
+    )
+    .unwrap();
+    let (code, _, stderr) = run(
+        sb.grad(None).env("GRAD_DOCKER", &fake_docker),
+        &["envs", "shell", "./multi-suite/a"],
+    );
+    assert_eq!(code, 2);
+    assert!(stderr.contains("Quote environment.env.VAR"), "{stderr}");
 
     // Docker failure paths (build fail, run fail, compose up fail).
     let (code, _, _) = run(

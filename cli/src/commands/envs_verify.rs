@@ -142,41 +142,31 @@ pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
     }
 }
 
-pub(super) fn config_string(value: &TomlVal) -> String {
-    match value {
-        TomlVal::String(s) => s.clone(),
-        TomlVal::Array(items) => items
-            .iter()
-            .map(config_string)
-            .collect::<Vec<_>>()
-            .join(","),
-        _ => value.to_string(),
-    }
-}
-
+// Harbor truncates numeric TOML limits and rounds unit strings to the
+// nearest even MiB. Keep zero visible so the caller can reject unusable limits.
 fn parse_memory_mb(val: Option<&TomlVal>, default: u64) -> u64 {
     match val {
-        Some(TomlVal::Integer(v)) => (*v).max(1) as u64,
-        Some(TomlVal::Float(v)) => (*v as u64).max(1),
+        Some(TomlVal::Integer(v)) => (*v).max(0) as u64,
+        Some(TomlVal::Float(v)) => *v as u64,
         Some(TomlVal::String(s)) => {
-            let clean = s.trim().to_ascii_lowercase();
-            let digits: String = clean
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            let unit = clean[digits.len()..].trim();
-            if let Ok(num) = digits.parse::<f64>() {
-                if num > 0.0 {
-                    return if unit.starts_with('g') {
-                        (num * 1024.0).round() as u64
-                    } else if unit.starts_with('k') {
-                        (num / 1024.0).round().max(1.0) as u64
-                    } else {
-                        num.round() as u64
-                    };
-                }
+            let s = s.trim();
+            let end = s
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(s.len());
+            let (digits, unit) = s.split_at(end);
+            let Ok(number) = digits.parse::<f64>() else {
+                return default;
+            };
+            if digits.starts_with('.') || digits.ends_with('.') {
+                return default;
             }
-            default
+            let mb = match unit.trim_start().to_ascii_lowercase().as_str() {
+                "g" | "gi" | "gb" | "gib" => number * 1024.0,
+                "k" | "ki" | "kb" | "kib" => number / 1024.0,
+                "" | "m" | "mi" | "mb" | "mib" => number,
+                _ => return default,
+            };
+            mb.round_ties_even() as u64
         }
         _ => default,
     }
@@ -308,24 +298,40 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
     let verifier_timeout_s = parsed.positive_number("verifier", timeouts, 300.0, &toml_path)?;
     let cpus = parsed.positive_number("environment", ["cpus", "cpu"], 2.0, &toml_path)?;
     // Resolve aliases before validation, just as the Harbor loader does.
-    let resource = |key: &str, alias: &str| -> CliResult<Option<&TomlVal>> {
-        for name in [key, alias] {
-            if let Some(value) = parsed.get("environment", name) {
-                if value.as_float().is_some_and(|v| !v.is_finite()) {
-                    return Err(CliError::usage(format!(
-                        "{}: environment.{name} must be finite",
-                        toml_path.display()
-                    )));
-                }
-                return Ok(Some(value));
-            }
+    let resource = |key: &'static str, alias: &'static str| {
+        let (name, value) = match parsed.get("environment", key) {
+            Some(value) => (key, Some(value)),
+            None => (alias, parsed.get("environment", alias)),
+        };
+        if value
+            .and_then(TomlVal::as_float)
+            .is_some_and(|v| !v.is_finite())
+        {
+            return Err(CliError::usage(format!(
+                "{}: environment.{name} must be finite",
+                toml_path.display()
+            )));
         }
-        Ok(None)
+        Ok((name, value))
     };
-    let memory_mb = parse_memory_mb(resource("memory_mb", "memory")?, 2048);
-    let disk_mb = parse_memory_mb(resource("storage_mb", "disk_mb")?, 10240);
-    let shm_size_mb = resource("shm_size_mb", "shm_size")?.map(|v| parse_memory_mb(Some(v), 64));
-    let gpu = match resource("gpus", "gpu")? {
+    let size = |key, alias, default, minimum| -> CliResult<Option<u64>> {
+        let (name, value) = resource(key, alias)?;
+        let Some(value) = value else { return Ok(None) };
+        let mb = parse_memory_mb(Some(value), default);
+        if mb < minimum {
+            return Err(CliError::usage(format!(
+                "{}: environment.{name} must be at least {minimum} MiB",
+                toml_path.display()
+            )));
+        }
+        Ok(Some(mb))
+    };
+    // Docker rejects containers with a memory limit below 6 MiB.
+    let memory_mb = size("memory_mb", "memory", 2048, 6)?.unwrap_or(2048);
+    let disk_mb = size("storage_mb", "disk_mb", 10240, 1)?.unwrap_or(10240);
+    let shm_size_mb = size("shm_size_mb", "shm_size", 64, 1)?;
+    let (gpu_key, gpu_value) = resource("gpus", "gpu")?;
+    let gpu = match gpu_value {
         None => Some(0),
         Some(TomlVal::Integer(v)) => u32::try_from(*v).ok(),
         Some(TomlVal::Boolean(v)) => Some(u32::from(*v)),
@@ -335,7 +341,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
     }
     .ok_or_else(|| {
         CliError::usage(format!(
-            "{}: environment.gpus must be a non-negative integer",
+            "{}: environment.{gpu_key} must be a non-negative integer",
             toml_path.display()
         ))
     })?;
@@ -802,6 +808,18 @@ mod tests {
             1024
         );
         assert_eq!(parse_memory_mb(None, 1024), 1024);
+        assert_eq!(parse_memory_mb(Some(&TomlVal::Float(1536.9)), 1024), 1536);
+        for (text, mb) in [
+            ("1536.9", 1537),
+            ("1536.5", 1536),
+            ("1.5GiB", 1536),
+            ("999abc", 1024),
+        ] {
+            assert_eq!(
+                parse_memory_mb(Some(&TomlVal::String(text.into())), 1024),
+                mb
+            );
+        }
 
         let tmp = TempEnvDir::new("grad-verify-branches").unwrap();
         let suite = tmp.path.join("suite");
@@ -840,7 +858,7 @@ mod tests {
         assert_eq!(tasks[0].env["FOO"].as_str(), Some("bar"));
         assert_eq!(tasks[0].env["NUM"].as_integer(), Some(3));
         assert_eq!(tasks[0].env["FLAG"].as_bool(), Some(true));
-        assert_eq!(config_string(&tasks[0].env["LIST"]), "a,b");
+        assert!(harbor_scalar(&tasks[0].env["LIST"]).is_none());
         assert_eq!(tasks[1].mode, "compose");
         assert_eq!(tasks[1].network, "full");
         assert_eq!(tasks[1].primary_service.as_deref(), Some("client"));

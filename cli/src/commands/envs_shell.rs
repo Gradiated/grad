@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::envs_verify::{
-    config_string, download_registered_env, validate_directory_native, ParsedTask, TempEnvDir,
+    download_registered_env, harbor_scalar, validate_directory_native, ParsedTask, TempEnvDir,
 };
 use super::Ctx;
 use crate::cli::EnvShellArgs;
@@ -31,30 +31,18 @@ pub async fn shell(ctx: &Ctx, a: EnvShellArgs) -> CliResult {
         }
     }
 
-    let task = select_task(tasks, a.task.as_deref())?;
-    run_local_docker_shell(ctx, &task, &a)
-}
-
-fn select_task(tasks: Vec<ParsedTask>, requested: Option<&str>) -> CliResult<ParsedTask> {
-    if let Some(name) = requested {
-        if let Some(found) = tasks.iter().find(|t| t.name == name) {
-            return Ok(found.clone());
-        }
-        let avail: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
+    let task = if let Some(name) = a.task.as_deref() {
+        super::envs::named_task(&tasks, name)?
+    } else if let [only] = tasks.as_slice() {
+        only
+    } else {
+        let avail: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
         return Err(CliError::usage(format!(
-            "task '{}' not found (available: {})",
-            name,
+            "multiple tasks found ({}); pass `--task <name>` to select one",
             avail.join(", ")
         )));
-    }
-    if tasks.len() == 1 {
-        return Ok(tasks.into_iter().next().unwrap());
-    }
-    let avail: Vec<&str> = tasks.iter().map(|t| t.name.as_str()).collect();
-    Err(CliError::usage(format!(
-        "multiple tasks found ({}); pass `--task <name>` to select one",
-        avail.join(", ")
-    )))
+    };
+    run_local_docker_shell(ctx, task, &a)
 }
 
 fn docker_bin() -> String {
@@ -192,6 +180,16 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         }));
     }
 
+    let mut env_args = Vec::new();
+    for (name, value) in &task.env {
+        let text = harbor_scalar(value).ok_or_else(|| {
+            CliError::usage(format!(
+                "Quote environment.env.{name} in task.toml to specify its exact shell value"
+            ))
+        })?;
+        env_args.extend(["-e".to_string(), format!("{name}={text}")]);
+    }
+
     let image = if let Some(df) = &task.dockerfile {
         let tag = format!("grad-shell-img-{}", suffix);
         let ctx_dir = df.parent().unwrap_or(&task.path);
@@ -256,9 +254,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
     if let Some(shm) = task.shm_size_mb {
         run.args(["--shm-size", &format!("{}m", shm)]);
     }
-    for (k, v) in &task.env {
-        run.args(["-e", &format!("{}={}", k, config_string(v))]);
-    }
+    run.args(env_args);
     run.args([&image, "sleep", "infinity"]);
     let out = run.output().map_err(|e| {
         CliError::new(

@@ -701,8 +701,10 @@ def edit_during_load(path):
 
 grad.load_harbor.reset_mock()
 grad.load_harbor.side_effect = edit_during_load
-# The first attempt sees a concurrent edit. The second must stop before loading.
-for attempt in range(2):
+# A concurrent edit, a stale plan and a missing manifest all require replanning.
+for attempt in range(3):
+    if attempt == 2:
+        manifest.unlink()
     with ExitStack() as stack:
         try:
             benchmark["harbor_environment"](client, spec, req, stack)
@@ -1305,6 +1307,32 @@ fn compose_context_fallback_preserves_literal_dollars() {
 }
 
 #[test]
+fn compose_escaped_apostrophe_selects_the_literal_quote_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    let context = env.join("dir's");
+    fs::create_dir(&context).unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    build: ${GRAD_CTX}",
+    )
+    .unwrap();
+    fs::write(env.join(".env"), r"GRAD_CTX='dir\'s'").unwrap();
+    let digest = || {
+        run(
+            root,
+            &["eval", "--models", "base", "--benchmark", ".", "--plan"],
+        )["harbor"]["tasks_sha256"]
+            .take()
+    };
+    let before = digest();
+    fs::write(context.join("Dockerfile"), "FROM scratch").unwrap();
+    assert_ne!(before, digest());
+}
+
+#[test]
 fn compose_unquoted_apostrophes_cannot_change_later_substitutions() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1452,6 +1480,29 @@ fn harbor_rejects_nonfinite_resources_before_launch() {
             assert_error(root, &args, &format!("environment.{key} must be finite"));
         }
     }
+    for key in [
+        "memory_mb",
+        "memory",
+        "storage_mb",
+        "disk_mb",
+        "shm_size_mb",
+        "shm_size",
+    ] {
+        for value in ["0", "-1", "0.2", "'0'"] {
+            fs::write(&manifest, format!("[environment]\n{key} = {value}")).unwrap();
+            assert_error(root, &args, &format!("environment.{key} must be at least"));
+        }
+    }
+    fs::write(&manifest, "[environment]\nmemory=5").unwrap();
+    assert_error(root, &args, "environment.memory must be at least 6 MiB");
+    fs::write(&manifest, "[environment]\nmemory=6").unwrap();
+    run(root, &args);
+    fs::write(&manifest, "[environment]\ngpu=-1").unwrap();
+    assert_error(
+        root,
+        &args,
+        "environment.gpu must be a non-negative integer",
+    );
     // A lower-priority alias is never read by the SDK.
     fs::write(&manifest, "[environment]\nmemory_mb = 512\nmemory = inf").unwrap();
     run(root, &args);

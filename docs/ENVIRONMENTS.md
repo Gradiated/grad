@@ -328,6 +328,10 @@ grad envs verify ./fix-bug
 # Verify baseline (reward == 0 before solve.sh) + oracle (reward == 1 after solve.sh) locally in Docker
 grad envs verify ./fix-bug --oracle --check-baseline
 
+# --task selects one unique name. For duplicate names, pass the task directory directly.
+grad envs verify ./suite --task fix-bug --oracle
+grad envs verify ./suite/fix-bug --oracle
+
 # Open an interactive shell inside a local Docker sandbox (cleaned up on exit)
 grad envs shell ./fix-bug
 grad envs shell fix-bug@v1
