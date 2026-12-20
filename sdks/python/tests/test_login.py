@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,7 +16,7 @@ import httpx
 
 import grad
 from grad._config import resolve_config
-from grad._login import CliLogin, _windows_cli
+from grad._login import CliLogin, _read_output, _windows_cli
 from grad.deployed import Slots, timed_request
 
 
@@ -51,7 +52,8 @@ class HelperTests(unittest.TestCase):
 
     def test_training_login_does_not_require_a_background_thread(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        login._args = ["-c", """print('{"access_token":"grada_fixture","expires_in":60}')"""]
+        grant = """'{"access_token":"grada_fixture","expires_in":60}'"""
+        login._args = ["-c", f"print({grant} + ' ' * 60000)"]
         popen = subprocess.Popen
         with patch("grad._login._windows_cli", return_value=sys.executable), patch(
             "grad._login.subprocess.Popen", side_effect=lambda argv, **kw: popen([sys.executable, *argv[1:]], **kw)
@@ -59,9 +61,67 @@ class HelperTests(unittest.TestCase):
             "grad._login.threading.Thread", side_effect=AssertionError("threads unavailable")
         ):
             self.assertEqual(login.token(), "grada_fixture")
+            for output in (f"{grant} + ' ' * 70000", "'[' * 2000 + ']' * 2000"):
+                login._args = ["-c", f"print({output})"]
+                with self.assertRaises(grad.GradConfigError):
+                    login.token(rejected="grada_fixture")
+
+    def test_concurrent_callers_share_even_failed_or_short_lived_renewals(self):
+        for outcome in (grad.GradConfigError("offline"), KeyboardInterrupt(), ("grada_short", 10)):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            started, release = threading.Event(), threading.Event()
+            joined = threading.Barrier(8, timeout=5)
+
+            def renew():
+                started.set()
+                release.wait(6)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            with self.subTest(outcome=type(outcome)), patch.object(
+                login, "_exchange", side_effect=renew
+            ) as exchange, ThreadPoolExecutor(8) as pool:
+                leader = pool.submit(login.token)
+                self.assertTrue(started.wait(2))
+                pending = login._pending
+                self.assertIsNotNone(pending)
+                result = pending.result
+
+                def wait_for_renewal(timeout=None):
+                    if not pending.done():
+                        joined.wait()
+                    return result(timeout)
+
+                with patch.object(pending, "result", side_effect=wait_for_renewal):
+                    followers = [
+                        pool.submit(login.token, deadline=time.monotonic() + 8 if i % 2 else None)
+                        for i in range(7)
+                    ]
+                    try:
+                        joined.wait()
+                    finally:
+                        release.set()
+                    if isinstance(outcome, BaseException):
+                        with self.assertRaises(type(outcome)):
+                            leader.result(2)
+                        for waiter in followers:
+                            with self.assertRaises(grad.GradConfigError):
+                                waiter.result(2)
+                    else:
+                        for caller in [leader, *followers]:
+                            self.assertEqual(caller.result(2), outcome[0])
+                exchange.assert_called_once()
+                self.assertIsNone(login._pending)
+                exchange.side_effect = None
+                exchange.return_value = ("grada_next", 60)
+                self.assertEqual(login.token(), "grada_next")
 
     def test_interrupted_training_login_leaves_no_waiters_or_cached_grant(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch.object(login, "_refresh", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            login.token()
+        self.assertIsNone(login._pending)
         with patch.object(login, "_exchange", return_value=("grada_fixture", 60)):
             with patch.object(login, "_save", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                 login.token()
@@ -131,7 +191,11 @@ class CliLoginTests(unittest.TestCase):
             {"PATH": f"{fake_cli}:{os.defpath}", "TEST_GRAD_URL": url, "XDG_CONFIG_HOME": home},
             clear=True,
         ):
-            with patch.object(subprocess.Popen, "communicate", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            def interrupt_once(child, until):
+                read.side_effect = _read_output
+                raise KeyboardInterrupt
+
+            with patch("grad._login._read_output", side_effect=interrupt_once) as read, self.assertRaises(KeyboardInterrupt):
                 login.token()
             self.assertEqual((Path(home) / "exchange").read_text().strip(), "short")
             self.assertEqual(login.token(), "grada_rejected")

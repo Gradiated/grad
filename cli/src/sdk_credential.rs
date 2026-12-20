@@ -19,7 +19,8 @@ struct Credential {
 async fn invalid_token(response: reqwest::Response) -> bool {
     let challenge = regex::Regex::new(
         r#"(?ix)
-        ^\s*Bearer\s+
+        # Skip preceding challenges and parameters, keeping quoted commas intact.
+        ^ (?: (?: [^",] | "(?:[^"\\]|\\.)*" )* , )* \s*Bearer\s+
         (?: [\w.-]+ \s*=\s* (?:"(?:[^"\\]|\\.)*"|[^\s,"]+) \s*,\s* )*
         error\s*=\s* (?-i:"invalid_token"|invalid_token) \s*(?:,|$)
         "#,

@@ -1890,6 +1890,12 @@ fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
     check_sdk_rotation(|| {
         Reply::bytes(401, vec![], vec![]).with_header(
             "WWW-Authenticate",
+            r#"Basic realm="edge, proxy", Bearer error="invalid_token""#,
+        )
+    });
+    check_sdk_rotation(|| {
+        Reply::bytes(401, vec![], vec![]).with_header(
+            "WWW-Authenticate",
             r#"Bearer realm="grad, cloud", error="invalid_token""#,
         )
     });
@@ -1962,6 +1968,12 @@ fn check_sdk_rotation(rejection: fn() -> Reply) {
 fn unrelated_unauthorized_does_not_rotate_login() {
     check_no_sdk_rotation(|| Reply::json(401, json!({})));
     check_no_sdk_rotation(|| Reply::bytes(401, vec![], b"proxy auth required".to_vec()));
+    check_no_sdk_rotation(|| {
+        Reply::bytes(401, vec![], vec![]).with_header(
+            "WWW-Authenticate",
+            r#"Basic realm="edge, Bearer error=invalid_token, proxy", Bearer"#,
+        )
+    });
     check_no_sdk_rotation(|| {
         Reply::json(401, json!({"error":"invalid_request"})).with_header(
             "WWW-Authenticate",
