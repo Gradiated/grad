@@ -72,7 +72,7 @@ class HelperTests(unittest.TestCase):
         for outcome in (grad.GradConfigError("offline"), KeyboardInterrupt(), ("grada_short", 10)):
             login = CliLogin("https://training.example", "work", "fixture-session")
             started, release = threading.Event(), threading.Event()
-            joined = threading.Barrier(8, timeout=5)
+            joined = threading.Barrier(8, action=release.set, timeout=5)
 
             def renew():
                 started.set()
@@ -91,7 +91,8 @@ class HelperTests(unittest.TestCase):
                 result = pending.result
 
                 def wait_for_renewal(timeout=None):
-                    if not pending.done():
+                    # The barrier sets release before any waiter can poll again.
+                    if not release.is_set():
                         joined.wait()
                     return result(timeout)
 
@@ -100,10 +101,7 @@ class HelperTests(unittest.TestCase):
                         pool.submit(login.token, deadline=time.monotonic() + 8 if i % 2 else None)
                         for i in range(7)
                     ]
-                    try:
-                        joined.wait()
-                    finally:
-                        release.set()
+                    joined.wait()
                     if isinstance(outcome, BaseException):
                         with self.assertRaises(type(outcome)):
                             leader.result(2)
