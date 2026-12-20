@@ -681,17 +681,25 @@ pub(super) fn valid_thinking_fields(value: &Value) -> bool {
         && value.get("preserve_thinking").is_none_or(Value::is_boolean)
 }
 
-// Only a valid setting pins a protocol. Old raw clients could store nulls
-// or other invalid values, which are not evidence of the default protocol.
+// Old raw clients could store nulls. Only null or absent counterparts
+// take the default. An invalid value makes the entire protocol unverified.
 pub(super) fn thinking_settings(env: &Value) -> Option<(&str, bool)> {
-    let mode = env["thinking"]
-        .as_str()
-        .filter(|m| matches!(*m, "auto" | "on" | "off"));
-    let preserve = env["preserve_thinking"].as_bool();
-    match (mode, preserve) {
-        (None, None) => None,
-        _ => Some((mode.unwrap_or("auto"), preserve.unwrap_or(false))),
+    let mode = &env["thinking"];
+    let preserve = &env["preserve_thinking"];
+    if mode.is_null() && preserve.is_null() {
+        return None;
     }
+    let mode = match mode {
+        Value::Null => "auto",
+        Value::String(s) if matches!(s.as_str(), "auto" | "on" | "off") => s.as_str(),
+        _ => return None,
+    };
+    let preserve = match preserve {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return None,
+    };
+    Some((mode, preserve))
 }
 
 fn same_environment(a: &Value, b: &Value) -> bool {
@@ -733,6 +741,8 @@ mod tests {
             json!({"max_turns":2, "preserve_thinking":null}),
             json!({"max_turns":2, "thinking":null, "preserve_thinking":null}),
             json!({"max_turns":2, "thinking":true, "preserve_thinking":"false"}),
+            json!({"max_turns":2, "thinking":"high", "preserve_thinking":false}),
+            json!({"max_turns":2, "thinking":"auto", "preserve_thinking":"false"}),
         ] {
             assert!(same_environment(&env, &legacy));
             assert!(!same_environment(&env, &explicit));
