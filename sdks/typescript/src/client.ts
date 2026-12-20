@@ -68,7 +68,6 @@ export interface GradOptions {
 export interface ResolvedConfig {
   baseURL: string;
   apiKey: string | undefined;
-  login: CliLogin | undefined;
   apiKeySource: "login" | "option" | "env" | "config" | "none";
   /** Set when no key is configured for a non-loopback server: every request fails with it. */
   missingKey?: string | undefined;
@@ -91,6 +90,8 @@ const checkOptions = (options: GradOptions): void => {
   }
 };
 
+type SessionConfig = ResolvedConfig & { login: CliLogin | undefined };
+
 /**
  * Resolves configuration once, with the precedence every SDK and the CLI share:
  * options, then the selected profile's `api_key` (`profile` or GRADIATED_PROFILE), then
@@ -98,7 +99,7 @@ const checkOptions = (options: GradOptions): void => {
  * then https://api.gradiated.com. A key saved in a profile is only sent to that profile's
  * own base URL. In Node, a matching CLI login is the fallback when no key applies.
  */
-const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
+const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
   const explicit = options.profile ?? readEnv("GRADIATED_PROFILE");
   const name = explicit ?? "default";
   const envURL = readEnv("GRADIATED_BASE_URL");

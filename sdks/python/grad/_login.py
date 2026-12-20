@@ -43,6 +43,7 @@ class CliLogin:
         wait = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
         if not self._lock.acquire(timeout=wait):
             raise TimeoutError("timed out")
+        inline = False
         try:
             now = time.monotonic()
             if deadline is not None and now >= deadline:
@@ -52,14 +53,18 @@ class CliLogin:
             pending = self._pending
             if pending is None:
                 pending = Future()
-                # One exchange outlives individual HTTP deadlines. Never kill a
-                # CLI halfway through persisting a rotated refresh token.
-                worker = threading.Thread(target=self._refresh, args=(pending, now), daemon=True)
-                worker.start()
+                # Ordinary training calls can run the CLI directly, including
+                # in interpreters that disallow daemon threads. Only a caller
+                # with a deadline needs to detach from an ongoing rotation.
+                inline = deadline is None
+                if not inline:
+                    threading.Thread(target=self._refresh, args=(pending, now), daemon=True).start()
                 self._pending = pending
                 self._renew_at = 0.0
         finally:
             self._lock.release()
+        if inline:
+            self._refresh(pending, now)
         return pending.result(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
 
     def _refresh(self, pending: Future[str], started: float) -> None:

@@ -14,6 +14,7 @@ import httpx
 import grad
 from grad._config import resolve_config
 from grad._login import CliLogin, _windows_cli
+from grad.deployed import Slots, timed_request
 
 
 class HelperTests(unittest.TestCase):
@@ -46,6 +47,13 @@ class HelperTests(unittest.TestCase):
             os.environ["GRADIATED_API_KEY"] = "grad_env"
             self.assertEqual(resolve_config().api_key, "grad_env")
 
+    def test_training_login_does_not_require_a_background_thread(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch.object(login, "_exchange", return_value=("grada_fixture", 60)), patch(
+            "grad._login.threading.Thread", side_effect=AssertionError("threads unavailable")
+        ):
+            self.assertEqual(login.token(), "grada_fixture")
+
     def test_slow_rotation_outlives_request_deadline_and_is_reused(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         finish = threading.Event()
@@ -55,9 +63,24 @@ class HelperTests(unittest.TestCase):
             return "grada_fixture", 60
 
         with patch.object(login, "_exchange", side_effect=renew) as exchange:
+            slots = Slots(1)
+            released = threading.Event()
+            release = slots.release
+
+            def on_release():
+                release()
+                released.set()
+
             try:
-                with self.assertRaises(TimeoutError):
-                    login.token(deadline=time.monotonic() + 0.05)
+                with patch.object(slots, "release", on_release), httpx.Client(transport=httpx.MockTransport(
+                    lambda _: self.fail("no request should be sent")
+                )) as http:
+                    with self.assertRaises(TimeoutError):
+                        timed_request(http, "POST", "https://training.example", headers={}, content=None,
+                                      deadline=time.monotonic() + 0.2, slots=slots, login=login)
+                    self.assertTrue(released.wait(1), "renewal retained a request slot after timeout")
+                    self.assertEqual(slots.in_use, 0)
+                    exchange.assert_called_once()
             finally:
                 finish.set()
             self.assertEqual(login.token(), "grada_fixture")
