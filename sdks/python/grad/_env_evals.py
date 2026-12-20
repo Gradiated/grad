@@ -27,6 +27,9 @@ import uuid
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, time as datetime_time
+from decimal import Decimal
+from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from . import _helpers as h
@@ -238,6 +241,23 @@ def dry_run(env: Environment[Any], task: Task) -> None:
     _aio.resolve(methods.teardown(handle))
 
 
+def _task_text(value: Any) -> str:
+    # Never derive a retry key from an arbitrary repr (addresses, set order).
+    if isinstance(value, (PurePath, date, datetime_time, uuid.UUID)):
+        return str(value)
+    if isinstance(value, Decimal) and value.is_finite():
+        return str(value)
+    raise TypeError(f"Unsupported task value of type {type(value).__name__}")
+
+
+def _task_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # The decoder sees keys after JSON conversion, including 1 becoming "1".
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate object keys after conversion to JSON strings")
+    return dict(sorted(obj.items()))
+
+
 def create_env_eval(
     client: Grad,
     *,
@@ -298,14 +318,12 @@ def create_env_eval(
                 # Use the same key order on the wire and in the retry identity,
                 # including nested fixture and grading metadata.
                 try:
-                    # Match datasets.push conversion before sorting (JSON keys
-                    # become strings and e.g. Path values become text).
-                    wire = json.loads(json.dumps(record, default=str, allow_nan=False))
-                    encoded = json.dumps(wire, sort_keys=True)
+                    encoded = json.dumps(record, default=_task_text, allow_nan=False)
+                    wire = json.loads(encoded, object_pairs_hook=_task_object)
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"Task {position} cannot be encoded for dataset upload: {exc}") from exc
-                fingerprint.update(encoded.encode())
-                records.append(json.loads(encoded))
+                fingerprint.update(json.dumps(wire).encode())
+                records.append(wire)
             digest = fingerprint.hexdigest()[:24]
             dataset = f"{eval_name[:33]}-tasks-{digest}"
             uploaded = client.datasets.push(dataset, records, idempotency_key=f"tasks-{digest}")
