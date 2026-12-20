@@ -274,6 +274,11 @@ A task that cannot be copied produces a failed attempt and leaves other tasks ru
 A copied path still points to the same file. Never reuse a writable checkout,
 database, host bind or named volume between attempts.
 
+When you pass local tasks to a benchmark, Grad uploads them as JSON. Paths,
+dates, times, UUIDs and finite decimals become strings. Convert custom objects
+explicitly and sort sets into lists. The SDK rejects unsupported values and
+keys that collide in JSON (such as `1` and `"1"`) before uploading any rows.
+
 Keep grading data in `expected_output` and `metadata` (including extra columns).
 Only return public state from setup. Tools and `step` operate on that handle
 across turns. `evaluate(handle, trajectory)` has the reference and runs before
