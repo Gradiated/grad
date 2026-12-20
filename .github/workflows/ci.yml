@@ -59,6 +59,12 @@ jobs:
         with:
           install_args: node pnpm python rust
 
+      - name: Restore the Rust build cache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          name: server-api
+
       # The web UI: typecheck, component tests with a coverage gate, a build (so
       # the server's UI smoke test below runs against the real bundle) and the
       # Storybook build, which renders every component and page state.
@@ -109,6 +115,13 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        uses: ./.github/actions/rust-cache
+        with:
+          name: server-api
+          save: true
+
   server-trainer-torch:
     name: Trainer (CPU torch recipes, worker protocol and live worker tests, coverage gate)
     runs-on: ubuntu-latest
@@ -126,6 +139,12 @@ jobs:
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
           install_args: node pnpm python go rust
+
+      - name: Restore the Rust build cache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          name: server-bins
 
       - name: Build Grad for live trainer tests
         run: cargo build --locked --bin grad-server --bin grad-test-stack
@@ -177,6 +196,13 @@ jobs:
           flags: trainer
           files: server/trainer/coverage.xml
 
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        uses: ./.github/actions/rust-cache
+        with:
+          name: server-bins
+          save: true
+
   sdk-codegen:
     name: OpenAPI SDK Codegen
     runs-on: ubuntu-latest
@@ -223,6 +249,12 @@ jobs:
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
           install_args: node pnpm python go rust
+
+      - name: Restore the Rust build cache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          name: server-bins
 
       # The live suites start grad-test-stack (its own Postgres container).
       - name: Build Grad for live tests
@@ -314,11 +346,24 @@ jobs:
         with:
           install_args: rust
 
+      - name: Restore the Rust build cache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          name: native-macos
+
       - name: Build and exercise the native stack
         run: |
           cargo build --locked --bin grad --bin grad-server
           scripts/build-valkey target/debug
           GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        uses: ./.github/actions/rust-cache
+        with:
+          name: native-macos
+          save: true
 
   rust:
     name: Rust server, SDK and CLI (coverage gate)
@@ -363,6 +408,12 @@ jobs:
         uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
         with:
           install_args: node pnpm python rust
+
+      - name: Restore the Rust build cache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          name: rust
 
       - name: Build the dashboard for the native server
         run: |
@@ -435,6 +486,13 @@ jobs:
           flags: rust
           files: lcov.info
 
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        uses: ./.github/actions/rust-cache
+        with:
+          name: rust
+          save: true
+
   stack-smoke:
     name: Compose deployment and Helm on kind (smoke tests)
     runs-on: ubuntu-latest
@@ -471,6 +529,12 @@ jobs:
         with:
           install_args: node pnpm python rust
 
+      - name: Restore the Rust build cache
+        id: rust-cache
+        uses: ./.github/actions/rust-cache
+        with:
+          name: cli
+
       - name: Build the grad CLI
         run: cargo build --locked --bin grad
 
@@ -506,6 +570,13 @@ jobs:
           GRAD_SERVER_IMAGE: grad-smoke-grad-server
           GRAD_TRAINER_IMAGE: grad-smoke-grad-trainer
         run: tests/helm/smoke.sh
+
+      - name: Save the Rust build cache
+        if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        uses: ./.github/actions/rust-cache
+        with:
+          name: cli
+          save: true
 
   packaging:
     name: Docker Compose & Helm Packaging
