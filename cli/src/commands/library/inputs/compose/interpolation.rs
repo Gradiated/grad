@@ -1,9 +1,17 @@
 //! Compose substitutions in local paths. Never evaluate shell commands.
 use super::{BTreeSet, CliError, CliResult, Project};
 
+// Compose also reads defaults used only by the container. Propagate a
+// non-string dependency through aliases until a path needs its exact text.
+#[derive(Clone)]
+enum Expansion {
+    Text(String),
+    NeedsQuote(String),
+}
+
 #[derive(Clone)]
 pub(super) struct DefaultValue {
-    value: String,
+    value: Expansion,
     dependencies: BTreeSet<String>,
 }
 
@@ -64,7 +72,12 @@ impl Project<'_> {
         let mut names = BTreeSet::new();
         let result = self.expand_at(value, 0, &mut names)?;
         self.variables.borrow_mut().extend(names);
-        Ok(result)
+        match result {
+            Expansion::Text(text) => Ok(text),
+            Expansion::NeedsQuote(name) => Err(CliError::usage(format!(
+                "Quote environment.env.{name} in task.toml to specify its exact Compose value"
+            ))),
+        }
     }
 
     pub(super) fn path_hint(&self, expression: &str, error: CliError) -> CliError {
@@ -131,19 +144,18 @@ impl Project<'_> {
         Ok(())
     }
 
-    fn lookup(&self, name: &str, names: &mut BTreeSet<String>) -> CliResult<Option<String>> {
-        // Harbor overlays task variables on the shell using Python str().
-        // Only require explicit spelling when a value affects interpolation.
+    fn lookup(&self, name: &str, names: &mut BTreeSet<String>) -> Option<Expansion> {
         if let Some(value) = self.task_env.get(name) {
-            return crate::commands::envs_verify::harbor_scalar(value).map(Some).ok_or_else(|| {
-                CliError::usage(format!("Quote environment.env.{name} in task.toml to specify its exact Compose value"))
+            return Some(match crate::commands::envs_verify::harbor_scalar(value) {
+                Some(text) => Expansion::Text(text),
+                None => Expansion::NeedsQuote(name.to_owned()),
             });
         }
-        Ok(std::env::var(name).ok().or_else(|| {
+        std::env::var(name).ok().map(Expansion::Text).or_else(|| {
             let default = self.defaults.get(name)?;
             names.extend(default.dependencies.iter().cloned());
             Some(default.value.clone())
-        }))
+        })
     }
 
     fn expand_at(
@@ -151,12 +163,13 @@ impl Project<'_> {
         value: &str,
         depth: usize,
         names: &mut BTreeSet<String>,
-    ) -> CliResult<String> {
+    ) -> CliResult<Expansion> {
         if depth > 64 {
             return Err(CliError::usage("Too many nested Compose path expressions"));
         }
         let mut rest = value;
         let mut result = String::new();
+        let mut deferred = None;
         while let Some((literal, suffix)) = rest.split_once('$') {
             result.push_str(literal);
             if let Some(tail) = suffix.strip_prefix('$') {
@@ -180,12 +193,12 @@ impl Project<'_> {
             let name = &expression[..end];
             rest = &expression[end..];
             names.insert(name.to_owned());
-            let mut var = self.lookup(name, names)?;
+            let mut var = self.lookup(name, names);
             if braced {
                 let (op, tail) = split_expression(rest)?;
                 rest = tail;
                 let op = if let Some(op) = op.strip_prefix(':') {
-                    var = var.filter(|v| !v.is_empty());
+                    var = var.filter(|v| !matches!(v, Expansion::Text(t) if t.is_empty()));
                     op
                 } else {
                     op
@@ -206,10 +219,15 @@ impl Project<'_> {
                     return Err(CliError::usage("Unsupported Compose path expression"));
                 }
             }
-            result.push_str(var.as_deref().unwrap_or_default());
+            match var {
+                Some(Expansion::Text(text)) => result.push_str(&text),
+                // Keep parsing so a later required variable still gets checked.
+                Some(value @ Expansion::NeedsQuote(_)) => deferred = Some(value),
+                None => {}
+            }
         }
         result.push_str(rest);
-        Ok(result)
+        Ok(deferred.unwrap_or(Expansion::Text(result)))
     }
 }
 
@@ -270,7 +288,9 @@ EIGHT="a\\$BASE"
             )
             .unwrap();
         assert!(!project.defaults.contains_key("GRAD_UNSET_TEST"));
-        assert_eq!(project.defaults["GRAD_EMPTY_TEST"].value, "");
+        assert!(
+            matches!(&project.defaults["GRAD_EMPTY_TEST"].value, Expansion::Text(text) if text.is_empty())
+        );
         assert_eq!(
             project.expand("$COLOR $CTX $LABEL").unwrap(),
             "#it's selected/ctx it's plain text"

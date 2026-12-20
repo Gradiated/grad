@@ -725,6 +725,12 @@ mod tests {
         assert_eq!(task.gpu, 1);
         assert_eq!(task.verifier_timeout_s, 900.0);
         assert_eq!(task.agent_timeout_s, 1.0);
+        std::fs::write(
+            &manifest,
+            "[environment]\nimage='alpine'\ngpus=false\ngpu=1",
+        )
+        .unwrap();
+        assert_eq!(parse_harbor_task_dir(root).unwrap().gpu, 0);
         for value in ["'0'", "'nan'", "false", "'broken'"] {
             std::fs::write(
                 &manifest,

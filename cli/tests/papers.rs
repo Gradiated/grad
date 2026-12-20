@@ -1382,6 +1382,55 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
 }
 
 #[test]
+fn compose_runtime_settings_only_need_exact_spelling_when_used_in_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let manifest = env.join("compose.yaml");
+    fs::create_dir(env.join("worker")).unwrap();
+    fs::write(
+        task.join("task.toml"),
+        "[environment]\ngpus=false\n[environment.env]\nTHRESHOLD=0.5",
+    )
+    .unwrap();
+    fs::write(
+        env.join(".env"),
+        "APP_THRESHOLD=$THRESHOLD\nALIAS=$APP_THRESHOLD",
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let config = |context: &str| {
+        fs::write(&manifest, format!("services:\n  main:\n    build: {context}\n    environment:\n      APP_THRESHOLD: $APP_THRESHOLD\n")).unwrap();
+    };
+    config("./worker");
+    assert_eq!(
+        run(root, &args)["harbor"]["compose_path_variables"],
+        serde_json::json!([])
+    );
+    config("${ALIAS:+worker}");
+    run(root, &args);
+    config("${ALIAS}");
+    assert_error(root, &args, "Quote environment.env.THRESHOLD");
+    fs::write(
+        env.join(".env"),
+        "APP_THRESHOLD=$THRESHOLD\nALIAS=$APP_THRESHOLD\nALIAS=worker",
+    )
+    .unwrap();
+    assert_eq!(
+        run(root, &args)["harbor"]["compose_path_variables"],
+        serde_json::json!(["ALIAS"])
+    );
+    fs::write(
+        env.join(".env"),
+        "APP_THRESHOLD=$THRESHOLD${GRAD_REQUIRED_SETTING:?missing}",
+    )
+    .unwrap();
+    assert_error(root, &args, "Set GRAD_REQUIRED_SETTING");
+}
+
+#[test]
 fn harbor_rejects_nonfinite_resources_before_launch() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
