@@ -57,6 +57,24 @@ pub struct StructuralTaskSummary {
 
 struct TaskConfig(toml::Table);
 
+// Harbor uses Python float() and int(), which allow underscores between digits.
+fn harbor_number<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let text = text.trim();
+    if !text.contains('_') {
+        return text.parse().ok();
+    }
+    let bytes = text.as_bytes();
+    for (i, _) in text.match_indices('_') {
+        if i == 0
+            || !bytes[i - 1].is_ascii_digit()
+            || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
+            return None;
+        }
+    }
+    text.replace('_', "").parse().ok()
+}
+
 impl TaskConfig {
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
         text.parse().map(Self)
@@ -85,7 +103,7 @@ impl TaskConfig {
                 TomlVal::Float(n) => Some(*n),
                 TomlVal::Integer(n) => Some(*n as f64),
                 TomlVal::Boolean(b) => Some(f64::from(*b)),
-                TomlVal::String(s) => s.trim().parse::<f64>().ok(),
+                TomlVal::String(s) => harbor_number(s),
                 _ => None,
             };
             return number.filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| {
@@ -341,7 +359,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         Some(TomlVal::Integer(v)) => u32::try_from(*v).ok(),
         Some(TomlVal::Boolean(v)) => Some(u32::from(*v)),
         Some(TomlVal::Float(v)) if (0.0..=u32::MAX as f64).contains(v) => Some(*v as u32),
-        Some(TomlVal::String(s)) => s.trim().parse::<u32>().ok(),
+        Some(TomlVal::String(s)) => harbor_number(s),
         _ => None,
     }
     .ok_or_else(|| {
@@ -752,7 +770,28 @@ mod tests {
         let task = parse_harbor_task_dir(root).unwrap();
         assert_eq!(task.disk_mb, 1);
         assert_eq!(task.shm_size_mb, Some(1));
-        for value in ["'0'", "'nan'", "false", "'broken'"] {
+        std::fs::write(
+            &manifest,
+            "[environment]\nimage='alpine'\ncpus='0.2_5'\ngpus='0_1'\n[agent]\ntimeout_sec='1_000'\n[verifier]\ntimeout_s='1e0_2'",
+        )
+        .unwrap();
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.cpus, 0.25);
+        assert_eq!(task.gpu, 1);
+        assert_eq!(task.agent_timeout_s, 1000.0);
+        assert_eq!(task.verifier_timeout_s, 100.0);
+        for value in [
+            "'0'",
+            "'nan'",
+            "false",
+            "'broken'",
+            "'_1'",
+            "'1_'",
+            "'1__2'",
+            "'1_.2'",
+            "'1e_2'",
+            "'1_0e999'",
+        ] {
             std::fs::write(
                 &manifest,
                 format!("[environment]\nimage='alpine'\ncpus={value}\ncpu=2"),

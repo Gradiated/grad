@@ -44,6 +44,9 @@ fn env_value(raw: &str, lines: &mut std::str::Lines<'_>) -> CliResult<String> {
             }
             match (quote, c) {
                 ('\'', '$') => value.push_str("$$"),
+                // Single quotes preserve backslash pairs. Only an unpaired
+                // backslash escapes the following apostrophe.
+                ('\'', '\\') if chars.next_if_eq(&'\\').is_some() => value.push_str(r"\\"),
                 ('\'', '\\') if chars.next_if_eq(&'\'').is_some() => value.push('\''),
                 ('"', '\\') => match chars.next() {
                     Some('$') => value.push_str("$$"),
@@ -267,6 +270,8 @@ mod tests {
                 r#"
 # A comment with an apostrophe shouldn't change quoting
 COLOR=#it's
+CACHE='C:\logs\\'
+ODD='left\\\'right'
 GRAD_UNSET_TEST
 GRAD_EMPTY_TEST=
 CTX=$BASE/ctx
@@ -287,6 +292,8 @@ EIGHT="a\\$BASE"
                 &BTreeSet::new(),
             )
             .unwrap();
+        assert_eq!(project.expand("$CACHE").unwrap(), r"C:\logs\\");
+        assert_eq!(project.expand("$ODD").unwrap(), r"left\\'right");
         assert!(!project.defaults.contains_key("GRAD_UNSET_TEST"));
         assert!(
             matches!(&project.defaults["GRAD_EMPTY_TEST"].value, Expansion::Text(text) if text.is_empty())
