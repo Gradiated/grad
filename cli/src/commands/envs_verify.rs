@@ -77,15 +77,21 @@ fn harbor_number<T: std::str::FromStr>(text: &str) -> Option<T> {
     text.replace('_', "").parse().ok()
 }
 
-fn unsupported_datetime(value: &TomlVal) -> bool {
+fn unsupported_datetime(value: &TomlVal) -> Option<String> {
     match value {
-        TomlVal::Datetime(dt) => {
-            dt.date.is_some_and(|date| date.year == 0)
-                || dt.time.is_some_and(|time| time.second >= 60)
+        TomlVal::Datetime(dt)
+            if dt.date.is_some_and(|date| date.year == 0)
+                || dt.time.is_some_and(|time| time.second >= 60) =>
+        {
+            Some(String::new())
         }
-        TomlVal::Array(items) => items.iter().any(unsupported_datetime),
-        TomlVal::Table(table) => table.values().any(unsupported_datetime),
-        _ => false,
+        TomlVal::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
+            unsupported_datetime(item).map(|suffix| format!("[{i}]{suffix}"))
+        }),
+        TomlVal::Table(table) => table.iter().find_map(|(key, item)| {
+            unsupported_datetime(item).map(|suffix| format!(".{key}{suffix}"))
+        }),
+        _ => None,
     }
 }
 
@@ -94,10 +100,12 @@ impl TaskConfig {
         let table: toml::Table = text.parse()?;
         // Python datetime cannot represent year zero or leap seconds, even
         // inside a list or a table that the task never references.
-        if table.values().any(unsupported_datetime) {
-            return Err(serde::de::Error::custom(
-                "Harbor requires years 0001–9999 and seconds 00–59",
-            ));
+        for (key, value) in &table {
+            if let Some(suffix) = unsupported_datetime(value) {
+                return Err(serde::de::Error::custom(format!(
+                    "{key}{suffix}: Harbor requires years 0001–9999 and seconds 00–59"
+                )));
+            }
         }
         Ok(Self(table))
     }

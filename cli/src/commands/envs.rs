@@ -446,8 +446,24 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         return Err(CliError::usage(format!("path '{}' does not exist", a.path)));
     };
 
-    // Always run pure-Rust structural validation first (zero Python needed).
-    let (all_tasks, warnings) = validate_directory_native(&root)?;
+    // Report paths as they appear after "envs pull", including a single
+    // wrapper directory that unwrapped_root skips for execution.
+    let display = |message: String| {
+        let Some(tmp) = &download else { return message };
+        let prefix = tmp.path.to_string_lossy();
+        let Some((before, rest)) = message.split_once(prefix.as_ref()) else {
+            return message;
+        };
+        let (path, after) = rest.split_at(rest.find(':').unwrap_or(rest.len()));
+        let path = path.replace(std::path::MAIN_SEPARATOR, "/");
+        format!("{before}{}{path}{after}", a.path)
+    };
+
+    let (all_tasks, warnings) = validate_directory_native(&root).map_err(|mut err| {
+        err.message = display(err.message);
+        err
+    })?;
+    let warnings: Vec<_> = warnings.into_iter().map(display).collect();
     let selected = a
         .task
         .as_deref()
@@ -465,28 +481,17 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     let mut failures = Vec::new();
     let mut summaries = Vec::new();
     for task in tasks {
-        // Keep the unpacked path for execution, but report a location that
-        // survives cleanup of the temporary download.
-        let path = if download.is_some() {
-            let relative = task
-                .path
-                .strip_prefix(&root)
-                .expect("task under bundle root");
-            if relative.as_os_str().is_empty() {
-                PathBuf::from(&a.path)
-            } else {
-                local_path.join(relative)
-            }
-        } else {
-            task.path.clone()
-        };
         let error = match task.compose_env_policy() {
             Ok(minimum) => {
                 min_policy = min_policy.max(minimum);
                 None
             }
             Err(err) => {
-                let message = format!("{}: {}", path.join("task.toml").display(), err.message);
+                let message = format!(
+                    "{}: {}",
+                    display(task.path.join("task.toml").display().to_string()),
+                    err.message
+                );
                 failures.push(message.clone());
                 Some(message)
             }
@@ -506,7 +511,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         }
         summaries.push(StructuralTaskSummary {
             name: task.name.clone(),
-            path: path.display().to_string(),
+            path: display(task.path.display().to_string()),
             mode: task.mode.clone(),
             has_tests: task.has_tests,
             has_solution: task.has_solution,

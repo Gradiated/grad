@@ -507,6 +507,8 @@ fn harbor_rejects_settings_python_cannot_parse_before_shell_or_oracle() {
     for value in [
         "{ a = 1, }",
         "16:01",
+        "24:00:00",
+        "00:60:00",
         "23:59:60",
         "0000-01-01",
         "[{ t = 23:59:60 }]",
@@ -528,6 +530,66 @@ fn harbor_rejects_settings_python_cannot_parse_before_shell_or_oracle() {
             );
             assert_eq!(code, 2, "{value}: {stderr}");
             assert!(stderr.contains("Invalid TOML"), "{value}: {stderr}");
+            if value.starts_with('[') {
+                assert!(stderr.contains("environment.env.OPTIONS[0].t"), "{stderr}");
+            }
+        }
+    }
+}
+
+fn serve_suite(sb: &Sandbox) -> (MockServer, MockServer) {
+    let bundle = grad_sdk::pack_environment_dir(&sb.path("suite")).unwrap();
+    let digest = grad_sdk::sha256_hex(&bundle);
+    let storage = MockServer::start(move |_| Reply::Full {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/gzip".into())],
+        body: bundle.clone(),
+    });
+    let bundle_url = format!("{}/bundle/suite.tar.gz", storage.url);
+    let api = MockServer::start(move |r| match r.path() {
+        "/v1/environments/suite%40v2" => {
+            let mut env = sample_env("suite", "v2");
+            env["bundle_sha256"] = json!(digest);
+            env["bundle_url"] = json!(bundle_url);
+            Reply::json(200, env)
+        }
+        _ => Reply::problem(404, "not_found", "missing"),
+    });
+    (storage, api)
+}
+
+#[test]
+fn registered_verify_preserves_the_single_task_directory() {
+    let sb = Sandbox::new("wrapped-task");
+    std::fs::create_dir_all(sb.path("suite/nested/environment")).unwrap();
+    std::fs::write(sb.path("suite/nested/instruction.md"), "Fix it").unwrap();
+    std::fs::write(
+        sb.path("suite/nested/environment/compose.yaml"),
+        "services:\n  main: {image: alpine}",
+    )
+    .unwrap();
+    for value in ["0000-01-01", "'private-path'"] {
+        std::fs::write(
+            sb.path("suite/nested/task.toml"),
+            format!("[environment.env]\nPATH = {value}"),
+        )
+        .unwrap();
+        let (_storage, api) = serve_suite(&sb);
+        let (code, _, stderr) = run(
+            sb.grad(Some(&api.url)),
+            &["envs", "verify", "suite@v2", "--json"],
+        );
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("suite@v2/nested/task.toml"), "{stderr}");
+        assert!(!stderr.contains("grad-env-"), "{stderr}");
+        if value == "0000-01-01" {
+            assert!(stderr.contains("environment.env.PATH"), "{stderr}");
+        } else {
+            let result: Value = serde_json::from_str(&stderr).unwrap();
+            assert_eq!(
+                result["error"]["details"]["tasks"][0]["path"],
+                "suite@v2/nested"
+            );
         }
     }
 }
@@ -573,24 +635,9 @@ fn structural_verify_reports_all_compose_migrations_before_execution() {
     assert_eq!(code, 2, "{stderr}");
     assert_eq!(stdout.matches("FAIL ").count(), 2, "{stdout}");
     assert_eq!(stdout.matches("OK   shared").count(), 1);
+    let stdout = stdout.replace(std::path::MAIN_SEPARATOR, "/");
     assert!(stdout.contains("first/task.toml") && stdout.contains("second/task.toml"));
-    let bundle = grad_sdk::pack_environment_dir(&sb.path("suite")).unwrap();
-    let digest = grad_sdk::sha256_hex(&bundle);
-    let storage = MockServer::start(move |_| Reply::Full {
-        status: 200,
-        headers: vec![("Content-Type".into(), "application/gzip".into())],
-        body: bundle.clone(),
-    });
-    let bundle_url = format!("{}/bundle/suite.tar.gz", storage.url);
-    let api = MockServer::start(move |r| match r.path() {
-        "/v1/environments/suite%40v2" => {
-            let mut env = sample_env("suite", "v2");
-            env["bundle_sha256"] = json!(digest);
-            env["bundle_url"] = json!(bundle_url);
-            Reply::json(200, env)
-        }
-        _ => Reply::problem(404, "not_found", "missing"),
-    });
+    let (_storage, api) = serve_suite(&sb);
     let (code, _, stderr) = run(
         sb.grad(Some(&api.url)),
         &["envs", "verify", "suite@v2", "--json"],

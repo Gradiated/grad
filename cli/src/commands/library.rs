@@ -64,8 +64,8 @@ struct Paper {
 
 impl Paper {
     fn parse(source: &str) -> CliResult<Self> {
-        let p: Self =
-            toml::from_str(source).map_err(|e| CliError::usage(format!("paper.toml: {e}")))?;
+        let p: Self = library_toml::from_str(source)
+            .map_err(|e| CliError::usage(format!("paper.toml: {e}")))?;
         p.validate()?;
         for name in p.experiments.keys() {
             validate_slug(name)?;
@@ -162,8 +162,8 @@ fn benchmark(path: &Path) -> CliResult<Benchmark> {
     };
     let raw = fs::read_to_string(&path)
         .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
-    let b: Benchmark =
-        toml::from_str(&raw).map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
+    let b: Benchmark = library_toml::from_str(&raw)
+        .map_err(|e| CliError::usage(format!("{}: {e}", path.display())))?;
     validate_slug(&b.dataset)?;
     if b.sampler_max_cost_usd
         .is_some_and(|x| !x.is_finite() || x <= 0.)
@@ -491,6 +491,28 @@ async fn execute(ctx: &Ctx, script: &str, torch: bool, plan: serde_json::Value) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paper_experiments_accept_toml_11_inline_tables() {
+        let paper = Paper::parse(
+            r#"
+name = "example"
+model = "small"
+dataset = "sample"
+benchmarks = []
+variants = ["baseline"]
+steps = 1
+group_size = 2
+max_tokens = 20
+seed = 42
+max_cost_usd = 1.0
+experiments = { trial = { variants = ["one"], }, }
+"#,
+        )
+        .unwrap();
+        assert_eq!(paper.select(Some("trial")).unwrap().variants, ["one"]);
+    }
+
     #[test]
     fn sampler_budget_is_explicit_and_bounded() {
         let dir = tempfile::tempdir().unwrap();
