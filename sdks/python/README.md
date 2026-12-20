@@ -324,6 +324,11 @@ evaluation, including references and metadata. The eval pins the version returne
 by the upload. Reuse an `idempotency_key` to resume the same selection, or pass
 a named dataset and version to share a fixed test set across many evaluations.
 
+Agent evals save `thinking` and `preserve_thinking` with the evaluation. A resume
+uses the stored values. To change either setting, start a new evaluation with a
+fresh key. Older evaluations with no recorded mode cannot establish which
+setting was originally used.
+
 ## Running an editable example
 
 Install Git, uv and the Grad CLI. Run `grad papers list` to browse the public catalog.

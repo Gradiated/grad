@@ -258,6 +258,15 @@ impl Library {
         Ok(target)
     }
 
+    fn legacy_driver(&self, prefix: &str) -> bool {
+        let runtime = format!("{prefix}runtime/");
+        self.is_file(&format!("{prefix}paper.toml"))
+            && !self
+                .files
+                .contains_key(format!("{prefix}runtime").as_bytes())
+            && !self.paths().any(|path| path.starts_with(&runtime))
+    }
+
     fn checkout(&self, name: &str, root: &Path) -> CliResult<()> {
         let prefix = format!("papers/{name}/");
         if !self.is_file(&format!("{prefix}train.py")) {
@@ -265,13 +274,7 @@ impl Library {
                 "Unknown project '{name}'. Run grad papers list."
             )));
         }
-        let runtime = format!("{prefix}runtime/");
-        if self.is_file(&format!("{prefix}paper.toml"))
-            && !self.paths().any(|path| path.starts_with(&runtime))
-            && !self
-                .files
-                .contains_key(format!("{prefix}runtime").as_bytes())
-        {
+        if self.legacy_driver(&prefix) {
             return Err(CliError::usage("This checkout uses the old paper driver. Use a current OpenFrontier checkout or the matching preview CLI."));
         }
         self.copy(&prefix, root)?;
@@ -362,7 +365,10 @@ pub(super) fn list(ctx: &Ctx, src: LibrarySource) -> CliResult {
         .paths()
         .filter_map(|path| {
             let name = path.strip_prefix("papers/")?.strip_suffix("/train.py")?;
-            (validate_slug(name).is_ok() && lib.is_file(path)).then(|| name.to_owned())
+            (validate_slug(name).is_ok()
+                && lib.is_file(path)
+                && !lib.legacy_driver(&format!("papers/{name}/")))
+            .then(|| name.to_owned())
         })
         .collect();
     let index = Index {

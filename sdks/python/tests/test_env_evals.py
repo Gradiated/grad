@@ -432,11 +432,11 @@ class EnvEvalClient(unittest.TestCase):
         self.assertTrue(seen and all(x == ("off", False, "low") for x in seen))
 
         # Resume forwards thinking/preserve_thinking too, and invalid values or non-env evals raise.
-        ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, reasoning_effort="medium")
+        ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, thinking=True, preserve_thinking=True, reasoning_effort="medium")
         seen.clear()
         with self.assertRaisesRegex(ValueError, "reasoning_effort"):
             client.evals.resume(ev2.id, env=calc_env(), models=[p], reasoning_effort="low")
-        client.evals.resume(ev2.id, env=calc_env(), models=[p], thinking=True, preserve_thinking=True).wait()
+        client.evals.resume(ev2.id, env=calc_env(), models=[p]).wait()
         self.assertTrue(seen and all(x == ("on", True, "medium") for x in seen))
         with self.assertRaises(ValueError):
             client.evals.create(env=calc_env(), dataset="calc", models=[p], preserve_thinking="bad")  # type: ignore[arg-type]
@@ -444,6 +444,22 @@ class EnvEvalClient(unittest.TestCase):
             client.evals.resume(ev2.id, env=calc_env(), models=[p], preserve_thinking="bad")  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "agent evals"):
             client.evals.create(models=["m1"], dataset="calc", thinking="off")
+
+    def test_thinking_is_pinned_on_benchmark_retry_and_resume(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        benchmark = grad.Benchmark("calc", dataset="calc", env=calc_env(), thinking="off")
+        ev = benchmark.run(client, [policy], idempotency_key="same")
+        self.assertEqual(server.create_bodies[-1]["env"]["thinking"], "off")
+        changed = grad.Benchmark("calc", dataset="calc", env=calc_env(), thinking="on")
+        with self.assertRaisesRegex(ValueError, "thinking='off'"):
+            changed.run(client, [policy], idempotency_key="same")
+        with self.assertRaisesRegex(ValueError, "thinking='off'"):
+            client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking=True)
+        with self.assertRaisesRegex(ValueError, "preserve_thinking=None"):
+            client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True)
+        self.assertEqual(policy.calls, 0)
 
     def test_eval_effort_cannot_change_from_default_on_resume_or_retry(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})

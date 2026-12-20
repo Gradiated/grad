@@ -168,6 +168,17 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
     return out, owned
 
 
+def _eval_thinking(ev: Eval, mode: str | None, preserve: bool | None) -> tuple[str | None, bool | None]:
+    config = ev.raw.get("env") or {}
+    saved_mode = _thinking(config.get("thinking"))
+    saved_preserve = config.get("preserve_thinking")
+    if mode is not None and mode != saved_mode:
+        raise ValueError(f"Eval {ev.id} was created with thinking={saved_mode!r}.")
+    if preserve is not None and preserve != saved_preserve:
+        raise ValueError(f"Eval {ev.id} was created with preserve_thinking={saved_preserve!r}.")
+    return saved_mode, saved_preserve
+
+
 def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:
     # Creation can also return an existing eval when an idempotency key is reused.
     config = ev.raw.get("env")
@@ -340,6 +351,10 @@ def create_env_eval(
             "rubric": rubric.to_wire_items(),
             "env": {"name": type(env).__name__, "max_turns": turns, "fingerprint": env.fingerprint()},
         }
+        if thinking_mode is not None:
+            body["env"]["thinking"] = thinking_mode
+        if preserve_thinking is not None:
+            body["env"]["preserve_thinking"] = preserve_thinking
         if effort is not None:
             body["env"]["reasoning_effort"] = effort
         if name is not None:
@@ -358,6 +373,7 @@ def create_env_eval(
                 raise ValueError("A gate compares against a baseline: pass baseline= (one of the models) or baseline_eval=.")
             body["gate"] = gate.to_wire()
         ev = Eval.from_api(client.wire.create_eval(body, idempotency_key=idempotency_key), client)
+        thinking_mode, preserve_thinking = _eval_thinking(ev, thinking_mode, preserve_thinking)
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,
@@ -409,6 +425,7 @@ def resume_env_eval(
         raw_env = ev.raw.get("env")
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
+        thinking_mode, preserve_thinking = _eval_thinking(ev, thinking_mode, preserve_thinking)
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,

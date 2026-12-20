@@ -367,6 +367,17 @@ pub(crate) async fn prepare(
     }
     if let Some(config) = &request.env {
         crate::trainers::reasoning_effort(config)?;
+        if config
+            .get("thinking")
+            .is_some_and(|mode| !matches!(mode.as_str(), Some("auto" | "on" | "off")))
+            || config
+                .get("preserve_thinking")
+                .is_some_and(|value| !value.is_boolean())
+        {
+            return Err(Problem::invalid(
+                "Expected thinking to be auto, on, or off and preserve_thinking to be a boolean.",
+            ));
+        }
         if text(config, "name").is_empty()
             || config["max_turns"]
                 .as_u64()
@@ -557,9 +568,15 @@ pub(crate) async fn prepare(
             || comparable(&other["rubric"]) != comparable(&json!(items))
             || other["samples"] != samples
             || other["temperature"].as_f64() != Some(temperature)
-            || ["fingerprint", "max_turns", "reasoning_effort"]
-                .iter()
-                .any(|key| other["env"][*key] != request.env.as_ref().unwrap_or(&Value::Null)[*key])
+            || [
+                "fingerprint",
+                "max_turns",
+                "reasoning_effort",
+                "thinking",
+                "preserve_thinking",
+            ]
+            .iter()
+            .any(|key| other["env"][*key] != request.env.as_ref().unwrap_or(&Value::Null)[*key])
         {
             return Err(mismatch());
         }
