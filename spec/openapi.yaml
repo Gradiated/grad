@@ -9,8 +9,11 @@ info:
     act claim and a client_id listed in GRAD_CLOUD_USER_CLIENTS (defaults to
     grad-cli and gradiated-console). Other direct clients receive HTTP 401.
     SDK grants require client_id grad-sdk, no act claim and training:sdk as
-    the only scope. They allow only read and write access to datasets, runs
-    and artifacts, even for admins. MCP delegation requires service:mcp as
+    the only scope. The server grants six effective scopes, even for admins:
+    datasets:read, datasets:write, runs:read, runs:write, artifacts:read and
+    artifacts:write. These apply wherever a route accepts them. Routes that
+    require only authentication are also available.
+    MCP delegation requires service:mcp as
     both client_id and actor (act.sub) with training:mcp as the only scope.
     All three paths check current membership in the token's workspace and
     organization. MCP permissions are limited even for admins.

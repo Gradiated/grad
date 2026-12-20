@@ -397,6 +397,13 @@ func NewTransport(cfg Config) (*Transport, error) {
 		sleep:      cfg.Sleep,
 		rand:       cfg.Rand,
 	}
+	// Defaults are added one value at a time. An empty slice sends nothing,
+	// unlike a per-request override that explicitly clears a header.
+	for name, values := range t.header {
+		if len(values) == 0 {
+			delete(t.header, name)
+		}
+	}
 	if t.timeout <= 0 {
 		t.timeout = DefaultTimeout
 	}
@@ -755,7 +762,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 				try--
 				continue
 			}
-			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, key != "")
+			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, req.Header.Get("Authorization") != "")
 			delay, hinted := ParseRetryAfter(resp.Header, time.Now())
 			// 409 + Retry-After on a keyed request: the first attempt is still running server-side.
 			inProgress := resp.StatusCode == http.StatusConflict && keyed && hinted

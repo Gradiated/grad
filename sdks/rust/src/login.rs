@@ -53,20 +53,28 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                 }
             }
             *cached = None;
-            // Dropping the request detaches the exchange. Keep the lock until
-            // the CLI has saved the rotated login and the grant is cached.
-            tokio::spawn(async move {
-                let grant = timeout(Duration::from_secs(65), exchange(args, session))
-                    .await
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| ERROR.to_owned())?;
-                let renew_at = now + Duration::from_secs(grant.expires_in.saturating_sub(30));
-                *cached = Some((grant.access_token.clone(), renew_at));
-                Ok(Some(grant.access_token))
-            })
-            .await
-            .map_err(|_| ERROR.to_owned())?
+            // A cancelled caller may stop driving its runtime. Keep rotation,
+            // its timeout and the cache lock together on an independent worker.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    let Ok(Some(grant)) = runtime.block_on(async {
+                        timeout(Duration::from_secs(65), exchange(args, session)).await
+                    }) else {
+                        return;
+                    };
+                    let renew_at = now + Duration::from_secs(grant.expires_in.saturating_sub(30));
+                    *cached = Some((grant.access_token.clone(), renew_at));
+                    let _ = send.send(grant.access_token);
+                })
+                .map_err(|_| ERROR.to_owned())?;
+            receive.await.map(Some).map_err(|_| ERROR.to_owned())
         })
     }))
 }

@@ -78,7 +78,22 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     request.abort();
     assert!(request.await.unwrap_err().is_cancelled());
     fs::write(home.join("exchange.continue"), "").unwrap();
-    renewing.models().list().await.unwrap();
+    // Leave the original current-thread runtime idle while a different one
+    // waits for the same grant. The exchange must keep making progress.
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), renewing.models().list())
+                    .await
+                    .expect("renewal stalled on the cancelled caller's runtime")
+                    .unwrap();
+            });
+    })
+    .join()
+    .unwrap();
     assert_eq!(
         fs::read_to_string(home.join("exchange")).unwrap().trim(),
         "rotated"

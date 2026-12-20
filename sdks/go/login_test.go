@@ -125,10 +125,35 @@ func TestExplicitAuthSkipsLogin(t *testing.T) {
 		}
 		if err := transport.DoJSON(context.Background(), generated.RequestSpec{Method: "GET", Path: "/models"}, nil, opts...); err == nil {
 			t.Fatal("expected 401")
+		} else if strings.Contains(err.Error(), "No API key is configured") {
+			t.Fatal("rejected credentials were reported as missing")
 		}
 	}
 	server.Close()
 	if !reflect.DeepEqual(seen, []string{"Bearer override", "Bearer grad_key"}) {
 		t.Fatal("unexpected credential sequence")
+	}
+}
+
+func TestEmptyDefaultHeaderAllowsLogin(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer grada_login" {
+			t.Error("missing login grant")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	for _, values := range [][]string{nil, {}} {
+		transport, err := generated.NewTransport(generated.Config{
+			BaseURL: server.URL,
+			Header:  http.Header{"Authorization": values},
+			Login:   func(context.Context, string) (string, error) { return "grada_login", nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := transport.DoJSON(context.Background(), generated.RequestSpec{Method: "GET", Path: "/models"}, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
