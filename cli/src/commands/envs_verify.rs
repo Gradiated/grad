@@ -77,6 +77,21 @@ fn harbor_number<T: std::str::FromStr>(text: &str) -> Option<T> {
     text.replace('_', "").parse().ok()
 }
 
+fn diagnostic_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return key.to_owned();
+    }
+    // JSON string escaping also works for TOML basic keys, except that
+    // TOML requires DEL to be escaped too.
+    serde_json::Value::from(key)
+        .to_string()
+        .replace('\u{7f}', "\\u007F")
+}
+
 fn unsupported_datetime(value: &TomlVal) -> Option<String> {
     match value {
         TomlVal::Datetime(dt)
@@ -89,7 +104,7 @@ fn unsupported_datetime(value: &TomlVal) -> Option<String> {
             unsupported_datetime(item).map(|suffix| format!("[{i}]{suffix}"))
         }),
         TomlVal::Table(table) => table.iter().find_map(|(key, item)| {
-            unsupported_datetime(item).map(|suffix| format!(".{key}{suffix}"))
+            unsupported_datetime(item).map(|suffix| format!(".{}{suffix}", diagnostic_key(key)))
         }),
         _ => None,
     }
@@ -103,7 +118,8 @@ impl TaskConfig {
         for (key, value) in &table {
             if let Some(suffix) = unsupported_datetime(value) {
                 return Err(serde::de::Error::custom(format!(
-                    "{key}{suffix}: Harbor requires years 0001–9999 and seconds 00–59"
+                    "{}{suffix}: Harbor requires years 0001–9999 and seconds 00–59",
+                    diagnostic_key(key)
                 )));
             }
         }
@@ -883,6 +899,30 @@ mod tests {
         assert_eq!(tasks[0].network, "none");
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains(".git/"));
+    }
+
+    #[test]
+    fn datetime_errors_distinguish_literal_keys_from_dotted_paths() {
+        for (source, expected) in [
+            (
+                r#"[environment.env]
+"options.when" = 0000-01-01
+options.when = 2024-01-01"#,
+                r#"environment.env."options.when""#,
+            ),
+            (
+                r#""a.b" = [{ "time zone" = 23:59:60 }]"#,
+                r#""a.b"[0]."time zone""#,
+            ),
+            (r#""\u007F" = 0000-01-01"#, r#""\u007F""#),
+            (r#"a-b.'x"y' = 0000-01-01"#, r#"a-b."x\"y""#),
+        ] {
+            let error = TaskConfig::parse(source).err().expect("invalid datetime");
+            assert!(
+                error.message().starts_with(&format!("{expected}:")),
+                "{error}"
+            );
+        }
     }
 
     #[test]
