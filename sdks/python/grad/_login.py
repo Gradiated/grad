@@ -1,6 +1,7 @@
 """Access to a CLI-owned login. The CLI alone rotates refresh tokens."""
 
 from concurrent.futures import Future
+from contextlib import contextmanager
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Iterator
 
 from ._errors import GradConfigError
 
@@ -18,8 +20,9 @@ _HELPER_TIMEOUT = 65
 class _Renewal(Future[str | None]):
     def __init__(self) -> None:
         super().__init__()
-        # Allow for subprocess startup and cleanup, even for untimed callers.
+        # Bound followers' waits separately from the lifetime of the CLI.
         self.until = time.monotonic() + _HELPER_TIMEOUT + 5
+        self.helper_lock = threading.Lock()
 
 
 def _windows_cli(path: str) -> str:
@@ -86,22 +89,27 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
 
 
 def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float) -> None:
-    # Rotation may already have consumed the old credential. Give the CLI
-    # the rest of its original budget to save, even across repeated Ctrl-C.
-    while child.returncode is None and time.monotonic() < until:
-        try:
-            _read_output(child, until)
-            return
-        except (KeyboardInterrupt, SystemExit):
-            continue
-        except Exception:
-            break
-    if child.returncode is None:
-        try:
-            child.kill()
-            child.wait(timeout=1)
-        except (OSError, subprocess.TimeoutExpired):
-            pass  # Preserve the caller's interrupt.
+    # Rotation may already have consumed the old credential. Allow one more
+    # Ctrl-C during the save. A third forces a stop, as does an explicit exit.
+    try:
+        for _ in range(2):
+            if child.returncode is not None or time.monotonic() >= until:
+                break
+            try:
+                _read_output(child, until)
+                return
+            except KeyboardInterrupt:
+                continue
+            except Exception:
+                break
+    finally:
+        if child.returncode is None:
+            try:
+                child.kill()
+                child.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                # Preserve the interrupt. Popen handles deferred reaping.
+                pass
 
 
 class CliLogin:
@@ -116,6 +124,16 @@ class CliLogin:
         self._grant: tuple[str, float] | None = None
         self._pending: _Renewal | None = None
 
+    @contextmanager
+    def _guard(self, timeout: float) -> Iterator[bool]:
+        acquired = False
+        try:
+            acquired = self._lock.acquire(timeout=timeout)
+            yield acquired
+        finally:
+            if acquired:
+                self._lock.release()
+
     def _in_flight(self) -> _Renewal | None:
         # Under the login lock, any caller can finish an interrupted publication.
         # Detach before consulting the cache so rejection and expiry still apply.
@@ -123,7 +141,7 @@ class CliLogin:
         if pending is None:
             return None
         if not pending.done():
-            if self._grant is None and time.monotonic() < pending.until:
+            if self._grant is None and (pending.helper_lock.locked() or time.monotonic() < pending.until):
                 return pending
             pending.set_result(self._grant[0] if self._grant else None)
         self._pending = None
@@ -169,15 +187,19 @@ class CliLogin:
                 token = pending.result(timeout=wait)
                 break
             except TimeoutError:
-                if deadline is not None and time.monotonic() >= deadline:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
                     raise
-                if self._lock.acquire(blocking=False):
-                    try:
-                        if self._pending is pending:
+                if not pending.helper_lock.locked() or now >= pending.until:
+                    # At expiry allow a publisher already holding the lock
+                    # to finish, without extending a request's own deadline.
+                    grace = 0.01 if now >= pending.until else 0.0
+                    if deadline is not None:
+                        grace = min(grace, deadline - now)
+                    with self._guard(grace) as acquired:
+                        if acquired and self._pending is pending:
                             self._in_flight()
-                    finally:
-                        self._lock.release()
-                if time.monotonic() >= pending.until and not pending.done():
+                if now >= pending.until and not pending.done():
                     raise GradConfigError(ERROR) from None
         if token is None:
             raise GradConfigError(ERROR)
@@ -185,11 +207,9 @@ class CliLogin:
 
     def _timed(self, rejected: str | None, deadline: float) -> _Renewal:
         wait = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
-        if not self._lock.acquire(timeout=wait):
-            raise TimeoutError("timed out")
-        try:
+        with self._guard(wait) as acquired:
             now = time.monotonic()
-            if now >= deadline:
+            if not acquired or now >= deadline:
                 raise TimeoutError("timed out")
             if active := self._in_flight():
                 return active
@@ -204,8 +224,6 @@ class CliLogin:
             self._grant = None
             self._pending = pending
             return pending
-        finally:
-            self._lock.release()
 
     def _save(self, grant: tuple[str, int], started: float) -> None:
         token, ttl = grant
@@ -222,17 +240,18 @@ class CliLogin:
                 if pending.done():
                     self._pending = None
 
-    def _refresh(self, pending: Future[str | None], started: float) -> None:
+    def _refresh(self, pending: _Renewal, started: float) -> None:
         try:
-            # Timed callers start a worker under this lock. If the caller was
-            # interrupted before registering it, do not rotate the login.
-            with self._lock:
-                if self._pending is not pending:
-                    return
-            grant = self._exchange()
-            with self._lock:
-                if self._pending is pending:
-                    self._save(grant, started)
+            # Cover startup, the exchange and cleanup. A delayed worker must
+            # still own this renewal before it can run the CLI.
+            with pending.helper_lock:
+                with self._lock:
+                    if self._pending is not pending:
+                        return
+                grant = self._exchange()
+                with self._lock:
+                    if self._pending is pending:
+                        self._save(grant, started)
         except Exception:
             # The helper handles credentials. Never forward its exception or
             # traceback to a caller, a shared Future, or threading.excepthook.
