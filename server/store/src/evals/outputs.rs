@@ -127,6 +127,13 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         guard.lock(&tx, id).await?;
+        let settings = match (guard, rows.first()) {
+            (Guard::Client { .. }, Some(row)) => Some(json!({
+                "thinking": row["thinking"].as_str().unwrap_or("auto"),
+                "preserve_thinking": row["preserve_thinking"] == true,
+            })),
+            _ => None,
+        };
         let attempt = match guard {
             Guard::Worker(l) => l.attempt,
             _ => 0,
@@ -146,8 +153,18 @@ impl Store {
             SELECT count(*),coalesce(sum(prompt_tokens::int8+completion_tokens),0)::int8,coalesce(sum(cost_usd),0) FROM inserted",
             &[&id,&attempt,&Value::Array(rows)]).await?;
         let accepted = batch.try_get::<_, i64>(0)? as u64;
-        let generated=tx.query_one("UPDATE grad_evals SET generated=generated+$2,last_output_at=now() WHERE id=$1 RETURNING generated",
-            &[&id,&(accepted as i32)]).await?.try_get(0)?;
+        // A concurrent legacy resume may have pinned a different mode after
+        // validation. Check under the job lock and roll back the entire batch
+        // on conflict. Duplicate-only retries must never change the protocol.
+        let generated = tx.query_opt(
+            "UPDATE grad_evals SET generated=generated+$2,last_output_at=now(),
+                env=CASE WHEN $3::jsonb IS NULL OR $2=0 THEN env ELSE env || $3 END
+             WHERE id=$1 AND ($3::jsonb IS NULL OR (mode='env'
+               AND (NOT (env ? 'thinking') OR env->'thinking'=$3->'thinking')
+               AND (NOT (env ? 'preserve_thinking') OR env->'preserve_thinking'=$3->'preserve_thinking')))
+             RETURNING generated",
+            &[&id, &(accepted as i32), &settings],
+        ).await?.ok_or(StoreError::Conflict)?.try_get(0)?;
         tx.execute("UPDATE grad_jobs SET updated_at=now() WHERE id=$1", &[&id])
             .await?;
         if accepted > 0 && attempt > 0 {

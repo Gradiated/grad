@@ -288,7 +288,7 @@ async fn exercise(url: String) {
         {"id":"q1","prompt":"What is two?","completion":"2","expected_output":"2"},
         {"id":"q2","prompt":"What is six times seven?","completion":"42","expected_output":"42"}
     ]})),200).await;
-    env_eval(&api).await;
+    env_eval(&api, &url).await;
     let store = Store::connect(&url)
         .await
         .unwrap()
@@ -465,7 +465,7 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
     replacement.drain().await;
 }
 
-async fn env_eval(api: &Api) {
+async fn env_eval(api: &Api, url: &str) {
     let body = json!({"name":"agent-test","dataset":"quiz","models":["base","candidate"],
         "env":{"name":"arithmetic","max_turns":2,"thinking":"off","preserve_thinking":false},"baseline":"base","gate":{"max_drop":0.1,"rule":"delta"},
         "rubric":[{"kind":"code","name":"correct"}]});
@@ -540,6 +540,43 @@ async fn env_eval(api: &Api) {
     assert_eq!(results["data"][0]["passed"], true);
     let failures = api.get(&format!("/evals/{id}/failures")).await;
     assert_eq!(failures["data"].as_array().unwrap().len(), 2);
+    let mut defaults = body.clone();
+    defaults["env"] = json!({"name":"arithmetic","max_turns":2});
+    let fresh = check(api.post("/evals", &defaults), 202).await;
+    assert_eq!(fresh["env"]["thinking"], "auto");
+    assert_eq!(fresh["env"]["preserve_thinking"], false);
+    let legacy = fresh["id"].as_str().unwrap();
+    let path = format!("/evals/{legacy}/outputs");
+    check(api.post(&path, &json!({"outputs":rows})), 422).await;
+
+    // Simulate a pre-upgrade eval whose caller confirms the original mode.
+    let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.execute(
+        "UPDATE grad_evals SET env=env-'thinking'-'preserve_thinking' WHERE id=$1",
+        &[&legacy],
+    )
+    .await
+    .unwrap();
+    check(api.post(&path, &json!({"outputs":&rows[..1]})), 200).await;
+    let resumed = api.get(&format!("/evals/{legacy}")).await;
+    assert_eq!(resumed["env"]["thinking"], "off");
+    let mut changed = rows[1].clone();
+    changed["thinking"] = json!("auto");
+    check(api.post(&path, &json!({"outputs":[changed]})), 422).await;
+    check(api.post(&path, &json!({"outputs":&rows[1..]})), 200).await;
+    check(
+        api.post(&format!("/evals/{legacy}/complete"), &json!({})),
+        200,
+    )
+    .await;
+    defaults.as_object_mut().unwrap().remove("baseline");
+    defaults["baseline_eval"] = json!({"id":legacy,"model":"base"});
+    check(api.post("/evals/plan", &defaults), 422).await;
+    defaults["env"]["thinking"] = json!("off");
+    check(api.post("/evals/plan", &defaults), 200).await;
     let second = check(api.post("/evals", &body), 202).await;
     let cancel = format!("/evals/{}/cancel", second["id"].as_str().unwrap());
     for _ in 0..2 {
