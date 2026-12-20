@@ -4,7 +4,6 @@
 use grad_sdk::Environment;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use toml::Value as TomlVal;
@@ -40,7 +39,7 @@ pub struct ParsedTask {
     pub workdir: String,
     pub agent_timeout_s: f64,
     pub verifier_timeout_s: f64,
-    pub env: BTreeMap<String, String>,
+    pub env: toml::Table,
     pub has_tests: bool,
     pub has_solution: bool,
     pub tests_dir: PathBuf,
@@ -104,7 +103,7 @@ impl TaskConfig {
     }
 }
 
-fn config_string(value: &TomlVal) -> String {
+pub(super) fn config_string(value: &TomlVal) -> String {
     match value {
         TomlVal::String(s) => s.clone(),
         TomlVal::Array(items) => items
@@ -118,8 +117,8 @@ fn config_string(value: &TomlVal) -> String {
 
 fn parse_memory_mb(val: Option<&TomlVal>, default: u64) -> u64 {
     match val {
-        Some(TomlVal::Integer(v)) if *v > 0 => *v as u64,
-        Some(TomlVal::Float(v)) if v.is_finite() && *v > 0.0 => (*v).round() as u64,
+        Some(TomlVal::Integer(v)) => (*v).max(1) as u64,
+        Some(TomlVal::Float(v)) => (*v as u64).max(1),
         Some(TomlVal::String(s)) => {
             let clean = s.trim().to_ascii_lowercase();
             let digits: String = clean
@@ -294,27 +293,37 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
             toml_path.display()
         )));
     }
-    let memory_mb = parse_memory_mb(
-        parsed
-            .get("environment", "memory_mb")
-            .or_else(|| parsed.get("environment", "memory")),
-        2048,
-    );
-    let disk_mb = parse_memory_mb(
-        parsed
-            .get("environment", "storage_mb")
-            .or_else(|| parsed.get("environment", "disk_mb")),
-        10240,
-    );
-    let shm_size_mb = parsed
-        .get("environment", "shm_size_mb")
-        .or_else(|| parsed.get("environment", "shm_size"))
-        .map(|v| parse_memory_mb(Some(v), 64));
-    let gpu = parsed
-        .get_f64("environment", "gpus")
-        .or_else(|| parsed.get_f64("environment", "gpu"))
-        .map(|v| v.max(0.0) as u32)
-        .unwrap_or(0);
+    // Resolve aliases before validation, just as the Harbor loader does.
+    let resource = |key: &str, alias: &str| -> CliResult<Option<&TomlVal>> {
+        for name in [key, alias] {
+            if let Some(value) = parsed.get("environment", name) {
+                if value.as_float().is_some_and(|v| !v.is_finite()) {
+                    return Err(CliError::usage(format!(
+                        "{}: environment.{name} must be finite",
+                        toml_path.display()
+                    )));
+                }
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
+    };
+    let memory_mb = parse_memory_mb(resource("memory_mb", "memory")?, 2048);
+    let disk_mb = parse_memory_mb(resource("storage_mb", "disk_mb")?, 10240);
+    let shm_size_mb = resource("shm_size_mb", "shm_size")?.map(|v| parse_memory_mb(Some(v), 64));
+    let gpu = match resource("gpus", "gpu")? {
+        None => Some(0),
+        Some(TomlVal::Integer(v)) => u32::try_from(*v).ok(),
+        Some(TomlVal::Float(v)) if (0.0..=u32::MAX as f64).contains(v) => Some(*v as u32),
+        Some(TomlVal::String(s)) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        CliError::usage(format!(
+            "{}: environment.gpus must be a non-negative integer",
+            toml_path.display()
+        ))
+    })?;
 
     let allow_internet = parsed
         .get_bool("environment", "allow_internet")
@@ -391,10 +400,8 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
     let env = parsed
         .get("environment", "env")
         .and_then(TomlVal::as_table)
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| (k.clone(), config_string(v)))
-        .collect();
+        .cloned()
+        .unwrap_or_default();
 
     let mode = if compose_file.is_some() {
         "compose"
@@ -531,7 +538,7 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
             workdir,
             agent_timeout_s: 600.0,
             verifier_timeout_s: 300.0,
-            env: BTreeMap::new(),
+            env: toml::Table::new(),
             has_tests: tests_dir.join("test.sh").is_file(),
             has_solution: solution_dir.join("solve.sh").is_file(),
             tests_dir,
@@ -780,10 +787,10 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].workdir, "/opt/app");
         assert_eq!(tasks[0].network, "egress_allowlist");
-        assert_eq!(tasks[0].env.get("FOO").map(String::as_str), Some("bar"));
-        assert_eq!(tasks[0].env.get("NUM").map(String::as_str), Some("3"));
-        assert_eq!(tasks[0].env.get("FLAG").map(String::as_str), Some("true"));
-        assert_eq!(tasks[0].env.get("LIST").map(String::as_str), Some("a,b"));
+        assert_eq!(tasks[0].env["FOO"].as_str(), Some("bar"));
+        assert_eq!(tasks[0].env["NUM"].as_integer(), Some(3));
+        assert_eq!(tasks[0].env["FLAG"].as_bool(), Some(true));
+        assert_eq!(config_string(&tasks[0].env["LIST"]), "a,b");
         assert_eq!(tasks[1].mode, "compose");
         assert_eq!(tasks[1].network, "full");
         assert_eq!(tasks[1].primary_service.as_deref(), Some("client"));

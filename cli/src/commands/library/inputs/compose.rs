@@ -18,7 +18,7 @@ struct Project<'a> {
     root: &'a Path,
     suite: &'a Path,
     boundary: PathBuf,
-    task_env: &'a BTreeMap<String, String>,
+    task_env: &'a toml::Table,
     defaults: BTreeMap<String, interpolation::DefaultValue>,
     variables: &'a RefCell<BTreeSet<String>>,
 }
@@ -28,7 +28,7 @@ impl Inputs {
         &mut self,
         manifest: &Path,
         suite: &Path,
-        task_env: &BTreeMap<String, String>,
+        task_env: &toml::Table,
     ) -> CliResult<()> {
         let root = manifest.parent().unwrap();
         let variables = RefCell::default();

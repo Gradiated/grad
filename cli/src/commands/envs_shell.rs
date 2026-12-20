@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::envs_verify::{
-    download_registered_env, validate_directory_native, ParsedTask, TempEnvDir,
+    config_string, download_registered_env, validate_directory_native, ParsedTask, TempEnvDir,
 };
 use super::Ctx;
 use crate::cli::EnvShellArgs;
@@ -257,7 +257,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         run.args(["--shm-size", &format!("{}m", shm)]);
     }
     for (k, v) in &task.env {
-        run.args(["-e", &format!("{}={}", k, v)]);
+        run.args(["-e", &format!("{}={}", k, config_string(v))]);
     }
     run.args([&image, "sleep", "infinity"]);
     let out = run.output().map_err(|e| {

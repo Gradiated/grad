@@ -100,6 +100,26 @@ impl Project<'_> {
         Ok(())
     }
 
+    fn lookup(&self, name: &str, names: &mut BTreeSet<String>) -> CliResult<Option<String>> {
+        // Harbor overlays task variables on the shell using Python str().
+        // Only require explicit spelling when a value affects interpolation.
+        if let Some(value) = self.task_env.get(name) {
+            return match value {
+                toml::Value::String(s) => Ok(Some(s.clone())),
+                toml::Value::Integer(n) => Ok(Some(n.to_string())),
+                toml::Value::Boolean(b) => Ok(Some(if *b { "True" } else { "False" }.into())),
+                _ => Err(CliError::usage(format!(
+                    "Quote environment.env.{name} in task.toml to specify its exact Compose value"
+                ))),
+            };
+        }
+        Ok(std::env::var(name).ok().or_else(|| {
+            let default = self.defaults.get(name)?;
+            names.extend(default.dependencies.iter().cloned());
+            Some(default.value.clone())
+        }))
+    }
+
     fn expand_at(
         &self,
         value: &str,
@@ -134,17 +154,7 @@ impl Project<'_> {
             let name = &expression[..end];
             rest = &expression[end..];
             names.insert(name.to_owned());
-            // The provider overlays task variables on the process environment.
-            let mut var = self
-                .task_env
-                .get(name)
-                .cloned()
-                .or_else(|| std::env::var(name).ok())
-                .or_else(|| {
-                    let default = self.defaults.get(name)?;
-                    names.extend(default.dependencies.iter().cloned());
-                    Some(default.value.clone())
-                });
+            let mut var = self.lookup(name, names)?;
             if braced {
                 let (op, tail) = split_expression(rest)?;
                 rest = tail;
@@ -198,7 +208,7 @@ mod tests {
 
     #[test]
     fn env_file_dollars_follow_compose_quoting() {
-        let vars = BTreeMap::from([("BASE".to_owned(), "selected".to_owned())]);
+        let vars = toml::Table::from_iter([("BASE".to_owned(), toml::Value::from("selected"))]);
         let mut project = Project {
             dir: ".".into(),
             root: Path::new("."),

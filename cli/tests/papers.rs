@@ -1297,6 +1297,77 @@ fn compose_context_fallback_preserves_literal_dollars() {
 }
 
 #[test]
+fn compose_task_variables_use_harbor_values_for_the_build_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let manifest = task.join("task.toml");
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    build: ${CTX}\n",
+    )
+    .unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    for (value, path) in [
+        ("true", "True"),
+        ("false", "False"),
+        ("42", "42"),
+        ("'1e-05'", "1e-05"),
+    ] {
+        fs::write(
+            &manifest,
+            format!("[environment]\nenv = {{ CTX = {value}, UNUSED = ['a'] }}"),
+        )
+        .unwrap();
+        let context = env.join(path);
+        fs::create_dir(&context).unwrap();
+        let before = digest();
+        fs::write(context.join("Dockerfile"), "FROM scratch").unwrap();
+        assert_ne!(before, digest(), "{value}");
+        if !env.join(value).exists() {
+            let selected = digest();
+            fs::create_dir(env.join(value)).unwrap();
+            fs::write(env.join(value).join("unselected"), "other").unwrap();
+            assert_eq!(selected, digest(), "{value}");
+        }
+    }
+    for value in ["1e-5", "['x']", "{x = 1}", "2024-01-01"] {
+        fs::write(&manifest, format!("[environment.env]\nCTX = {value}")).unwrap();
+        assert_error(root, &args, "Quote environment.env.CTX");
+    }
+}
+
+#[test]
+fn harbor_rejects_nonfinite_resources_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let manifest = root.join("tasks/one/task.toml");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    for key in [
+        "memory_mb",
+        "memory",
+        "storage_mb",
+        "disk_mb",
+        "shm_size_mb",
+        "shm_size",
+        "gpu",
+        "gpus",
+    ] {
+        for value in ["inf", "-inf", "nan"] {
+            fs::write(&manifest, format!("[environment]\n{key} = {value}")).unwrap();
+            assert_error(root, &args, &format!("environment.{key} must be finite"));
+        }
+    }
+    // A lower-priority alias is never read by the SDK.
+    fs::write(&manifest, "[environment]\nmemory_mb = 512\nmemory = inf").unwrap();
+    run(root, &args);
+}
+
+#[test]
 fn compose_task_env_and_nested_fallbacks_select_the_context() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
