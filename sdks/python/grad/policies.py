@@ -185,7 +185,7 @@ class OpenAI:
         if thinking not in (None, "auto") or (pinned and preserve_thinking):
             raise ValueError(
                 "policies.OpenAI cannot enforce forced thinking modes or pinned preserve_thinking=True. "
-                "To resume, use a policy for the same model and label that implements the requested settings. "
+                "To resume, use a policy for the same model and label that implements the saved or requested settings. "
                 "Otherwise start a new eval with endpoint defaults."
             )
 

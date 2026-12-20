@@ -681,16 +681,17 @@ pub(super) fn valid_thinking_fields(value: &Value) -> bool {
         && value.get("preserve_thinking").is_none_or(Value::is_boolean)
 }
 
-// A partial pin implies the default for its counterpart. With no pins,
-// the client never attested to a protocol and neither value can be inferred.
+// Only a valid setting pins a protocol. Old raw clients could store nulls
+// or other invalid values, which are not evidence of the default protocol.
 pub(super) fn thinking_settings(env: &Value) -> Option<(&str, bool)> {
-    if env.get("thinking").is_none() && env.get("preserve_thinking").is_none() {
-        return None;
+    let mode = env["thinking"]
+        .as_str()
+        .filter(|m| matches!(*m, "auto" | "on" | "off"));
+    let preserve = env["preserve_thinking"].as_bool();
+    match (mode, preserve) {
+        (None, None) => None,
+        _ => Some((mode.unwrap_or("auto"), preserve.unwrap_or(false))),
     }
-    Some((
-        env["thinking"].as_str().unwrap_or("auto"),
-        env["preserve_thinking"].as_bool().unwrap_or(false),
-    ))
 }
 
 fn same_environment(a: &Value, b: &Value) -> bool {
@@ -727,6 +728,16 @@ mod tests {
         assert!(same_environment(&legacy, &legacy));
         assert!(!same_environment(&legacy, &explicit));
         assert!(!same_environment(&explicit, &legacy));
+        for env in [
+            json!({"max_turns":2, "thinking":null}),
+            json!({"max_turns":2, "preserve_thinking":null}),
+            json!({"max_turns":2, "thinking":null, "preserve_thinking":null}),
+            json!({"max_turns":2, "thinking":true, "preserve_thinking":"false"}),
+        ] {
+            assert!(same_environment(&env, &legacy));
+            assert!(!same_environment(&env, &explicit));
+            assert!(!same_environment(&explicit, &env));
+        }
         explicit["thinking"] = json!("off");
         assert!(!same_environment(&legacy, &explicit));
         explicit["thinking"] = json!("auto");

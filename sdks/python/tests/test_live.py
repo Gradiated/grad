@@ -20,6 +20,7 @@ import os
 import signal
 import re
 import tempfile
+import textwrap
 import unittest
 import urllib.request
 from pathlib import Path
@@ -133,7 +134,8 @@ class SelfHostedLiveTests(_LiveCase):
     def test_readme_snippets_run(self) -> None:
         # The SDK README's Python blocks, run as written (the quickstart uses the dev model).
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-        blocks = [body for _, body in re.findall(r"^(```|~~~)python\n(.*?)^\1$", readme, flags=re.M | re.S)]
+        fences = r"^[ \t]*(```|~~~)python[ \t]*\n(.*?)^[ \t]*\1[ \t]*$"
+        blocks = [textwrap.dedent(body) for _, body in re.findall(fences, readme, flags=re.M | re.S)]
         # Compile every example, including those that require external services,
         # caller-supplied data or the separate CPU and torch worker tests.
         for block in blocks:

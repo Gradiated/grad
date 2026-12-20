@@ -344,10 +344,13 @@ instead, passing the original settings if you supplied them.
 client.evals.resume(eval_id, env=env, models=models).wait()
 ```
 
-Only evaluations missing **both** keys are unpinned. A stored key with a
-legacy `null` value uses its default (`"auto"` or `False`). For unpinned
-evaluations the SDK validates the options with the policy and runs missing
-cells without adding unverified settings to uploaded outputs.
+Legacy evaluations with no valid saved thinking settings are unpinned,
+including those with only `null` values. One valid setting pins both, with
+the default for its missing counterpart. A fresh evaluation can use the
+submitted settings if the server omits them from the response. If an
+unpinned evaluation already has some outputs, `wait()` on a replayed
+creation stops before sampling. Resume by ID with the original options.
+Unpinned resumes leave unverifiable settings out of uploaded outputs.
 With `policies.OpenAI`, omitting
 `preserve_thinking` on these evals forwards all prior reasoning as in 0.7.
 Passing `True` does the same. Explicit `False` removes reasoning from earlier

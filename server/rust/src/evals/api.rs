@@ -570,6 +570,13 @@ mod tests {
     #[test]
     fn legacy_outputs_validate_only_supplied_settings() {
         let eval = json!({"env":{}});
+        for env in [
+            json!({"thinking":null}),
+            json!({"preserve_thinking":null}),
+            json!({"thinking":null,"preserve_thinking":null}),
+        ] {
+            assert!(confirm_settings(&json!({"env":env}), &[json!({})]).is_ok());
+        }
         assert!(confirm_settings(
             &eval,
             &[
@@ -593,12 +600,14 @@ mod tests {
         for (env, mode, preserve) in [
             (json!({"thinking":"off"}), "off", false),
             (json!({"preserve_thinking":true}), "auto", true),
-            // Older raw clients could store nulls. New creates reject them.
-            (json!({"thinking":null}), "auto", false),
-            (json!({"preserve_thinking":null}), "auto", false),
             (
-                json!({"thinking":null,"preserve_thinking":null}),
+                json!({"thinking":null,"preserve_thinking":false}),
                 "auto",
+                false,
+            ),
+            (
+                json!({"thinking":"on","preserve_thinking":null}),
+                "on",
                 false,
             ),
         ] {
