@@ -679,17 +679,22 @@ assert (req["name"], req["dataset"], req["dataset_version"]) == ("repair", "uplo
 provider.close.assert_called_once_with()
 grad.load_harbor.assert_called_once_with(root)
 assert grad.HarborEnvironment.call_args.args[0][0].name == '["x"]'
-assert matcher.from_file.call_args_list[0].args[0] == root / "tests/.dockerignore"
-assert matcher.from_file.call_args_list[1].args[0] == root / "environment/.dockerignore"
+matcher.from_file.assert_called_once_with(root / "tests/.dockerignore")
 client.datasets.push.reset_mock()
-matcher.from_file.side_effect = [None, re.error("invalid character class")]
-with ExitStack() as stack:
-    try:
-        benchmark["harbor_environment"](client, spec, req, stack)
-    except ValueError as exc:
-        assert "environment" in str(exc) and "SDK compatibility" in str(exc)
-    else:
-        raise AssertionError("invalid verifier rules passed preflight")
+for directory in ("tests", "environment"):
+    if directory == "environment":
+        task.spec.compose_file = None
+        task.spec.dockerfile = root / "environment/Dockerfile"
+    matcher.from_file.side_effect = ([None] if directory == "environment" else []) + [
+        re.error("invalid character class")
+    ]
+    with ExitStack() as stack:
+        try:
+            benchmark["harbor_environment"](client, spec, req, stack)
+        except ValueError as exc:
+            assert str(root / directory / ".dockerignore") in str(exc) and "SDK compatibility" in str(exc)
+        else:
+            raise AssertionError("invalid SDK archive rules passed preflight")
 manifest.write_text("[metadata]\nname='renamed'")
 with ExitStack() as stack:
     try:
@@ -2219,6 +2224,28 @@ fn limited_harbor_eval_only_requires_imports_for_selected_tasks() {
     assert_eq!(
         run(root, &args[..6])["harbor"]["requires_compose_imports"],
         true
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn harbor_selection_rejects_non_utf8_symlink_targets_before_json() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let target = root.join(std::ffi::OsStr::from_bytes(b"pool-\xff"));
+    let alias = root.join("tasks/one");
+    fs::rename(&alias, &target).unwrap();
+    symlink(&target, &alias).unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let result = invoke(root, &args);
+    assert_eq!(result.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        message.contains("Use UTF-8 task paths") && message.contains("tasks/one"),
+        "{message}"
     );
 }
 

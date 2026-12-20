@@ -90,15 +90,14 @@ def harbor_environment(client, spec, request, stack):
         # A non-string metadata.name has different reprs in Python and TOML.
         # Keep the CLI's ID for the environment and uploaded records alike.
         tasks.append(replace(loaded[0], name=selected["name"]))
-    # The installed SDK may predate the CLI's glob parser. Fail before
-    # opening a paid session if it cannot pack a verifier or build context.
+    # Local DockerProvider uses the SDK matcher for verifier uploads and
+    # standalone Dockerfile hashing. Compose handles its own build contexts.
     from grad.sandboxes.base import DockerIgnore
 
     for task in tasks:
         roots = [task.tests_dir]
-        manifest = task.spec.compose_file or task.spec.dockerfile
-        if manifest:
-            roots.append(Path(manifest).resolve().parent)
+        if task.spec.dockerfile and not task.spec.compose_file:
+            roots.append(Path(task.spec.dockerfile).resolve().parent)
         for directory in roots:
             try:
                 DockerIgnore.from_file(directory / ".dockerignore")

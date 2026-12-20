@@ -655,6 +655,20 @@ async fn run_sampler(
     out.done(&json!({"eval":ev,"sampler_cost_usd":result["cost_usd"]}))
 }
 
+// A UTF-8 symlink can resolve to a non-UTF-8 directory. Validate the
+// resolved path before serializing it for the Python driver.
+fn harbor_path(path: &Path) -> CliResult<String> {
+    path.canonicalize()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| {
+            CliError::usage(format!(
+                "Use UTF-8 task paths. {} resolves to a non-UTF-8 directory.",
+                path.display()
+            ))
+        })
+}
+
 async fn harbor_eval(
     ctx: &Ctx,
     selected: Option<grad_sdk::Client>,
@@ -703,11 +717,15 @@ async fn harbor_eval(
     }
     let mut selection = Vec::with_capacity(count);
     for task in &tasks {
-        selection.push(json!({"name": task.name, "path": task.path.canonicalize()?, "manifest_sha256": task.manifest_sha256}));
+        selection.push(json!({
+            "name": task.name,
+            "path": harbor_path(&task.path)?,
+            "manifest_sha256": task.manifest_sha256,
+        }));
     }
     let digest = super::library::task_digest(root, &tasks)?;
     let harbor = json!({
-        "root":root.canonicalize()?, "selection":selection, "max_turns": turns, "tools":tools,
+        "root":harbor_path(root)?, "selection":selection, "max_turns": turns, "tools":tools,
         "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,
         "requires_compose_imports":digest.compose_imports,
     });
