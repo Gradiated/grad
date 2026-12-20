@@ -640,17 +640,6 @@ async fn run_sampler(
     if let Some(key) = &a.idempotency_key {
         input["idempotency_key"] = json!(key);
     }
-    // Keep reproducibility inputs in the result. Do not copy credentials,
-    // retry keys, local paths or the contents of hidden tests into it.
-    let protocol = json!({
-        "interaction": if harbor.is_null() { "direct" } else { "harbor" },
-        "aggregation": "mean", "source": input["benchmark_source"],
-        "dataset": input["dataset"], "dataset_version": input["dataset_version"],
-        "tasks_sha256": harbor["tasks_sha256"], "max_turns": harbor["max_turns"],
-        "tools": harbor["tools"], "samples": input["samples"], "limit": input["limit"],
-        "temperature": input["temperature"], "max_tokens": input["max_tokens"],
-        "thinking": "off",
-    });
     let result = super::library::run_python(
         ctx,
         super::library::Driver::Benchmark(c),
@@ -661,6 +650,18 @@ async fn run_sampler(
         .as_str()
         .ok_or_else(|| CliError::usage("Missing benchmark evaluation id"))?;
     let ev = c.evals().get(id).await?;
+    // Keep reproducibility inputs in the result. Do not copy credentials,
+    // retry keys, local paths or the contents of hidden tests into it.
+    let protocol = json!({
+        "interaction": if harbor.is_null() { "direct" } else { "harbor" },
+        "aggregation": "mean", "source": input["benchmark_source"],
+        // Harbor uploads selected instructions under a fresh dataset name.
+        "dataset":ev.task_source.dataset, "dataset_version":ev.task_source.version,
+        "tasks_sha256": harbor["tasks_sha256"], "max_turns": harbor["max_turns"],
+        "tools": harbor["tools"], "samples": input["samples"], "limit": input["limit"],
+        "temperature": input["temperature"], "max_tokens": input["max_tokens"],
+        "thinking": "off",
+    });
     print_summary(out, &ev);
     out.line(format!(
         "Sampler cost: {}",
@@ -689,6 +690,81 @@ fn harbor_path(path: &Path) -> CliResult<String> {
         })
 }
 
+#[derive(serde::Serialize)]
+struct HarborInputs {
+    root: String,
+    selection: Vec<Value>,
+    tasks_sha256: String,
+    compose_path_variables: Vec<String>,
+    requires_compose_imports: bool,
+    requires_compose_env_filter: bool,
+    min_compose_env_filter_version: u8,
+}
+
+// The bundled Python driver calls this same offline planner after sampler
+// startup. No credentials, model resolution or Python execution are needed.
+pub(crate) fn recheck_harbor(root: &Path, limit: &str) -> CliResult {
+    let limit = match limit {
+        "all" => None,
+        n => Some(
+            n.parse()
+                .map_err(|_| CliError::usage("Invalid task limit"))?,
+        ),
+    };
+    let inputs = harbor_inputs(root, limit)?;
+    println!(
+        "{}",
+        json!({"tasks_sha256": inputs.tasks_sha256, "selection": inputs.selection})
+    );
+    Ok(())
+}
+
+fn harbor_inputs(root: &Path, limit: Option<usize>) -> CliResult<HarborInputs> {
+    let (mut tasks, _) = super::envs_verify::validate_directory_native(root)?;
+    if tasks.is_empty()
+        || tasks.iter().any(|t| {
+            !t.has_tests
+                || !t.path.join("task.toml").is_file()
+                || !t.path.join("instruction.md").is_file()
+        })
+    {
+        return Err(CliError::usage(
+            "Each Harbor task needs task.toml, instruction.md and tests/test.sh.",
+        ));
+    }
+    // Select once. The driver loads exactly these directories and verifies
+    // their IDs instead of rediscovering, sorting and limiting the suite.
+    tasks.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+    if let Some(limit) = limit {
+        tasks.truncate(limit);
+    }
+    let count = tasks.len();
+    if let Some(pair) = tasks.windows(2).find(|pair| pair[0].name == pair[1].name) {
+        return Err(CliError::usage(format!(
+            "Duplicate Harbor task name: {}",
+            pair[0].name
+        )));
+    }
+    let mut selection = Vec::with_capacity(count);
+    for task in &tasks {
+        selection.push(json!({
+            "name": task.name,
+            "path": harbor_path(&task.path)?,
+            "manifest_sha256": task.manifest_sha256,
+        }));
+    }
+    let digest = super::library::task_digest(root, &tasks)?;
+    Ok(HarborInputs {
+        root: harbor_path(root)?,
+        selection,
+        tasks_sha256: digest.sha256,
+        compose_path_variables: digest.compose_variables,
+        requires_compose_imports: digest.compose_imports,
+        requires_compose_env_filter: digest.min_compose_policy > 0,
+        min_compose_env_filter_version: digest.min_compose_policy,
+    })
+}
+
 async fn harbor_eval(
     ctx: &Ctx,
     selected: Option<grad_sdk::Client>,
@@ -710,60 +786,25 @@ async fn harbor_eval(
     {
         return Err(CliError::usage("Harbor uses task verifiers. Use positive limits, samples and token budgets without rubric or gate overrides."));
     }
-    let (mut tasks, _) = super::envs_verify::validate_directory_native(root)?;
-    if tasks.is_empty()
-        || tasks.iter().any(|t| {
-            !t.has_tests
-                || !t.path.join("task.toml").is_file()
-                || !t.path.join("instruction.md").is_file()
-        })
-    {
-        return Err(CliError::usage(
-            "Each Harbor task needs task.toml, instruction.md and tests/test.sh.",
-        ));
-    }
-    // Select once. The driver loads exactly these directories and verifies
-    // their IDs instead of rediscovering, sorting and limiting the suite.
-    tasks.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
-    if let Some(limit) = a.limit {
-        tasks.truncate(limit as usize);
-    }
-    let count = tasks.len();
-    if let Some(pair) = tasks.windows(2).find(|pair| pair[0].name == pair[1].name) {
-        return Err(CliError::usage(format!(
-            "Duplicate Harbor task name: {}",
-            pair[0].name
-        )));
-    }
-    let mut selection = Vec::with_capacity(count);
-    for task in &tasks {
-        selection.push(json!({
-            "name": task.name,
-            "path": harbor_path(&task.path)?,
-            "manifest_sha256": task.manifest_sha256,
-        }));
-    }
-    let digest = super::library::task_digest(root, &tasks)?;
-    let harbor = json!({
-        "root":harbor_path(root)?, "selection":selection, "max_turns": turns, "tools":tools,
-        "interaction":"harbor", "aggregation":"mean", "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,
-        "requires_compose_imports":digest.compose_imports,
-        "requires_compose_env_filter":digest.min_compose_policy > 0,
-        "min_compose_env_filter_version":digest.min_compose_policy,
-    });
+    let inputs = harbor_inputs(root, a.limit.map(|n| n as usize))?;
+    let mut harbor = json!(inputs);
+    harbor["interaction"] = json!("harbor");
+    harbor["aggregation"] = json!("mean");
+    harbor["max_turns"] = json!(turns);
+    harbor["tools"] = json!(tools);
     if a.plan {
+        let count = inputs.selection.len();
         ctx.out.line(format!(
             "{} · {count} local Harbor tasks · {tools} · up to {turns} turns · ${budget:.2} sampler cap",
             req.dataset
         ));
-        if !digest.compose_variables.is_empty() {
-            ctx.out.line(format!(
-                "Compose path variables: {}",
-                digest.compose_variables.join(", ")
-            ));
+        let variables = &inputs.compose_path_variables;
+        if !variables.is_empty() {
+            ctx.out
+                .line(format!("Compose path variables: {}", variables.join(", ")));
         }
         ctx.out
-            .line(format!("Task files SHA-256: {}", digest.sha256));
+            .line(format!("Task files SHA-256: {}", inputs.tasks_sha256));
         ctx.out.line("Review the Docker builds, services and tests before --wait. Task instructions and eval outputs go to your workspace.");
         return ctx.out.done(
             &json!({"request":req,"harbor":harbor,"tasks":count,"sampler_max_cost_usd":budget}),
@@ -778,6 +819,7 @@ async fn harbor_eval(
         Some(c) => c,
         None => ctx.client().await?,
     };
+    harbor["planner"] = json!(std::env::current_exe()?);
     run_sampler(
         ctx,
         &c,

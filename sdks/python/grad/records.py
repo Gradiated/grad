@@ -421,7 +421,15 @@ def load_tasks(path: str | Path) -> list[Task]:
                 row = json.loads(line)
                 if not isinstance(row, dict):
                     raise ValueError("expected an object")
+                if "max_turns" in row:
+                    turns = row["max_turns"]
+                    if type(turns) is not int or turns < 1:
+                        raise ValueError("max_turns must be a positive integer")
+                if "seed" in row and not isinstance(row["seed"], dict):
+                    raise ValueError("seed must be an object")
                 task = Task.from_dict(row)
+                if "seed" in row and isinstance(task.metadata.get("seed"), dict):
+                    raise ValueError("provide seed or metadata.seed, not both")
                 # Additional columns (e.g. rejected answers) are private by default.
                 for key in row.keys() - {"prompt", "messages", "answer", "expected_output", "id", "max_turns", "seed", "metadata"}:
                     if key in task.metadata:
@@ -464,12 +472,17 @@ class Task:
         prompt = data.get("prompt")
         messages = data.get("messages")
         max_turns = data.get("max_turns")
+        metadata = dict(data.get("metadata") or {})
+        seed = data.get("seed")
+        # Task.to_dict stores fixtures in metadata on the dataset wire.
+        if "seed" not in data and isinstance(metadata.get("seed"), Mapping):
+            seed = metadata.pop("seed")
         return cls(
             prompt=prompt if isinstance(prompt, str) else None,
             messages=[dict(m) for m in messages] if isinstance(messages, list) else (prompt if isinstance(prompt, list) else None),
             expected_output=data.get("expected_output", data.get("answer")),
-            seed=dict(data.get("seed") or {}),
-            metadata=dict(data.get("metadata") or {}),
+            seed=dict(seed or {}),
+            metadata=metadata,
             max_turns=int(max_turns) if isinstance(max_turns, (int, float)) and not isinstance(max_turns, bool) else None,
             id=id or (str(data["id"]) if data.get("id") is not None else None),
         )

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import uuid
 from contextlib import ExitStack
@@ -173,6 +174,21 @@ def harbor_environment(client, spec, request, stack):
     return env
 
 
+def check_harbor_inputs(spec, limit):
+    """Re-use the CLI's selection, Compose resolution and archive exclusions."""
+    command = [spec["planner"], "__harbor-inputs", spec["root"], str(limit or "all")]
+    mismatch = "Harbor inputs changed or cannot be verified. Run grad eval --plan again."
+    try:
+        result = subprocess.run(
+            command, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=300
+        )
+        current = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise ValueError(mismatch) from exc
+    if any(current[key] != spec[key] for key in ("selection", "tasks_sha256")):
+        raise ValueError(mismatch)
+
+
 def evaluate(config):
     request = config["request"]
     refs = request.pop("models")
@@ -206,6 +222,10 @@ def evaluate(config):
             else samplers[m.base_model].policy(m, label=ref)
             for ref, m in zip(refs, models)
         ]
+        if config.get("harbor"):
+            # Sampler startup can take minutes. Verify the selected files again
+            # before any local builds or verifiers consume them.
+            check_harbor_inputs(config["harbor"], request.get("limit"))
         ev = client.evals.create(env=env, models=policies, thinking="off", **request)
         print(f"Eval {ev.id} · {ev.console_url}", file=sys.stderr)
 
