@@ -39,60 +39,97 @@ class CliLogin:
         self._renew_at = 0.0
 
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
-        # Bound the wait for another caller, never interrupt a rotation in progress.
-        wait = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+        if deadline is None:
+            # There is no waiting future owned by the calling thread. An
+            # interrupt simply releases the lock and the next caller can retry.
+            with self._lock:
+                pending = self._pending
+                if pending is None:
+                    now = time.monotonic()
+                    if now >= self._renew_at or self._token == rejected:
+                        self._renew_at = 0.0
+                        self._save(self._exchange(), now)
+                    return self._token
+            return pending.result()
+
+        # An inference request can stop waiting without interrupting rotation.
+        wait = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
         if not self._lock.acquire(timeout=wait):
             raise TimeoutError("timed out")
-        inline = False
         try:
             now = time.monotonic()
-            if deadline is not None and now >= deadline:
+            if now >= deadline:
                 raise TimeoutError("timed out")
             if now < self._renew_at and self._token != rejected:
                 return self._token
             pending = self._pending
             if pending is None:
                 pending = Future()
-                # Ordinary training calls can run the CLI directly, including
-                # in interpreters that disallow daemon threads. Only a caller
-                # with a deadline needs to detach from an ongoing rotation.
-                inline = deadline is None
-                if not inline:
+                try:
                     threading.Thread(target=self._refresh, args=(pending, now), daemon=True).start()
+                except RuntimeError:
+                    raise GradConfigError(ERROR) from None
                 self._pending = pending
                 self._renew_at = 0.0
         finally:
             self._lock.release()
-        if inline:
-            self._refresh(pending, now)
-        return pending.result(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()))
+        return pending.result(timeout=max(0.0, deadline - time.monotonic()))
+
+    def _save(self, grant: tuple[str, int], started: float) -> None:
+        self._token, ttl = grant
+        self._renew_at = started + max(0, ttl - 30)
 
     def _refresh(self, pending: Future[str], started: float) -> None:
+        grant = None
         try:
-            token, ttl = self._exchange()
-        except BaseException as exc:
+            grant = self._exchange()
+        except GradConfigError:
+            pass
+        finally:
             with self._lock:
                 self._pending = None
-                pending.set_exception(exc)
-            return
-        with self._lock:
-            self._token = token
-            self._renew_at = started + max(0, ttl - 30)
-            self._pending = None
-            pending.set_result(token)
+                try:
+                    if grant is not None:
+                        self._save(grant, started)
+                        pending.set_result(self._token)
+                finally:
+                    if not pending.done():
+                        pending.set_exception(GradConfigError(ERROR))
 
     def _exchange(self) -> tuple[str, int]:
         try:
-            result = subprocess.run(
+            with subprocess.Popen(
                 [_windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad", *self._args],
                 env={**os.environ, "GRAD_SDK_SESSION": self._session},
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=65,
-                check=True,
-            )
-            grant = json.loads(result.stdout)
+                start_new_session=os.name == "posix",
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+            ) as child:
+                until = time.monotonic() + 65
+                try:
+                    if os.name == "nt":
+                        # Windows communicate() needs daemon threads, which
+                        # isolated interpreters forbid. The CLI writes one small grant.
+                        child.wait(timeout=65)
+                        assert child.stdout is not None
+                        output = child.stdout.read(65537)
+                    else:
+                        output, _ = child.communicate(timeout=65)
+                except (KeyboardInterrupt, SystemExit):
+                    # Let the CLI finish saving its rotated login before unwinding.
+                    try:
+                        child.wait(timeout=max(0.0, until - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                    raise
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
+                if child.returncode or len(output) > 65536:
+                    raise ValueError
+                grant = json.loads(output)
             token, ttl = grant["access_token"], grant["expires_in"]
             if (
                 not isinstance(token, str)

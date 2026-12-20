@@ -1885,6 +1885,17 @@ fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
 
 #[test]
 fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
+    check_sdk_rotation(|| Reply::json(401, json!({"error":"invalid_token"})));
+    check_sdk_rotation(|| Reply::problem(401, "invalid_token", "expired"));
+    check_sdk_rotation(|| {
+        Reply::bytes(401, vec![], vec![]).with_header(
+            "WWW-Authenticate",
+            r#"Bearer realm="grad, cloud", error="invalid_token""#,
+        )
+    });
+}
+
+fn check_sdk_rotation(rejection: fn() -> Reply) {
     let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
         ("POST", "/oauth/token") => {
             assert_eq!(form_map(r)["refresh_token"], "rt_initial");
@@ -1894,7 +1905,7 @@ fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
             )
         }
         ("POST", "/api/auth/grad/sdk-token") => match r.header("authorization") {
-            Some("Bearer grada_old") => Reply::json(401, json!({"error":"invalid_token"})),
+            Some("Bearer grada_old") => rejection(),
             Some("Bearer grada_rotated") => Reply::json(
                 200,
                 json!({"access_token":"grada_training","expires_in":290,"extra":"private"}),
@@ -1949,7 +1960,18 @@ fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
 
 #[test]
 fn unrelated_unauthorized_does_not_rotate_login() {
-    let srv = MockServer::start(move |_: &Recorded| Reply::json(401, json!({})));
+    check_no_sdk_rotation(|| Reply::json(401, json!({})));
+    check_no_sdk_rotation(|| Reply::bytes(401, vec![], b"proxy auth required".to_vec()));
+    check_no_sdk_rotation(|| {
+        Reply::json(401, json!({"error":"invalid_request"})).with_header(
+            "WWW-Authenticate",
+            r#"Bearer error_description="invalid_token""#,
+        )
+    });
+}
+
+fn check_no_sdk_rotation(rejection: fn() -> Reply) {
+    let srv = MockServer::start(move |_: &Recorded| rejection());
     let sb = Sandbox::new("sdk-rejected");
     sb.write_config(&json!({"profiles":{"work":{
         "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",

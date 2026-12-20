@@ -2,6 +2,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -49,16 +51,37 @@ class HelperTests(unittest.TestCase):
 
     def test_training_login_does_not_require_a_background_thread(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch.object(login, "_exchange", return_value=("grada_fixture", 60)), patch(
+        login._args = ["-c", """print('{"access_token":"grada_fixture","expires_in":60}')"""]
+        popen = subprocess.Popen
+        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
+            "grad._login.subprocess.Popen", side_effect=lambda argv, **kw: popen([sys.executable, *argv[1:]], **kw)
+        ), patch(
             "grad._login.threading.Thread", side_effect=AssertionError("threads unavailable")
         ):
+            self.assertEqual(login.token(), "grada_fixture")
+
+    def test_interrupted_training_login_leaves_no_waiters_or_cached_grant(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch.object(login, "_exchange", return_value=("grada_fixture", 60)):
+            with patch.object(login, "_save", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                login.token()
+            self.assertIsNone(login._pending)
+            self.assertEqual(login.token(deadline=time.monotonic() + 2), "grada_fixture")
+
+    def test_worker_start_failure_is_a_retryable_login_error(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch("grad._login.threading.Thread.start", side_effect=RuntimeError), self.assertRaises(grad.GradConfigError):
+            login.token(deadline=time.monotonic() + 1)
+        with patch.object(login, "_exchange", return_value=("grada_fixture", 60)):
             self.assertEqual(login.token(), "grada_fixture")
 
     def test_slow_rotation_outlives_request_deadline_and_is_reused(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         finish = threading.Event()
+        started = threading.Event()
 
         def renew():
+            started.set()
             finish.wait(3)
             return "grada_fixture", 60
 
@@ -80,6 +103,7 @@ class HelperTests(unittest.TestCase):
                                       deadline=time.monotonic() + 0.2, slots=slots, login=login)
                     self.assertTrue(released.wait(1), "renewal retained a request slot after timeout")
                     self.assertEqual(slots.in_use, 0)
+                    self.assertTrue(started.wait(1))
                     exchange.assert_called_once()
             finally:
                 finish.set()
@@ -88,7 +112,7 @@ class HelperTests(unittest.TestCase):
 
     def test_expired_waiter_never_starts_an_exchange(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login.subprocess.run") as exchange:
+        with patch("grad._login.subprocess.Popen") as exchange:
             with login._lock, self.assertRaises(TimeoutError):
                 login.token(deadline=time.monotonic() + 0.02)
             with self.assertRaises(TimeoutError):
@@ -98,6 +122,20 @@ class HelperTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "uses the shared shell fixture")
 class CliLoginTests(unittest.TestCase):
+    def test_notebook_interrupt_allows_the_helper_to_finish_before_retry(self):
+        fake_cli = Path(__file__).resolve().parents[3] / "spec/fixtures/auth/cli"
+        url = "https://training.example"
+        login = CliLogin(url, "work", "fixture-session")
+        with tempfile.TemporaryDirectory() as home, patch.dict(
+            os.environ,
+            {"PATH": f"{fake_cli}:{os.defpath}", "TEST_GRAD_URL": url, "XDG_CONFIG_HOME": home},
+            clear=True,
+        ):
+            with patch.object(subprocess.Popen, "communicate", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                login.token()
+            self.assertEqual((Path(home) / "exchange").read_text().strip(), "short")
+            self.assertEqual(login.token(), "grada_rejected")
+
     def test_expiry_retry_cache_and_key_precedence(self):
         fake_cli = Path(__file__).resolve().parents[3] / "spec/fixtures/auth/cli"
         url = "https://training.example"

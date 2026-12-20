@@ -14,6 +14,33 @@ struct Credential {
     expires_in: u64,
 }
 
+// Only an explicit token rejection warrants rotating the CLI login. A proxy
+// can also return 401, including an empty body or a bare Bearer challenge.
+async fn invalid_token(response: reqwest::Response) -> bool {
+    let challenge = regex::Regex::new(
+        r#"(?ix)
+        ^\s*Bearer\s+
+        (?: [\w.-]+ \s*=\s* (?:"(?:[^"\\]|\\.)*"|[^\s,"]+) \s*,\s* )*
+        error\s*=\s* (?-i:"invalid_token"|invalid_token) \s*(?:,|$)
+        "#,
+    )
+    .expect("valid Bearer challenge pattern");
+    if response
+        .headers()
+        .get_all(reqwest::header::WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|value| challenge.is_match(value))
+    {
+        return true;
+    }
+
+    response
+        .json::<serde_json::Value>()
+        .await
+        .is_ok_and(|body| body["error"] == "invalid_token" || body["code"] == "invalid_token")
+}
+
 pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
     // The SDK allows 65 seconds for the whole process. Leave headroom for
     // startup, saving a rotated token and writing the response.
@@ -67,8 +94,7 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
             .await
             .map_err(|_| ())?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && !force {
-            let reason = response.json::<serde_json::Value>().await.map_err(|_| ())?;
-            if reason["error"] == "invalid_token" {
+            if invalid_token(response).await {
                 continue;
             }
             return Err(());

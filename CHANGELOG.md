@@ -11,6 +11,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. The TypeScript client reports `apiKeySource: "login"` when using the CLI. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).
 
+- Python decision calls report `DeployedModelError(code="login_unavailable")` if CLI login fails, even when a fallback answer is configured.
+
 - Load JSONL tasks with `grad.load_tasks` or run native Harbor tasks. Each rollout gets its own state. The Python SDK supports editable benchmark graders and pinned evaluation datasets ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - The Cloud API can read an allowlisted live view of a workspace run or interactive trainer over the private listener with the `runs:share` scope ([#274](https://github.com/Gradiated/grad/pull/274)).

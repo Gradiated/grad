@@ -129,6 +129,21 @@ def client(cloud: Cloud, **kwargs: Any) -> Grad:
 
 
 class DecideTests(unittest.TestCase):
+    def test_slow_login_during_first_contract_load_respects_decision_deadline(self) -> None:
+        release = threading.Event()
+        login = mock.Mock()
+        login.token.side_effect = lambda *a, **kw: release.wait(5) and "grada_fixture"
+        with client(Cloud()) as sdk, mock.patch.object(sdk._transport, "_login_for", return_value=login):
+            triage = sdk.decision("support-triage", schema=TRIAGE)
+            started = time.monotonic()
+            try:
+                self.assertTrue(triage.decide(TICKET, timeout=0.2, default={}).fallback)
+                self.assertLess(time.monotonic() - started, 2.0)
+            finally:
+                release.set()
+            triage.contract()
+            login.token.assert_called()
+
     def test_login_error_is_independent_of_contract_cache(self) -> None:
         for cached in (False, True):
             cloud = Cloud()
