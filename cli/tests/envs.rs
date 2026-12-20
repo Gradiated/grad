@@ -507,12 +507,18 @@ fn envs_shell_local_docker_and_compose() {
     assert_eq!(code, 0, "stderr: {stderr}");
     std::fs::write(
         sb.path("df-shell/task.toml"),
-        "version = \"1.0\"\n[metadata]\nname = \"df-shell\"\n[environment]\ncpus = 1\nmemory_mb = 512\nshm_size_mb = 128\nallow_internet = true\nworkdir = \"/workspace\"\n[environment.env]\nFOO = \"bar\"\nDEBUG = true\nCACHE = false\n",
+        "version = \"1.0\"\n[metadata]\nname = \"df-shell\"\n[environment]\ncpus = 1\nmemory_mb = 512\nshm_size_mb = 128\nallow_internet = true\nworkdir = \"/workspace\"\n[environment.env]\nFOO = \"bar\"\nDEBUG = true\nCACHE = false\nTHRESHOLD = 0.5\n",
     )
     .unwrap();
 
     let (code, _, _) = run(sb.grad(None), &["envs", "init", "comp-shell", "--compose"]);
     assert_eq!(code, 0);
+
+    std::fs::write(
+        sb.path("comp-shell/task.toml"),
+        "[environment.env]\nGRAD_TEST_CTX = 'worker'\nRATE = 0.5\n",
+    )
+    .unwrap();
 
     let img_dir = sb.path("img-shell");
     std::fs::create_dir_all(&img_dir).unwrap();
@@ -542,7 +548,7 @@ fn envs_shell_local_docker_and_compose() {
         &fake_docker,
         &format!(
             r#"#!/bin/sh
-echo "$@" >> "{}"
+echo "$@ $GRAD_TEST_CTX $RATE" >> "{}"
 case "$1" in
   build)
     [ "$FAKE_FAIL" = "build" ] && exit 1
@@ -587,6 +593,7 @@ exit 0
     assert!(log_text.contains("--shm-size 128m"));
     assert!(log_text.contains("-e FOO=bar"));
     assert!(log_text.contains("-e DEBUG=True"));
+    assert!(log_text.contains("-e THRESHOLD=0.5"));
     assert!(log_text.contains("-e CACHE=False"));
     assert!(log_text.contains("rm -f cid_fake_123"));
     assert!(log_text.contains("rmi -f grad-shell-img-"));
@@ -617,13 +624,22 @@ exit 0
 
     // Compose mode (`up -d --build`, `exec -T`, `down -v --remove-orphans --rmi local`).
     let (code, stdout, stderr) = run(
-        sb.grad(None).env("GRAD_DOCKER", &fake_docker),
+        sb.grad(None)
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("GRAD_TEST_CTX", "wrong"),
         &["envs", "shell", "./comp-shell", "--json"],
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["mode"], "compose");
     let log_text2 = std::fs::read_to_string(&docker_log).unwrap();
-    assert!(log_text2.contains("compose -p grad-shell-"));
+    let compose: Vec<_> = log_text2
+        .lines()
+        .filter(|line| line.starts_with("compose -p grad-shell-"))
+        .collect();
+    assert_eq!(compose.len(), 3);
+    for line in compose {
+        assert!(line.ends_with(" worker 0.5"), "{line}");
+    }
     assert!(log_text2.contains("down -v --remove-orphans --rmi local"));
 
     // Multi-task selection & error paths.

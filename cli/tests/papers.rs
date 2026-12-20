@@ -695,6 +695,29 @@ for directory in ("tests", "environment"):
             assert str(root / directory / ".dockerignore") in str(exc) and "SDK compatibility" in str(exc)
         else:
             raise AssertionError("invalid SDK archive rules passed preflight")
+
+grad.load_harbor.side_effect = PermissionError("instruction.md")
+try:
+    benchmark["_load_selected_task"](selection[0])
+except PermissionError as exc:
+    assert "instruction.md" in str(exc)
+else:
+    raise AssertionError("lost task loading error")
+
+def partial_save(path):
+    manifest.write_text("[metadata")
+    raise RuntimeError("TOML parse failed")
+
+original = manifest.read_bytes()
+grad.load_harbor.side_effect = partial_save
+try:
+    benchmark["_load_selected_task"](selection[0])
+except ValueError as exc:
+    assert "differs from the plan" in str(exc)
+else:
+    raise AssertionError("missed partial save")
+manifest.write_bytes(original)
+
 def edit_during_load(path):
     manifest.write_text("[metadata]\nname='renamed'")
     return [task]
@@ -1384,6 +1407,9 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
         ("true", "True"),
         ("false", "False"),
         ("42", "42"),
+        ("0.5", "0.5"),
+        ("1.0", "1.0"),
+        ("0.0001", "0.0001"),
         ("'1e-05'", "1e-05"),
     ] {
         fs::write(
@@ -1420,7 +1446,7 @@ fn compose_runtime_settings_only_need_exact_spelling_when_used_in_paths() {
     fs::create_dir(env.join("worker")).unwrap();
     fs::write(
         task.join("task.toml"),
-        "[environment]\ngpus=false\n[environment.env]\nTHRESHOLD=0.5",
+        "[environment]\ngpus=false\n[environment.env]\nTHRESHOLD=1e-5",
     )
     .unwrap();
     fs::write(
@@ -1480,14 +1506,16 @@ fn harbor_rejects_nonfinite_resources_before_launch() {
             assert_error(root, &args, &format!("environment.{key} must be finite"));
         }
     }
-    for key in [
-        "memory_mb",
-        "memory",
-        "storage_mb",
-        "disk_mb",
-        "shm_size_mb",
-        "shm_size",
+    for setting in [
+        "storage_mb=0",
+        "disk_mb=-1",
+        "shm_size='512k'",
+        "shm_size_mb=0.2",
     ] {
+        fs::write(&manifest, format!("[environment]\n{setting}")).unwrap();
+        run(root, &args);
+    }
+    for key in ["memory_mb", "memory"] {
         for value in ["0", "-1", "0.2", "'0'"] {
             fs::write(&manifest, format!("[environment]\n{key} = {value}")).unwrap();
             assert_error(root, &args, &format!("environment.{key} must be at least"));

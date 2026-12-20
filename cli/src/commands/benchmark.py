@@ -78,25 +78,35 @@ def resolve_model(client, ref):
     return artifact
 
 
+def _load_selected_task(selected):
+    path = Path(selected["path"])
+    manifest = path / "task.toml"
+    mismatch = f"Harbor task {path} differs from the plan. Run grad eval --plan again."
+
+    def check_manifest():
+        try:
+            content = manifest.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"{mismatch} ({exc})") from exc
+        if hashlib.sha256(content).hexdigest() != selected["manifest_sha256"]:
+            raise ValueError(mismatch)
+
+    check_manifest()
+    try:
+        loaded = grad.load_harbor(path)
+    finally:
+        # A concurrent edit can also cause the SDK's TOML parser to fail.
+        check_manifest()
+    if len(loaded) != 1 or loaded[0].path != path:
+        raise ValueError(mismatch)
+    # A non-string metadata.name has different reprs in Python and TOML.
+    # Keep the CLI's ID for the environment and uploaded records alike.
+    return replace(loaded[0], name=selected["name"])
+
+
 def harbor_environment(client, spec, request, stack):
     """Keep local paths, private metadata, verifiers and solutions off the wire."""
-    tasks = []
-    for selected in spec["selection"]:
-        path = Path(selected["path"])
-        manifest = path / "task.toml"
-        mismatch = f"Harbor task {path} differs from the plan. Run grad eval --plan again."
-        try:
-            before = manifest.read_bytes()
-            if hashlib.sha256(before).hexdigest() != selected["manifest_sha256"]:
-                raise ValueError(mismatch)
-            loaded = grad.load_harbor(path)
-            if len(loaded) != 1 or loaded[0].path != path or manifest.read_bytes() != before:
-                raise ValueError(mismatch)
-        except OSError as exc:
-            raise ValueError(mismatch) from exc
-        # A non-string metadata.name has different reprs in Python and TOML.
-        # Keep the CLI's ID for the environment and uploaded records alike.
-        tasks.append(replace(loaded[0], name=selected["name"]))
+    tasks = [_load_selected_task(selected) for selected in spec["selection"]]
     # Local DockerProvider uses the SDK matcher for verifier uploads and
     # standalone Dockerfile hashing. Compose handles its own build contexts.
     from grad.sandboxes.base import DockerIgnore

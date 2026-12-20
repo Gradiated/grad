@@ -137,17 +137,21 @@ pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
     match value {
         TomlVal::String(s) => Some(s.clone()),
         TomlVal::Integer(n) => Some(n.to_string()),
+        // Python switches to scientific notation outside this range.
+        TomlVal::Float(n) if *n == 0.0 || (1e-4..1e16).contains(&n.abs()) => {
+            serde_json::Number::from_f64(*n).map(|value| value.to_string())
+        }
         TomlVal::Boolean(b) => Some(if *b { "True" } else { "False" }.into()),
         _ => None,
     }
 }
 
 // Harbor truncates numeric TOML limits and rounds unit strings to the
-// nearest even MiB. Keep zero visible so the caller can reject unusable limits.
+// nearest even MiB. The SDK clamps both forms to at least 1 MiB.
 fn parse_memory_mb(val: Option<&TomlVal>, default: u64) -> u64 {
     match val {
-        Some(TomlVal::Integer(v)) => (*v).max(0) as u64,
-        Some(TomlVal::Float(v)) => *v as u64,
+        Some(TomlVal::Integer(v)) => (*v).max(1) as u64,
+        Some(TomlVal::Float(v)) => v.max(1.0) as u64,
         Some(TomlVal::String(s)) => {
             let s = s.trim();
             let end = s
@@ -160,13 +164,17 @@ fn parse_memory_mb(val: Option<&TomlVal>, default: u64) -> u64 {
             if digits.starts_with('.') || digits.ends_with('.') {
                 return default;
             }
+            // The SDK accepts [kmgKMG]i?[bB]? with a lowercase i.
+            if unit.contains('I') {
+                return default;
+            }
             let mb = match unit.trim_start().to_ascii_lowercase().as_str() {
                 "g" | "gi" | "gb" | "gib" => number * 1024.0,
                 "k" | "ki" | "kb" | "kib" => number / 1024.0,
                 "" | "m" | "mi" | "mb" | "mib" => number,
                 _ => return default,
             };
-            mb.round_ties_even() as u64
+            mb.round_ties_even().max(1.0) as u64
         }
         _ => default,
     }
@@ -314,22 +322,19 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         }
         Ok((name, value))
     };
-    let size = |key, alias, default, minimum| -> CliResult<Option<u64>> {
-        let (name, value) = resource(key, alias)?;
-        let Some(value) = value else { return Ok(None) };
-        let mb = parse_memory_mb(Some(value), default);
-        if mb < minimum {
-            return Err(CliError::usage(format!(
-                "{}: environment.{name} must be at least {minimum} MiB",
-                toml_path.display()
-            )));
-        }
-        Ok(Some(mb))
-    };
-    // Docker rejects containers with a memory limit below 6 MiB.
-    let memory_mb = size("memory_mb", "memory", 2048, 6)?.unwrap_or(2048);
-    let disk_mb = size("storage_mb", "disk_mb", 10240, 1)?.unwrap_or(10240);
-    let shm_size_mb = size("shm_size_mb", "shm_size", 64, 1)?;
+    let (memory_key, memory) = resource("memory_mb", "memory")?;
+    let memory_mb = parse_memory_mb(memory, 2048);
+    // Docker's minimum RAM limit does not apply to storage or /dev/shm.
+    if memory_mb < 6 {
+        return Err(CliError::usage(format!(
+            "{}: environment.{memory_key} must be at least 6 MiB",
+            toml_path.display()
+        )));
+    }
+    let (_, disk) = resource("storage_mb", "disk_mb")?;
+    let disk_mb = parse_memory_mb(disk, 10240);
+    let (_, shm) = resource("shm_size_mb", "shm_size")?;
+    let shm_size_mb = shm.map(|value| parse_memory_mb(Some(value), 64));
     let (gpu_key, gpu_value) = resource("gpus", "gpu")?;
     let gpu = match gpu_value {
         None => Some(0),
@@ -736,7 +741,17 @@ mod tests {
             "[environment]\nimage='alpine'\ngpus=false\ngpu=1",
         )
         .unwrap();
-        assert_eq!(parse_harbor_task_dir(root).unwrap().gpu, 0);
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.gpu, 0);
+        assert_eq!(task.shm_size_mb, None);
+        std::fs::write(
+            &manifest,
+            "[environment]\nimage='alpine'\nstorage_mb=0\nshm_size='512k'",
+        )
+        .unwrap();
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.disk_mb, 1);
+        assert_eq!(task.shm_size_mb, Some(1));
         for value in ["'0'", "'nan'", "false", "'broken'"] {
             std::fs::write(
                 &manifest,
@@ -813,6 +828,9 @@ mod tests {
             ("1536.9", 1537),
             ("1536.5", 1536),
             ("1.5GiB", 1536),
+            ("512k", 1),
+            ("2GIB", 1024),
+            ("512MI", 1024),
             ("999abc", 1024),
         ] {
             assert_eq!(

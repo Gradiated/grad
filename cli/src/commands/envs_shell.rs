@@ -56,7 +56,6 @@ struct LocalContainerGuard {
     docker: String,
     container_id: Option<String>,
     temp_image: Option<String>,
-    compose_project: Option<(String, PathBuf)>,
 }
 
 impl Drop for LocalContainerGuard {
@@ -75,35 +74,51 @@ impl Drop for LocalContainerGuard {
                 .stderr(Stdio::null())
                 .status();
         }
-        if let Some((project, file)) = self.compose_project.take() {
-            let _ = Command::new(&self.docker)
-                .args([
-                    "compose",
-                    "-p",
-                    &project,
-                    "-f",
-                    &file.to_string_lossy(),
-                    "down",
-                    "-v",
-                    "--remove-orphans",
-                    "--rmi",
-                    "local",
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+    }
+}
+
+struct ComposeProject<'a> {
+    docker: &'a str,
+    name: String,
+    file: &'a Path,
+    env: Vec<(&'a str, String)>,
+}
+
+impl ComposeProject<'_> {
+    fn command(&self, action: &str) -> Command {
+        // Compose re-interpolates the project on every invocation, even down.
+        let mut cmd = Command::new(self.docker);
+        cmd.envs(self.env.iter().map(|(key, value)| (key, value)))
+            .args(["compose", "-p", &self.name, "-f"])
+            .arg(self.file)
+            .arg(action);
+        cmd
+    }
+}
+
+impl Drop for ComposeProject<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .command("down")
+            .args(["-v", "--remove-orphans", "--rmi", "local"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
 fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> CliResult {
     let docker = docker_bin();
-    let mut guard = LocalContainerGuard {
-        docker: docker.clone(),
-        container_id: None,
-        temp_image: None,
-        compose_project: None,
-    };
+    let mut env = Vec::new();
+    for (name, value) in &task.env {
+        let text = harbor_scalar(value).ok_or_else(|| {
+            CliError::usage(format!(
+                "Quote environment.env.{name} in task.toml to specify its exact shell value"
+            ))
+        })?;
+        env.push((name.as_str(), text));
+    }
+
     let suffix = random_hex(6);
 
     if task.mode == "compose" {
@@ -113,20 +128,15 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
                 "compose task is missing compose file path",
             ));
         };
-        let project = format!("grad-shell-{}", suffix);
-        guard.compose_project = Some((project.clone(), compose_file.clone()));
-
-        let up = Command::new(&docker)
-            .args([
-                "compose",
-                "-p",
-                &project,
-                "-f",
-                &compose_file.to_string_lossy(),
-                "up",
-                "-d",
-                "--build",
-            ])
+        let project = ComposeProject {
+            docker: &docker,
+            name: format!("grad-shell-{suffix}"),
+            file: compose_file,
+            env,
+        };
+        let up = project
+            .command("up")
+            .args(["-d", "--build"])
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .status()
@@ -147,15 +157,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
 
         let service = task.primary_service.as_deref().unwrap_or("main");
         let shell_bin = a.shell.clone().unwrap_or_else(|| "sh".into());
-        let mut cmd = Command::new(&docker);
-        cmd.args([
-            "compose",
-            "-p",
-            &project,
-            "-f",
-            &compose_file.to_string_lossy(),
-            "exec",
-        ]);
+        let mut cmd = project.command("exec");
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             cmd.arg("-T");
         }
@@ -172,7 +174,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
                     format!("docker compose exec failed: {}", e),
                 )
             })?;
-        drop(guard);
+        drop(project);
         return ctx.out.done(&json!({
             "task": task.name,
             "mode": "compose",
@@ -180,16 +182,11 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         }));
     }
 
-    let mut env_args = Vec::new();
-    for (name, value) in &task.env {
-        let text = harbor_scalar(value).ok_or_else(|| {
-            CliError::usage(format!(
-                "Quote environment.env.{name} in task.toml to specify its exact shell value"
-            ))
-        })?;
-        env_args.extend(["-e".to_string(), format!("{name}={text}")]);
-    }
-
+    let mut guard = LocalContainerGuard {
+        docker: docker.clone(),
+        container_id: None,
+        temp_image: None,
+    };
     let image = if let Some(df) = &task.dockerfile {
         let tag = format!("grad-shell-img-{}", suffix);
         let ctx_dir = df.parent().unwrap_or(&task.path);
@@ -254,7 +251,9 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
     if let Some(shm) = task.shm_size_mb {
         run.args(["--shm-size", &format!("{}m", shm)]);
     }
-    run.args(env_args);
+    for (name, value) in env {
+        run.args(["-e", &format!("{name}={value}")]);
+    }
     run.args([&image, "sleep", "infinity"]);
     let out = run.output().map_err(|e| {
         CliError::new(
