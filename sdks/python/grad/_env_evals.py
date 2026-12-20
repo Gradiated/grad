@@ -392,7 +392,7 @@ def create_env_eval(
             policies,
             owned,
             gate,
-            max_turns=turns,
+            max_turns=max_turns,
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             seed=seed,
@@ -517,12 +517,28 @@ class _EnvEvalRun:
         self._bind_settings(evaluation)
 
     def _bind_settings(self, ev: Eval) -> None:
-        """Bind the first complete view, including on an idempotent create replay."""
+        """Recover saved fields as they become visible, before any new sampling."""
         raw = ev.raw.get("env")
         if raw is None:
             return
         config = raw if isinstance(raw, Mapping) else {}
+        if config.get("max_turns") is not None:
+            turns = int(config["max_turns"])
+            if self.max_turns is not None and self.max_turns != turns:
+                raise ValueError(f"Eval {ev.id} was created with max_turns={turns}.")
+            self.max_turns = turns
+        if self.settings_source == "missing" or (
+            "reasoning_effort" in config and config["reasoning_effort"] != self.reasoning_effort
+        ):
+            self.reasoning_effort = _eval_effort(ev, self.reasoning_effort, self.policies)
+
         saved = _stored_thinking(ev)
+        if self.settings_source == "pinned":
+            if saved is not None and saved != (self.thinking, self.preserve_thinking):
+                raise ValueError(f"Eval {ev.id} settings changed. Resume it by ID before sampling.")
+            return
+        if self.settings_source == "legacy" and saved is None:
+            return
         if saved is not None:
             mode, preserve = saved
             if self.thinking is not None and self.thinking != mode:
@@ -531,9 +547,6 @@ class _EnvEvalRun:
                 raise ValueError(f"Eval {ev.id} was created with preserve_thinking={preserve!r}.")
             self.thinking, self.preserve_thinking = saved
         _check_thinking_policy(self.policies, self.thinking, self.preserve_thinking, pinned=saved is not None)
-        self.reasoning_effort = _eval_effort(ev, self.reasoning_effort, self.policies)
-        if self.max_turns is None:
-            self.max_turns = int(config.get("max_turns") or self.env.max_turns)
         self.settings_source = "pinned" if saved is not None else "legacy"
 
     def done_cells(self, eval_id: str) -> set[tuple[str, int, int]]:
@@ -605,15 +618,11 @@ class _EnvEvalRun:
         rubric = self.env.rubric
         has_group_scorers = rubric is not None and bool(rubric.group_scorers)
         if total > 0:
-            saved = _stored_thinking(ev)
-            if self.settings_source == "missing" or (self.settings_source == "legacy" and saved is not None):
-                self._bind_settings(ev)
+            self._bind_settings(ev)
             if self.settings_source == "missing":
                 raise ValueError(
                     f"Eval {ev.id} response omitted env. Restore the complete response and resume by ID before sampling."
                 )
-            if saved is not None and saved != (self.thinking, self.preserve_thinking):
-                raise ValueError(f"Eval {ev.id} settings changed. Resume it by ID before sampling.")
             if self.settings_source == "legacy" and done and not self.resume:
                 raise ValueError(
                     f"Eval {ev.id} already has outputs without saved thinking settings. "
