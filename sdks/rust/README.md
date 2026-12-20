@@ -44,9 +44,10 @@ async fn main() -> grad::Result<()> {
 
 Grad 0.8 checks the thinking settings used for each rollout. When calling
 `post_outputs`, set `thinking` and `preserve_thinking` on each output to the values
-actually used. Omitted values mean `auto` and `false`. If the eval uses a
-non-default setting, upgrade the SDK and include that setting or the server
-will reject the batch with `eval_settings_mismatch` (HTTP 422).
+actually used. Setting either field at creation pins both. Every output must
+then include both, even for `auto` and `false`. Missing or conflicting settings
+return `eval_settings_mismatch` (HTTP 422). Leave both unset at creation only
+for legacy workflows. Such evaluations cannot be paired with a pinned baseline.
 
 ## Following a run
 

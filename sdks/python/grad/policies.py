@@ -177,10 +177,14 @@ class OpenAI:
     def turn(self, request: TurnRequest) -> TurnResult:
         """One ``/chat/completions`` call."""
         body: dict[str, Any] = dict(self.extra_body) if self.extra_body else {}
+        messages = [_wire_message(m) for m in request.messages]
+        if request.preserve_thinking is False:
+            for message in messages:
+                message.pop("reasoning_content", None)
         body.update(
             {
                 "model": self.model,
-                "messages": [_wire_message(m) for m in request.messages],
+                "messages": messages,
                 "max_tokens": request.max_tokens,
                 "temperature": request.temperature,
                 "top_p": request.top_p,

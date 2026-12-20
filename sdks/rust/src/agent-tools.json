@@ -4057,11 +4057,11 @@
                   "on",
                   "off"
                 ],
-                "description": "Thinking mode used by the rollout policy. Resuming the evaluation retains this setting."
+                "description": "Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline."
               },
               "preserve_thinking": {
                 "type": "boolean",
-                "description": "Whether to keep thinking from previous turns during a rollout."
+                "description": "Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields."
               },
               "reasoning_effort": {
                 "type": "string",
@@ -4403,11 +4403,11 @@
                   "on",
                   "off"
                 ],
-                "description": "Thinking mode used by the rollout policy. Resuming the evaluation retains this setting."
+                "description": "Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline."
               },
               "preserve_thinking": {
                 "type": "boolean",
-                "description": "Whether to keep thinking from previous turns during a rollout."
+                "description": "Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields."
               },
               "reasoning_effort": {
                 "type": "string",

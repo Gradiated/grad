@@ -288,7 +288,7 @@ async fn exercise(url: String) {
         {"id":"q1","prompt":"What is two?","completion":"2","expected_output":"2"},
         {"id":"q2","prompt":"What is six times seven?","completion":"42","expected_output":"42"}
     ]})),200).await;
-    env_eval(&api, &url).await;
+    env_eval(&api).await;
     let store = Store::connect(&url)
         .await
         .unwrap()
@@ -465,7 +465,7 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
     replacement.drain().await;
 }
 
-async fn env_eval(api: &Api, url: &str) {
+async fn env_eval(api: &Api) {
     let body = json!({"name":"agent-test","dataset":"quiz","models":["base","candidate"],
         "env":{"name":"arithmetic","max_turns":2,"thinking":"off","preserve_thinking":false},"baseline":"base","gate":{"max_drop":0.1,"rule":"delta"},
         "rubric":[{"kind":"code","name":"correct"}]});
@@ -542,40 +542,42 @@ async fn env_eval(api: &Api, url: &str) {
     assert_eq!(failures["data"].as_array().unwrap().len(), 2);
     let mut defaults = body.clone();
     defaults["env"] = json!({"name":"arithmetic","max_turns":2});
-    let fresh = check(api.post("/evals", &defaults), 202).await;
-    assert_eq!(fresh["env"]["thinking"], "auto");
-    assert_eq!(fresh["env"]["preserve_thinking"], false);
-    let legacy = fresh["id"].as_str().unwrap();
+    let mut unconfirmed = rows.clone();
+    for row in &mut unconfirmed {
+        row.as_object_mut().unwrap().remove("thinking");
+        row.as_object_mut().unwrap().remove("preserve_thinking");
+    }
+    let old = check(api.post("/evals", &defaults), 202).await;
+    let legacy = old["id"].as_str().unwrap();
     let path = format!("/evals/{legacy}/outputs");
-    check(api.post(&path, &json!({"outputs":rows})), 422).await;
-
-    // Simulate a pre-upgrade eval whose caller confirms the original mode.
-    let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
-        .await
-        .unwrap();
-    tokio::spawn(conn);
-    db.execute(
-        "UPDATE grad_evals SET env=env-'thinking'-'preserve_thinking' WHERE id=$1",
-        &[&legacy],
-    )
-    .await
-    .unwrap();
-    check(api.post(&path, &json!({"outputs":&rows[..1]})), 200).await;
-    let resumed = api.get(&format!("/evals/{legacy}")).await;
-    assert_eq!(resumed["env"]["thinking"], "off");
-    let mut changed = rows[1].clone();
-    changed["thinking"] = json!("auto");
-    check(api.post(&path, &json!({"outputs":[changed]})), 422).await;
+    check(api.post(&path, &json!({"outputs":&unconfirmed[..1]})), 200).await;
+    // A newer client finishing the remaining outputs cannot verify the first.
     check(api.post(&path, &json!({"outputs":&rows[1..]})), 200).await;
-    check(
+    let completed = check(
         api.post(&format!("/evals/{legacy}/complete"), &json!({})),
         200,
     )
     .await;
+    assert!(completed["env"].get("thinking").is_none());
+    assert!(completed["env"].get("preserve_thinking").is_none());
+
+    defaults["env"]["thinking"] = json!("auto");
+    let fresh = check(api.post("/evals", &defaults), 202).await;
+    assert_eq!(fresh["env"]["thinking"], "auto");
+    assert_eq!(fresh["env"]["preserve_thinking"], false);
+    let path = format!("/evals/{}/outputs", fresh["id"].as_str().unwrap());
+    check(api.post(&path, &json!({"outputs":unconfirmed})), 422).await;
+    unconfirmed[0]["thinking"] = json!("auto");
+    check(api.post(&path, &json!({"outputs":&unconfirmed[..1]})), 422).await;
+    unconfirmed[0]["preserve_thinking"] = json!(false);
+    check(api.post(&path, &json!({"outputs":&unconfirmed[..1]})), 200).await;
+
     defaults.as_object_mut().unwrap().remove("baseline");
     defaults["baseline_eval"] = json!({"id":legacy,"model":"base"});
     check(api.post("/evals/plan", &defaults), 422).await;
     defaults["env"]["thinking"] = json!("off");
+    check(api.post("/evals/plan", &defaults), 422).await;
+    defaults["baseline_eval"]["id"] = json!(id);
     check(api.post("/evals/plan", &defaults), 200).await;
     let second = check(api.post("/evals", &body), 202).await;
     let cancel = format!("/evals/{}/cancel", second["id"].as_str().unwrap());

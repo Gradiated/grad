@@ -35,6 +35,17 @@ def completion(message: dict[str, Any], finish_reason: str = "stop", **usage: An
 
 
 class OpenAIPolicy(unittest.TestCase):
+    def test_strip_prior_reasoning_only_when_requested(self) -> None:
+        history = [{"role": "assistant", "content": "result", "reasoning_content": "scratch"}]
+        reply = completion({"role": "assistant", "content": "done"}, "stop")
+        transport, seen = endpoint([reply, reply, reply])
+        with policies.OpenAI("m", base_url="http://inference.test/v1", transport=transport) as policy:
+            for preserve in (False, None, True):
+                policy.turn(TurnRequest(messages=history, preserve_thinking=preserve))
+                sent = json.loads(seen[-1].content)["messages"][0]
+                self.assertEqual(sent.get("reasoning_content"), None if preserve is False else "scratch")
+                self.assertEqual(history[0]["reasoning_content"], "scratch")
+
     def test_a_turn_sends_the_chat_and_parses_the_reply(self) -> None:
         call = {"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": '{"expression": "1+1"}'}}
         transport, seen = endpoint([completion({"role": "assistant", "content": None, "tool_calls": [call], "refusal": None}, "tool_calls", cost=0.0004)])

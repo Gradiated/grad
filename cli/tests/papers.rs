@@ -270,6 +270,7 @@ fn run_selects_the_scripts_dependencies() {
     let invoke = || {
         let out = grad(root)
             .env_remove("GRAD_PYTHON")
+            .env_remove("VIRTUAL_ENV")
             .env("PATH", root)
             .args(["run", "nested/sample.py"])
             .output()
@@ -281,8 +282,24 @@ fn run_selects_the_scripts_dependencies() {
     fs::write(root.join("nested/.python-version"), "3.12").unwrap();
     let selected = format!("--project {} python", root.join("nested").display());
     assert!(invoke().starts_with(&format!("run --no-project {selected} ")));
+    let active = root.join("active");
+    fs::create_dir_all(active.join("bin")).unwrap();
+    let interpreter = active.join("bin/python");
+    fs::write(&interpreter, "#!/bin/sh\necho active\n").unwrap();
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = grad(root)
+        .env_remove("GRAD_PYTHON")
+        .env("VIRTUAL_ENV", active)
+        .env("PATH", root)
+        .args(["run", "nested/sample.py"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"active\n");
     fs::write(root.join("requirements.txt"), "").unwrap();
-    assert!(invoke().starts_with("run --no-project --with-requirements "));
+    let parent = invoke();
+    assert!(parent.starts_with("run --no-project --with-requirements "));
+    assert!(parent.contains(&selected));
     fs::create_dir_all(root.join("nested/.venv/bin")).unwrap();
     let local = root.join("nested/.venv/bin/python");
     fs::write(&local, "#!/bin/sh\necho local\n").unwrap();
@@ -296,4 +313,38 @@ fn run_selects_the_scripts_dependencies() {
     assert!(invoke().starts_with("run --project "));
     fs::write(script, "# /// script\n# dependencies = []\n# ///").unwrap();
     assert!(invoke().starts_with("run --script "));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_honors_nested_interpreter_pin_with_real_uv() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(root.join("nested/sample.py"), "pass").unwrap();
+    fs::write(root.join("nested/uv.toml"), "").unwrap();
+    // An unavailable interpreter must fail offline, even if a system Python exists.
+    fs::write(root.join("nested/.python-version"), "3.76").unwrap();
+    for parent_requirements in [false, true] {
+        if parent_requirements {
+            fs::write(root.join("requirements.txt"), "").unwrap();
+        }
+        let out = grad(root)
+            .env_remove("GRAD_PYTHON")
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("UV_PYTHON")
+            .env("UV_OFFLINE", "1")
+            .env("UV_PYTHON_DOWNLOADS", "never")
+            .args(["run", "nested/sample.py"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("3.76"),
+            "{out:?}"
+        );
+    }
 }
