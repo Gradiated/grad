@@ -525,6 +525,13 @@ OPTIONS = { enabled = true }
 PATH = '/container-only'
 DOCKER_CONTEXT = 'task'
 COMPOSE_PROJECT_NAME = 'task'
+DOCKER_IMAGE_TAG = 'v2'
+GIT_SHA = 'abc'
+GODEBUG = 'task'
+PROGRAMDATA = 'task'
+HTTPS_PROXY = 'task'
+SSL_CERT_FILE = 'task'
+'ſſh_auth_sock' = 'task'
 "#,
     )
     .unwrap();
@@ -577,8 +584,11 @@ case "$1" in
     ;;
   compose)
     [ "$PATH" != "/container-only" ] || exit 2
-    [ "$DOCKER_CONTEXT" != "task" ] || exit 2
-    [ "$COMPOSE_PROJECT_NAME" != "task" ] || exit 2
+    [ "$DOCKER_CONTEXT" = "caller" ] || exit 2
+    [ "$COMPOSE_PROJECT_NAME" = "caller" ] || exit 2
+    [ "$DOCKER_IMAGE_TAG" = "v2" ] || exit 2
+    [ "$GIT_SHA" = "abc" ] || exit 2
+    [ "$GODEBUG $PROGRAMDATA $HTTPS_PROXY $SSL_CERT_FILE" = "caller caller caller caller" ] || exit 2
     if echo "$@" | grep -q " up "; then
       [ "$FAKE_FAIL" = "compose_up" ] && exit 1
     fi
@@ -634,9 +644,24 @@ exit 0
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["exit_code"], 0);
 
+    let compose_cmd = || {
+        let mut cmd = sb.grad(None);
+        for key in [
+            "DOCKER_CONTEXT",
+            "COMPOSE_PROJECT_NAME",
+            "GODEBUG",
+            "PROGRAMDATA",
+            "HTTPS_PROXY",
+            "SSL_CERT_FILE",
+        ] {
+            cmd.env(key, "caller");
+        }
+        cmd
+    };
+
     // Compose mode (`up -d --build`, `exec -T`, `down -v --remove-orphans --rmi local`).
     let (code, stdout, stderr) = run(
-        sb.grad(None)
+        compose_cmd()
             .env("GRAD_DOCKER", "fake-docker")
             .env(
                 "PATH",
@@ -651,6 +676,11 @@ exit 0
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["mode"], "compose");
+    let data = parse_data(&stdout);
+    let ignored = data["ignored_environment_keys"].as_array().unwrap();
+    assert!(ignored.contains(&json!("ſſh_auth_sock")));
+    assert!(ignored.contains(&json!("DOCKER_CONTEXT")));
+    assert!(!ignored.contains(&json!("GIT_SHA")));
     let log_text2 = std::fs::read_to_string(&docker_log).unwrap();
     let compose: Vec<_> = log_text2
         .lines()
@@ -661,6 +691,27 @@ exit 0
         assert!(line.ends_with(" worker 0.5 1e-05"), "{line}");
     }
     assert!(log_text2.contains("down -v --remove-orphans --rmi local"));
+
+    let manifest = sb.path("comp-shell/environment/docker-compose.yaml");
+    let original = std::fs::read(&manifest).unwrap();
+    for field in [
+        r"build: ${UNUSED:-wrong}",
+        r"image: demo:${OPTIONS}",
+        "environment: [UNUSED]",
+        "environment: {OPTIONS: null}",
+    ] {
+        std::fs::write(&manifest, format!("services:\n  main:\n    {field}\n")).unwrap();
+        let (code, _, stderr) = run(
+            compose_cmd()
+                .env("GRAD_DOCKER", &fake_docker)
+                .env("UNUSED", "wrong"),
+            &["envs", "shell", "./comp-shell", "--json"],
+        );
+        assert_eq!(code, 2, "{stderr}");
+        assert!(stderr.contains("Quote environment.env."), "{stderr}");
+    }
+    assert_eq!(std::fs::read_to_string(&docker_log).unwrap(), log_text2);
+    std::fs::write(manifest, original).unwrap();
 
     // Multi-task selection & error paths.
     let (code, _, stderr) = run(
@@ -731,7 +782,7 @@ exit 0
     assert_ne!(code, 0);
 
     let (code, _, _) = run(
-        sb.grad(None)
+        compose_cmd()
             .env("GRAD_DOCKER", &fake_docker)
             .env("FAKE_FAIL", "compose_up"),
         &["envs", "shell", "./comp-shell"],

@@ -40,7 +40,7 @@ pub struct ParsedTask {
     pub agent_timeout_s: f64,
     pub verifier_timeout_s: f64,
     pub env: toml::Table,
-    pub filtered_compose_env: bool,
+    pub filtered_compose_env: Vec<String>,
     pub has_tests: bool,
     pub has_solution: bool,
     pub tests_dir: PathBuf,
@@ -154,36 +154,37 @@ impl TaskConfig {
 // Compose runs on the host. A task may supply project variables, but only
 // the caller chooses the executable, loader, Docker daemon and client config.
 // Keep this in sync with _compose_task_variable in the Python Docker provider.
+const COMPOSE_HOST_KEYS: &str = "
+PATH PATHEXT HOME USERPROFILE HOMEDRIVE HOMEPATH SHELL IFS ENV BASH_ENV COMSPEC SYSTEMROOT WINDIR
+PROGRAMDATA PROGRAMFILES PROGRAMW6432 APPDATA LOCALAPPDATA TMP TEMP TMPDIR
+HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY FTP_PROXY SSL_CERT_DIR SSL_CERT_FILE CURL_CA_BUNDLE
+GODEBUG GOFLAGS GOMAXPROCS GOMEMLIMIT GOTRACEBACK GOROOT GOCACHE GOENV GOPATH GOTOOLCHAIN
+DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT DOCKER_API_VERSION DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY
+DOCKER_AUTH_CONFIG DOCKER_CONTENT_TRUST DOCKER_CONTENT_TRUST_SERVER DOCKER_CUSTOM_HEADERS DOCKER_BUILDKIT
+DOCKER_DEFAULT_PLATFORM DOCKER_CLI_PLUGIN_EXTRA_DIRS DOCKER_CLI_HINTS DOCKER_CLI_EXPERIMENTAL
+COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_PATH_SEPARATOR COMPOSE_ENV_FILES
+COMPOSE_DISABLE_ENV_FILE COMPOSE_CONVERT_WINDOWS_PATHS COMPOSE_IGNORE_ORPHANS COMPOSE_REMOVE_ORPHANS
+COMPOSE_PARALLEL_LIMIT COMPOSE_ANSI COMPOSE_STATUS_STDOUT COMPOSE_PROGRESS COMPOSE_MENU
+COMPOSE_EXPERIMENTAL COMPOSE_BAKE COMPOSE_PROVIDER COMPOSE_DOCKER_CLI_BUILD
+BUILDKIT_HOST BUILDKIT_PROGRESS BUILDKIT_COLORS BUILDX_BUILDER BUILDX_CONFIG BUILDX_BAKE_FILE
+BUILDX_BAKE_FILE_SEPARATOR BUILDX_BAKE_GIT_AUTH_HEADER BUILDX_BAKE_GIT_AUTH_TOKEN BUILDX_BAKE_GIT_SSH
+XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR XDG_CACHE_HOME XDG_DATA_DIRS XDG_CONFIG_DIRS
+SSH_AUTH_SOCK SSH_AGENT_PID SSH_ASKPASS SSH_ASKPASS_REQUIRE GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS
+GIT_EXEC_PATH GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+GIT_DIR GIT_WORK_TREE GIT_PROXY_COMMAND GIT_SSL_CAINFO GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL
+GCONV_PATH LOCPATH NLSPATH TZDIR BROWSER PAGER EDITOR RUBYOPT PERL5OPT PYTHONHOME PYTHONPATH NODE_OPTIONS";
+
 fn compose_task_variable(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    !name.is_empty()
-        && !name.contains(['=', '\0'])
-        && !matches!(
-            name.as_str(),
-            "PATH"
-                | "PATHEXT"
-                | "HOME"
-                | "USERPROFILE"
-                | "SYSTEMROOT"
-                | "COMSPEC"
-                | "ENV"
-                | "BASH_ENV"
-                | "SHELL"
-                | "IFS"
-        )
-        && ![
-            "LD_",
-            "DYLD_",
-            "DOCKER_",
-            "COMPOSE_",
-            "BUILDKIT_",
-            "BUILDX_",
-            "XDG_",
-            "GIT_",
-            "SSH_",
-        ]
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    let key = name.to_ascii_uppercase();
+    !["LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
         .iter()
-        .any(|prefix| name.starts_with(prefix))
+        .any(|prefix| key.starts_with(prefix))
+        && !COMPOSE_HOST_KEYS
+            .split_ascii_whitespace()
+            .any(|host| key == host)
 }
 
 // These scalar types have an unambiguous Python str() spelling.
@@ -197,8 +198,16 @@ pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
         }
         TomlVal::Float(n) if n.is_finite() => {
             // Python always signs the exponent and pads it to at least two digits.
-            let scientific = format!("{n:e}");
-            let (mantissa, exponent) = scientific.split_once('e')?;
+            // The shortest LowerExp spelling can round a halfway case up.
+            // Re-render at that precision to use round-to-even like Python.
+            let shortest = format!("{n:e}");
+            let digits = shortest
+                .split_once('e')?
+                .0
+                .split_once('.')
+                .map_or(0, |(_, frac)| frac.len());
+            let rounded = format!("{n:.digits$e}");
+            let (mantissa, exponent) = rounded.split_once('e')?;
             let exponent = exponent.parse::<i32>().ok()?;
             Some(format!("{mantissa}e{exponent:+03}"))
         }
@@ -490,9 +499,15 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         .cloned()
         .unwrap_or_default();
 
-    let original_env_len = env.len();
+    let mut filtered_compose_env = Vec::new();
     let mode = if compose_file.is_some() {
-        env.retain(|name, _| compose_task_variable(name));
+        env.retain(|name, _| {
+            let allowed = compose_task_variable(name);
+            if !allowed {
+                filtered_compose_env.push(name.to_owned());
+            }
+            allowed
+        });
         "compose"
     } else if image.is_some() {
         "image"
@@ -530,7 +545,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         workdir,
         agent_timeout_s,
         verifier_timeout_s,
-        filtered_compose_env: env.len() != original_env_len,
+        filtered_compose_env,
         env,
         has_tests,
         has_solution,
@@ -563,6 +578,12 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
     if !harbor_dirs.is_empty() {
         for dir in harbor_dirs {
             let task = parse_harbor_task_dir(&dir)?;
+            if !task.filtered_compose_env.is_empty() {
+                warnings.push(format!(
+                    "Task '{}' ignores reserved or invalid Compose keys {:?}. Rename them to use them as project variables.",
+                    task.name, task.filtered_compose_env
+                ));
+            }
             if !task.has_tests {
                 warnings.push(format!(
                     "Task '{}' has no tests/test.sh verifier script.",
@@ -629,7 +650,7 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
             agent_timeout_s: 600.0,
             verifier_timeout_s: 300.0,
             env: toml::Table::new(),
-            filtered_compose_env: false,
+            filtered_compose_env: Vec::new(),
             has_tests: tests_dir.join("test.sh").is_file(),
             has_solution: solution_dir.join("solve.sh").is_file(),
             tests_dir,

@@ -19,6 +19,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+import warnings
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -1306,16 +1307,35 @@ class DockerSandbox(Sandbox):
                 self._temp_dir = None
 
 
+# Match COMPOSE_HOST_KEYS in the CLI. Reserve client controls by name so
+# project settings like DOCKER_IMAGE_TAG and GIT_SHA remain available.
+_COMPOSE_HOST_KEYS = frozenset((
+    "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SHELL", "IFS", "ENV", "BASH_ENV", "COMSPEC", "SYSTEMROOT", "WINDIR",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMW6432", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY", "SSL_CERT_DIR", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
+    "GODEBUG", "GOFLAGS", "GOMAXPROCS", "GOMEMLIMIT", "GOTRACEBACK", "GOROOT", "GOCACHE", "GOENV", "GOPATH", "GOTOOLCHAIN",
+    "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_API_VERSION", "DOCKER_CERT_PATH", "DOCKER_TLS", "DOCKER_TLS_VERIFY",
+    "DOCKER_AUTH_CONFIG", "DOCKER_CONTENT_TRUST", "DOCKER_CONTENT_TRUST_SERVER", "DOCKER_CUSTOM_HEADERS", "DOCKER_BUILDKIT",
+    "DOCKER_DEFAULT_PLATFORM", "DOCKER_CLI_PLUGIN_EXTRA_DIRS", "DOCKER_CLI_HINTS", "DOCKER_CLI_EXPERIMENTAL",
+    "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_PATH_SEPARATOR", "COMPOSE_ENV_FILES",
+    "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_CONVERT_WINDOWS_PATHS", "COMPOSE_IGNORE_ORPHANS", "COMPOSE_REMOVE_ORPHANS",
+    "COMPOSE_PARALLEL_LIMIT", "COMPOSE_ANSI", "COMPOSE_STATUS_STDOUT", "COMPOSE_PROGRESS", "COMPOSE_MENU",
+    "COMPOSE_EXPERIMENTAL", "COMPOSE_BAKE", "COMPOSE_PROVIDER", "COMPOSE_DOCKER_CLI_BUILD",
+    "BUILDKIT_HOST", "BUILDKIT_PROGRESS", "BUILDKIT_COLORS", "BUILDX_BUILDER", "BUILDX_CONFIG", "BUILDX_BAKE_FILE",
+    "BUILDX_BAKE_FILE_SEPARATOR", "BUILDX_BAKE_GIT_AUTH_HEADER", "BUILDX_BAKE_GIT_AUTH_TOKEN", "BUILDX_BAKE_GIT_SSH",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS",
+    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
+    "GIT_EXEC_PATH", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_PROXY_COMMAND", "GIT_SSL_CAINFO", "GIT_SSL_NO_VERIFY", "GIT_ALLOW_PROTOCOL",
+    "GCONV_PATH", "LOCPATH", "NLSPATH", "TZDIR", "BROWSER", "PAGER", "EDITOR", "RUBYOPT", "PERL5OPT", "PYTHONHOME", "PYTHONPATH", "NODE_OPTIONS",
+))
+
+
 def _compose_task_variable(name: str) -> bool:
-    """Keep host executable, loader and Docker settings under caller control."""
+    if not re.fullmatch(r"[a-zA-Z0-9_]+", name):
+        return False
     key = name.upper()
-    return (
-        bool(key)
-        and "=" not in key
-        and "\0" not in key
-        and key not in {"PATH", "PATHEXT", "HOME", "USERPROFILE", "SYSTEMROOT", "COMSPEC", "ENV", "BASH_ENV", "SHELL", "IFS"}
-        and not key.startswith(("LD_", "DYLD_", "DOCKER_", "COMPOSE_", "BUILDKIT_", "BUILDX_", "XDG_", "GIT_", "SSH_"))
-    )
+    return key not in _COMPOSE_HOST_KEYS and not key.startswith(("LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
 
 
 class DockerProvider(SandboxProvider):
@@ -1542,8 +1562,14 @@ class DockerProvider(SandboxProvider):
 
         # Compose interpolates the manifest again on ps and down, including rollback.
         compose_env = os.environ.copy()
-        compose_env.update((key, value) for key, value in spec.env.items() if _compose_task_variable(key))
         try:
+            ignored = [key for key in spec.env if not _compose_task_variable(key)]
+            if ignored:
+                warnings.warn(
+                    f"Ignoring reserved or invalid Compose keys {ignored!r}. Rename them to use them as project variables.",
+                    stacklevel=2,
+                )
+            compose_env.update((key, value) for key, value in spec.env.items() if key not in ignored)
             # Check literal host paths first. Compose resolves YAML merges,
             # includes and extensions before we validate and limit every service.
             validate_compose_yaml(compose_text, project_dir=project_dir)

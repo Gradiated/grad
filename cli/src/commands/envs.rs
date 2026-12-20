@@ -299,7 +299,7 @@ fn python_bin() -> String {
 
 fn probe_python_sdk(python: &str, needs_filter: bool) -> CliResult<()> {
     let probe = if needs_filter {
-        "import grad.cli, grad, sys; sys.exit(0 if getattr(grad.DockerProvider, 'filters_compose_env', False) else 42)"
+        "import grad.cli, grad, sys; sys.exit(0 if getattr(getattr(grad, 'DockerProvider', None), 'filters_compose_env', False) else 42)"
     } else {
         "import grad.cli"
     };
@@ -517,7 +517,9 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     run_python_envs(
         ctx,
         &args,
-        tasks.iter().any(|task| task.filtered_compose_env),
+        tasks
+            .iter()
+            .any(|task| !task.filtered_compose_env.is_empty()),
         "oracle_failed",
     )
 }

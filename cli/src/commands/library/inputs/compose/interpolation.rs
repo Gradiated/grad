@@ -71,6 +71,63 @@ fn env_value(raw: &str, lines: &mut std::str::Lines<'_>) -> CliResult<String> {
 }
 
 impl Project<'_> {
+    pub(super) fn check_shell_values(&self, value: &super::Value) -> CliResult<()> {
+        use super::Value;
+        match value {
+            Value::Mapping(map) => {
+                for (key, item) in map {
+                    // List and null entries can pass through variables without a $.
+                    if matches!(key.as_str(), Some("environment" | "args")) {
+                        if let Some(keys) = item.as_sequence() {
+                            for name in keys
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .filter(|s| !s.contains('='))
+                            {
+                                self.check_shell_name(name)?;
+                            }
+                        } else if let Some(keys) = item.as_mapping() {
+                            for (name, value) in keys {
+                                if value.is_null() {
+                                    if let Some(name) = name.as_str() {
+                                        self.check_shell_name(name)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.check_shell_values(item)?;
+                }
+            }
+            Value::Sequence(items) => {
+                for item in items {
+                    self.check_shell_values(item)?;
+                }
+            }
+            Value::Tagged(tag) => self.check_shell_values(&tag.value)?,
+            Value::String(text) if text.contains('$') => {
+                let mut names = BTreeSet::new();
+                // Let Compose diagnose unrelated service expressions. We only
+                // need the names it would use, including through .env aliases.
+                let _ = self.expand_at(text, 0, &mut names);
+                for name in names {
+                    self.check_shell_name(&name)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_shell_name(&self, name: &str) -> CliResult<()> {
+        if let Some(Expansion::NeedsQuote(key)) = self.lookup(name, &mut BTreeSet::new()) {
+            return Err(CliError::usage(format!(
+                "Quote environment.env.{key} in task.toml to specify its exact Compose value"
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn expand(&self, value: &str) -> CliResult<String> {
         let mut names = BTreeSet::new();
         let result = self.expand_at(value, 0, &mut names)?;

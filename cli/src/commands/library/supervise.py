@@ -33,14 +33,16 @@ def check_compose_support(plan):
     task = plan.get("harbor") or plan
     if not (task.get("requires_compose_imports") or task.get("requires_compose_env_filter")):
         return
-    from grad import DockerProvider
+    import grad
 
-    if task.get("requires_compose_env_filter") and not getattr(DockerProvider, "filters_compose_env", False):
+    provider = getattr(grad, "DockerProvider", None)
+
+    if task.get("requires_compose_env_filter") and not getattr(provider, "filters_compose_env", False):
         sys.exit(
             "This task sets host Docker variables. Remove those settings from [environment.env] "
             "or set GRAD_PYTHON to an SDK that filters Compose variables."
         )
-    if task.get("requires_compose_imports") and not getattr(DockerProvider, "supports_compose_imports", False):
+    if task.get("requires_compose_imports") and not getattr(provider, "supports_compose_imports", False):
         sys.exit(
             "Compose include and extends need a Grad SDK that validates imported services. "
             "Set GRAD_PYTHON to a Python environment with the updated SDK or define all services in the root manifest."

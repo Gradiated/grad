@@ -1411,6 +1411,7 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
         ("1.0", "1.0"),
         ("0.0001", "0.0001"),
         ("1e-5", "1e-05"),
+        ("9.7751617431640625e-6", "9.775161743164062e-06"),
         ("-1.25e-10", "-1.25e-10"),
         ("1e16", "1e+16"),
     ] {
@@ -1431,6 +1432,26 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
             assert_eq!(selected, digest(), "{value}");
         }
     }
+    fs::write(
+        &manifest,
+        "[environment.env]\nDOCKER_IMAGE_TAG='v2'\nGIT_SHA='abc'",
+    )
+    .unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    build: ${DOCKER_IMAGE_TAG}/${GIT_SHA}",
+    )
+    .unwrap();
+    fs::create_dir_all(env.join("v2/abc")).unwrap();
+    let before = digest();
+    fs::write(env.join("v2/abc/Dockerfile"), "FROM scratch").unwrap();
+    assert_ne!(digest(), before);
+
+    fs::write(
+        env.join("compose.yaml"),
+        "services:\n  main:\n    build: ${CTX}",
+    )
+    .unwrap();
     for value in ["nan", "['x']", "{x = 1}", "2024-01-01"] {
         fs::write(&manifest, format!("[environment.env]\nCTX = {value}")).unwrap();
         assert_error(root, &args, "Quote environment.env.CTX");

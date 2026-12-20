@@ -515,10 +515,15 @@ services:
         self.assertEqual(first.args[0], retry.args[0] + ["--no-env-resolution"])
 
     def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
-        protected = ("PATH", "Home", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "DOCKER_HOST", "DOCKER_CONFIG", "COMPOSE_FILE")
+        protected = (
+            "PATH", "Home", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "DOCKER_HOST", "DOCKER_CONFIG", "COMPOSE_FILE",
+            "ProgramData", "PROGRAMFILES", "HTTPS_PROXY", "http_proxy", "NO_PROXY", "SSL_CERT_DIR", "SSL_CERT_FILE",
+            "GODEBUG", "ſſh_auth_sock",
+        )
+        project = {"CONTEXT": "./task", "DOCKER_IMAGE_TAG": "v2", "GIT_SHA": "abc", "COMPOSE_VERSION": "test"}
         spec = SandboxSpec(
             compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
-            env={"CONTEXT": "./task", **dict.fromkeys(protected, "task")},
+            env={**project, **dict.fromkeys(protected, "task")},
         )
 
         def exercise(failure: str | None) -> None:
@@ -529,6 +534,8 @@ services:
                 def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
                     for key in protected:
                         self.assertEqual(kwargs["env"].get(key), os.environ.get(key))
+                    for key, value in project.items():
+                        self.assertEqual(kwargs["env"][key], value)
                     if "config" in cmd:
                         return subprocess.CompletedProcess(cmd, 0, b'{"services":{"main":{}}}', b"")
                     step = next(name for name in ("up", "ps", "down") if name in cmd)
@@ -538,7 +545,10 @@ services:
                     os.environ["RECIPE"] = "changed"
                     return subprocess.CompletedProcess(cmd, int(step == failure), b"container\n", b"")
 
-                with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run):
+                with (
+                    mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run),
+                    self.assertWarnsRegex(UserWarning, "Ignoring reserved.*DOCKER_HOST"),
+                ):
                     if failure:
                         with self.assertRaises(SandboxError):
                             DockerProvider().create(spec)

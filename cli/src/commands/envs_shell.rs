@@ -42,6 +42,15 @@ pub async fn shell(ctx: &Ctx, a: EnvShellArgs) -> CliResult {
             avail.join(", ")
         )));
     };
+    if let Some(file) = &task.compose_file {
+        if task
+            .env
+            .values()
+            .any(|value| harbor_scalar(value).is_none())
+        {
+            super::library::check_compose_shell(file, &root.canonicalize()?, &task.env)?;
+        }
+    }
     run_local_docker_shell(ctx, task, &a)
 }
 
@@ -181,6 +190,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
         return ctx.out.done(&json!({
             "task": task.name,
             "mode": "compose",
+            "ignored_environment_keys": task.filtered_compose_env,
             "exit_code": status.code().unwrap_or(0),
         }));
     }

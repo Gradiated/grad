@@ -56,6 +56,9 @@ impl Inputs {
                 continue;
             }
             let doc = self.compose_document(&path)?;
+            if self.check_shell_env {
+                project.check_shell_values(&doc)?;
+            }
             if let Some(value) = doc.get("include") {
                 self.compose_imports = true;
                 let includes = value
@@ -89,6 +92,9 @@ impl Inputs {
                 for service in services.values() {
                     project.service(self, &path, dir, service)?;
                 }
+            }
+            if self.check_shell_env {
+                continue;
             }
             for key in ["configs", "secrets"] {
                 if let Some(items) = doc[key].as_mapping() {
@@ -330,6 +336,9 @@ impl Project<'_> {
             let parent = doc["services"]
                 .get(name)
                 .ok_or_else(|| CliError::usage("Missing inherited Compose service"))?;
+            if inputs.check_shell_env {
+                self.check_shell_values(parent)?;
+            }
             layers.push((parent_dir, parent.clone()));
         }
         Ok(layers)
@@ -343,6 +352,11 @@ impl Project<'_> {
         service: &Value,
     ) -> CliResult<()> {
         let layers = self.service_layers(inputs, path, dir, service)?;
+        // Shell validation only needs the substitutions in the loaded
+        // manifests, not a walk of unrelated mounts and build contexts.
+        if inputs.check_shell_env {
+            return Ok(());
+        }
         inputs.compose_imports |= layers.len() > 1;
         // Merge base to child. File lists accumulate, mounts replace by
         // destination, and the context and Dockerfile override independently.
