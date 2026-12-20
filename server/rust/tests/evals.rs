@@ -593,10 +593,16 @@ async fn env_eval(api: &Api, url: &str) {
     .await;
     let mut compare = defaults.clone();
     compare.as_object_mut().unwrap().remove("baseline");
-    compare["baseline_eval"] = json!({"id":old_id,"model":"base"});
-    check(api.post("/evals/plan", &compare), 422).await;
-    compare["env"]["thinking"] = json!("auto");
-    check(api.post("/evals/plan", &compare), 422).await;
+    compare["baseline_eval"] = json!({"id":legacy,"model":"base"});
+    check(api.post("/evals/plan", &compare), 200).await;
+    compare["baseline_eval"]["id"] = json!(old_id);
+    for pinned in [false, true] {
+        if pinned {
+            compare["env"]["thinking"] = json!("auto");
+        }
+        let error = check(api.post("/evals/plan", &compare), 422).await;
+        assert_eq!(error["code"], "baseline_mismatch");
+    }
 
     defaults["env"]["thinking"] = json!("auto");
     let fresh = check(api.post("/evals", &defaults), 202).await;

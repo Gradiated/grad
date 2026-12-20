@@ -326,7 +326,9 @@ SDK version. To share a fixed test set across evaluations, pass a named dataset
 and version.
 
 The Grad 0.8 Python SDK pins `thinking="auto"` and `preserve_thinking=False`
-by default. Resume reuses the saved settings. To change them, start a new eval.
+by default. Resume reuses the saved turn limit and reasoning settings.
+If you pass `max_turns` again, it must match the saved limit. To change
+these settings, start a new eval.
 Raw clients must confirm both fields on each output for a pinned eval.
 
 In pinned evals, `policies.OpenAI` uses the endpoint’s thinking mode (`"auto"`). It forwards
@@ -361,7 +363,8 @@ the original options. If a proxy hides the entire `env` field, the SDK
 checks again when `wait()` refreshes the evaluation. If neither response
 includes the environment, you can still read completed results. To sample
 missing cells, restore the complete response and resume by ID so the SDK
-can recover the saved settings, including reasoning effort.
+can recover the saved settings, including reasoning effort. After a failed
+`wait()`, use `resume` with the original models to acquire fresh snapshots.
 
 With `policies.OpenAI`, omitting
 `preserve_thinking` on a visible unpinned eval forwards all prior reasoning as in 0.7.

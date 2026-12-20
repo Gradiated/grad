@@ -614,6 +614,28 @@ class EnvEvalClient(unittest.TestCase):
                 validate.assert_called_once_with(thinking=None, preserve_thinking=None, pinned=False)
         self.assertFalse(server.post_batches)
 
+    def test_turn_limit_recovered_on_refresh_and_idempotent_replay(self) -> None:
+        from grad._env_evals import run_rollouts
+
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        args = dict(env=calc_env(), models=[policy])
+        for replay in (False, True):
+            key = f"turns-{replay}"
+            ev = client.evals.create(**args, dataset="calc", max_turns=2, reasoning_effort="medium", idempotency_key=key)
+            with self.assertRaisesRegex(ValueError, "max_turns=2"):
+                client.evals.resume(ev.id, **args, max_turns=4)
+            if replay:
+                resumed = client.evals.create(**args, dataset="calc", idempotency_key=key)
+            else:
+                with mock.patch.object(server, "_eval_view", side_effect=lambda e: {**e, "env": {"thinking": "auto"}}):
+                    resumed = client.evals.resume(ev.id, **args)
+            with mock.patch("grad._env_evals.run_rollouts", wraps=run_rollouts) as rollouts:
+                resumed.wait()
+            self.assertEqual(rollouts.call_args.kwargs["max_turns"], 2)
+            self.assertEqual(rollouts.call_args.kwargs["reasoning_effort"], "medium")
+
     def test_confirmed_pin_survives_incomplete_refresh_but_rejects_conflict(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
@@ -1120,6 +1142,29 @@ class EnvEvalCLI(unittest.TestCase):
                 saved = client.evals.create(env=calc_env(), models=[base], dataset="calc", reasoning_effort="medium")
             self.assertEqual(grad_cli.main([*args, "--resume", saved.id]), 0)
             self.assertEqual(json.loads(sent[-1].content)["reasoning_effort"], "medium")
+
+            with OpenAI("m", base_url="http://inf.test/v1", forward_reasoning_effort=True) as base:
+                partial = client.evals.create(
+                    env=calc_env(), models=[base], dataset="calc", reasoning_effort="medium", samples=2,
+                )
+            server.outputs[partial.id][("m", 0, 0)] = {"model": "m", "scores": {"correct": 1.0}}
+            view = server._eval_view
+            first = True
+
+            def hide_first_env(ev: dict[str, Any]) -> dict[str, Any]:
+                nonlocal first
+                result = view(ev)
+                if first:
+                    result.pop("env")
+                    first = False
+                return result
+
+            before = len(sent)
+            with mock.patch.object(server, "_eval_view", side_effect=hide_first_env):
+                self.assertEqual(grad_cli.main([*args, "--resume", partial.id]), 0)
+            self.assertEqual(len(sent), before + 1)
+            self.assertEqual(json.loads(sent[-1].content)["reasoning_effort"], "medium")
+            self.assertEqual([row["sample_index"] for row in server.post_batches[-1]], [1])
 
     def test_cli_step_summary_json_github_run_id_and_exit_codes(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS]
