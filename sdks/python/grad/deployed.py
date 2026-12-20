@@ -24,6 +24,7 @@ from urllib.parse import quote
 import httpx
 
 from ._errors import GradAPIError
+from ._login import CliLogin
 from ._transport import RETRY_STATUSES
 from .contracts import Contract, ContractCheck, ContractMismatch, DeployedModelError, contract_from_version
 from .deploy import ModelVersion
@@ -137,7 +138,8 @@ class Slots:
 
 
 def timed_request(
-    http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots
+    http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots,
+    login: CliLogin | None = None,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
     the deadline moved later by the time spent waiting for a slot.
@@ -182,7 +184,7 @@ def timed_request(
             stream = resp.extensions.get("network_stream") if resp is not None else _pending_stream(http, extensions)
             _shutdown_stream(stream)
 
-    def send() -> httpx.Response:
+    def send(request_headers: Mapping[str, str]) -> httpx.Response:
         """Send the request; once more, at once, if a reused connection turns out to have been
         dropped before any answer."""
         for attempt in range(2):
@@ -198,7 +200,7 @@ def timed_request(
             if left <= 0 or state["killed"]:
                 raise TimeoutError("timed out")
             request = http.build_request(
-                method, url, headers=headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
+                method, url, headers=request_headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
             )
             with lock:
                 state["extensions"] = request.extensions
@@ -210,9 +212,26 @@ def timed_request(
                     raise
         raise AssertionError("unreachable")
 
+    def authenticated_send() -> httpx.Response:
+        if login is None:
+            return send(headers)
+        # Keep grant renewal inside the worker so the caller's deadline holds.
+        rejected = None
+        while True:
+            if state["abandoned"] or time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+            token = login.token(rejected)
+            if state["abandoned"] or time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+            response = send({**headers, "Authorization": f"Bearer {token}"})
+            if response.status_code != 401 or rejected is not None:
+                return response
+            response.close()
+            rejected = token
+
     def run() -> None:
         try:
-            resp = send()
+            resp = authenticated_send()
             try:
                 with lock:
                     state["response"] = resp
@@ -659,7 +678,8 @@ class DeployedModel:
 
             try:
                 resp, deadline = timed_request(
-                    transport.http, "POST", url, headers=headers, content=payload, deadline=deadline, slots=self._slots
+                    transport.http, "POST", url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
+                    login=transport._login_for(url, headers),
                 )
             except (TimeoutError, httpx.TimeoutException) as exc:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout", cause=exc) from exc

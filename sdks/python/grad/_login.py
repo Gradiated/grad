@@ -11,10 +11,21 @@ from ._errors import GradConfigError
 ERROR = "Grad login unavailable. Set GRADIATED_API_KEY to continue."
 
 
+def _windows_cli(path: str) -> str:
+    # Windows searches the working directory before PATH for bare executables.
+    for entry in path.split(";"):
+        directory = entry.strip('"')
+        if not os.path.isabs(directory):
+            continue
+        candidate = os.path.join(directory, "grad.exe")
+        if os.path.isfile(candidate) and not os.path.samefile(directory, os.curdir):
+            return candidate
+    raise FileNotFoundError("Grad CLI unavailable")
+
+
 class CliLogin:
     def __init__(self, base_url: str, profile: str, session: str):
-        self._command = [
-            "grad",
+        self._args = [
             "__sdk-credential",
             f"--profile={profile}",
             f"--base-url={base_url}",
@@ -32,7 +43,7 @@ class CliLogin:
             self._renew_at = 0.0
             try:
                 result = subprocess.run(
-                    self._command,
+                    [_windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad", *self._args],
                     env={**os.environ, "GRAD_SDK_SESSION": self._session},
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,

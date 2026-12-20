@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,6 +11,33 @@ from unittest.mock import patch
 import httpx
 
 import grad
+from grad._config import resolve_config
+from grad._login import _windows_cli
+
+
+class HelperTests(unittest.TestCase):
+    def test_windows_lookup_excludes_working_directory(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            (root / "grad.exe").touch()
+            binary = root / "bin" / "grad.exe"
+            binary.parent.mkdir()
+            binary.touch()
+            previous = os.getcwd()
+            try:
+                os.chdir(root)
+                self.assertEqual(Path(_windows_cli(f".;{root};{binary.parent}")), binary)
+                with self.assertRaises(FileNotFoundError):
+                    _windows_cli(f".;{root}")
+            finally:
+                os.chdir(previous)
+
+    def test_session_hint_does_not_override_other_credentials(self):
+        with patch.dict(os.environ, {"GRAD_SDK_SESSION": "other"}, clear=True):
+            self.assertEqual(resolve_config(api_key="grad_key").api_key, "grad_key")
+            self.assertIsNone(resolve_config(base_url="http://localhost:8000").api_key)
+            os.environ["GRADIATED_API_KEY"] = "grad_env"
+            self.assertEqual(resolve_config().api_key, "grad_env")
 
 
 @unittest.skipUnless(os.name == "posix", "uses the shared shell fixture")
@@ -45,6 +73,17 @@ class CliLoginTests(unittest.TestCase):
                 json.dumps({"default_profile": "work", "profiles": {"work": profile}})
             )
             transport = httpx.MockTransport(send)
+            with patch.dict(os.environ, {"GRAD_SDK_SESSION": "other"}):
+                with self.assertRaisesRegex(grad.GradConfigError, "login changed"):
+                    grad.Grad(_http_transport=transport)
+            with grad.Grad(_http_transport=transport) as client:
+                client.model("acme/model")._post("/v1/example", {}, time.monotonic() + 5)
+                client.router("acme/router")._send("POST", "/v1/example", time.monotonic() + 5, {})
+                self.assertIsNone(client._transport._login_for("https://other.invalid/v1", {}))
+                self.assertIsNone(client._transport._login_for(url + "/v1", {"authorization": "Bearer override"}))
+            self.assertEqual(seen, ["Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current"])
+            seen.clear()
+            (Path(home) / "exchange").unlink()
             with grad.Grad(_http_transport=transport, max_retries=0) as client:
                 for _ in range(3):
                     self.assertEqual(client.models.list(), [])

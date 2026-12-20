@@ -476,9 +476,11 @@ class Router:
             extra=None,
             auth=True,
         )
-        # No retries: a router answer is only useful before the LLM call it precedes.
+        # No transient retries. A stale login can renew once within the same deadline.
+        url = transport.url(path)
         resp, _ = timed_request(
-            transport.http, method, transport.url(path), headers=headers, content=payload, deadline=deadline, slots=self._slots
+            transport.http, method, url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
+            login=transport._login_for(url, headers),
         )
         return resp
 

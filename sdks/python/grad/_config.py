@@ -235,7 +235,7 @@ def resolve_config(
             raise GradConfigError("The API key contains whitespace; check GRADIATED_API_KEY.")
     session = _opt_str(entry, "oauth_session_id") if same_owner and resolved_key is None and path == default_config_path(os.environ) else None
     expected_session = env.get("GRAD_SDK_SESSION")
-    if expected_session and expected_session != session and require_key:
+    if expected_session and session and expected_session != session and require_key:
         raise GradConfigError("Grad login changed. Retry the command.")
     if not resolved_key:
         if not session and require_key and resolved_key is None and not is_loopback(normalized):

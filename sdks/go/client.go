@@ -166,8 +166,7 @@ type configFile struct {
 	Profiles       map[string]configProfile `json:"profiles"`
 }
 
-// configProfile is the part of a config profile the SDK reads: an API key and its server.
-// OAuth tokens that `grad login` saves are for the CLI only; the SDK ignores them.
+// configProfile reads the server, API key and CLI session ID. OAuth tokens stay with the CLI.
 type configProfile struct {
 	Name    string `json:"-"`
 	Session string `json:"oauth_session_id"`
@@ -424,7 +423,7 @@ func NewClient(opts ...Option) *Client {
 // BaseURL is the resolved API root.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// APIKeyConfigured reports whether requests carry a bearer token.
+// APIKeyConfigured reports whether an API key is set. CLI grants are separate.
 func (c *Client) APIKeyConfigured() bool { return c.apiKey != "" }
 
 // String returns a redacted representation so fmt printing never leaks the API key.

@@ -38,11 +38,16 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
             Some(token.clone()),
         )
         .await
-        .map_err(|_| ())?
         {
-            Some(fresh) => token = fresh,
-            None if force => return Err(()),
-            None => (),
+            Ok(Some(fresh)) => token = fresh,
+            Ok(None) if !force => (),
+            // A transient proactive refresh failure can leave a usable
+            // access token. The exchange still checks its validity.
+            Err(err)
+                if !force
+                    && err.code == "oauth_refresh_failed"
+                    && err.exit == crate::output::EXIT_ERROR => {}
+            _ => return Err(()),
         }
         let response = http
             .post(&endpoint)

@@ -259,6 +259,11 @@ class Transport:
             hint = "No API key was sent: set GRADIATED_API_KEY or pass Grad(api_key=...)."
         return error_from_response(status=resp.status_code, headers=resp.headers, body=body, method=method, url=url, hint=hint)
 
+    def _login_for(self, url: str, headers: Mapping[str, str]) -> CliLogin | None:
+        if not url.startswith(self.base_url + "/") or any(name.lower() == "authorization" for name in headers):
+            return None
+        return self._login
+
     def _execute(
         self,
         method: str,
@@ -273,8 +278,7 @@ class Transport:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
-        has_auth = any(name.lower() == "authorization" for name in headers)
-        login = self._login if auth and not has_auth and url.startswith(self.base_url + "/") else None
+        login = self._login_for(url, headers) if auth else None
         rejected: str | None = None
         token = ""
         attempt = 0

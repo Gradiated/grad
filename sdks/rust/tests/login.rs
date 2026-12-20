@@ -46,6 +46,11 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
             "/../../spec/fixtures/auth/cli:/bin:/usr/bin"
         ),
     );
+    let cli = Client::builder().without_sdk_login().build().unwrap();
+    // The local server permits anonymous requests. The CLI must not spawn itself.
+    cli.models().list().await.unwrap();
+    assert_eq!(seen.lock().unwrap().pop().as_deref(), Some(""));
+    assert!(!home.join("exchange").exists());
     let client = Client::new();
     for _ in 0..3 {
         client.models().list().await.unwrap();

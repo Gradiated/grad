@@ -3,7 +3,24 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
+import { windowsCli } from "../src/login.js";
 import { Transport } from "../src/transport.js";
+
+it("resolves the Windows helper only from absolute PATH entries outside the working directory", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grad-path-"));
+  const bin = join(root, "bin");
+  try {
+    vi.spyOn(process, "cwd").mockReturnValue(root);
+    mkdirSync(bin);
+    writeFileSync(join(root, "grad.exe"), "");
+    writeFileSync(join(bin, "grad.exe"), "");
+    await expect(windowsCli(`.;${root};${bin}`)).resolves.toBe(join(bin, "grad.exe"));
+    await expect(windowsCli(`.;${root}`)).rejects.toThrow("unavailable");
+  } finally {
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("aborts one login waiter without cancelling the shared exchange", async () => {
   let issue!: (token: string) => void;

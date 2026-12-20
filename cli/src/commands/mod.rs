@@ -75,7 +75,7 @@ impl Ctx {
         Option<std::sync::Arc<crate::oauth::LoginSessionBinding>>,
     )> {
         let mut login = None;
-        let mut b = Client::builder();
+        let mut b = Client::builder().without_sdk_login();
         if let Some(u) = &self.global.base_url {
             b = b.base_url(u);
         }

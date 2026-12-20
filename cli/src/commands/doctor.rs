@@ -75,6 +75,7 @@ impl Check {
 
 fn build_doctor_client(ctx: &Ctx) -> Result<Client, SdkError> {
     let mut b = Client::builder()
+        .without_sdk_login()
         .timeout(CMD_TIMEOUT)
         .connect_timeout(Duration::from_secs(3))
         .max_retries(0);

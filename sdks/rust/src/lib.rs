@@ -116,6 +116,7 @@ pub struct ClientBuilder {
     max_retries: Option<u32>,
     retry_base: Option<Duration>,
     login_token: bool,
+    disable_sdk_login: bool,
     token_refresher: Option<transport::TokenRefresher>,
 }
 
@@ -132,8 +133,14 @@ impl ClientBuilder {
         self
     }
 
-    /// The `grad` CLI's own login: send `token` (a `grada_` access token) as
-    /// the bearer. Not for SDK users, whose credential is an API key.
+    /// The CLI owns its own login, including when its profile is incomplete.
+    #[doc(hidden)]
+    pub fn without_sdk_login(mut self) -> Self {
+        self.disable_sdk_login = true;
+        self
+    }
+
+    /// The `grad` CLI's own login: send `token` (a `grada_` access token) as the bearer.
     #[doc(hidden)]
     pub fn cli_login_token(mut self, token: impl Into<String>) -> Self {
         self.inputs.api_key = Some(token.into());
@@ -216,9 +223,11 @@ impl ClientBuilder {
     /// Resolve configuration and build the client.
     pub fn build(self) -> Result<Client> {
         let (resolved, session) = config::resolve_with_login(&self.inputs)?;
-        let token_refresher = self
-            .token_refresher
-            .or_else(|| session.map(|id| login::refresher(&resolved, id)));
+        let token_refresher = self.token_refresher.or_else(|| {
+            session
+                .filter(|_| !self.disable_sdk_login && !self.login_token)
+                .map(|id| login::refresher(&resolved, id))
+        });
         if !self.login_token {
             config::refuse_login_tokens(resolved.api_key.as_deref())?;
         }
@@ -370,7 +379,7 @@ impl Client {
         &self.transport.base_url
     }
 
-    /// Whether an API key is configured.
+    /// Whether an API key is configured. A CLI login grant is separate.
     pub fn has_api_key(&self) -> bool {
         self.transport.api_key.is_some()
     }
