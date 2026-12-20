@@ -8492,10 +8492,10 @@ components:
             - auto
             - on
             - off
-          description: Confirm the mode used for this rollout. Required if the evaluation pins thinking.
+          description: Mode used for this rollout. Omission confirms auto. Must match the evaluation.
         preserve_thinking:
           type: boolean
-          description: Confirm whether previous thinking was retained. Required if the evaluation pins preserve_thinking.
+          description: Whether previous thinking was retained. Omission confirms false. Must match the evaluation.
         model:
           type: string
           minLength: 1

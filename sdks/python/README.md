@@ -324,14 +324,18 @@ evaluation, including references and metadata. The eval pins the version returne
 by the upload. Reuse an `idempotency_key` to resume the same selection, or pass
 a named dataset and version to share a fixed test set across many evaluations.
 
-Agent evals save explicit `thinking` and `preserve_thinking` settings. Resume
-reuses them and each output confirms them. Upgrade older clients before
-submitting to a pinned eval. To change settings, start a new evaluation.
+Grad 0.8 saves the thinking mode for new agent evals, including the defaults
+(`"auto"` and `False`). Resume reuses those settings. To change modes, start
+a new eval. The built-in OpenAI policy supports only endpoint defaults.
+Custom policies must honor the settings in each turn request. Upgrade the SDK
+before submitting outputs to an eval with non-default settings.
 
 For an older eval with neither setting recorded, resume by ID and pass the
 original values, for example `client.evals.resume(id, env=env, models=models,
 thinking="off", preserve_thinking=False).wait()`. Grad cannot infer the original
-mode. Baseline comparisons treat omitted settings as `"auto"` and `False`.
+mode. The first accepted batch pins the settings for all subsequent resumes.
+Older completed baselines with no recorded settings are treated as defaults.
+For an old eval already paired to a baseline, only defaults are accepted.
 If the original settings are uncertain, start a new eval with a fresh key.
 
 ## Running an editable example

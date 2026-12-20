@@ -431,6 +431,35 @@ pub(super) fn judge_cost(eval: &Value, tokens: &Value) -> Result<(u64, f64)> {
     Ok((count, cost))
 }
 
+// A legacy resume can confirm the original protocol on its first post.
+// Once recorded, the store also guards this choice against concurrent posts.
+fn confirm_settings(eval: &Value, rows: &[Value]) -> Result<()> {
+    let env = &eval["env"];
+    let legacy = env.get("thinking").is_none() && env.get("preserve_thinking").is_none();
+    let expected = if legacy && eval["baseline_eval"].is_null() {
+        rows.first().unwrap_or(env)
+    } else {
+        env
+    };
+    let auto = json!("auto");
+    let disabled = json!(false);
+    let mode = expected.get("thinking").unwrap_or(&auto);
+    let preserve = expected.get("preserve_thinking").unwrap_or(&disabled);
+    if !matches!(mode.as_str(), Some("auto" | "on" | "off"))
+        || !preserve.is_boolean()
+        || rows.iter().any(|row| {
+            row.get("thinking").unwrap_or(&auto) != mode
+                || row.get("preserve_thinking").unwrap_or(&disabled) != preserve
+        })
+    {
+        return Err(invalid(
+            "eval_settings_mismatch",
+            "Output thinking settings must match the evaluation. Omitted values mean auto and false.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn insert(
     store: &Store,
     ws: &str,
@@ -448,19 +477,10 @@ pub(super) async fn insert(
     if rows.len() > 256 {
         return Err(Problem::invalid("Too many outputs."));
     }
+    if client {
+        confirm_settings(eval, &rows)?;
+    }
     for row in &mut rows {
-        if client
-            && ["thinking", "preserve_thinking"].iter().any(|key| {
-                eval["env"]
-                    .get(*key)
-                    .is_some_and(|pinned| row.get(*key) != Some(pinned))
-            })
-        {
-            return Err(invalid(
-                "eval_settings_mismatch",
-                "Each output must confirm the evaluation's pinned thinking settings. Upgrade your SDK or check the rollout configuration.",
-            ));
-        }
         if !array(&eval["models"]).contains(&row["model"])
             || row["task_index"].as_u64().is_none_or(|i| i >= count)
             || row["sample_index"].as_u64().is_none_or(|i| i >= samples)

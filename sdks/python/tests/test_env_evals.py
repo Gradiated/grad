@@ -161,7 +161,7 @@ class FakeEnvEvalServer:
                 "temperature": body.get("temperature", 0.7),
                 "max_tokens": body.get("max_tokens", 256),
                 "rubric": body.get("rubric") or [],
-                "env": body.get("env"),
+                "env": {"thinking": "auto", "preserve_thinking": False, **body["env"]} if body.get("env") else None,
                 "gate_spec": body.get("gate"),
                 "gate": None,
                 "task_source": {"kind": "dataset", "dataset": body["dataset"], "version": body.get("dataset_version") or 1},
@@ -458,9 +458,35 @@ class EnvEvalClient(unittest.TestCase):
         policy = CalcPolicy()
         for mode, preserve in [("off", True), ("auto", False)]:
             ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            server.evals[ev.id]["env"].pop("thinking")
+            server.evals[ev.id]["env"].pop("preserve_thinking")
             client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking=mode, preserve_thinking=preserve).wait()
             self.assertEqual(server.post_batches[-1][0]["thinking"], mode)
             self.assertIs(server.post_batches[-1][0]["preserve_thinking"], preserve)
+
+    def test_default_eval_cannot_change_modes_on_resume(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+        with self.assertRaisesRegex(ValueError, "thinking='auto'"):
+            client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking="off")
+        with self.assertRaisesRegex(ValueError, "preserve_thinking=False"):
+            client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True)
+        self.assertEqual(policy.calls, 0)
+
+    def test_openai_cannot_confirm_unsupported_modes(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        with OpenAI("m", base_url="http://x/v1") as policy:
+            for mode, preserve in [("off", False), ("on", False), ("auto", True)]:
+                with self.assertRaisesRegex(ValueError, "OpenAI cannot enforce"):
+                    client.evals.create(env=calc_env(), dataset="calc", models=[policy], thinking=mode, preserve_thinking=preserve)
+            self.assertFalse(server.create_bodies)
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[CalcPolicy()], thinking="off")
+            with self.assertRaisesRegex(ValueError, "OpenAI cannot enforce"):
+                client.evals.resume(ev.id, env=calc_env(), models=[policy])
+        self.assertFalse(server.post_batches)
 
     def test_thinking_is_pinned_on_benchmark_retry_and_resume(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
@@ -474,7 +500,7 @@ class EnvEvalClient(unittest.TestCase):
             changed.run(client, [policy], idempotency_key="same")
         with self.assertRaisesRegex(ValueError, "thinking='off'"):
             client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking=True)
-        with self.assertRaisesRegex(ValueError, "preserve_thinking=None"):
+        with self.assertRaisesRegex(ValueError, "preserve_thinking=False"):
             client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=True)
         self.assertEqual(policy.calls, 0)
 

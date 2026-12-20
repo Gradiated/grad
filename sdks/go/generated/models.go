@@ -457,9 +457,9 @@ type ClearTrainerSessionsResponse struct {
 
 // ClientEvalOutputInput is generated from the OpenAPI schema.
 type ClientEvalOutputInput struct {
-	// Thinking Confirm the mode used for this rollout. Required if the evaluation pins thinking.
+	// Thinking Mode used for this rollout. Omission confirms auto. Must match the evaluation.
 	Thinking *ClientEvalOutputInputThinking `json:"thinking,omitempty"`
-	// PreserveThinking Confirm whether previous thinking was retained. Required if the evaluation pins preserve_thinking.
+	// PreserveThinking Whether previous thinking was retained. Omission confirms false. Must match the evaluation.
 	PreserveThinking *bool                       `json:"preserve_thinking,omitempty"`
 	Model            string                      `json:"model"`
 	TaskIndex        int                         `json:"task_index"`
@@ -475,7 +475,7 @@ type ClientEvalOutputInput struct {
 	Usage            *ClientEvalOutputInputUsage `json:"usage,omitempty"`
 }
 
-// ClientEvalOutputInputThinking Confirm the mode used for this rollout. Required if the evaluation pins thinking.
+// ClientEvalOutputInputThinking Mode used for this rollout. Omission confirms auto. Must match the evaluation.
 type ClientEvalOutputInputThinking string
 
 // Values of ClientEvalOutputInputThinking.

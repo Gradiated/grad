@@ -328,7 +328,7 @@ pub(crate) async fn prepare(
     body: Value,
     score: bool,
 ) -> Result<(Value, Value)> {
-    let request: Request =
+    let mut request: Request =
         serde_json::from_value(body).map_err(|e| Problem::invalid(e.to_string()))?;
     check_slug(&request.name)?;
     check_slug(&request.dataset)?;
@@ -365,7 +365,7 @@ pub(crate) async fn prepare(
     if request.baseline.is_some() && request.baseline_eval.is_some() {
         return Err(invalid("invalid_baseline", "Provide only one baseline."));
     }
-    if let Some(config) = &request.env {
+    if let Some(config) = &mut request.env {
         crate::trainers::reasoning_effort(config)?;
         if config
             .get("thinking")
@@ -386,6 +386,14 @@ pub(crate) async fn prepare(
             return Err(Problem::invalid(
                 "An environment needs a name and 1 to 256 maximum turns.",
             ));
+        }
+        // A missing pair now identifies a pre-upgrade eval. Keep the original
+        // request body unchanged for idempotent replay.
+        if config.get("thinking").is_none() {
+            config["thinking"] = json!("auto");
+        }
+        if config.get("preserve_thinking").is_none() {
+            config["preserve_thinking"] = json!(false);
         }
         if request.models.iter().any(|id| {
             !id.bytes()
