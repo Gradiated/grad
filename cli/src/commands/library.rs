@@ -430,6 +430,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             "Total trainer budget: ${:.2} (cap, not an estimate)",
             p.max_cost_usd
         ));
+        ctx.out.line("This plan reads files only. Python validates variant names and arguments before opening a trainer.");
         if unsupported_target {
             ctx.out.warn(target_help);
         } else {

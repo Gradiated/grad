@@ -412,6 +412,7 @@ fn cloud_plan_keeps_the_endpoint_in_suggested_commands() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "{text}");
+    assert!(text.contains("This plan reads files only"), "{text}");
     assert!(
         text.contains("grad train --cloud --experiment ablation"),
         "{text}"
