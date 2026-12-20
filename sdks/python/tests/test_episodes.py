@@ -115,7 +115,7 @@ class Episodes(unittest.TestCase):
             self.assertEqual(grad.load_tasks(path)[0].max_turns, 2)
 
     def test_bad_fixture_does_not_abort_other_tasks(self):
-        broken = grad.Task(prompt="broken", metadata={"lock": threading.Lock()})
+        broken = grad.Task(prompt="broken", expected_output="reference", metadata={"lock": threading.Lock(), "row": 1})
         valid = grad.Task(prompt="valid")
         rubric = grad.Rubric([grad.Scorer("ok", fn=lambda t: 1.0)])
         groups = grad.Environment(max_turns=1, rubric=rubric).rollout_groups(
@@ -125,6 +125,8 @@ class Episodes(unittest.TestCase):
         for result in results[0]:
             self.assertTrue(result.failed)
             self.assertIn("copyable", result.error)
+            self.assertEqual(result.expected_output, "reference")
+            self.assertEqual(result.metadata["row"], 1)
         self.assertTrue(all(not t.failed for t in results[1]))
 
     def test_task_rows_keep_line_numbers_and_reject_duplicate_ids(self):

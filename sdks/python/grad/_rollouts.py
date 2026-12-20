@@ -699,6 +699,10 @@ def run_rollouts(
                 while todo and len(live) < max_concurrency and fatal is None:
                     k, t, task, s = todo.pop()
                     traj = Trajectory(
+                        # Keep diagnostics available when fixture copying fails.
+                        # Successful attempts replace both with isolated copies.
+                        expected_output=task.expected_output,
+                        metadata=dict(task.metadata),
                         task_id=task.id,
                         task_index=t,
                         rollout_id=f"ro_{uuid.uuid4().hex[:16]}",

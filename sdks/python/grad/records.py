@@ -431,7 +431,7 @@ def load_tasks(path: str | Path) -> list[Task]:
                 if "seed" in row and isinstance(task.metadata.get("seed"), dict):
                     raise ValueError("provide seed or metadata.seed, not both")
                 # Additional columns (e.g. rejected answers) are private by default.
-                for key in row.keys() - {"prompt", "messages", "answer", "expected_output", "id", "max_turns", "seed", "metadata"}:
+                for key in sorted(row.keys() - {"prompt", "messages", "answer", "expected_output", "id", "max_turns", "seed", "metadata"}):
                     if key in task.metadata:
                         raise ValueError(f"duplicate metadata key {key}")
                     task.metadata[key] = row[key]

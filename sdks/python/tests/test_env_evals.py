@@ -276,11 +276,15 @@ class EnvEvalClient(unittest.TestCase):
     def test_local_task_retries_reuse_the_upload(self) -> None:
         server = FakeEnvEvalServer()
         client, _ = wire_env_eval_client(server)
-        test = grad.Benchmark("calc", env=calc_env(), tasks=TASKS)
         with mock.patch.object(client.datasets, "push", wraps=client.datasets.push) as push:
-            for _ in range(2):
+            for keys in (("x", "y"), ("y", "x")):
+                task = Task.from_dict(TASKS[0].to_dict())
+                task.metadata = {k: {v: v for v in keys} for k in keys}
+                test = grad.Benchmark("calc", env=calc_env(), tasks=[task, *TASKS[1:]])
                 test.run(client, [CalcPolicy()], idempotency_key="ci-42")
-            self.assertEqual(push.call_args_list[0], push.call_args_list[1])
+            first, retry = push.call_args_list
+            self.assertEqual(first, retry)
+            self.assertEqual(json.dumps(first.args[1]), json.dumps(retry.args[1]))
         self.assertEqual(len(server.datasets), 1)
         self.assertEqual(len(next(iter(server.datasets.values()))), len(TASKS))
 
