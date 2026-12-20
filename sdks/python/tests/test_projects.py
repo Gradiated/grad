@@ -53,6 +53,19 @@ class ProjectTests(unittest.TestCase):
         prepare(self.client, explicit)
         self.assertEqual(explicit["project_id"], "selected")
 
+    def test_materialized_fork_tracks_upstream_and_local_edits_separately(self):
+        state = self.root / ".grad"
+        state.mkdir()
+        (state / "source.json").write_text(json.dumps({"revision": "c" * 40, "origin": "org/repo/train"}))
+        script = self.root / "train.py"
+        script.write_text("group_size = 8")
+        os.environ["GRAD_LAUNCH_SCRIPT"] = str(script)
+        body = {}
+        prepare(self.client, body)
+        self.assertEqual(body["launch"]["revision"], "c" * 40)
+        self.assertNotIn("dirty", body["launch"])
+        self.assertEqual(body["launch"]["files"]["train.py"], "group_size = 8")
+
     def test_git_path_and_monorepo_boundaries(self):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "-C", str(self.root), "remote", "add", "origin", "git@github.com:Org/Example.git"], check=True)

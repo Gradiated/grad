@@ -80,23 +80,26 @@ impl Library {
             git(temp.path(), &args)?;
             temp.path().to_owned()
         };
-        let revision = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"])?)
-            .trim()
-            .to_owned();
-        let tree = git(
-            &root,
+        Self::from_tree(
+            temp,
+            root,
             &[
-                "ls-tree",
-                "-rz",
-                &revision,
-                "--",
                 "papers",
                 "benchmarks",
                 "environments",
                 "datasets",
                 "docs/assets",
             ],
-        )?;
+        )
+    }
+
+    fn from_tree(temp: tempfile::TempDir, root: PathBuf, paths: &[&str]) -> CliResult<Self> {
+        let revision = String::from_utf8_lossy(&git(&root, &["rev-parse", "HEAD"])?)
+            .trim()
+            .to_owned();
+        let mut args = vec!["ls-tree", "-rz", &revision, "--"];
+        args.extend_from_slice(paths);
+        let tree = git(&root, &args)?;
         let mut files = BTreeMap::new();
         // Git paths are bytes. Decode a path only after selecting its package.
         for row in tree.split(|&byte| byte == 0).filter(|row| !row.is_empty()) {
@@ -207,7 +210,7 @@ impl Library {
             })
             .collect::<CliResult<Vec<_>>>()?;
         if paths.is_empty() {
-            return Err(CliError::usage(format!("Missing {prefix} in OpenFrontier")));
+            return Err(CliError::usage(format!("Missing {prefix} in Git checkout")));
         }
         for path in paths {
             let rel = &path[prefix.len()..];
@@ -303,6 +306,7 @@ fn validate_path(rel: &str) -> CliResult<()> {
                 || p == ".."
                 || p == "."
                 || p.eq_ignore_ascii_case(".git")
+                || p.eq_ignore_ascii_case(".grad")
                 || p.contains(':')
         })
     {
@@ -406,6 +410,90 @@ impl Resource {
             Self::Benchmark => "benchmarks",
         }
     }
+}
+
+pub fn github(
+    ctx: &Ctx,
+    a: LibraryPull,
+    path: Option<String>,
+    git_ref: Option<String>,
+) -> CliResult {
+    let repo = a.name.strip_prefix("github.com/").unwrap_or_default();
+    let valid = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 100
+            && part.as_bytes()[0].is_ascii_alphanumeric()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    if repo.split('/').count() != 2 || !repo.split('/').all(valid) {
+        return Err(CliError::usage("Expected github.com/OWNER/REPO."));
+    }
+    if path
+        .iter()
+        .chain(git_ref.iter())
+        .any(|s| s.len() > 256 || !s.split('/').all(valid))
+    {
+        return Err(CliError::usage(
+            "Use a relative Git directory and a branch or tag name.",
+        ));
+    }
+    let directory = path.as_deref().unwrap_or("");
+    if repo.len() + directory.len() + usize::from(!directory.is_empty()) > 160 {
+        return Err(CliError::usage(
+            "The project origin exceeds 160 characters.",
+        ));
+    }
+    let name = path.as_deref().unwrap_or(repo).rsplit('/').next().unwrap();
+    let dest = a.out.unwrap_or_else(|| PathBuf::from(name));
+    if dest.try_exists()? || dest.is_symlink() {
+        return Err(CliError::usage(
+            "Destination exists. Choose a new --out directory.",
+        ));
+    }
+    let temp = tempfile::tempdir()?;
+    let url = format!("https://github.com/{repo}.git");
+    let mut args = vec!["clone", "--quiet", "--depth=1", "--no-checkout"];
+    if let Some(reference) = git_ref.as_deref() {
+        args.extend(["--branch", reference]);
+    }
+    args.extend(["--", &url, "."]);
+    git(temp.path(), &args)
+        .map_err(|_| CliError::usage("GitHub checkout failed. Check repository access and ref."))?;
+    let root = temp.path().to_owned();
+    let tree = Library::from_tree(temp, root, &[])?;
+    let prefix = path.as_ref().map(|p| format!("{p}/")).unwrap_or_default();
+    if !["grad.toml", "train.py"]
+        .iter()
+        .any(|f| tree.is_file(&format!("{prefix}{f}")))
+    {
+        return Err(CliError::usage(
+            "No grad.toml or train.py here. Select a project with --path.",
+        ));
+    }
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let target = staging.path().join("checkout");
+    tree.copy(&prefix, &target)?;
+    let origin = if directory.is_empty() {
+        repo.to_owned()
+    } else {
+        format!("{repo}/{directory}")
+    };
+    super::super::projects::source(&target, &origin, &tree.revision)?;
+    fs::rename(target, &dest)?;
+    ctx.out.line(format!(
+        "{} · {:.8}\nReview the project before running it.\n  cd {}",
+        a.name,
+        tree.revision,
+        crate::commands::deploy::shell_quote(&dest.to_string_lossy())
+    ));
+    ctx.out.done(&json!({"path":dest,"name":name,"revision":tree.revision,"repository":repo,"directory":directory}))
 }
 
 pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {

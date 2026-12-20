@@ -146,6 +146,14 @@ def prepare(client: Grad, body: dict[str, Any]) -> None:
     if re.fullmatch("[0-9a-f]{40,64}", revision):
         launch["revision"] = revision
         launch["dirty"] = bool(_git(root, "status", "--porcelain", "--untracked-files=normal", "--", "."))
+    else:
+        # A materialized Git fork has no .git directory. Record the upstream
+        # commit without claiming the edited directory is a clean checkout.
+        source = root / ".grad/source.json"
+        if source.is_file() and not source.is_symlink() and not source.parent.is_symlink():
+            upstream = json.loads(source.read_text()).get("revision")
+            if isinstance(upstream, str) and re.fullmatch("[0-9a-f]{40,64}", upstream):
+                launch.setdefault("revision", upstream)
 
 
 def snapshot(paths: list[str], *, root: Path | None = None) -> dict[str, str]:

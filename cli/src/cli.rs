@@ -391,10 +391,16 @@ Use grad runs to manage existing training runs.")]
         /// Python file followed by any script arguments
         command: Vec<String>,
     },
-    /// Copy an editable Python project from OpenFrontier (e.g. openfrontier/dr-grpo)
+    /// Copy a project from a public workspace, publication URL or github.com/OWNER/REPO
     Fork {
         #[command(flatten)]
         input: LibraryPull,
+        /// Extract this project directory from a GitHub repository
+        #[arg(long, conflicts_with_all = ["run", "step", "source"])]
+        path: Option<String>,
+        /// GitHub branch or tag (defaults to the repository's default branch)
+        #[arg(long = "ref", conflicts_with_all = ["run", "step", "source"])]
+        git_ref: Option<String>,
         /// Run name or ID with a retained checkpoint
         #[arg(long, requires = "step")]
         run: Option<String>,

@@ -106,6 +106,65 @@ fn fixture(link: &str) -> tempfile::TempDir {
 }
 
 #[test]
+fn github_fork_resolves_a_tag_and_shared_inputs_without_checking_out_the_repo() {
+    let repo = fixture("../../datasets/math");
+    git(repo.path(), &["tag", "published"]);
+    let revision = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(
+        repo.path().join("datasets/math/train.jsonl"),
+        "later revision",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "datasets"]);
+    commit(repo.path());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let output = grad(root)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", repo.path().display()),
+        )
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/org/research.git")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args([
+            "--json",
+            "fork",
+            "github.com/org/research",
+            "--path",
+            "papers/example",
+            "--ref",
+            "published",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["data"]["revision"], revision);
+    assert_eq!(
+        fs::read_to_string(root.join("example/data/train.jsonl")).unwrap(),
+        "original"
+    );
+    assert!(root.join("example/.grad/source.json").is_file());
+    assert!(!root.join("example/.git").exists());
+    assert!(!root.join("example/papers").exists());
+    assert_error(
+        root,
+        &["fork", "github.com/org/research", "--path", "../escape"],
+        "relative Git directory",
+    );
+    assert_error(
+        root,
+        &["fork", "github.com/org/research", "--ref", "--upload-pack"],
+        "unexpected argument",
+    );
+}
+
+#[test]
 fn public_list_uses_cached_names_without_git() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -13,6 +13,15 @@ Grad can derive the name from its directory. Discovery starts at the entrypoint,
 walks to the nearest manifest or association, and stops at the Git boundary.
 Use ordinary Python imports for shared code. No experiment registry is involved.
 
+To copy a single project from GitHub use
+`grad fork github.com/owner/research --path reasoning --ref main`.
+Omit the path for a repository-root project, or the ref for the default branch.
+Git reads a shallow clone using your existing Git access. Grad materializes the
+selected tracked directory, including direct links into shared datasets,
+environments and benchmarks, and records the commit locally. It creates no
+GitHub fork or upstream remote. For projects using other relative imports or
+submodules, clone the full repository with Git instead.
+
 ```sh
 grad projects list
 grad run reasoning/train.py

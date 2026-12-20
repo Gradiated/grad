@@ -39,7 +39,28 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             &command[1..],
             project,
         ),
-        Command::Fork { input, run, step } => projects::fork(ctx, input, run, step).await,
+        Command::Fork {
+            input,
+            run,
+            step,
+            path,
+            git_ref,
+        } => {
+            if input.name.starts_with("github.com/") {
+                if run.is_some() || step.is_some() || input.library.source.is_some() {
+                    return Err(CliError::usage(
+                        "GitHub source forks accept --path, --ref and --out only.",
+                    ));
+                }
+                library::github(ctx, input, path, git_ref)
+            } else if path.is_some() || git_ref.is_some() {
+                Err(CliError::usage(
+                    "Use --path and --ref with github.com/OWNER/REPO.",
+                ))
+            } else {
+                projects::fork(ctx, input, run, step).await
+            }
+        }
         Command::Status => projects::cache::status(ctx, None, "status"),
         Command::Pull { checkpoint } => projects::cache::status(ctx, checkpoint, "pull"),
         Command::Push { checkpoint } => projects::cache::status(ctx, Some(checkpoint), "push"),
