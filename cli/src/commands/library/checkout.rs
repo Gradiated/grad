@@ -6,9 +6,9 @@ use std::{
     process::Command,
 };
 
+use super::inputs::{Fingerprints, Inputs};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 use super::{validate_slug, CliError, CliResult, Ctx, Paper};
 use crate::cli::{LibraryPull, LibrarySource};
@@ -18,6 +18,8 @@ pub(super) struct Lock {
     source: String,
     pub revision: String,
     files: BTreeMap<String, String>,
+    #[serde(default)]
+    execute_bits: Option<BTreeMap<String, u32>>,
 }
 
 impl Lock {
@@ -31,10 +33,17 @@ impl Lock {
         }
     }
 
-    pub fn changed_files<'a>(&self, inputs: &'a BTreeMap<String, String>) -> Vec<&'a str> {
+    pub fn changed_files<'a>(&self, inputs: &'a Fingerprints) -> Vec<&'a str> {
         inputs
+            .hashes
             .iter()
-            .filter(|(path, hash)| self.files.get(*path) != Some(hash))
+            .filter(|(path, hash)| {
+                self.files.get(*path) != Some(hash)
+                    || self
+                        .execute_bits
+                        .as_ref()
+                        .is_some_and(|bits| bits.get(*path) != inputs.execute_bits.get(*path))
+            })
             .map(|(path, _)| path.as_str())
             .collect()
     }
@@ -329,19 +338,13 @@ pub(super) fn list(ctx: &Ctx, src: LibrarySource) -> CliResult {
         .done(&json!({"revision":lib.revision,"papers":list}))
 }
 
-fn hashes(root: &Path, dir: &Path, result: &mut BTreeMap<String, String>) -> CliResult {
+fn checkout_inputs(dir: &Path, inputs: &mut Inputs) -> CliResult {
     for item in fs::read_dir(dir)? {
         let item = item?;
-        let path = item.path();
         if item.file_type()?.is_dir() {
-            hashes(root, &path, result)?;
+            checkout_inputs(&item.path(), inputs)?;
         } else {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            result.insert(rel, hex::encode(Sha256::digest(fs::read(path)?)));
+            inputs.file(item.path());
         }
     }
     Ok(())
@@ -420,12 +423,14 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             (None, next)
         }
     };
-    let mut files = BTreeMap::new();
-    hashes(staging, staging, &mut files)?;
+    let mut inputs = Inputs::default();
+    checkout_inputs(staging, &mut inputs)?;
+    let files = inputs.fingerprints(staging)?;
     let lock = Lock {
         source,
         revision: lib.revision.clone(),
-        files,
+        files: files.hashes,
+        execute_bits: Some(files.execute_bits),
     };
     fs::write(
         staging.join("grad.lock"),

@@ -292,6 +292,11 @@ fn detect_compose_primary(path: &Path) -> CliResult<Option<String>> {
     let doc: serde_norway::Value = serde_norway::from_str(&raw).map_err(|e| {
         CliError::usage(format!("invalid Compose YAML in {}: {}", path.display(), e))
     })?;
+    // The local Docker provider selects a primary service and validates
+    // its sandbox settings from this document before invoking Compose.
+    if doc.get("include").is_some() && doc.get("services").is_none() {
+        return Err(CliError::usage("The Harbor sandbox needs a top-level service. Define the primary service here and include supporting services separately."));
+    }
     let Some(services) = doc.get("services").and_then(|s| s.as_mapping()) else {
         return Err(CliError::usage(format!(
             "Compose file {} must define a non-empty 'services' mapping",

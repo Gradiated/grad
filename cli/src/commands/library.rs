@@ -326,7 +326,7 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     for name in &p.benchmarks {
         sources.file(Path::new("benchmarks").join(name).join("benchmark.toml"));
     }
-    let inputs = sources.hashes()?;
+    let inputs = sources.fingerprints(Path::new(""))?;
     let lock = checkout::Lock::read()?;
     let revision = lock.as_ref().map(|l| l.revision.as_str());
     let changed = lock.as_ref().map(|l| l.changed_files(&inputs));
@@ -346,7 +346,9 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
     let plan = json!({
         "paper": p, "experiment":experiment,"target": target, "protocols": protocols,
         "driver": "train.py", "environment_runtime": runtime, "estimated_cost_usd": null, "local_teacher": local_teacher,
-        "revision":revision, "input_sha256":inputs, "changed_files":changed,
+        "revision":revision, "input_sha256":inputs.hashes, "changed_files":changed,
+        "input_execute_bits":inputs.execute_bits, "input_links":inputs.links,
+        "compose_path_variables": inputs.compose_variables,
     });
     let unsupported_target = ctx.global.base_url.is_some()
         || ctx.global.api_key.is_some()
@@ -410,6 +412,12 @@ pub(super) async fn train(ctx: &Ctx, a: &TrainArgs) -> CliResult {
             ctx.out.line(format!(
                 "Environment: {name} · {runtime} · group size {}",
                 p.group_size
+            ));
+        }
+        if !inputs.compose_variables.is_empty() {
+            ctx.out.line(format!(
+                "Compose path variables: {}",
+                inputs.compose_variables.join(", ")
             ));
         }
         ctx.out.line(format!("Seed: {}", p.seed));

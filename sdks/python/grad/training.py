@@ -56,6 +56,7 @@ def normalized_ppo(
     # Validate every rollout before modifying any datum. A caller can then
     # correct a malformed row and retry without scaling earlier rows twice.
     updates: list[tuple[_Weighted, list[float]]] = []
+    seen: set[int] = set()
     for response in batch:
         segments: tuple[_Weighted, ...]
         if isinstance(response, _Weighted):
@@ -69,6 +70,12 @@ def normalized_ppo(
                 ) from exc
             if any(not isinstance(d, _Weighted) for d in segments):
                 raise TypeError("Each grad.Datum segment must expose weights")
+        for datum in segments:
+            if id(datum) in seen:
+                raise ValueError(
+                    "Each rollout segment needs a distinct datum. Copy shared segments before normalizing."
+                )
+            seen.add(id(datum))
         rows = [(datum, list(datum.weights)) for datum in segments]
         divisor = (
             budget if budget is not None else sum(sum(weights) for _, weights in rows)

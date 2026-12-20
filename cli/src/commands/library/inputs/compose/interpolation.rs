@@ -29,6 +29,7 @@ impl Project<'_> {
                 return Err(CliError::usage("Invalid Compose path variable"));
             }
             rest = &expression[end..];
+            self.variables.borrow_mut().insert(name.to_owned());
             // The provider overlays task variables on the process environment.
             let mut var = self
                 .task_env

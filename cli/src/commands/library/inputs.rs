@@ -3,7 +3,7 @@ mod compose;
 
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -12,7 +12,20 @@ use super::{CliError, CliResult};
 use crate::commands::envs_verify::{self, ParsedTask};
 
 #[derive(Default)]
-pub(super) struct Inputs(BTreeMap<PathBuf, Kind>);
+pub(super) struct Inputs {
+    files: BTreeMap<PathBuf, Kind>,
+    compose_variables: BTreeSet<String>,
+}
+
+// Keep byte digests compatible with existing paper forks. Record the mode
+// separately so a chmod alone is visible in both grad.lock and a launch plan.
+#[derive(Default)]
+pub(super) struct Fingerprints {
+    pub hashes: BTreeMap<String, String>,
+    pub execute_bits: BTreeMap<String, u32>,
+    pub links: BTreeSet<String>,
+    pub compose_variables: Vec<String>,
+}
 
 #[derive(PartialEq)]
 enum Tree<'a> {
@@ -27,11 +40,14 @@ enum Kind {
 
 impl Inputs {
     fn from_files(paths: impl IntoIterator<Item = PathBuf>) -> Self {
-        Self(paths.into_iter().map(|p| (p, Kind::File)).collect())
+        Self {
+            files: paths.into_iter().map(|p| (p, Kind::File)).collect(),
+            ..Self::default()
+        }
     }
 
     pub(super) fn file(&mut self, path: PathBuf) {
-        self.0.insert(path, Kind::File);
+        self.files.insert(path, Kind::File);
     }
 
     fn task(&mut self, task: &ParsedTask, suite: &Path) -> CliResult<()> {
@@ -76,7 +92,8 @@ impl Inputs {
         let exclusions = match mode {
             Tree::Upload => grad_sdk::ArchiveExclusions::from_root(root),
             Tree::ComposeBuild(ignore) => grad_sdk::ArchiveExclusions::for_compose_build(ignore),
-        };
+        }
+        .map_err(|e| CliError::usage(e.to_string()))?;
         let boundary = root.canonicalize()?;
         let entries = walkdir::WalkDir::new(root)
             .min_depth(1)
@@ -107,7 +124,7 @@ impl Inputs {
                 }
                 // Docker contexts and tar uploads preserve the link itself.
                 // Keep a direct read (e.g. task.toml) if one is already recorded.
-                self.0.entry(entry.into_path()).or_insert(Kind::Link);
+                self.files.entry(entry.into_path()).or_insert(Kind::Link);
             } else {
                 self.file(entry.into_path());
             }
@@ -115,14 +132,23 @@ impl Inputs {
         Ok(())
     }
 
-    pub(super) fn hashes(self) -> CliResult<BTreeMap<String, String>> {
-        self.0
-            .into_iter()
-            .map(|(path, kind)| {
-                let hash = kind.hash(&path)?;
-                Ok((portable(&path)?, hex::encode(hash)))
-            })
-            .collect()
+    pub(super) fn fingerprints(self, root: &Path) -> CliResult<Fingerprints> {
+        let mut result = Fingerprints {
+            compose_variables: self.compose_variables.into_iter().collect(),
+            ..Fingerprints::default()
+        };
+        for (path, kind) in self.files {
+            let name = portable(path.strip_prefix(root).expect("input under root"))?;
+            let bits = kind.execute_bits(&path)?;
+            if bits != 0 {
+                result.execute_bits.insert(name.clone(), bits);
+            }
+            if matches!(kind, Kind::Link) {
+                result.links.insert(name.clone());
+            }
+            result.hashes.insert(name, hex::encode(kind.hash(&path)?));
+        }
+        Ok(result)
     }
 }
 
@@ -200,7 +226,7 @@ fn checked_target(path: &Path, boundary: &Path) -> CliResult<()> {
 fn ensure_within(path: &Path, target: &Path, boundary: &Path) -> CliResult<()> {
     if !target.starts_with(boundary) {
         return Err(CliError::usage(format!(
-            "{} links outside {}.",
+            "{} links outside {}. Copy the file into the bundle or link the whole directory.",
             path.display(),
             boundary.display()
         )));
@@ -216,6 +242,17 @@ fn portable(path: &Path) -> CliResult<String> {
 }
 
 impl Kind {
+    fn execute_bits(&self, path: &Path) -> CliResult<u32> {
+        #[cfg(unix)]
+        if matches!(self, Self::File) && path.is_file() {
+            use std::os::unix::fs::PermissionsExt;
+            return Ok(fs::metadata(path)?.permissions().mode() & 0o111);
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+        Ok(0)
+    }
+
     fn hash(self, path: &Path) -> CliResult<[u8; 32]> {
         let mut hash = Sha256::new();
         match self {
@@ -238,19 +275,23 @@ impl Kind {
 }
 
 /// Identify task inputs independently of the checkout location.
-pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<String> {
+pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<(String, Vec<String>)> {
     let mut inputs = Inputs::default();
     for task in tasks {
         inputs.task(task, root)?;
     }
     let mut hash = Sha256::new();
-    for (path, kind) in inputs.0 {
+    for (path, kind) in inputs.files {
         let relative = path.strip_prefix(root).expect("collected under root");
         hash.update(portable(relative)?);
         hash.update([0]);
+        hash.update(kind.execute_bits(&path)?.to_le_bytes());
         hash.update(kind.hash(&path)?);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok((
+        hex::encode(hash.finalize()),
+        inputs.compose_variables.into_iter().collect(),
+    ))
 }
 
 // A plain Harbor task runs in a sandbox. OpenFrontier packages may also

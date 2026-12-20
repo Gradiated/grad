@@ -2,6 +2,7 @@
 mod interpolation;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
@@ -16,6 +17,7 @@ struct Project<'a> {
     boundary: PathBuf,
     task_env: &'a BTreeMap<String, String>,
     defaults: BTreeMap<String, String>,
+    variables: RefCell<BTreeSet<String>>,
 }
 
 impl Inputs {
@@ -33,6 +35,7 @@ impl Inputs {
             boundary,
             task_env,
             defaults: BTreeMap::new(),
+            variables: RefCell::default(),
         };
         let env = root.join(".env");
         if env.is_file() {
@@ -44,7 +47,22 @@ impl Inputs {
                 .collect::<Result<_, _>>()
                 .map_err(|_| CliError::usage("Invalid project .env for Compose"))?;
         }
-        let mut pending = vec![(manifest.to_owned(), root.to_owned())];
+        let result = self.collect_compose(&project, manifest);
+        let variables = project.variables.into_inner();
+        // IO errors in included files, symlinks and context walks can contain
+        // resolved paths. Report the names the user can check, never the values.
+        if result.is_err() && !variables.is_empty() {
+            return Err(CliError::usage(format!(
+                "Cannot resolve Compose input. Check path variables {} and use local paths inside the task suite. Copy the file into the bundle or link the whole directory.",
+                variables.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        self.compose_variables.extend(variables);
+        result
+    }
+
+    fn collect_compose(&mut self, project: &Project<'_>, manifest: &Path) -> CliResult<()> {
+        let mut pending = vec![(manifest.to_owned(), project.root.to_owned())];
         let mut seen = BTreeSet::new();
         while let Some((path, dir)) = pending.pop() {
             if !seen.insert((path.clone(), dir.clone())) {
@@ -69,11 +87,15 @@ impl Inputs {
                     }
                 }
             }
-            let services = doc["services"]
-                .as_mapping()
-                .ok_or_else(|| CliError::usage("Missing Compose services"))?;
-            for service in services.values() {
-                project.service(self, &path, &dir, service)?;
+            // The root has already passed Harbor's service validation.
+            // Imported fragments may contain only includes or configs.
+            if let Some(services) = doc.get("services") {
+                let services = services
+                    .as_mapping()
+                    .ok_or_else(|| CliError::usage("Expected a Compose services mapping"))?;
+                for service in services.values() {
+                    project.service(self, &path, &dir, service)?;
+                }
             }
             for key in ["configs", "secrets"] {
                 if let Some(items) = doc[key].as_mapping() {
@@ -109,6 +131,13 @@ impl Inputs {
     ) -> CliResult<()> {
         // Keep the logical name used by grad.lock, including aliases, without
         // inserting a spurious "./" for a mount of the entire project.
+        if source.is_empty()
+            || source.starts_with(['/', '~'])
+            || source.contains(['$', '\\'])
+            || source.as_bytes().get(1) == Some(&b':')
+        {
+            return Err(CliError::usage("The Harbor sandbox requires a literal relative Compose mount inside the project. Absolute and home-relative paths are unsupported."));
+        }
         let mut root = project.to_owned();
         for part in Path::new(source).components() {
             match part {
@@ -148,7 +177,7 @@ impl Inputs {
                     root.display()
                 )));
             }
-            self.0.insert(root.clone(), Kind::Link);
+            self.files.insert(root.clone(), Kind::Link);
         }
         // Docker resolves the bind source, then exposes its entire tree.
         // Nested links are visible as links inside the container, not as the
@@ -156,7 +185,7 @@ impl Inputs {
         for entry in walkdir::WalkDir::new(&root).min_depth(1) {
             let entry = entry.map_err(walk_error)?;
             if entry.path_is_symlink() {
-                self.0.entry(entry.into_path()).or_insert(Kind::Link);
+                self.files.entry(entry.into_path()).or_insert(Kind::Link);
             } else if !entry.file_type().is_dir() {
                 self.file(entry.into_path());
             }
@@ -195,7 +224,7 @@ impl Project<'_> {
     fn file(&self, inputs: &mut Inputs, dir: &Path, name: &str, required: bool) -> CliResult<()> {
         let path = dir.join(self.expand(name)?);
         if required || path.try_exists()? {
-            let input = self.input(&path, name)?;
+            let input = compose_input(self.suite, self.root, &path)?;
             if !input.is_file() {
                 return Err(CliError::usage(format!(
                     "Expected a regular Compose file for {name}"
@@ -204,19 +233,6 @@ impl Project<'_> {
             inputs.file(input);
         }
         Ok(())
-    }
-
-    // Keep expanded values out of diagnostics, including missing paths.
-    fn input(&self, path: &Path, expression: &str) -> CliResult<PathBuf> {
-        compose_input(self.suite, self.root, path).map_err(|err| {
-            if expression.contains('$') {
-                CliError::usage(format!(
-                    "Cannot resolve Compose input {expression} inside the task suite"
-                ))
-            } else {
-                err
-            }
-        })
     }
 
     fn service_layers(
@@ -270,6 +286,7 @@ impl Project<'_> {
         let mut recipe = None;
         let mut inline = false;
         let mut mounts = BTreeMap::new();
+        let mut additional = BTreeMap::new();
         for (dir, layer) in layers.iter().rev() {
             for key in ["env_file", "label_file"] {
                 if let Some(value) = layer.get(key) {
@@ -291,6 +308,11 @@ impl Project<'_> {
                 } else {
                     context.get_or_insert((dir, "."));
                 }
+                if let Some(extra) = build.get("additional_contexts") {
+                    for (key, value) in additional_contexts(extra)? {
+                        additional.insert(key, (dir, value));
+                    }
+                }
                 if let Some(name) = build["dockerfile"].as_str() {
                     recipe = Some(name);
                     inline = false;
@@ -309,6 +331,19 @@ impl Project<'_> {
         if let Some((base, name)) = context {
             self.build(inputs, base, name, recipe, inline)?;
         }
+        for (dir, name) in additional.values() {
+            let value = self.expand(name)?;
+            // Images, other services and remote references have no local tree.
+            if is_remote(&value)
+                || value.starts_with("service:")
+                || value.starts_with("docker-image:")
+            {
+                continue;
+            }
+            let path = build_path(&dir.canonicalize()?, &value)?;
+            let root = compose_input(self.suite, self.root, &path)?;
+            self.build_tree(inputs, &root, root.join(".dockerignore"), name)?;
+        }
         for (dir, mount) in mounts.values() {
             self.mount(inputs, dir, mount)?;
         }
@@ -320,18 +355,17 @@ impl Project<'_> {
             short
                 .split_once(':')
                 .map(|(src, _)| src.trim())
-                .filter(|src| src.starts_with('.') || src.starts_with('/'))
+                .filter(|src| {
+                    src.starts_with(['.', '/', '~', '$', '\\'])
+                        || src.contains('/')
+                        || src.len() == 1 && short.as_bytes().get(2) == Some(&b'\\')
+                })
         } else if mount["type"].as_str() == Some("bind") {
             mount["source"].as_str()
         } else {
             None
         };
         if let Some(source) = source {
-            if source.contains('$') {
-                return Err(CliError::usage(
-                    "The sandbox requires literal relative Compose bind sources",
-                ));
-            }
             let create = mount["bind"]["create_host_path"]
                 .as_bool()
                 .unwrap_or(mount.as_str().is_some());
@@ -350,8 +384,12 @@ impl Project<'_> {
     ) -> CliResult<()> {
         // The provider resolves the project first, then Compose cleans the
         // relative path. A linked environment's parent can differ from its task.
-        let location = build_path(&dir.canonicalize()?, &self.expand(context)?)?;
-        let root = self.input(&location, context)?;
+        let value = self.expand(context)?;
+        if is_remote(&value) {
+            return Err(CliError::usage("Remote Compose build contexts cannot be fingerprinted offline. Check out the build inside the task suite or use a pinned image."));
+        }
+        let location = build_path(&dir.canonicalize()?, &value)?;
+        let root = compose_input(self.suite, self.root, &location)?;
         let mut ignore = root.join(".dockerignore");
         if !inline {
             let name = explicit.unwrap_or("Dockerfile");
@@ -360,7 +398,7 @@ impl Project<'_> {
                 recipe = location.join("dockerfile");
             }
             if explicit.is_some() || recipe.is_file() {
-                let input = self.input(&recipe, name)?;
+                let input = compose_input(self.suite, self.root, &recipe)?;
                 if !input.is_file() {
                     return Err(CliError::usage(format!(
                         "Expected a regular Dockerfile for {name}"
@@ -377,11 +415,58 @@ impl Project<'_> {
                 }
             }
         }
+        self.build_tree(inputs, &root, ignore, context)
+    }
+
+    fn build_tree(
+        &self,
+        inputs: &mut Inputs,
+        root: &Path,
+        mut ignore: PathBuf,
+        context: &str,
+    ) -> CliResult<()> {
+        if !root.is_dir() {
+            return Err(CliError::usage(format!(
+                "Expected a directory for Compose context {context}"
+            )));
+        }
         if ignore.is_file() {
-            ignore = self.input(&ignore, context)?;
+            ignore = compose_input(self.suite, self.root, &ignore)?;
             inputs.file(ignore.clone());
         }
-        inputs.tree(&root, Tree::ComposeBuild(&ignore))
+        inputs.tree(root, Tree::ComposeBuild(&ignore))
+    }
+}
+
+fn is_remote(context: &str) -> bool {
+    context.contains("://") || context.starts_with("git@") || context.starts_with("github.com/")
+}
+
+fn additional_contexts(value: &Value) -> CliResult<Vec<(&str, &str)>> {
+    let invalid = || {
+        CliError::usage("Declare additional_contexts as a mapping or a list of name=path entries")
+    };
+    if let Some(map) = value.as_mapping() {
+        map.iter()
+            .map(|(key, value)| {
+                Ok((
+                    key.as_str().ok_or_else(invalid)?,
+                    value.as_str().ok_or_else(invalid)?,
+                ))
+            })
+            .collect()
+    } else {
+        value
+            .as_sequence()
+            .ok_or_else(invalid)?
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_str()
+                    .and_then(|s| s.split_once('='))
+                    .ok_or_else(invalid)
+            })
+            .collect()
     }
 }
 

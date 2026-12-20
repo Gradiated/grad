@@ -85,6 +85,17 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(second.weights, [0, 0.25])
         self.assertEqual(loss.scale, 0.5)
 
+    def test_normalization_rejects_repeated_objects_before_mutation(self):
+        shared = grad.Datum(tokens=[1, 2], weights=[0, 1])
+        a = grad.Datum(tokens=[1, 2], weights=[0, 1])
+        b = grad.Datum(tokens=[1, 2, 3], weights=[0, 1, 1])
+        for batch in ([[shared, a], [shared, b]], [[shared, shared]], [shared, shared]):
+            with self.assertRaisesRegex(ValueError, "distinct datum"):
+                tr.normalized_ppo(batch)
+            self.assertEqual(shared.weights, [0, 1])
+            self.assertEqual(a.weights, [0, 1])
+            self.assertEqual(b.weights, [0, 1, 1])
+
     def test_group_credit(self):
         self.assertEqual(tr.centered([1.0, 0.0]), [0.5, -0.5])
         group = [

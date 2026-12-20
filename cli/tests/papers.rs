@@ -1170,7 +1170,169 @@ fn compose_bind_creation_is_deferred_to_docker() {
 }
 
 #[test]
-fn compose_build_tracks_parent_and_shared_inputs_but_skips_local_caches() {
+fn compose_named_contexts_and_shell_overrides_are_plan_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    let env = task.join("environment");
+    let manifest = env.join("compose.yaml");
+    fs::create_dir(task.join("shared")).unwrap();
+    fs::write(env.join("Dockerfile.dev"), "FROM scratch").unwrap();
+    fs::write(env.join(".dockerignore"), "Dockerfile*\n").unwrap();
+    let plan = || {
+        let output = grad(root)
+            .env("GRAD_TEST_RECIPE", "Dockerfile.dev")
+            .args([
+                "--json",
+                "eval",
+                "--models",
+                "base",
+                "--benchmark",
+                ".",
+                "--plan",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["harbor"].take()
+    };
+    for extra in [
+        "{lib: ../shared, image: 'docker-image://alpine'}",
+        "['lib=../shared', 'image=docker-image://alpine']",
+    ] {
+        let doc = r#"services:
+  main:
+    build:
+      context: .
+      dockerfile: ${GRAD_TEST_RECIPE:-Dockerfile}
+      additional_contexts: EXTRA
+"#;
+        fs::write(&manifest, doc.replace("EXTRA", extra)).unwrap();
+        fs::write(task.join("shared/lib.py"), "first").unwrap();
+        let initial = plan();
+        assert_eq!(
+            initial["compose_path_variables"],
+            serde_json::json!(["GRAD_TEST_RECIPE"])
+        );
+        fs::write(task.join("shared/lib.py"), "second").unwrap();
+        let changed = plan();
+        assert_ne!(initial["tasks_sha256"], changed["tasks_sha256"]);
+        fs::write(
+            env.join("Dockerfile.dev"),
+            format!("FROM scratch\n# {extra}"),
+        )
+        .unwrap();
+        assert_ne!(changed["tasks_sha256"], plan()["tasks_sha256"]);
+    }
+}
+
+#[test]
+fn compose_reports_unsupported_inputs_without_printing_expanded_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    let manifest = env.join("compose.yaml");
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    for url in [
+        "https://example.com/image.tar",
+        "git@example.com:org/image.git",
+        "github.com/org/image",
+    ] {
+        fs::write(&manifest, format!("services:\n  main:\n    build: {url}")).unwrap();
+        assert_error(root, &args, "Remote Compose build contexts");
+    }
+    for source in ["/var/data", "~/data"] {
+        for entry in [
+            format!("'{source}:/app'"),
+            format!("{{type: bind, source: '{source}', target: /app}}"),
+        ] {
+            fs::write(
+                &manifest,
+                format!("services:\n  main:\n    image: alpine\n    volumes: [{entry}]"),
+            )
+            .unwrap();
+            assert_error(root, &args, "Harbor sandbox requires");
+        }
+    }
+    fs::write(&manifest, "include: [base.yaml]").unwrap();
+    assert_error(root, &args, "top-level service");
+    fs::write(env.join("base.yaml"), "include: [support.yaml]").unwrap();
+    fs::write(
+        env.join("support.yaml"),
+        "services:\n  sidecar:\n    image: alpine",
+    )
+    .unwrap();
+    fs::write(
+        &manifest,
+        "include: [base.yaml]\nservices:\n  main:\n    image: alpine",
+    )
+    .unwrap();
+    run(root, &args);
+    fs::write(env.join("private-value"), "plain file").unwrap();
+    fs::write(env.join(".env"), "GRAD_TEST_CONTEXT=private-value").unwrap();
+    fs::write(
+        &manifest,
+        "services:\n  main:\n    build: ${GRAD_TEST_CONTEXT}",
+    )
+    .unwrap();
+    assert_error(root, &args, "GRAD_TEST_CONTEXT");
+    assert!(!String::from_utf8_lossy(&invoke(root, &args).stderr).contains("private-value"));
+}
+
+#[test]
+fn invalid_ignore_patterns_block_harbor_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    fs::write(
+        root.join("tasks/one/tests/.dockerignore"),
+        "*.txt\n!keep[z-a].txt\n",
+    )
+    .unwrap();
+    for mode in ["--plan", "--wait"] {
+        assert_error(
+            root,
+            &["eval", "--models", "base", "--benchmark", ".", mode],
+            ".dockerignore pattern on line 2",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn executable_bit_changes_affect_benchmarks_and_forked_papers() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let helper = root.join("tasks/one/tests/helper");
+    fs::write(&helper, "exit 0").unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let first = digest();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_ne!(first, digest());
+
+    let home = fork_dr_grpo();
+    let paper = home.path().join("dr-grpo");
+    let train = paper.join("train.py");
+    let before = run(&paper, &["train", "--plan"]);
+    let bits = fs::metadata(&train).unwrap().permissions().mode() ^ 0o100;
+    fs::set_permissions(&train, fs::Permissions::from_mode(bits)).unwrap();
+    let after = run(&paper, &["train", "--plan"]);
+    assert_eq!(before["input_sha256"], after["input_sha256"]);
+    assert_ne!(before["input_execute_bits"], after["input_execute_bits"]);
+    assert_eq!(after["changed_files"], serde_json::json!(["train.py"]));
+}
+
+#[test]
+fn compose_build_only_skips_caches_excluded_by_the_project() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     harbor_suite(root);
@@ -1184,7 +1346,11 @@ fn compose_build_tracks_parent_and_shared_inputs_but_skips_local_caches() {
     fs::create_dir(task.join("fixtures")).unwrap();
     let input = task.join("fixtures/input");
     fs::write(&input, "first").unwrap();
-    fs::write(task.join(".dockerignore"), "ignored.txt").unwrap();
+    fs::write(
+        task.join(".dockerignore"),
+        "ignored.txt\n**/.git\n**/.venv\n**/__pycache__",
+    )
+    .unwrap();
     let initial = digest();
     fs::write(task.join("ignored.txt"), "ignored").unwrap();
     for name in [".git", ".venv", "__pycache__"] {
@@ -1196,6 +1362,12 @@ fn compose_build_tracks_parent_and_shared_inputs_but_skips_local_caches() {
     assert_eq!(digest(), initial);
     fs::write(&input, "second").unwrap();
     assert_ne!(digest(), initial);
+    fs::write(task.join(".dockerignore"), "ignored.txt").unwrap();
+    for name in [".git", ".venv", "__pycache__"] {
+        let before = digest();
+        fs::write(env.join(name).join("cache"), "now exposed by COPY").unwrap();
+        assert_ne!(digest(), before);
+    }
 
     fs::write(&manifest, "services:\n  main:\n    build:\n      context: ../../shared\n      dockerfile: ../one/Dockerfile").unwrap();
     let shared = root.join("tasks/shared");

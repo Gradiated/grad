@@ -2785,31 +2785,23 @@ pub struct ArchiveExclusions(DockerIgnore);
 
 impl ArchiveExclusions {
     /// Read the rules at the root of the directory being uploaded.
-    pub fn from_root(root: &Path) -> Self {
-        Self(DockerIgnore::from_file(&root.join(".dockerignore")))
+    pub fn from_root(root: &Path) -> Result<Self> {
+        DockerIgnore::from_file(&root.join(".dockerignore")).map(Self)
     }
 
     /// Docker cleans trailing slashes before matching build inputs. The
     /// Python uploader instead treats those patterns as directory-only.
-    pub fn for_compose_build(path: &Path) -> Self {
-        let mut ignore = DockerIgnore::from_file(path);
+    pub fn for_compose_build(path: &Path) -> Result<Self> {
+        let mut ignore = DockerIgnore::from_file(path)?;
         for rule in &mut ignore.rules {
             rule.dir_only = false;
         }
-        Self(ignore)
+        Ok(Self(ignore))
     }
 
-    /// Compose builds read local dependencies directly. Keep node_modules
-    /// and other build inputs unless the project explicitly ignores them.
+    /// A declared local Docker build context uses its own rules, with no
+    /// sandbox archive defaults. COPY can read even vendored tool directories.
     pub fn excludes_compose_build(&self, relative: &Path, is_dir: bool) -> bool {
-        if is_dir
-            && matches!(
-                relative.file_name().and_then(|n| n.to_str()),
-                Some(".git" | ".venv" | "__pycache__")
-            )
-        {
-            return true;
-        }
         self.ignored(relative, is_dir)
     }
 
@@ -2858,19 +2850,24 @@ struct DockerIgnoreRule {
 }
 
 impl DockerIgnore {
-    fn from_file(path: &Path) -> Self {
-        if !path.is_file() {
-            return Self::default();
+    fn from_file(path: &Path) -> Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(Error::InvalidInput(
+                    "Expected a regular .dockerignore file".into(),
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(Error::io(path, e)),
         }
-        match std::fs::read(path) {
-            Ok(bytes) => Self::from_text(&String::from_utf8_lossy(&bytes)),
-            Err(_) => Self::default(),
-        }
+        let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        Self::from_text(&String::from_utf8_lossy(&bytes))
     }
 
-    fn from_text(text: &str) -> Self {
+    fn from_text(text: &str) -> Result<Self> {
         let mut rules = Vec::new();
-        for raw_line in text.lines() {
+        for (index, raw_line) in text.lines().enumerate() {
             let mut line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -2889,16 +2886,19 @@ impl DockerIgnore {
             if cleaned.is_empty() || cleaned == "." {
                 continue;
             }
-            let Ok(pattern) = compile_ignore_pattern(&cleaned) else {
-                continue;
-            };
+            let pattern = compile_ignore_pattern(&cleaned).map_err(|_| {
+                Error::InvalidInput(format!(
+                    "Invalid .dockerignore pattern on line {}",
+                    index + 1
+                ))
+            })?;
             rules.push(DockerIgnoreRule {
                 negated,
                 pattern,
                 dir_only,
             });
         }
-        Self { rules }
+        Ok(Self { rules })
     }
 
     fn has_negations(&self) -> bool {
@@ -3007,8 +3007,8 @@ pub fn pack_environment_dir(path: &Path) -> Result<Vec<u8>> {
     }
 
     let root = std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
-    let root_ignore = DockerIgnore::from_file(&root.join(".dockerignore"));
-    let env_ignore = DockerIgnore::from_file(&root.join("environment/.dockerignore"));
+    let root_ignore = DockerIgnore::from_file(&root.join(".dockerignore"))?;
+    let env_ignore = DockerIgnore::from_file(&root.join("environment/.dockerignore"))?;
     let mut files = Vec::new();
     collect_env_files(&root, &root, &root_ignore, &env_ignore, &mut files)?;
     if files.is_empty() {
@@ -3232,7 +3232,8 @@ mod env_bundle_tests {
 
     #[test]
     fn ignore_classes_and_recursive_globs_match_python_archives() {
-        let rules = DockerIgnore::from_text("*.txt\n!keep[12].txt\n**/run[!0-3].log\nout**.tmp\n");
+        let rules =
+            DockerIgnore::from_text("*.txt\n!keep[12].txt\n**/run[!0-3].log\nout**.tmp\n").unwrap();
         for (path, ignored) in [
             ("keep1.txt", false),
             ("keep2.txt", false),
@@ -3242,6 +3243,14 @@ mod env_bundle_tests {
             ("out/nested/file.tmp", true),
         ] {
             assert_eq!(rules.is_ignored(path, false), ignored, "{path}");
+        }
+    }
+
+    #[test]
+    fn invalid_dockerignore_negations_cannot_silently_drop_files() {
+        for rule in ["!keep[]1].txt", "!keep[z-a].txt"] {
+            let error = DockerIgnore::from_text(&format!("*.txt\n{rule}")).unwrap_err();
+            assert!(error.to_string().contains("line 2"));
         }
     }
 
