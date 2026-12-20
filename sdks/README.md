@@ -28,7 +28,7 @@ All four SDKs and the CLI follow identical rules so switching between them has z
   3. Environment variables (`GRADIATED_API_KEY`, `GRADIATED_BASE_URL`)
   4. The `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json`
   5. `https://api.gradiated.com`
-- **Local sign-in.** Run `grad login` once and keep `grad` on your PATH. When no API key applies, the SDK asks the CLI for a short-lived training grant for the selected profile and server. An explicit empty key opts out. Browsers and custom config files cannot use the CLI.
+- **Local sign-in.** Run `grad login` once and keep `grad` on your PATH. When no API key applies, the SDK asks the CLI for a short-lived training grant for the selected profile and server. If the CLI is unavailable or cannot renew the login, set `GRADIATED_API_KEY` and restart the script. An explicit empty key opts out. Browsers and custom config files cannot use the CLI.
 - **Renewal.** Each client caches its grant in memory and renews it before expiry or once after a 401. The CLI handles refresh-token rotation across processes. After switching accounts or logging out, create a new client. An issued grant can last up to five minutes.
 - **Scope.** The grant covers datasets, runs, evaluations, trainers and artifacts. Use the CLI for key management. Use a workspace API key for automation and inference. Review downloaded scripts before running them with access to your account.
 - **Credential safety:** A saved profile key is only sent to that profile's base URL, redirects leaving the API origin are refused, and missing credentials for a non-loopback server fail fast before sending any network request.

@@ -8,7 +8,7 @@ import time
 
 from ._errors import GradConfigError
 
-ERROR = "Could not use your Grad login. Update the Grad CLI and run `grad login` again, or set GRADIATED_API_KEY."
+ERROR = "Grad login unavailable. Set GRADIATED_API_KEY to continue."
 
 
 class CliLogin:

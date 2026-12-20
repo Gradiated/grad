@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	grad "github.com/Gradiated/grad/sdks/go"
@@ -51,6 +52,9 @@ func TestCLILogin(t *testing.T) {
 		if _, err := client.Models.List(context.Background()); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := grad.NewClient().Models.List(context.Background()); err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") {
+		t.Fatal("missing login should require a key")
 	}
 	server.Close()
 	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key"}) {

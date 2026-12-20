@@ -48,6 +48,10 @@ class CliLoginTests(unittest.TestCase):
             with grad.Grad(_http_transport=transport, max_retries=0) as client:
                 for _ in range(3):
                     self.assertEqual(client.models.list(), [])
+            # The helper now exits with an error. Never send an anonymous request.
+            with grad.Grad(_http_transport=transport) as client:
+                with self.assertRaisesRegex(grad.GradConfigError, "GRADIATED_API_KEY"):
+                    client.models.list()
             with grad.Grad(api_key="grad_key", _http_transport=transport) as client:
                 client.models.list()
             with self.assertRaises(grad.GradConfigError):

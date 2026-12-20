@@ -56,6 +56,8 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         .list()
         .await
         .unwrap();
+    let err = Client::new().models().list().await.unwrap_err();
+    assert!(err.to_string().contains("GRADIATED_API_KEY"));
     fs::remove_dir_all(home).unwrap();
     assert_eq!(
         *seen.lock().unwrap(),

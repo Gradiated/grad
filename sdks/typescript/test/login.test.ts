@@ -28,6 +28,9 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
     expect((await client.config()).apiKeySource).toBe("login");
     for (let i = 0; i < 3; i++) await client.models.list();
     await new Grad({ fetch, apiKey: "grad_key" }).models.list();
+    await expect(new Grad({ fetch }).models.list()).rejects.toMatchObject({
+      code: "missing_api_key", message: expect.stringContaining("GRADIATED_API_KEY"),
+    });
     expect(seen).toEqual(["Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key"]);
   } finally {
     vi.unstubAllEnvs();

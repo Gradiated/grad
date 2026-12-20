@@ -56,7 +56,7 @@ if plan.get("sdk_session"):
     from grad._config import ResolvedConfig
 
     if not hasattr(ResolvedConfig, "login_session"):
-        sys.exit("This Grad SDK predates CLI login support. Set GRAD_PYTHON to a Python with the updated grad-sdk installed.")
+        sys.exit("This Grad SDK predates CLI login support. Set GRADIATED_API_KEY or use GRAD_PYTHON with the updated grad-sdk.")
     os.environ["GRAD_SDK_SESSION"] = plan["sdk_session"]
 check_compose_support(plan)
 

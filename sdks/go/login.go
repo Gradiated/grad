@@ -34,7 +34,7 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 			TTL   int    `json:"expires_in"`
 		}
 		if err != nil || json.Unmarshal(data, &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > 300 {
-			return "", &GradError{Code: "login_failed", Message: "Could not use your Grad login. Update the Grad CLI and run `grad login` again, or set GRADIATED_API_KEY."}
+			return "", &GradError{Code: "missing_api_key", Message: "Grad login unavailable. Set GRADIATED_API_KEY to continue."}
 		}
 		token = grant.Token
 		renewAt = now.Add(time.Duration(grant.TTL-30) * time.Second)

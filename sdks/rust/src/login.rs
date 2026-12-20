@@ -7,7 +7,7 @@ use std::{
 };
 use tokio::{process::Command, sync::Mutex, time::timeout};
 
-const ERROR: &str = "Could not use your Grad login. Update the Grad CLI and run `grad login` again, or set GRADIATED_API_KEY.";
+const ERROR: &str = "Grad login unavailable. Set GRADIATED_API_KEY to continue.";
 
 #[derive(Deserialize)]
 struct Grant {

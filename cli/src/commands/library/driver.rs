@@ -84,7 +84,7 @@ pub(crate) async fn run_python(
                 }
             }
             let session = binding.session_id.ok_or_else(|| {
-                CliError::usage("Run `grad login` again to use this profile with the SDK.")
+                CliError::usage("Grad login unavailable. Set GRADIATED_API_KEY to continue.")
             })?;
             plan["sdk_session"] = session.into();
             cmd.env("GRADIATED_PROFILE", binding.profile_name);

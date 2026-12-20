@@ -636,12 +636,18 @@ impl Transport {
                     {
                         if let Some(refresher) = &self.token_refresher {
                             refreshed_after_401 = true;
-                            if let Ok(Some(fresh)) = (refresher.0)(true, sent_token.clone()).await {
-                                if Some(fresh.as_str()) != sent_token.as_deref() {
+                            match (refresher.0)(true, sent_token.clone()).await {
+                                Ok(Some(fresh))
+                                    if Some(fresh.as_str()) != sent_token.as_deref() =>
+                                {
                                     self.set_live_token(fresh);
                                     skip_proactive_refresh = true;
                                     continue;
                                 }
+                                Err(msg) if self.api_key.is_none() => {
+                                    return Err(Error::Config(msg))
+                                }
+                                _ => (),
                             }
                         }
                     }

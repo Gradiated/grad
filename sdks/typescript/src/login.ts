@@ -38,6 +38,6 @@ export class CliLogin {
     } catch {
       // Subprocess diagnostics may contain credentials.
     }
-    throw new GradUsageError("Could not use your Grad login. Update the Grad CLI and run `grad login` again, or set GRADIATED_API_KEY.", "login_failed");
+    throw new GradUsageError("Grad login unavailable. Set GRADIATED_API_KEY to continue.", "missing_api_key");
   }
 }
