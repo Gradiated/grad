@@ -262,7 +262,9 @@ class Datasets(_Resource):
     ) -> Dataset:
         chunk_sizes: list[int] = []
         with tempfile.TemporaryFile() as raw_fh:
-            with gzip.GzipFile(fileobj=raw_fh, mode="wb") as gz_fh:
+            # The compressed bytes determine the upload ID. A retry must not
+            # incorporate the wall clock or a platform-specific temp filename.
+            with gzip.GzipFile(filename="", fileobj=raw_fh, mode="wb", mtime=0) as gz_fh:
                 for chunk in chain((first_chunk, second_chunk), rest_chunks):
                     chunk_sizes.append(len(chunk))
                     for rec in chunk:

@@ -4,6 +4,7 @@ import gzip
 import json
 import tracemalloc
 import unittest
+from unittest.mock import patch
 
 from _fakes import fixture, json_reply, make_client
 
@@ -14,6 +15,22 @@ PUT_PATH = TICKET["url"].split("?")[0]
 
 
 class StagedPushTests(unittest.TestCase):
+    def test_retry_stages_identical_content_across_seconds(self) -> None:
+        client, sender, _ = make_client({
+            "POST /v1/uploads": json_reply(TICKET, status=201),
+            f"PUT {PUT_PATH}": json_reply({}),
+            "POST /v1/datasets/streamed/records": json_reply(DATASET),
+        })
+        self.addCleanup(client.close)
+        records = [{"prompt": "first"}, {"prompt": "second"}]
+        for timestamp in (1_700_000_000, 1_700_000_030):
+            with patch("time.time", return_value=timestamp):
+                client.datasets.push("streamed", records, chunk_size=1, idempotency_key="tasks-123")
+        first, retry = sender.sent[:3], sender.sent[3:]
+        self.assertEqual(first[0].json["sha256"], retry[0].json["sha256"])
+        self.assertEqual(first[1].body, retry[1].body)
+        self.assertEqual(first[2].header("Idempotency-Key"), retry[2].header("Idempotency-Key"))
+
     def test_stages_large_iterable_without_retaining_all_records(self) -> None:
         count = 1000
         client, sender, _ = make_client({

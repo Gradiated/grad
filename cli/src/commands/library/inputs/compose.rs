@@ -30,6 +30,24 @@ impl Inputs {
         suite: &Path,
         task_env: &toml::Table,
     ) -> CliResult<()> {
+        // This offline resolver models the project's .env, not arbitrary
+        // replacement files selected by the caller's Compose process.
+        for key in ["COMPOSE_ENV_FILES", "COMPOSE_DISABLE_ENV_FILE"] {
+            if let Some(value) = std::env::var_os(key) {
+                if value.is_empty()
+                    || (key == "COMPOSE_DISABLE_ENV_FILE"
+                        && matches!(
+                            value.to_str(),
+                            Some("0" | "false" | "False" | "FALSE" | "f" | "F")
+                        ))
+                {
+                    continue;
+                }
+                return Err(CliError::usage(format!(
+                    "Unset {key} before planning a Compose task. Use the project's .env instead."
+                )));
+            }
+        }
         let root = manifest.parent().unwrap();
         let variables = RefCell::default();
         let mut project = Project {
