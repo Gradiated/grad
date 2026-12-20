@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ._errors import GradConfigError
 
-ERROR = "Grad login unavailable. Retry the request. If it keeps failing, run grad login."
+ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
 
 
 def _windows_cli(path: str) -> str:
@@ -39,8 +39,9 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
     else:
         import select
 
-        poller = select.poll()
-        poller.register(fd, select.POLLIN)
+        poller = select.poll() if hasattr(select, "poll") else None
+        if poller is not None:
+            poller.register(fd, select.POLLIN)
 
     while len(data) <= 65536:
         remaining = until - time.monotonic()
@@ -55,6 +56,9 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
                 if size == 0:
                     time.sleep(min(0.01, remaining))
                     continue
+            elif poller is None:
+                if not select.select([fd], [], [], remaining)[0]:
+                    raise subprocess.TimeoutExpired("grad", 65)
             elif not poller.poll(remaining * 1000):
                 raise subprocess.TimeoutExpired("grad", 65)
             chunk = os.read(fd, size)
@@ -79,9 +83,14 @@ class CliLogin:
         ]
         self._session = session
         self._lock = threading.Lock()
-        self._token = ""
+        self._grant: tuple[str, float] | None = None
         self._pending: Future[str | None] | None = None
-        self._renew_at = 0.0
+
+    def _cached(self, now: float, rejected: str | None) -> str | None:
+        if self._grant is None:
+            return None
+        token, renew_at = self._grant
+        return token if now < renew_at and token != rejected else None
 
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
         # Only the owner runs the CLI. Overlapping callers share even a failure
@@ -91,13 +100,13 @@ class CliLogin:
             if deadline is None:
                 with self._lock:
                     now = time.monotonic()
-                    if now < self._renew_at and self._token != rejected:
-                        return self._token
+                    if cached := self._cached(now, rejected):
+                        return cached
                     pending = self._pending
                     if pending is None:
                         owner = pending = Future()
+                        self._grant = None
                         self._pending = pending
-                        self._renew_at = 0.0
                 if owner is not None:
                     self._refresh(owner, now)
             else:
@@ -106,7 +115,7 @@ class CliLogin:
             # Cover interruption between publishing the future and starting
             # the inline exchange. Never forward a caller's Ctrl-C to waiters.
             if owner is not None and not owner.done():
-                self._fail(owner)
+                self._finish(owner)
 
         # Ctrl-C can interrupt Future.set_result after it marks the result
         # complete but before it wakes waiters. Recheck even without a deadline.
@@ -133,85 +142,80 @@ class CliLogin:
             if self._pending is not None:
                 return self._pending
             pending: Future[str | None] = Future()
-            if now < self._renew_at and self._token != rejected:
-                pending.set_result(self._token)
+            if cached := self._cached(now, rejected):
+                pending.set_result(cached)
                 return pending
             try:
                 threading.Thread(target=self._refresh, args=(pending, now), daemon=True).start()
             except RuntimeError:
                 raise GradConfigError(ERROR) from None
+            self._grant = None
             self._pending = pending
-            self._renew_at = 0.0
             return pending
         finally:
             self._lock.release()
 
     def _save(self, grant: tuple[str, int], started: float) -> None:
-        self._token, ttl = grant
-        self._renew_at = started + max(0, ttl - 30)
+        token, ttl = grant
+        self._grant = token, started + max(0, ttl - 30)
 
-    def _fail(self, pending: Future[str | None]) -> None:
+    def _finish(self, pending: Future[str | None]) -> None:
         with self._lock:
-            if self._pending is pending:
-                self._pending = None
-            pending.set_result(None)
+            if self._pending is not pending:
+                return
+            # A Ctrl-C after the atomic save must still deliver this grant.
+            try:
+                pending.set_result(self._grant[0] if self._grant else None)
+            finally:
+                if pending.done():
+                    self._pending = None
 
     def _refresh(self, pending: Future[str | None], started: float) -> None:
         try:
             grant = self._exchange()
             with self._lock:
-                self._save(grant, started)
-                self._pending = None
-                pending.set_result(self._token)
-        except GradConfigError:
+                if self._pending is pending:
+                    self._save(grant, started)
+        except Exception:
+            # The helper handles credentials. Never forward its exception or
+            # traceback to a caller, a shared Future, or threading.excepthook.
             pass
         finally:
-            if not pending.done():
-                self._fail(pending)
+            self._finish(pending)
 
     def _exchange(self) -> tuple[str, int]:
-        try:
-            with subprocess.Popen(
-                [_windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad", *self._args],
-                env={**os.environ, "GRAD_SDK_SESSION": self._session},
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                start_new_session=os.name == "posix",
-                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-            ) as child:
-                until = time.monotonic() + 65
+        with subprocess.Popen(
+            [_windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad", *self._args],
+            env={**os.environ, "GRAD_SDK_SESSION": self._session},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        ) as child:
+            until = time.monotonic() + 65
+            try:
+                output = _read_output(child, until)
+            except (KeyboardInterrupt, SystemExit):
+                # Let the CLI finish saving its rotated login before unwinding.
                 try:
-                    output = _read_output(child, until)
-                except (KeyboardInterrupt, SystemExit):
-                    # Let the CLI finish saving its rotated login before unwinding.
-                    try:
-                        _read_output(child, until)
-                    except (OSError, ValueError, subprocess.TimeoutExpired):
-                        child.kill()
-                    raise
-                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    _read_output(child, until)
+                except Exception:
                     child.kill()
-                    raise
-                if child.returncode:
-                    raise ValueError
-                grant = json.loads(output)
-            token, ttl = grant["access_token"], grant["expires_in"]
-            if (
-                not isinstance(token, str)
-                or not token.startswith("grada_")
-                or any(c.isspace() for c in token)
-                or type(ttl) is not int
-                or not 0 < ttl <= 300
-            ):
+                raise
+            except Exception:
+                child.kill()
+                raise
+            if child.returncode:
                 raise ValueError
-        except (
-            OSError,
-            subprocess.SubprocessError,
-            RecursionError,
-            KeyError,
-            TypeError,
-            ValueError,
+            grant = json.loads(output)
+        token, ttl = grant["access_token"], grant["expires_in"]
+        if (
+            not isinstance(token, str)
+            or not token.startswith("grada_")
+            or any(c.isspace() for c in token)
+            or type(ttl) is not int
+            or not 0 < ttl <= 300
         ):
-            raise GradConfigError(ERROR) from None
+            raise ValueError
         return token, ttl

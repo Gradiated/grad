@@ -2,6 +2,7 @@
 
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import time
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -155,6 +157,50 @@ class HelperTests(unittest.TestCase):
             self.assertIsNone(login._pending)
             self.assertEqual(login.token(deadline=time.monotonic() + 2), "grada_fixture")
 
+    def test_unexpected_helper_error_is_private_and_retryable(self):
+        for timed in (False, True):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            worker = []
+
+            def broken():
+                worker.append(threading.current_thread())
+                raise AttributeError("private helper details")
+
+            with self.subTest(timed=timed), patch.object(login, "_exchange", side_effect=broken), patch(
+                "threading.excepthook"
+            ) as hook:
+                with self.assertRaises(grad.GradConfigError) as error:
+                    login.token(deadline=time.monotonic() + 2 if timed else None)
+                if timed:
+                    worker[0].join(timeout=2)
+                    self.assertFalse(worker[0].is_alive())
+                hook.assert_not_called()
+                self.assertNotIn("private helper details", str(error.exception))
+                self.assertIsNone(error.exception.__context__)
+                self.assertIsNone(login._pending)
+            with patch.object(login, "_exchange", return_value=("grada_next", 60)):
+                self.assertEqual(login.token(), "grada_next")
+
+    def test_interrupted_owner_publishes_already_saved_grant(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        save = login._save
+        pending = []
+
+        def interrupt_after_save(grant, started):
+            pending.append(login._pending)
+            save(grant, started)
+            raise KeyboardInterrupt
+
+        with patch.object(login, "_exchange", return_value=("grada_next", 60)) as exchange, patch.object(
+            login, "_save", side_effect=interrupt_after_save
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                login.token()
+            self.assertEqual(pending[0].result(timeout=1), "grada_next")
+            self.assertIsNone(login._pending)
+            self.assertEqual(login.token(), "grada_next")
+            exchange.assert_called_once()
+
     def test_worker_start_failure_is_a_retryable_login_error(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with patch("grad._login.threading.Thread.start", side_effect=RuntimeError), self.assertRaises(grad.GradConfigError):
@@ -209,6 +255,11 @@ class HelperTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "uses the shared shell fixture")
 class CliLoginTests(unittest.TestCase):
+    def test_pipe_read_without_poll(self):
+        with subprocess.Popen([sys.executable, "-c", "print('ok')"], stdout=subprocess.PIPE) as child:
+            with patch.dict(sys.modules, {"select": SimpleNamespace(select=select.select)}):
+                self.assertEqual(_read_output(child, time.monotonic() + 3), b"ok\n")
+
     def test_notebook_interrupt_allows_the_helper_to_finish_before_retry(self):
         fake_cli = Path(__file__).resolve().parents[3] / "spec/fixtures/auth/cli"
         url = "https://training.example"
