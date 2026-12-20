@@ -53,6 +53,8 @@ pub struct StructuralTaskSummary {
     pub mode: String,
     pub has_tests: bool,
     pub has_solution: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 struct TaskConfig(toml::Table);
@@ -145,8 +147,26 @@ impl TaskConfig {
             TomlVal::Boolean(true) => Some("True".into()),
             TomlVal::Array(a) if a.is_empty() => None,
             TomlVal::Table(t) if t.is_empty() => None,
-            v => Some(v.to_string()),
+            v => Some(canonical_name(v).to_string()),
         }
+    }
+}
+
+// task.toml preserves insertion order for Compose values, but legacy task IDs
+// serialized every table in key order. Keep --task and --limit stable.
+fn canonical_name(value: &TomlVal) -> TomlVal {
+    match value {
+        TomlVal::Array(items) => TomlVal::Array(items.iter().map(canonical_name).collect()),
+        TomlVal::Table(table) => {
+            let mut keys: Vec<_> = table.keys().collect();
+            keys.sort_unstable();
+            TomlVal::Table(
+                keys.into_iter()
+                    .map(|key| (key.clone(), canonical_name(&table[key])))
+                    .collect(),
+            )
+        }
+        other => other.clone(),
     }
 }
 
@@ -897,6 +917,17 @@ mod tests {
                 .message
                 .contains("environment.cpus"));
         }
+    }
+
+    #[test]
+    fn structured_task_names_retain_sorted_keys() {
+        let name = |value: &str| {
+            TaskConfig::parse(&format!("[metadata]\nname={value}"))
+                .unwrap()
+                .task_name()
+                .unwrap()
+        };
+        assert_eq!(name("[{z=1,a=2}]"), "[{ a = 2, z = 1 }]");
     }
 
     #[test]

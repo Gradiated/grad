@@ -108,26 +108,100 @@ impl Drop for ComposeProject<'_> {
     }
 }
 
-// Use the SDK's tomllib + str conversion for structured settings. Passing
-// every value to Compose also handles indirect references in env files,
-// configs and secrets without trying to interpret the project here.
+// No task setting may disappear: Compose can read it indirectly via
+// COMPOSE_ENV_FILES, an imported service or a config source.
 fn shell_environment(task: &ParsedTask) -> CliResult<Vec<(&str, String)>> {
     let mut env = Vec::new();
+    let mut unsupported = Vec::new();
     for (name, value) in &task.env {
-        if let Some(text) = harbor_scalar(value) {
-            env.push((name.as_str(), text));
-        } else if task.mode == "compose" {
-            return compose_environment(task, name);
+        let text = if task.mode == "compose" {
+            compose_value(value, false)
         } else {
-            return Err(CliError::usage(format!(
-                "Quote environment.env.{name} in task.toml to specify its exact shell value"
-            )));
+            harbor_scalar(value)
+        };
+        match text {
+            Some(text) => env.push((name.as_str(), text)),
+            None => unsupported.push(format!("environment.env.{name}")),
         }
     }
-    Ok(env)
+    if unsupported.is_empty() {
+        return Ok(env);
+    }
+    let keys = unsupported.join(", ");
+    if task.mode != "compose" {
+        return Err(CliError::usage(format!(
+            "Quote {keys} in task.toml to specify their exact shell values"
+        )));
+    }
+    compose_environment(task, &keys)
 }
 
-fn compose_environment<'a>(task: &'a ParsedTask, key: &str) -> CliResult<Vec<(&'a str, String)>> {
+// Python str(list) and str(dict) use repr for their contents. Limit native
+// rendering to spellings that do not depend on Python's Unicode tables or
+// datetime repr. For all other inputs use the same conversion as Harbor.
+fn compose_value(value: &toml::Value, nested: bool) -> Option<String> {
+    use toml::Value;
+    match value {
+        Value::Array(items) => {
+            let parts = items
+                .iter()
+                .map(|v| compose_value(v, true))
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("[{}]", parts.join(", ")))
+        }
+        Value::Table(items) => {
+            let parts = items
+                .iter()
+                .map(|(key, value)| {
+                    Some(format!(
+                        "{}: {}",
+                        quoted_ascii(key)?,
+                        compose_value(value, true)?
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(format!("{{{}}}", parts.join(", ")))
+        }
+        Value::String(s) if nested => quoted_ascii(s),
+        Value::Float(n) if n.is_nan() => Some("nan".into()),
+        Value::Float(n) if n.is_infinite() => Some(n.to_string()),
+        Value::Datetime(d) if !nested => {
+            let mut text = d.date.map(|date| date.to_string()).unwrap_or_default();
+            if let Some(t) = d.time {
+                if d.date.is_some() {
+                    text.push(' ');
+                }
+                text.push_str(&format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second));
+                let micros = t.nanosecond / 1000;
+                if micros != 0 {
+                    text.push_str(&format!(".{micros:06}"));
+                }
+            }
+            if let Some(offset) = d.offset {
+                text.push_str(&offset.to_string().replace('Z', "+00:00"));
+            }
+            Some(text)
+        }
+        _ => harbor_scalar(value),
+    }
+}
+
+fn quoted_ascii(s: &str) -> Option<String> {
+    if !s.bytes().all(|c| (b' '..=b'~').contains(&c)) {
+        return None;
+    }
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let escaped = s
+        .replace('\\', "\\\\")
+        .replace(quote, &format!("\\{quote}"));
+    Some(format!("{quote}{escaped}{quote}"))
+}
+
+fn compose_environment<'a>(task: &'a ParsedTask, keys: &str) -> CliResult<Vec<(&'a str, String)>> {
     // Read the same bytes as structural validation and only accept the keys
     // approved by compose_env_policy. Never put task values in argv or errors.
     let script = r#"
@@ -135,13 +209,16 @@ import hashlib, json, sys, tomllib
 raw = sys.stdin.buffer.read()
 if hashlib.sha256(raw).hexdigest() != sys.argv[1]:
     sys.exit(42)
-env = tomllib.loads(raw.decode("utf-8"))["environment"]["env"]
+try:
+    env = tomllib.loads(raw.decode("utf-8-sig"))["environment"]["env"]
+except (tomllib.TOMLDecodeError, KeyError, TypeError):
+    sys.exit(43)
 print(json.dumps({key: str(value) for key, value in env.items()}))
 "#;
     let invalid = || {
         CliError::usage(format!(
-            "Cannot render Compose task variables. Quote environment.env.{key} in task.toml \
-             or set GRAD_PYTHON to Python 3.11 or newer."
+            "Compose requires an exact value for every setting, including indirect references. \
+             Quote {keys} in task.toml or set GRAD_PYTHON to Python 3.11 or newer."
         ))
     };
     let manifest = std::fs::File::open(task.path.join("task.toml"))?;
@@ -155,6 +232,11 @@ print(json.dumps({key: str(value) for key, value in env.items()}))
     if output.status.code() == Some(42) {
         return Err(CliError::usage(
             "task.toml changed during validation. Retry the shell command.",
+        ));
+    }
+    if output.status.code() == Some(43) {
+        return Err(CliError::usage(
+            "Python could not parse task.toml. Check the TOML syntax and [environment.env] table.",
         ));
     }
     if !output.status.success() {
@@ -372,6 +454,7 @@ fn run_local_docker_shell(ctx: &Ctx, task: &ParsedTask, a: &EnvShellArgs) -> Cli
     ctx.out.done(&json!({
         "task": task.name,
         "mode": "docker",
+        "ignored_environment_keys": [],
         "exit_code": status.code().unwrap_or(0),
     }))
 }

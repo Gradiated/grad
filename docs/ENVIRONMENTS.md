@@ -401,6 +401,10 @@ minimum for disk and shared memory. Unrecognized strings such as "2 gigabytes"
 use the SDK defaults of 2048 MiB for RAM, 10240 MiB for disk and 64 MiB for
 shared memory. Omit the shared memory setting to leave it to Docker.
 
+Keep credentials out of `task.toml`. Grad includes the file in shared bundles,
+and for Dockerfile and image tasks `grad envs shell` passes environment values
+on the Docker command line where other local users may see them.
+
 Review Compose projects before running them locally. Task variables take
 precedence over shell variables for project settings such as a build directory.
 The host keeps control of executable lookup, the dynamic loader and Docker
@@ -426,7 +430,9 @@ ones. Set `GRAD_PYTHON` to the interpreter with the updated Grad SDK.
 
 Upgrade the Grad CLI and Python SDK together. In particular, the preview CLI
 at `463d6ba` accepted only policy v2 and needs an update to run with v3.
-Run `grad envs verify ./suite` to list tasks with reserved settings. Older
+Run `grad envs verify ./suite` to check every task for reserved settings.
+If any task fails this check, Grad exits with code 2. In JSON mode, find all
+task paths and individual errors under `error.details.tasks`. Older
 versions could ignore the task value and use a host value instead. Execution
 now stops on those settings, including in the Python SDK.
 
@@ -436,11 +442,14 @@ service's `environment` block. For a configurable proxy, name the task setting
 registered task, pull the bundle, edit it, run `grad envs verify ./task --oracle`,
 then push a new version and update the run to use it. Existing versions are immutable.
 
-`grad envs shell` passes every Compose task setting to Docker. Scalar settings
-work without Python. Lists, tables, dates and nonfinite numbers use the same
-text conversion as the SDK and require Python 3.11+ via `GRAD_PYTHON` or
-`python3`. Quote these values as strings for a Python-free shell or when
-using them in build paths that Grad fingerprints offline.
+`grad envs shell` passes every Compose task setting to Docker. Most settings
+work without Python, including tables, lists and dates. A list or table
+containing a date, time, non-ASCII text or control character needs Python
+3.11+ for the SDK's exact formatting. Set `GRAD_PYTHON` or provide `python3`
+on your path. Grad checks even apparently unused settings because Compose
+can refer to them through other files. Quote these settings as strings for
+a Python-free shell or when using them in build paths that Grad fingerprints
+offline.
 
 `grad envs shell` can use a sibling Compose project on your machine.
 For a portable train or eval plan, keep imported manifests inside the project

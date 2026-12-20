@@ -191,7 +191,7 @@ def _parse_harbor_task_dir(task_dir: Path) -> HarborTask:
         raise SandboxError(f"Missing instruction.md in Harbor task directory: {resolved}", code="invalid_harbor_task")
 
     try:
-        config = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        config = tomllib.loads(toml_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         raise SandboxError(f"Failed to parse {toml_path}: {exc}", code="invalid_harbor_task") from exc
 

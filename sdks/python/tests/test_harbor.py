@@ -121,6 +121,8 @@ class HarborUnitTests(unittest.TestCase):
             t1_dir = init_harbor_task(tmp_path / "suite", "fix-add")
             t2_dir = init_harbor_task(tmp_path / "suite", "fix-compose", compose=True)
 
+            manifest = t2_dir / "task.toml"
+            manifest.write_bytes(b"\xef\xbb\xbf" + manifest.read_bytes())
             single = load_harbor(t1_dir)
             self.assertEqual(len(single), 1)
             ht = single[0]

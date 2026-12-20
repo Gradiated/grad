@@ -447,7 +447,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     };
 
     // Always run pure-Rust structural validation first (zero Python needed).
-    let (all_tasks, mut warnings) = validate_directory_native(&root)?;
+    let (all_tasks, warnings) = validate_directory_native(&root)?;
     let selected = a
         .task
         .as_deref()
@@ -455,43 +455,62 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         .transpose()?;
     let tasks = selected.map(std::slice::from_ref).unwrap_or(&all_tasks);
 
-    let mut min_policy = 0;
-    for task in tasks {
-        match task.compose_env_policy() {
-            Ok(minimum) => min_policy = min_policy.max(minimum),
-            Err(err) if !run_exec => warnings.push(err.message),
-            Err(err) => return Err(err),
-        }
-    }
-
     if !ctx.out.json {
         for w in &warnings {
             eprintln!("warning: {}", w);
         }
     }
 
-    if !run_exec {
-        let summaries: Vec<StructuralTaskSummary> = tasks
-            .iter()
-            .map(|t| StructuralTaskSummary {
-                name: t.name.clone(),
-                path: t.path.display().to_string(),
-                mode: t.mode.clone(),
-                has_tests: t.has_tests,
-                has_solution: t.has_solution,
-            })
-            .collect();
-        if !ctx.out.json {
-            for t in &summaries {
+    let mut min_policy = 0;
+    let mut failures = Vec::new();
+    let mut summaries = Vec::new();
+    for task in tasks {
+        let error = match task.compose_env_policy() {
+            Ok(minimum) => {
+                min_policy = min_policy.max(minimum);
+                None
+            }
+            Err(err) => {
+                let message = format!("{}: {}", task.path.join("task.toml").display(), err.message);
+                failures.push(message.clone());
+                Some(message)
+            }
+        };
+        if !run_exec && !ctx.out.json {
+            if let Some(message) = &error {
+                ctx.out.line(format!("FAIL {message}"));
+            } else {
                 ctx.out.line(format!(
                     "OK   {} (mode={}, tests={}, solution={})",
-                    t.name,
-                    t.mode,
-                    if t.has_tests { "yes" } else { "no" },
-                    if t.has_solution { "yes" } else { "no" },
+                    task.name,
+                    task.mode,
+                    if task.has_tests { "yes" } else { "no" },
+                    if task.has_solution { "yes" } else { "no" },
                 ));
             }
         }
+        summaries.push(StructuralTaskSummary {
+            name: task.name.clone(),
+            path: task.path.display().to_string(),
+            mode: task.mode.clone(),
+            has_tests: task.has_tests,
+            has_solution: task.has_solution,
+            error,
+        });
+    }
+    if !failures.is_empty() {
+        let mut err = CliError::usage(if run_exec || ctx.out.json {
+            failures.join("\n")
+        } else {
+            format!(
+                "Compose settings failed verification in {} task(s).",
+                failures.len()
+            )
+        });
+        err.data = Some(json!({"tasks": summaries, "warnings": warnings}));
+        return Err(err);
+    }
+    if !run_exec {
         return ctx.out.done(&json!({
             "ok": true,
             "tasks": summaries,

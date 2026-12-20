@@ -501,12 +501,13 @@ test "$4" = "verify" && test "$5" = "$EXPECTED_TASK" && test "$6" = "--oracle" &
 #[test]
 fn structural_verify_reports_all_compose_migrations_before_execution() {
     let sb = Sandbox::new("compose-upgrade");
-    for name in ["first", "second"] {
+    for name in ["first", "second", "valid"] {
         let path = format!("suite/{name}");
         std::fs::create_dir_all(sb.path(&format!("{path}/environment"))).unwrap();
+        let key = if name == "valid" { "APP_PATH" } else { "PATH" };
         std::fs::write(
             sb.path(&format!("{path}/task.toml")),
-            "[environment.env]\nPATH='private-path'",
+            format!("[metadata]\nname='shared'\n[environment.env]\n{key}='private-path'"),
         )
         .unwrap();
         std::fs::write(sb.path(&format!("{path}/instruction.md")), "Fix it").unwrap();
@@ -517,18 +518,28 @@ fn structural_verify_reports_all_compose_migrations_before_execution() {
         .unwrap();
     }
     let (code, stdout, stderr) = run(sb.grad(None), &["envs", "verify", "./suite", "--json"]);
-    assert_eq!(code, 0, "{stderr}");
-    let data = parse_data(&stdout);
-    assert_eq!(data["tasks"].as_array().unwrap().len(), 2);
-    let warnings = data["warnings"].to_string();
-    for name in ["first", "second"] {
-        assert!(warnings.contains(name));
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stdout.is_empty());
+    let data: Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(data["ok"], false);
+    let tasks = data["error"]["details"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 3);
+    for task in tasks {
+        let path = std::path::Path::new(task["path"].as_str().unwrap());
+        if path.ends_with("valid") {
+            assert!(task.get("error").is_none());
+        } else {
+            let error = task["error"].as_str().unwrap();
+            assert!(error.contains("reserved or invalid Compose key"));
+            assert!(error.contains(&path.join("task.toml").display().to_string()));
+        }
     }
-    assert_eq!(
-        warnings.matches("reserved or invalid Compose key").count(),
-        2
-    );
-    assert!(!warnings.contains("private-path"));
+    assert!(!stderr.contains("private-path"));
+    let (code, stdout, stderr) = run(sb.grad(None), &["envs", "verify", "./suite"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert_eq!(stdout.matches("FAIL ").count(), 2, "{stdout}");
+    assert_eq!(stdout.matches("OK   shared").count(), 1);
+    assert!(stdout.contains("first/task.toml") && stdout.contains("second/task.toml"));
     let (code, _, stderr) = run(
         sb.grad(None).env("GRAD_PYTHON", "/missing-python"),
         &["envs", "verify", "./suite", "--oracle"],
@@ -602,6 +613,10 @@ RATE = 0.5
 THRESHOLD = 1e-5
 UNUSED = [1, 2]
 OPTIONS = { enabled = true }
+MIXED = { z = "it's fine", a = [true, 0.125, -inf, nan], nested = { ok = false } }
+WHEN = 2025-02-01T04:05:06.0789Z
+DAY = 2025-02-01
+CLOCK = 16:01:02.010
 DOCKER_REGISTRY = 'registry.test'
 DOCKER_TAG = 'latest'
 GIT_REPO = 'sample'
@@ -670,6 +685,9 @@ case "$1" in
     [ "$GIT_SHA" = "abc" ] || exit 2
     [ "$OPTIONS" = "{{'enabled': True}}" ] || exit 2
     [ "$UNUSED" = "[1, 2]" ] || exit 2
+    [ "$MIXED" = "{{'z': \"it's fine\", 'a': [True, 0.125, -inf, nan], 'nested': {{'ok': False}}}}" ] || exit 2
+    [ "$WHEN" = "2025-02-01 04:05:06.078900+00:00" ] || exit 2
+    [ "$DAY $CLOCK" = "2025-02-01 16:01:02.010000" ] || exit 2
     [ "$DOCKER_REGISTRY $DOCKER_TAG $GIT_REPO $GIT_REF $SSH_PORT" = "registry.test latest sample main 2222" ] || exit 2
     [ "$GODEBUG $PROGRAMDATA $HTTPS_PROXY $SSL_CERT_FILE" = "caller caller caller caller" ] || exit 2
     if echo "$@" | grep -q " up "; then
@@ -821,6 +839,12 @@ configs:
 "#,
     )
     .unwrap();
+    // A nested date and non-ASCII string need the Python repr fallback.
+    std::fs::write(
+        &task_file,
+        format!("\u{feff}{settings}\nDATES=[2026-03-05]\nLABELS=['café']\n"),
+    )
+    .unwrap();
     let (code, _, stderr) = run(
         compose_cmd()
             .env("GRAD_DOCKER", &fake_docker)
@@ -830,7 +854,9 @@ configs:
     );
     assert_eq!(code, 2, "{stderr}");
     assert!(
-        stderr.contains("Quote environment.env.") && stderr.contains("GRAD_PYTHON"),
+        stderr.contains("environment.env.DATES")
+            && stderr.contains("environment.env.LABELS")
+            && stderr.contains("GRAD_PYTHON"),
         "{stderr}"
     );
     assert_eq!(std::fs::read_to_string(&docker_log).unwrap(), log_text2);
@@ -844,6 +870,17 @@ configs:
     );
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(parse_data(&stdout)["ignored_environment_keys"], json!([]));
+    std::fs::write(&task_file, &settings).unwrap();
+    let (code, _, stderr) = run(
+        compose_cmd()
+            .env("GRAD_DOCKER", &fake_docker)
+            .env("GRAD_PYTHON", "/missing-python")
+            .env("COMPOSE_ENV_FILES", &defaults)
+            .env("OPTIONS", "host")
+            .env("UNUSED", "host"),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
     let quoted = settings
         .replace("UNUSED = [1, 2]", "UNUSED = '[1, 2]'")
         .replace(
