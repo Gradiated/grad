@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ._errors import GradAPIError
+from ._errors import GradAPIError, GradConfigError
 from ._login import CliLogin
 from ._transport import RETRY_STATUSES
 from .contracts import Contract, ContractCheck, ContractMismatch, DeployedModelError, contract_from_version
@@ -220,7 +220,7 @@ def timed_request(
         while True:
             if state["abandoned"] or time.monotonic() >= deadline:
                 raise TimeoutError("timed out")
-            token = login.token(rejected)
+            token = login.token(rejected, deadline=deadline)
             if state["abandoned"] or time.monotonic() >= deadline:
                 raise TimeoutError("timed out")
             response = send({**headers, "Authorization": f"Bearer {token}"})
@@ -681,6 +681,8 @@ class DeployedModel:
                     transport.http, "POST", url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
                     login=transport._login_for(url, headers),
                 )
+            except GradConfigError as exc:
+                raise DeployedModelError(str(exc), code="login_unavailable", cause=exc) from exc
             except (TimeoutError, httpx.TimeoutException) as exc:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout", cause=exc) from exc
             except httpx.TransportError as exc:

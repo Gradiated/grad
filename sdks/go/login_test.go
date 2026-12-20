@@ -129,8 +129,16 @@ func TestExplicitAuthSkipsLogin(t *testing.T) {
 			t.Fatal("rejected credentials were reported as missing")
 		}
 	}
+	transport, err := generated.NewTransport(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := generated.RequestSpec{Method: "GET", Path: server.URL + "/blob", Presigned: true}
+	if err := transport.DoJSON(context.Background(), signed, nil); err == nil || strings.Contains(err.Error(), "No API key is configured") {
+		t.Fatal("expected 401 without an API key hint for a presigned request")
+	}
 	server.Close()
-	if !reflect.DeepEqual(seen, []string{"Bearer override", "Bearer grad_key"}) {
+	if !reflect.DeepEqual(seen, []string{"Bearer override", "Bearer grad_key", ""}) {
 		t.Fatal("unexpected credential sequence")
 	}
 }

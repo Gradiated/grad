@@ -762,7 +762,8 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 				try--
 				continue
 			}
-			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, req.Header.Get("Authorization") != "")
+			// Presigned requests never use the SDK key, so a missing-key hint cannot help.
+			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, !authed || req.Header.Get("Authorization") != "")
 			delay, hinted := ParseRetryAfter(resp.Header, time.Now())
 			// 409 + Retry-After on a keyed request: the first attempt is still running server-side.
 			inProgress := resp.StatusCode == http.StatusConflict && keyed && hinted

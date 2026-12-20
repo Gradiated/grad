@@ -5,6 +5,7 @@ import os
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from ._errors import GradConfigError
 
@@ -15,7 +16,7 @@ def _windows_cli(path: str) -> str:
     # Windows searches the working directory before PATH for bare executables.
     for entry in path.split(";"):
         directory = entry.strip('"')
-        if not os.path.isabs(directory):
+        if not Path(directory).is_absolute():
             continue
         candidate = os.path.join(directory, "grad.exe")
         if os.path.isfile(candidate) and not os.path.samefile(directory, os.curdir):
@@ -35,9 +36,15 @@ class CliLogin:
         self._token = ""
         self._renew_at = 0.0
 
-    def token(self, rejected: str | None = None) -> str:
-        with self._lock:
+    def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
+        # Bound the wait for another caller, never interrupt a rotation in progress.
+        wait = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+        if not self._lock.acquire(timeout=wait):
+            raise TimeoutError("timed out")
+        try:
             now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise TimeoutError("timed out")
             if now < self._renew_at and self._token != rejected:
                 return self._token
             self._renew_at = 0.0
@@ -72,3 +79,5 @@ class CliLogin:
             self._token = token
             self._renew_at = now + max(0, ttl - 30)
             return token
+        finally:
+            self._lock.release()

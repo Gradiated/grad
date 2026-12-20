@@ -2,7 +2,11 @@
 // result through the pipe, outside telemetry, JSON envelopes and error output.
 use crate::{commands::Ctx, oauth};
 use serde::Deserialize;
-use std::{io::IsTerminal, sync::Arc, time::Duration};
+use std::{
+    io::IsTerminal,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Deserialize, serde::Serialize)]
 struct Credential {
@@ -11,11 +15,14 @@ struct Credential {
 }
 
 pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
+    // The SDK allows 65 seconds for the whole process. Leave headroom for
+    // startup, saving a rotated token and writing the response.
+    let deadline = Instant::now() + Duration::from_secs(60);
     if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
     }
     let id = std::env::var("GRAD_SDK_SESSION").map_err(|_| ())?;
-    let (mut token, binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
+    let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)
         || ctx.global.profile.is_none()
@@ -28,8 +35,10 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
         return Err(());
     }
     let endpoint = format!("{}/api/auth/grad/sdk-token", binding.base_url);
+    binding.refresh_deadline = Some(deadline);
     let binding = Arc::new(binding);
-    let http = oauth::build_http(Duration::from_secs(15));
+    let grant_timeout = Duration::from_secs(15);
+    let http = oauth::build_http(grant_timeout);
     for force in [false, true] {
         match oauth::refresh_login_token(
             ctx.global.clone(),
@@ -49,8 +58,10 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
                     && err.exit == crate::output::EXIT_ERROR => {}
             _ => return Err(()),
         }
+        let remaining = deadline.checked_duration_since(Instant::now()).ok_or(())?;
         let response = http
             .post(&endpoint)
+            .timeout(remaining.min(grant_timeout))
             .bearer_auth(&token)
             .send()
             .await

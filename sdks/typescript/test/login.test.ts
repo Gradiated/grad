@@ -14,8 +14,11 @@ it("resolves the Windows helper only from absolute PATH entries outside the work
     mkdirSync(bin);
     writeFileSync(join(root, "grad.exe"), "");
     writeFileSync(join(bin, "grad.exe"), "");
-    await expect(windowsCli(`.;${root};${bin}`)).resolves.toBe(join(bin, "grad.exe"));
-    await expect(windowsCli(`.;${root}`)).rejects.toThrow("unavailable");
+    await expect(windowsCli({ Path: `.;${root};${bin}` })).resolves.toBe(join(bin, "grad.exe"));
+    await expect(windowsCli({ PATH: `.;${root}` })).rejects.toThrow("unavailable");
+    if (process.platform === "win32") {
+      await expect(windowsCli({ PATH: bin.replace(/^[a-z]:/i, "") })).rejects.toThrow("unavailable");
+    }
   } finally {
     vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });

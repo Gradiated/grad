@@ -1,13 +1,16 @@
 import { GradUsageError } from "./errors.js";
 
 // Never let Windows search the working directory for a bare executable.
-export async function windowsCli(path: string): Promise<string> {
+export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   const { realpathSync, statSync } = await import("node:fs");
-  const { isAbsolute, join } = await import("node:path");
+  const { isAbsolute, join, parse } = await import("node:path");
   const cwd = realpathSync.native(process.cwd()).toLowerCase();
+  // Node worker threads can inherit a case-sensitive copy of the Windows environment.
+  const path = env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
+
   for (const entry of path.split(";")) {
     const directory = entry.replace(/^"|"$/g, "");
-    if (!isAbsolute(directory)) continue;
+    if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
     try {
       if (realpathSync.native(directory).toLowerCase() === cwd) continue;
       const candidate = join(directory, "grad.exe");
@@ -17,7 +20,7 @@ export async function windowsCli(path: string): Promise<string> {
     }
   }
   throw new Error("Grad CLI unavailable");
-}
+};
 
 /** Only the CLI can rotate a login. Concurrent requests share one exchange. */
 export class CliLogin {
@@ -44,7 +47,7 @@ export class CliLogin {
     const start = performance.now();
     try {
       const { execFile } = await import("node:child_process");
-      const cli = process.platform === "win32" ? await windowsCli(process.env.PATH ?? "") : "grad";
+      const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
       const output = await new Promise<string>((resolve, reject) => {
         execFile(cli, this.#args, {
           env: { ...process.env, GRAD_SDK_SESSION: this.#session }, timeout: 65_000, windowsHide: true,

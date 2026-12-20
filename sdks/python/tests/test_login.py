@@ -12,7 +12,7 @@ import httpx
 
 import grad
 from grad._config import resolve_config
-from grad._login import _windows_cli
+from grad._login import CliLogin, _windows_cli
 
 
 class HelperTests(unittest.TestCase):
@@ -29,15 +29,30 @@ class HelperTests(unittest.TestCase):
                 self.assertEqual(Path(_windows_cli(f".;{root};{binary.parent}")), binary)
                 with self.assertRaises(FileNotFoundError):
                     _windows_cli(f".;{root}")
+                if os.name == "nt":
+                    with self.assertRaises(FileNotFoundError):
+                        _windows_cli(str(binary.parent).removeprefix(binary.drive))
             finally:
                 os.chdir(previous)
 
     def test_session_hint_does_not_override_other_credentials(self):
-        with patch.dict(os.environ, {"GRAD_SDK_SESSION": "other"}, clear=True):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"GRAD_SDK_SESSION": "other", "XDG_CONFIG_HOME": home}, clear=True),
+        ):
             self.assertEqual(resolve_config(api_key="grad_key").api_key, "grad_key")
             self.assertIsNone(resolve_config(base_url="http://localhost:8000").api_key)
             os.environ["GRADIATED_API_KEY"] = "grad_env"
             self.assertEqual(resolve_config().api_key, "grad_env")
+
+    def test_expired_waiter_never_starts_an_exchange(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch("grad._login.subprocess.run") as exchange:
+            with login._lock, self.assertRaises(TimeoutError):
+                login.token(deadline=time.monotonic() + 0.02)
+            with self.assertRaises(TimeoutError):
+                login.token(deadline=time.monotonic() - 1)
+            exchange.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "posix", "uses the shared shell fixture")
@@ -91,6 +106,9 @@ class CliLoginTests(unittest.TestCase):
             with grad.Grad(_http_transport=transport) as client:
                 with self.assertRaisesRegex(grad.GradConfigError, "GRADIATED_API_KEY"):
                     client.models.list()
+                with self.assertRaises(grad.DeployedModelError) as failed:
+                    client.model("acme/model")._post("/v1/example", {}, time.monotonic() + 5)
+                self.assertIsInstance(failed.exception.__cause__, grad.GradConfigError)
             with grad.Grad(api_key="grad_key", _http_transport=transport) as client:
                 client.models.list()
             with self.assertRaises(grad.GradConfigError):

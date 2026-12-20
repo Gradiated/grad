@@ -1311,6 +1311,7 @@ pub struct LoginSessionBinding {
     pub base_url: String,
     pub session_id: Option<String>,
     pub request_inference: bool,
+    pub(crate) refresh_deadline: Option<Instant>,
     pub(crate) profile_name: String,
     pub identity: Option<TokenIdentity>,
     /// Fallback positive binding for legacy opaque-token profiles that have neither
@@ -1337,6 +1338,7 @@ impl LoginSessionBinding {
         Self {
             base_url,
             profile_name,
+            refresh_deadline: None,
             request_inference: profile_session_id(profile).is_some_and(|id| {
                 profile
                     .extra
@@ -1880,6 +1882,17 @@ async fn ensure_fresh_token_for(
         resource
     };
     let requested = Instant::now();
+    // Check under the profile lock. A different process may have used most
+    // of the SDK helper's budget while we waited to rotate this session.
+    if binding
+        .and_then(|b| b.refresh_deadline)
+        .is_some_and(|deadline| deadline.saturating_duration_since(requested) < TOKEN_TIMEOUT)
+    {
+        return Err(CliError::general(
+            "oauth_refresh_failed",
+            "Too little time left to refresh the login safely.",
+        ));
+    }
     let refreshed = refresh_tokens(&token_endpoint, &refresh_token, &client_id, &resource).await?;
     let refresh_now = SystemTime::now();
     let new_access_token = refreshed.access_token.clone();
