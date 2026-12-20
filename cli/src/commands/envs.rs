@@ -436,7 +436,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     let run_exec = a.oracle || a.check_baseline;
 
     let local_path = Path::new(&a.path);
-    let (_tmp_download, root): (Option<TempEnvDir>, PathBuf) = if local_path.exists() {
+    let (download, root): (Option<TempEnvDir>, PathBuf) = if local_path.exists() {
         (None, local_path.to_path_buf())
     } else if a.path.contains('@') || a.path.starts_with("env_") {
         let tmp = download_registered_env(ctx, &a.path).await?;
@@ -465,13 +465,28 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     let mut failures = Vec::new();
     let mut summaries = Vec::new();
     for task in tasks {
+        // Keep the unpacked path for execution, but report a location that
+        // survives cleanup of the temporary download.
+        let path = if download.is_some() {
+            let relative = task
+                .path
+                .strip_prefix(&root)
+                .expect("task under bundle root");
+            if relative.as_os_str().is_empty() {
+                PathBuf::from(&a.path)
+            } else {
+                local_path.join(relative)
+            }
+        } else {
+            task.path.clone()
+        };
         let error = match task.compose_env_policy() {
             Ok(minimum) => {
                 min_policy = min_policy.max(minimum);
                 None
             }
             Err(err) => {
-                let message = format!("{}: {}", task.path.join("task.toml").display(), err.message);
+                let message = format!("{}: {}", path.join("task.toml").display(), err.message);
                 failures.push(message.clone());
                 Some(message)
             }
@@ -491,7 +506,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         }
         summaries.push(StructuralTaskSummary {
             name: task.name.clone(),
-            path: task.path.display().to_string(),
+            path: path.display().to_string(),
             mode: task.mode.clone(),
             has_tests: task.has_tests,
             has_solution: task.has_solution,

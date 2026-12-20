@@ -77,9 +77,29 @@ fn harbor_number<T: std::str::FromStr>(text: &str) -> Option<T> {
     text.replace('_', "").parse().ok()
 }
 
+fn unsupported_datetime(value: &TomlVal) -> bool {
+    match value {
+        TomlVal::Datetime(dt) => {
+            dt.date.is_some_and(|date| date.year == 0)
+                || dt.time.is_some_and(|time| time.second >= 60)
+        }
+        TomlVal::Array(items) => items.iter().any(unsupported_datetime),
+        TomlVal::Table(table) => table.values().any(unsupported_datetime),
+        _ => false,
+    }
+}
+
 impl TaskConfig {
     fn parse(text: &str) -> Result<Self, toml::de::Error> {
-        text.parse().map(Self)
+        let table: toml::Table = text.parse()?;
+        // Python datetime cannot represent year zero or leap seconds, even
+        // inside a list or a table that the task never references.
+        if table.values().any(unsupported_datetime) {
+            return Err(serde::de::Error::custom(
+                "Harbor requires years 0001–9999 and seconds 00–59",
+            ));
+        }
+        Ok(Self(table))
     }
 
     fn get(&self, section: &str, key: &str) -> Option<&TomlVal> {

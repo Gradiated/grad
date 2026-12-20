@@ -345,6 +345,7 @@ fn envs_pull_verify_structural_registered_ref_and_python_paths() {
     );
     assert_eq!(code, 0, "stderr: {stderr}");
     assert_eq!(parse_data(&stdout)["ok"], true);
+    assert_eq!(parse_data(&stdout)["tasks"][0]["path"], "vtask@v1");
 
     // SHA-256 mismatch on downloaded registered ref fails closed.
     let (code, _, stderr) = run(
@@ -499,6 +500,39 @@ test "$4" = "verify" && test "$5" = "$EXPECTED_TASK" && test "$6" = "--oracle" &
 }
 
 #[test]
+fn harbor_rejects_settings_python_cannot_parse_before_shell_or_oracle() {
+    let sb = Sandbox::new("harbor-toml");
+    let (code, _, stderr) = run(sb.grad(None), &["envs", "init", "example", "--compose"]);
+    assert_eq!(code, 0, "{stderr}");
+    for value in [
+        "{ a = 1, }",
+        "16:01",
+        "23:59:60",
+        "0000-01-01",
+        "[{ t = 23:59:60 }]",
+    ] {
+        std::fs::write(
+            sb.path("example/task.toml"),
+            format!("[environment.env]\nOPTIONS = {value}"),
+        )
+        .unwrap();
+        for args in [
+            &["envs", "shell", "./example", "--json"][..],
+            &["envs", "verify", "./example", "--oracle", "--json"],
+        ] {
+            let (code, _, stderr) = run(
+                sb.grad(None)
+                    .env("GRAD_PYTHON", "/missing")
+                    .env("GRAD_DOCKER", "/missing"),
+                args,
+            );
+            assert_eq!(code, 2, "{value}: {stderr}");
+            assert!(stderr.contains("Invalid TOML"), "{value}: {stderr}");
+        }
+    }
+}
+
+#[test]
 fn structural_verify_reports_all_compose_migrations_before_execution() {
     let sb = Sandbox::new("compose-upgrade");
     for name in ["first", "second", "valid"] {
@@ -540,6 +574,36 @@ fn structural_verify_reports_all_compose_migrations_before_execution() {
     assert_eq!(stdout.matches("FAIL ").count(), 2, "{stdout}");
     assert_eq!(stdout.matches("OK   shared").count(), 1);
     assert!(stdout.contains("first/task.toml") && stdout.contains("second/task.toml"));
+    let bundle = grad_sdk::pack_environment_dir(&sb.path("suite")).unwrap();
+    let digest = grad_sdk::sha256_hex(&bundle);
+    let storage = MockServer::start(move |_| Reply::Full {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/gzip".into())],
+        body: bundle.clone(),
+    });
+    let bundle_url = format!("{}/bundle/suite.tar.gz", storage.url);
+    let api = MockServer::start(move |r| match r.path() {
+        "/v1/environments/suite%40v2" => {
+            let mut env = sample_env("suite", "v2");
+            env["bundle_sha256"] = json!(digest);
+            env["bundle_url"] = json!(bundle_url);
+            Reply::json(200, env)
+        }
+        _ => Reply::problem(404, "not_found", "missing"),
+    });
+    let (code, _, stderr) = run(
+        sb.grad(Some(&api.url)),
+        &["envs", "verify", "suite@v2", "--json"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    let result: Value = serde_json::from_str(&stderr).unwrap();
+    for task in result["error"]["details"]["tasks"].as_array().unwrap() {
+        assert!(task["path"].as_str().unwrap().starts_with("suite@v2/"));
+    }
+    assert!(
+        stderr.contains("suite@v2/first/task.toml") && stderr.contains("suite@v2/second/task.toml")
+    );
+    assert!(!stderr.contains("grad-env-"));
     let (code, _, stderr) = run(
         sb.grad(None).env("GRAD_PYTHON", "/missing-python"),
         &["envs", "verify", "./suite", "--oracle"],
