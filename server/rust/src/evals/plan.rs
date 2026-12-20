@@ -703,10 +703,16 @@ pub(super) fn thinking_settings(env: &Value) -> Option<(&str, bool)> {
 }
 
 fn same_environment(a: &Value, b: &Value) -> bool {
+    // Legacy uploads can finish without confirmations, but malformed
+    // protocols cannot establish a baseline, even for an unpinned caller.
+    let unpinned = |env: &Value| env["thinking"].is_null() && env["preserve_thinking"].is_null();
     ["fingerprint", "max_turns", "reasoning_effort"]
         .iter()
         .all(|key| a[*key] == b[*key])
-        && thinking_settings(a) == thinking_settings(b)
+        && match (thinking_settings(a), thinking_settings(b)) {
+            (None, None) => unpinned(a) && unpinned(b),
+            (left, right) => left == right,
+        }
 }
 
 #[cfg(test)]
@@ -740,11 +746,19 @@ mod tests {
             json!({"max_turns":2, "thinking":null}),
             json!({"max_turns":2, "preserve_thinking":null}),
             json!({"max_turns":2, "thinking":null, "preserve_thinking":null}),
+        ] {
+            assert!(same_environment(&env, &legacy));
+            assert!(!same_environment(&env, &explicit));
+            assert!(!same_environment(&explicit, &env));
+        }
+        for env in [
             json!({"max_turns":2, "thinking":true, "preserve_thinking":"false"}),
             json!({"max_turns":2, "thinking":"high", "preserve_thinking":false}),
             json!({"max_turns":2, "thinking":"auto", "preserve_thinking":"false"}),
         ] {
-            assert!(same_environment(&env, &legacy));
+            assert!(!same_environment(&env, &legacy));
+            assert!(!same_environment(&legacy, &env));
+            assert!(!same_environment(&env, &env));
             assert!(!same_environment(&env, &explicit));
             assert!(!same_environment(&explicit, &env));
         }

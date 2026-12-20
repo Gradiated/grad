@@ -555,43 +555,64 @@ class EnvEvalClient(unittest.TestCase):
             self.assertEqual(row["thinking"], expected)
             self.assertIs(row["preserve_thinking"], False)
 
-    def test_fresh_create_without_echoed_settings_uses_submitted_options(self) -> None:
-        class NoEchoServer(FakeEnvEvalServer):
-            def _eval_view(self, ev: dict[str, Any]) -> dict[str, Any]:
-                result = super()._eval_view(ev)
-                result.pop("env")
-                return result
-
-        server = NoEchoServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+    def test_missing_create_env_recovers_on_refresh(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
         policy = CalcPolicy()
-        ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], thinking="off")
+        with mock.patch.object(server, "_eval_view", side_effect=lambda e: {k: v for k, v in e.items() if k != "env"}):
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], thinking="off", reasoning_effort="medium")
         self.assertIn(ev.id, server.evals)
         with mock.patch.object(policy, "turn", wraps=policy.turn) as turn:
             self.assertEqual(ev.wait().status, "completed")
+        self.assertEqual(turn.call_args.args[0].reasoning_effort, "medium")
         self.assertEqual(turn.call_args.args[0].thinking, "off")
         self.assertIs(turn.call_args.args[0].preserve_thinking, False)
         self.assertEqual(server.post_batches[-1][0]["thinking"], "off")
         self.assertIs(server.post_batches[-1][0]["preserve_thinking"], False)
 
-    def test_hidden_env_after_partial_upload_requires_explicit_confirmation(self) -> None:
+    def test_hidden_env_blocks_only_missing_work_and_recovers_saved_effort(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
         policy = CalcPolicy()
-        args = dict(env=calc_env(), dataset="calc", models=[policy], samples=2, idempotency_key="hidden", thinking="off")
+        args = dict(env=calc_env(), dataset="calc", models=[policy], samples=2, idempotency_key="hidden",
+                    thinking="off", reasoning_effort="medium")
         ev = client.evals.create(**args)
         server.outputs[ev.id][(ev.models[0], 0, 0)] = {"model": ev.models[0], "scores": {"correct": 1.0}}
         with mock.patch.object(server, "_eval_view", side_effect=lambda e: {k: v for k, v in e.items() if k != "env"}):
-            with self.assertRaisesRegex(ValueError, "Resume it by ID"):
+            with self.assertRaisesRegex(ValueError, "omitted env"):
                 client.evals.create(**args).wait()
             with self.assertRaisesRegex(ValueError, "omitted env"):
-                client.evals.resume(ev.id, env=calc_env(), models=[policy])
+                client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking="off",
+                                    preserve_thinking=False, reasoning_effort="medium").wait()
+            resumed = client.evals.resume(ev.id, env=calc_env(), models=[policy])
             self.assertEqual(policy.calls, 0)
-            client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking="off").wait()
+            self.assertFalse(server.post_batches)
+        with mock.patch.object(policy, "turn", wraps=policy.turn) as turn:
+            self.assertEqual(resumed.wait().status, "completed")
+        self.assertEqual(turn.call_args.args[0].reasoning_effort, "medium")
         row, = server.post_batches[-1]
         self.assertEqual(row["sample_index"], 1)
-        self.assertEqual(row["thinking"], server.evals[ev.id]["env"]["thinking"])
+        self.assertEqual(row["thinking"], "off")
         self.assertIs(row["preserve_thinking"], False)
+        calls = policy.calls
+        with mock.patch.object(server, "_eval_view", side_effect=lambda e: {k: v for k, v in e.items() if k != "env"}):
+            self.assertEqual(client.evals.resume(ev.id, env=calc_env(), models=[policy]).wait().status, "completed")
+        self.assertEqual(policy.calls, calls)
+
+    def test_missing_env_refresh_validates_legacy_options_before_sampling(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        with OpenAI("m", base_url="http://x/v1") as policy:
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            server.evals[ev.id]["env"] = {}
+            with mock.patch.object(policy, "validate_eval_settings", side_effect=ValueError("unsupported")) as validate:
+                with mock.patch.object(server, "_eval_view", side_effect=lambda e: {k: v for k, v in e.items() if k != "env"}):
+                    resumed = client.evals.resume(ev.id, env=calc_env(), models=[policy])
+                validate.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "unsupported"):
+                    resumed.wait()
+                validate.assert_called_once_with(thinking=None, preserve_thinking=None, pinned=False)
+        self.assertFalse(server.post_batches)
 
     def test_confirmed_pin_survives_incomplete_refresh_but_rejects_conflict(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
@@ -616,7 +637,9 @@ class EnvEvalClient(unittest.TestCase):
         args = dict(env=calc_env(), dataset="calc", models=[policy], thinking="off", idempotency_key="old")
         ev = client.evals.create(**args)
         server.evals[ev.id]["env"] = {}
-        retry = client.evals.create(**args).wait()
+        with mock.patch.object(policy, "turn", wraps=policy.turn) as turn:
+            retry = client.evals.create(**args).wait()
+        self.assertIsNone(turn.call_args.args[0].preserve_thinking)
         self.assertEqual(retry.id, ev.id)
         self.assertNotIn("thinking", server.post_batches[-1][0])
         self.assertNotIn("preserve_thinking", server.post_batches[-1][0])

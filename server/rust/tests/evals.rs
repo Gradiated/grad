@@ -288,7 +288,7 @@ async fn exercise(url: String) {
         {"id":"q1","prompt":"What is two?","completion":"2","expected_output":"2"},
         {"id":"q2","prompt":"What is six times seven?","completion":"42","expected_output":"42"}
     ]})),200).await;
-    env_eval(&api).await;
+    env_eval(&api, &url).await;
     let store = Store::connect(&url)
         .await
         .unwrap()
@@ -465,7 +465,7 @@ async fn shutdown_handoff(api: &Api, store: &Store) {
     replacement.drain().await;
 }
 
-async fn env_eval(api: &Api) {
+async fn env_eval(api: &Api, url: &str) {
     let body = json!({"name":"agent-test","dataset":"quiz","models":["base","candidate"],
         "env":{"name":"arithmetic","max_turns":2,"thinking":"off","preserve_thinking":false},"baseline":"base","gate":{"max_drop":0.1,"rule":"delta"},
         "rubric":[{"kind":"code","name":"correct"}]});
@@ -560,6 +560,43 @@ async fn env_eval(api: &Api) {
     .await;
     assert!(completed["env"].get("thinking").is_none());
     assert!(completed["env"].get("preserve_thinking").is_none());
+
+    // Simulate a pre-validation raw client. Let it finish, but never
+    // compare a new run against a protocol we cannot interpret.
+    let malformed = check(api.post("/evals", &defaults), 202).await;
+    let old_id = malformed["id"].as_str().unwrap();
+    let (db, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    db.execute(
+        "UPDATE grad_evals SET env = env || $2::jsonb WHERE id = $1",
+        &[
+            &old_id,
+            &json!({"thinking":"high","preserve_thinking":true}),
+        ],
+    )
+    .await
+    .unwrap();
+    check(
+        api.post(
+            &format!("/evals/{old_id}/outputs"),
+            &json!({"outputs":unconfirmed}),
+        ),
+        200,
+    )
+    .await;
+    check(
+        api.post(&format!("/evals/{old_id}/complete"), &json!({})),
+        200,
+    )
+    .await;
+    let mut compare = defaults.clone();
+    compare.as_object_mut().unwrap().remove("baseline");
+    compare["baseline_eval"] = json!({"id":old_id,"model":"base"});
+    check(api.post("/evals/plan", &compare), 422).await;
+    compare["env"]["thinking"] = json!("auto");
+    check(api.post("/evals/plan", &compare), 422).await;
 
     defaults["env"]["thinking"] = json!("auto");
     let fresh = check(api.post("/evals", &defaults), 202).await;
