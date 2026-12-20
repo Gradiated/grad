@@ -12,6 +12,14 @@ from pathlib import Path
 from ._errors import GradConfigError
 
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
+_HELPER_TIMEOUT = 65
+
+
+class _Renewal(Future[str | None]):
+    def __init__(self) -> None:
+        super().__init__()
+        # Allow for subprocess startup and cleanup, even for untimed callers.
+        self.until = time.monotonic() + _HELPER_TIMEOUT + 5
 
 
 def _windows_cli(path: str) -> str:
@@ -49,7 +57,7 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
     while len(data) <= 65536:
         remaining = until - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired("grad", 65)
+            raise subprocess.TimeoutExpired("grad", _HELPER_TIMEOUT)
         size = 65537 - len(data)
         try:
             if sys.platform == "win32":
@@ -60,7 +68,7 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
                     time.sleep(min(0.01, remaining))
                     continue
             elif poller is not None and not poller.poll(remaining * 1000):
-                raise subprocess.TimeoutExpired("grad", 65)
+                raise subprocess.TimeoutExpired("grad", _HELPER_TIMEOUT)
             chunk = os.read(fd, size)
         except BlockingIOError:
             time.sleep(min(0.01, remaining))
@@ -77,6 +85,25 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
     return data
 
 
+def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float) -> None:
+    # Rotation may already have consumed the old credential. Give the CLI
+    # the rest of its original budget to save, even across repeated Ctrl-C.
+    while child.returncode is None and time.monotonic() < until:
+        try:
+            _read_output(child, until)
+            return
+        except (KeyboardInterrupt, SystemExit):
+            continue
+        except Exception:
+            break
+    if child.returncode is None:
+        try:
+            child.kill()
+            child.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Preserve the caller's interrupt.
+
+
 class CliLogin:
     def __init__(self, base_url: str, profile: str, session: str):
         self._args = [
@@ -87,14 +114,20 @@ class CliLogin:
         self._session = session
         self._lock = threading.Lock()
         self._grant: tuple[str, float] | None = None
-        self._pending: Future[str | None] | None = None
+        self._pending: _Renewal | None = None
 
-    def _in_flight(self) -> Future[str | None] | None:
-        # An interrupt can land after notification but before detachment.
-        # A completed future must never bypass expiry or a rejected grant.
-        if self._pending is not None and self._pending.done():
-            self._pending = None
-        return self._pending
+    def _in_flight(self) -> _Renewal | None:
+        # Under the login lock, any caller can finish an interrupted publication.
+        # Detach before consulting the cache so rejection and expiry still apply.
+        pending = self._pending
+        if pending is None:
+            return None
+        if not pending.done():
+            if self._grant is None and time.monotonic() < pending.until:
+                return pending
+            pending.set_result(self._grant[0] if self._grant else None)
+        self._pending = None
+        return None
 
     def _cached(self, now: float, rejected: str | None) -> str | None:
         if self._grant is None:
@@ -105,7 +138,7 @@ class CliLogin:
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
         # Only the owner runs the CLI. Overlapping callers share even a failure
         # or a short-lived grant which won't be reused by the next request.
-        owner: Future[str | None] | None = None
+        owner: _Renewal | None = None
         try:
             if deadline is None:
                 with self._lock:
@@ -114,7 +147,7 @@ class CliLogin:
                     if pending is None:
                         if cached := self._cached(now, rejected):
                             return cached
-                        owner = pending = Future()
+                        owner = pending = _Renewal()
                         self._grant = None
                         self._pending = pending
                 if owner is not None:
@@ -129,19 +162,28 @@ class CliLogin:
 
         # Ctrl-C can interrupt Future.set_result after it marks the result
         # complete but before it wakes waiters. Recheck even without a deadline.
+        until = pending.until if deadline is None else min(pending.until, deadline)
         while True:
-            wait = 0.25 if deadline is None else min(0.25, max(0.0, deadline - time.monotonic()))
+            wait = min(0.25, max(0.0, until - time.monotonic()))
             try:
                 token = pending.result(timeout=wait)
                 break
             except TimeoutError:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise
+                if self._lock.acquire(blocking=False):
+                    try:
+                        if self._pending is pending:
+                            self._in_flight()
+                    finally:
+                        self._lock.release()
+                if time.monotonic() >= pending.until and not pending.done():
+                    raise GradConfigError(ERROR) from None
         if token is None:
             raise GradConfigError(ERROR)
         return token
 
-    def _timed(self, rejected: str | None, deadline: float) -> Future[str | None]:
+    def _timed(self, rejected: str | None, deadline: float) -> _Renewal:
         wait = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
         if not self._lock.acquire(timeout=wait):
             raise TimeoutError("timed out")
@@ -151,7 +193,7 @@ class CliLogin:
                 raise TimeoutError("timed out")
             if active := self._in_flight():
                 return active
-            pending: Future[str | None] = Future()
+            pending = _Renewal()
             if cached := self._cached(now, rejected):
                 pending.set_result(cached)
                 return pending
@@ -208,20 +250,11 @@ class CliLogin:
             start_new_session=os.name == "posix",
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         ) as child:
-            until = time.monotonic() + 65
+            until = time.monotonic() + _HELPER_TIMEOUT
             try:
                 output = _read_output(child, until)
             except (KeyboardInterrupt, SystemExit):
-                # Let the CLI finish saving its rotated login before unwinding.
-                # A partial response cannot be validated, so discard the drain.
-                try:
-                    _read_output(child, until)
-                except Exception:
-                    pass
-                finally:
-                    if child.returncode is None:
-                        child.kill()
-                        child.wait()
+                _drain_after_interrupt(child, until)
                 raise
             except Exception:
                 child.kill()

@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,7 +17,7 @@ import httpx
 
 import grad
 from grad._config import resolve_config
-from grad._login import CliLogin, _read_output, _windows_cli
+from grad._login import CliLogin, _read_output, _Renewal, _windows_cli
 from grad.deployed import Slots, timed_request
 
 
@@ -119,7 +119,7 @@ class HelperTests(unittest.TestCase):
     def test_interrupt_after_publication_cannot_strand_a_waiter(self):
         for deadline in (None, float("inf")):
             login = CliLogin("https://training.example", "work", "fixture-session")
-            pending = login._pending = Future()
+            pending = login._pending = _Renewal()
             waiting = threading.Event()
             condition = pending._condition
             wait = condition.wait
@@ -214,14 +214,52 @@ class HelperTests(unittest.TestCase):
                 deadline = time.monotonic() + 2 if timed else None
                 self.assertEqual(login.token(rejected="grada_old", deadline=deadline), "grada_new")
 
-    def test_training_waits_for_publication_before_using_saved_grant(self):
+    def test_callers_recover_when_both_publication_attempts_are_interrupted(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        # A renewal has saved its result but has not yet finished notifying callers.
-        pending = login._pending = Future()
-        login._save(("grada_new", 60), time.monotonic())
-        with patch.object(pending, "result", return_value="grada_new") as wait:
+        with patch.object(login, "_exchange", return_value=("grada_new", 60)) as exchange, patch.object(
+            login, "_finish", side_effect=KeyboardInterrupt
+        ) as finish:
+            with self.assertRaises(KeyboardInterrupt):
+                login.token()
+            self.assertEqual(finish.call_count, 2)
+            pending = login._pending
+            self.assertFalse(pending.done())
+            self.assertEqual(login.token(deadline=time.monotonic() + 1), "grada_new")
+            self.assertEqual(pending.result(timeout=0), "grada_new")
+            self.assertIsNone(login._pending)
             self.assertEqual(login.token(), "grada_new")
-            wait.assert_called_once()
+            exchange.assert_called_once()
+
+    def test_existing_waiter_can_publish_and_abandoned_renewals_expire(self):
+        for saved in (True, False):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            pending = login._pending = _Renewal()
+            pending.until = time.monotonic() + 2
+            joined = threading.Event()
+            wait = pending.result
+
+            def waiting(timeout=None):
+                joined.set()
+                return wait(timeout)
+
+            with self.subTest(saved=saved), patch.object(
+                pending, "result", side_effect=waiting
+            ), ThreadPoolExecutor(1) as pool:
+                follower = pool.submit(login.token)
+                self.assertTrue(joined.wait(1))
+                with login._lock:
+                    if saved:
+                        login._save(("grada_new", 60), time.monotonic())
+                    else:
+                        pending.until = time.monotonic()
+                if saved:
+                    self.assertEqual(follower.result(1), "grada_new")
+                else:
+                    with self.assertRaises(grad.GradConfigError):
+                        follower.result(1)
+                self.assertIsNone(login._pending)
+                with patch.object(login, "_exchange", return_value=("grada_next", 60)):
+                    self.assertEqual(login.token(rejected="grada_new"), "grada_next")
 
     def test_interrupted_worker_start_cannot_launch_an_untracked_helper(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -301,13 +339,42 @@ class CliLoginTests(unittest.TestCase):
             with patch.dict(sys.modules, {"select": SimpleNamespace()}):
                 self.assertEqual(_read_output(child, time.monotonic() + 3), b"ok\n")
 
-    def test_second_interrupt_reaps_the_helper(self):
+    def test_second_interrupt_lets_helper_finish_saving_and_reaps_it(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        popen = subprocess.Popen
+        children = []
+        with tempfile.TemporaryDirectory() as home:
+            marker = Path(home) / "saved"
+
+            def start(argv, **kwargs):
+                child = popen(
+                    [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)],
+                    **kwargs,
+                )
+                children.append(child)
+                return child
+
+            def interrupt_twice(child, until):
+                if read.call_count <= 2:
+                    raise KeyboardInterrupt
+                return _read_output(child, until)
+
+            with patch("grad._login.subprocess.Popen", side_effect=start), patch(
+                "grad._login._read_output", side_effect=interrupt_twice
+            ) as read, self.assertRaises(KeyboardInterrupt):
+                login.token()
+            self.assertTrue(marker.exists())
+            self.assertEqual(children[0].returncode, 0)
+            self.assertEqual(len({call.args[1] for call in read.call_args_list}), 1)
+
+    def test_drain_failure_does_not_replace_the_original_interrupt(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with patch("grad._login.subprocess.Popen") as popen, patch(
-            "grad._login._read_output", side_effect=[KeyboardInterrupt, KeyboardInterrupt]
+            "grad._login._read_output", side_effect=[KeyboardInterrupt, subprocess.TimeoutExpired("grad", 65)]
         ):
             child = popen.return_value.__enter__.return_value
             child.returncode = None
+            child.wait.side_effect = OSError
             with self.assertRaises(KeyboardInterrupt):
                 login.token()
             child.kill.assert_called_once()
