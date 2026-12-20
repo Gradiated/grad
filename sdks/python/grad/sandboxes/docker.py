@@ -1525,7 +1525,7 @@ class DockerProvider(SandboxProvider):
                     source = Path(volume["source"]).resolve()
                     if not source.is_relative_to(root):
                         raise SandboxError("Imported Compose bind leaves the project.", status=422, code="unsafe_compose_spec")
-                    volume["source"] = str(source.relative_to(root))
+                    volume["source"] = source.relative_to(root).as_posix()
         return doc
 
     def _create_compose(self, spec: SandboxSpec, *, rollout_id: str | None) -> DockerSandbox:

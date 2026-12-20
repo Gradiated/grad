@@ -15,7 +15,7 @@ import threading
 import time
 import types
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest import mock
 
@@ -478,6 +478,21 @@ class DockerProviderUnitTests(unittest.TestCase):
                 provider.create(spec)
             self.assertEqual(error.exception.code, "unsafe_compose_spec")
             docker.assert_called_once()
+
+    def test_resolved_windows_bind_uses_portable_separators(self) -> None:
+        root = PureWindowsPath("C:/project")
+        source = root / "sub" / "data"
+        doc = {"services": {"app": {"volumes": [{"type": "bind", "source": str(source)}]}}}
+        result = subprocess.CompletedProcess([], 0, json.dumps(doc).encode(), b"")
+        manifest = mock.Mock()
+        manifest.parent.resolve.return_value = root
+        provider = DockerProvider()
+        with mock.patch("grad.sandboxes.docker.subprocess.run", return_value=result), mock.patch(
+            "grad.sandboxes.docker.Path"
+        ) as path:
+            path.return_value.resolve.return_value = source
+            project = provider._resolve_compose_project("test", manifest, {})
+        self.assertEqual(project["services"]["app"]["volumes"][0]["source"], "sub/data")
 
     def test_compose_resolves_merged_services_before_starting(self) -> None:
         spec = SandboxSpec(compose_yaml="""x-template: &template
