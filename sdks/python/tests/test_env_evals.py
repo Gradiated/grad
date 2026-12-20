@@ -32,6 +32,7 @@ class FakeEnvEvalServer:
         self.datasets: dict[str, list[dict[str, Any]]] = dict(datasets or {})
         self.evals: dict[str, dict[str, Any]] = {}
         self.by_key: dict[str, str] = {}
+        self.push_keys: set[tuple[str, str]] = set()
         self.outputs: dict[str, dict[tuple[str, int, int], dict[str, Any]]] = {}
         self.judge_transition = judge_transition
         self.create_bodies: list[dict[str, Any]] = []
@@ -118,8 +119,13 @@ class FakeEnvEvalServer:
             return json_reply({"id": f"ds_{name}", "name": name, "latest_version": 1, "record_count": len(self.datasets[name])}, 201)
         if req.method == "POST" and p.startswith("/v1/datasets/") and p.endswith("/records"):
             name = p.split("/")[3]
-            self.datasets[name] = list(req.json.get("records") or [])
-            return json_reply({"version": 1, "added": len(self.datasets[name]), "record_count": len(self.datasets[name])}, 201)
+            rows = req.json["records"]
+            push_key = req.header("idempotency-key")
+            if not push_key or (name, push_key) not in self.push_keys:
+                self.datasets.setdefault(name, []).extend(rows)
+                if push_key:
+                    self.push_keys.add((name, push_key))
+            return json_reply({"name": name, "version": 1, "added": len(rows), "record_count": len(self.datasets[name])}, 201)
         if req.method == "GET" and p.startswith("/v1/datasets/") and p.endswith("/records"):
             name = p.split("/")[3]
             recs = self.datasets.get(name, [])
@@ -244,6 +250,40 @@ class Gates(unittest.TestCase):
 
 
 class EnvEvalClient(unittest.TestCase):
+    def test_local_benchmark_pins_only_the_selected_tasks_and_restores_seeds(self) -> None:
+        server = FakeEnvEvalServer()
+        client, _ = wire_env_eval_client(server)
+        env = calc_env()
+        seen = []
+        original = env.setup
+
+        def setup(task, rollout_id):
+            seen.append((task.id, task.seed["fixture"], rollout_id == "ro_dryrun"))
+            return original(task, rollout_id)
+
+        with mock.patch.object(env, "setup", side_effect=setup):
+            for index in range(2):
+                task = Task.from_dict(TASKS[index].to_dict(), id=f"row-{index}")
+                task.seed = {"fixture": index}
+                benchmark = grad.Benchmark("b" * 64, env=env, tasks=[task])
+                benchmark.run(client, [CalcPolicy()]).wait()
+                body = server.create_bodies[-1]
+                self.assertEqual(body["dataset_version"], 1)
+                self.assertEqual(len(server.datasets[body["dataset"]]), 1)
+                self.assertEqual(seen[-2:], [(task.id, index, True), (task.id, index, False)])
+        self.assertEqual(len(server.datasets), 2)
+
+    def test_local_task_retries_reuse_the_upload(self) -> None:
+        server = FakeEnvEvalServer()
+        client, _ = wire_env_eval_client(server)
+        test = grad.Benchmark("calc", env=calc_env(), tasks=TASKS)
+        with mock.patch.object(client.datasets, "push", wraps=client.datasets.push) as push:
+            for _ in range(2):
+                test.run(client, [CalcPolicy()], idempotency_key="ci-42")
+            self.assertEqual(push.call_args_list[0], push.call_args_list[1])
+        self.assertEqual(len(server.datasets), 1)
+        self.assertEqual(len(next(iter(server.datasets.values()))), len(TASKS))
+
     def test_create_runs_rollouts_posts_outputs_and_evaluates_gate(self) -> None:
         records = [{"id": t.id, "prompt": t.prompt, "expected_output": t.expected_output} for t in TASKS]
         server = FakeEnvEvalServer(datasets={"calc": records})

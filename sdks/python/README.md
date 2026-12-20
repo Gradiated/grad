@@ -312,6 +312,11 @@ with grad.Grad() as client:
 
 For an agent, supply `env` and a list of held-out `tasks` instead of `dataset`. Pass `solver` to construct a policy for each model, or pass ready policies to `run`. Keep the process running through `wait()` for local scoring.
 
+Local task selections are uploaded to your workspace as a separate dataset per
+evaluation, including references and metadata. The eval pins the version returned
+by the upload. Reuse an `idempotency_key` to resume the same selection, or pass
+a named dataset and version to share a fixed test set across many evaluations.
+
 Commit the fork in Git before editing it. The CLI reports the source revision at checkout and fingerprints local inputs when you run. Remove any generated `grad.lock` files from earlier preview checkouts, including nested environments, before comparing fingerprints.
 
 For a direct benchmark with a pinned source, import the full benchmark once into a fresh dataset. Grad checks version 1 against its completed import before opening a sampler. Later versions may include appended rows. Use `--dataset-version 1` to select the original import and `--limit` on the evaluation for a shorter test.

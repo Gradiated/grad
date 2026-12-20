@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import hashlib
+import json
 import math
 import time
+import uuid
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -275,13 +278,25 @@ def create_env_eval(
             raise ValueError("Pass either baseline= or baseline_eval=, not both.")
         rubric = _rubric(env)
         turns = int(env.max_turns if max_turns is None else max_turns)
+        if dataset is not None and tasks is not None:
+            raise ValueError("Choose either dataset or tasks")
         if dataset is None:
+            if dataset_version is not None:
+                raise ValueError("dataset_version needs a named dataset")
             if tasks is None and env.tasks is None:
                 raise ValueError("Pass dataset= (a dataset name) or tasks=[Task, ...], or give the environment tasks=.")
             listed = tasks_of(tasks if tasks is not None else env.tasks)
             eval_name = h.check_slug(name or "agent-eval", "eval name")
-            dataset = f"{eval_name}-tasks"[:64]
-            client.datasets.push(dataset, [t.to_dict() | ({"id": t.id} if t.id else {}) for t in listed])
+            records = [t.to_dict() | ({"id": t.id} if t.id else {}) for t in listed]
+            # Push appends. Isolate each selection, but keep explicit retries stable.
+            key = idempotency_key or uuid.uuid4().hex
+            fingerprint = hashlib.sha256(json.dumps([key, eval_name]).encode())
+            for record in records:
+                fingerprint.update(json.dumps(record, default=str).encode())
+            digest = fingerprint.hexdigest()[:24]
+            dataset = f"{eval_name[:33]}-tasks-{digest}"
+            uploaded = client.datasets.push(dataset, records, idempotency_key=f"tasks-{digest}")
+            dataset_version = uploaded.version
         dataset = h.dataset_name(dataset)
         first = next(iter(client.datasets.records(dataset, version=dataset_version, limit=1)), None)
         if first is None:
