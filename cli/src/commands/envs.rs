@@ -299,7 +299,7 @@ fn python_bin() -> String {
 
 fn probe_python_sdk(python: &str, needs_filter: bool) -> CliResult<()> {
     let probe = if needs_filter {
-        "import grad.cli, grad, sys; sys.exit(0 if getattr(getattr(grad, 'DockerProvider', None), 'filters_compose_env', False) else 42)"
+        "import grad.cli, grad, sys; sys.exit(0 if getattr(getattr(grad, 'DockerProvider', None), 'compose_env_filter_version', None) == 2 else 42)"
     } else {
         "import grad.cli"
     };
@@ -318,7 +318,7 @@ fn probe_python_sdk(python: &str, needs_filter: bool) -> CliResult<()> {
         })?;
     if needs_filter && check.code() == Some(42) {
         return Err(CliError::usage(
-            "This task sets host Docker variables. Remove those settings from [environment.env] or set GRAD_PYTHON to an SDK that filters Compose variables.",
+            "This task needs Compose environment policy v2. Set GRAD_PYTHON to an updated Grad SDK or rename the affected [environment.env] keys.",
         ));
     }
     if !check.success() {
@@ -517,9 +517,7 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     run_python_envs(
         ctx,
         &args,
-        tasks
-            .iter()
-            .any(|task| !task.filtered_compose_env.is_empty()),
+        tasks.iter().any(ParsedTask::requires_compose_env_filter),
         "oracle_failed",
     )
 }

@@ -527,6 +527,15 @@ DOCKER_CONTEXT = 'task'
 COMPOSE_PROJECT_NAME = 'task'
 DOCKER_IMAGE_TAG = 'v2'
 GIT_SHA = 'abc'
+BASE_SERVICE = 'worker'
+'app.mode' = 'sample'
+'app-mode' = 'sample'
+COMPOSE_COMPATIBILITY = 'task'
+BUILDX_NO_DEFAULT_ATTESTATIONS = 'task'
+BUILDKIT_FUTURE_CONTROL = 'task'
+GIT_TEMPLATE_DIR = 'task'
+XDG_STATE_HOME = 'task'
+SSH_FUTURE_CONTROL = 'task'
 GODEBUG = 'task'
 PROGRAMDATA = 'task'
 HTTPS_PROXY = 'task'
@@ -680,7 +689,19 @@ exit 0
     let ignored = data["ignored_environment_keys"].as_array().unwrap();
     assert!(ignored.contains(&json!("ſſh_auth_sock")));
     assert!(ignored.contains(&json!("DOCKER_CONTEXT")));
-    assert!(!ignored.contains(&json!("GIT_SHA")));
+    for key in [
+        "COMPOSE_COMPATIBILITY",
+        "BUILDX_NO_DEFAULT_ATTESTATIONS",
+        "BUILDKIT_FUTURE_CONTROL",
+        "GIT_TEMPLATE_DIR",
+        "XDG_STATE_HOME",
+        "SSH_FUTURE_CONTROL",
+    ] {
+        assert!(ignored.contains(&json!(key)), "{key}");
+    }
+    for key in ["GIT_SHA", "app.mode", "app-mode"] {
+        assert!(!ignored.contains(&json!(key)), "{key}");
+    }
     let log_text2 = std::fs::read_to_string(&docker_log).unwrap();
     let compose: Vec<_> = log_text2
         .lines()
@@ -699,11 +720,15 @@ exit 0
         r"image: demo:${OPTIONS}",
         "environment: [UNUSED]",
         "environment: {OPTIONS: null}",
+        r"image: ${GRAD_REQUIRED_23:?}/${OPTIONS}",
+        "image: alpine\nsecrets:\n  tok: {environment: OPTIONS}",
+        "image: alpine\nconfigs:\n  data: {environment: UNUSED}",
     ] {
         std::fs::write(&manifest, format!("services:\n  main:\n    {field}\n")).unwrap();
         let (code, _, stderr) = run(
             compose_cmd()
                 .env("GRAD_DOCKER", &fake_docker)
+                .env_remove("GRAD_REQUIRED_23")
                 .env("UNUSED", "wrong"),
             &["envs", "shell", "./comp-shell", "--json"],
         );
@@ -711,6 +736,46 @@ exit 0
         assert!(stderr.contains("Quote environment.env."), "{stderr}");
     }
     assert_eq!(std::fs::read_to_string(&docker_log).unwrap(), log_text2);
+    let shared = sb.path("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(
+        shared.join("base.yaml"),
+        "services:\n  worker: {image: alpine}",
+    )
+    .unwrap();
+    std::fs::write(
+        shared.join("extra.yaml"),
+        "services:\n  sidecar: {image: alpine}",
+    )
+    .unwrap();
+    std::fs::write(shared.join("extra.env"), "MODE=test").unwrap();
+    std::fs::write(
+        &manifest,
+        r#"include:
+  - path: ../../shared/extra.yaml
+    env_file: ../../shared/extra.env
+services:
+  main:
+    extends: {file: ../../shared/base.yaml, service: '${BASE_SERVICE}'}
+"#,
+    )
+    .unwrap();
+    let (code, _, stderr) = run(
+        compose_cmd().env("GRAD_DOCKER", &fake_docker),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 0, "{stderr}");
+    std::fs::write(
+        shared.join("extra.yaml"),
+        "services:\n  sidecar: {image: alpine}\nconfigs:\n  data: {environment: UNUSED}",
+    )
+    .unwrap();
+    let (code, _, stderr) = run(
+        compose_cmd().env("GRAD_DOCKER", &fake_docker),
+        &["envs", "shell", "./comp-shell", "--json"],
+    );
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("Quote environment.env.UNUSED"), "{stderr}");
     std::fs::write(manifest, original).unwrap();
 
     // Multi-task selection & error paths.

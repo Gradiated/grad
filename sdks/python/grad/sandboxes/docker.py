@@ -1307,35 +1307,25 @@ class DockerSandbox(Sandbox):
                 self._temp_dir = None
 
 
-# Match COMPOSE_HOST_KEYS in the CLI. Reserve client controls by name so
-# project settings like DOCKER_IMAGE_TAG and GIT_SHA remain available.
+# Compose environment policy v2, shared with the CLI in envs_verify.rs.
 _COMPOSE_HOST_KEYS = frozenset((
     "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SHELL", "IFS", "ENV", "BASH_ENV", "COMSPEC", "SYSTEMROOT", "WINDIR",
     "PROGRAMDATA", "PROGRAMFILES", "PROGRAMW6432", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY", "SSL_CERT_DIR", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
     "GODEBUG", "GOFLAGS", "GOMAXPROCS", "GOMEMLIMIT", "GOTRACEBACK", "GOROOT", "GOCACHE", "GOENV", "GOPATH", "GOTOOLCHAIN",
-    "DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CONTEXT", "DOCKER_API_VERSION", "DOCKER_CERT_PATH", "DOCKER_TLS", "DOCKER_TLS_VERIFY",
-    "DOCKER_AUTH_CONFIG", "DOCKER_CONTENT_TRUST", "DOCKER_CONTENT_TRUST_SERVER", "DOCKER_CUSTOM_HEADERS", "DOCKER_BUILDKIT",
-    "DOCKER_DEFAULT_PLATFORM", "DOCKER_CLI_PLUGIN_EXTRA_DIRS", "DOCKER_CLI_HINTS", "DOCKER_CLI_EXPERIMENTAL",
-    "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "COMPOSE_PROFILES", "COMPOSE_PATH_SEPARATOR", "COMPOSE_ENV_FILES",
-    "COMPOSE_DISABLE_ENV_FILE", "COMPOSE_CONVERT_WINDOWS_PATHS", "COMPOSE_IGNORE_ORPHANS", "COMPOSE_REMOVE_ORPHANS",
-    "COMPOSE_PARALLEL_LIMIT", "COMPOSE_ANSI", "COMPOSE_STATUS_STDOUT", "COMPOSE_PROGRESS", "COMPOSE_MENU",
-    "COMPOSE_EXPERIMENTAL", "COMPOSE_BAKE", "COMPOSE_PROVIDER", "COMPOSE_DOCKER_CLI_BUILD",
-    "BUILDKIT_HOST", "BUILDKIT_PROGRESS", "BUILDKIT_COLORS", "BUILDX_BUILDER", "BUILDX_CONFIG", "BUILDX_BAKE_FILE",
-    "BUILDX_BAKE_FILE_SEPARATOR", "BUILDX_BAKE_GIT_AUTH_HEADER", "BUILDX_BAKE_GIT_AUTH_TOKEN", "BUILDX_BAKE_GIT_SSH",
-    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS",
-    "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
-    "GIT_EXEC_PATH", "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_PROXY_COMMAND", "GIT_SSL_CAINFO", "GIT_SSL_NO_VERIFY", "GIT_ALLOW_PROTOCOL",
     "GCONV_PATH", "LOCPATH", "NLSPATH", "TZDIR", "BROWSER", "PAGER", "EDITOR", "RUBYOPT", "PERL5OPT", "PYTHONHOME", "PYTHONPATH", "NODE_OPTIONS",
 ))
+_HOST_PREFIXES = ("LD_", "DYLD_", "DOCKER_", "COMPOSE_", "BUILDKIT_", "BUILDX_", "XDG_", "GIT_", "SSH_")
+_PROJECT_EXCEPTIONS = (
+    "DOCKER_IMAGE", "DOCKER_IMAGE_TAG", "DOCKER_IMAGE_NAME", "GIT_SHA", "GIT_COMMIT", "GIT_BRANCH", "GIT_TAG", "COMPOSE_VERSION",
+)
 
 
 def _compose_task_variable(name: str) -> bool:
-    if not re.fullmatch(r"[a-zA-Z0-9_]+", name):
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
         return False
     key = name.upper()
-    return key not in _COMPOSE_HOST_KEYS and not key.startswith(("LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    return key in _PROJECT_EXCEPTIONS or (key not in _COMPOSE_HOST_KEYS and not key.startswith(_HOST_PREFIXES))
 
 
 class DockerProvider(SandboxProvider):
@@ -1345,6 +1335,7 @@ class DockerProvider(SandboxProvider):
     supports_compose = True
     supports_compose_imports = True
     filters_compose_env = True
+    compose_env_filter_version = 2
     supports_snapshots = True
 
     def __init__(
@@ -1567,7 +1558,7 @@ class DockerProvider(SandboxProvider):
             if ignored:
                 warnings.warn(
                     f"Ignoring reserved or invalid Compose keys {ignored!r}. Rename them to use them as project variables.",
-                    stacklevel=2,
+                    stacklevel=3,
                 )
             compose_env.update((key, value) for key, value in spec.env.items() if key not in ignored)
             # Check literal host paths first. Compose resolves YAML merges,

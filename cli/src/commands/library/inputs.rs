@@ -88,7 +88,7 @@ impl Inputs {
             }
         }
         if let Some(compose) = &task.compose_file {
-            self.filtered_compose_env |= !task.filtered_compose_env.is_empty();
+            self.filtered_compose_env |= task.requires_compose_env_filter();
             self.compose(compose, suite, &task.env)?;
         } else {
             self.tree(&environment, Tree::Upload)?;

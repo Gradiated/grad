@@ -518,9 +518,15 @@ services:
         protected = (
             "PATH", "Home", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "DOCKER_HOST", "DOCKER_CONFIG", "COMPOSE_FILE",
             "ProgramData", "PROGRAMFILES", "HTTPS_PROXY", "http_proxy", "NO_PROXY", "SSL_CERT_DIR", "SSL_CERT_FILE",
-            "GODEBUG", "ſſh_auth_sock",
+            "GODEBUG", "ſſh_auth_sock", "COMPOSE_COMPATIBILITY", "BUILDX_NO_DEFAULT_ATTESTATIONS",
+            "BUILDX_CPU_PROFILE", "GIT_TEMPLATE_DIR", "XDG_STATE_HOME", "BUILDKIT_FUTURE_CONTROL",
+            "SSH_FUTURE_CONTROL", "DOCKER_FUTURE_CONTROL",
         )
-        project = {"CONTEXT": "./task", "DOCKER_IMAGE_TAG": "v2", "GIT_SHA": "abc", "COMPOSE_VERSION": "test"}
+        self.assertEqual(DockerProvider.compose_env_filter_version, 2)
+        project = {
+            "CONTEXT": "./task", "DOCKER_IMAGE_TAG": "v2", "GIT_SHA": "abc", "COMPOSE_VERSION": "test",
+            "app.mode": "sample", "app-mode": "sample",
+        }
         spec = SandboxSpec(
             compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
             env={**project, **dict.fromkeys(protected, "task")},
@@ -547,13 +553,14 @@ services:
 
                 with (
                     mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run),
-                    self.assertWarnsRegex(UserWarning, "Ignoring reserved.*DOCKER_HOST"),
+                    self.assertWarnsRegex(UserWarning, "Ignoring reserved.*DOCKER_HOST") as warning,
                 ):
                     if failure:
                         with self.assertRaises(SandboxError):
                             DockerProvider().create(spec)
                     else:
                         DockerProvider().create(spec).close()
+                self.assertEqual(Path(warning.filename).name, "test_sandboxes.py")
                 self.assertEqual(calls, ["up", "down"] if failure == "up" else ["up", "ps", "down"])
 
         for failure in (None, "up", "ps"):

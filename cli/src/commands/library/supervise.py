@@ -37,10 +37,10 @@ def check_compose_support(plan):
 
     provider = getattr(grad, "DockerProvider", None)
 
-    if task.get("requires_compose_env_filter") and not getattr(provider, "filters_compose_env", False):
+    if task.get("requires_compose_env_filter") and getattr(provider, "compose_env_filter_version", None) != 2:
         sys.exit(
-            "This task sets host Docker variables. Remove those settings from [environment.env] "
-            "or set GRAD_PYTHON to an SDK that filters Compose variables."
+            "This task needs Compose environment policy v2. Set GRAD_PYTHON to an updated Grad SDK "
+            "or rename the affected [environment.env] keys."
         )
     if task.get("requires_compose_imports") and not getattr(provider, "supports_compose_imports", False):
         sys.exit(

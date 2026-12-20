@@ -407,8 +407,13 @@ The host keeps control of executable lookup, the dynamic loader and Docker
 configuration. Set container-specific values such as `PATH` directly in the
 service's `environment` block. For Compose interpolation use scalar values in
 `[environment.env]`. Quote lists and tables if you need their exact text.
-If a task defines host settings, Grad checks that the Python SDK can filter
-them before starting a run. Remove the settings or use an updated SDK.
+Grad reserves Docker, Compose, BuildKit, Buildx, Git, SSH, XDG and loader
+variable prefixes for the host. Project exceptions include `DOCKER_IMAGE`,
+`DOCKER_IMAGE_TAG`, `DOCKER_IMAGE_NAME`, `GIT_SHA`, `GIT_COMMIT`, `GIT_BRANCH`,
+`GIT_TAG` and `COMPOSE_VERSION`. Grad reports ignored keys. For tasks with
+reserved keys, exceptions or dotted or dashed variable names, set `GRAD_PYTHON`
+to a Python interpreter with a Grad SDK supporting Compose environment policy
+v2. Grad checks this before starting training, evaluation or oracle verification.
 
 - **Context packing:** `grad envs push` and `DockerProvider` honor `.dockerignore` (root and `environment/.dockerignore`), strip `.git/`, `node_modules/`, `.venv/`, `__pycache__/`, and secrets (`.env`, `*.pem`, `*.key`), preserve executable `+x` mode bits on all files, and cap compressed bundles at **64 MiB**.
 - **Non-root `USER` images:** `DockerProvider` creates target directories (`/solution`, `/tests`, `/logs/verifier`) as root with world-readable/writable permissions so non-root container users execute verifiers reliably.

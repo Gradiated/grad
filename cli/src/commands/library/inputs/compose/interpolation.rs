@@ -71,6 +71,20 @@ fn env_value(raw: &str, lines: &mut std::str::Lines<'_>) -> CliResult<String> {
 }
 
 impl Project<'_> {
+    pub(super) fn check_shell_document(&self, doc: &super::Value) -> CliResult<()> {
+        self.check_shell_values(doc)?;
+        for section in ["secrets", "configs"] {
+            if let Some(items) = doc[section].as_mapping() {
+                for item in items.values() {
+                    if let Some(source) = item["environment"].as_str() {
+                        self.check_shell_name(&self.expand(source)?)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn check_shell_values(&self, value: &super::Value) -> CliResult<()> {
         use super::Value;
         match value {
@@ -107,9 +121,26 @@ impl Project<'_> {
             Value::Tagged(tag) => self.check_shell_values(&tag.value)?,
             Value::String(text) if text.contains('$') => {
                 let mut names = BTreeSet::new();
-                // Let Compose diagnose unrelated service expressions. We only
-                // need the names it would use, including through .env aliases.
-                let _ = self.expand_at(text, 0, &mut names);
+                // An earlier invalid or required expression must not hide a
+                // later task reference. Retain normal fallback semantics when
+                // expansion succeeds.
+                if self.expand_at(text, 0, &mut names).is_err() {
+                    let mut rest = text.as_str();
+                    while let Some((_, tail)) = rest.split_once('$') {
+                        if let Some(literal) = tail.strip_prefix('$') {
+                            rest = literal;
+                            continue;
+                        }
+                        rest = tail.strip_prefix('{').unwrap_or(tail);
+                        let name = rest
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap();
+                        if !name.is_empty() {
+                            names.insert(name.to_owned());
+                        }
+                    }
+                }
                 for name in names {
                     self.check_shell_name(&name)?;
                 }

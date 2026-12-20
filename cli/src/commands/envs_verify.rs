@@ -151,40 +151,65 @@ impl TaskConfig {
     }
 }
 
-// Compose runs on the host. A task may supply project variables, but only
-// the caller chooses the executable, loader, Docker daemon and client config.
-// Keep this in sync with _compose_task_variable in the Python Docker provider.
+// Compose environment policy v2. Keep the provider, probe and supervisor
+// in sync when changing which task settings reach a host process.
 const COMPOSE_HOST_KEYS: &str = "
 PATH PATHEXT HOME USERPROFILE HOMEDRIVE HOMEPATH SHELL IFS ENV BASH_ENV COMSPEC SYSTEMROOT WINDIR
 PROGRAMDATA PROGRAMFILES PROGRAMW6432 APPDATA LOCALAPPDATA TMP TEMP TMPDIR
 HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY FTP_PROXY SSL_CERT_DIR SSL_CERT_FILE CURL_CA_BUNDLE
 GODEBUG GOFLAGS GOMAXPROCS GOMEMLIMIT GOTRACEBACK GOROOT GOCACHE GOENV GOPATH GOTOOLCHAIN
-DOCKER_HOST DOCKER_CONFIG DOCKER_CONTEXT DOCKER_API_VERSION DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY
-DOCKER_AUTH_CONFIG DOCKER_CONTENT_TRUST DOCKER_CONTENT_TRUST_SERVER DOCKER_CUSTOM_HEADERS DOCKER_BUILDKIT
-DOCKER_DEFAULT_PLATFORM DOCKER_CLI_PLUGIN_EXTRA_DIRS DOCKER_CLI_HINTS DOCKER_CLI_EXPERIMENTAL
-COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_PROFILES COMPOSE_PATH_SEPARATOR COMPOSE_ENV_FILES
-COMPOSE_DISABLE_ENV_FILE COMPOSE_CONVERT_WINDOWS_PATHS COMPOSE_IGNORE_ORPHANS COMPOSE_REMOVE_ORPHANS
-COMPOSE_PARALLEL_LIMIT COMPOSE_ANSI COMPOSE_STATUS_STDOUT COMPOSE_PROGRESS COMPOSE_MENU
-COMPOSE_EXPERIMENTAL COMPOSE_BAKE COMPOSE_PROVIDER COMPOSE_DOCKER_CLI_BUILD
-BUILDKIT_HOST BUILDKIT_PROGRESS BUILDKIT_COLORS BUILDX_BUILDER BUILDX_CONFIG BUILDX_BAKE_FILE
-BUILDX_BAKE_FILE_SEPARATOR BUILDX_BAKE_GIT_AUTH_HEADER BUILDX_BAKE_GIT_AUTH_TOKEN BUILDX_BAKE_GIT_SSH
-XDG_CONFIG_HOME XDG_DATA_HOME XDG_RUNTIME_DIR XDG_CACHE_HOME XDG_DATA_DIRS XDG_CONFIG_DIRS
-SSH_AUTH_SOCK SSH_AGENT_PID SSH_ASKPASS SSH_ASKPASS_REQUIRE GIT_SSH GIT_SSH_COMMAND GIT_ASKPASS
-GIT_EXEC_PATH GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
-GIT_DIR GIT_WORK_TREE GIT_PROXY_COMMAND GIT_SSL_CAINFO GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL
 GCONV_PATH LOCPATH NLSPATH TZDIR BROWSER PAGER EDITOR RUBYOPT PERL5OPT PYTHONHOME PYTHONPATH NODE_OPTIONS";
+const HOST_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "DOCKER_",
+    "COMPOSE_",
+    "BUILDKIT_",
+    "BUILDX_",
+    "XDG_",
+    "GIT_",
+    "SSH_",
+];
+const PROJECT_EXCEPTIONS: &[&str] = &[
+    "DOCKER_IMAGE",
+    "DOCKER_IMAGE_TAG",
+    "DOCKER_IMAGE_NAME",
+    "GIT_SHA",
+    "GIT_COMMIT",
+    "GIT_BRANCH",
+    "GIT_TAG",
+    "COMPOSE_VERSION",
+];
 
 fn compose_task_variable(name: &str) -> bool {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
         return false;
     }
     let key = name.to_ascii_uppercase();
-    !["LD_", "DYLD_", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
-        && !COMPOSE_HOST_KEYS
-            .split_ascii_whitespace()
-            .any(|host| key == host)
+    PROJECT_EXCEPTIONS.contains(&key.as_str())
+        || (!HOST_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+            && !COMPOSE_HOST_KEYS
+                .split_ascii_whitespace()
+                .any(|host| key == host))
+}
+
+impl ParsedTask {
+    pub fn requires_compose_env_filter(&self) -> bool {
+        // Earlier SDKs dropped the exceptions and dotted/dashed keys, even
+        // when they advertised the original boolean filtering capability.
+        self.compose_file.is_some()
+            && (!self.filtered_compose_env.is_empty()
+                || self.env.keys().any(|key| {
+                    key.contains(['.', '-'])
+                        || PROJECT_EXCEPTIONS
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(key))
+                }))
+    }
 }
 
 // These scalar types have an unambiguous Python str() spelling.
@@ -207,7 +232,14 @@ pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
                 .split_once('.')
                 .map_or(0, |(_, frac)| frac.len());
             let rounded = format!("{n:.digits$e}");
-            let (mantissa, exponent) = rounded.split_once('e')?;
+            // At powers of two the lower neighbor can be closer. Keep the
+            // shortest spelling if rounding would select a different float.
+            let repr = if rounded.parse::<f64>().ok() == Some(*n) {
+                rounded
+            } else {
+                shortest
+            };
+            let (mantissa, exponent) = repr.split_once('e')?;
             let exponent = exponent.parse::<i32>().ok()?;
             Some(format!("{mantissa}e{exponent:+03}"))
         }

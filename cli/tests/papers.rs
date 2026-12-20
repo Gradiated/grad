@@ -1412,6 +1412,7 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
         ("0.0001", "0.0001"),
         ("1e-5", "1e-05"),
         ("9.7751617431640625e-6", "9.775161743164062e-06"),
+        ("5.9604644775390625e-8", "5.960464477539063e-08"),
         ("-1.25e-10", "-1.25e-10"),
         ("1e16", "1e+16"),
     ] {
@@ -1443,6 +1444,10 @@ fn compose_task_variables_use_harbor_values_for_the_build_digest() {
     )
     .unwrap();
     fs::create_dir_all(env.join("v2/abc")).unwrap();
+    assert_eq!(
+        run(root, &args)["harbor"]["requires_compose_env_filter"],
+        true
+    );
     let before = digest();
     fs::write(env.join("v2/abc/Dockerfile"), "FROM scratch").unwrap();
     assert_ne!(digest(), before);
