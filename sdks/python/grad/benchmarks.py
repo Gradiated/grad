@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .recipes import _thinking
+from .recipes import Thinking, _thinking
 
 if TYPE_CHECKING:
     from ._models import Eval
@@ -37,7 +37,7 @@ class Benchmark:
     temperature: float = 0.0
     max_tokens: int = 1024
     max_turns: int | None = None
-    thinking: str | None = None
+    thinking: Thinking | None = None
 
     def __post_init__(self) -> None:
         if not self.name.strip() or (
@@ -53,7 +53,7 @@ class Benchmark:
         if self.thinking is not None:
             if self.env is None:
                 raise ValueError("thinking requires an agent evaluation with env")
-            _thinking(self.thinking)
+            object.__setattr__(self, "thinking", _thinking(self.thinking))
         if self.env is None:
             if (
                 not self.dataset

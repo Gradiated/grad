@@ -275,6 +275,11 @@ class EnvEvalClient(unittest.TestCase):
                 self.assertEqual(seen[-2:], [(task.id, index, True), (task.id, index, False)])
         self.assertEqual(len(server.datasets), 2)
 
+    def test_benchmark_exposes_the_wire_thinking_mode(self) -> None:
+        for enabled, mode in [(True, "on"), (False, "off")]:
+            benchmark = grad.Benchmark("calc", dataset="calc", env=calc_env(), thinking=enabled)
+            self.assertEqual(benchmark.thinking, mode)
+
     def test_benchmark_rejects_unsupported_thinking_before_execution(self) -> None:
         with self.assertRaisesRegex(ValueError, "thinking requires"):
             grad.Benchmark("calc", dataset="calc", thinking="off")
