@@ -430,6 +430,8 @@ class EnvEvalClient(unittest.TestCase):
         ev = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, thinking="off", preserve_thinking=False, reasoning_effort="low").wait()
         self.assertEqual(ev.status, "completed")
         self.assertTrue(seen and all(x == ("off", False, "low") for x in seen))
+        self.assertEqual(server.post_batches[-1][0]["thinking"], "off")
+        self.assertIs(server.post_batches[-1][0]["preserve_thinking"], False)
 
         # Resume forwards thinking/preserve_thinking too, and invalid values or non-env evals raise.
         ev2 = client.evals.create(env=calc_env(), dataset="calc", models=[p], samples=1, thinking=True, preserve_thinking=True, reasoning_effort="medium")
@@ -444,6 +446,16 @@ class EnvEvalClient(unittest.TestCase):
             client.evals.resume(ev2.id, env=calc_env(), models=[p], preserve_thinking="bad")  # type: ignore[arg-type]
         with self.assertRaisesRegex(ValueError, "agent evals"):
             client.evals.create(models=["m1"], dataset="calc", thinking="off")
+
+    def test_legacy_resume_preserves_caller_confirmed_mode_and_explicit_defaults(self) -> None:
+        server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
+        client, _ = wire_env_eval_client(server)
+        policy = CalcPolicy()
+        for mode, preserve in [("off", True), ("auto", False)]:
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            client.evals.resume(ev.id, env=calc_env(), models=[policy], thinking=mode, preserve_thinking=preserve).wait()
+            self.assertEqual(server.post_batches[-1][0]["thinking"], mode)
+            self.assertIs(server.post_batches[-1][0]["preserve_thinking"], preserve)
 
     def test_thinking_is_pinned_on_benchmark_retry_and_resume(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})

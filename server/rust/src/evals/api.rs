@@ -449,6 +449,18 @@ pub(super) async fn insert(
         return Err(Problem::invalid("Too many outputs."));
     }
     for row in &mut rows {
+        if client
+            && ["thinking", "preserve_thinking"].iter().any(|key| {
+                eval["env"]
+                    .get(*key)
+                    .is_some_and(|pinned| row.get(*key) != Some(pinned))
+            })
+        {
+            return Err(invalid(
+                "eval_settings_mismatch",
+                "Each output must confirm the evaluation's pinned thinking settings. Upgrade your SDK or check the rollout configuration.",
+            ));
+        }
         if !array(&eval["models"]).contains(&row["model"])
             || row["task_index"].as_u64().is_none_or(|i| i >= count)
             || row["sample_index"].as_u64().is_none_or(|i| i >= samples)

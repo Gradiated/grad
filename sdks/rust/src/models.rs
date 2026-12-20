@@ -23,6 +23,11 @@ pub struct ClientEvalOutputUsage {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientEvalOutputInput {
+    /// Confirm the settings used for this rollout when the evaluation pins them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<EvalEnvConfigThinking>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
     pub model: String,
     pub task_index: i64,
     pub task_id: String,

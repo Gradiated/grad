@@ -568,15 +568,7 @@ pub(crate) async fn prepare(
             || comparable(&other["rubric"]) != comparable(&json!(items))
             || other["samples"] != samples
             || other["temperature"].as_f64() != Some(temperature)
-            || [
-                "fingerprint",
-                "max_turns",
-                "reasoning_effort",
-                "thinking",
-                "preserve_thinking",
-            ]
-            .iter()
-            .any(|key| other["env"][*key] != request.env.as_ref().unwrap_or(&Value::Null)[*key])
+            || !same_environment(&other["env"], request.env.as_ref().unwrap_or(&Value::Null))
         {
             return Err(mismatch());
         }
@@ -684,9 +676,35 @@ pub(crate) async fn prepare(
     Ok((response, config))
 }
 
+// Pre-upgrade evaluations omitted both thinking settings. Compare them as
+// defaults for pairing, without treating a missing non-default as a match.
+fn same_environment(a: &Value, b: &Value) -> bool {
+    fn mode(config: &Value) -> &str {
+        config["thinking"].as_str().unwrap_or("auto")
+    }
+    ["fingerprint", "max_turns", "reasoning_effort"]
+        .iter()
+        .all(|key| a[*key] == b[*key])
+        && mode(a) == mode(b)
+        && (a["preserve_thinking"] == true) == (b["preserve_thinking"] == true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_environment_matches_only_default_thinking() {
+        let legacy = json!({"max_turns": 2});
+        let mut explicit = json!({"max_turns": 2, "thinking": "auto", "preserve_thinking": false});
+        assert!(same_environment(&legacy, &explicit));
+        assert!(same_environment(&explicit, &legacy));
+        explicit["thinking"] = json!("off");
+        assert!(!same_environment(&legacy, &explicit));
+        explicit["thinking"] = json!("auto");
+        explicit["preserve_thinking"] = json!(true);
+        assert!(!same_environment(&legacy, &explicit));
+    }
 
     #[test]
     fn record_score_uses_dataset_version_and_never_accepts_model_overrides() {

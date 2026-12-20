@@ -8486,6 +8486,16 @@ components:
     ClientEvalOutputInput:
       type: object
       properties:
+        thinking:
+          type: string
+          enum:
+            - auto
+            - on
+            - off
+          description: Confirm the mode used for this rollout. Required if the evaluation pins thinking.
+        preserve_thinking:
+          type: boolean
+          description: Confirm whether previous thinking was retained. Required if the evaluation pins preserve_thinking.
         model:
           type: string
           minLength: 1

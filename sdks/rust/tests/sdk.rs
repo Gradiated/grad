@@ -1959,6 +1959,8 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
 
     let batch: Vec<ClientEvalOutputInput> = (0..300)
         .map(|i| ClientEvalOutputInput {
+            thinking: Some(EvalEnvConfigThinking::Off),
+            preserve_thinking: Some(false),
             model: "cand@1".into(),
             task_index: i,
             task_id: format!("t_{i}"),
@@ -1973,7 +1975,14 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         .requests()
         .into_iter()
         .filter(|r| r.method == "POST" && r.path() == "/v1/evals/ev_env1/outputs")
-        .map(|r| r.json()["outputs"].as_array().unwrap().len())
+        .map(|r| {
+            let body = r.json();
+            let rows = body["outputs"].as_array().unwrap();
+            assert!(rows
+                .iter()
+                .all(|row| row["thinking"] == "off" && row["preserve_thinking"] == false));
+            rows.len()
+        })
         .collect();
     assert_eq!(sizes, vec![256, 44]);
     assert!(matches!(

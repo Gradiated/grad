@@ -168,15 +168,21 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
     return out, owned
 
 
-def _eval_thinking(ev: Eval, mode: str | None, preserve: bool | None) -> tuple[str | None, bool | None]:
+def _eval_thinking(
+    ev: Eval, mode: str | None, preserve: bool | None, *, resume: bool = False
+) -> tuple[str | None, bool | None]:
     config = ev.raw.get("env") or {}
     saved_mode = _thinking(config.get("thinking"))
     saved_preserve = config.get("preserve_thinking")
-    if mode is not None and mode != saved_mode:
+    # Only explicit resume by ID can supply an unrecorded legacy mode.
+    # An idempotent create must never reinterpret a previously saved request.
+    if resume and saved_mode is None and saved_preserve is None:
+        return mode, preserve
+    if mode is not None and mode != (saved_mode or "auto"):
         raise ValueError(f"Eval {ev.id} was created with thinking={saved_mode!r}.")
-    if preserve is not None and preserve != saved_preserve:
+    if preserve is not None and preserve != (saved_preserve or False):
         raise ValueError(f"Eval {ev.id} was created with preserve_thinking={saved_preserve!r}.")
-    return saved_mode, saved_preserve
+    return saved_mode or mode, saved_preserve if saved_preserve is not None else preserve
 
 
 def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:
@@ -425,7 +431,7 @@ def resume_env_eval(
         raw_env = ev.raw.get("env")
         env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
         turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
-        thinking_mode, preserve_thinking = _eval_thinking(ev, thinking_mode, preserve_thinking)
+        thinking_mode, preserve_thinking = _eval_thinking(ev, thinking_mode, preserve_thinking, resume=True)
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,
@@ -658,6 +664,11 @@ class _EnvEvalRun:
             snap.release()
 
     def post(self, eval_id: str, outputs: builtins.list[dict[str, Any]]) -> None:
+        for row in outputs:
+            if self.thinking is not None:
+                row["thinking"] = self.thinking
+            if self.preserve_thinking is not None:
+                row["preserve_thinking"] = self.preserve_thinking
         for start in range(0, len(outputs), OUTPUTS_PER_REQUEST):
             self.client.wire.post_eval_outputs(eval_id, {"outputs": outputs[start : start + OUTPUTS_PER_REQUEST]})
 

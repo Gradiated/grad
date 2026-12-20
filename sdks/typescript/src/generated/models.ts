@@ -252,6 +252,10 @@ export interface ClearTrainerSessionsResponse {
 }
 
 export interface ClientEvalOutputInput {
+  /** Confirm the mode used for this rollout. Required if the evaluation pins thinking. */
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Confirm whether previous thinking was retained. Required if the evaluation pins preserve_thinking. */
+  preserveThinking?: boolean | undefined;
   model: string;
   taskIndex: number;
   taskId: string;
