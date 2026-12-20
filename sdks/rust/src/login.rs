@@ -45,7 +45,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
     TokenRefresher(Arc::new(move |force, current| {
         let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
         Box::pin(async move {
-            let mut cached = cache.lock().await;
+            let mut cached = cache.lock_owned().await;
             let now = Instant::now();
             if let Some((token, renew_at)) = &*cached {
                 if now < *renew_at && (!force || current.as_ref() != Some(token)) {
@@ -53,14 +53,20 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                 }
             }
             *cached = None;
-            let grant = timeout(Duration::from_secs(65), exchange(args, session))
-                .await
-                .ok()
-                .flatten()
-                .ok_or_else(|| ERROR.to_owned())?;
-            let renew_at = now + Duration::from_secs(grant.expires_in.saturating_sub(30));
-            *cached = Some((grant.access_token.clone(), renew_at));
-            Ok(Some(grant.access_token))
+            // Dropping the request detaches the exchange. Keep the lock until
+            // the CLI has saved the rotated login and the grant is cached.
+            tokio::spawn(async move {
+                let grant = timeout(Duration::from_secs(65), exchange(args, session))
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| ERROR.to_owned())?;
+                let renew_at = now + Duration::from_secs(grant.expires_in.saturating_sub(30));
+                *cached = Some((grant.access_token.clone(), renew_at));
+                Ok(Some(grant.access_token))
+            })
+            .await
+            .map_err(|_| ERROR.to_owned())?
         })
     }))
 }

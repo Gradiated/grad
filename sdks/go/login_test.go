@@ -4,6 +4,7 @@ package grad_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,8 +13,10 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	grad "github.com/Gradiated/grad/sdks/go"
+	"github.com/Gradiated/grad/sdks/go/generated"
 )
 
 func TestCLILogin(t *testing.T) {
@@ -56,8 +59,76 @@ func TestCLILogin(t *testing.T) {
 	if _, err := grad.NewClient().Models.List(context.Background()); err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") {
 		t.Fatal("missing login should require a key")
 	}
+	state := filepath.Join(home, "exchange")
+	if err := os.WriteFile(state, []byte("pause"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	renewing := grad.NewClient()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := renewing.Models.List(ctx)
+		done <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(state + ".started"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("login helper never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("request blocked on login after cancellation")
+	}
+	if err := os.WriteFile(state+".continue", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := renewing.Models.List(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	server.Close()
-	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key"}) {
+	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key", "Bearer grada_rotated"}) {
 		t.Fatal("unexpected SDK credential sequence")
+	}
+}
+
+func TestExplicitAuthSkipsLogin(t *testing.T) {
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	cfg := generated.Config{BaseURL: server.URL, Login: func(context.Context, string) (string, error) {
+		t.Fatal("explicit credentials must not trigger login, even on 401")
+		return "", nil
+	}}
+	for _, key := range []string{"", "grad_key"} {
+		cfg.APIKey = key
+		transport, err := generated.NewTransport(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var opts []generated.RequestOption
+		if key == "" {
+			opts = append(opts, generated.WithHeader("authorization", "Bearer override"))
+		}
+		if err := transport.DoJSON(context.Background(), generated.RequestSpec{Method: "GET", Path: "/models"}, nil, opts...); err == nil {
+			t.Fatal("expected 401")
+		}
+	}
+	server.Close()
+	if !reflect.DeepEqual(seen, []string{"Bearer override", "Bearer grad_key"}) {
+		t.Fatal("unexpected credential sequence")
 	}
 }

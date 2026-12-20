@@ -693,7 +693,9 @@ export class Transport implements TransportLike {
       if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
       if (login) {
         if (new URL(url).origin !== this.origin) throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
-        headers.set("Authorization", "Bearer " + await login.token(rejected));
+        const grant = login.token(rejected);
+        const token = userSignal ? await this.waitForLogin(grant, userSignal, method, url) : await grant;
+        headers.set("Authorization", "Bearer " + token);
         if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
       }
       const controller = new AbortController();
@@ -797,6 +799,21 @@ export class Transport implements TransportLike {
         url,
       });
       return { response, url, done, signal: controller.signal, abort: (reason) => controller.abort(reason) };
+    }
+  }
+
+  // Only cancel this caller's wait. Other requests may share the CLI exchange.
+  private async waitForLogin(grant: Promise<string>, signal: AbortSignal, method: string, url: string): Promise<string> {
+    let onAbort: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(this.abortError(method, url, signal.reason));
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([aborted, grant]);
+    } finally {
+      signal.removeEventListener("abort", onAbort!);
     }
   }
 

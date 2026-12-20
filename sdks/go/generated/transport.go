@@ -587,6 +587,17 @@ func (t *Transport) wait(ctx context.Context, d time.Duration, method, rawURL st
 	return nil
 }
 
+func hasAuthorization(headers ...http.Header) bool {
+	for _, header := range headers {
+		for name := range header {
+			if strings.EqualFold(name, "Authorization") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // send performs retries and same-origin redirects. On success the caller owns a.resp.Body and must call a.cancel.
 // When streaming, the per-attempt timer stops once headers arrive.
 func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOptions, streaming bool) (*attempt, error) {
@@ -620,6 +631,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 	keyed := idemKey != "" || o.header.Get("Idempotency-Key") != ""
 	retrySafe := idempotent[method] || keyed
 	authed := spec.Upload == nil && !spec.Presigned
+	useLogin := authed && t.apiKey == "" && t.login != nil && !hasAuthorization(t.header, spec.Header, o.header)
 	var rejected string
 
 	for try := 0; ; try++ {
@@ -627,7 +639,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			return nil, &GradError{Code: "aborted", Message: fmt.Sprintf("%s %s was cancelled: %v", method, shown, err), Cause: err}
 		}
 		key := t.apiKey
-		if authed && t.login != nil {
+		if useLogin {
 			if originOf(target) != t.origin {
 				return nil, &GradError{Code: "login_origin", Message: "Grad login requires the configured origin."}
 			}
@@ -738,7 +750,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			resp.Body.Close()
 			timer.Stop()
 			cancel(nil)
-			if resp.StatusCode == http.StatusUnauthorized && authed && t.login != nil && rejected == "" && req.Header.Get("Authorization") == "Bearer "+key {
+			if resp.StatusCode == http.StatusUnauthorized && useLogin && rejected == "" && req.Header.Get("Authorization") == "Bearer "+key {
 				rejected = key
 				try--
 				continue

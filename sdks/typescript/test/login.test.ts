@@ -3,6 +3,26 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
+import { Transport } from "../src/transport.js";
+
+it("aborts one login waiter without cancelling the shared exchange", async () => {
+  let issue!: (token: string) => void;
+  const pending = new Promise<string>((resolve) => { issue = resolve; });
+  const token = vi.fn(() => pending);
+  const fetch = vi.fn(async () => Response.json({ data: [] }));
+  const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch });
+  const controller = new AbortController();
+  const spec = { method: "GET", path: "/v1/models" };
+  const first = transport.json(spec, { signal: controller.signal });
+  const second = transport.json(spec);
+  await vi.waitFor(() => expect(token).toHaveBeenCalledTimes(2));
+  controller.abort();
+  await expect(first).rejects.toMatchObject({ code: "aborted" });
+  expect(fetch).not.toHaveBeenCalled();
+  issue("grada_shared");
+  await expect(second).resolves.toEqual({ data: [] });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
 
 it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once on 401", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-login-"));

@@ -58,6 +58,26 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         .unwrap();
     let err = Client::new().models().list().await.unwrap_err();
     assert!(err.to_string().contains("GRADIATED_API_KEY"));
+
+    fs::write(home.join("exchange"), "pause").unwrap();
+    let renewing = Client::new();
+    let caller = renewing.clone();
+    let request = tokio::spawn(async move { caller.models().list().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !home.join("exchange.started").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    fs::write(home.join("exchange.continue"), "").unwrap();
+    renewing.models().list().await.unwrap();
+    assert_eq!(
+        fs::read_to_string(home.join("exchange")).unwrap().trim(),
+        "rotated"
+    );
     fs::remove_dir_all(home).unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
@@ -66,7 +86,8 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
             "Bearer grada_rejected",
             "Bearer grada_current",
             "Bearer grada_current",
-            "Bearer grad_key"
+            "Bearer grad_key",
+            "Bearer grada_rotated"
         ]
     );
 }
