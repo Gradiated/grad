@@ -123,6 +123,12 @@ Rollouts and agent evals accept any `Policy`:
 | `trainer.snapshot()` (`grad.Snapshot`) | Samples against frozen snapshot weights | Yes |
 | `policies.OpenAI(model, base_url=..., api_key=...)` | Any OpenAI-compatible `/chat/completions` server (vLLM, SGLang, Cloud gateway) | No (evals only) |
 
+For agent evaluations, `policies.OpenAI` uses the endpoint’s thinking mode
+(`"auto"`). It forwards `reasoning_content` within the current user request so
+the model can finish tool calls. The endpoint controls how it renders earlier
+turns. For `preserve_thinking=True` or a forced thinking mode, use a trainer
+snapshot or a custom policy that implements the requested behavior.
+
 ## RL training loop
 
 ```python

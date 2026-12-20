@@ -480,15 +480,26 @@ class EnvEvalClient(unittest.TestCase):
         self.assertNotIn("thinking", server.post_batches[-1][0])
         self.assertNotIn("preserve_thinking", server.post_batches[-1][0])
 
-    def test_openai_can_pin_reasoning_history_across_user_turns(self) -> None:
+    def test_openai_keeps_tool_reasoning_without_pinning_prior_user_turns(self) -> None:
+        from test_policies import completion, endpoint
+
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
-        with OpenAI("m", base_url="http://x/v1") as policy:
-            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy], preserve_thinking=True)
-            self.assertIs(server.create_bodies[-1]["env"]["preserve_thinking"], True)
-            client.evals.resume(ev.id, env=calc_env(), models=[policy])
-            with self.assertRaisesRegex(ValueError, "preserve_thinking=True"):
-                client.evals.resume(ev.id, env=calc_env(), models=[policy], preserve_thinking=False)
+        call = {"id": "c1", "type": "function", "function": {"name": "calculator", "arguments": '{"expression":"1+1"}'}}
+        transport, seen = endpoint([
+            completion({"role": "assistant", "tool_calls": [call], "reasoning_content": "calculate"}, "tool_calls"),
+            completion({"role": "assistant", "content": "2"}),
+        ])
+        with OpenAI("m", base_url="http://x/v1", transport=transport) as policy:
+            ev = client.evals.create(env=calc_env(), dataset="calc", models=[policy])
+            client.evals.resume(ev.id, env=calc_env(), models=[policy]).wait()
+
+        self.assertEqual(len(seen), 2)
+        history = json.loads(seen[1].content)["messages"]
+        self.assertEqual(history[-2]["reasoning_content"], "calculate")
+        self.assertEqual(history[-1]["role"], "tool")
+        self.assertIs(server.post_batches[-1][0]["preserve_thinking"], False)
+        self.assertEqual(server.post_batches[-1][0]["scores"]["correct"], 1.0)
 
     def test_default_eval_cannot_change_modes_on_resume(self) -> None:
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
@@ -507,13 +518,16 @@ class EnvEvalClient(unittest.TestCase):
         server = FakeEnvEvalServer(datasets={"calc": [{"prompt": "1+1", "expected_output": "2"}]})
         client, _ = wire_env_eval_client(server)
         with OpenAI("m", base_url="http://x/v1") as policy:
-            for mode, preserve in [("off", False), ("on", True)]:
+            for mode, preserve in [("off", False), ("on", False), ("auto", True), (None, True)]:
                 with self.assertRaisesRegex(ValueError, "OpenAI cannot enforce"):
                     client.evals.create(env=calc_env(), dataset="calc", models=[policy], thinking=mode, preserve_thinking=preserve)
             self.assertFalse(server.create_bodies)
-            ev = client.evals.create(env=calc_env(), dataset="calc", models=[CalcPolicy()], thinking="off")
-            with self.assertRaisesRegex(ValueError, "OpenAI cannot enforce"):
-                client.evals.resume(ev.id, env=calc_env(), models=[policy])
+            for mode, preserve in [("off", False), ("auto", True)]:
+                supported = CalcPolicy()
+                supported.label = policy.label
+                ev = client.evals.create(env=calc_env(), dataset="calc", models=[supported], thinking=mode, preserve_thinking=preserve)
+                with self.assertRaisesRegex(ValueError, "OpenAI cannot enforce"):
+                    client.evals.resume(ev.id, env=calc_env(), models=[policy])
         self.assertFalse(server.post_batches)
 
     def test_thinking_is_pinned_on_benchmark_retry_and_resume(self) -> None:
