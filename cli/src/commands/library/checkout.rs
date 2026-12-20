@@ -1,4 +1,4 @@
-//! Read a single Git tree, then publish the complete checkout and its lock together.
+//! Read a single Git tree, then publish the complete checkout atomically.
 use std::{
     collections::BTreeMap,
     fs,
@@ -6,56 +6,10 @@ use std::{
     process::Command,
 };
 
-use super::inputs::{Fingerprints, Inputs};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{validate_slug, CliError, CliResult, Ctx, Paper};
 use crate::cli::{LibraryPull, LibrarySource};
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct Lock {
-    source: String,
-    pub revision: String,
-    files: BTreeMap<String, String>,
-    #[serde(default)]
-    execute_bits: Option<BTreeMap<String, u32>>,
-    #[serde(default)]
-    compose_context_sha256: Option<BTreeMap<String, String>>,
-}
-
-impl Lock {
-    pub fn read() -> CliResult<Option<Self>> {
-        match fs::read("grad.lock") {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .map(Some)
-                .map_err(|e| CliError::usage(format!("grad.lock: {e}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    pub fn changed_files<'a>(&self, inputs: &'a Fingerprints) -> Vec<&'a str> {
-        inputs
-            .hashes
-            .iter()
-            .filter(|(path, hash)| {
-                self.files.get(*path) != Some(hash)
-                    || self
-                        .compose_context_sha256
-                        .as_ref()
-                        .is_some_and(|contexts| {
-                            contexts.get(*path) != inputs.compose_context_sha256.get(*path)
-                        })
-                    || self
-                        .execute_bits
-                        .as_ref()
-                        .is_some_and(|bits| bits.get(*path) != inputs.execute_bits.get(*path))
-            })
-            .map(|(path, _)| path.as_str())
-            .collect()
-    }
-}
 
 fn git(dir: &Path, args: &[&str]) -> CliResult<Vec<u8>> {
     let res = Command::new("git")
@@ -348,18 +302,6 @@ pub(super) fn list(ctx: &Ctx, src: LibrarySource) -> CliResult {
         .done(&json!({"revision":lib.revision,"papers":list}))
 }
 
-fn checkout_inputs(dir: &Path, inputs: &mut Inputs) -> CliResult {
-    for item in fs::read_dir(dir)? {
-        let item = item?;
-        if item.file_type()?.is_dir() {
-            checkout_inputs(&item.path(), inputs)?;
-        } else {
-            inputs.file(item.path());
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 pub enum Resource {
     Paper,
@@ -433,26 +375,6 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
             (None, next)
         }
     };
-    let mut inputs = Inputs::default();
-    checkout_inputs(staging, &mut inputs)?;
-    let environments = staging.join("environments");
-    if paper.is_some() && environments.is_dir() {
-        for entry in fs::read_dir(environments)? {
-            inputs.record_fork_contexts(&entry?.path());
-        }
-    }
-    let files = inputs.fingerprints(staging)?;
-    let lock = Lock {
-        source,
-        revision: lib.revision.clone(),
-        files: files.hashes,
-        execute_bits: Some(files.execute_bits),
-        compose_context_sha256: Some(files.compose_context_sha256),
-    };
-    fs::write(
-        staging.join("grad.lock"),
-        serde_json::to_string_pretty(&lock).unwrap() + "\n",
-    )?;
     fs::rename(staging, &dest)?;
     ctx.out
         .line(format!("{name} · OpenFrontier@{:.8}", lib.revision));
