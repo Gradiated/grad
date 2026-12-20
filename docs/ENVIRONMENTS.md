@@ -123,11 +123,12 @@ Rollouts and agent evals accept any `Policy`:
 | `trainer.snapshot()` (`grad.Snapshot`) | Samples against frozen snapshot weights | Yes |
 | `policies.OpenAI(model, base_url=..., api_key=...)` | Any OpenAI-compatible `/chat/completions` server (vLLM, SGLang, Cloud gateway) | No (evals only) |
 
-For agent evaluations, `policies.OpenAI` uses the endpoint’s thinking mode
+For pinned agent evaluations, `policies.OpenAI` uses the endpoint’s thinking mode
 (`"auto"`). It forwards `reasoning_content` within the current user request so
 the model can finish tool calls. The endpoint controls how it renders earlier
 turns. For `preserve_thinking=True` or a forced thinking mode, use a trainer
-snapshot or a custom policy that implements the requested behavior.
+snapshot or a custom policy that implements the requested behavior. Direct
+rollouts pass options to the policy without validating an eval protocol.
 
 ## RL training loop
 
@@ -210,6 +211,12 @@ Grad 0.8 includes thinking settings in the Python SDK’s creation request, even
 for defaults. After upgrading, use `--resume EVAL_ID` for a 0.7 run. Reusing the
 old creation key with a different request returns a conflict. A baseline without
 recorded settings must be rerun before pairing it with a pinned evaluation.
+
+When resuming an unpinned 0.7 eval, `policies.OpenAI` forwards all prior
+reasoning if `preserve_thinking` is omitted or true. For a preview eval that
+saved `preserve_thinking=True`, resume with an adapter for the same model and
+label that enforces the saved settings. If the original endpoint’s behavior
+is unknown, start a new eval. See the [Python upgrade guide](../sdks/python/README.md).
 
 ### Regression gates
 
