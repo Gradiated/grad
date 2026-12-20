@@ -132,10 +132,14 @@ impl Inputs {
             return Err(CliError::usage("The Harbor sandbox requires a literal relative Compose mount inside the project. Absolute and home-relative paths are unsupported."));
         }
         let mut root = project.to_owned();
+        let imported = project.canonicalize()? != boundary;
         for part in Path::new(source).components() {
             match part {
                 std::path::Component::Normal(name) => root.push(name),
                 std::path::Component::CurDir => {}
+                std::path::Component::ParentDir if imported => {
+                    root.pop();
+                }
                 _ => {
                     return Err(CliError::usage(format!(
                         "Use a relative Compose mount inside the project: {source}"
@@ -207,16 +211,23 @@ fn entries(value: &Value) -> &[Value] {
 impl Project<'_> {
     fn included(&self, inputs: &mut Inputs, include: &Value, first: &Path) -> CliResult<Self> {
         let dir = if let Some(name) = include["project_directory"].as_str() {
-            let path = build_path(&self.boundary, &self.expand(name)?)?;
-            compose_input(self.suite, self.root, &path)?
+            let path = build_path(&self.dir.canonicalize()?, &self.expand(name)?)?;
+            self.input(&path, name)?
         } else {
             first.parent().unwrap().to_owned()
         };
         if !dir.is_dir() {
             return Err(CliError::usage("Expected a Compose project directory"));
         }
+        // Nested projects can import shared manifests from the parent.
+        // A sibling project has its own import boundary, never the whole suite.
+        let resolved = dir.canonicalize()?;
         let mut child = Self {
-            boundary: dir.canonicalize()?,
+            boundary: if resolved.starts_with(&self.boundary) {
+                self.boundary.clone()
+            } else {
+                resolved
+            },
             dir,
             ..self.clone()
         };
@@ -242,26 +253,47 @@ impl Project<'_> {
             }
         } else {
             let path = self.dir.join(".env");
-            if path.try_exists()? {
+            if path.is_file() {
                 paths.push(path);
             }
         }
-        let mut defaults = BTreeMap::new();
+        // A single parser lets later files reference earlier variables.
+        // Separate files even when the previous one has no trailing newline.
+        let mut combined = Vec::new();
         for path in paths {
             let path = compose_input(self.suite, self.root, &path)?;
-            let vars = dotenvy::from_path_iter(&path)
+            let bytes = fs::read(&path)
                 .map_err(|_| CliError::usage("Cannot read Compose environment file"))?;
-            for pair in vars {
-                let (name, value) =
-                    pair.map_err(|_| CliError::usage("Invalid Compose environment file"))?;
-                defaults.insert(name, value);
-            }
+            combined.extend_from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+            combined.push(b'\n');
             inputs.file(path);
         }
+        let defaults = dotenvy::from_read_iter(combined.as_slice())
+            .collect::<Result<BTreeMap<_, _>, _>>()
+            .map_err(|_| CliError::usage("Invalid Compose environment file"))?;
         for (name, value) in defaults {
             self.defaults.entry(name).or_insert(value);
         }
         Ok(())
+    }
+
+    fn input(&self, path: &Path, expression: &str) -> CliResult<PathBuf> {
+        compose_input(self.suite, self.root, path).map_err(|error| {
+            let variables = self.variables.borrow();
+            let names: Vec<_> = variables
+                .iter()
+                .filter(|name| expression.contains(name.as_str()))
+                .map(String::as_str)
+                .collect();
+            if names.is_empty() || !expression.contains('$') {
+                error
+            } else {
+                error.hint(format!(
+                    "Check Compose path variables: {}",
+                    names.join(", ")
+                ))
+            }
+        })
     }
 
     fn import(&self, dir: &Path, name: &str) -> CliResult<PathBuf> {
@@ -277,7 +309,7 @@ impl Project<'_> {
     fn file(&self, inputs: &mut Inputs, dir: &Path, name: &str, required: bool) -> CliResult<()> {
         let path = dir.join(self.expand(name)?);
         if required || path.try_exists()? {
-            let input = compose_input(self.suite, self.root, &path)?;
+            let input = self.input(&path, name)?;
             if !input.is_file() {
                 return Err(CliError::usage(format!(
                     "Expected a regular Compose file for {name}"
@@ -340,21 +372,14 @@ impl Project<'_> {
         let mut context = None;
         let mut recipe = None;
         let mut inline = false;
+        let mut files = BTreeMap::<_, Vec<_>>::new();
         let mut mounts = BTreeMap::new();
         let mut additional = BTreeMap::new();
         for (dir, layer) in layers.iter().rev() {
             for key in ["env_file", "label_file"] {
-                if let Some(value) = layer.get(key) {
-                    for entry in entries(value) {
-                        if let Some(name) = entry.as_str().or_else(|| entry["path"].as_str()) {
-                            self.file(
-                                inputs,
-                                dir,
-                                name,
-                                entry["required"].as_bool().unwrap_or(true),
-                            )?;
-                        }
-                    }
+                let pending = files.entry(key).or_default();
+                if let Some(value) = merged_field(layer, key, || pending.clear()) {
+                    pending.extend(entries(value).iter().map(|entry| (dir, entry)));
                 }
             }
             if let Some(build) = layer.get("build") {
@@ -362,12 +387,9 @@ impl Project<'_> {
                 if let Some(name) = build.as_str().or_else(|| build["context"].as_str()) {
                     context = Some((dir.as_path(), name));
                 }
-                if let Some(extra) = build.get("additional_contexts") {
-                    if let Value::Tagged(tag) = extra {
-                        if tag.tag == "reset" || tag.tag == "override" {
-                            additional.clear();
-                        }
-                    }
+                if let Some(extra) =
+                    merged_field(build, "additional_contexts", || additional.clear())
+                {
                     for (key, value) in additional_contexts(extra)? {
                         additional.insert(key, (dir, value));
                     }
@@ -379,12 +401,24 @@ impl Project<'_> {
                     inline = true;
                 }
             }
-            if let Some(volumes) = layer["volumes"].as_sequence() {
+            if let Some(volumes) =
+                merged_field(layer, "volumes", || mounts.clear()).and_then(Value::as_sequence)
+            {
                 for mount in volumes {
                     if let Some(target) = self.mount_target(mount)? {
                         mounts.insert(target, (dir, mount));
                     }
                 }
+            }
+        }
+        for (dir, entry) in files.into_values().flatten() {
+            if let Some(name) = entry.as_str().or_else(|| entry["path"].as_str()) {
+                self.file(
+                    inputs,
+                    dir,
+                    name,
+                    entry["required"].as_bool().unwrap_or(true),
+                )?;
             }
         }
         if has_build {
@@ -413,7 +447,7 @@ impl Project<'_> {
                 continue;
             }
             let path = build_path(&dir.canonicalize()?, &value)?;
-            let root = compose_input(self.suite, self.root, &path)?;
+            let root = self.input(&path, name)?;
             self.build_tree(inputs, &root, root.join(".dockerignore"), name)?;
         }
         for (dir, mount) in mounts.values() {
@@ -453,7 +487,9 @@ impl Project<'_> {
             let create = mount["bind"]["create_host_path"]
                 .as_bool()
                 .unwrap_or(mount.as_str().is_some());
-            inputs.compose_bind(dir, source, &self.boundary, create)?;
+            // The provider validates every resolved host bind against the
+            // original manifest directory, including imported services.
+            inputs.compose_bind(dir, source, &self.root.canonicalize()?, create)?;
         }
         Ok(())
     }
@@ -473,7 +509,7 @@ impl Project<'_> {
             return Err(CliError::usage("Remote Compose build contexts cannot be fingerprinted offline. Check out the build inside the task suite or use a pinned image."));
         }
         let location = build_path(&dir.canonicalize()?, &value)?;
-        let root = compose_input(self.suite, self.root, &location)?;
+        let root = self.input(&location, context)?;
         let mut ignore = root.join(".dockerignore");
         if !inline {
             let name = explicit.unwrap_or("Dockerfile");
@@ -482,7 +518,7 @@ impl Project<'_> {
                 recipe = location.join("dockerfile");
             }
             if explicit.is_some() || recipe.is_file() {
-                let input = compose_input(self.suite, self.root, &recipe)?;
+                let input = self.input(&recipe, name)?;
                 if !input.is_file() {
                     return Err(CliError::usage(format!(
                         "Expected a regular Dockerfile for {name}"
@@ -526,10 +562,23 @@ fn is_remote(context: &str) -> bool {
     context.contains("://") || context.starts_with("git@") || context.starts_with("github.com/")
 }
 
-fn additional_contexts(value: &Value) -> CliResult<Vec<(&str, &str)>> {
-    if matches!(value, Value::Tagged(tag) if tag.tag == "reset") {
-        return Ok(Vec::new());
+// Merge tags discard inherited entries before checking any removed paths.
+fn merged_field<'a>(layer: &'a Value, key: &str, clear: impl FnOnce()) -> Option<&'a Value> {
+    let value = layer.get(key)?;
+    match value {
+        Value::Tagged(tag) if tag.tag == "reset" => {
+            clear();
+            None
+        }
+        Value::Tagged(tag) if tag.tag == "override" => {
+            clear();
+            Some(&tag.value)
+        }
+        _ => Some(value),
     }
+}
+
+fn additional_contexts(value: &Value) -> CliResult<Vec<(&str, &str)>> {
     let invalid = || {
         CliError::usage("Declare additional_contexts as a mapping or a list of name=path entries")
     };

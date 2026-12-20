@@ -28,6 +28,7 @@ pub(super) struct Fingerprints {
     pub links: BTreeSet<String>,
     pub compose_variables: Vec<String>,
     pub compose_imports: bool,
+    pub compose_context_sha256: BTreeMap<String, String>,
 }
 
 #[derive(PartialEq)]
@@ -143,6 +144,14 @@ impl Inputs {
         Ok(())
     }
 
+    pub(super) fn record_fork_contexts(&mut self, env: &Path) {
+        // Forking is allowed before local settings or build inputs exist.
+        // An unresolved manifest will show as changed on the first valid plan.
+        if let Ok((_, inputs)) = environment_inputs(env) {
+            self.compose_contexts.extend(inputs.compose_contexts);
+        }
+    }
+
     pub(super) fn fingerprints(self, root: &Path) -> CliResult<Fingerprints> {
         let mut result = Fingerprints {
             compose_variables: self.compose_variables.into_iter().collect(),
@@ -157,6 +166,11 @@ impl Inputs {
             }
             if matches!(kind, Kind::Link) {
                 result.links.insert(name.clone());
+            }
+            if let Some(contexts) = self.compose_contexts.get(&path) {
+                result
+                    .compose_context_sha256
+                    .insert(name.clone(), hex::encode(context_hash(contexts)));
             }
             result.hashes.insert(name, hex::encode(kind.hash(&path)?));
         }
@@ -286,6 +300,15 @@ impl Kind {
     }
 }
 
+// Keep file hashes suitable for the Python launcher's byte-for-byte checks.
+fn context_hash(references: &[[u8; 32]]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for reference in references {
+        hash.update(reference);
+    }
+    hash.finalize().into()
+}
+
 pub(crate) struct TaskDigest {
     pub sha256: String,
     pub compose_variables: Vec<String>,
@@ -307,10 +330,7 @@ pub(crate) fn task_digest(root: &Path, tasks: &[ParsedTask]) -> CliResult<TaskDi
         hash.update(kind.hash(&path)?);
         if let Some(contexts) = inputs.compose_contexts.get(&path) {
             hash.update(b"\0compose-contexts\0");
-            hash.update((contexts.len() as u64).to_le_bytes());
-            for reference in contexts {
-                hash.update(reference);
-            }
+            hash.update(context_hash(contexts));
         }
     }
     Ok(TaskDigest {

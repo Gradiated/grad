@@ -94,15 +94,22 @@ def _compile_dockerignore_pattern(pattern: str) -> re.Pattern[str]:
             parts.append("[^/]")
             i += 1
         elif ch == "[":
-            end = pattern.find("]", i + 1)
-            if end == -1:
+            end = i + 1
+            negate = pattern.startswith("!", end)
+            end += int(negate)
+            members = []
+            while end < n and pattern[end] != "]":
+                if os.name == "posix" and pattern[end] == "\\" and end + 1 < n:
+                    end += 1
+                    members.append(re.escape(pattern[end]))
+                else:
+                    members.append(pattern[end])
+                end += 1
+            if end == n:
                 parts.append(re.escape(ch))
                 i += 1
             else:
-                inner = pattern[i + 1 : end]
-                if inner.startswith("!"):
-                    inner = "^" + inner[1:]
-                parts.append(f"[{inner}]")
+                parts.append("[" + ("^" if negate else "") + "".join(members) + "]")
                 i = end + 1
         else:
             parts.append(re.escape(ch))

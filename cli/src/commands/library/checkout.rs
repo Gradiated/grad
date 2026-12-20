@@ -20,6 +20,8 @@ pub(super) struct Lock {
     files: BTreeMap<String, String>,
     #[serde(default)]
     execute_bits: Option<BTreeMap<String, u32>>,
+    #[serde(default)]
+    compose_context_sha256: BTreeMap<String, String>,
 }
 
 impl Lock {
@@ -39,6 +41,8 @@ impl Lock {
             .iter()
             .filter(|(path, hash)| {
                 self.files.get(*path) != Some(hash)
+                    || self.compose_context_sha256.get(*path)
+                        != inputs.compose_context_sha256.get(*path)
                     || self
                         .execute_bits
                         .as_ref()
@@ -427,12 +431,19 @@ pub fn pull(ctx: &Ctx, kind: Resource, a: LibraryPull) -> CliResult {
     };
     let mut inputs = Inputs::default();
     checkout_inputs(staging, &mut inputs)?;
+    let environments = staging.join("environments");
+    if paper.is_some() && environments.is_dir() {
+        for entry in fs::read_dir(environments)? {
+            inputs.record_fork_contexts(&entry?.path());
+        }
+    }
     let files = inputs.fingerprints(staging)?;
     let lock = Lock {
         source,
         revision: lib.revision.clone(),
         files: files.hashes,
         execute_bits: Some(files.execute_bits),
+        compose_context_sha256: files.compose_context_sha256,
     };
     fs::write(
         staging.join("grad.lock"),

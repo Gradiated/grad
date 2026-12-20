@@ -689,7 +689,10 @@ async fn harbor_eval(
         ));
     }
     let count = a.limit.map_or(tasks.len(), |n| tasks.len().min(n as usize));
-    let digest = super::library::task_digest(root, &tasks)?;
+    // Match benchmark.py's selection before checking provider capabilities.
+    let mut tasks = tasks;
+    tasks.sort_by(|a, b| a.name.cmp(&b.name));
+    let digest = super::library::task_digest(root, &tasks[..count])?;
     let harbor = json!({
         "root":root.canonicalize()?, "max_turns": turns, "tools":tools,
         "tasks_sha256":digest.sha256, "compose_path_variables":digest.compose_variables,

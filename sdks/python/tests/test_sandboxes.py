@@ -420,6 +420,8 @@ class DockerProviderUnitTests(unittest.TestCase):
 
             def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
                 cmds.append(list(cmd))
+                if cmd[1] == "compose" and "config" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b'{"services":{"db":{},"app":{}}}', b"")
                 if cmd[1] == "compose" and "up" in cmd:
                     return subprocess.CompletedProcess(cmd, 0, b"", b"")
                 if cmd[1] == "compose" and "ps" in cmd:
@@ -477,6 +479,22 @@ class DockerProviderUnitTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "unsafe_compose_spec")
             docker.assert_called_once()
 
+    def test_compose_resolves_merged_services_before_starting(self) -> None:
+        spec = SandboxSpec(compose_yaml="""x-template: &template
+  extends: {file: worker.yaml, service: base}
+services:
+  main:
+    <<: *template
+    image: alpine
+""")
+        resolved = subprocess.CompletedProcess([], 0, b'{"services":{"main":{"network_mode":"host"}}}', b"")
+        with mock.patch("grad.sandboxes.docker.subprocess.run", return_value=resolved) as docker:
+            with self.assertRaises(SandboxError) as error:
+                DockerProvider().create(spec)
+        self.assertEqual(error.exception.code, "unsafe_compose_spec")
+        docker.assert_called_once()
+        self.assertIn("config", docker.call_args.args[0])
+
     def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
         spec = SandboxSpec(
             compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
@@ -488,6 +506,8 @@ class DockerProviderUnitTests(unittest.TestCase):
                 calls: list[str] = []
 
                 def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    if "config" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, b'{"services":{"main":{}}}', b"")
                     step = next(name for name in ("up", "ps", "down") if name in cmd)
                     calls.append(step)
                     self.assertEqual(kwargs["env"]["CONTEXT"], "./task")
@@ -566,6 +586,8 @@ class DockerProviderUnitTests(unittest.TestCase):
             teardown_cmds: list[list[str]] = []
 
             def _compose_side_effect(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                if "config" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b'{"services":{"main":{}},"networks":{"custom":{}}}', b"")
                 if "up" in cmd:
                     # Capture generated override file before teardown deletes temp_dir
                     for idx, tok in enumerate(cmd):
@@ -593,6 +615,7 @@ class DockerProviderUnitTests(unittest.TestCase):
             with mock.patch(
                 "grad.sandboxes.docker.subprocess.run",
                 side_effect=[
+                    subprocess.CompletedProcess([], 0, b'{"services":{"main":{}}}', b""),
                     subprocess.CompletedProcess([], 0, b"", b""),
                     subprocess.CompletedProcess([], 0, b"", b""),
                     subprocess.CompletedProcess([], 0, b"", b""),
@@ -749,6 +772,20 @@ volumes:
 
 
 class Batch3SandboxUnitTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Unix glob escaping")
+    def test_verifier_archive_honors_escaped_closing_bracket(self) -> None:
+        from grad.sandboxes.base import pack_directory_tar_gz
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".dockerignore").write_text(r"artifact[\]].txt", encoding="utf-8")
+            (root / "artifact].txt").touch()
+            (root / "artifact1.txt").touch()
+            archive = pack_directory_tar_gz(root, max_bytes=16_384)
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
+                self.assertIn("artifact1.txt", tf.getnames())
+                self.assertNotIn("artifact].txt", tf.getnames())
+
     def test_dockerignore_and_compressed_64mib_cap(self) -> None:
         from grad.sandboxes.base import DockerIgnore, MAX_CONTEXT_BYTES, pack_directory_tar_gz
 

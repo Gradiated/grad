@@ -2858,14 +2858,9 @@ impl DockerIgnore {
                     "Expected a regular .dockerignore file".into(),
                 ))
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(Self::default())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            // A plain file named "environment" has no nested ignore file.
+            Err(_) if path.parent().is_some_and(Path::is_file) => return Ok(Self::default()),
             Err(e) => return Err(Error::io(path, e)),
         }
         let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;

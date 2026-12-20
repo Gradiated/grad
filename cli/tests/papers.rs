@@ -640,9 +640,14 @@ for base in (None, "", " "):
 
 from contextlib import ExitStack
 from unittest.mock import Mock
+from pathlib import Path
+import re
 grad = sys.modules["grad"]
+matcher = Mock()
+sys.modules["grad.sandboxes.base"] = SimpleNamespace(DockerIgnore=matcher)
 grad.load_harbor = lambda root: [
-    SimpleNamespace(name=name, instruction="Fix it", metadata={"answer": "private"})
+    SimpleNamespace(name=name, instruction="Fix it", metadata={"answer": "private"},
+                    tests_dir=Path(name) / "tests", spec=SimpleNamespace(dockerfile=None))
     for name in ("b", "a")
 ]
 provider = Mock()
@@ -657,6 +662,17 @@ assert client.datasets.push.call_args.args[1] == [
 ]
 assert (req["name"], req["dataset"], req["dataset_version"]) == ("repair", "uploaded", 5)
 provider.close.assert_called_once_with()
+matcher.from_file.assert_called_once_with(Path("a/tests/.dockerignore"))
+client.datasets.push.reset_mock()
+matcher.from_file.side_effect = re.error("invalid character class")
+with ExitStack() as stack:
+    try:
+        benchmark["harbor_environment"](client, {"root": ".", "max_turns": 3, "tools": "bash", "tasks_sha256": "abc"}, req, stack)
+    except ValueError as exc:
+        assert "Update grad-sdk" in str(exc)
+    else:
+        raise AssertionError("invalid verifier rules passed preflight")
+client.datasets.push.assert_not_called()
 "#,
         )
         .arg(concat!(
@@ -1035,7 +1051,7 @@ fn compose_mounts_merge_by_expanded_target() {
 }
 
 #[test]
-fn compose_included_project_can_use_a_sibling_inside_the_suite() {
+fn compose_sibling_projects_cannot_bind_outside_the_root_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     harbor_suite(root);
@@ -1057,10 +1073,12 @@ services:
     )
     .unwrap();
     let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
-    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
-    let before = digest();
+    assert_error(root, &args, "links outside the project");
     fs::write(worker.join("src"), "v2").unwrap();
-    assert_ne!(before, digest());
+    assert_error(root, &args, "links outside the project");
+    let mut wait = args;
+    wait[5] = "--wait";
+    assert_error(root, &wait, "links outside the project");
     fs::write(
         env.join("compose.yaml"),
         manifest.replace("../worker", "../../../.."),
@@ -1119,8 +1137,12 @@ services:
         ),
     )
     .unwrap();
-    fs::write(env.join("first.env"), "GRAD_WORKER_CTX=missing").unwrap();
-    fs::write(env.join("last.env"), "GRAD_WORKER_CTX=explicit").unwrap();
+    fs::write(
+        env.join("first.env"),
+        "GRAD_WORKER_CTX=missing\nBUILDROOT=explicit",
+    )
+    .unwrap();
+    fs::write(env.join("last.env"), "GRAD_WORKER_CTX=$BUILDROOT").unwrap();
     let explicit = digest();
     fs::write(worker.join("explicit/input"), "v1").unwrap();
     assert_ne!(explicit, digest());
@@ -1554,6 +1576,7 @@ fn compose_reports_unsupported_inputs_without_printing_expanded_values() {
         "services:\n  main:\n    build: ${GRAD_TEST_CONTEXT}",
     )
     .unwrap();
+    fs::remove_file(env.join("private-value")).unwrap();
     assert_error(root, &args, "GRAD_TEST_CONTEXT");
     assert!(!String::from_utf8_lossy(&invoke(root, &args).stderr).contains("private-value"));
 }
@@ -2006,4 +2029,160 @@ fn paper_assets_preserve_nested_directories_and_readmes_are_optional() {
     let other = tempfile::tempdir().unwrap();
     run(other.path(), &args);
     assert!(other.path().join("dr-grpo/train.py").is_file());
+}
+
+#[test]
+fn paper_fork_locks_resolved_build_contexts_separately_from_file_bytes() {
+    let source = source_repo();
+    let repo = source.path();
+    let task = repo.join("environments/math-reasoning");
+    let env = task.join("environment");
+    fs::create_dir_all(&env).unwrap();
+    fs::create_dir_all(task.join("tests")).unwrap();
+    fs::write(task.join("task.toml"), "schema_version='1.4'").unwrap();
+    fs::write(task.join("instruction.md"), "Fix me").unwrap();
+    fs::write(task.join("tests/test.sh"), "exit 1").unwrap();
+    fs::write(env.join("Dockerfile"), "FROM scratch").unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        r#"services:
+  main:
+    build:
+      context: .
+      additional_contexts:
+        lib: ${GRAD_CONTEXT_REF:-service:lib_a}
+  lib_a:
+    build: .
+  lib_b:
+    build: .
+"#,
+    )
+    .unwrap();
+    git(repo, &["add", "environments"]);
+    commit(repo);
+    let home = tempfile::tempdir().unwrap();
+    run(
+        home.path(),
+        &[
+            "papers",
+            "fork",
+            "dr-grpo",
+            "--source",
+            repo.to_str().unwrap(),
+        ],
+    );
+    let root = home.path().join("dr-grpo");
+    let key = "environments/math-reasoning/environment/compose.yaml";
+    let args = ["train", "--plan"];
+    let first = run(&root, &args);
+    let lock: Value = serde_json::from_slice(&fs::read(root.join("grad.lock")).unwrap()).unwrap();
+    assert!(first["compose_context_sha256"][key].is_string());
+    assert_eq!(
+        lock["compose_context_sha256"],
+        first["compose_context_sha256"]
+    );
+    assert_eq!(first["changed_files"], serde_json::json!([]));
+    let out = grad(&root)
+        .env("GRAD_CONTEXT_REF", "service:lib_b")
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("service:lib_b"));
+    let changed = serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"].take();
+    assert_eq!(changed["input_sha256"], first["input_sha256"]);
+    assert_ne!(
+        changed["compose_context_sha256"][key],
+        first["compose_context_sha256"][key]
+    );
+    assert_eq!(changed["changed_files"], serde_json::json!([key]));
+}
+
+#[test]
+fn compose_nested_projects_can_share_files_and_reset_inherited_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let env = root.join("tasks/one/environment");
+    fs::create_dir_all(env.join("services/.env")).unwrap();
+    fs::create_dir(env.join(".env")).unwrap();
+    fs::write(
+        env.join("compose.yaml"),
+        "include: [services/db.yaml]\nservices:\n  main:\n    image: alpine",
+    )
+    .unwrap();
+    fs::write(
+        env.join("common.yaml"),
+        r#"services:
+  base:
+    image: alpine
+    env_file: missing.env
+    label_file: missing.labels
+    volumes:
+      - type: bind
+        source: ./absent
+        target: /data
+        bind: {create_host_path: false}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        env.join("services/db.yaml"),
+        r#"services:
+  db:
+    extends: {file: ../common.yaml, service: base}
+    env_file: !reset []
+    label_file: !override [labels]
+    volumes: !override ["../shared:/data2"]
+"#,
+    )
+    .unwrap();
+    fs::write(env.join("services/labels"), "name=example").unwrap();
+    let args = ["eval", "--models", "base", "--benchmark", ".", "--plan"];
+    let digest = || run(root, &args)["harbor"]["tasks_sha256"].take();
+    let first = digest();
+    fs::write(env.join("shared"), "edited").unwrap();
+    assert_ne!(first, digest());
+    let with_bind = digest();
+    fs::write(env.join("services/labels"), "name=edited").unwrap();
+    assert_ne!(with_bind, digest());
+}
+
+#[test]
+fn limited_harbor_eval_only_requires_imports_for_selected_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    harbor_suite(root);
+    let task = root.join("tasks/one");
+    fs::write(task.join("task.toml"), "[metadata]\nname='zzz'").unwrap();
+    let env = task.join("environment");
+    fs::write(
+        env.join("compose.yaml"),
+        "include: [other.yaml]\nservices:\n  main:\n    image: alpine",
+    )
+    .unwrap();
+    fs::write(
+        env.join("other.yaml"),
+        "services:\n  other:\n    image: alpine",
+    )
+    .unwrap();
+    let args = [
+        "eval",
+        "--models",
+        "base",
+        "--benchmark",
+        ".",
+        "--plan",
+        "--limit",
+        "1",
+    ];
+    assert_eq!(
+        run(root, &args)["harbor"]["requires_compose_imports"],
+        false
+    );
+    assert_eq!(
+        run(root, &args[..6])["harbor"]["requires_compose_imports"],
+        true
+    );
 }

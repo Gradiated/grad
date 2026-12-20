@@ -1462,7 +1462,7 @@ class DockerProvider(SandboxProvider):
             docker_bin=self.docker_bin,
         )
 
-    def _resolve_compose_imports(
+    def _resolve_compose_project(
         self, project: str, manifest: Path, env: Mapping[str, str]
     ) -> dict[str, Any]:
         # Inspect the effective services before creating containers. Do not write
@@ -1474,7 +1474,7 @@ class DockerProvider(SandboxProvider):
         try:
             result = subprocess.run(cmd, capture_output=True, env=env, timeout=60, check=False)
             if result.returncode:
-                raise SandboxError("Could not resolve Compose imports. Check 'docker compose config' locally.", code="invalid_spec")
+                raise SandboxError("Could not resolve Compose services. Check 'docker compose config' locally.", code="invalid_spec")
             doc = json.loads(result.stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             raise SandboxError("Could not read the resolved Compose project.", code="docker_compose_failed") from exc
@@ -1520,13 +1520,11 @@ class DockerProvider(SandboxProvider):
         compose_env = os.environ.copy()
         compose_env.update(spec.env)
         try:
-            parsed_compose = _parse_compose_document(compose_text)
+            # Check literal host paths first. Compose resolves YAML merges,
+            # includes and extensions before we validate and limit every service.
+            validate_compose_yaml(compose_text, project_dir=project_dir)
+            parsed_compose = self._resolve_compose_project(project, compose_path, compose_env)
             services = _validate_compose_document(parsed_compose, project_dir, True)
-            if "include" in parsed_compose or any(
-                "extends" in (service or {}) for service in parsed_compose["services"].values()
-            ):
-                parsed_compose = self._resolve_compose_imports(project, compose_path, compose_env)
-                services = _validate_compose_document(parsed_compose, project_dir, True)
         except Exception:
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
