@@ -149,10 +149,47 @@ class HelperTests(unittest.TestCase):
             with self.subTest(age=age, rejected=rejected), patch.object(login, "_exchange", side_effect=OSError):
                 if age == 280 and rejected is None:
                     self.assertEqual(login.token(), "grada_old")
-                    self.assertEqual(login.token(deadline=time.monotonic() + 1), "grada_old")
+                    try:
+                        self.assertEqual(login.token(deadline=time.monotonic() + 1), "grada_old")
+                    finally:
+                        pending = login._pending
+                        if pending is not None:
+                            pending.result(timeout=2)
                 else:
                     with self.assertRaises(grad.GradConfigError):
                         login.token(rejected)
+
+    def test_delayed_waiter_rechecks_fallback_after_rejection_or_expiry(self):
+        for rejected in (True, False):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            start = time.monotonic()
+            login._save(("grada_old", 300), start - 280)
+            with self.subTest(rejected=rejected), patch.object(login, "_exchange", side_effect=OSError) as helper:
+                self.assertEqual(login.token(), "grada_old")
+                pending = helper.call_args.args[0]
+                if rejected:
+                    login.reject("grada_old")
+                with patch("grad._login.time.monotonic", return_value=start if rejected else start + 16):
+                    with self.assertRaises(grad.GradConfigError):
+                        login._wait(pending, None)
+
+    def test_interrupt_invalidating_login_closes_unauthorized_stream(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic())
+        for deployed in (False, True):
+            response = httpx.Response(401, stream=httpx.ByteStream(b""))
+            transport = httpx.MockTransport(lambda request: response)
+            with self.subTest(deployed=deployed), patch.object(login, "reject", side_effect=KeyboardInterrupt):
+                with grad.Grad(api_key="grad_test", _http_transport=transport) as sdk, patch.object(
+                    sdk._transport, "_login_for", return_value=login
+                ):
+                    with self.assertRaises(KeyboardInterrupt):
+                        if deployed:
+                            timed_request(sdk._transport.http, "GET", "https://training.example", headers={},
+                                          content=None, deadline=time.monotonic() + 2, slots=Slots(1), login=login)
+                        else:
+                            sdk.models.list()
+                    self.assertTrue(response.is_closed)
 
     def test_failed_renewal_cannot_restore_a_concurrently_rejected_grant(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -292,6 +329,8 @@ class HelperTests(unittest.TestCase):
             "grad._login_cli.subprocess.Popen"
         ) as popen, patch("grad._login_cli._read_output", return_value=b""):
             popen.return_value.returncode = 1
+            # A replaced or removed profile also produces this status.
+            login._save(("grada_old", 300), time.monotonic() - 280)
             with self.assertRaises(grad.GradConfigError) as failed:
                 login.token()
             self.assertNotIn("upgrade", str(failed.exception))

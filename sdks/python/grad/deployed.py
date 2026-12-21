@@ -250,7 +250,11 @@ def timed_request(
             response = send({**headers, "Authorization": f"Bearer {token}"})
             if response.status_code != 401:
                 return response
-            login.reject(token)
+            try:
+                login.reject(token)
+            except BaseException:
+                response.close()
+                raise
             if rejected is not None:
                 return response
             response.close()
