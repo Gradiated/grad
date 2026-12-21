@@ -86,6 +86,33 @@ it("does not retry a login timeout when retries are disabled", async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it.each([false, true])("respects POST idempotency when renewal times out after a 401 (keyed=%s)", async (keyed) => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const token = vi.fn(async () => "grada_fresh")
+      .mockResolvedValueOnce("grada_first")
+      .mockImplementationOnce(async () => {
+        clock.mockReturnValue(5001);
+        return "grada_fresh";
+      });
+    const fetch = vi.fn(async () => Response.json({ ok: true }))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }));
+    const sleep = vi.fn(async () => {});
+    const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch, sleep });
+    const request = transport.json({ method: "POST", path: "/v1/runs", idempotent: keyed }, { timeoutMs: 5000, maxRetries: 1 });
+
+    if (keyed) {
+      await expect(request).resolves.toEqual({ ok: true });
+    } else {
+      await expect(request).rejects.toMatchObject({ code: "timeout" });
+    }
+    expect(fetch).toHaveBeenCalledTimes(keyed ? 2 : 1);
+    expect(sleep).toHaveBeenCalledTimes(keyed ? 1 : 0);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it("does not start a fresh login budget for a 401 replay", async () => {
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
   try {

@@ -691,6 +691,7 @@ export class Transport implements TransportLike {
     let url = this.buildURL(spec);
     let redirects = 0;
     let lastAttempt = -1;
+    let lastFetchAttempt = -1;
     let deadline = Infinity;
     const timeoutError = (cause?: unknown) =>
       new APITimeoutError(`${method} ${redactURL(url)} timed out after ${timeoutMs} ms.`, { code: "timeout", cause });
@@ -731,6 +732,7 @@ export class Transport implements TransportLike {
         }
 
         fetching = true;
+        lastFetchAttempt = attempt;
         response = await this.fetchImpl(url, {
           method,
           headers,
@@ -745,9 +747,10 @@ export class Transport implements TransportLike {
         // Login failures keep their original error. Only timeouts share the fetch retry policy.
         if (!fetching && !timedOut) throw error;
 
-        // A login timeout leaves the request unsent. Once fetch starts,
-        // a timeout alone cannot rule out a committed write.
-        const neverSent = !fetching || (!timedOut && errorCodes(error).some((code) => NEVER_SENT_CODES.has(code)));
+        // Renewal after a 401 is still part of the attempt that sent the request.
+        const neverSent = timedOut
+          ? lastFetchAttempt !== attempt
+          : errorCodes(error).some((code) => NEVER_SENT_CODES.has(code));
         const wrapped = timedOut
           ? timeoutError(fetching ? error : undefined)
           : new APIConnectionError(
