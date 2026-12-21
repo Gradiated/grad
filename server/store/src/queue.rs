@@ -391,11 +391,11 @@ impl Store {
             .unwrap_or(30)
             .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
-        let recipe = text(&claim.config, "recipe_kind")?;
         let id = new_id("ckpt");
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
+        let recipe = text(&claim.config, "recipe_kind")?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
             storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now()+make_interval(days => $14))
