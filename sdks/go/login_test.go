@@ -56,8 +56,9 @@ func TestCLILogin(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := grad.NewClient().Models.List(context.Background()); err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") {
-		t.Fatal("missing login should require a key")
+	var loginErr *grad.GradError
+	if _, err := grad.NewClient().Models.List(context.Background()); !errors.As(err, &loginErr) || loginErr.Code != "login_unavailable" || !strings.Contains(err.Error(), "grad login") {
+		t.Fatal("a failed login exchange should point to grad login")
 	}
 	state := filepath.Join(home, "exchange")
 	if err := os.WriteFile(state, []byte("pause"), 0600); err != nil {

@@ -16,6 +16,7 @@ import _fakes  # noqa: F401  (puts the SDK on sys.path)
 import httpx
 
 import grad
+from grad._login import CliLogin
 from grad import (
     ChoiceAnswer,
     ContractMismatch,
@@ -129,6 +130,39 @@ def client(cloud: Cloud, **kwargs: Any) -> Grad:
 
 
 class DecideTests(unittest.TestCase):
+    def test_versions_deadline_limits_login_even_after_unauthorized(self) -> None:
+        for rejected in (False, True):
+            release = threading.Event()
+            login = CliLogin("https://api.test", "work", "fixture")
+            cloud = mock.Mock(return_value=httpx.Response(401))
+
+            def exchange(_: Any) -> tuple[str, int]:
+                release.wait(5)
+                return "grada_renewed", 300
+
+            with self.subTest(rejected=rejected), client(cloud) as sdk, mock.patch.object(
+                sdk._transport, "_login_for", return_value=login
+            ), mock.patch.object(login, "_exchange", side_effect=exchange) as helper:
+                if rejected:
+                    login._save(("grada_old", 300), time.monotonic())
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(DeadlineExceeded):
+                        sdk.model("support-triage").versions(timeout=0.2)
+                    self.assertLess(time.monotonic() - started, 2.0)
+                    self.assertEqual(cloud.call_count, int(rejected))
+                finally:
+                    release.set()
+                self.assertEqual(login.token(), "grada_renewed")
+                helper.assert_called_once()
+
+    def test_versions_does_not_retry_beyond_deadline(self) -> None:
+        cloud = mock.Mock(return_value=httpx.Response(503, headers={"Retry-After": "5"}))
+        with client(cloud) as sdk:
+            with self.assertRaises(DeadlineExceeded):
+                sdk.model("support-triage").versions(timeout=1)
+            cloud.assert_called_once()
+
     def test_slow_login_during_first_contract_load_respects_decision_deadline(self) -> None:
         release = threading.Event()
         login = mock.Mock()

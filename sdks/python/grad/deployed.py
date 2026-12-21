@@ -455,7 +455,9 @@ def get_json(client: Grad, path: str, deadline: float) -> dict[str, Any]:
     if remaining <= 0:
         raise DeadlineExceeded(f"Timed out reading {path}.", code="timeout")
     try:
-        data = client._transport.request("GET", path, timeout=remaining)
+        data = client._transport.request("GET", path, timeout=remaining, deadline=deadline)
+    except TimeoutError:
+        raise DeadlineExceeded(f"Timed out reading {path}.", code="timeout") from None
     except GradConfigError as exc:
         # Match inference failures even on the first contract or manifest read.
         raise DeployedModelError(str(exc), code="login_unavailable", cause=exc) from exc

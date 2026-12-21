@@ -50,7 +50,10 @@ export class CliLogin {
       const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
       const output = await new Promise<string>((resolve, reject) => {
         execFile(cli, this.#args, {
-          env: { ...process.env, GRAD_SDK_SESSION: this.#session }, timeout: 65_000, windowsHide: true,
+          env: { ...process.env, GRAD_SDK_SESSION: this.#session }, windowsHide: true,
+          // The helper shields rotation from SIGTERM. Enforce the outer limit
+          // only after its own 60-second exchange budget has elapsed.
+          timeout: 65_000, killSignal: "SIGKILL",
         }, (error, stdout) => error ? reject(error) : resolve(stdout));
       });
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
@@ -61,6 +64,6 @@ export class CliLogin {
     } catch {
       // Subprocess diagnostics may contain credentials.
     }
-    throw new GradUsageError("Grad login unavailable. Set GRADIATED_API_KEY to continue.", "missing_api_key");
+    throw new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
   }
 }

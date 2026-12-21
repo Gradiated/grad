@@ -12,7 +12,7 @@ use tokio::{
     time::timeout,
 };
 
-const ERROR: &str = "Grad login unavailable. Set GRADIATED_API_KEY to continue.";
+const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.";
 
 #[derive(Deserialize)]
 struct Grant {

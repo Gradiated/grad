@@ -1947,6 +1947,60 @@ fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn sdk_credential_saves_rotated_login_after_interrupt() {
+    use rustix::process::{kill_process, Pid, Signal};
+
+    // Interrupt only this helper, after the issuer has accepted the old
+    // refresh token but before the replacement can be saved.
+    let (send, receive) = std::sync::mpsc::channel();
+    let receive = Mutex::new(receive);
+    let srv = MockServer::start(move |r: &Recorded| match r.path() {
+        "/oauth/token" => {
+            let pid = receive
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            kill_process(pid, Signal::INT).unwrap();
+            kill_process(pid, Signal::TERM).unwrap();
+            Reply::json(
+                200,
+                json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
+            )
+        }
+        "/api/auth/grad/sdk-token" => Reply::json(
+            200,
+            json!({"access_token":"grada_training","expires_in":40}),
+        ),
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk-interrupt");
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let child = sb
+        .std_grad()
+        .env("GRAD_SDK_SESSION", "session-a")
+        .args([
+            "__sdk-credential",
+            "--profile=work",
+            &format!("--base-url={}", srv.url),
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    send.send(Pid::from_child(&child)).unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert_eq!(
+        sb.read_config()["profiles"]["work"]["refresh_token"],
+        "rt_next"
+    );
+}
+
 #[test]
 fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
     check_sdk_rotation(|| Reply::json(401, json!({"error":"invalid_token"})));

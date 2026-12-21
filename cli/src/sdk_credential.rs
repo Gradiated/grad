@@ -106,6 +106,24 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         let id = std::env::var("GRAD_SDK_SESSION").map_err(|_| ())?;
         (id, Instant::now() + Duration::from_secs(60))
     };
+
+    // This one-shot helper can share the caller's terminal. Once rotation
+    // starts, let the bounded exchange save the replacement even if the
+    // caller exits. Register only here so normal CLI commands still cancel.
+    #[cfg(unix)]
+    let _signals = {
+        use tokio::signal::unix::{signal, SignalKind};
+        [
+            signal(SignalKind::interrupt()).map_err(|_| ())?,
+            signal(SignalKind::terminate()).map_err(|_| ())?,
+        ]
+    };
+    #[cfg(windows)]
+    let _signals = (
+        tokio::signal::windows::ctrl_c().map_err(|_| ())?,
+        tokio::signal::windows::ctrl_break().map_err(|_| ())?,
+    );
+
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)

@@ -69,7 +69,7 @@ func exchangeLogin(baseURL, profile, session string) (string, time.Duration, err
 		TTL   int    `json:"expires_in"`
 	}
 	if err != nil || json.Unmarshal(data, &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > 300 {
-		return "", 0, &GradError{Code: "missing_api_key", Message: "Grad login unavailable. Set GRADIATED_API_KEY to continue."}
+		return "", 0, &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
 	}
 	return grant.Token, time.Duration(grant.TTL) * time.Second, nil
 }

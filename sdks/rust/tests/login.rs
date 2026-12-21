@@ -62,7 +62,7 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         .await
         .unwrap();
     let err = Client::new().models().list().await.unwrap_err();
-    assert!(err.to_string().contains("GRADIATED_API_KEY"));
+    assert!(err.to_string().contains("grad login"));
 
     fs::write(home.join("exchange"), "pause").unwrap();
     let renewing = Client::new();
