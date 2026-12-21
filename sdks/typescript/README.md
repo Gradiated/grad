@@ -232,11 +232,13 @@ Configuration resolves in the standard order: constructor options (`new Grad({ b
 
 Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login works in Node.js only.
 
+A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.
+
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login.
 
-In Node.js, the attempt timeout includes waiting for CLI login, following same-origin redirects and retrying once after a rejected login grant. A request can time out before sending any data. Other callers can still use the shared renewal when it finishes.
+In Node.js, the attempt timeout includes waiting for CLI login, following same-origin redirects and retrying once after a rejected login grant. If login times out before the request is sent, the SDK can retry within `maxRetries` and reuse the pending renewal. Once transmission starts, a timeout on a POST without an idempotency key ends the request.
 
-Requests default to a 60 s per-attempt timeout (downloads and SSE streams use an idle timeout) and retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After`. Every `POST` reuses one `Idempotency-Key` across retries (or `{ idempotencyKey }` on creates). Redirects leaving the API origin are refused.
+Requests default to a 60 s per-attempt timeout (downloads and SSE streams use an idle timeout) and retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After`. A keyed `POST` reuses one `Idempotency-Key` across retries (or `{ idempotencyKey }` on creates). Redirects leaving the API origin are refused.
 
 Every error extends `GradError` (`status`, `code`, `requestId`):
 `BadRequestError`, `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `ValidationError` (`fieldErrors`), `RateLimitError`, `QueueLimitError` (429 `queue_limit`, never retried), `FeatureUnavailableError`, `InferenceUnavailableError`, `ServerError`, `RunFailedError`, `EvalFailedError`, `ImportFailedError`, `ArtifactImportFailedError`, `WaitTimeoutError`, `TrainerOpError`, and `PaginationLoopError`.

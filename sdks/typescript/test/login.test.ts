@@ -59,7 +59,7 @@ it("counts login towards the metadata deadline without cancelling another waiter
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-it("retries a GET after a login timeout and reuses the pending grant", async () => {
+it.each(["GET", "POST"])("retries a %s after a login timeout before fetch and reuses the pending grant", async (method) => {
   let issue!: (token: string) => void;
   const pending = new Promise<string>((resolve) => { issue = resolve; });
   const token = vi.fn(() => pending);
@@ -67,20 +67,20 @@ it("retries a GET after a login timeout and reuses the pending grant", async () 
   const sleep = vi.fn(async () => { issue("grada_shared"); });
   const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch, sleep });
 
-  const request = transport.json({ method: "GET", path: "/v1/models" }, { timeoutMs: 20, maxRetries: 1 });
+  const request = transport.json({ method, path: "/v1/models" }, { timeoutMs: 20, maxRetries: 1 });
   await expect(request).resolves.toEqual({ data: [] });
   expect(sleep).toHaveBeenCalledTimes(1);
   expect(token).toHaveBeenCalledTimes(2);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-it("does not retry a login timeout for an unkeyed POST", async () => {
+it("does not retry a login timeout when retries are disabled", async () => {
   const token = vi.fn(() => new Promise<string>(() => {}));
   const fetch = vi.fn(async () => Response.json({}));
   const sleep = vi.fn(async () => {});
   const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch, sleep });
 
-  const request = transport.json({ method: "POST", path: "/v1/runs" }, { timeoutMs: 20, maxRetries: 1 });
+  const request = transport.json({ method: "POST", path: "/v1/runs" }, { timeoutMs: 20, maxRetries: 0 });
   await expect(request).rejects.toMatchObject({ code: "timeout" });
   expect(sleep).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();

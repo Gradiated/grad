@@ -745,14 +745,16 @@ export class Transport implements TransportLike {
         // Login failures keep their original error. Only timeouts share the fetch retry policy.
         if (!fetching && !timedOut) throw error;
 
-        const neverSent = errorCodes(error).some((code) => NEVER_SENT_CODES.has(code));
+        // A login timeout leaves the request unsent. Once fetch starts,
+        // a timeout alone cannot rule out a committed write.
+        const neverSent = !fetching || (!timedOut && errorCodes(error).some((code) => NEVER_SENT_CODES.has(code)));
         const wrapped = timedOut
           ? timeoutError(fetching ? error : undefined)
           : new APIConnectionError(
               `${method} ${redactURL(url)} failed: could not reach ${this.origin} (${describeCause(error)}). Is the server running? Check GRADIATED_BASE_URL or \`baseURL\`.`,
               { code: "connection_error", cause: error },
             );
-        if (attempt < maxRetries && (idempotent || (neverSent && !timedOut))) {
+        if (attempt < maxRetries && (idempotent || neverSent)) {
           await this.wait(this.backoffMs(attempt), userSignal, method, url);
           continue;
         }

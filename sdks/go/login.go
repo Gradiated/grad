@@ -26,8 +26,7 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 	var renewAt time.Time
 	return func(ctx context.Context, rejected string) (string, error) {
 		mu.Lock()
-		now := time.Now()
-		if token != rejected && now.Before(renewAt) {
+		if token != rejected && time.Now().Before(renewAt) {
 			cached := token
 			mu.Unlock()
 			return cached, nil
@@ -38,12 +37,12 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 			flight = &exchange{done: make(chan struct{})}
 			pending = flight
 			go func() {
-				fresh, ttl, err := exchangeLogin(baseURL, profile, session)
+				fresh, nextRenewal, err := exchangeLogin(baseURL, profile, session)
 				mu.Lock()
 				defer mu.Unlock()
 				if err == nil {
 					token = fresh
-					renewAt = now.Add(ttl - 30*time.Second)
+					renewAt = nextRenewal
 				}
 				flight.token, flight.err = fresh, err
 				pending = nil
@@ -65,10 +64,11 @@ const loginPhaseTimeout = 65 * time.Second
 // The CLI starts its 60-second rotation budget before replying "+". Only
 // authorize rotation once we've given it a fresh window to save the result.
 type loginOutput struct {
-	input  io.WriteCloser
-	timer  *time.Timer
-	cancel context.CancelFunc
-	data   bytes.Buffer
+	input       io.WriteCloser
+	timer       *time.Timer
+	cancel      context.CancelFunc
+	data        bytes.Buffer
+	confirmedAt time.Time
 }
 
 func (out *loginOutput) Write(p []byte) (int, error) {
@@ -79,6 +79,9 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 			out.input.Close()
 			return 0, io.ErrUnexpectedEOF
 		}
+		// No grant can be issued before confirmation. Exclude CLI startup
+		// while still accounting for time spent exchanging the grant.
+		out.confirmedAt = time.Now()
 		_, err := io.WriteString(out.input, "!")
 		out.input.Close()
 		out.input = nil
@@ -95,7 +98,7 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 	return out.data.Write(p)
 }
 
-func runLogin(baseURL, profile, session string) ([]byte, error) {
+func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "grad", "__sdk-credential", "--profile="+profile, "--base-url="+baseURL, "--confirm")
@@ -123,17 +126,17 @@ func runLogin(baseURL, profile, session string) ([]byte, error) {
 		return nil, err
 	}
 	err = cmd.Run()
-	return out.data.Bytes(), err
+	return out, err
 }
 
-func exchangeLogin(baseURL, profile, session string) (string, time.Duration, error) {
-	data, err := runLogin(baseURL, profile, session)
+func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) {
+	out, err := runLogin(baseURL, profile, session)
 	var grant struct {
 		Token string `json:"access_token"`
 		TTL   int    `json:"expires_in"`
 	}
-	if err != nil || json.Unmarshal(data, &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > 300 {
-		return "", 0, &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
+	if err != nil || json.Unmarshal(out.data.Bytes(), &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > 300 {
+		return "", time.Time{}, &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
 	}
-	return grant.Token, time.Duration(grant.TTL) * time.Second, nil
+	return grant.Token, out.confirmedAt.Add(time.Duration(grant.TTL-30) * time.Second), nil
 }
