@@ -230,7 +230,9 @@ class CliLogin:
             now = time.monotonic()
             if self._pending is not pending or now >= pending.until:
                 raise TimeoutError("timed out")
-            # A slow launch must not consume the confirmed exchange's budget.
+            # No grant can be issued before confirmation. Exclude startup
+            # from both the exchange budget and the cached grant's age.
+            pending.started = now
             until = now + _login_cli.HELPER_TIMEOUT
             pending.until = until + _PUBLISH_GRACE
             pending.helper_owner = threading.current_thread()

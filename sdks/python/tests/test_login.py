@@ -44,6 +44,11 @@ class HelperTests(unittest.TestCase):
                 self.assertEqual(Path(_windows_cli(f".;{root};{binary.parent}")), binary)
                 self.assertEqual(Path(_windows_cli(f'  "{binary.parent}"  ')), binary)
                 self.assertEqual(Path(_windows_cli(f".; {binary.parent} ")), binary)
+                spaced = root / "bin\u00a0" / "grad.exe"
+                spaced.parent.mkdir()
+                spaced.touch()
+                self.assertEqual(Path(_windows_cli(str(spaced.parent))), spaced)
+                self.assertEqual(Path(_windows_cli(f'" {binary.parent} "')), binary)
                 with self.assertRaises(FileNotFoundError):
                     _windows_cli(f".;{root}")
                 if os.name == "nt":
@@ -441,7 +446,7 @@ class HelperTests(unittest.TestCase):
             return lock.acquire(timeout=timeout)
 
         with (
-            patch("grad._login.time.monotonic", side_effect=lambda: now),
+            patch("grad._login.time", SimpleNamespace(monotonic=lambda: now)),
             patch.object(login, "_lock", SimpleNamespace(release=lock.release)),
             patch.object(login._lock, "acquire", create=True, side_effect=acquire) as attempt,
             patch.object(pending, "result", side_effect=TimeoutError),
@@ -493,6 +498,8 @@ class HelperTests(unittest.TestCase):
         login = CliLogin("https://training.example", "work", "fixture-session")
         now = time.monotonic()
 
+        clock = SimpleNamespace(monotonic=lambda: now)
+
         def slow_launch(*args, **kwargs):
             nonlocal now
             now += 120
@@ -502,7 +509,8 @@ class HelperTests(unittest.TestCase):
             patch("grad._login_cli._windows_cli", return_value=sys.executable),
             patch("grad._login_cli.subprocess.Popen", side_effect=slow_launch) as popen,
             patch("grad._login_cli._read_output") as read,
-            patch("time.monotonic", side_effect=lambda: now),
+            patch("grad._login.time", clock),
+            patch("grad._login_cli.time", clock),
         ):
             with self.assertRaises(grad.GradConfigError):
                 login.token()
@@ -512,11 +520,33 @@ class HelperTests(unittest.TestCase):
             read.assert_not_called()
             self.assertIsNone(login._pending)
 
+    def test_already_waiting_caller_rechecks_deadline_after_confirmation(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        pending = login._pending = _Renewal()
+        now = pending.until - 0.1
+
+        def poll(timeout):
+            nonlocal now
+            self.assertGreater(timeout, 0)
+            if result.call_count == 1:
+                # Confirmation extended the deadline during the first poll.
+                pending.until += _login_cli.HELPER_TIMEOUT
+                now += timeout + 0.01
+                raise TimeoutError
+            return "grada_new"
+
+        with (
+            patch("grad._login.time", SimpleNamespace(monotonic=lambda: now)),
+            patch.object(pending, "result", side_effect=poll) as result,
+        ):
+            self.assertEqual(login.token(), "grada_new")
+            self.assertEqual(result.call_count, 2)
+
     def test_late_confirmation_keeps_followers_waiting_for_the_same_grant(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         closing, release = threading.Event(), threading.Event()
-        monotonic = time.monotonic
         offset = 0
+        clock = SimpleNamespace(monotonic=lambda: time.monotonic() + offset)
 
         def ready(child, until):
             nonlocal offset
@@ -524,7 +554,7 @@ class HelperTests(unittest.TestCase):
 
         def read(child, until):
             child.returncode = 0
-            return b'{"access_token":"grada_new","expires_in":180}'
+            return b'{"access_token":"grada_new","expires_in":120}'
 
         def close(child):
             nonlocal offset
@@ -535,7 +565,8 @@ class HelperTests(unittest.TestCase):
 
         with (
             patch("grad._login_cli._close_helper", side_effect=close),
-            patch("time.monotonic", side_effect=lambda: monotonic() + offset),
+            patch("grad._login.time", clock),
+            patch("grad._login_cli.time", clock),
             patch("grad._login_cli._windows_cli", return_value=sys.executable),
             patch("grad._login_cli.subprocess.Popen") as popen,
             patch("grad._login_cli._wait_for_ready", side_effect=ready),
@@ -546,7 +577,7 @@ class HelperTests(unittest.TestCase):
             try:
                 self.assertTrue(closing.wait(1))
                 with self.assertRaises(TimeoutError):
-                    login.token(deadline=time.monotonic() + 0.02)
+                    login.token(deadline=clock.monotonic() + 0.02)
                 pending = login._pending
                 wait = pending.result
 
@@ -560,6 +591,8 @@ class HelperTests(unittest.TestCase):
             finally:
                 release.set()
             self.assertEqual(owner.result(1), "grada_new")
+            # Time spent starting the CLI predates grant issuance.
+            self.assertEqual(login.token(), "grada_new")
             popen.assert_called_once()
 
     def test_late_ready_reply_cannot_authorize_an_expired_launch(self):
