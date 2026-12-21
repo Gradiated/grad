@@ -181,10 +181,8 @@ class CliLogin:
         # A waiter can wake after a 401, expiry, or another renewal. Only
         # consult the login's current grant, never a retired future's copy.
         def current() -> str | None:
-            grant = self._grant
-            if grant is None and self._pending is not None:
-                grant = self._pending.previous
-            usable = _usable(grant)
+            pending = self._in_flight()
+            usable = _usable(pending.previous if pending is not None else self._grant)
             return usable[0] if usable else None
 
         timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))

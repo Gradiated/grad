@@ -171,6 +171,21 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(grad.GradConfigError):
                 login._wait(pending, None)
 
+    def test_delayed_waiter_cannot_reuse_grant_after_interrupted_refusal(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic() - 280)
+        with patch.object(login, "_exchange", side_effect=OSError) as helper:
+            self.assertEqual(login.token(), "grada_old")
+            waiter = helper.call_args.args[0]
+
+        # A later refusal completed, but Ctrl-C interrupted detaching the future.
+        refused = _Renewal()
+        refused.previous, login._grant = login._grant, None
+        login._pending = refused
+        refused.set_result(None)
+        with self.assertRaises(grad.GradConfigError):
+            login._wait(waiter, None)
+
     def test_worker_shortage_keeps_only_usable_grants(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_old", 300), time.monotonic() - 280)

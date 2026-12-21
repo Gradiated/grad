@@ -213,7 +213,8 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
             .await
         {
             Ok(response) => response,
-            Err(err) if err.is_timeout() || err.is_connect() => return unavailable(),
+            // Request errors include a connection closed before headers arrive.
+            Err(err) if err.is_request() || err.is_timeout() => return unavailable(),
             Err(_) => return Err(()),
         };
         if matches!(
@@ -231,11 +232,13 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
         if response.status() != reqwest::StatusCode::OK {
             return Err(());
         }
-        let grant = match response.json::<Credential>().await {
-            Ok(grant) => grant,
-            Err(err) if err.is_timeout() => return unavailable(),
-            Err(_) => return Err(()),
+        // An interrupted download can be retried. A complete but malformed
+        // reply must never authorize fallback.
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(_) => return unavailable(),
         };
+        let grant: Credential = serde_json::from_slice(&body).map_err(|_| ())?;
         if !(1..=300).contains(&grant.expires_in)
             || !grant.access_token.starts_with("grada_")
             || grant.access_token == token

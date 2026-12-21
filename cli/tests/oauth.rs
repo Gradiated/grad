@@ -1994,12 +1994,7 @@ fn sdk_credential_matches_the_once_normalized_profile_path() {
 
 #[test]
 fn sdk_credential_distinguishes_outages_from_refusals() {
-    for (status, replace, exit) in [
-        (503, false, 6),
-        (429, false, 6),
-        (403, false, 1),
-        (503, true, 1),
-    ] {
+    fn check(reply: impl Fn() -> Reply + Send + Sync + 'static, replace: bool, exit: i32) {
         let sb = Sandbox::new("sdk-endpoint");
         let path = sb.config_path();
         let srv = MockServer::start(move |_: &Recorded| {
@@ -2009,20 +2004,34 @@ fn sdk_credential_distinguishes_outages_from_refusals() {
                 config["profiles"]["work"]["oauth_session_id"] = json!("session-b");
                 std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
             }
-            Reply::json(status, json!({}))
+            reply()
         });
         sb.write_config(&json!({"profiles":{"work":{
             "base_url":srv.url, "access_token":"grada_old", "oauth_session_id":"session-a"
         }}}));
         let out = sdk_grant(&sb, "session-a", &srv.url);
-        assert_eq!(
-            out.status.code(),
-            Some(exit),
-            "status {status}, replaced {replace}"
-        );
+        assert_eq!(out.status.code(), Some(exit));
         assert!(out.stdout.is_empty());
         assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
     }
+
+    check(|| Reply::json(503, json!({})), false, 6);
+    check(|| Reply::json(429, json!({})), false, 6);
+    check(|| Reply::json(403, json!({})), false, 1);
+    check(|| Reply::json(503, json!({})), true, 1);
+    check(|| Reply::Drop, false, 6);
+    check(|| Reply::Drop, true, 1);
+    check(
+        || Reply::Truncated {
+            status: 200,
+            headers: vec![],
+            body: b"{".to_vec(),
+            declared: 10,
+        },
+        false,
+        6,
+    );
+    check(|| Reply::bytes(200, vec![], b"{".to_vec()), false, 1);
 }
 
 #[test]
