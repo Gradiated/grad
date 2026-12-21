@@ -149,37 +149,60 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 
 // A bare executable name on Windows can stop at ErrDot before reaching
 // the installed CLI. Search absolute PATH entries without a shell or PATHEXT.
-func windowsLoginCLI(path string) (string, error) {
-	cwd, err := os.Stat(".")
+func windowsLoginCLI(path string, stat func(string) (os.FileInfo, error)) (string, error) {
+	cwd, err := stat(".")
 	if err != nil {
 		return "", err
 	}
-	outsideCheckout := func(dir string) bool {
-		for {
-			info, err := os.Stat(dir)
-			if err != nil || os.SameFile(info, cwd) {
+	outsideCheckout := func(dir string, canonical bool) bool {
+		for ancestor := dir; ; ancestor = filepath.Dir(ancestor) {
+			info, err := stat(ancestor)
+			if err != nil {
+				// Only compare verified local paths when a parent denies metadata.
+				// An alias or another share may hide the checkout's identity.
+				if !canonical || ancestor == dir || !errors.Is(err, os.ErrPermission) {
+					return false
+				}
+				root, err := os.Getwd()
+				if err != nil {
+					return false
+				}
+				root, err = resolveLoginPath(root)
+				if err != nil || strings.HasPrefix(filepath.VolumeName(root), `\`) {
+					return false
+				}
+				rel, err := filepath.Rel(root, dir)
+				return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+			}
+			if os.SameFile(info, cwd) {
 				return false
 			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
+			if filepath.Dir(ancestor) == ancestor {
 				return true
 			}
-			dir = parent
 		}
 	}
-	for _, dir := range filepath.SplitList(path) {
-		if !filepath.IsAbs(dir) {
+	for _, entry := range filepath.SplitList(path) {
+		if !filepath.IsAbs(entry) {
 			continue
 		}
-		target, err := filepath.EvalSymlinks(filepath.Join(dir, "grad.exe"))
+		original := filepath.Clean(entry)
+		dir, err := resolveLoginPath(original)
+		if err != nil || !filepath.IsAbs(dir) {
+			continue
+		}
+		target, err := resolveLoginPath(filepath.Join(dir, "grad.exe"))
 		if err != nil || !filepath.IsAbs(target) || !strings.EqualFold(filepath.Ext(target), ".exe") {
 			continue
 		}
-		targetDir := filepath.Dir(target)
-		if !outsideCheckout(dir) || (targetDir != dir && !outsideCheckout(targetDir)) {
+		if original != dir && !outsideCheckout(original, false) {
 			continue
 		}
-		if info, err := os.Stat(target); err == nil && info.Mode().IsRegular() {
+		targetDir := filepath.Dir(target)
+		if !outsideCheckout(dir, true) || (targetDir != dir && !outsideCheckout(targetDir, true)) {
+			continue
+		}
+		if info, err := stat(target); err == nil && info.Mode().IsRegular() {
 			return target, nil
 		}
 	}
@@ -192,7 +215,7 @@ func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 	cli := "grad"
 	if runtime.GOOS == "windows" {
 		var err error
-		cli, err = windowsLoginCLI(os.Getenv("PATH"))
+		cli, err = windowsLoginCLI(os.Getenv("PATH"), os.Stat)
 		if err != nil {
 			return nil, err
 		}

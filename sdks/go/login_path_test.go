@@ -27,12 +27,12 @@ func TestWindowsLoginCLI(t *testing.T) {
 	t.Chdir(cwd)
 	sep := string(os.PathListSeparator)
 	local := strings.Join([]string{"", ".", "bin", cwd, nested, filepath.Join(root, "missing")}, sep)
-	if _, err := windowsLoginCLI(local); !errors.Is(err, exec.ErrNotFound) {
+	if _, err := windowsLoginCLI(local, os.Stat); !errors.Is(err, exec.ErrNotFound) {
 		t.Fatalf("expected no usable helper, got %v", err)
 	}
 	checkInstalled := func(t *testing.T, path string) {
 		t.Helper()
-		got, err := windowsLoginCLI(path + sep + bin)
+		got, err := windowsLoginCLI(path+sep+bin, os.Stat)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -42,15 +42,61 @@ func TestWindowsLoginCLI(t *testing.T) {
 		}
 	}
 	checkInstalled(t, local)
-	t.Run("helper link into checkout", func(t *testing.T) {
-		shim := t.TempDir()
-		if err := os.Symlink(filepath.Join(nested, "grad.exe"), filepath.Join(shim, "grad.exe")); err != nil {
+	t.Run("restricted ancestor", func(t *testing.T) {
+		restricted := filepath.Join(root, "restricted")
+		installed := filepath.Join(restricted, "bin")
+		if err := os.MkdirAll(installed, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(installed, "grad.exe"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		denied := func(path string) (os.FileInfo, error) {
+			if path == restricted || path == cwd {
+				return nil, os.ErrPermission
+			}
+			return os.Stat(path)
+		}
+		got, err := windowsLoginCLI(nested+sep+installed, denied)
+		want, resolveErr := resolveLoginPath(filepath.Join(installed, "grad.exe"))
+		if err != nil || resolveErr != nil || got != want {
+			t.Fatalf("expected verified external helper, got %q (%v)", got, err)
+		}
+	})
+	link := func(t *testing.T, target, name string) {
+		t.Helper()
+		if err := os.Symlink(target, name); err != nil {
 			// Windows reports ERROR_PRIVILEGE_NOT_HELD without symlink privileges.
 			if errors.Is(err, os.ErrPermission) || (runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314))) {
 				t.Skip("creating symlinks requires permission")
 			}
 			t.Fatal(err)
 		}
+	}
+	t.Run("checkout directory link to external install", func(t *testing.T) {
+		alias := filepath.Join(cwd, "alias")
+		link(t, bin, alias)
+		if _, err := windowsLoginCLI(alias, os.Stat); !errors.Is(err, exec.ErrNotFound) {
+			t.Fatalf("expected checkout alias to be skipped, got %v", err)
+		}
+	})
+	t.Run("helper link into checkout", func(t *testing.T) {
+		shim := t.TempDir()
+		link(t, filepath.Join(nested, "grad.exe"), filepath.Join(shim, "grad.exe"))
 		checkInstalled(t, shim)
+	})
+	t.Run("directory link into checkout and executable link back out", func(t *testing.T) {
+		inside := filepath.Join(cwd, "shims")
+		if err := os.Mkdir(inside, 0700); err != nil {
+			t.Fatal(err)
+		}
+		external := filepath.Join(root, "untrusted.exe")
+		if err := os.WriteFile(external, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		alias := filepath.Join(root, "alias")
+		link(t, inside, alias)
+		link(t, external, filepath.Join(inside, "grad.exe"))
+		checkInstalled(t, alias)
 	})
 }

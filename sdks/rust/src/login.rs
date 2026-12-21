@@ -206,6 +206,37 @@ fn renew(args: [String; 2], session: String) -> Option<Renewal> {
     Some(receive)
 }
 
+async fn wait_for_grant(
+    cache: &Mutex<Cache>,
+    mut receive: Renewal,
+    rejected: Option<&str>,
+) -> Result<Option<String>, String> {
+    let mut joined_replacement = false;
+    loop {
+        receive.changed().await.map_err(|_| ERROR.to_owned())?;
+        let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
+        cached.settle();
+        let margin = match &*receive.borrow() {
+            Some(Reply::Issued { token, .. }) if rejected == Some(token.as_str()) => {
+                return Ok(None); // Preserve the original 401 without replaying it.
+            }
+            Some(Reply::Issued { .. }) => 0,
+            Some(Reply::Unavailable) => 5,
+            None => return Err(ERROR.to_owned()),
+        };
+        if let Some(token) = cached.usable(margin) {
+            return Ok(Some(token));
+        }
+        // Another caller may have already rejected this reply. Follow its
+        // replacement once, without launching a new exchange or retrying outages.
+        if joined_replacement || margin != 0 || cached.grant.is_some() {
+            return Err(ERROR.to_owned());
+        }
+        receive = cached.pending.clone().ok_or_else(|| ERROR.to_owned())?;
+        joined_replacement = true;
+    }
+}
+
 pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefresher {
     let args = [
         format!("--profile={}", config.profile),
@@ -231,7 +262,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
         refresh: Arc::new(move |force, current| {
             let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
             Box::pin(async move {
-                let mut receive = {
+                let receive = {
                     let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
                     cached.settle();
                     if let Some(token) = cached.usable(30) {
@@ -246,29 +277,38 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                     }
                     cached.pending.clone().ok_or_else(|| ERROR.to_owned())?
                 };
-                receive.changed().await.map_err(|_| ERROR.to_owned())?;
-                // Recheck the shared result after waking. A concurrent rejection
-                // must win over both a reissued token and outage fallback.
-                let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
-                cached.settle();
-                let reply = receive.borrow();
-                let margin = match &*reply {
-                    Some(Reply::Issued { token, .. })
-                        if force && current.as_ref() == Some(token) =>
-                    {
-                        return Ok(None); // Preserve the original 401 without replaying it.
-                    }
-                    Some(Reply::Issued { .. }) => 0,
-                    Some(Reply::Unavailable) => 5,
-                    None => return Err(ERROR.to_owned()),
-                };
-                cached
-                    .usable(margin)
-                    .map(Some)
-                    .ok_or_else(|| ERROR.to_owned())
+                let rejected = current.as_deref().filter(|_| force);
+                wait_for_grant(&cache, receive, rejected).await
             })
         }),
     }
+}
+
+#[tokio::test]
+async fn delayed_waiter_joins_replacement_after_concurrent_401() {
+    let issued = |token: &str| {
+        Some(Reply::Issued {
+            token: token.to_owned(),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        })
+    };
+    let (first, delayed) = watch::channel(None);
+    first.send(issued("old")).unwrap();
+    let (replacement, pending) = watch::channel(None);
+    let cache = Mutex::new(Cache {
+        rejected: Some("old".into()),
+        pending: Some(pending),
+        ..Cache::default()
+    });
+    let waiting = wait_for_grant(&cache, delayed, None);
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("waiter returned before replacement"),
+        _ = tokio::task::yield_now() => {}
+    }
+    replacement.send(issued("new")).unwrap();
+    assert_eq!(waiting.await.unwrap().as_deref(), Some("new"));
 }
 
 #[cfg(all(test, unix))]
