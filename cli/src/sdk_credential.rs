@@ -1,6 +1,6 @@
 // The SDK sends profile coordinates, never a bearer. Only return the downscoped
 // result through the pipe, outside telemetry, JSON envelopes and error output.
-use crate::{commands::Ctx, oauth};
+use crate::{cli::Global, oauth};
 use serde::Deserialize;
 use std::{
     io::{IsTerminal, Read, Write},
@@ -95,11 +95,15 @@ async fn confirm_launch(
 
 // Rotation changes the access token without changing the login. Check both
 // sides of the network exchange so logout or profile replacement wins.
-fn saved_access(ctx: &Ctx, binding: &oauth::LoginSessionBinding) -> Result<String, ()> {
-    let (saved, current) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
+fn saved_access(
+    path: &std::path::Path,
+    binding: &oauth::LoginSessionBinding,
+) -> Result<String, ()> {
+    let (saved, current) = oauth::saved_login(path, &binding.profile_name)
+        .map_err(|_| ())?
+        .ok_or(())?;
     if current.session_id != binding.session_id
         || current.base_url != binding.base_url
-        || current.profile_name != binding.profile_name
         || current.identity != binding.identity
     {
         return Err(());
@@ -107,8 +111,8 @@ fn saved_access(ctx: &Ctx, binding: &oauth::LoginSessionBinding) -> Result<Strin
     Ok(saved)
 }
 
-pub async fn issue(mut ctx: Ctx, confirm: bool) -> Result<(), ()> {
-    if !confirm || std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
+pub async fn issue(global: Global, confirm: bool) -> Result<(), ()> {
+    if !confirm || std::io::stdout().is_terminal() || oauth::has_api_key(&global) {
         return Err(());
     }
     // Require a live caller before accessing the profile. A session hint
@@ -137,15 +141,23 @@ pub async fn issue(mut ctx: Ctx, confirm: bool) -> Result<(), ()> {
         tokio::signal::windows::ctrl_break().map_err(|_| ())?,
     );
 
-    // The SDK sends the resolved URL. Keep it out of profile resolution
-    // on every read so a remaining slash or /v1 stays part of the path.
-    let requested = ctx.global.base_url.take().ok_or(())?;
-    let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
+    // The SDK already resolved the target. An inherited URL must neither
+    // replace the profile owner nor change the path by normalizing it again.
+    let requested = global.base_url.as_deref().ok_or(())?;
+    let profile = global
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or(())?;
+    let path = grad_sdk::ConfigFile::default_path().ok_or(())?;
+    let (mut token, mut binding) = oauth::saved_login(&path, profile)
+        .map_err(|_| ())?
+        .ok_or(())?;
     let (scheme, address) = requested.split_once(':').ok_or(())?;
     let (owner_scheme, owner_address) = binding.base_url.split_once(':').ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)
-        || ctx.global.profile.is_none()
         || !scheme.eq_ignore_ascii_case(owner_scheme)
         || address != owner_address
     {
@@ -162,7 +174,7 @@ pub async fn issue(mut ctx: Ctx, confirm: bool) -> Result<(), ()> {
     let http = oauth::build_http(grant_timeout);
     for force in [false, true] {
         match oauth::refresh_login_token(
-            ctx.global.clone(),
+            global.clone(),
             binding.clone(),
             force,
             Some(token.clone()),
@@ -184,7 +196,7 @@ pub async fn issue(mut ctx: Ctx, confirm: bool) -> Result<(), ()> {
         }
         // A concurrent refresh can replace the bearer. Use the latest
         // saved one only while it belongs to the original login.
-        token = saved_access(&ctx, &binding)?;
+        token = saved_access(&path, &binding)?;
         let remaining = deadline.checked_duration_since(Instant::now()).ok_or(())?;
         let response = http
             .post(&endpoint)
@@ -206,7 +218,7 @@ pub async fn issue(mut ctx: Ctx, confirm: bool) -> Result<(), ()> {
         if !(1..=300).contains(&grant.expires_in)
             || !grant.access_token.starts_with("grada_")
             || grant.access_token == token
-            || grant.access_token == saved_access(&ctx, &binding)?
+            || grant.access_token == saved_access(&path, &binding)?
             || grant.access_token.chars().any(char::is_whitespace)
         {
             return Err(());

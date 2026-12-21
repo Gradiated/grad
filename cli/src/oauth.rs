@@ -1350,6 +1350,41 @@ pub struct LoginSessionBinding {
     refresh_gate: tokio::sync::Mutex<()>,
 }
 
+fn profile_owner(profile: &Profile) -> String {
+    config::normalize_base_url(non_empty(profile.base_url.as_deref()).unwrap_or(DEFAULT_BASE_URL))
+}
+
+/// Read the bearer and owner from one snapshot. The caller checks the owner
+/// against the target already selected by the CLI or SDK.
+pub(crate) fn saved_login(
+    path: &Path,
+    name: &str,
+) -> CliResult<Option<(String, LoginSessionBinding)>> {
+    let file = ConfigFile::load(path)?;
+    let Some(profile) = file.profiles.get(name) else {
+        return Ok(None);
+    };
+    if non_empty(profile.api_key.as_deref()).is_some() {
+        return Ok(None);
+    }
+    let Some(token) = profile
+        .access_token
+        .as_ref()
+        .filter(|t| !t.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let binding =
+        LoginSessionBinding::from_profile(profile_owner(profile), name.to_owned(), profile, token);
+    Ok(Some((token.clone(), binding)))
+}
+
+pub(crate) fn has_api_key(global: &crate::cli::Global) -> bool {
+    global.api_key.is_some()
+        || env_non_empty(config::ENV_API_KEY).is_some()
+        || env_non_empty(config::ENV_API_KEY_ALT).is_some()
+}
+
 impl LoginSessionBinding {
     pub fn from_profile(
         base_url: String,
@@ -1753,12 +1788,7 @@ async fn ensure_fresh_token_for(
     sent_token: Option<&str>,
     inference: Option<&mut InferenceCache>,
 ) -> CliResult<(RefreshOutcome, Option<String>)> {
-    if global.api_key.is_some() {
-        return Ok((RefreshOutcome::NotApplicable, None));
-    }
-    if env_non_empty(config::ENV_API_KEY).is_some()
-        || env_non_empty(config::ENV_API_KEY_ALT).is_some()
-    {
+    if has_api_key(global) {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
 
@@ -1811,8 +1841,7 @@ async fn ensure_fresh_token_for(
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
         )
     });
-    let owner_url = config::normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-    if owner_url != effective_base_url {
+    if profile_owner(&profile) != effective_base_url {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
     if let Some(b) = binding {
@@ -1863,10 +1892,7 @@ async fn ensure_fresh_token_for(
     if non_empty(profile.api_key.as_deref()).is_some() {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
-    let locked_profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
-    let locked_owner_url =
-        config::normalize_base_url(locked_profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-    if locked_owner_url != effective_base_url {
+    if profile_owner(&profile) != effective_base_url {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
     if let Some(b) = binding {
@@ -1946,12 +1972,9 @@ async fn ensure_fresh_token_for(
     // before checking identity so a spent single-use refresh token is never discarded on disk.
     file = ConfigFile::load(&path)?;
     let still_same_session = file.profiles.get(&profile_name).is_some_and(|existing| {
-        let existing_url = config::normalize_base_url(
-            non_empty(existing.base_url.as_deref()).unwrap_or(DEFAULT_BASE_URL),
-        );
         non_empty(existing.api_key.as_deref()).is_none()
             && existing.has_oauth()
-            && existing_url == effective_base_url
+            && profile_owner(existing) == effective_base_url
             && binding.is_none_or(|b| b.matches_profile(existing))
     });
     if !still_same_session {

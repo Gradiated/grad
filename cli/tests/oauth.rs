@@ -1930,6 +1930,42 @@ fn sdk_grant(sb: &Sandbox, session: &str, url: &str) -> std::process::Output {
 }
 
 #[test]
+fn sdk_credential_uses_the_default_owner_even_with_an_environment_override() {
+    // Reject the refresh locally so no grant request reaches the default server.
+    let srv = MockServer::start(|_: &Recorded| Reply::json(400, json!({"error":"invalid_grant"})));
+    let sb = Sandbox::new("sdk-default-owner");
+    sb.write_config(&json!({"profiles":{"work":{
+        "access_token":"grada_old", "refresh_token":"rt_initial",
+        "expires_at":"2000-01-01T00:00:00Z", "oauth_session_id":"session-a",
+        "token_endpoint":format!("{}/oauth/token", srv.url)
+    }}}));
+    let issue = |url: &str| {
+        let out = sb
+            .grad()
+            .env_remove("GRAD_SDK_SESSION")
+            .env("GRAD_SDK_PENDING_SESSION", "session-a")
+            .env("GRADIATED_BASE_URL", &srv.url)
+            .env("HTTPS_PROXY", &srv.url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .args([
+                "__sdk-credential",
+                "--profile=work",
+                &format!("--base-url={url}"),
+                "--confirm",
+            ])
+            .write_stdin("?!")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(out.stdout, b"+");
+    };
+    issue(&srv.url);
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    issue(grad_sdk::config::DEFAULT_BASE_URL);
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+}
+
+#[test]
 fn sdk_credential_matches_the_once_normalized_profile_path() {
     let srv = MockServer::start(|r: &Recorded| match r.path() {
         "/TeamA//api/auth/grad/sdk-token" | "/TeamA/v1/api/auth/grad/sdk-token" => Reply::json(

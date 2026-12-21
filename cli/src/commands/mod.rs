@@ -146,30 +146,8 @@ impl Ctx {
         let Some(path) = resolved.config_path.as_ref() else {
             return Ok(None);
         };
-        let file = grad_sdk::ConfigFile::load(path)?;
-        let Some(profile) = file.profiles.get(&resolved.profile) else {
-            return Ok(None);
-        };
-        let owner = grad_sdk::config::normalize_base_url(
-            profile
-                .base_url
-                .as_deref()
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or(grad_sdk::config::DEFAULT_BASE_URL),
-        );
-        Ok(profile
-            .access_token
-            .clone()
-            .filter(|t| !t.trim().is_empty() && owner == resolved.base_url)
-            .map(|token| {
-                let binding = crate::oauth::LoginSessionBinding::from_profile(
-                    resolved.base_url,
-                    resolved.profile,
-                    profile,
-                    &token,
-                );
-                (token, binding)
-            }))
+        Ok(crate::oauth::saved_login(path, &resolved.profile)?
+            .filter(|(_, binding)| binding.base_url == resolved.base_url))
     }
 
     /// Build an API client, transparently refreshing an expiring OAuth profile first.
