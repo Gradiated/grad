@@ -65,7 +65,8 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   `metadata["reason"]` is `"emergency"` for the save a `"checkpoint"` stop asked for and
   `"periodic"` otherwise (`metadata["emergency"] = True` also marks an emergency). The
   checkpoint a reclaimed run is handed back on, the first at or after the step the reclaim
-  stopped on, always counts as the emergency one.
+  stopped on, counts as the emergency one, unless the reclaim notice lands while that
+  checkpoint's registration is being sent.
 - The final artifact is `bundles.bundle_directory(out.artifact_dir, path, manifest=out.manifest, eval_report=out.eval_report)`.
   `bundle_directory` stamps `format_version` and `created_by`, and raises `ValueError` when the
   manifest or the format's config file breaks its schema; the worker then fails the job.

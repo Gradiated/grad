@@ -1572,15 +1572,19 @@ class TrainerWorker:
                     upload_s=upload_seconds,
                     duration_s=round(took, 3),
                 )
+            # A failure is labelled as of now too: the notice may have landed during the upload.
             except (LeaseLost, WorkerAuthError):
+                reason, _ = decide()
                 self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
                 raise
             except ServerError as exc:
+                reason, _ = decide()
                 if exc.status == 409:
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
                     checkpoint_failed(step, reason, exc)
             except Exception as exc:
+                reason, _ = decide()
                 checkpoint_failed(step, reason, exc)
             else:
                 state.checkpoint_failures = 0

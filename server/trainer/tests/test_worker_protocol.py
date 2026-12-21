@@ -101,10 +101,10 @@ class _CheckpointLabels(WorkerTelemetry):
     def __init__(self) -> None:
         super().__init__(gpus=lambda: [])
         self.reasons: list[str] = []
+        self.failed: list[str] = []  # the reasons of checkpoints it failed to save
 
     def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
-        if ok:
-            self.reasons.append(reason)
+        (self.reasons if ok else self.failed).append(reason)
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
 
 
@@ -505,20 +505,29 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(labels.reasons, [reason])
 
     def test_a_reclaim_noticed_during_an_upload_hands_back_on_that_save(self) -> None:
-        srv = self.server(jobs=[train_job()], put_delay_s=1.5)
-        labels = _CheckpointLabels()
-        runner = _SavesBeforeItsStep(steps=200, checkpoint_at=None, step_sleep=0.05)
-        worker = self.worker(srv, runner, telemetry=labels)
-        with contextlib.redirect_stdout(io.StringIO()):
-            thread, out = self._run_until_progress(worker, srv, 2)
-            worker.request_shutdown()
-            thread.join(15)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(out["result"]["status"], "abandoned")
-        (posted,) = srv.bodies("checkpoints")
-        marks = (posted["metadata"]["reason"], posted["metadata"].get("emergency"))
-        self.assertEqual((posted["step"], marks), (3, ("emergency", True)))
-        self.assertEqual(labels.reasons, ["emergency"])
+        # Saved or not, the save is labelled emergency, and the run is handed back on it.
+        for put_status in (200, 400):
+            with self.subTest(put_status=put_status):
+                srv = self.server(jobs=[train_job()], put_delay_s=1.5, put_status=put_status)
+                labels = _CheckpointLabels()
+                runner = _SavesBeforeItsStep(steps=200, checkpoint_at=None, step_sleep=0.05)
+                worker = self.worker(srv, runner, telemetry=labels)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    thread, out = self._run_until_progress(worker, srv, 2)
+                    worker.request_shutdown()
+                    thread.join(15)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(out["result"]["status"], "abandoned")
+                posted = [
+                    (c["step"], c["metadata"]["reason"], c["metadata"].get("emergency"))
+                    for c in srv.bodies("checkpoints")
+                ]
+                if put_status == 200:
+                    self.assertEqual(posted, [(3, "emergency", True)])
+                    self.assertEqual((labels.reasons, labels.failed), (["emergency"], []))
+                else:
+                    self.assertEqual(posted, [])
+                    self.assertEqual((labels.reasons, labels.failed), ([], ["emergency"]))
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

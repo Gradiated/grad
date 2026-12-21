@@ -65,6 +65,7 @@ class FakeProtocolServer:
     checkpoint_status: int = 201
     # Seconds each storage PUT takes (a slow upload), and each /progress (a distant server).
     put_delay_s: float = 0.0
+    put_status: int = 200  # another status fails every blob upload, after put_delay_s
     progress_delay_s: float = 0.0
     upload_origin: str | None = None
     redirect_claim_to: str | None = None
@@ -213,6 +214,8 @@ class FakeProtocolServer:
             upload_id = path.rsplit("/", 1)[-1]
             if self.put_delay_s:
                 time.sleep(self.put_delay_s)
+            if self.put_status != 200:
+                return self._problem(self.put_status, "upload_failed")
             if int(rec.headers.get("content-length", "-1")) != len(rec.body):
                 return self._problem(400, "bad_length")
             self.uploads[upload_id] = rec.body
