@@ -1843,6 +1843,50 @@ fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() 
 }
 
 #[test]
+fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
+    let srv = MockServer::start(move |r: &Recorded| match r.path() {
+        "/oauth/token" => Reply::json(
+            200,
+            json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
+        ),
+        "/api/auth/grad/sdk-token" => Reply::json(
+            200,
+            json!({"access_token":"grada_training","expires_in":40}),
+        ),
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk-launch");
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let issue = |start: &str| {
+        sb.grad()
+            .env_remove("GRAD_SDK_SESSION")
+            .env("GRAD_SDK_PENDING_SESSION", "session-a")
+            .args([
+                "__sdk-credential",
+                "--profile=work",
+                &format!("--base-url={}", srv.url),
+            ])
+            .write_stdin(start)
+            .output()
+            .unwrap()
+    };
+    for start in ["", "0"] {
+        let out = issue(start);
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 0);
+    assert!(issue("1").status.success());
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+}
+
+#[test]
 fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
         "/oauth/token" => Reply::json(503, json!({"error":"temporarily_unavailable"})),

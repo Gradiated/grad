@@ -3,7 +3,7 @@
 use crate::{commands::Ctx, oauth};
 use serde::Deserialize;
 use std::{
-    io::IsTerminal,
+    io::{IsTerminal, Read},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -49,7 +49,19 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
     if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
     }
-    let id = std::env::var("GRAD_SDK_SESSION").map_err(|_| ())?;
+    let id = if let Ok(id) = std::env::var("GRAD_SDK_SESSION") {
+        id
+    } else {
+        // Python can abandon a stalled spawn. Wait for a single start byte
+        // before touching the profile so a superseded child cannot rotate it.
+        let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| ())?;
+        let mut start = [0];
+        let mut input = std::io::stdin().lock();
+        if input.is_terminal() || input.read_exact(&mut start).is_err() || start != *b"1" {
+            return Err(());
+        }
+        id
+    };
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)

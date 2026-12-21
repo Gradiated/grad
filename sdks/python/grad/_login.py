@@ -20,6 +20,11 @@ _T = TypeVar("_T")
 
 
 def _locked(lock: threading.RLock, action: Callable[[], _T], timeout: float = -1) -> _T:
+    # A signal handler must not enter a half-updated login or release the
+    # interrupted call's acquisition. Login transitions never nest.
+    owned = getattr(lock, "_is_owned", None)
+    if owned is not None and owned():
+        raise GradConfigError(ERROR)
     # On CPython 3.14 an interrupt can land after RLock.__enter__ acquires
     # the lock but before a with statement installs its cleanup handler.
     # Protect both native calls, including when there is no deadline.
@@ -42,9 +47,6 @@ class _Renewal(Future[str | None]):
         super().__init__()
         # Bound followers' waits separately from the lifetime of the CLI.
         self.until = time.monotonic() + _HELPER_TIMEOUT + 5
-        # Leave a full helper budget for a late start before reclaiming
-        # an abandoned handoff. A live exchange still has exclusive ownership.
-        self.retire_at = self.until + _HELPER_TIMEOUT + 5
         self.helper_lock = threading.Lock()
         self.helper_owner: threading.Thread | None = None
         self.dispatched = False
@@ -116,6 +118,8 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
 def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exiting: bool) -> None:
     # Rotation may already have consumed the old credential. Give the CLI
     # one chance to finish on exit, and tolerate one extra Ctrl-C otherwise.
+    if exiting:
+        until = min(until, time.monotonic() + 5)
     for _ in range(1 if exiting else 2):
         if child.returncode is not None or time.monotonic() >= until:
             return
@@ -130,6 +134,11 @@ def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exit
 
 def _close_helper(child: subprocess.Popen[bytes]) -> None:
     # Popen.__exit__ can wait indefinitely, including during SystemExit.
+    if child.stdin is not None:
+        try:
+            child.stdin.close()
+        except OSError:
+            pass
     if child.returncode is None:
         try:
             child.kill()
@@ -187,9 +196,7 @@ class CliLogin:
                 now = time.monotonic()
                 if now < pending.until:
                     return pending
-                if pending.helper_lock.locked() and (
-                    now < pending.retire_at or (pending.helper_owner is not None and pending.helper_owner.is_alive())
-                ):
+                if pending.helper_lock.locked() and pending.helper_owner is not None and pending.helper_owner.is_alive():
                     return pending
             pending.set_result(self._grant[0] if self._grant else None)
         self._pending = None
@@ -326,32 +333,40 @@ class CliLogin:
         if time.monotonic() >= pending.until:
             raise TimeoutError("timed out")
         child = None
-        until = float("inf")
+        until = pending.until + _HELPER_TIMEOUT
+        env = {**os.environ, "GRAD_SDK_PENDING_SESSION": self._session}
+        env.pop("GRAD_SDK_SESSION", None)
         try:
             child = subprocess.Popen(
                 [executable, *self._args],
-                env={**os.environ, "GRAD_SDK_SESSION": self._session},
-                stdin=subprocess.DEVNULL,
+                env=env,
+                stdin=subprocess.PIPE,
+                bufsize=0,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 start_new_session=os.name == "posix",
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
-            # PATH lookup or Popen itself can stall before a helper exists.
-            # Only protect a running process past the startup limit. Drain
-            # even a late launch so the CLI can finish a profile-locked save.
-            # _refresh checks ownership again before caching any result.
-            until = time.monotonic() + _HELPER_TIMEOUT
-
-            def mark_running() -> None:
+            # Popen may have stalled while a replacement took over. The CLI
+            # cannot start an exchange until it receives our confirmation.
+            def authorize() -> float:
+                now = time.monotonic()
+                if self._pending is not pending or now >= pending.until:
+                    raise TimeoutError("timed out")
                 pending.helper_owner = threading.current_thread()
+                return now + _HELPER_TIMEOUT
 
-            _locked(self._lock, mark_running)
+            until = _locked(self._lock, authorize)
+            assert child.stdin is not None
+            child.stdin.write(b"1")
+            child.stdin.close()
             output = _read_output(child, until)
             if child.returncode:
                 raise ValueError
         except (KeyboardInterrupt, SystemExit) as exc:
-            if child is not None:
+            if child is not None and pending.helper_owner is not None:
+                if child.stdin is not None:
+                    child.stdin.close()
                 _drain_after_interrupt(
                     child, min(time.monotonic() + _HELPER_TIMEOUT, until), exiting=isinstance(exc, SystemExit)
                 )

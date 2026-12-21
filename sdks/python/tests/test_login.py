@@ -336,6 +336,13 @@ class HelperTests(unittest.TestCase):
                 retry = pool.submit(login.token, deadline=time.monotonic() + 1)
                 self.assertEqual(retry.result(timeout=2), "grada_fixture")
 
+    def test_reentrant_login_cannot_release_an_outer_lock(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with login._lock:
+            with self.assertRaises(grad.GradConfigError):
+                login.token()
+            self.assertTrue(login._lock._is_owned())
+
     def test_timed_release_can_be_interrupted_before_unlock(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_cached", 60), time.monotonic())
@@ -422,13 +429,30 @@ class HelperTests(unittest.TestCase):
     def test_abandoned_handoff_is_retired_at_hard_limit(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         stale = login._pending = _Renewal()
-        stale.until = stale.retire_at = time.monotonic() - 1
+        stale.until = time.monotonic() - 1
         with stale.helper_lock, patch.object(login, "_exchange", return_value=("grada_new", 60)):
             self.assertEqual(login.token(), "grada_new")
             self.assertIsNone(stale.result(timeout=0))
         self.assertIsNone(login._pending)
 
-    def test_stalled_spawn_can_be_retried_and_late_result_is_discarded(self):
+    def test_slow_launch_cannot_start_an_exchange_after_startup_deadline(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
+            "grad._login.subprocess.Popen"
+        ) as popen, patch("grad._login._read_output") as read:
+            def slow_launch(*args, **kwargs):
+                login._pending.until = time.monotonic() - 1
+                return popen.return_value
+
+            popen.side_effect = slow_launch
+            with self.assertRaises(grad.GradConfigError):
+                login.token()
+            popen.return_value.stdin.write.assert_not_called()
+            popen.return_value.stdin.close.assert_called_once()
+            read.assert_not_called()
+            self.assertIsNone(login._pending)
+
+    def test_stalled_spawn_can_be_retried_without_authorizing_the_late_helper(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         started, release = threading.Event(), threading.Event()
         popen = subprocess.Popen
@@ -442,7 +466,8 @@ class HelperTests(unittest.TestCase):
                     raise TimeoutError
             name = "late" if late else "current"
             grant = json.dumps({"access_token": "grada_" + name, "expires_in": 120})
-            child = popen([sys.executable, "-c", f"print({grant!r})"], **kwargs)
+            script = f"import sys; sys.stdin.buffer.read(1) == b'1' and print({grant!r})"
+            child = popen([sys.executable, "-c", script], **kwargs)
             children.append(child)
             return child
 
@@ -453,7 +478,7 @@ class HelperTests(unittest.TestCase):
             try:
                 self.assertTrue(started.wait(1))
                 pending = login._pending
-                pending.until = pending.retire_at = time.monotonic() - 1
+                pending.until = time.monotonic() - 1
                 self.assertEqual(login.token(deadline=time.monotonic() + 2), "grada_current")
             finally:
                 release.set()
@@ -462,8 +487,10 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(login.token(), "grada_current")
             self.assertEqual(exchange.call_count, 2)
             self.assertEqual(len(children), 2)
+            self.assertEqual(children[0].returncode, 0)
             for child in children:
-                self.assertEqual(child.returncode, 0)
+                self.assertIsNotNone(child.returncode)
+                self.assertTrue(child.stdin.closed)
                 self.assertTrue(child.stdout.closed)
 
     def test_expired_waiter_cannot_retire_a_running_helper(self):
@@ -483,7 +510,7 @@ class HelperTests(unittest.TestCase):
             try:
                 self.assertTrue(started.wait(1))
                 pending = login._pending
-                pending.until = pending.retire_at = time.monotonic() - 1
+                pending.until = time.monotonic() - 1
                 for deadline in (None, time.monotonic() + 2):
                     with self.assertRaises(grad.GradConfigError):
                         login.token(deadline=deadline)
@@ -659,6 +686,7 @@ with login._lock, pending.helper_lock:
             def terminate_then_save(process, until):
                 if read.call_count == 1:
                     raise SystemExit(143)
+                self.assertLessEqual(until, time.monotonic() + 5)
                 process.returncode = 0
 
             with patch("grad._login._read_output", side_effect=terminate_then_save) as read:
