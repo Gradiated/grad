@@ -107,7 +107,8 @@ const MAY_LACK_SAMPLES: &[&str] = &[
 ];
 
 /// `# TYPE` families with no samples in a scrape, so a `# TYPE` line can't stand
-/// in for samples renamed under it. A histogram's samples carry its suffixes.
+/// in for samples renamed under it. A histogram's samples carry its suffixes,
+/// and a summary's are its quantiles, `_sum` and `_count`.
 fn typed_without_samples(scrape: &str) -> Vec<&str> {
     let typed = scrape.lines().filter_map(|l| l.strip_prefix("# TYPE "));
     let silent = typed.filter_map(|family| {
@@ -119,8 +120,10 @@ fn typed_without_samples(scrape: &str) -> Vec<&str> {
         };
         let sampled = scrape.lines().any(|line| {
             let rest = line.strip_prefix(name);
-            let rest = suffixes.iter().find_map(|s| rest?.strip_prefix(s));
-            rest.is_some_and(|r| r.starts_with(['{', ' ']))
+            suffixes.iter().any(|suffix| {
+                let rest = rest.and_then(|r| r.strip_prefix(suffix));
+                rest.is_some_and(|r| r.starts_with(['{', ' ']))
+            })
         });
         (!sampled).then_some(name)
     });
@@ -140,8 +143,8 @@ fn sampled(scrape: &str) -> BTreeSet<String> {
 }
 
 /// The series a scrape exports: its samples, and the families that have only
-/// a `# TYPE` line. A histogram counts by its samples alone, as Prometheus
-/// stores only its `_bucket`, `_sum` and `_count` series.
+/// a `# TYPE` line. A histogram or summary counts by its samples alone, as
+/// Prometheus stores only its suffixed series (and a summary's quantiles).
 fn exported(scrape: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for line in scrape.lines().filter(|l| !l.is_empty()) {
@@ -251,6 +254,8 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
         let value = &value[1..value.len() - 1];
         (value.starts_with("grad_") && !value.contains('$')).then(|| value.to_owned())
     };
+    // An escape could spell any name, so a quoted name may not use one.
+    let escaped = "write a quoted series name without escapes";
     let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
     for found in matcher.captures_iter(&promql) {
         let name = found[1].trim_matches('"') == "__name__";
@@ -258,6 +263,7 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
             (true, "=~") if could_match_grad(&found[3]) => {
                 return Err("match a grad_ series by its exact __name__, not by regex")
             }
+            (true, "=") if found[3].contains('\\') => return Err(escaped),
             (true, "=") => names.extend(quoted(&found[3])),
             _ => {}
         }
@@ -266,10 +272,18 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
         last = all.end();
     }
     code.push_str(&promql[last..]);
-    // A quoted string names a series only as a selector's first element.
-    let selector = Regex::new(&format!(r"\{{\s*({literal})\s*[,}}]")).unwrap();
-    names.extend(selector.captures_iter(&code).filter_map(|c| quoted(&c[1])));
-    let code = Regex::new(literal).unwrap().replace_all(&code, "\"\"");
+    // With the matchers gone, a quoted string left in a selector's braces is
+    // its name, wherever it sits.
+    let strings = Regex::new(literal).unwrap();
+    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&code) {
+        for name in strings.find_iter(selector.as_str()) {
+            if name.as_str().contains('\\') {
+                return Err(escaped);
+            }
+            names.extend(quoted(name.as_str()));
+        }
+    }
+    let code = strings.replace_all(&code, "\"\"");
     // Label names in grouping clauses, and Grafana variables, aren't series.
     let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
     let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
@@ -395,13 +409,13 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         let place = format!(
             "panel \"{}\"",
             panel["title"].as_str().unwrap_or("(untitled)")
-        ); // Its queries live outside the dashboard JSON.
+        );
+        // A library panel's queries live outside the dashboard JSON.
         let library = panel.get("libraryPanel").is_some();
         assert!(
             !library,
             "{file} ({place}): inline library panels so they're checked"
         );
-
         for target in panel["targets"].as_array().into_iter().flatten() {
             if promql(&place, &target["datasource"], &panel["datasource"]) {
                 let expr = target["expr"].as_str();
@@ -528,6 +542,9 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
     assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
     assert!(series(r#"{__name__=~"up\x7cgrad_jobs_openn"}"#).is_err());
+    assert!(series(r#"{__name__="\x67rad_x"} or {"\x67rad_y"}"#).is_err());
+    let later = r#"{kind="train", "grad_jobs_openn"} or {"grad_a", job="x", "grad_b"}"#;
+    assert_eq!(read(later), ["grad_jobs_openn", "grad_a", "grad_b"]);
     let labels =
         r#"sum by ("grad_pool") (label_replace(grad_jobs, "grad_pool", "$1", "k", "(.*)"))"#;
     assert_eq!(read(labels), ["grad_jobs"]);
@@ -540,6 +557,12 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
         Vec::<String>::new()
     );
     assert!(series(r#"{"__name__"=~"grad_.*"}"#).is_err());
+}
+
+#[test]
+fn a_summary_counts_by_sum_and_count() {
+    let scrape = "# TYPE grad_x_seconds summary\ngrad_x_seconds_sum 1\ngrad_x_seconds_count 2\n";
+    assert!(typed_without_samples(scrape).is_empty());
 }
 
 #[test]
