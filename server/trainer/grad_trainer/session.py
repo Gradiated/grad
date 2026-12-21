@@ -1340,7 +1340,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         shutil.rmtree(directory, ignore_errors=True)
         upload_id = worker._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
         bundle.unlink(missing_ok=True)
-        return upload_id, manifest
+        return upload_id, info.manifest
 
     def run_sample_batch() -> bool:
         """Claim and run one sample-lane batch; returns True if draining aborted it."""

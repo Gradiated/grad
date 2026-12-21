@@ -52,6 +52,8 @@ class TrainerLiveTests(_LiveCase):
             self.assertNotEqual(before, after)
             artifact = t.export("live-encoder").result().artifact
             self.assertEqual(artifact.format, "encoder_safetensors")
+            self.assertEqual(artifact.manifest["format_version"], 2)
+            self.assertIn("model.safetensors", artifact.manifest["files"])
         with client.trainers.create_encoder(artifact, max_cost_usd=1) as t:
             self.assertEqual(t.embed(texts).result().embeddings, after)
 
