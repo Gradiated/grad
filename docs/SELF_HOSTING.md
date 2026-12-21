@@ -434,7 +434,7 @@ metrics:
   grafanaDashboards: { enabled: true }
 ```
 
-With `REDIS_URL` configured, `/metrics` reports `grad_valkey_up` as 1 on a successful ping and 0 on failure or timeout. After startup, loss of Valkey can interrupt trainer streams while `/health/ready` continues to serve PostgreSQL-backed traffic.
+With `REDIS_URL` configured, `/metrics` reports `grad_valkey_up` as 1 on a successful ping and 0 on failure or timeout: no answer within half a second, or within the scrape's own wait if that is shorter. After startup, loss of Valkey can interrupt trainer streams while `/health/ready` continues to serve PostgreSQL-backed traffic.
 
 Every 30 seconds each API replica also opens a fresh connection and checks for PONG within three seconds. Confirm that `grad_redis_probe_last_success_timestamp_seconds` advances and `grad_redis_probe_failures_total` stays flat after networking changes. The existing connection can keep working when new connections fail.
 

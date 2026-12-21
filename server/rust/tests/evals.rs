@@ -784,7 +784,7 @@ async fn rate_limit_handoff(api: &Api, url: &str, store: &Store, calls: &Calls, 
     // The deferred job adds no demand beyond those active leases.
     assert_eq!(evals.open, evals.workers);
     assert!(!evals.jobs.contains_key("queued"));
-    assert_eq!(evals.oldest_seconds, 0.);
+    assert_eq!(evals.oldest_seconds, None);
     assert!(store.claim_eval("peer", "key", 60).await.unwrap().is_none());
     // Simulate expiry without waiting three minutes for the endpoint.
     db.execute(

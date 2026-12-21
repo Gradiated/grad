@@ -18,11 +18,7 @@ const RUN: &str = include_str!("run.sql");
 impl Store {
     pub async fn run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
         let sql = format!("{RUN} AND j.workspace_id=$1 AND j.id=$2");
-        let row = self
-            .client()
-            .await?
-            .query_opt(&sql, &[&workspace, &id])
-            .await?;
+        let row = self.db().await?.query_opt(&sql, &[&workspace, &id]).await?;
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
 
@@ -41,7 +37,7 @@ impl Store {
     pub async fn run_counts(&self, workspace: &str, q: Option<&str>) -> Result<Value, StoreError> {
         let q = search(q)?;
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 "SELECT j.status, count(*) FROM grad_jobs j JOIN grad_runs r USING(id)
@@ -72,7 +68,7 @@ impl Store {
         id: &str,
     ) -> Result<(Option<Value>, Option<String>), StoreError> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT e.examples,r.eval_report->>'fallback_model'

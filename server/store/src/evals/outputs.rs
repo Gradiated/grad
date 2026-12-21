@@ -70,7 +70,7 @@ impl Page<'_> {
 impl Store {
     pub async fn eval_outputs(&self, workspace: &str, id: &str, page: &Page<'_>) -> Result<Value> {
         let (index, model, sample) = page.key(false)?;
-        let rows=self.client().await?.query("SELECT jsonb_build_object('id',o.id,'eval_id',eval_id,'task_index',task_index,
+        let rows=self.db().await?.query("SELECT jsonb_build_object('id',o.id,'eval_id',eval_id,'task_index',task_index,
             'task_id',task_id,'model',model,'sample_index',sample_index) ||
             CASE WHEN $9 THEN '{}'::jsonb ELSE jsonb_build_object(
             'input',input,'output',output,'expected_output',expected_output,'record',record,'score',score,'scores',scores,
@@ -99,7 +99,7 @@ impl Store {
         threshold: Option<f64>,
     ) -> Result<Value> {
         let (index, model, _) = page.key(true)?;
-        let rows=self.client().await?.query("SELECT jsonb_build_object('task_index',task_index,'task_id',task_id,'model',model,
+        let rows=self.db().await?.query("SELECT jsonb_build_object('task_index',task_index,'task_id',task_id,'model',model,
             'score',round(avg(coalesce(score,0))::numeric,4),'passed',bool_or(coalesce(score,0)>=e.pass_threshold),
             'sample_scores',jsonb_agg(round(coalesce(score,0)::numeric,4) ORDER BY sample_index),
             'judge_model',e.judge_models->0,'record',(array_agg(record ORDER BY sample_index))[1])
@@ -124,7 +124,7 @@ impl Store {
         guard: &Guard<'_>,
         mut rows: Vec<Value>,
     ) -> Result<(u64, i32)> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         guard.lock(&tx, id).await?;
         let attempt = match guard {
@@ -161,7 +161,7 @@ impl Store {
     /// did not commit. The job guard still fences cancellation and other finishers.
     pub async fn due_score_finalizations(&self) -> Result<Vec<(String, String)>> {
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 "WITH due AS (
@@ -185,7 +185,7 @@ impl Store {
         id: &str,
         entries: &Value,
     ) -> Result<(i64, i64)> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         Guard::Client {
             workspace,
@@ -217,7 +217,7 @@ impl Store {
         lease: &Lease,
         entries: &Value,
     ) -> Result<u64> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         Guard::Worker(lease).lock(&tx, id).await?;
         let batch=tx.query_one("WITH updates AS (UPDATE grad_eval_outputs o SET scores=o.scores||x.scores,judge_attempt=$2,

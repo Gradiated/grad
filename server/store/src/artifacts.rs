@@ -1,4 +1,4 @@
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -38,7 +38,7 @@ impl Store {
         let latest = reference
             .strip_suffix("@latest")
             .or_else(|| (!reference.contains('@')).then_some(reference));
-        self.client()
+        self.db()
             .await?
             .query_opt(&sql, &[&workspace, &reference, &latest])
             .await?
