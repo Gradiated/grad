@@ -266,7 +266,7 @@ it("replays a 401 without waiting for an open response clone to close", async ()
   try {
     await expect(transport.json({ method: "GET", path: "/v1/models" }, { maxRetries: 0, timeoutMs: 1000 }))
       .resolves.toEqual({ ok: true });
-    expect(token).toHaveBeenLastCalledWith("grada_old");
+    expect(token).toHaveBeenLastCalledWith("grada_old", expect.any(AbortSignal));
     expect(response.bodyUsed).toBe(true);
   } finally {
     void clone.body?.cancel().catch(() => undefined);
@@ -323,6 +323,7 @@ it.skipIf(process.platform === "win32").each([
 
 it.skipIf(process.platform === "win32")("serves short requests while one proactive CLI renewal is paused", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-proactive-"));
+  const timers = vi.spyOn(globalThis, "setTimeout");
   const state = join(home, "exchange");
   const baseURL = "https://training.example";
   try {
@@ -343,10 +344,24 @@ it.skipIf(process.platform === "win32")("serves short requests while one proacti
     await vi.waitFor(() => expect(existsSync(state + ".started")).toBe(true));
     await transport.json(spec);
     expect(fetch).toHaveBeenCalledTimes(2);
+    const index = timers.mock.calls.map(([, ms]) => ms).lastIndexOf(65_000);
+    const timer = timers.mock.results[index]?.value as NodeJS.Timeout;
+    expect(timer.hasRef()).toBe(false);
+
     login.reject(original);
+    const controller = new AbortController();
+    const cancelled = transport.json(spec, { signal: controller.signal });
+    await vi.waitFor(() => expect(timer.hasRef()).toBe(true));
+    controller.abort();
+    await expect(cancelled).rejects.toMatchObject({ code: "aborted" });
+    expect(timer.hasRef()).toBe(false);
+
+    const waiting = login.token(original);
+    expect(timer.hasRef()).toBe(true);
     writeFileSync(state + ".continue", "");
-    await expect(login.token(original)).resolves.toBe("grada_rotated");
+    await expect(waiting).resolves.toBe("grada_rotated");
   } finally {
+    timers.mockRestore();
     writeFileSync(state + ".continue", "");
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
@@ -374,6 +389,12 @@ it.skipIf(process.platform === "win32")("stops reusing the cached grant on refus
         });
       } else {
         await expect(login.token(failure === "rejected" ? original : undefined)).rejects.toMatchObject({ code: "login_unavailable" });
+      }
+      if (failure === "denied") {
+        // The outstanding request receives its 401 after the cache was cleared.
+        login.reject(original);
+        writeFileSync(state, "early");
+        await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
       }
       writeFileSync(state, "outage");
       await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });

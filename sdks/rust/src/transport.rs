@@ -598,6 +598,25 @@ impl Transport {
         Error::from_status(body)
     }
 
+    // A concurrent request can update the live CLI token between selection
+    // and dispatch. Always send the bearer chosen for this attempt.
+    async fn request_token(&self, replay: Option<String>) -> Result<Option<String>> {
+        if replay.is_some() {
+            return Ok(replay);
+        }
+        if let Some(refresher) = &self.token_refresher {
+            match (refresher.refresh)(false, self.current_token()).await {
+                Ok(Some(fresh)) => {
+                    self.set_live_token(fresh.clone());
+                    return Ok(Some(fresh));
+                }
+                Err(msg) if self.api_key.is_none() => return Err(Error::Config(msg)),
+                _ => (),
+            }
+        }
+        Ok(self.current_token())
+    }
+
     /// Send with retries and the redirect policy; returns a 2xx response.
     pub async fn send(&self, req: &Req) -> Result<reqwest::Response> {
         let mut url = self.url_for(req)?;
@@ -606,22 +625,10 @@ impl Transport {
         let mut redirects = 0usize;
         let mut resent_lost = false;
         let mut refreshed_after_401 = false;
-        let mut skip_proactive_refresh = false;
+        let mut replay_token = None;
         loop {
-            if req.auth && !req.absolute {
-                if skip_proactive_refresh {
-                    skip_proactive_refresh = false;
-                } else if let Some(refresher) = &self.token_refresher {
-                    let current = self.current_token();
-                    match (refresher.refresh)(false, current).await {
-                        Ok(Some(fresh)) => self.set_live_token(fresh),
-                        Err(msg) if self.api_key.is_none() => return Err(Error::Config(msg)),
-                        _ => (),
-                    }
-                }
-            }
             let sent_token = if req.auth && !req.absolute {
-                self.current_token()
+                self.request_token(replay_token.take()).await?
             } else {
                 None
             };
@@ -656,8 +663,8 @@ impl Transport {
                                 Ok(Some(fresh))
                                     if Some(fresh.as_str()) != sent_token.as_deref() =>
                                 {
-                                    self.set_live_token(fresh);
-                                    skip_proactive_refresh = true;
+                                    self.set_live_token(fresh.clone());
+                                    replay_token = Some(fresh);
                                     continue;
                                 }
                                 Err(msg) if self.api_key.is_none() => {
@@ -973,6 +980,30 @@ fn is_cloud_bare_404(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replay_keeps_its_bearer_when_another_request_publishes_an_older_grant() {
+        let client = crate::Client::builder()
+            .base_url("https://training.example")
+            .cli_login_token("grada_old")
+            .cli_login_token_refresher(|_, _| async { Ok(Some("grada_old".into())) })
+            .build()
+            .unwrap();
+        let transport = client.t();
+        let replay = "grada_new".to_owned();
+        transport.set_live_token(replay.clone());
+        // A delayed proactive refresh finishes before the replay is built.
+        transport.request_token(None).await.unwrap();
+        assert_eq!(transport.current_token().as_deref(), Some("grada_old"));
+        assert_eq!(
+            transport
+                .request_token(Some(replay))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("grada_new")
+        );
+    }
 
     #[test]
     fn a_bare_404_from_cloud_means_cloud_training_is_unavailable() {

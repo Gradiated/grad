@@ -33,19 +33,21 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 	var pending *exchange
 	var token, denied string
 	var expiresAt time.Time
+	// A background refusal can clear the cache before a 401 arrives.
+	rejectLocked := func(rejected string) {
+		if rejected != "" && (token == "" || token == rejected) {
+			token, denied = "", rejected
+		}
+	}
 	reject := func(rejected string) {
 		mu.Lock()
 		defer mu.Unlock()
-		if token == rejected {
-			token, denied = "", rejected
-		}
+		rejectLocked(rejected)
 	}
 	login := func(ctx context.Context, rejected string) (string, error) {
 		mu.Lock()
 		// A renewal may have repopulated the cache since the 401.
-		if rejected != "" && token == rejected {
-			token, denied = "", rejected
-		}
+		rejectLocked(rejected)
 		if token != "" && time.Now().Add(30*time.Second).Before(expiresAt) {
 			cached := token
 			mu.Unlock()

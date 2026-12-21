@@ -65,6 +65,8 @@ export class CliLogin {
   #grant: { token: string; expiresAt: number } | undefined;
   #pending: Promise<string | undefined> | undefined;
   #rejected: string | undefined;
+  #timer: NodeJS.Timeout | undefined;
+  readonly #waiters = new Set<symbol>();
 
   readonly #args: string[];
   readonly #session: string;
@@ -75,23 +77,42 @@ export class CliLogin {
   }
 
   reject(token: string): void {
-    if (this.#grant?.token === token) {
+    if (!this.#grant || this.#grant.token === token) {
       this.#grant = undefined;
       this.#rejected = token;
     }
   }
 
-  async token(rejected?: string): Promise<string> {
+  async token(rejected?: string, signal?: AbortSignal): Promise<string> {
     if (rejected) this.reject(rejected);
     if (this.#grant && performance.now() + 30_000 < this.#grant.expiresAt) return this.#grant.token;
 
-    this.#pending ??= this.exchange().finally(() => { this.#pending = undefined; });
+    this.#pending ??= this.exchange().finally(() => {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+      this.#pending = undefined;
+    });
     // Let the shared exchange finish without spending the request's deadline.
     if (this.#grant && performance.now() + 5_000 < this.#grant.expiresAt) return this.#grant.token;
 
-    const fresh = await this.#pending;
-    if (fresh && this.#grant?.token === fresh && performance.now() < this.#grant.expiresAt) return fresh;
-    throw loginError();
+    // Only the phase timer keeps Node alive, and only while a request needs it.
+    const waiter = Symbol();
+    const release = () => {
+      if (this.#waiters.delete(waiter) && !this.#waiters.size) this.#timer?.unref();
+    };
+    if (!signal?.aborted) {
+      this.#waiters.add(waiter);
+      this.#timer?.ref();
+      signal?.addEventListener("abort", release, { once: true });
+    }
+    try {
+      const fresh = await this.#pending;
+      if (fresh && this.#grant?.token === fresh && performance.now() < this.#grant.expiresAt) return fresh;
+      throw loginError();
+    } finally {
+      signal?.removeEventListener("abort", release);
+      release();
+    }
   }
 
   private async exchange(): Promise<string | undefined> {
@@ -110,7 +131,6 @@ export class CliLogin {
       let confirmedAt: number | undefined;
       const output = await new Promise<string | undefined>((resolve, reject) => {
         const child = execFile(cli, this.#args, { env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
-          clearTimeout(timer);
           if (confirmedAt !== undefined && error?.code === 6 && stdout === "+") resolve(undefined);
           else if (error || confirmedAt === undefined) reject(new Error("Grad login failed"));
           else resolve(stdout.slice(1));
@@ -118,7 +138,6 @@ export class CliLogin {
 
         launched = child.pid !== undefined;
         const stop = () => {
-          clearTimeout(timer);
           child.kill("SIGKILL");
           child.stdout?.destroy();
           child.stderr?.destroy();
@@ -127,6 +146,12 @@ export class CliLogin {
 
         const startupDeadline = performance.now() + LOGIN_PHASE_MS;
         const timer = setTimeout(stop, LOGIN_PHASE_MS);
+        this.#timer = timer;
+        if (!this.#waiters.size) timer.unref();
+        child.unref();
+        for (const pipe of child.stdio) {
+          if (pipe && "unref" in pipe && typeof pipe.unref === "function") pipe.unref();
+        }
         child.stdin?.on("error", () => {
           if (confirmedAt === undefined) stop();
         });

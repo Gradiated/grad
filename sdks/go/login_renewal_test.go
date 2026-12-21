@@ -105,6 +105,18 @@ func TestRenewalFallback(t *testing.T) {
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
+			if failure == "denied" {
+				// The outstanding request receives its 401 after the cache was cleared.
+				reject(original)
+				set("early")
+				if _, err := login(ctx, ""); err == nil {
+					t.Fatal("late rejection was forgotten after a background refusal")
+				}
+				set("early")
+				if _, err := login(ctx, original); err == nil {
+					t.Fatal("replay reused a reissued grant")
+				}
+			}
 			set("outage")
 			if _, err := login(ctx, ""); err == nil {
 				t.Fatal("stale grant restored")

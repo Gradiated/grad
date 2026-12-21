@@ -467,7 +467,7 @@ export interface TransportOptions {
   /** A resolved root can end in a meaningful slash after /v1 was removed. */
   baseURLResolved?: boolean;
   /** Resolve a short-lived bearer. On 401 replace only the rejected grant. */
-  login?: { token(rejected?: string): Promise<string>; reject?(token: string): void } | undefined;
+  login?: { token(rejected?: string, signal?: AbortSignal): Promise<string>; reject?(token: string): void } | undefined;
   /** A key, or a resolver (called once per request) for lazily loaded credentials. */
   apiKey?: string | (() => Promise<string | undefined>) | undefined;
   timeoutMs?: number | undefined;
@@ -727,7 +727,7 @@ export class Transport implements TransportLike {
         if (Number.isFinite(remaining)) timer = setTimeout(() => controller.abort(TIMEOUT), remaining);
 
         if (login) {
-          sentGrant = await this.waitForLogin(login.token(rejected), controller.signal);
+          sentGrant = await this.waitForLogin(login.token(rejected, controller.signal), controller.signal);
           if (controller.signal.aborted || performance.now() >= deadline) throw TIMEOUT;
           headers.set("Authorization", "Bearer " + sentGrant);
         }
