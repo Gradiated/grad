@@ -177,7 +177,7 @@ def timed_request(
     lock = threading.Lock()
     state: dict[str, Any] = {
         "abandoned": False, "killed": False, "closing": False, "done": False,
-        "drain": False, "timer": None, "response": None, "extensions": None,
+        "drain": False, "timer": None, "response": None, "pending": None,
     }
     if deadline - time.monotonic() <= 0:
         slots.release()
@@ -190,25 +190,42 @@ def timed_request(
             state["killed"] = True
             if state["closing"] or state["done"]:
                 return  # The connection is back in the pool, or about to be: not ours to close.
-            resp, extensions = state["response"], state["extensions"]
-            stream = resp.extensions.get("network_stream") if resp is not None else _pending_stream(http, url, extensions)
-            _shutdown_stream(stream)
+            resp = state["response"]
+            if resp is not None:
+                _shutdown_stream(resp.extensions.get("network_stream"))
+            elif state["pending"] is not None:
+                _shutdown_stream(_pending_stream(http, state["pending"]))
 
     def send() -> httpx.Response:
         """Send the request; once more, at once, if a reused connection turns out to have been
         dropped before any answer."""
         for attempt in range(2):
             used = {"traced": False, "connected": False}
+            setup_stream: Any = None
 
             def trace(event: str, info: Mapping[str, Any]) -> None:
+                nonlocal setup_stream
                 used["traced"] = True
                 used["connected"] |= ".connect_" in event  # connect_tcp, connect_unix_socket, socks.connect_tcp
-                # Stop before writing, but never interrupt httpcore's response_closed
-                # or other cleanup events: they release the connection to the pool.
-                if state["killed"] and event.endswith((
-                    ".connect_tcp.started", ".connect_unix_socket.started",
-                    ".start_tls.started", ".send_request_headers.started",
+                if event.endswith((".connect_tcp.complete", ".connect_unix_socket.complete", ".start_tls.complete")):
+                    setup_stream = info.get("return_value")
+                elif event.endswith(".send_request_headers.started"):
+                    # Pool assignment alone doesn't mean we own this connection.
+                    # HTTP/1.1 has now claimed it exclusively for this request.
+                    with lock:
+                        if state["killed"]:
+                            raise TimeoutError("timed out")
+                        if event.startswith("http11."):
+                            state["pending"] = request
+                elif event.endswith(".response_closed.started"):
+                    with lock:
+                        state["pending"] = None
+                elif state["killed"] and event.endswith((
+                    ".connect_tcp.started", ".connect_unix_socket.started", ".start_tls.started",
                 )):
+                    # Between connect and TLS the pool cannot yet close the raw stream.
+                    if event.endswith(".start_tls.started") and setup_stream is not None:
+                        setup_stream.close()
                     raise TimeoutError("timed out")
 
             left = limit - time.monotonic()
@@ -218,14 +235,14 @@ def timed_request(
                 method, url, headers=headers, content=content, timeout=httpx.Timeout(left if attempt_timeout is None else attempt_timeout),
                 extensions={"trace": trace},
             )
-            with lock:
-                state["extensions"] = request.extensions
             try:
                 return http.send(request, stream=True)
             except STALE_CONNECTION_ERRORS:
                 reused = used["traced"] and not used["connected"]
                 if attempt_timeout is not None or attempt or not reused or state["abandoned"] or time.monotonic() >= deadline:
                     raise
+            finally:
+                setup_stream = None
         raise AssertionError("unreachable")
 
     def run() -> None:
@@ -233,11 +250,14 @@ def timed_request(
             resp = send()
             try:
                 with lock:
+                    state["pending"] = None
                     state["response"] = resp
                     state["closing"] = resp.is_closed
                 if resp.is_stream_consumed:  # Already read (a mock transport).
                     outcome["value"] = resp
                     return
+                if resp.is_closed:
+                    raise httpx.StreamClosed()
                 body = bytearray()
                 try:
                     # iter_raw() closes on exhaustion. Keep ownership until the
@@ -247,7 +267,8 @@ def timed_request(
                         body += chunk
                         if state["killed"] or time.monotonic() >= limit:
                             raise TimeoutError("timed out")
-                except httpx.TransportError:
+                except httpx.TransportError as exc:
+                    exc.request = resp.request
                     if attempt_timeout is None or resp.is_success:
                         raise
                     # Match Transport._execute: status and Retry-After still apply
@@ -304,18 +325,14 @@ def timed_request(
     return outcome["value"], deadline
 
 
-def _pending_stream(http: httpx.Client, url: str, extensions: Any) -> Any:
-    """The network stream of the pooled connection carrying the request whose extensions are
-    ``extensions`` before its response arrives (httpcore internals; ``None`` when it can't be
-    found: another transport, or no connection yet)."""
-    if extensions is None:
-        return None
+def _pending_stream(http: httpx.Client, request: httpx.Request) -> Any:
+    """Find a claimed HTTP/1.1 stream before response headers arrive, if using httpcore."""
     try:
         # Select the same mount as HTTPX, including environment proxies.
-        transport = http._transport_for_url(httpx.URL(url))
+        transport = http._transport_for_url(request.url)
         pool = transport._pool  # type: ignore[attr-defined]
         for pending in list(pool._requests):
-            if pending.request.extensions is extensions:
+            if pending.request.extensions is request.extensions:
                 # A forwarding proxy wraps the HTTP connection one level deeper.
                 connection = pending.connection
                 for _ in range(3):

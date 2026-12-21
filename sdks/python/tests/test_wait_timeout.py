@@ -251,10 +251,10 @@ class ImportWaitTests(unittest.TestCase):
             thread.start()
             proxy = httpx.HTTPTransport(proxy=f"http://127.0.0.1:{server.server_port}")
             try:
-                with httpx.Client(mounts={"http://": proxy}, trust_env=False) as http:
+                with httpx.Client(base_url="http://example.test", mounts={"http://example.test": proxy}, trust_env=False) as http:
                     with self.assertRaises(TimeoutError):
                         timed_request(
-                            http, "GET", "http://example.test/status", headers={}, content=None,
+                            http, "GET", "/status", headers={}, content=None,
                             deadline=time.monotonic() + 0.3, slots=Slots(1), attempt_timeout=2,
                         )
                     self.assertTrue(disconnected.wait(1))
@@ -262,3 +262,39 @@ class ImportWaitTests(unittest.TestCase):
                 stop.set()
                 server.shutdown()
                 thread.join()
+
+    def test_late_tcp_connect_is_closed_before_tls(self) -> None:
+        import socket
+        from unittest.mock import patch
+
+        from grad.deployed import Slots, timed_request
+
+        slots = Slots(1)
+        connecting = threading.Event()
+        resume = threading.Event()
+
+        def connect(*args, **kwargs):
+            connecting.set()
+            resume.wait(3)
+            return sock
+
+        with (
+            socket.socket() as sock,
+            httpx.Client(trust_env=False) as http,
+            patch("socket.create_connection", connect),
+            patch("grad.deployed._pending_stream") as lookup,
+        ):
+            try:
+                with self.assertRaises(TimeoutError):
+                    timed_request(
+                        http, "GET", "https://example.test/status", headers={}, content=None,
+                        deadline=time.monotonic() + 0.3, slots=slots, attempt_timeout=1,
+                    )
+                self.assertTrue(connecting.is_set())
+                lookup.assert_not_called()  # No HTTP request has claimed this socket yet.
+            finally:
+                resume.set()
+            # Wait for the worker to exit, keeping a reference so GC cannot hide a leak.
+            slots.acquire(deadline=time.monotonic() + 2)
+            slots.release()
+            self.assertEqual(sock.fileno(), -1)
