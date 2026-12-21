@@ -266,7 +266,24 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     // An escape could spell any name, so a quoted name may not use one.
     let escaped = "write a quoted series name without escapes";
     let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
-    for found in matcher.captures_iter(&mask(&promql)) {
+    // A selector reads the series it names: a metric before its braces, a
+    // quoted name inside, or a positive `__name__` matcher. One with none of
+    // these (`{job="x"}`, `{__name__!~"kube_.*"}`) reads every series.
+    let masked = mask(&promql);
+    let named = Regex::new(&format!(
+        r#"(^|[{{,])\s*({literal})\s*([,}}]|$)|(__name__|"__name__"|'__name__'|`__name__`)\s*=~?\s*["'`]"#
+    ))
+    .unwrap();
+    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&masked) {
+        let before = masked[..selector.start()].trim_end();
+        let variable = before.ends_with('$');
+        let metric = before.ends_with(|c: char| c.is_ascii_alphanumeric() || "_:".contains(c));
+        let inner = &promql[selector.start() + 1..selector.end() - 1];
+        if !variable && !metric && !named.is_match(inner) {
+            return Err("name the series a selector reads");
+        }
+    }
+    for found in matcher.captures_iter(&masked) {
         let text = |i| &promql[found.get(i).unwrap().range()];
         let (label, op, value) = (text(1), &found[2], text(3));
         // An escape could spell `__name__`, so a quoted label name can't use one.
@@ -473,7 +490,14 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         if promql(&place, &variable["datasource"], &Value::Null) {
             let query = &variable["query"];
             let query = query["query"].as_str().or(query.as_str());
-            read(file, &place, query.unwrap_or_else(|| missing(&place)));
+            let query = query.unwrap_or_else(|| missing(&place));
+            // `metrics(regex)` lists series by a name regex, which can't be checked.
+            let listing = query.trim_start().starts_with("metrics(");
+            assert!(
+                !listing,
+                "{file} ({place}): name the series, not metrics(…)"
+            );
+            read(file, &place, query);
         }
     }
     for annotation in dashboard["annotations"]["list"]
@@ -581,6 +605,12 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
     assert!(series(r#"{__name__=~"kube_pod_info${extra:raw}"}"#).is_err());
     assert_eq!(read("sum(grad_) + cluster:grad_queue"), ["grad_"]);
+    assert!(series(r#"count by (__name__) ({__name__!~"kube_.*"})"#).is_err());
+    assert!(series(r#"sum({namespace="x"})"#).is_err());
+    assert_eq!(
+        read(r#"{"grad_a", job="x"} + {job="x", __name__="grad_b"}"#),
+        ["grad_b", "grad_a"]
+    );
     assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
     assert!(series(r#"{__name__=~"up\x7cgrad_jobs_openn"}"#).is_err());
     assert!(series(r#"{__name__="\x67rad_x"}"#).is_err());
