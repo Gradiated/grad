@@ -1152,6 +1152,7 @@ components:
           type: string
           enum:
             - json
+            - json_fenced
             - non_empty
             - exact_match
             - final_number

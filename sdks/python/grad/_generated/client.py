@@ -892,7 +892,7 @@ EvalRubricItem = TypedDict(
         "weight": "NotRequired[float]",
         "pattern": "NotRequired[str]",
         "flags": "NotRequired[str]",
-        "validator": "NotRequired[Literal['json', 'non_empty', 'exact_match', 'final_number', 'choice', 'math_equivalence', 'ifeval']]",
+        "validator": "NotRequired[Literal['json', 'json_fenced', 'non_empty', 'exact_match', 'final_number', 'choice', 'math_equivalence', 'ifeval']]",
         "model": "NotRequired[str]",
         "prompt": "NotRequired[str]",
         "runtime": "NotRequired[Literal['local']]",

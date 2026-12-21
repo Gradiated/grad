@@ -63,29 +63,40 @@ _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
 
 
-_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE)
+_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE | re.ASCII)
+_LEADING_THINK_RE = re.compile(r"^(?:\s*<think>[\s\S]*?</think>)+")
+
+
+def _reject_constant(name: str) -> None:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _parses_as_json(text: str) -> bool:
+    """Strict JSON check matching the eval scorer: no NaN/Infinity, and never raises on deep nesting."""
+    try:
+        json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def json_fenced_valid(output: str) -> bool:
-    """Return True if output is valid JSON or a single ```/```json fenced block of valid JSON."""
-    text = output.strip()
+    """Return True if output is valid JSON or a single ```/```json fenced block of valid JSON.
+
+    Leading ``<think>...</think>`` blocks are ignored, like the eval scorer does.
+    """
+    text = _LEADING_THINK_RE.sub("", output).strip()
     if not text:
         return False
     if text.startswith("```"):
         match = _JSON_FENCE_OPEN_RE.match(text)
         if match is None or not text.endswith("```"):
             return False
-        body = text[match.end() : -3]
-        if "```" in body:
-            return False
-        candidate = body.strip()
+        # A second fence or trailing prose makes the body invalid JSON; backticks inside strings are fine.
+        candidate = text[match.end() : -3].strip()
     else:
         candidate = text
-    try:
-        json.loads(candidate)
-    except ValueError:
-        return False
-    return True
+    return _parses_as_json(candidate)
 
 
 def normalize_validator(name: str | None) -> str:
@@ -506,14 +517,7 @@ def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, 
     if canonical == "contains":
         return canonical, lambda output, ref: 1.0 if ref is not None and ref.strip() and ref.strip() in output else 0.0
     if canonical == "json":
-        def _json_valid(output: str, _ref: str | None) -> float:
-            try:
-                json.loads(output.strip())
-            except ValueError:
-                return 0.0
-            return 1.0
-
-        return canonical, _json_valid
+        return canonical, lambda output, _ref: 1.0 if _parses_as_json(output.strip()) else 0.0
     if canonical == "json_fenced":
         return canonical, lambda output, _ref: 1.0 if json_fenced_valid(output) else 0.0
     if canonical == "non_empty":

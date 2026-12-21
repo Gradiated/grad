@@ -25,19 +25,21 @@ from typing import Any
 from ._errors import NotAvailableInV0Error
 
 __all__ = [
+    "JSON",
+    "SQL",
     "ExactMatch",
     "IFEval",
-    "JSON",
+    "JSONFenced",
     "JSONSchema",
     "MathEquivalence",
     "NonEmpty",
     "NumericMatch",
     "Regex",
-    "SQL",
     "TypeScriptAST",
     "Validator",
     "exact_match",
     "ifeval",
+    "json_fenced",
     "json_valid",
     "math_equivalence",
     "non_empty",
@@ -47,6 +49,7 @@ __all__ = [
 _PY_ONLY_REGEX = re.compile(r"\(\?P[<=>]|\(\?#|\\[AZz]|\(\?[aLx]")
 _FOUR_PLACES = decimal.Decimal("0.0001")
 _LEADING_THINK_RE = re.compile(r"^(?:\s*<think>[\s\S]*?</think>\s*)+")
+_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE | re.ASCII)
 
 
 def _strip_leading_think(text: str) -> str:
@@ -1609,6 +1612,38 @@ class JSON(Validator):
         return 1.0
 
 
+def _reject_json_constant(name: str) -> None:
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
+def _json_fenced_valid(text: str) -> bool:
+    text = _strip_leading_think(text).strip()
+    if not text:
+        return False
+    if text.startswith("```"):
+        match = _JSON_FENCE_OPEN_RE.match(text)
+        if match is None or not text.endswith("```"):
+            return False
+        text = text[match.end() : -3].strip()
+    try:
+        json.loads(text, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+class JSONFenced(Validator):
+    """1.0 when the output is JSON, bare or in a single ```json fenced block with nothing around it."""
+
+    validator = "json_fenced"
+    default_name = "valid_json_fenced"
+
+    def __call__(self, output: Any, expected: Any = None) -> float:
+        """Score ``output`` locally."""
+        text, _ = _text_and_expected(output, expected)
+        return 1.0 if _json_fenced_valid(text) else 0.0
+
+
 class NonEmpty(Validator):
     """1.0 when the trimmed output is not empty."""
 
@@ -1747,6 +1782,11 @@ def JSONSchema(*args: Any, **kwargs: Any) -> Validator:
 def json_valid() -> Validator:
     """Alias of :class:`JSON`."""
     return JSON()
+
+
+def json_fenced() -> Validator:
+    """Alias of :class:`JSONFenced`."""
+    return JSONFenced()
 
 
 def non_empty() -> Validator:

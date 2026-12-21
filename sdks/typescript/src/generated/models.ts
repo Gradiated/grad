@@ -977,7 +977,7 @@ export interface EvalRubricItem {
   weight?: number | undefined;
   pattern?: string | undefined;
   flags?: string | undefined;
-  validator?: "json" | "non_empty" | "exact_match" | "final_number" | "choice" | "math_equivalence" | "ifeval" | undefined;
+  validator?: "json" | "json_fenced" | "non_empty" | "exact_match" | "final_number" | "choice" | "math_equivalence" | "ifeval" | undefined;
   model?: string | undefined;
   prompt?: string | undefined;
   /** Code scorers always run in the SDK process (`local`); the eval waits in `awaiting_scores` until the SDK posts their scores. */

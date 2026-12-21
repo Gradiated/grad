@@ -104,6 +104,13 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(is_fenced('```python\n{"a": 1}\n```', None), 0.0)
         self.assertEqual(is_fenced('```json\n{bad}\n```', None), 0.0)
         self.assertEqual(is_fenced('   ', None), 0.0)
+        # Matches the eval scorer: think blocks stripped, backticks in strings allowed, strict JSON
+        self.assertEqual(is_fenced('<think>plan</think>\n```json\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```json\n{"snippet": "```py\\nprint(1)\\n```"}\n```', None), 1.0)
+        self.assertEqual(is_fenced('{"score": NaN}', None), 0.0)
+        self.assertEqual(is_fenced('```j\u017fon\n{"a": 1}\n```', None), 0.0)
+        self.assertEqual(is_fenced("[" * 100_000, None), 0.0)
+        self.assertEqual(is_json("[" * 100_000, None), 0.0)
 
         _, non_empty = build_validator("non_empty")
         self.assertEqual(non_empty("hi", None), 1.0)

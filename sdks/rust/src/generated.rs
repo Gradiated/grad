@@ -1440,6 +1440,7 @@ string_enum! {
     /// Allowed values of `EvalRubricItemValidator`.
     EvalRubricItemValidator {
         Json => "json",
+        JsonFenced => "json_fenced",
         NonEmpty => "non_empty",
         ExactMatch => "exact_match",
         FinalNumber => "final_number",

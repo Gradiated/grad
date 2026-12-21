@@ -860,17 +860,18 @@ fn is_valid_json_fenced(raw: &str) -> bool {
         let Some(nl_pos) = rest.find('\n') else {
             return false;
         };
-        let lang = rest[..nl_pos].trim_end_matches('\r').trim();
+        let lang = rest[..nl_pos]
+            .strip_suffix('\r')
+            .unwrap_or(&rest[..nl_pos])
+            .trim_matches([' ', '\t']);
         if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
             return false;
         }
-        let after_open = &rest[nl_pos + 1..];
-        let Some(body) = after_open.strip_suffix("```") else {
+        // A second fence or trailing prose makes the body invalid JSON, so no extra fence check is
+        // needed, and backticks inside JSON strings stay allowed.
+        let Some(body) = rest[nl_pos + 1..].strip_suffix("```") else {
             return false;
         };
-        if body.contains("```") {
-            return false;
-        }
         body.trim()
     } else {
         text
@@ -1100,8 +1101,10 @@ mod tests {
             "```JSON\n{\"a\": 1}\n```",
             "```\n{\"a\": 1}\n```",
             "```  json  \r\n{\"a\": 1}\r\n```",
+            "```json\n{\"snippet\": \"```py\\nprint(1)\\n```\"}\n```",
+            "<think>plan</think>\n```json\n{\"a\": 1}\n```",
         ] {
-            assert!(is_valid_json_fenced(ok), "expected valid: {ok:?}");
+            assert!(is_valid_json_fenced(strip_think(ok)), "expected valid: {ok:?}");
         }
         for bad in [
             "Here is JSON:\n```json\n{\"a\": 1}\n```",
@@ -1110,9 +1113,11 @@ mod tests {
             "```json\n{\"a\": 1}",
             "```python\n{\"a\": 1}\n```",
             "```json\n{bad}\n```",
+            "```\u{a0}json\n{\"a\": 1}\n```",
+            "{\"score\": NaN}",
             "   ",
         ] {
-            assert!(!is_valid_json_fenced(bad), "expected invalid: {bad:?}");
+            assert!(!is_valid_json_fenced(strip_think(bad)), "expected invalid: {bad:?}");
         }
     }
 }

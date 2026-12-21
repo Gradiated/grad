@@ -1967,6 +1967,7 @@ type EvalRubricItemValidator string
 // Values of EvalRubricItemValidator.
 const (
 	EvalRubricItemValidatorJSON            EvalRubricItemValidator = "json"
+	EvalRubricItemValidatorJSONFenced      EvalRubricItemValidator = "json_fenced"
 	EvalRubricItemValidatorNonEmpty        EvalRubricItemValidator = "non_empty"
 	EvalRubricItemValidatorExactMatch      EvalRubricItemValidator = "exact_match"
 	EvalRubricItemValidatorFinalNumber     EvalRubricItemValidator = "final_number"
