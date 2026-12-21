@@ -28,13 +28,22 @@ def _windows_cli(path: str) -> str:
         padded = entry.strip(" \t")
         directory = padded[1:-1] if padded.startswith('"') and padded.endswith('"') else entry
         directory = directory.lstrip(" \t")
-        # Only extended-length paths treat trailing ASCII spaces as literal.
-        if not directory.startswith("\\\\?\\"):
-            directory = directory.rstrip(" \t")
         if not Path(directory).is_absolute():
             continue
-        candidate = os.path.join(directory, "grad.exe")
-        if os.path.isfile(candidate) and not os.path.samefile(directory, os.curdir):
+        # Keep the trailing separator so the directory is a non-final
+        # component for both the executable lookup and the current-dir check.
+        prefix = os.path.join(directory, "")
+        candidate = prefix + "grad.exe"
+        if not os.path.isfile(candidate):
+            # Only ordinary PATH entries allow a padding fallback.
+            trimmed = directory.rstrip(" \t")
+            if trimmed == directory or directory.startswith("\\\\?\\"):
+                continue
+            prefix = os.path.join(trimmed, "")
+            candidate = prefix + "grad.exe"
+            if not os.path.isfile(candidate):
+                continue
+        if not os.path.samefile(prefix, os.curdir):
             return candidate
     raise FileNotFoundError("Grad CLI unavailable")
 

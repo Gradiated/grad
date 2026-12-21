@@ -58,26 +58,30 @@ class HelperTests(unittest.TestCase):
                 os.chdir(previous)
 
     def test_windows_lookup_distinguishes_padding_from_literal_spaces(self):
-        directory = r"\\?\C:\Tools\Grad "
-        binary = os.path.join(directory, "grad.exe")
+        ordinary = r"C:\Tools\Grad"
+        extended = r"\\?\C:\Tools\Grad"
+        installations = {os.path.join(ordinary, "grad.exe"), os.path.join(extended, "grad.exe")}
         with (
             patch("grad._login_cli.Path", PureWindowsPath),
-            patch("os.path.isfile", return_value=True) as exists,
+            patch("os.path.isfile", side_effect=installations.__contains__),
             patch("os.path.samefile", return_value=False),
         ):
-            ordinary = r"C:\Tools\Grad"
             for entry in (ordinary + "\t", ordinary + " ", f'"{ordinary}  "'):
                 with self.subTest(entry=entry):
                     self.assertEqual(_windows_cli(entry), os.path.join(ordinary, "grad.exe"))
 
-            for entry in (f'  "{directory}"  ', directory, "  " + directory):
-                with self.subTest(entry=entry):
-                    self.assertEqual(_windows_cli(entry), binary)
-
-            # A different installation in the unspaced directory is not a fallback.
-            exists.side_effect = lambda path: path == os.path.join(directory.rstrip(), "grad.exe")
+            # Extended paths have no padding fallback.
             with self.assertRaises(FileNotFoundError):
-                _windows_cli(f'"{directory}"')
+                _windows_cli(f'"{extended} "')
+
+            # When both installations exist, the literal directory wins.
+            for base in (ordinary, extended):
+                directory = base + " "
+                binary = os.path.join(directory, "grad.exe")
+                installations.add(binary)
+                for entry in (f'  "{directory}"  ', directory, "  " + directory):
+                    with self.subTest(entry=entry):
+                        self.assertEqual(_windows_cli(entry), binary)
 
     def test_session_hint_does_not_override_other_credentials(self):
         with (
