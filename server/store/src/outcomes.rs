@@ -2,8 +2,8 @@
 //! Its caller records them once the transaction commits, so a rolled-back
 //! finish is never counted. A status or error code a kind newly reaches also
 //! goes in `metrics::REACHABLE_OUTCOMES`, so its series starts at 0.
-use crate::{metrics, StoreError};
-use deadpool_postgres::{tokio_postgres::Row, Transaction};
+use crate::{db::Transaction, metrics, StoreError};
+use deadpool_postgres::tokio_postgres::Row;
 
 /// Why a job failed when its row doesn't say. As the TypeScript server's
 /// `failureCode`, an artifact import's code comes first, then a failure count

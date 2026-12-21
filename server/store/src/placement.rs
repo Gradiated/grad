@@ -240,7 +240,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 // The response identifies leases, not hosts. A shared ID

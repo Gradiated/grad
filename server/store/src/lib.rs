@@ -29,6 +29,7 @@ mod artifacts;
 mod blobs;
 mod connection;
 mod datasets;
+pub mod db;
 mod events;
 mod jobs;
 mod migrations;
@@ -170,6 +171,15 @@ impl Store {
         Ok(store)
     }
 
+    /// A session whose queries reach grad_db_query_* metrics.
+    pub async fn db(&self) -> Result<db::Client, StoreError> {
+        db::checkout(&self.pool)
+            .await
+            .map_err(|_| StoreError::Unavailable)
+    }
+
+    /// A session outside the query metrics, for migrations, which detach it
+    /// from the pool. Everything else uses [`Store::db`].
     pub async fn client(&self) -> Result<Client, StoreError> {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
     }
@@ -198,14 +208,14 @@ impl Store {
     where
         T: tokio_postgres::types::ToSql + Sync + Send + 'static,
     {
-        let client = self.client().await?;
+        let client = self.db().await?;
         tokio::spawn(async move {
             let mut reusable = false;
             let lookup = async {
                 // Install both limits in the BEGIN round trip. If the socket
                 // disappears before ROLLBACK, PostgreSQL releases idle locks.
                 client
-                    .batch_execute(
+                    .control(
                         "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '3s';
                      SET LOCAL statement_timeout = '2500ms'",
                     )
@@ -215,24 +225,24 @@ impl Store {
                     .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync));
                 let result = client.query_opt(&sql, &args).await;
                 // Preserve query errors even if cleanup also fails.
-                let cleanup = client.batch_execute("ROLLBACK").await;
+                let cleanup = client.control("ROLLBACK").await;
                 reusable = cleanup.is_ok();
                 let row = result?;
                 cleanup?;
                 Ok::<_, tokio_postgres::Error>(row)
             };
-            let result = tokio::time::timeout(deadline, lookup).await;
+            let result = db::watchdog(deadline, lookup).await;
             if !reusable {
-                drop(Client::take(client));
+                client.discard();
             }
             match result {
-                Ok(Ok(row)) => Ok(row),
-                Ok(Err(err)) => {
+                Some(Ok(row)) => Ok(row),
+                Some(Err(err)) => {
                     let code = err.code().map_or("transport", |code| code.code());
                     eprintln!("Cloud auth lookup failed ({code})");
                     Err(StoreError::Unavailable)
                 }
-                Err(_) => {
+                None => {
                     eprintln!("Cloud auth lookup deadline exceeded");
                     Err(StoreError::Unavailable)
                 }
@@ -245,7 +255,7 @@ impl Store {
     /// Readiness follows durable storage. A Valkey outage degrades live
     /// streams and notifications, but PostgreSQL-backed routes can still serve.
     pub async fn health(&self) -> Result<(), StoreError> {
-        self.client().await?.simple_query("SELECT 1").await?;
+        self.db().await?.simple_query("SELECT 1").await?;
         Ok(())
     }
 
@@ -258,7 +268,7 @@ impl Store {
     }
 
     pub async fn key_by_hash(&self, hex_sha256: &str) -> Result<Option<WorkspaceKey>, StoreError> {
-        let row = self.client().await?.query_opt(
+        let row = self.db().await?.query_opt(
             "SELECT name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
             &[&hex_sha256],
         ).await?;

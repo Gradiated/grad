@@ -35,7 +35,7 @@ fn benchmark_metadata(name: &str) -> Option<Value> {
 
 /// Activate the last benchmark covered by this publication.
 pub(crate) async fn publish_benchmark(
-    tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
+    tx: &crate::db::Transaction<'_>,
     ds: &str,
     previous: i32,
     version: i32,
@@ -93,7 +93,7 @@ impl Store {
     ) -> Result<Value> {
         let artifact = payload.get("artifact").is_some();
         let fingerprint = hash(payload.to_string());
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let row=tx.query_opt(
             "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at)
@@ -117,7 +117,7 @@ impl Store {
     pub async fn import_record(&self, ws: &str, id: &str, artifact: bool) -> Result<Option<Value>> {
         let public = if artifact { ARTIFACT_IMPORT } else { IMPORT };
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 &format!("{public} AND j.workspace_id=$1 AND j.id=$2"),
@@ -187,7 +187,7 @@ impl Store {
         Ok((dest, size, rows))
     }
     pub async fn claim_import(&self, req: &Value) -> Result<Option<Value>> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let lease = req["lease_seconds"].as_i64().unwrap_or(120).clamp(10, 3600) as i32;
         let expired = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),lease_expires_at=NULL,
@@ -237,7 +237,7 @@ impl Store {
                 let old:&str=row.try_get(3)?;
                 let converted=self.convert_legacy_part(ws,text(&payload,"dataset_id")?,old,row.try_get(4)?).await;
                 if matches!(converted,Err(StoreError::Unavailable)) {return Ok(None);}
-                let mut client=self.client().await?;
+                let mut client=self.db().await?;
                 let tx=client.transaction().await?;
                 if let Ok((key,bytes,rows))=converted {
                     tx.execute("UPDATE grad_dataset_parts SET key=$2,bytes=$3,rows=$4,format='parquet'
@@ -334,13 +334,13 @@ impl Store {
         Ok(Some(job))
     }
     pub async fn import_lease(&self, id: &str, req: &Value) -> Result<String> {
-        let row=self.client().await?.query_opt("SELECT workspace_id FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
+        let row=self.db().await?.query_opt("SELECT workspace_id FROM grad_jobs WHERE id=$1 AND kind='import' AND status='running'
             AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now()",
             &[&id,&integer(req,"attempt")?,&text(req,"worker_id")?,&text(req,"worker_key")?]).await?.ok_or(StoreError::Conflict)?;
         Ok(row.try_get(0)?)
     }
     pub async fn import_heartbeat(&self, id: &str, req: &Value) -> Result<Value> {
-        let row=self.client().await?.query_opt("UPDATE grad_jobs SET lease_expires_at=now()+make_interval(secs=>lease_seconds),updated_at=now()
+        let row=self.db().await?.query_opt("UPDATE grad_jobs SET lease_expires_at=now()+make_interval(secs=>lease_seconds),updated_at=now()
             WHERE id=$1 AND kind='import' AND status='running' AND attempt=$2 AND worker_id=$3 AND worker_key=$4 AND lease_expires_at>now()
             RETURNING to_jsonb(lease_expires_at)",&[&id,&integer(req,"attempt")?,&text(req,"worker_id")?,&text(req,"worker_key")?]).await?.ok_or(StoreError::Conflict)?;
         Ok(
@@ -364,7 +364,7 @@ impl Store {
         }
         // A lost acknowledgement must not cause another full object scan.
         if self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT 1 FROM grad_dataset_parts WHERE job_id=$1
@@ -391,7 +391,7 @@ impl Store {
         self.objects()?
             .validate_upload(&key, &upload, rows, size as u64)
             .await?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let job = lock(&tx, id, req).await?;
         let data: Value = job.try_get("payload")?;
@@ -409,7 +409,7 @@ impl Store {
     }
 
     pub async fn import_complete(&self, id: &str, req: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let mut tx = client.transaction().await?;
         let job = lock(&tx, id, req).await?;
         let ws: &str = job.try_get("workspace_id")?;
@@ -607,7 +607,7 @@ impl Store {
 }
 
 async fn lock(
-    tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
+    tx: &crate::db::Transaction<'_>,
     id: &str,
     req: &Value,
 ) -> Result<deadpool_postgres::tokio_postgres::Row> {

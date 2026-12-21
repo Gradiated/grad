@@ -1,6 +1,6 @@
 //! Lease-bound worker credentials. Only the digest of a lease token reaches storage.
+use crate::db::Transaction;
 use crate::{Store, StoreError};
-use deadpool_postgres::tokio_postgres::Transaction;
 
 pub fn worker_key(issuer: &str, host: &str, lease: &str) -> String {
     let label = issuer.strip_prefix("orchestrator:").unwrap_or(issuer);
@@ -56,7 +56,7 @@ impl Store {
         grant: &Grant,
         expires_at: &str,
     ) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         lock_grants(&tx, &grant.issuer, &grant.lease).await?;
         if tx
@@ -84,7 +84,7 @@ impl Store {
         host: &str,
         lease: &str,
     ) -> Result<bool, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         lock_grants(&tx, issuer, lease).await?;
         // Even a revoked or expired grant may have authenticated a claim
@@ -123,7 +123,7 @@ impl Store {
     }
 
     pub async fn worker_grant(&self, digest: &str) -> Result<Option<Grant>, StoreError> {
-        let row=self.client().await?.query_opt(
+        let row=self.db().await?.query_opt(
             "SELECT created_by,lease_id,host_id,kinds,gpu_memory_gb
              FROM grad_worker_tokens WHERE token_sha256=$1 AND revoked_at IS NULL AND expires_at>now()",
             &[&digest]).await?;
@@ -140,7 +140,7 @@ impl Store {
     }
 
     pub async fn revoke_worker_tokens(&self, issuer: &str, lease: &str) -> Result<u64, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         lock_grants(&tx, issuer, lease).await?;
         let count = tx
@@ -155,7 +155,7 @@ impl Store {
     }
 
     pub async fn active_worker_ids(&self, kinds: &[String]) -> Result<Vec<String>, StoreError> {
-        let rows=self.client().await?.query("SELECT DISTINCT worker_id FROM grad_jobs
+        let rows=self.db().await?.query("SELECT DISTINCT worker_id FROM grad_jobs
             WHERE worker_id IS NOT NULL AND status IN ('running','cancelled') AND kind=ANY($1) ORDER BY worker_id",&[&kinds]).await?;
         rows.iter()
             .map(|r| r.try_get(0).map_err(Into::into))

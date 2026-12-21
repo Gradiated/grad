@@ -1,5 +1,5 @@
+use crate::db::Transaction;
 use crate::{new_id, page::Filter, RunQuery, Store, StoreError};
-use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::Value;
 
 const PUBLIC: &str = concat!(
@@ -56,7 +56,7 @@ impl Store {
     }
     pub async fn integration(&self, ws: &str, name: &str) -> Result<Option<Value>> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 &format!("{PUBLIC} AND j.workspace_id=$1 AND j.name=$2"),
@@ -66,7 +66,7 @@ impl Store {
         Ok(row.map(|r| r.try_get(0)).transpose()?)
     }
     pub async fn binding(&self, ws: &str, id: &str) -> Result<Binding> {
-        let row=self.client().await?.query_opt("SELECT i.id,i.name,i.provider,i.host,i.secret_name,s.key_id,s.nonce,s.ciphertext,i.updated_at::text,s.wrapped_key
+        let row=self.db().await?.query_opt("SELECT i.id,i.name,i.provider,i.host,i.secret_name,s.key_id,s.nonce,s.ciphertext,i.updated_at::text,s.wrapped_key
             FROM grad_integrations i LEFT JOIN grad_secrets s ON s.workspace_id=i.workspace_id AND s.name=i.secret_name
             WHERE i.workspace_id=$1 AND i.id=$2",&[&ws,&id]).await?.ok_or(StoreError::NotFound)?;
         let secret_name: Option<String> = row.try_get(4)?;
@@ -99,7 +99,7 @@ impl Store {
         host: &str,
         secret: Option<&Sealed>,
     ) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let secret_name = secret.map(|_| format!("integration:{id}"));
         let mut inserted = None;
@@ -141,7 +141,7 @@ impl Store {
         host: &str,
         secret: Option<&Sealed>,
     ) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let secret_name = secret.map(|_| format!("integration:{}", old.id));
         let n=tx.execute("UPDATE grad_integrations SET host=$3,secret_name=$4,status='pending',last_error=NULL,updated_at=clock_timestamp()
@@ -168,7 +168,7 @@ impl Store {
         binding: &Binding,
         error: Option<&str>,
     ) -> Result<Value> {
-        let n=self.client().await?.execute("UPDATE grad_integrations SET status=CASE WHEN $3::text IS NULL THEN 'active' ELSE 'failing' END,
+        let n=self.db().await?.execute("UPDATE grad_integrations SET status=CASE WHEN $3::text IS NULL THEN 'active' ELSE 'failing' END,
             last_error=$3,last_checked_at=now(),updated_at=clock_timestamp() WHERE workspace_id=$1 AND id=$2 AND updated_at=$4::text::timestamptz",
             &[&ws,&binding.id,&error,&binding.revision]).await?;
         if n != 1 {
@@ -179,7 +179,7 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
     pub async fn remove_integration(&self, ws: &str, name: &str) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let row = tx
             .query_opt(
@@ -201,14 +201,14 @@ impl Store {
 impl Store {
     pub async fn integration_usage(&self, ws: &str, id: &str) -> Result<Value> {
         Ok(self
-            .client()
+            .db()
             .await?
             .query_one(USAGE, &[&ws, &id])
             .await?
             .try_get(0)?)
     }
     pub async fn resume_sources(&self, ws: &str, id: &str) -> Result<Vec<String>> {
-        self.client().await?.query("UPDATE grad_sources SET status='active',paused_reason=NULL,consecutive_failures=0,updated_at=now(),
+        self.db().await?.query("UPDATE grad_sources SET status='active',paused_reason=NULL,consecutive_failures=0,updated_at=now(),
             next_sync_at=CASE WHEN schedule IS NOT NULL THEN now() END WHERE workspace_id=$1 AND integration_id=$2 AND status='paused' RETURNING id",
             &[&ws,&id]).await?.into_iter().map(|r|Ok(r.try_get(0)?)).collect()
     }
@@ -228,7 +228,7 @@ impl Store {
         after: &str,
         limit: i64,
     ) -> Result<Vec<PendingSecret>> {
-        self.client()
+        self.db()
             .await?
             .query(
                 "SELECT id,workspace_id,name,key_id,nonce,ciphertext,wrapped_key FROM grad_secrets
@@ -257,7 +257,7 @@ impl Store {
     // including one made under the same old key during a rolling upgrade.
     pub async fn replace_sealed(&self, prior: &PendingSecret, next: &Sealed) -> Result<bool> {
         let old = &prior.sealed;
-        let n=self.client().await?.execute("UPDATE grad_secrets SET key_id=$5, nonce=$6, ciphertext=$7, wrapped_key=$8
+        let n=self.db().await?.execute("UPDATE grad_secrets SET key_id=$5, nonce=$6, ciphertext=$7, wrapped_key=$8
             WHERE id=$1 AND key_id=$2 AND nonce=$3 AND ciphertext=$4 AND wrapped_key IS NOT DISTINCT FROM $9",
             &[&prior.id,&old.key_id,&old.nonce,&old.ciphertext,&next.key_id,&next.nonce,&next.ciphertext,&next.wrapped_key,&old.wrapped_key]).await?;
         Ok(n == 1)
