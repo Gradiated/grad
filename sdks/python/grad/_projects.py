@@ -16,6 +16,7 @@ from ._errors import GradConfigError
 
 if TYPE_CHECKING:
     from .client import Grad
+    from ._models import Whoami
 
 
 def _git(root: Path, *args: str) -> str:
@@ -88,8 +89,11 @@ def project_name(root: Path) -> str:
     return name
 
 
-def _resolve(client: Grad, root: Path) -> str:
-    who = client.whoami()
+def _resolve(client: Grad, root: Path, who: Whoami | None = None) -> str:
+    if override := os.getenv("GRAD_PROJECT"):
+        return override
+    if who is None:
+        who = client.whoami()
     ws = who.workspace_id
     target = {"workspace_id": ws, "base_url": client.base_url}
     state = root / ".grad"
@@ -130,7 +134,12 @@ def prepare(client: Grad, body: dict[str, Any]) -> None:
         body["project_id"] = explicit
     script = os.getenv("GRAD_LAUNCH_SCRIPT")
     launch_id = os.getenv("GRAD_LAUNCH_ID")
-    if not script or not launch_id or body.get("mode") == "sample":
+    if body.get("mode") == "sample":
+        return
+    if not script or not launch_id:
+        # A driver started with plain Python may supply its own launch.
+        if isinstance(body.get("launch"), dict):
+            _upstream(project_root(Path.cwd()), body["launch"])
         return
     root = project_root(Path(script).resolve().parent)
     if not explicit:
@@ -147,13 +156,16 @@ def prepare(client: Grad, body: dict[str, Any]) -> None:
         launch["revision"] = revision
         launch["dirty"] = bool(_git(root, "status", "--porcelain", "--untracked-files=normal", "--", "."))
     else:
-        # A materialized Git fork has no .git directory. Record the upstream
-        # commit without claiming the edited directory is a clean checkout.
-        source = root / ".grad/source.json"
-        if source.is_file() and not source.is_symlink() and not source.parent.is_symlink():
-            upstream = json.loads(source.read_text()).get("revision")
-            if isinstance(upstream, str) and re.fullmatch("[0-9a-f]{40,64}", upstream):
-                launch.setdefault("revision", upstream)
+        _upstream(root, launch)
+
+
+def _upstream(root: Path, launch: dict[str, Any]) -> None:
+    # A materialized fork carries an upstream revision, not a clean-tree claim.
+    source = root / ".grad/source.json"
+    if source.is_file() and not source.is_symlink() and not source.parent.is_symlink():
+        upstream = json.loads(source.read_text()).get("revision")
+        if isinstance(upstream, str) and re.fullmatch("[0-9a-f]{40,64}", upstream):
+            launch.setdefault("revision", upstream)
 
 
 def snapshot(paths: list[str], *, root: Path | None = None) -> dict[str, str]:
@@ -185,4 +197,4 @@ def snapshot(paths: list[str], *, root: Path | None = None) -> dict[str, str]:
 
 def current(client: Grad, directory: str = ".") -> str:
     """Resolve a cloud destination only once the caller opts into training."""
-    return os.environ.get("GRAD_PROJECT") or _resolve(client, project_root(Path(directory).resolve()))
+    return _resolve(client, project_root(Path(directory).resolve()))

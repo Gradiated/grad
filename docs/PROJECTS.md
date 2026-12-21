@@ -66,8 +66,12 @@ grad runs compare
 The example requires a published checkpoint and a driver implementing these
 flags. A base fork starts from initial weights. A checkpoint fork materializes
 reviewed files and records the exact state selection in .grad/fork.json. It
-does not run downloaded Python. The driver claims the selected copy and calls
-`client.trainers.resume(checkpoint_id, project_id=..., max_cost_usd=...)`.
+does not run downloaded Python. Drivers can inspect the parent offline with
+`grad.project.branch()` or select a Git record with `grad.project.branch("baseline@32")`.
+Validate the driver version, settings and cursor before opening a session.
+When the user starts training, `grad.project.destination(client, parent)` checks
+the server and workspace and resolves the local project and checkpoint IDs.
+Pass those IDs to `client.trainers.resume(checkpoint_id, project_id=..., max_cost_usd=...)`.
 This creates a **new** trainer ID. The parent stays unchanged. Training state
 includes adapter weights, AdamW state, RNG and step. A compatible driver
 must restore its own input cursor, sampling seed and any custom schedule.

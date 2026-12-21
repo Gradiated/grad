@@ -461,6 +461,11 @@ fn projects_are_inspectable_across_git_revisions_without_login_or_execution() {
     assert!(comparison.to_string().contains("before"));
     assert_eq!(run(&project, &["status"])["runs"], 1);
     fs::write(run_dir.join("metrics.jsonl"), "changed").unwrap();
+    // Discovery counts records without decoding their history.
+    assert_eq!(
+        run(&project, &["projects", "list"])["data"][0]["run_count"],
+        1
+    );
     assert_error(&project, &["runs", "list"], "digest");
     assert!(!project.join(".grad").exists());
 }

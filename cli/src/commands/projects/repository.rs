@@ -86,7 +86,7 @@ pub(super) fn discover() -> CliResult<Vec<Value>> {
         if let Some(name) = manifest(&dir)? {
             let path = dir.strip_prefix(&cwd).unwrap_or(&dir);
             projects.push(json!({"name":name,"directory":if path.as_os_str().is_empty(){Path::new(".")}else{path},
-                "run_count":records(&dir)?.len()}));
+                "run_count":record_dirs(&dir)?.len()}));
         }
         for item in fs::read_dir(&dir)? {
             let item = item?;
@@ -119,7 +119,7 @@ fn input(path: &Path) -> CliResult<Vec<u8>> {
 fn digest(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
-pub(super) fn records(root: &Path) -> CliResult<Vec<Value>> {
+fn record_dirs(root: &Path) -> CliResult<Vec<PathBuf>> {
     let dir = root.join("runs");
     let mut rows = Vec::new();
     if dir.is_symlink() {
@@ -134,6 +134,17 @@ pub(super) fn records(root: &Path) -> CliResult<Vec<Value>> {
         if !entry.file_type()?.is_dir() || !path.join("run.json").is_file() {
             continue;
         }
+        if path.join("run.json").is_symlink() {
+            return Err(CliError::usage("Expected a regular run record."));
+        }
+        rows.push(path);
+    }
+    Ok(rows)
+}
+
+pub(super) fn records(root: &Path) -> CliResult<Vec<Value>> {
+    let mut rows = Vec::new();
+    for path in record_dirs(root)? {
         let err = || {
             CliError::usage(format!(
                 "Invalid version or file digest in {}",
@@ -163,7 +174,12 @@ pub(super) fn records(root: &Path) -> CliResult<Vec<Value>> {
             row["evaluations"] = serde_json::from_slice(&evaluations).map_err(|_| err())?;
         }
         row["metrics"] = Value::Array(points);
-        row["record"] = entry.file_name().to_string_lossy().to_string().into();
+        row["record"] = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string()
+            .into();
         rows.push(row);
     }
     rows.sort_by_key(|v| std::cmp::Reverse(label(&v["created_at"])));
@@ -171,7 +187,7 @@ pub(super) fn records(root: &Path) -> CliResult<Vec<Value>> {
 }
 
 /// Read only the files named by the export, never the current working source.
-pub(super) fn from_record(name: &str, step: Option<u32>) -> CliResult<(Value, Option<Value>)> {
+pub(super) fn from_record(name: &str, step: Option<u32>) -> CliResult<Value> {
     let root = here()?;
     let rows = records(&root)?;
     let mut run = resolve(&rows, name)?.clone();
@@ -217,7 +233,6 @@ pub(super) fn from_record(name: &str, step: Option<u32>) -> CliResult<(Value, Op
             .into();
     }
     launch["files"] = files;
-    let mut metadata = None;
     if let Some(step) = step {
         let matches: Vec<_> = run["checkpoints"]
             .as_array()
@@ -244,15 +259,11 @@ pub(super) fn from_record(name: &str, step: Option<u32>) -> CliResult<(Value, Op
         }
         launch["settings"]["model"] = run["model"].clone();
         launch["driver"] = state["driver"].clone();
-        metadata = Some(json!({
-            "resource":state, "parent_id":run["id"], "checkpoint_id":state["id"],
-            "step":step,"metrics":run["metrics"],"settings":launch["settings"],
-            "variant":launch["variant"],"cursor":state["cursor"],"driver":state["driver"]
-        }));
+        launch["cursor"] = state["cursor"].clone();
         run["checkpoint"] = (*state).clone();
     }
     run["source"] = launch;
-    Ok((run, metadata))
+    Ok(run)
 }
 
 pub(in crate::commands) async fn export(
