@@ -864,7 +864,7 @@ pub async fn run_pkce_flow(
 fn inference_resource(server: &str, saved: Option<&str>) -> String {
     let prefix = match saved {
         None => server,
-        Some(resource) if server.ends_with('/') => resource,
+        Some(resource) if matches_resource(server, resource) => resource,
         Some(resource) => resource.trim_end_matches('/'),
     };
     format!("{prefix}/inference")
@@ -1231,13 +1231,13 @@ fn token_payload(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn matches_inference_audience(audience: &str, resource: &str) -> bool {
-    if audience == resource {
+// Both the resolved server and the issuer's audience may have a lowercase
+// HTTP scheme. Match the rest of the saved identifier byte for byte.
+fn matches_resource(candidate: &str, resource: &str) -> bool {
+    if candidate == resource {
         return true;
     }
-    // Some issuers lowercase the HTTP scheme on the way back. The rest
-    // of the identifier must still match exactly, including the path.
-    match (audience.split_once(':'), resource.split_once(':')) {
+    match (candidate.split_once(':'), resource.split_once(':')) {
         (Some((scheme @ ("http" | "https"), actual)), Some((saved, expected))) => {
             scheme.eq_ignore_ascii_case(saved) && actual == expected
         }
@@ -1253,7 +1253,7 @@ fn is_inference_token(token: &str, resource: &str) -> bool {
         };
         audience
             .as_str()
-            .is_some_and(|aud| matches_inference_audience(aud, resource))
+            .is_some_and(|aud| matches_resource(aud, resource))
             && claims["scope"]
                 .as_str()
                 .is_some_and(|scope| scope.split_whitespace().any(|s| s == "inference"))
@@ -2267,6 +2267,19 @@ mod tests {
             inference_resource(&granted, None),
             "https://training.example/TeamA//inference"
         );
+        assert_eq!(
+            inference_resource(&granted, Some(saved)),
+            "HTTPS://training.example/TeamA//inference"
+        );
+        for independent in [
+            "https://issuer.example/TeamA/",
+            "https://training.example/teama/",
+        ] {
+            assert_eq!(
+                inference_resource(&granted, Some(independent)),
+                format!("{independent}inference")
+            );
+        }
     }
 
     #[tokio::test]
