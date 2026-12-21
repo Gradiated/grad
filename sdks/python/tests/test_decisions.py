@@ -537,6 +537,7 @@ from test_decisions import Cloud, client
 from grad import deployed
 
 parent = deployed.executor()
+versions = deployed.executor(versions=True)
 with deployed._EXECUTOR_LOCK:
     pid = os.fork()
     if pid == 0:
@@ -546,13 +547,43 @@ with deployed._EXECUTOR_LOCK:
             assert model.versions(timeout=1)
             assert model.contract(timeout=1).kind == "decision"
             assert deployed.executor() is not parent
+            assert deployed.executor(versions=True) is not versions
         os._exit(0)
     assert os.waitpid(pid, 0)[1] == 0
 assert deployed.executor() is parent
+assert deployed.executor(versions=True) is versions
 """
         tests = Path(__file__).resolve().parent
         env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tests.parent), str(tests)))}
         subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=10)
+
+    def test_slow_version_reads_cannot_starve_other_contracts(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from grad import deployed
+
+        started, release = threading.Event(), threading.Event()
+
+        def slow_versions(deadline: float) -> list[Any]:
+            started.set()
+            release.wait(5)
+            return []
+
+        # A single worker makes one slow read enough to saturate a shared pool.
+        with (
+            client(Cloud()) as sdk,
+            ThreadPoolExecutor(1) as contracts,
+            ThreadPoolExecutor(1) as callers,
+            mock.patch.object(deployed, "_EXECUTOR", contracts),
+        ):
+            model = sdk.model("slow")
+            with mock.patch.object(model, "_load_versions", side_effect=slow_versions):
+                pending = callers.submit(model.versions)
+                try:
+                    self.assertTrue(started.wait(2))
+                    self.assertEqual(sdk.model("support-triage").contract(timeout=1).kind, "decision")
+                finally:
+                    release.set()
+                self.assertEqual(pending.result(2), [])
 
     def test_versions_deadline_includes_decoding(self) -> None:
         from grad.deploy import ModelVersion

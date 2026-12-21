@@ -142,6 +142,64 @@ class HelperTests(unittest.TestCase):
             os.environ["GRADIATED_API_KEY"] = "grad_env"
             self.assertEqual(resolve_config().api_key, "grad_env")
 
+    def test_failed_proactive_renewal_preserves_only_a_usable_grant(self):
+        for age, rejected in ((280, None), (296, None), (280, "grada_old")):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            login._save(("grada_old", 300), time.monotonic() - age)
+            with self.subTest(age=age, rejected=rejected), patch.object(login, "_exchange", side_effect=OSError):
+                if age == 280 and rejected is None:
+                    self.assertEqual(login.token(), "grada_old")
+                    self.assertEqual(login.token(deadline=time.monotonic() + 1), "grada_old")
+                else:
+                    with self.assertRaises(grad.GradConfigError):
+                        login.token(rejected)
+
+    def test_failed_renewal_cannot_restore_a_concurrently_rejected_grant(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic() - 280)
+        release = threading.Event()
+
+        def fail(_pending):
+            release.wait(5)
+            raise OSError
+
+        with patch.object(login, "_exchange", side_effect=fail):
+            try:
+                self.assertEqual(login.token(deadline=time.monotonic() + 1), "grada_old")
+                pending = login._pending
+                login.reject("grada_old")
+            finally:
+                release.set()
+            self.assertIsNone(pending.result(timeout=2))
+
+        with patch.object(login, "_exchange", return_value=("grada_new", 300)):
+            self.assertEqual(login.token(), "grada_new")
+            login.reject("grada_old")
+            self.assertEqual(login.token(), "grada_new")
+
+    def test_late_unauthorized_response_invalidates_grant_before_replay(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic())
+        release = threading.Event()
+        slots = Slots(1)
+
+        def respond(_request):
+            release.wait(5)
+            return httpx.Response(401)
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as http, patch.object(
+            login, "_exchange", return_value=("grada_new", 300)
+        ):
+            try:
+                with self.assertRaises(TimeoutError):
+                    timed_request(http, "GET", "https://training.example", headers={}, content=None,
+                                  deadline=time.monotonic() + 0.15, slots=slots, login=login)
+            finally:
+                release.set()
+            slots.acquire(time.monotonic() + 2)
+            slots.release()
+            self.assertEqual(login.token(), "grada_new")
+
     def test_rejection_stops_reuse_during_background_renewal(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_old", 300), time.monotonic() - 280)

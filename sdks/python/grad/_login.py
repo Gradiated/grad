@@ -53,6 +53,11 @@ class _Renewal(Future[str | None]):
         self.error = ERROR
         self.previous: tuple[str, float] | None = None
 
+    def usable_previous(self) -> tuple[str, float] | None:
+        if self.previous and time.monotonic() + _EXPIRY_GUARD < self.previous[1]:
+            return self.previous
+        return None
+
 
 _logins: WeakSet["CliLogin"] = WeakSet()
 
@@ -104,6 +109,17 @@ class CliLogin:
         token, expires_at = self._grant
         return token if now + _RENEW_EARLY < expires_at and token != rejected else None
 
+    def reject(self, token: str) -> None:
+        """Invalidate on receipt of a 401, even if the request cannot replay."""
+        def invalidate() -> None:
+            pending = self._in_flight()
+            if self._grant and self._grant[0] == token:
+                self._grant = None
+            if pending and pending.previous and pending.previous[0] == token:
+                pending.previous = None
+
+        _locked(self._lock, invalidate)
+
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
         # Only the owner runs the CLI. Overlapping callers share even a failure
         # or a short-lived grant which won't be reused by the next request.
@@ -153,10 +169,8 @@ class CliLogin:
         # Recheck after dispatch in case another request received a 401.
         if deadline is not None and pending.previous is not None:
             def usable() -> str | None:
-                previous = pending.previous
-                if self._pending is pending and previous and time.monotonic() + _EXPIRY_GUARD < previous[1]:
-                    return previous[0]
-                return None
+                previous = pending.usable_previous()
+                return previous[0] if self._pending is pending and previous else None
 
             remaining = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
             current = _locked(self._lock, usable, remaining)
@@ -211,6 +225,10 @@ class CliLogin:
             return
         try:
             if not pending.done():
+                # A failed proactive refresh does not revoke the existing grant.
+                # Preserve its original expiry, never extending its lifetime.
+                if self._grant is None:
+                    self._grant = pending.usable_previous()
                 pending.set_result(self._grant[0] if self._grant else None)
         finally:
             if pending.done():

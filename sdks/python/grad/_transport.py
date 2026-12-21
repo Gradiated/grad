@@ -303,10 +303,12 @@ class Transport:
                 raise self.connection_error(method, url, exc) from exc
             if resp.is_success:
                 return resp
-            if resp.status_code == 401 and login and replayable and rejected is None:
-                resp.close()
-                rejected = token
-                continue
+            if resp.status_code == 401 and login:
+                login.reject(token)
+                if replayable and rejected is None:
+                    resp.close()
+                    rejected = token
+                    continue
             try:
                 data = resp.read()
             except httpx.TransportError:

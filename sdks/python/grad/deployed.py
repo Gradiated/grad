@@ -60,13 +60,14 @@ GENERATION_ID_HEADER = "x-gradiated-generation-id"
 DEFAULT_CONCURRENCY = 8
 
 _EXECUTOR: ThreadPoolExecutor | None = None
+_VERSION_EXECUTOR: ThreadPoolExecutor | None = None
 _EXECUTOR_LOCK = threading.Lock()
 
 
 def _reset_after_fork() -> None:
     # Parent workers and the thread holding the lock do not survive fork.
-    global _EXECUTOR, _EXECUTOR_LOCK
-    _EXECUTOR = None
+    global _EXECUTOR, _VERSION_EXECUTOR, _EXECUTOR_LOCK
+    _EXECUTOR = _VERSION_EXECUTOR = None
     _EXECUTOR_LOCK = threading.Lock()
 
 
@@ -74,9 +75,14 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_after_fork)
 
 
-def executor() -> ThreadPoolExecutor:
-    global _EXECUTOR
+def executor(*, versions: bool = False) -> ThreadPoolExecutor:
+    global _EXECUTOR, _VERSION_EXECUTOR
     with _EXECUTOR_LOCK:
+        # Slow version reads and decoding must leave workers for contract loads.
+        if versions:
+            if _VERSION_EXECUTOR is None:
+                _VERSION_EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="grad-versions")
+            return _VERSION_EXECUTOR
         if _EXECUTOR is None:
             _EXECUTOR = ThreadPoolExecutor(max_workers=32, thread_name_prefix="grad-deployed")
         return _EXECUTOR
@@ -242,7 +248,10 @@ def timed_request(
             if state["abandoned"] or time.monotonic() >= deadline:
                 raise TimeoutError("timed out")
             response = send({**headers, "Authorization": f"Bearer {token}"})
-            if response.status_code != 401 or rejected is not None:
+            if response.status_code != 401:
+                return response
+            login.reject(token)
+            if rejected is not None:
                 return response
             response.close()
             rejected = token
@@ -551,7 +560,7 @@ class DeployedModel:
         deadline = self._deadline(timeout)
         # Each network request has its own cutoff. The outer wait also
         # covers JSON decoding and conversion of a large version history.
-        pending = executor().submit(self._load_versions, deadline)
+        pending = executor(versions=True).submit(self._load_versions, deadline)
         try:
             return pending.result(timeout=max(0.0, deadline - time.monotonic()))
         except FutureTimeout:
