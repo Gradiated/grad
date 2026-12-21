@@ -206,17 +206,32 @@ fn without_comments(promql: &str) -> String {
 }
 
 /// The `grad_` series a PromQL query reads: every `grad_` name outside `#`
-/// comments, strings included, so `{"grad_x"}` and `__name__="grad_x"` count.
-/// grad's API keys (`grad_` and 48 hex digits) and endpoint tokens (`grad_ep_`
-/// and 64) aren't names. A `__name__` regex can't be checked, so it's an error.
+/// comments, so a quoted `{"grad_x"}` and `__name__="grad_x"` count. Label
+/// matchers' values don't, nor a negative `__name__` matcher's, nor grad's API
+/// keys (`grad_` and 48 hex digits) and endpoint tokens (`grad_ep_` and 64). A
+/// `__name__` regex can't be checked, so it's an error.
 fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let promql = without_comments(promql);
-    if Regex::new(r"\b__name__\s*=~").unwrap().is_match(&promql) {
-        return Err("match __name__ exactly, not by regex");
+    let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
+    let label = r#"[A-Za-z_][A-Za-z0-9_]*|"(?:[^"\\]|\\.)*""#;
+    let matcher = Regex::new(&format!(r"({label})\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
+    let (mut code, mut last) = (String::new(), 0);
+    for found in matcher.captures_iter(&promql) {
+        let name = found[1].trim_matches('"') == "__name__";
+        match (name, &found[2]) {
+            (true, "=~") => return Err("match __name__ exactly, not by regex"),
+            (true, "=") => {}
+            _ => {
+                let value = found.get(3).unwrap();
+                code.push_str(&promql[last..value.start()]);
+                last = value.end();
+            }
+        }
     }
+    code.push_str(&promql[last..]);
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
-    let names = metric.find_iter(&promql).map(|m| m.as_str());
+    let names = metric.find_iter(&code).map(|m| m.as_str());
     Ok(names
         .filter(|name| !credential.is_match(name))
         .map(str::to_owned)
@@ -421,23 +436,18 @@ fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, exported: &BTreeS
 }
 
 #[test]
-fn every_grad_name_is_a_read_but_credentials() {
+fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     let read = |promql| series(promql).unwrap();
-    assert_eq!(
-        read(r#"sum({"grad_jobs_open", kind="train"})"#),
-        ["grad_jobs_open"]
-    );
-    assert_eq!(
-        read(r#"{__name__="grad_jobs"} or {__name__="up"}"#),
-        ["grad_jobs"]
-    );
-    assert_eq!(
-        read(r#"grad_jobs{job="grad_api"}"#),
-        ["grad_jobs", "grad_api"]
-    );
-    let keys = r#"grad_jobs{key="grad_0123456789abcdef0123456789abcdef0123456789abcdef", ep="grad_ep_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
-    assert_eq!(read(keys), ["grad_jobs"]);
+    let quoted = r#"sum({"grad_jobs_open", kind="train"})"#;
+    assert_eq!(read(quoted), ["grad_jobs_open"]);
+    let by_name = r#"{__name__="grad_jobs"} or {__name__="up"} unless {__name__!="grad_old"}"#;
+    assert_eq!(read(by_name), ["grad_jobs"]);
+    let labels = r#"grad_jobs{job="grad_api", path=~"/v1/grad_jobs/.*", "app"!="grad_x"}"#;
+    assert_eq!(read(labels), ["grad_jobs"]);
+    let key = r#"label_replace(grad_jobs, "key", "grad_0123456789abcdef0123456789abcdef0123456789abcdef", "", "")"#;
+    assert_eq!(read(key), ["grad_jobs"]);
     assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
+    assert!(series(r#"{"__name__"=~"grad_.*"}"#).is_err());
 }
 
 #[test]
