@@ -1535,7 +1535,7 @@ class TrainerWorker:
                 return reason, marks
 
             reason, marks = decide()
-            registering = False
+            registering = registered = False
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
@@ -1564,6 +1564,7 @@ class TrainerWorker:
                         "metadata": {**metadata, "upload_seconds": upload_seconds, **marks},
                     },
                 )
+                registered = True
                 took = time.monotonic() - started
                 self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
                 _log(
@@ -1587,8 +1588,11 @@ class TrainerWorker:
                 else:
                     checkpoint_failed(step, reason, exc)
             except Exception as exc:
-                reason = reason if registering else decide()[0]
-                checkpoint_failed(step, reason, exc)
+                if registered:  # saved: only reporting it failed, so it isn't a lost save
+                    _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
+                else:
+                    reason = reason if registering else decide()[0]
+                    checkpoint_failed(step, reason, exc)
             else:
                 state.checkpoint_failures = 0
             finally:

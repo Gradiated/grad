@@ -39,9 +39,9 @@ class RunCallbacks:
     checkpoint a ``"checkpoint"`` stop asked for, else ``"periodic"``, and
     ``metadata["emergency"] = True`` also marks an emergency (other values mark nothing).
     The checkpoint a reclaimed run is handed back on, the first at or after the step the
-    reclaim stopped on, counts as the emergency one. One the worker had begun registering
-    before the notice was taken before it, so it stays periodic, and the run is still
-    handed back on it. The loop calls it
+    reclaim stopped on, counts as the emergency one. A checkpoint whose registration the
+    worker had already started when the notice landed keeps its periodic label, and the run
+    is still handed back on it. The loop calls it
     from a background thread, one checkpoint at a time and in order, while training
     continues, and deletes the directory after the call. An exception it raises surfaces
     on the training thread.

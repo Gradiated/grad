@@ -108,6 +108,15 @@ class _CheckpointLabels(WorkerTelemetry):
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
 
 
+class _ReportFails(_CheckpointLabels):
+    """Worker telemetry that raises after counting each saved checkpoint."""
+
+    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
+        super().observe_checkpoint(seconds, reason=reason, ok=ok)
+        if ok:
+            raise RuntimeError("telemetry is down")
+
+
 class _SavesBeforeItsStep(StubRunner):
     """Hands step 3's checkpoint over before that step's on_step, as a Hugging Face callback
     can, on a writer thread. on_step(3) waits for ``noticed`` (the reclaim notice is out)
@@ -129,13 +138,16 @@ class _SavesBeforeItsStep(StubRunner):
             metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": "periodic"}
             with ThreadPoolExecutor(1) as writer:
                 saved = writer.submit(callbacks.on_checkpoint, 3, None, ckpt, metadata)
-                self.noticed.wait(10)
-                for _ in range(1000):
-                    if self.held():
-                        break
-                    time.sleep(0.01)
-                stop = callbacks.on_step(metric)
-                self.gate.set()
+                try:
+                    assert self.noticed.wait(10), "the reclaim notice never went out"
+                    for _ in range(1000):
+                        if self.held():
+                            break
+                        time.sleep(0.01)
+                    assert self.held(), "the held request never reached the server"
+                    stop = callbacks.on_step(metric)
+                finally:
+                    self.gate.set()
                 saved.result()  # its hand-back surfaces here, as the loop's writer's does
             return True if stop else stop  # step 3 is saved: a "checkpoint" stop needs no more
 
@@ -548,16 +560,30 @@ class WorkerProtocolTests(unittest.TestCase):
                     thread.join(15)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(out["result"]["status"], "abandoned")
+                self.assertEqual(runner.exports, 0)  # handed back on the save, not cancelled
                 posted = [
                     (c["step"], c["metadata"]["reason"], c["metadata"].get("emergency"))
                     for c in srv.bodies("checkpoints")
                 ]
                 if held == "put":
                     self.assertEqual(posted, [] if failing else [(3, "emergency", True)])
-                else:
+                elif failing:  # retried
                     self.assertEqual(set(posted), {(3, "periodic", None)})
+                else:
+                    self.assertEqual(posted, [(3, "periodic", None)])
                 saved, lost = ([], [reason]) if failing else ([reason], [])
                 self.assertEqual((labels.reasons, labels.failed), (saved, lost))
+
+    def test_a_saved_checkpoint_whose_report_fails_is_not_counted_lost(self) -> None:
+        srv = self.server(jobs=[train_job()])
+        labels = _ReportFails()
+        worker = self.worker(srv, StubRunner(), telemetry=labels)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(worker.run_once()["status"], "completed")
+        self.assertEqual(len(srv.bodies("checkpoints")), 1)
+        self.assertEqual((labels.reasons, labels.failed), (["periodic"], []))
+        warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
+        self.assertFalse([w for w in warnings if "was not saved" in w], warnings)
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

@@ -216,8 +216,8 @@ class FakeProtocolServer:
             upload_id = path.rsplit("/", 1)[-1]
             if self.put_delay_s:
                 time.sleep(self.put_delay_s)
-            if "put" in self.gates:
-                self.gates["put"].wait(10)
+            if "put" in self.gates and not self.gates["put"].wait(10):
+                return self._problem(504, "gate_never_opened")
             if self.put_status != 200:
                 return self._problem(self.put_status, "upload_failed")
             if int(rec.headers.get("content-length", "-1")) != len(rec.body):
@@ -239,8 +239,8 @@ class FakeProtocolServer:
                 return self._problem(404, "route_not_found")
             job_id, action = m.group(1), m.group(2)
 
-        if action in self.gates:
-            self.gates[action].wait(10)
+        if action in self.gates and not self.gates[action].wait(10):
+            return self._problem(504, "gate_never_opened")
         pending = self.fail_next.get(action)
         if pending:
             status = pending.pop(0)
