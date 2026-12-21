@@ -274,9 +274,16 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     code.push_str(&promql[last..]);
     // With the matchers gone, a quoted string left in a selector's braces is
     // its name, wherever it sits.
+    // Braces inside a string aren't a selector's, so find selectors with each
+    // string's contents blanked out.
     let strings = Regex::new(literal).unwrap();
-    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&code) {
-        for name in strings.find_iter(selector.as_str()) {
+    let mut masked = code.clone();
+    for string in strings.find_iter(&code) {
+        let inside = string.start() + 1..string.end() - 1;
+        masked.replace_range(inside.clone(), &" ".repeat(inside.len()));
+    }
+    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&masked) {
+        for name in strings.find_iter(&code[selector.range()]) {
             if name.as_str().contains('\\') {
                 return Err(escaped);
             }
@@ -543,6 +550,12 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
     assert!(series(r#"{__name__=~"up\x7cgrad_jobs_openn"}"#).is_err());
     assert!(series(r#"{__name__="\x67rad_x"} or {"\x67rad_y"}"#).is_err());
+    assert_eq!(
+        read(r#"sum({"grad_queue{legacy}"})"#),
+        ["grad_queue{legacy}"]
+    );
+    let json = r#"label_replace(grad_jobs, "j", '{"state":"grad_ready"}', "", "")"#;
+    assert_eq!(read(json), ["grad_jobs"]);
     let later = r#"{kind="train", "grad_jobs_openn"} or {"grad_a", job="x", "grad_b"}"#;
     assert_eq!(read(later), ["grad_jobs_openn", "grad_a", "grad_b"]);
     let labels =
