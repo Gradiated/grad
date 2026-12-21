@@ -93,6 +93,20 @@ async fn confirm_launch(
     wait_for_io(limit, move || handshake(input, output)).await?
 }
 
+// Rotation changes the access token without changing the login. Check both
+// sides of the network exchange so logout or profile replacement wins.
+fn saved_access(ctx: &Ctx, binding: &oauth::LoginSessionBinding) -> Result<String, ()> {
+    let (saved, current) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
+    if current.session_id != binding.session_id
+        || current.base_url != binding.base_url
+        || current.profile_name != binding.profile_name
+        || current.identity != binding.identity
+    {
+        return Err(());
+    }
+    Ok(saved)
+}
+
 pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
     if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
@@ -169,15 +183,7 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         }
         // A concurrent refresh can replace the bearer. Use the latest
         // saved one only while it belongs to the original login.
-        let (saved, current) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
-        if current.session_id != binding.session_id
-            || current.base_url != binding.base_url
-            || current.profile_name != binding.profile_name
-            || current.identity != binding.identity
-        {
-            return Err(());
-        }
-        token = saved;
+        token = saved_access(ctx, &binding)?;
         let remaining = deadline.checked_duration_since(Instant::now()).ok_or(())?;
         let response = http
             .post(&endpoint)
@@ -199,6 +205,7 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         if !(1..=300).contains(&grant.expires_in)
             || !grant.access_token.starts_with("grada_")
             || grant.access_token == token
+            || grant.access_token == saved_access(ctx, &binding)?
             || grant.access_token.chars().any(char::is_whitespace)
         {
             return Err(());

@@ -4,6 +4,7 @@ use grad::Client;
 use serde_json::json;
 use std::{
     env, fs,
+    os::unix::fs::PermissionsExt,
     sync::{Arc, Mutex},
 };
 use support::mock::{MockServer, Reply};
@@ -98,6 +99,32 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         fs::read_to_string(home.join("exchange")).unwrap().trim(),
         "rotated"
     );
+    // A failed exchange belongs to all concurrent callers. Only a later
+    // request should start the next exchange, still ignoring both env keys.
+    let helper = home.join("grad");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+[ -z "$GRADIATED_API_KEY" ] && [ -z "$GRAD_API_KEY" ] || exit 1
+if [ ! -f "$XDG_CONFIG_HOME/attempted" ]; then
+    touch "$XDG_CONFIG_HOME/attempted"
+    sleep 0.2
+    exit 1
+fi
+echo '{"access_token":"grada_retry","expires_in":300}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    env::set_var("PATH", format!("{}:/bin:/usr/bin", home.display()));
+    env::set_var("GRADIATED_API_KEY", "ignored");
+    env::set_var("GRAD_API_KEY", "ignored");
+    let isolated = Client::builder().ignore_env(true).build().unwrap();
+    let models = isolated.models();
+    let (first, second) = tokio::join!(models.list(), models.list());
+    assert!(first.is_err() && second.is_err());
+    models.list().await.unwrap();
+
     fs::remove_dir_all(home).unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
@@ -107,7 +134,8 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
             "Bearer grada_current",
             "Bearer grada_current",
             "Bearer grad_key",
-            "Bearer grada_rotated"
+            "Bearer grada_rotated",
+            "Bearer grada_retry"
         ]
     );
 }

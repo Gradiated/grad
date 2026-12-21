@@ -45,6 +45,38 @@ it("aborts one login waiter without cancelling the shared exchange", async () =>
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+it("counts login towards the metadata deadline without cancelling another waiter", async () => {
+  let issue!: (token: string) => void;
+  const pending = new Promise<string>((resolve) => { issue = resolve; });
+  const fetch = vi.fn(async () => Response.json({ data: [] }));
+  const transport = new Transport({ baseURL: "https://training.example", login: { token: () => pending }, fetch });
+  const spec = { method: "GET", path: "/v1/models" };
+  const other = transport.json(spec);
+  await expect(transport.json(spec, { timeoutMs: 20, maxRetries: 0 })).rejects.toMatchObject({ code: "timeout" });
+  expect(fetch).not.toHaveBeenCalled();
+  issue("grada_shared");
+  await expect(other).resolves.toEqual({ data: [] });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("does not start a fresh login budget for a 401 replay", async () => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  try {
+    const token = vi.fn(async () => "grada_first");
+    const fetch = vi.fn(async () => {
+      clock.mockReturnValue(5001);
+      return new Response(null, { status: 401 });
+    });
+    const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch });
+    await expect(transport.json({ method: "GET", path: "/v1/models" }, { timeoutMs: 5000, maxRetries: 0 }))
+      .rejects.toMatchObject({ code: "timeout" });
+    expect(token).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once on 401", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-login-"));
   const url = "https://training.example";

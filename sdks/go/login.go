@@ -63,6 +63,8 @@ func exchangeLogin(baseURL, profile, session string) (string, time.Duration, err
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "grad", "__sdk-credential", "--profile="+profile, "--base-url="+baseURL)
 	cmd.Env = append(os.Environ(), "GRAD_SDK_SESSION="+session)
+	// A launcher may exit while its descendants still hold the output pipes.
+	cmd.WaitDelay = time.Second
 	data, err := cmd.Output()
 	var grant struct {
 		Token string `json:"access_token"`

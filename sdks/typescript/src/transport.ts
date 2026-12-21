@@ -688,28 +688,50 @@ export class Transport implements TransportLike {
     const body: BodyInit | undefined = spec.json === undefined ? (spec.body as BodyInit | undefined) : JSON.stringify(spec.json);
     let url = this.buildURL(spec);
     let redirects = 0;
+    let lastAttempt = -1;
+    let deadline = Infinity;
+    const timeoutError = (cause?: unknown) =>
+      new APITimeoutError(`${method} ${redactURL(url)} timed out after ${timeoutMs} ms.`, { code: "timeout", cause });
 
     for (let attempt = 0; ; attempt += 1) {
       if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
-      if (login) {
-        if (new URL(url).origin !== this.origin) throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
-        const grant = login.token(rejected);
-        const token = userSignal ? await this.waitForLogin(grant, userSignal, method, url) : await grant;
-        headers.set("Authorization", "Bearer " + token);
-        if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
+      if (login && new URL(url).origin !== this.origin) {
+        throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
       }
+      // A 401 replay or redirect continues the same attempt, including its login budget.
+      if (attempt !== lastAttempt) {
+        lastAttempt = attempt;
+        deadline = performance.now() + timeoutMs;
+      }
+      const remaining = Math.ceil(deadline - performance.now());
+      if (remaining <= 0) throw timeoutError();
       const controller = new AbortController();
       const onUserAbort = () => controller.abort(userSignal?.reason);
       userSignal?.addEventListener("abort", onUserAbort, { once: true });
       // An infinite timeout (uploads: they take as long as their bytes take) arms no timer.
       let timer: ReturnType<typeof setTimeout> | undefined = Number.isFinite(timeoutMs)
-        ? setTimeout(() => controller.abort(TIMEOUT), timeoutMs)
+        ? setTimeout(() => controller.abort(TIMEOUT), remaining)
         : undefined;
       const done = () => {
         if (timer !== undefined) clearTimeout(timer);
         timer = undefined;
         userSignal?.removeEventListener("abort", onUserAbort);
       };
+
+      if (login) {
+        try {
+          const token = await this.waitForLogin(login.token(rejected), controller.signal);
+          if (controller.signal.aborted || performance.now() >= deadline) throw TIMEOUT;
+          headers.set("Authorization", "Bearer " + token);
+        } catch (error) {
+          done();
+          if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
+          if (error === TIMEOUT || controller.signal.reason === TIMEOUT) {
+            throw timeoutError();
+          }
+          throw error;
+        }
+      }
 
       let response: Response;
       try {
@@ -726,7 +748,7 @@ export class Transport implements TransportLike {
         const timedOut = controller.signal.reason === TIMEOUT;
         const neverSent = errorCodes(error).some((code) => NEVER_SENT_CODES.has(code));
         const wrapped = timedOut
-          ? new APITimeoutError(`${method} ${redactURL(url)} timed out after ${timeoutMs} ms.`, { code: "timeout", cause: error })
+          ? timeoutError(error)
           : new APIConnectionError(
               `${method} ${redactURL(url)} failed: could not reach ${this.origin} (${describeCause(error)}). Is the server running? Check GRADIATED_BASE_URL or \`baseURL\`.`,
               { code: "connection_error", cause: error },
@@ -803,10 +825,10 @@ export class Transport implements TransportLike {
   }
 
   // Only cancel this caller's wait. Other requests may share the CLI exchange.
-  private async waitForLogin(grant: Promise<string>, signal: AbortSignal, method: string, url: string): Promise<string> {
+  private async waitForLogin(grant: Promise<string>, signal: AbortSignal): Promise<string> {
     let onAbort: () => void;
     const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(this.abortError(method, url, signal.reason));
+      onAbort = () => reject(signal.reason);
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
     });

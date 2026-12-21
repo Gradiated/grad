@@ -2,13 +2,13 @@ use crate::{config::ResolvedConfig, transport::TokenRefresher};
 use serde::Deserialize;
 use std::{
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
-    sync::Mutex,
+    sync::watch,
     time::timeout,
 };
 
@@ -25,6 +25,9 @@ fn start(args: [String; 2], session: String) -> Option<Child> {
         .arg("__sdk-credential")
         .args(args)
         .env("GRAD_SDK_SESSION", session)
+        // The builder already selected a saved login, including for ignore_env.
+        .env_remove(crate::config::ENV_API_KEY)
+        .env_remove(crate::config::ENV_API_KEY_ALT)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -35,7 +38,7 @@ fn start(args: [String; 2], session: String) -> Option<Child> {
 
 async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option<Grant>)) {
     finish(read_grant(child, limit).await);
-    // The callback consumes the reply channel and cache guard. Keep the
+    // The callback consumes the reply channel. Keep the
     // private runtime alive to reap a slow child without blocking any caller.
     if child.id().is_some() {
         let _ = child.wait().await;
@@ -67,51 +70,71 @@ async fn read_grant(child: &mut Child, limit: Duration) -> Option<Grant> {
     .then_some(grant)
 }
 
+type Renewal = watch::Receiver<Option<(String, Instant)>>;
+
+fn reusable(rx: &Renewal, force: bool, current: Option<&str>) -> bool {
+    // Check for closure first. If the sender already exited, the following
+    // borrow sees its final value, even if it finished during this call.
+    let active = rx.has_changed().is_ok();
+    match &*rx.borrow() {
+        Some((token, renew_at)) => Instant::now() < *renew_at && (!force || current != Some(token)),
+        None => active,
+    }
+}
+
+// The worker owns the only sender. Closing it without a grant fails all
+// current waiters, even on a spawn error. The next request can then retry.
+fn renew(args: [String; 2], session: String) -> Result<Renewal, String> {
+    let (send, receive) = watch::channel(None);
+    let started = Instant::now();
+    // A cancelled caller may stop driving its runtime during rotation.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let Some(mut child) = start(args, session) else {
+                    return;
+                };
+                exchange(&mut child, Duration::from_secs(65), move |grant| {
+                    if let Some(grant) = grant {
+                        let renew_at =
+                            started + Duration::from_secs(grant.expires_in.saturating_sub(30));
+                        let _ = send.send(Some((grant.access_token, renew_at)));
+                    }
+                })
+                .await;
+            });
+        })
+        .map_err(|_| ERROR.to_owned())?;
+    Ok(receive)
+}
+
 pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefresher {
     let args = [
         format!("--profile={}", config.profile),
         format!("--base-url={}", config.base_url),
     ];
-    let cache = Arc::new(Mutex::new(None::<(String, Instant)>));
+    let cache = Arc::new(Mutex::new(None::<Renewal>));
     TokenRefresher(Arc::new(move |force, current| {
         let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
         Box::pin(async move {
-            let mut cached = cache.lock_owned().await;
-            let now = Instant::now();
-            if let Some((token, renew_at)) = &*cached {
-                if now < *renew_at && (!force || current.as_ref() != Some(token)) {
-                    return Ok(Some(token.clone()));
+            let mut receive = {
+                let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
+                match cached.as_ref() {
+                    Some(rx) if reusable(rx, force, current.as_deref()) => rx.clone(),
+                    _ => cached.insert(renew(args, session)?).clone(),
                 }
-            }
-            *cached = None;
-            // A cancelled caller may stop driving its runtime. Keep rotation,
-            // its timeout and the cache lock together on an independent worker.
-            let (send, receive) = tokio::sync::oneshot::channel();
-            std::thread::Builder::new()
-                .spawn(move || {
-                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    else {
-                        return;
-                    };
-                    runtime.block_on(async move {
-                        let Some(mut child) = start(args, session) else {
-                            return;
-                        };
-                        exchange(&mut child, Duration::from_secs(65), move |grant| {
-                            if let Some(grant) = grant {
-                                let renew_at =
-                                    now + Duration::from_secs(grant.expires_in.saturating_sub(30));
-                                *cached = Some((grant.access_token.clone(), renew_at));
-                                let _ = send.send(grant.access_token);
-                            }
-                        })
-                        .await;
-                    });
-                })
-                .map_err(|_| ERROR.to_owned())?;
-            receive.await.map(Some).map_err(|_| ERROR.to_owned())
+            };
+            // Only clones mark the result seen. Every caller observes the
+            // same outcome, including a helper that finished before this await.
+            receive.changed().await.map_err(|_| ERROR.to_owned())?;
+            let token = receive.borrow().as_ref().map(|(token, _)| token.clone());
+            Ok(token)
         })
     }))
 }
