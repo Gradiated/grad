@@ -99,6 +99,41 @@ const NOT_EXPORTED: &[(&str, &str)] = &[
     ),
 ];
 
+/// Families the Cloud-mode scrape may list with a `# TYPE` line and no samples:
+/// the test has no sources or worker phases, and a backlog sample can time out.
+const MAY_LACK_SAMPLES: &[&str] = &[
+    "grad_sources",
+    "grad_sources_paused",
+    "grad_source_consecutive_failures",
+    "grad_source_sync_lag_seconds",
+    "grad_worker_phase",
+    "grad_usage_export_lag_seconds",
+    "grad_usage_export_pending_rows",
+    "grad_usage_parked_rows",
+];
+
+/// `# TYPE` families with no samples in a scrape, so a `# TYPE` line can't stand
+/// in for samples renamed under it. A histogram's samples carry its suffixes.
+fn typed_without_samples(scrape: &str) -> Vec<&str> {
+    let typed = scrape.lines().filter_map(|l| l.strip_prefix("# TYPE "));
+    let silent = typed.filter_map(|family| {
+        let (name, kind) = family.split_once(' ').unwrap();
+        let suffixes: &[&str] = match kind {
+            "histogram" => &["_bucket", "_sum", "_count"],
+            _ => &[""],
+        };
+        let sampled = scrape.lines().any(|line| {
+            let rest = line.strip_prefix(name);
+            let rest = suffixes.iter().find_map(|s| rest?.strip_prefix(s));
+            rest.is_some_and(|r| r.starts_with(['{', ' ']))
+        });
+        (!sampled).then_some(name)
+    });
+    silent
+        .filter(|name| !MAY_LACK_SAMPLES.contains(name))
+        .collect()
+}
+
 /// The series a scrape exports: its samples, and the families that have only
 /// a `# TYPE` line. A histogram counts by its samples alone, as Prometheus
 /// stores only its `_bucket`, `_sum` and `_count` series.
@@ -302,7 +337,10 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     let mut panels: Vec<&Value> = dashboard["panels"].as_array().unwrap().iter().collect();
     while let Some(panel) = panels.pop() {
         panels.extend(panel["panels"].as_array().into_iter().flatten());
-        let place = format!("panel {}", panel["title"]);
+        let place = format!(
+            "panel \"{}\"",
+            panel["title"].as_str().unwrap_or("(untitled)")
+        );
         for target in panel["targets"].as_array().into_iter().flatten() {
             if promql(&place, &target["datasource"], &panel["datasource"]) {
                 let expr = target["expr"].as_str();
@@ -312,11 +350,27 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
     }
     let variables = dashboard["templating"]["list"].as_array().unwrap();
     for variable in variables.iter().filter(|v| v["type"] == "query") {
-        let place = format!("variable {}", variable["name"]);
+        let place = format!(
+            "variable {}",
+            variable["name"].as_str().unwrap_or("(unnamed)")
+        );
         if promql(&place, &variable["datasource"], &Value::Null) {
             let query = &variable["query"];
             let query = query["query"].as_str().or(query.as_str());
             read(file, &place, query.unwrap_or_else(|| missing(&place)));
+        }
+    }
+    for annotation in dashboard["annotations"]["list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = annotation["name"].as_str().unwrap_or("(unnamed)");
+        let place = format!("annotation \"{name}\"");
+        if promql(&place, &annotation["datasource"], &Value::Null) {
+            let expr = annotation["expr"].as_str();
+            let expr = expr.or(annotation["target"]["expr"].as_str());
+            read(file, &place, expr.unwrap_or_else(|| missing(&place)));
         }
     }
     for file in [
@@ -631,6 +685,11 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
             // Cloud mode writes every family. Check it before the asserts
             // below, so a dropped metric names the alerts and panels that read it.
             check_references(&refs, &exported(&text));
+            let silent = typed_without_samples(&text);
+            assert!(
+                silent.is_empty(),
+                "# TYPE lines with no samples: {silent:?}"
+            );
         }
         assert!(text.contains("grad_maintenance_last_tick_timestamp_seconds "));
         assert!(text.contains(r#"grad_maintenance_step_errors_total{step="jobs"} 0"#));
