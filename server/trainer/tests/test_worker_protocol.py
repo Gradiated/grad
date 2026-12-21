@@ -12,13 +12,14 @@ import tempfile
 import threading
 import time
 import unittest
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import replace
 from unittest import mock
 from pathlib import Path
 from typing import Any
 
 from fixtures.fake_protocol_server import FakeProtocolServer, checkpoint_reason, segment_bytes
-from fixtures.stub_runners import StubImporter, StubRunner
+from fixtures.stub_runners import STUB_MANIFEST, StubImporter, StubRunner, write_lora
 
 from grad_trainer import worker as worker_module
 from grad_trainer.bundles import bundle_directory, extract_bundle
@@ -105,6 +106,29 @@ class _CheckpointLabels(WorkerTelemetry):
         if ok:
             self.reasons.append(reason)
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
+
+
+class _SavesBeforeItsStep(StubRunner):
+    """Hands step 3's checkpoint over before that step's on_step, as a Hugging Face callback
+    can, on a writer thread, so a reclaim notice that on_step(3) sees lands mid-upload."""
+
+    def run(self, config, records, *, callbacks, workdir, **kwargs):  # type: ignore[no-untyped-def]
+        def on_step(metric: dict[str, Any]) -> bool | str:
+            if metric["step"] != 3:
+                return callbacks.on_step(metric)
+            ckpt = Path(workdir) / "ckpt-3"
+            write_lora(ckpt)
+            metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": "periodic"}
+            with ThreadPoolExecutor(1) as writer:
+                saved = writer.submit(callbacks.on_checkpoint, 3, None, ckpt, metadata)
+                time.sleep(0.5)  # the upload is under way
+                stop = callbacks.on_step(metric)
+                saved.result()  # its hand-back surfaces here, as the loop's writer's does
+            return True if stop else stop  # step 3 is saved: a "checkpoint" stop needs no more
+
+        return super().run(
+            config, records, callbacks=replace(callbacks, on_step=on_step), workdir=workdir, **kwargs
+        )
 
 
 class WorkerProtocolTests(unittest.TestCase):
@@ -430,26 +454,26 @@ class WorkerProtocolTests(unittest.TestCase):
                 posted = srv.bodies("checkpoints")
                 saved = [(c["step"], checkpoint_reason(c["metadata"])) for c in posted]
                 self.assertEqual(saved[-2:], [(last - 1, "periodic"), (last, "emergency")])
-                # Either way the posted reason is the normalized one, with no other mark.
-                marks = [(c["metadata"].get("reason"), "emergency" in c["metadata"]) for c in posted[-2:]]
-                self.assertEqual(marks, [("periodic", False), ("emergency", False)])
+                # Either way both posted marks say what the worker counted.
+                marks = [(c["metadata"].get("reason"), c["metadata"].get("emergency")) for c in posted[-2:]]
+                self.assertEqual(marks, [("periodic", None), ("emergency", True)])
                 self.assertEqual({reason for _, reason in saved[:-1]}, {"periodic"}, saved)
                 self.assertEqual(out["result"]["status"], "abandoned")
 
     def test_the_worker_and_server_count_a_runners_marks_alike(self) -> None:
-        # The save a reclaimed run is handed back on is the emergency one. The worker adds a
-        # mark the server reads without replacing the runner's reason:
+        # The save a reclaimed run is handed back on is the emergency one. Both posted marks
+        # say what the worker counted, except a reason of the runner's own:
         # (runner's marks, reclaimed, count, posted reason and emergency).
         for marks, reclaimed, reason, posted_marks in (
             ({"emergency": True}, False, "emergency", ("emergency", True)),
-            ({"emergency": True, "reason": "periodic"}, False, "emergency", ("periodic", True)),
+            ({"emergency": True, "reason": "periodic"}, False, "emergency", ("emergency", True)),
             ({"emergency": False}, False, "periodic", ("periodic", False)),
             ({"reason": "best"}, False, "periodic", ("best", None)),
-            ({}, True, "emergency", ("emergency", None)),
+            ({}, True, "emergency", ("emergency", True)),
             ({"reason": "best"}, True, "emergency", ("best", True)),
-            ({"reason": "periodic"}, True, "emergency", ("periodic", True)),
-            ({"emergency": False}, True, "emergency", ("emergency", False)),
-            ({"emergency": None}, True, "emergency", ("emergency", None)),
+            ({"reason": "periodic"}, True, "emergency", ("emergency", True)),
+            ({"emergency": False}, True, "emergency", ("emergency", True)),
+            ({"emergency": None}, True, "emergency", ("emergency", True)),
             ({"reason": "best", "emergency": False}, True, "emergency", ("best", True)),
         ):
             with self.subTest(marks=marks, reclaimed=reclaimed):
@@ -479,6 +503,22 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual((metadata.get("reason"), metadata.get("emergency")), posted_marks)
                 self.assertEqual(checkpoint_reason(metadata), reason)
                 self.assertEqual(labels.reasons, [reason])
+
+    def test_a_reclaim_noticed_during_an_upload_hands_back_on_that_save(self) -> None:
+        srv = self.server(jobs=[train_job()], put_delay_s=1.5)
+        labels = _CheckpointLabels()
+        runner = _SavesBeforeItsStep(steps=200, checkpoint_at=None, step_sleep=0.05)
+        worker = self.worker(srv, runner, telemetry=labels)
+        with contextlib.redirect_stdout(io.StringIO()):
+            thread, out = self._run_until_progress(worker, srv, 2)
+            worker.request_shutdown()
+            thread.join(15)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(out["result"]["status"], "abandoned")
+        (posted,) = srv.bodies("checkpoints")
+        marks = (posted["metadata"]["reason"], posted["metadata"].get("emergency"))
+        self.assertEqual((posted["step"], marks), (3, ("emergency", True)))
+        self.assertEqual(labels.reasons, ["emergency"])
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

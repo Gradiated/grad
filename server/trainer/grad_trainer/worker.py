@@ -1518,22 +1518,23 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
-            # The emergency checkpoint is the last one taken: the worker hands the run back
-            # once it is in (an earlier one may still be uploading when the notice lands, and
-            # the loop marks each save when it takes it). Decide the hand-back here, and count
-            # that save as the emergency one, so the two never disagree.
-            hands_back = state.emergency and step >= state.step
-            marked = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
-            reason = "emergency" if marked or hands_back else "periodic"
-            # Tell the server (checkpoint_reason in grad_store::metrics reads these marks) and
-            # API clients without replacing the runner's reason: a normalized reason when it
-            # sent none, else emergency: true for an emergency it didn't mark.
-            if "reason" not in metadata:
-                marks: dict[str, Any] = {"reason": reason}
-            elif reason == "emergency" and not marked:
-                marks = {"emergency": True}
-            else:
-                marks = {}
+
+            def decide() -> tuple[str, dict[str, Any]]:
+                # The save the worker hands the run back on (below) is the one a reclaim asked
+                # for, so it counts as the emergency one, as does any save the runner marks
+                # emergency. The loop marks each save when it takes it, so an earlier one still
+                # uploading when the notice lands stays periodic.
+                hands_back = state.emergency and step >= state.step
+                marked = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
+                reason = "emergency" if marked or hands_back else "periodic"
+                # Both marks say so, for the server (checkpoint_reason in grad_store::metrics)
+                # and API clients alike; a reason of the runner's own is kept.
+                marks: dict[str, Any] = {"emergency": True} if reason == "emergency" else {}
+                if metadata.get("reason") in (None, "periodic", "emergency"):
+                    marks["reason"] = reason
+                return reason, marks
+
+            reason, marks = decide()
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
@@ -1547,6 +1548,9 @@ class TrainerWorker:
                     state, "checkpoint", bundle, info.sha256, info.size_bytes
                 )
                 upload_seconds = round(time.monotonic() - upload_started, 3)
+                # A reclaim noticed during the upload can make this the save the run is
+                # handed back on.
+                reason, marks = decide()
                 self._post(
                     state,
                     "checkpoints",
@@ -1584,7 +1588,8 @@ class TrainerWorker:
                 bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
-            if hands_back:
+            # As decided before the post, unless the notice landed during the post itself.
+            if state.emergency and step >= state.step:
                 raise _HandBack()
 
         def on_phase(phase: str, step: int) -> None:
