@@ -30,7 +30,12 @@ fn windows_cli(path: &std::ffi::OsStr, cwd: &std::path::Path) -> Option<std::pat
             return None;
         }
         let exe = dir.join("grad.exe").canonicalize().ok()?;
-        (exe.is_file() && same_file::Handle::from_path(exe.parent()?).ok()? != cwd).then_some(exe)
+        // Command launches batch scripts through cmd.exe. Check the target
+        // after resolving symlinks, even though the PATH entry says grad.exe.
+        if !exe.extension()?.to_str()?.eq_ignore_ascii_case("exe") || !exe.is_file() {
+            return None;
+        }
+        (same_file::Handle::from_path(exe.parent()?).ok()? != cwd).then_some(exe)
     })
 }
 
@@ -246,7 +251,7 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
 }
 
 #[test]
-fn windows_cli_skips_relative_and_working_directory_candidates() {
+fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
     use std::{env::join_paths, fs, path::PathBuf};
 
     let root = tempfile::tempdir().unwrap();
@@ -271,6 +276,14 @@ fn windows_cli_skips_relative_and_working_directory_candidates() {
         fs::create_dir(&linked).unwrap();
         std::os::unix::fs::symlink(cwd.join("grad.exe"), linked.join("grad.exe")).unwrap();
         entries.push(linked);
+        for name in ["wrapper.cmd", "wrapper.BAT"] {
+            let script = root.path().join(name);
+            fs::write(&script, b"").unwrap();
+            let shim = root.path().join(format!("{name}-bin"));
+            fs::create_dir(&shim).unwrap();
+            std::os::unix::fs::symlink(script, shim.join("grad.exe")).unwrap();
+            entries.push(shim);
+        }
     }
     assert!(windows_cli(&join_paths(&entries).unwrap(), &cwd).is_none());
     entries.push(bin.clone());
