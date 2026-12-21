@@ -34,7 +34,6 @@ const NOT_EXPORTED: &[(&str, &str)] = &[
         "grad_run_phase_duration_seconds_sum",
         "gradiated-internal#208",
     ),
-    ("grad_checkpoints_total", "gradiated-internal#189"),
     (
         "grad_storage_operation_duration_seconds_bucket",
         "gradiated-internal#191",
@@ -308,7 +307,7 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
         }
     }
     let code = strings.replace_all(&code, "\"\"");
-    // Label names in grouping clauses, and Grafana variables, aren't series.
+    // Label names in grouping clauses aren't series.
     let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
     let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
     // A variable in a range (`[$__rate_interval]`) or an offset is fine.
