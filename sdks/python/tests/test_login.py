@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -56,6 +56,23 @@ class HelperTests(unittest.TestCase):
                         _windows_cli(str(binary.parent).removeprefix(binary.drive))
             finally:
                 os.chdir(previous)
+
+    def test_windows_lookup_preserves_a_literal_trailing_space(self):
+        directory = r"\\?\C:\Tools\Grad "
+        binary = os.path.join(directory, "grad.exe")
+        with (
+            patch("grad._login_cli.Path", PureWindowsPath),
+            patch("os.path.isfile", return_value=True) as exists,
+            patch("os.path.samefile", return_value=False),
+        ):
+            for entry in (f'  "{directory}"  ', directory):
+                with self.subTest(entry=entry):
+                    self.assertEqual(_windows_cli(entry), binary)
+
+            # A different installation in the unspaced directory is not a fallback.
+            exists.side_effect = lambda path: path == os.path.join(directory.rstrip(), "grad.exe")
+            with self.assertRaises(FileNotFoundError):
+                _windows_cli(f'"{directory}"')
 
     def test_session_hint_does_not_override_other_credentials(self):
         with (

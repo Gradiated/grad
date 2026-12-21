@@ -25,8 +25,12 @@ class UsageError(Exception):
 def _windows_cli(path: str) -> str:
     # Windows searches the working directory before PATH for bare executables.
     for entry in path.split(";"):
-        # Only trim PATH padding. Other Unicode spaces can be part of a name.
-        directory = entry.strip(' \t"')
+        # Extended Windows paths can end in a literal space. Only remove
+        # padding around quotes or before an otherwise absolute path.
+        padded = entry.strip(" \t")
+        directory = padded[1:-1] if padded.startswith('"') and padded.endswith('"') else entry
+        if directory.startswith((" ", "\t")):
+            directory = directory.strip(" \t")
         if not Path(directory).is_absolute():
             continue
         candidate = os.path.join(directory, "grad.exe")
