@@ -1518,9 +1518,12 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
-            # Set when the loop took the checkpoint: a reclaim notice that lands while an
-            # earlier one is still being written must not make that one an emergency save.
-            reason = "emergency" if metadata.get("reason") == "emergency" else "periodic"
+            # The loop sets the reason when it takes the checkpoint, so one still being written
+            # when a reclaim notice lands stays periodic. For a runner that doesn't, the save
+            # a reclaim asked for is the one at the step the run stopped on.
+            reason = metadata.get("reason")
+            if reason not in ("periodic", "emergency"):
+                reason = "emergency" if state.emergency and step >= state.step else "periodic"
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")

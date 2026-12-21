@@ -87,6 +87,32 @@ async fn exercise(url: String) {
     }
     assert_eq!(ids[0], ids[1]);
     assert_ne!(ids[1], ids[2]);
+    // Retention can expire a new checkpoint at once, below a run's three newest, as a
+    // resumed run may register. Its registration is refused, so it isn't counted.
+    let mut dpo = plan.clone();
+    dpo["resolved_config"]["recipe_kind"] = "dpo".into();
+    let run = store
+        .create_run("local", &dataset, &dpo, None, None)
+        .await
+        .unwrap();
+    let mut req = json!({"worker_id":"w2","worker_key":"key2","lease_seconds":120});
+    let job = store
+        .claim_training(&store.worker_claim(&req).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    req["attempt"] = job["attempt"].clone();
+    let lease = store
+        .training_lease(run["id"].as_str().unwrap(), &req)
+        .await
+        .unwrap();
+    for (step, sha) in [(3, "c"), (4, "d"), (5, "e"), (1, "f")] {
+        req["step"] = step.into();
+        req["upload_id"] = sha.repeat(64).into();
+        req["metadata"] = json!({"reason":"periodic"});
+        let result = store.record_checkpoint(&lease, &req, "blob", 10).await;
+        assert_eq!(result.is_ok(), step != 1, "step {step}: {result:?}");
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -112,6 +138,7 @@ async fn exercise(url: String) {
     for line in [
         r#"grad_checkpoints_total{recipe_kind="sft",reason="periodic"} 1"#,
         r#"grad_checkpoints_total{recipe_kind="sft",reason="emergency"} 1"#,
+        r#"grad_checkpoints_total{recipe_kind="dpo",reason="periodic"} 3"#,
         r#"grad_checkpoints_total{recipe_kind="dpo",reason="emergency"} 0"#,
     ] {
         assert!(

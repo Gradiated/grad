@@ -5,10 +5,15 @@ use crate::{artifacts::RELEASE, workspace_key, Store, StoreError};
 use serde_json::Value;
 
 /// Keep the latest three plus the best score and any explicitly pinned states.
-pub(crate) async fn trim(tx: &Transaction<'_>, run_id: &str) -> Result<(), StoreError> {
-    tx.execute(include_str!("retain_checkpoints.sql"), &[&run_id, &false])
+/// Returns the ids of the checkpoints it expired.
+pub(crate) async fn trim(tx: &Transaction<'_>, run_id: &str) -> Result<Vec<String>, StoreError> {
+    let rows = tx
+        .query(include_str!("retain_checkpoints.sql"), &[&run_id, &false])
         .await?;
-    Ok(())
+    Ok(rows
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<Result<_, _>>()?)
 }
 
 /// Pin the winners in the transaction that closes the attempt. A resumed

@@ -404,9 +404,10 @@ impl Store {
             &[&claim.workspace_id,&id,&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
                &recipe,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
         let ckpt: &str = row.get(0);
-        // A retried registration returns the checkpoint already there.
-        let created = ckpt == id;
-        crate::checkpoints::trim(&tx, &claim.id).await?;
+        // A retried registration returns the checkpoint already there. Retention can expire
+        // a new one at once (below a resumed run's newer ones); the worker then gets a 409.
+        let expired = crate::checkpoints::trim(&tx, &claim.id).await?;
+        let counted = ckpt == id && !expired.iter().any(|e| e == ckpt);
         event(
             &tx,
             &claim.id,
@@ -419,7 +420,7 @@ impl Store {
         .await?;
         tx.commit().await?;
         drop(client);
-        if created {
+        if counted {
             crate::metrics::count_checkpoint(recipe, crate::metrics::checkpoint_reason(&metadata));
         }
         self.checkpoint(&claim.workspace_id, ckpt, None).await

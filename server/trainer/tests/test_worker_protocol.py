@@ -394,22 +394,29 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertNotIn("preempt", json.dumps(events).lower())
 
     def test_a_periodic_checkpoint_handed_over_after_a_reclaim_stays_periodic(self) -> None:
-        srv = self.server(jobs=[train_job()])
-        # Every step's checkpoint reaches the worker after the next step's on_step, so the
-        # one before the reclaim step is handed over after the notice.
-        runner = StubRunner(
-            steps=200, checkpoint_at=tuple(range(1, 201)), step_sleep=0.03, late_writer=True
-        )
-        worker = self.worker(srv, runner)
-        with contextlib.redirect_stdout(io.StringIO()):
-            thread, out = self._run_until_progress(worker, srv, 3)
-            worker.request_shutdown()
-            thread.join(10)
-        last = srv.bodies("progress")[-1]["metric"]["step"]
-        saved = [(c["step"], c["metadata"]["reason"]) for c in srv.bodies("checkpoints")]
-        self.assertEqual(saved[-2:], [(last - 1, "periodic"), (last, "emergency")])
-        self.assertEqual({reason for _, reason in saved[:-1]}, {"periodic"}, saved)
-        self.assertEqual(out["result"]["status"], "abandoned")
+        # With and without the runner saying which save is which.
+        for send_reason in (True, False):
+            with self.subTest(send_reason=send_reason):
+                srv = self.server(jobs=[train_job()])
+                # Every step's checkpoint reaches the worker after the next step's on_step,
+                # so the one before the reclaim step is handed over after the notice.
+                runner = StubRunner(
+                    steps=200,
+                    checkpoint_at=tuple(range(1, 201)),
+                    step_sleep=0.03,
+                    late_writer=True,
+                    send_reason=send_reason,
+                )
+                worker = self.worker(srv, runner)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    thread, out = self._run_until_progress(worker, srv, 3)
+                    worker.request_shutdown()
+                    thread.join(10)
+                last = srv.bodies("progress")[-1]["metric"]["step"]
+                saved = [(c["step"], c["metadata"]["reason"]) for c in srv.bodies("checkpoints")]
+                self.assertEqual(saved[-2:], [(last - 1, "periodic"), (last, "emergency")])
+                self.assertEqual({reason for _, reason in saved[:-1]}, {"periodic"}, saved)
+                self.assertEqual(out["result"]["status"], "abandoned")
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

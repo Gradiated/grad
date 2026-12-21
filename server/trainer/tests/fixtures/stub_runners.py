@@ -53,6 +53,7 @@ class StubRunner:
         manifest: dict[str, Any] | None = None,
         examples: list[dict[str, Any]] | None = None,
         late_writer: bool = False,
+        send_reason: bool = True,
     ) -> None:
         self.examples = examples or []
         self.steps = steps
@@ -66,6 +67,9 @@ class StubRunner:
         if late_writer and not self.checkpoint_steps:
             raise ValueError("late_writer delays periodic checkpoints: set checkpoint_at to their steps")
         self.late_writer = late_writer
+        # False: the emergency and late checkpoints leave metadata["reason"] out, as a runner
+        # other than the training loop may.
+        self.send_reason = send_reason
         self.oom_runs = oom_runs  # the first N calls run out of GPU memory at step 1
         self.step_sleep = step_sleep
         self.status = status
@@ -110,13 +114,10 @@ class StubRunner:
                     callbacks.on_phase("checkpointing", step)
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
-                reason = "emergency" if stop == "checkpoint" else "periodic"
-                callbacks.on_checkpoint(
-                    step,
-                    None,
-                    ckpt,
-                    {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": reason},
-                )
+                metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
+                if self.send_reason:
+                    metadata["reason"] = "emergency" if stop == "checkpoint" else "periodic"
+                callbacks.on_checkpoint(step, None, ckpt, metadata)
             if stop:
                 status = "cancelled"
                 break
@@ -127,7 +128,9 @@ class StubRunner:
                 if self.late_writer:
                     # Like the real loop, the deferred checkpoint carries its reason. The
                     # immediate path leaves it out to exercise the worker's fallback.
-                    pending = (step, 0.5, ckpt, {**metadata, "reason": "periodic"})
+                    if self.send_reason:
+                        metadata["reason"] = "periodic"
+                    pending = (step, 0.5, ckpt, metadata)
                 else:
                     callbacks.on_checkpoint(step, 0.5, ckpt, metadata)
         if pending is not None:
