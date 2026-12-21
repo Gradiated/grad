@@ -59,12 +59,14 @@ class HelperTests(unittest.TestCase):
                 os.chdir(previous)
 
     @staticmethod
-    def windows_lookup(entry, installations, cwd=r"C:\work"):
-        paths = SimpleNamespace(
-            join=ntpath.join,
-            isfile=installations.__contains__,
-            samefile=lambda directory, _: PureWindowsPath(directory) == PureWindowsPath(cwd),
-        )
+    def windows_lookup(entry, installations, cwd=r"C:\work", *, inaccessible=()):
+        def samefile(directory, _):
+            path = PureWindowsPath(directory)
+            if path in inaccessible:
+                raise PermissionError
+            return path == PureWindowsPath(cwd)
+
+        paths = SimpleNamespace(join=ntpath.join, isfile=installations.__contains__, samefile=samefile)
         with (
             patch("grad._login_cli.Path", PureWindowsPath),
             patch("grad._login_cli.os", SimpleNamespace(path=paths, curdir=".")),
@@ -105,6 +107,16 @@ class HelperTests(unittest.TestCase):
             binary = root + r"\grad.exe"
             with self.subTest(root=root):
                 self.assertEqual(self.windows_lookup(root, {binary}), binary)
+
+    def test_windows_lookup_skips_unverifiable_share_and_working_directory(self):
+        share = r"\\server\tools"
+        denied = {PureWindowsPath(share)}
+        local = r"C:\Tools\grad.exe"
+        installed = {share + r"\grad.exe", r"C:\work\grad.exe", local}
+        path = share + r";C:\work"
+        with self.assertRaises(FileNotFoundError):
+            self.windows_lookup(path, installed, inaccessible=denied)
+        self.assertEqual(self.windows_lookup(path + r";C:\Tools", installed, inaccessible=denied), local)
 
     def test_session_hint_does_not_override_other_credentials(self):
         with (

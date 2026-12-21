@@ -40,8 +40,13 @@ def _windows_cli(path: str) -> str:
             # Retain the separator for the current-directory check, including
             # when the directory name ends in a literal space.
             prefix = candidate.removesuffix("grad.exe")
-            if os.path.isfile(candidate) and not os.path.samefile(prefix, os.curdir):
-                return candidate
+            try:
+                if os.path.isfile(candidate) and not os.path.samefile(prefix, os.curdir):
+                    return candidate
+            except OSError:
+                # A share can allow file lookup but deny directory metadata.
+                # Never run a candidate we cannot distinguish from the current directory.
+                continue
     raise FileNotFoundError("Grad CLI unavailable")
 
 
