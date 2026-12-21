@@ -1843,7 +1843,7 @@ fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() 
 }
 
 #[test]
-fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
+fn sdk_credential_waits_for_confirmation_before_refresh() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
         "/oauth/token" => Reply::json(
             200,
@@ -1865,14 +1865,18 @@ fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
         let mut command = sb.grad();
         command
             .env_remove("GRAD_SDK_SESSION")
-            .env("GRAD_SDK_PENDING_SESSION", "session-a")
+            .env_remove("GRAD_SDK_PENDING_SESSION")
             .args([
                 "__sdk-credential",
                 "--profile=work",
                 &format!("--base-url={}", srv.url),
             ]);
         if confirm {
-            command.arg("--confirm");
+            command
+                .arg("--confirm")
+                .env("GRAD_SDK_PENDING_SESSION", "session-a");
+        } else {
+            command.env("GRAD_SDK_SESSION", "session-a");
         }
         command.write_stdin(start).output().unwrap()
     };
@@ -1906,6 +1910,25 @@ fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
 }
 
+fn sdk_grant(sb: &Sandbox, session: &str, url: &str) -> std::process::Output {
+    let mut out = sb
+        .grad()
+        .env_remove("GRAD_SDK_SESSION")
+        .env("GRAD_SDK_PENDING_SESSION", session)
+        .args([
+            "__sdk-credential",
+            "--profile=work",
+            &format!("--base-url={url}"),
+            "--confirm",
+        ])
+        .write_stdin("?!")
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout.first(), Some(&b'+'));
+    out.stdout.remove(0);
+    out
+}
+
 #[test]
 fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
@@ -1925,16 +1948,7 @@ fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
         "oauth_resource":srv.url,"oauth_session_id":"session-a"
     }}}));
-    let out = sb
-        .grad()
-        .env("GRAD_SDK_SESSION", "session-a")
-        .args([
-            "__sdk-credential",
-            "--profile=work",
-            &format!("--base-url={}", srv.url),
-        ])
-        .output()
-        .unwrap();
+    let out = sdk_grant(&sb, "session-a", &srv.url);
     assert!(out.status.success());
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
     assert_eq!(
@@ -2002,16 +2016,7 @@ fn check_sdk_session(
         "base_url":srv.url, "access_token":access("a", 1),"refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_session_id":"session-a"
     }}}));
-    let out = sb
-        .grad()
-        .env("GRAD_SDK_SESSION", "session-a")
-        .args([
-            "__sdk-credential",
-            "--profile=work",
-            &format!("--base-url={}", srv.url),
-        ])
-        .output()
-        .unwrap();
+    let out = sdk_grant(&sb, "session-a", &srv.url);
     assert_eq!(out.status.success(), allowed);
     assert_eq!(out.stdout.is_empty(), !allowed);
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
@@ -2056,17 +2061,21 @@ fn sdk_credential_saves_rotated_login_after_interrupt() {
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
         "oauth_resource":srv.url,"oauth_session_id":"session-a"
     }}}));
-    let child = sb
+    let mut child = sb
         .std_grad()
-        .env("GRAD_SDK_SESSION", "session-a")
+        .env_remove("GRAD_SDK_SESSION")
+        .env("GRAD_SDK_PENDING_SESSION", "session-a")
         .args([
             "__sdk-credential",
             "--profile=work",
             &format!("--base-url={}", srv.url),
+            "--confirm",
         ])
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    child.stdin.take().unwrap().write_all(b"?!").unwrap();
     send.send(Pid::from_child(&child)).unwrap();
     assert!(child.wait_with_output().unwrap().status.success());
     assert_eq!(
@@ -2114,24 +2123,16 @@ fn check_sdk_rotation(rejection: fn() -> Reply) {
     });
     let sb = Sandbox::new("sdk");
     sb.write_config(&json!({"profiles":{"work":{
-        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
+        "base_url":srv.url.replace("http:", "HtTp:"), "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
         "oauth_resource":srv.url,"oauth_session_id":"session-a"
     }}}));
-    let issue = |session: &str, url: &str| {
-        sb.grad()
-            .env("GRAD_SDK_SESSION", session)
-            .args([
-                "__sdk-credential",
-                "--profile=work",
-                &format!("--base-url={url}"),
-            ])
-            .output()
-            .unwrap()
-    };
+    let issue = |session: &str, url: &str| sdk_grant(&sb, session, url);
     for out in [
         issue("session-b", &srv.url),
         issue("session-a", "https://other.invalid"),
+        issue("session-a", &format!("{}/other", srv.url)),
+        issue("session-a", &format!("{}/v1", srv.url)),
     ] {
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
@@ -2151,7 +2152,9 @@ fn check_sdk_rotation(rejection: fn() -> Reply) {
     let saved = sb.read_config();
     assert_eq!(saved["profiles"]["work"]["refresh_token"], "rt_next");
     assert_eq!(saved["profiles"]["work"]["access_token"], "grada_rotated");
-    assert!(issue("session-a", &srv.url).status.success());
+    assert!(issue("session-a", &srv.url.replace("http:", "HTTP:"))
+        .status
+        .success());
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 3);
 }
@@ -2182,16 +2185,7 @@ fn check_no_sdk_rotation(rejection: fn() -> Reply) {
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
         "oauth_resource":srv.url,"oauth_session_id":"session-a"
     }}}));
-    let out = sb
-        .grad()
-        .env("GRAD_SDK_SESSION", "session-a")
-        .args([
-            "__sdk-credential",
-            "--profile=work",
-            &format!("--base-url={}", srv.url),
-        ])
-        .output()
-        .unwrap();
+    let out = sdk_grant(&sb, "session-a", &srv.url);
     assert!(!out.status.success());
     assert_eq!(srv.count("POST", "/oauth/token"), 0);
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);

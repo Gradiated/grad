@@ -108,25 +108,17 @@ fn saved_access(ctx: &Ctx, binding: &oauth::LoginSessionBinding) -> Result<Strin
 }
 
 pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
-    if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
+    if !confirm || std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
     }
-    let (id, deadline) = if confirm {
-        // SDKs can abandon a stalled spawn. Require the complete round
-        // trip before accessing the profile, even if a writer stays open.
-        let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| ())?;
-        let input = std::io::stdin();
-        if input.is_terminal() || std::env::var_os("GRAD_SDK_SESSION").is_some() {
-            return Err(());
-        }
-        let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70)).await?;
-        (id, deadline)
-    } else {
-        // Older helpers pass a bound session directly. Never infer a
-        // confirmation protocol from the timing or contents of stdin.
-        let id = std::env::var("GRAD_SDK_SESSION").map_err(|_| ())?;
-        (id, Instant::now() + Duration::from_secs(60))
-    };
+    // Require a live caller before accessing the profile. A session hint
+    // from an abandoned launch cannot authorize a refresh on its own.
+    let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| ())?;
+    let input = std::io::stdin();
+    if input.is_terminal() || std::env::var_os("GRAD_SDK_SESSION").is_some() {
+        return Err(());
+    }
+    let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70)).await?;
 
     // This one-shot helper can share the caller's terminal. Once rotation
     // starts, let the bounded exchange save the replacement even if the
@@ -145,11 +137,17 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         tokio::signal::windows::ctrl_break().map_err(|_| ())?,
     );
 
+    let requested = ctx.global.base_url.as_deref().ok_or(())?;
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
+    // The SDK already removed the API suffix. Allow scheme casing to vary,
+    // but never strip a second /v1 or change the requested path here.
+    let (scheme, address) = requested.split_once("://").ok_or(())?;
+    let (owner_scheme, owner_address) = binding.base_url.split_once("://").ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)
         || ctx.global.profile.is_none()
-        || ctx.global.base_url.as_deref() != Some(&binding.base_url)
+        || !scheme.eq_ignore_ascii_case(owner_scheme)
+        || address != owner_address
     {
         return Err(());
     }
@@ -213,7 +211,9 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         {
             return Err(());
         }
-        return serde_json::to_writer(std::io::stdout().lock(), &grant).map_err(|_| ());
+        let mut output = std::io::stdout().lock();
+        serde_json::to_writer(&mut output, &grant).map_err(|_| ())?;
+        return output.flush().map_err(|_| ());
     }
     Err(())
 }

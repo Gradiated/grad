@@ -497,7 +497,13 @@ fn non_empty(v: Option<String>) -> Option<String> {
 /// A trailing `/v1` is dropped: the client adds it to every path.
 pub fn normalize_base_url(url: &str) -> String {
     let u = url.trim().trim_end_matches('/');
-    u.strip_suffix("/v1").unwrap_or(u).to_string()
+    let mut normalized = u.strip_suffix("/v1").unwrap_or(u).to_string();
+    // SDK URL parsers can lowercase the scheme. Preserve the exact server
+    // and path when matching a credential to its owner.
+    if let Some(end) = normalized.find("://") {
+        normalized[..end].make_ascii_lowercase();
+    }
+    normalized
 }
 
 /// The error every SDK and the CLI give when no API key is configured for a remote server.
@@ -732,6 +738,10 @@ mod tests {
         assert!(validate_base_url("https://api.gradiated.com").is_ok());
         assert_eq!(normalize_base_url("http://a:1/b/ "), "http://a:1/b");
         assert_eq!(normalize_base_url("http://a:1/v1/"), "http://a:1");
+        assert_eq!(
+            normalize_base_url("HtTpS://Example.com/TeamA/v1/"),
+            "https://Example.com/TeamA"
+        );
     }
 
     #[test]
