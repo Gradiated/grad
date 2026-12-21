@@ -128,6 +128,16 @@ fn typed_without_samples(scrape: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The series a scrape has samples of.
+fn sampled(scrape: &str) -> BTreeSet<String> {
+    let lines = scrape
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    lines
+        .map(|line| line[..line.find(['{', ' ']).unwrap()].to_owned())
+        .collect()
+}
+
 /// The series a scrape exports: its samples, and the families that have only
 /// a `# TYPE` line. A histogram counts by its samples alone, as Prometheus
 /// stores only its `_bucket`, `_sum` and `_count` series.
@@ -222,13 +232,19 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
             (true, "=~") => return Err("match __name__ exactly, not by regex"),
             (true, "=") => {}
             _ => {
-                let value = found.get(3).unwrap();
-                code.push_str(&promql[last..value.start()]);
-                last = value.end();
+                let all = found.get(0).unwrap();
+                code.push_str(&promql[last..all.start()]);
+                last = all.end();
             }
         }
     }
     code.push_str(&promql[last..]);
+    // Label names in grouping clauses, and Grafana variables, aren't series.
+    let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
+    let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
+    let code = Regex::new(r"\$\{?[A-Za-z0-9_:]+\}?")
+        .unwrap()
+        .replace_all(&code, "");
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
     let names = metric.find_iter(&code).map(|m| m.as_str());
@@ -359,8 +375,11 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
             }
         }
     }
-    let variables = dashboard["templating"]["list"].as_array().unwrap();
-    for variable in variables.iter().filter(|v| v["type"] == "query") {
+    let variables = dashboard["templating"]["list"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    for variable in variables.filter(|v| v["type"] == "query") {
         let place = format!(
             "variable {}",
             variable["name"].as_str().unwrap_or("(unnamed)")
@@ -397,22 +416,28 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
 
 /// Fail on a series an alert or panel reads but the scrape lacks, and on a
 /// `NOT_EXPORTED` entry that is exported now or that nothing reads.
-fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, exported: &BTreeSet<String>) {
+fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, scrape: &str) {
+    let exported = exported(scrape);
+    // A KEDA query needs real samples, not a `# TYPE` line alone.
+    let sampled = sampled(scrape);
     let listed = |name: &str| NOT_EXPORTED.iter().any(|(entry, _)| *entry == name);
     let mut problems = Vec::new();
     for (name, places) in refs {
         // A scaler's `or vector(0)` turns a missing series into no work, so a
         // KEDA query is never excused.
         let scaler = places.iter().any(|p| p.contains("keda-scaledobject.yaml"));
-        if !exported.contains(name) && (scaler || !listed(name)) {
+        let missing = !exported.contains(name) || (scaler && !sampled.contains(name));
+        if missing && (scaler || !listed(name)) {
             let places = places.iter().cloned().collect::<Vec<_>>().join("\n    ");
-            let why = if listed(name) {
-                ": NOT_EXPORTED doesn't excuse a KEDA query, whose `or vector(0)` would scale on zero"
+            let problem = if exported.contains(name) {
+                "has only a `# TYPE` line, and a KEDA query needs samples"
+            } else if listed(name) {
+                "is not exported, and NOT_EXPORTED doesn't excuse a KEDA query"
             } else {
-                ""
+                "is not exported"
             };
             problems.push(format!(
-                "{name} is not exported{why}, but these read it:\n    {places}"
+                "{name} {problem}, but these read it:\n    {places}"
             ));
         }
     }
@@ -444,6 +469,8 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert_eq!(read(by_name), ["grad_jobs"]);
     let labels = r#"grad_jobs{job="grad_api", path=~"/v1/grad_jobs/.*", "app"!="grad_x"}"#;
     assert_eq!(read(labels), ["grad_jobs"]);
+    let grouping = r#"sum by (grad_pool) (grad_jobs{grad_ws="$grad_ws"}) / on(grad_pool) group_left(grad_x) ${grad_y}"#;
+    assert_eq!(read(grouping), ["grad_jobs"]);
     let key = r#"label_replace(grad_jobs, "key", "grad_0123456789abcdef0123456789abcdef0123456789abcdef", "", "")"#;
     assert_eq!(read(key), ["grad_jobs"]);
     assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
@@ -701,7 +728,7 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
         if mode == "separate" {
             // Cloud mode writes every family. Check it before the asserts
             // below, so a dropped metric names the alerts and panels that read it.
-            check_references(&refs, &exported(&text));
+            check_references(&refs, &text);
             let silent = typed_without_samples(&text);
             assert!(
                 silent.is_empty(),
