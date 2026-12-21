@@ -29,6 +29,28 @@ it("resolves the Windows helper only from absolute PATH entries outside the work
   }
 });
 
+it("distinguishes case-only Windows helper directories when the filesystem does", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grad-case-"));
+  const cwd = join(root, "checkout");
+  const bin = join(root, "Checkout");
+  try {
+    mkdirSync(cwd);
+    const sameDirectory = existsSync(bin);
+    if (!sameDirectory) mkdirSync(bin);
+    const executable = join(bin, "grad.exe");
+    writeFileSync(executable, "");
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    if (sameDirectory) {
+      await expect(windowsCli({ PATH: bin })).rejects.toThrow("unavailable");
+    } else {
+      await expect(windowsCli({ PATH: bin })).resolves.toBe(realpathSync.native(executable));
+    }
+  } finally {
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("resolves Windows helper links only to external .exe files and returns the checked path", async ({ skip }) => {
   const root = mkdtempSync(join(tmpdir(), "grad-links-"));
   const cwd = join(root, "checkout");
