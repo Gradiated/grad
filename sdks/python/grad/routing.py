@@ -29,7 +29,9 @@ import httpx
 from ._errors import GradError
 from ._router_input import RouterFormat, RouterHistory, RouterObject, normalize_router_input
 from .contracts import Contract, ContractCheck, ContractMismatch, contract_from_version
-from .deployed import ModelRef, Slots, Usage, cloud_identity, system_one_latency, system_one_request_id, timed_request
+from .deployed import (
+    MAX_METADATA_IN_FLIGHT, ModelRef, Slots, Usage, cloud_identity, system_one_latency, system_one_request_id, timed_request,
+)
 
 if TYPE_CHECKING:
     from .client import Grad
@@ -167,6 +169,7 @@ class Router:
         self._failed: tuple[str, float] | None = None
         self._lock = threading.Lock()
         self._slots = Slots()
+        self._metadata_slots = Slots(MAX_METADATA_IN_FLIGHT)
 
     def __repr__(self) -> str:
         return f"Router(name={self.name!r}, fallback={self.fallback!r})" if self.fallback else f"Router(name={self.name!r})"
@@ -480,8 +483,8 @@ class Router:
         # No transient retries. A stale login can renew once within the same deadline.
         url = transport.url(path)
         resp, _ = timed_request(
-            transport.http, method, url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
-            login=transport._login_for(url, headers),
+            transport.http, method, url, headers=headers, content=payload, deadline=deadline,
+            slots=self._metadata_slots if method == "GET" else self._slots, login=transport._login_for(url, headers),
         )
         return resp
 

@@ -83,9 +83,12 @@ def executor() -> ThreadPoolExecutor:
 
 
 MAX_IN_FLIGHT = 64
-"""Requests one handle runs at once (``decide_many`` raises it to its ``concurrency``); more wait
+"""Inference requests one handle runs at once (``decide_many`` raises it to its ``concurrency``); more wait
 for a slot, and that wait doesn't count against their timeout."""
 
+
+MAX_METADATA_IN_FLIGHT = 8
+"""Independent per-handle limit for contract, version and artifact reads."""
 
 DRAIN_GRACE = 2.0
 """Seconds a request may run past its caller's deadline to finish, so its connection goes back to
@@ -93,7 +96,7 @@ the pool instead of being torn down: a new connection's TCP and TLS handshakes c
 than a whole router deadline, so tearing one down could make every later call time out too."""
 
 MAX_DRAINING = 8
-"""Requests per handle that may run past their deadline at once; the rest stop at it."""
+"""Requests per pool that may run past their deadline at once. The rest stop at it."""
 
 STALE_CONNECTION_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 """What a request on a pooled connection the server already closed fails with (it answers
@@ -164,7 +167,7 @@ def timed_request(
     waiting at the deadline, and the thread reads the body in chunks.
 
     The caller always gets its answer or ``TimeoutError`` by the deadline. The request itself
-    may run until ``deadline + DRAIN_GRACE``: at the deadline it takes one of the handle's
+    may run until ``deadline + DRAIN_GRACE``: at the deadline it takes one of the pool's
     :data:`MAX_DRAINING` drain places if one is free and finishes in the background, so its
     connection returns to the pool warm (closing it would make the next call pay a new TCP and
     TLS handshake, which from far away needn't fit in a router's deadline). Without a place it
@@ -522,6 +525,7 @@ class DeployedModel:
         self._checked: str | None = None
         self._lock = threading.Lock()
         self._slots = Slots()
+        self._metadata_slots = Slots(MAX_METADATA_IN_FLIGHT)
 
     @property
     def name(self) -> str:
@@ -709,8 +713,8 @@ class DeployedModel:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout")
             try:
                 resp, deadline = timed_request(
-                    transport.http, method, url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
-                    login=login,
+                    transport.http, method, url, headers=headers, content=payload, deadline=deadline,
+                    slots=self._metadata_slots if method == "GET" else self._slots, login=login,
                 )
             except GradConfigError as exc:
                 raise DeployedModelError(str(exc), code="login_unavailable", cause=exc) from exc

@@ -580,20 +580,33 @@ assert deployed.executor() is parent
         self.assertEqual(len(ids), 2)
         self.assertEqual(ids[0], ids[1])
 
+    def test_metadata_can_load_while_inference_is_saturated(self) -> None:
+        from grad.deployed import Slots
+
+        with client(Cloud()) as sdk:
+            model = sdk.model("support-triage")
+            model._slots = Slots(1)
+            model._slots.acquire()
+            try:
+                self.assertTrue(model.versions(timeout=1))
+                self.assertEqual(model.contract(timeout=1).kind, "decision")
+            finally:
+                model._slots.release()
+
     def test_metadata_deadline_includes_waiting_for_a_slot(self) -> None:
         from grad.deployed import Slots
 
         cloud = Cloud()
         with client(cloud) as sdk:
             model = sdk.model("support-triage")
-            model._slots = Slots(1)
-            model._slots.acquire()
+            model._metadata_slots = Slots(1)
+            model._metadata_slots.acquire()
             try:
                 with self.assertRaises(DeadlineExceeded):
                     model.versions(timeout=0.02)
                 self.assertEqual(cloud.seen, [])
             finally:
-                model._slots.release()
+                model._metadata_slots.release()
             self.assertTrue(model.versions())
 
     def test_versions_closes_a_connection_with_incomplete_headers(self) -> None:
