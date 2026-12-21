@@ -151,12 +151,16 @@ def prepare(client: Grad, body: dict[str, Any]) -> None:
     if "files" not in launch and os.getenv("GRAD_CAPTURE_SOURCE") == "1":
         paths = [entry, *(f for f in ("grad.toml", "requirements.txt", "pyproject.toml", "uv.lock") if (root / f).is_file())]
         launch["files"] = snapshot(paths, root=root)
+    # A fork can sit inside another repository before its first commit.
+    if (root / ".grad/source.json").is_file() and not _git(
+        root, "--literal-pathspecs", "ls-tree", "HEAD", "--", entry, "grad.toml"
+    ):
+        _upstream(root, launch)
+        return
     revision = _git(root, "rev-parse", "HEAD")
     if re.fullmatch("[0-9a-f]{40,64}", revision):
         launch["revision"] = revision
         launch["dirty"] = bool(_git(root, "status", "--porcelain", "--untracked-files=normal", "--", "."))
-    else:
-        _upstream(root, launch)
 
 
 def _upstream(root: Path, launch: dict[str, Any]) -> None:

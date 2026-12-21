@@ -1116,6 +1116,35 @@ class EnvEvalClient(unittest.TestCase):
 
 
 class EnvEvalCLI(unittest.TestCase):
+    def test_comparison_requires_an_unambiguous_baseline_model(self) -> None:
+        client = mock.Mock()
+        parent = mock.Mock(id="ev_parent", models=["original"])
+        parent.name = "baseline"
+        client.evals.list.return_value = [parent]
+        client.evals.get.return_value = parent
+        resolve = grad_cli._baseline_eval
+        self.assertEqual(resolve(client, "name:baseline", ["child"]), ("ev_parent", "original"))
+        client.evals.list.assert_called_once_with(status="completed", search="baseline")
+        client.evals.get.assert_called_once_with("ev_parent")
+        parent.models = ["original", "other"]
+        with self.assertRaisesRegex(grad_cli.UsageError, "say which"):
+            resolve(client, "ev_parent", ["child"])
+        self.assertEqual(resolve(client, "ev_parent@original", ["child"]), ("ev_parent", "original"))
+        for ref in ("", "@original", "ev_parent@"):
+            with self.assertRaises(grad_cli.UsageError):
+                resolve(client, ref, ["child"])
+
+    def test_invalid_comparisons_fail_before_loading_project_code(self) -> None:
+        args = ["--env", "calc:env", "--models", "child", "--inference-url", "http://inf.test/v1"]
+        with mock.patch("grad.cli.load_env") as load:
+            for flags in (
+                ["--models", " "], ["--inference-url", ""], ["--baseline", "unknown"],
+                ["--max-drop", "0.1"], ["--limit", "0"], ["--temperature", "nan"],
+            ):
+                with self.subTest(flags=flags), self.assertRaises(grad_cli.UsageError):
+                    grad_cli.env_eval([*args, *flags])
+            load.assert_not_called()
+
     def test_cli_forwards_only_configured_or_restored_effort(self) -> None:
         from test_policies import completion, endpoint
 

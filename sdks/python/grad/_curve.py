@@ -54,6 +54,7 @@ class Curve:
     def draw(self) -> None:
         columns, lines = shutil.get_terminal_size()
         if not self.parent or columns < 48 or lines < 12:
+            self.height = 0
             return
         frame = self.frame(min(96, columns - 2), min(10, lines - 6))
         previous = f"\033[{self.height}A" if self.height else ""
