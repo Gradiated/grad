@@ -57,7 +57,7 @@ class HelperTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def test_windows_lookup_preserves_a_literal_trailing_space(self):
+    def test_windows_lookup_distinguishes_padding_from_literal_spaces(self):
         directory = r"\\?\C:\Tools\Grad "
         binary = os.path.join(directory, "grad.exe")
         with (
@@ -65,7 +65,12 @@ class HelperTests(unittest.TestCase):
             patch("os.path.isfile", return_value=True) as exists,
             patch("os.path.samefile", return_value=False),
         ):
-            for entry in (f'  "{directory}"  ', directory):
+            ordinary = r"C:\Tools\Grad"
+            for entry in (ordinary + "\t", ordinary + " ", f'"{ordinary}  "'):
+                with self.subTest(entry=entry):
+                    self.assertEqual(_windows_cli(entry), os.path.join(ordinary, "grad.exe"))
+
+            for entry in (f'  "{directory}"  ', directory, "  " + directory):
                 with self.subTest(entry=entry):
                     self.assertEqual(_windows_cli(entry), binary)
 
