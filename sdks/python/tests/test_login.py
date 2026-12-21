@@ -54,7 +54,8 @@ class HelperTests(unittest.TestCase):
     def test_training_login_does_not_require_a_background_thread(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         grant = """'{"access_token":"grada_fixture","expires_in":60}'"""
-        login._args = ["-c", f"print({grant} + ' ' * 60000)"]
+        confirm = "import sys; assert sys.stdin.buffer.read(1) == b'1'; "
+        login._args = ["-c", confirm + f"print({grant} + ' ' * 60000)"]
         popen = subprocess.Popen
         with patch("grad._login._windows_cli", return_value=sys.executable), patch(
             "grad._login.subprocess.Popen", side_effect=lambda argv, **kw: popen([sys.executable, *argv[1:]], **kw)
@@ -63,9 +64,23 @@ class HelperTests(unittest.TestCase):
         ):
             self.assertEqual(login.token(), "grada_fixture")
             for output in (f"{grant} + ' ' * 70000", "'[' * 2000 + ']' * 2000"):
-                login._args = ["-c", f"print({output})"]
+                login._args = ["-c", confirm + f"print({output})"]
                 with self.assertRaises(grad.GradConfigError):
                     login.token(rejected="grada_fixture")
+
+    def test_older_cli_failure_explains_how_to_upgrade(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        popen = subprocess.Popen
+
+        def older_cli(argv, **kwargs):
+            return popen([sys.executable, "-c", "raise SystemExit(2)"], **kwargs)
+
+        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
+            "grad._login.subprocess.Popen", side_effect=older_cli
+        ) as exchange:
+            with self.assertRaisesRegex(grad.GradConfigError, "grad --version.*upgrade the Grad CLI"):
+                login.token()
+            exchange.assert_called_once()
 
     def test_concurrent_callers_share_even_failed_or_short_lived_renewals(self):
         for outcome in (grad.GradConfigError("offline"), KeyboardInterrupt(), ("grada_short", 10)):
@@ -658,7 +673,8 @@ with login._lock, pending.helper_lock:
 
             def start(argv, **kwargs):
                 child = popen(
-                    [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)],
+                    [sys.executable, "-c", "from pathlib import Path; import sys; "
+                     "assert sys.stdin.buffer.read(1) == b'1'; Path(sys.argv[1]).touch()", str(marker)],
                     **kwargs,
                 )
                 children.append(child)
@@ -682,11 +698,11 @@ with login._lock, pending.helper_lock:
         with patch("grad._login.subprocess.Popen") as popen:
             child = popen.return_value
             child.returncode = None
+            child.stdin.close.side_effect = OSError("pipe unavailable")
 
             def terminate_then_save(process, until):
                 if read.call_count == 1:
                     raise SystemExit(143)
-                self.assertLessEqual(until, time.monotonic() + 5)
                 process.returncode = 0
 
             with patch("grad._login._read_output", side_effect=terminate_then_save) as read:
@@ -694,6 +710,7 @@ with login._lock, pending.helper_lock:
                     login.token()
             self.assertEqual(caught.exception.code, 143)
             self.assertEqual(read.call_count, 2)
+            self.assertEqual(read.call_args_list[0].args[1], read.call_args_list[1].args[1])
             child.kill.assert_not_called()
             child.stdout.close.assert_called_once()
             self.assertIsNone(login._pending)

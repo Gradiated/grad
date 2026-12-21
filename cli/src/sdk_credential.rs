@@ -42,10 +42,26 @@ async fn invalid_token(response: reqwest::Response) -> bool {
         .is_ok_and(|body| body["error"] == "invalid_token" || body["code"] == "invalid_token")
 }
 
+// A forked sibling can hold the pipe open after the SDK exits. A native
+// thread lets this one-shot command exit on timeout without Tokio waiting
+// for a blocking stdin read during runtime shutdown.
+async fn confirm_launch(mut input: impl Read + Send + 'static, limit: Duration) -> Result<(), ()> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut start = [0];
+            if input.read_exact(&mut start).is_ok() && start == *b"1" {
+                let _ = send.send(());
+            }
+        })
+        .map_err(|_| ())?;
+    tokio::time::timeout(limit, receive)
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
 pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
-    // The SDK allows 65 seconds for the whole process. Leave headroom for
-    // startup, saving a rotated token and writing the response.
-    let deadline = Instant::now() + Duration::from_secs(60);
     if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
     }
@@ -55,13 +71,16 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
         // Python can abandon a stalled spawn. Wait for a single start byte
         // before touching the profile so a superseded child cannot rotate it.
         let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| ())?;
-        let mut start = [0];
-        let mut input = std::io::stdin().lock();
-        if input.is_terminal() || input.read_exact(&mut start).is_err() || start != *b"1" {
+        let input = std::io::stdin();
+        if input.is_terminal() {
             return Err(());
         }
+        confirm_launch(input, Duration::from_secs(70)).await?;
         id
     };
+    // The SDK allows 65 seconds from confirmation. Reserve time to persist
+    // the rotated credential and write the response.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)
@@ -126,4 +145,18 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
         return serde_json::to_writer(std::io::stdout().lock(), &grant).map_err(|_| ());
     }
     Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn inherited_writer_cannot_keep_confirmation_open() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert!(confirm_launch(reader, Duration::from_millis(25))
+            .await
+            .is_err());
+        drop(writer);
+    }
 }

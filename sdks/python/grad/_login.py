@@ -14,7 +14,10 @@ from weakref import WeakSet
 
 from ._errors import GradConfigError
 
-ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
+ERROR = (
+    "Grad login unavailable. Retry the request. If it keeps failing, check grad --version, "
+    "upgrade the Grad CLI on PATH to match the Python SDK, then run grad login."
+)
 _HELPER_TIMEOUT = 65
 _T = TypeVar("_T")
 
@@ -118,8 +121,6 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
 def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exiting: bool) -> None:
     # Rotation may already have consumed the old credential. Give the CLI
     # one chance to finish on exit, and tolerate one extra Ctrl-C otherwise.
-    if exiting:
-        until = min(until, time.monotonic() + 5)
     for _ in range(1 if exiting else 2):
         if child.returncode is not None or time.monotonic() >= until:
             return
@@ -132,13 +133,17 @@ def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exit
             return
 
 
-def _close_helper(child: subprocess.Popen[bytes]) -> None:
-    # Popen.__exit__ can wait indefinitely, including during SystemExit.
+def _close_input(child: subprocess.Popen[bytes]) -> None:
     if child.stdin is not None:
         try:
             child.stdin.close()
         except OSError:
             pass
+
+
+def _close_helper(child: subprocess.Popen[bytes]) -> None:
+    # Popen.__exit__ can wait indefinitely, including during SystemExit.
+    _close_input(child)
     if child.returncode is None:
         try:
             child.kill()
@@ -359,14 +364,13 @@ class CliLogin:
             until = _locked(self._lock, authorize)
             assert child.stdin is not None
             child.stdin.write(b"1")
-            child.stdin.close()
+            _close_input(child)
             output = _read_output(child, until)
             if child.returncode:
                 raise ValueError
         except (KeyboardInterrupt, SystemExit) as exc:
             if child is not None and pending.helper_owner is not None:
-                if child.stdin is not None:
-                    child.stdin.close()
+                _close_input(child)
                 _drain_after_interrupt(
                     child, min(time.monotonic() + _HELPER_TIMEOUT, until), exiting=isinstance(exc, SystemExit)
                 )
