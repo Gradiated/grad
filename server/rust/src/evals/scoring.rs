@@ -760,6 +760,7 @@ impl Scorers {
         let check = match name {
             "non_empty" => !response.trim().is_empty(),
             "json" => serde_json::from_str::<Value>(strip_think(response)).is_ok(),
+            "json_fenced" => is_valid_json_fenced(strip_think(response)),
             "exact_match" => reference.is_some_and(|want| stripped.trim() == want.trim()),
             _ => {
                 return self
@@ -848,6 +849,33 @@ impl Scorers {
         row["judge_tokens"] = tokens;
         Ok(())
     }
+}
+
+fn is_valid_json_fenced(raw: &str) -> bool {
+    let text = raw.trim();
+    if text.is_empty() {
+        return false;
+    }
+    let candidate = if let Some(rest) = text.strip_prefix("```") {
+        let Some(nl_pos) = rest.find('\n') else {
+            return false;
+        };
+        let lang = rest[..nl_pos].trim_end_matches('\r').trim();
+        if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+            return false;
+        }
+        let after_open = &rest[nl_pos + 1..];
+        let Some(body) = after_open.strip_suffix("```") else {
+            return false;
+        };
+        if body.contains("```") {
+            return false;
+        }
+        body.trim()
+    } else {
+        text
+    };
+    serde_json::from_str::<Value>(candidate).is_ok()
 }
 
 #[cfg(test)]
@@ -1060,6 +1088,31 @@ mod tests {
         assert_eq!(score_reply("-0.8"), Some(0.0));
         for invalid in ["NaN", "inf", "not a number", r#"{"score":"1"}"#] {
             assert!(score_reply(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn json_fenced_validator_accepts_plain_or_single_json_fence_only() {
+        for ok in [
+            r#"{"a": 1}"#,
+            "  [1, 2, 3]  ",
+            "```json\n{\"a\": 1}\n```",
+            "```JSON\n{\"a\": 1}\n```",
+            "```\n{\"a\": 1}\n```",
+            "```  json  \r\n{\"a\": 1}\r\n```",
+        ] {
+            assert!(is_valid_json_fenced(ok), "expected valid: {ok:?}");
+        }
+        for bad in [
+            "Here is JSON:\n```json\n{\"a\": 1}\n```",
+            "```json\n{\"a\": 1}\n```\nDone.",
+            "```json\n{\"a\": 1}\n```\n```json\n{\"b\": 2}\n```",
+            "```json\n{\"a\": 1}",
+            "```python\n{\"a\": 1}\n```",
+            "```json\n{bad}\n```",
+            "   ",
+        ] {
+            assert!(!is_valid_json_fenced(bad), "expected invalid: {bad:?}");
         }
     }
 }

@@ -3789,6 +3789,7 @@ const (
 	RecipeSpecValidatorChoice          RecipeSpecValidator = "choice"
 	RecipeSpecValidatorJSON            RecipeSpecValidator = "json"
 	RecipeSpecValidatorJSONValid       RecipeSpecValidator = "json_valid"
+	RecipeSpecValidatorJSONFenced      RecipeSpecValidator = "json_fenced"
 	RecipeSpecValidatorNonEmpty        RecipeSpecValidator = "non_empty"
 	RecipeSpecValidatorRegex           RecipeSpecValidator = "regex"
 )

@@ -89,6 +89,22 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(is_json(' {"a": 1} ', None), 1.0)
         self.assertEqual(is_json("{bad", None), 0.0)
 
+        _, is_fenced = build_validator("json_fenced")
+        self.assertEqual(is_fenced('{"a": 1}', None), 1.0)
+        self.assertEqual(is_fenced('  [1, 2, 3]  ', None), 1.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```JSON\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```\n{"a": 1}\n```', None), 1.0)
+        self.assertEqual(is_fenced('```  json  \r\n{"a": 1}\r\n```', None), 1.0)
+        # Reject surrounding prose, multiple fences, unclosed fences, other tags, invalid JSON
+        self.assertEqual(is_fenced('Here is JSON:\n```json\n{"a": 1}\n```', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}\n```\nDone.', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}\n```\n```json\n{"b": 2}\n```', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{"a": 1}', None), 0.0)
+        self.assertEqual(is_fenced('```python\n{"a": 1}\n```', None), 0.0)
+        self.assertEqual(is_fenced('```json\n{bad}\n```', None), 0.0)
+        self.assertEqual(is_fenced('   ', None), 0.0)
+
         _, non_empty = build_validator("non_empty")
         self.assertEqual(non_empty("hi", None), 1.0)
         self.assertEqual(non_empty("   ", None), 0.0)

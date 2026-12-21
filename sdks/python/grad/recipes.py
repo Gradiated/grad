@@ -732,6 +732,7 @@ _GRPO_VALIDATORS = (
     "choice",
     "json",
     "json_valid",
+    "json_fenced",
     "non_empty",
     "regex",
 )
@@ -791,7 +792,7 @@ class GRPORecipe(Recipe):
     Attributes:
         validator: Built-in deterministic validator (``"exact_match"`` default, ``"math"`` /
             ``"math_equivalence"``, ``"final_number"``, ``"choice"``, ``"contains"``,
-            ``"json"`` / ``"json_valid"``, ``"non_empty"``, ``"regex"``), or a
+            ``"json"`` / ``"json_valid"``, ``"json_fenced"``, ``"non_empty"``, ``"regex"``), or a
             ``grad.validators.*`` instance.
         validator_pattern: Regex pattern when ``validator="regex"``.
         system_prompt: Optional system prompt prepended to every prompt.

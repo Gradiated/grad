@@ -3094,6 +3094,7 @@ components:
             - choice
             - json
             - json_valid
+            - json_fenced
             - non_empty
             - regex
           description: "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases

@@ -21,6 +21,7 @@ GRPO_VALIDATORS: tuple[str, ...] = (
     "final_number",
     "choice",
     "json",
+    "json_fenced",
     "non_empty",
     "regex",
 )
@@ -28,7 +29,7 @@ VALIDATOR_ALIASES: dict[str, str] = {
     "math": "math_equivalence",
     "json_valid": "json",
 }
-PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "non_empty", "regex"})
+PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "json_fenced", "non_empty", "regex"})
 MAX_REGEX_PATTERN_LENGTH = 256
 _MAX_SCORED_CHARS = 16_384
 _ABS_TOL = 1e-9
@@ -60,6 +61,31 @@ _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
+
+
+_JSON_FENCE_OPEN_RE = re.compile(r"^```(?:[ \t]*json)?[ \t]*\r?\n", re.IGNORECASE)
+
+
+def json_fenced_valid(output: str) -> bool:
+    """Return True if output is valid JSON or a single ```/```json fenced block of valid JSON."""
+    text = output.strip()
+    if not text:
+        return False
+    if text.startswith("```"):
+        match = _JSON_FENCE_OPEN_RE.match(text)
+        if match is None or not text.endswith("```"):
+            return False
+        body = text[match.end() : -3]
+        if "```" in body:
+            return False
+        candidate = body.strip()
+    else:
+        candidate = text
+    try:
+        json.loads(candidate)
+    except ValueError:
+        return False
+    return True
 
 
 def normalize_validator(name: str | None) -> str:
@@ -488,6 +514,8 @@ def build_validator(name: str | None, pattern: str | None = None) -> tuple[str, 
             return 1.0
 
         return canonical, _json_valid
+    if canonical == "json_fenced":
+        return canonical, lambda output, _ref: 1.0 if json_fenced_valid(output) else 0.0
     if canonical == "non_empty":
         return canonical, lambda output, _ref: 1.0 if output.strip() else 0.0
     if canonical == "final_number":

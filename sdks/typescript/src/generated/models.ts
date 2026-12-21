@@ -1786,7 +1786,7 @@ export interface RecipeSpec {
   /** CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically). */
   slotToken?: string | undefined;
   /** GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'). */
-  validator?: "exact_match" | "contains" | "math" | "math_equivalence" | "final_number" | "choice" | "json" | "json_valid" | "non_empty" | "regex" | undefined;
+  validator?: "exact_match" | "contains" | "math" | "math_equivalence" | "final_number" | "choice" | "json" | "json_valid" | "json_fenced" | "non_empty" | "regex" | undefined;
   /** GRPORecipe: regular expression pattern used when validator is 'regex'. */
   validatorPattern?: string | undefined;
   /** GRPORecipe: optional system prompt prepended to every prompt before rollout generation. */

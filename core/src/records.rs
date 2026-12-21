@@ -352,7 +352,7 @@ impl Counts {
         }
         if !matches!(
             recipe.validator.as_deref(),
-            Some("json" | "json_valid" | "non_empty" | "regex")
+            Some("json" | "json_valid" | "json_fenced" | "non_empty" | "regex")
         ) && !has_reference(r)
         {
             return Ok(Some(

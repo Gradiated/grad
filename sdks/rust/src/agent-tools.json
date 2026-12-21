@@ -1752,6 +1752,7 @@
                   "choice",
                   "json",
                   "json_valid",
+                  "json_fenced",
                   "non_empty",
                   "regex"
                 ],
@@ -2806,6 +2807,7 @@
                   "choice",
                   "json",
                   "json_valid",
+                  "json_fenced",
                   "non_empty",
                   "regex"
                 ],
