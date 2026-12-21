@@ -200,6 +200,9 @@ def exchange(args: list[str], session: str, startup_deadline: float, authorize: 
         _close_input(child)
         output = _read_output(child, until)
         if child.returncode:
+            # EXIT_UNAVAILABLE follows a second check of the saved session.
+            if child.returncode == 6 and not output:
+                raise ConnectionError
             if child.returncode == 2:
                 raise UsageError
             raise ValueError

@@ -55,10 +55,11 @@ class _Renewal(Future[str | None]):
         self.transient_failure = False
         self.previous: tuple[str, float] | None = None
 
-    def usable_previous(self) -> tuple[str, float] | None:
-        if self.previous and time.monotonic() + _EXPIRY_GUARD < self.previous[1]:
-            return self.previous
-        return None
+
+def _usable(grant: tuple[str, float] | None) -> tuple[str, float] | None:
+    if grant and time.monotonic() + _EXPIRY_GUARD < grant[1]:
+        return grant
+    return None
 
 
 _logins: WeakSet["CliLogin"] = WeakSet()
@@ -161,8 +162,9 @@ class CliLogin:
                         try:
                             threading.Thread(target=self._refresh, args=(owner, True), daemon=True).start()
                         except RuntimeError:
-                            raise GradConfigError(ERROR) from None
-                        owner.dispatched = True
+                            self._mark_transient(owner)
+                        else:
+                            owner.dispatched = True
         finally:
             if owner is not None and not owner.dispatched and not owner.done():
                 self._finish(owner)
@@ -170,21 +172,20 @@ class CliLogin:
         # A proactive renewal must not consume a short inference deadline.
         # Recheck after dispatch in case another request received a 401.
         if deadline is not None and pending.previous is not None:
-            current = self._fallback(pending, deadline)
+            current = self._fallback(deadline)
             if current is not None:
                 return current
         return self._wait(pending, deadline)
 
-    def _fallback(self, pending: _Renewal, deadline: float | None) -> str | None:
+    def _fallback(self, deadline: float | None) -> str | None:
         # A waiter can wake after a 401, expiry, or another renewal. Only
-        # reuse the same grant while the login still holds it.
+        # consult the login's current grant, never a retired future's copy.
         def current() -> str | None:
-            previous = pending.usable_previous()
-            if previous is None:
-                return None
-            if self._grant is previous or (self._pending and self._pending.previous is previous):
-                return previous[0]
-            return None
+            grant = self._grant
+            if grant is None and self._pending is not None:
+                grant = self._pending.previous
+            usable = _usable(grant)
+            return usable[0] if usable else None
 
         timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
         return _locked(self._lock, current, timeout)
@@ -221,8 +222,8 @@ class CliLogin:
                         raise TimeoutError("timed out") from None
                 if now >= pending.until and not pending.done():
                     raise GradConfigError(ERROR) from None
-        if token is None and pending.transient_failure and pending.previous is not None:
-            token = self._fallback(pending, deadline)
+        if token is None and pending.transient_failure:
+            token = self._fallback(deadline)
         if token is None:
             raise GradConfigError(pending.error)
         return token
@@ -232,6 +233,14 @@ class CliLogin:
         # Short grants are only for callers already waiting on this exchange.
         self._grant = token, started + (ttl if ttl > _RENEW_EARLY else 0)
 
+    def _mark_transient(self, pending: _Renewal) -> None:
+        # A late helper cannot change the outcome of an abandoned renewal.
+        def mark() -> None:
+            if self._pending is pending and not pending.done():
+                pending.transient_failure = True
+
+        _locked(self._lock, mark)
+
     def _publish(self, pending: _Renewal) -> None:
         """Complete a renewal under the login lock, including interrupted saves."""
         if self._pending is not pending:
@@ -239,7 +248,7 @@ class CliLogin:
         try:
             if not pending.done():
                 if pending.transient_failure:
-                    self._grant = pending.usable_previous()
+                    self._grant = _usable(pending.previous)
                     pending.set_result(None)  # Waiters must recheck the fallback.
                 else:
                     pending.set_result(self._grant[0] if self._grant else None)
@@ -262,9 +271,9 @@ class CliLogin:
                 try:
                     grant = self._exchange(pending)
                 except (OSError, subprocess.TimeoutExpired):
-                    # An explicit CLI failure can mean the session was replaced.
-                    # Only local I/O errors or timeouts permit cached fallback.
-                    pending.transient_failure = True
+                    # Local I/O errors, timeouts and CLI endpoint outages
+                    # permit fallback. Session refusals and bad replies do not.
+                    self._mark_transient(pending)
                     return
 
                 def save() -> None:

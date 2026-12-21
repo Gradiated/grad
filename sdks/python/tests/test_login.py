@@ -159,6 +159,43 @@ class HelperTests(unittest.TestCase):
                     with self.assertRaises(grad.GradConfigError):
                         login.token(rejected)
 
+    def test_delayed_waiter_uses_replacement_after_transient_failure(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic() - 280)
+        with patch.object(login, "_exchange", side_effect=[OSError(), ("grada_new", 300)]) as helper:
+            self.assertEqual(login.token(), "grada_old")
+            pending = helper.call_args.args[0]
+            self.assertEqual(login.token(), "grada_new")
+            self.assertEqual(login._wait(pending, None), "grada_new")
+            login.reject("grada_new")
+            with self.assertRaises(grad.GradConfigError):
+                login._wait(pending, None)
+
+    def test_worker_shortage_keeps_only_usable_grants(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic() - 280)
+        with patch("grad._login.threading.Thread.start", side_effect=RuntimeError):
+            for _ in range(2):
+                self.assertEqual(login.token(deadline=time.monotonic() + 1), "grada_old")
+            login.reject("grada_old")
+            with self.assertRaises(grad.GradConfigError):
+                login.token(deadline=time.monotonic() + 1)
+
+    def test_cli_unavailable_status_permits_bounded_fallback(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with (
+            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli._wait_for_ready"),
+            patch("grad._login_cli.subprocess.Popen") as popen,
+            patch("grad._login_cli._read_output", return_value=b""),
+        ):
+            popen.return_value.returncode = 6
+            login._save(("grada_old", 300), time.monotonic() - 280)
+            self.assertEqual(login.token(), "grada_old")
+            login._save(("grada_old", 300), time.monotonic() - 298)
+            with self.assertRaises(grad.GradConfigError):
+                login.token()
+
     def test_delayed_waiter_rechecks_fallback_after_rejection_or_expiry(self):
         for rejected in (True, False):
             login = CliLogin("https://training.example", "work", "fixture-session")

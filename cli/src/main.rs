@@ -222,11 +222,7 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     if let Command::InternalSdkCredential { confirm } = cli.command {
         let result = sdk_credential::issue(cli.global, confirm).await;
         oauth::drain_in_flight_refreshes().await;
-        return if result.is_ok() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        };
+        return result.unwrap_or(ExitCode::FAILURE);
     }
 
     let plain = cli.global.plain;

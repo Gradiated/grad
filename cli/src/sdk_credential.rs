@@ -4,6 +4,7 @@ use crate::{cli::Global, oauth};
 use serde::Deserialize;
 use std::{
     io::{IsTerminal, Read, Write},
+    process::ExitCode,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -111,7 +112,7 @@ fn saved_access(
     Ok(saved)
 }
 
-pub async fn issue(global: Global, confirm: bool) -> Result<(), ()> {
+pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
     if !confirm || std::io::stdout().is_terminal() || oauth::has_api_key(&global) {
         return Err(());
     }
@@ -172,6 +173,12 @@ pub async fn issue(global: Global, confirm: bool) -> Result<(), ()> {
     let binding = Arc::new(binding);
     let grant_timeout = Duration::from_secs(15);
     let http = oauth::build_http(grant_timeout);
+    // EXIT_UNAVAILABLE lets the SDK keep an unexpired grant. A logout or
+    // profile switch during the request must still be a definitive refusal.
+    let unavailable = || {
+        saved_access(&path, &binding)?;
+        Ok(ExitCode::from(crate::output::EXIT_UNAVAILABLE as u8))
+    };
     for force in [false, true] {
         match oauth::refresh_login_token(
             global.clone(),
@@ -198,13 +205,23 @@ pub async fn issue(global: Global, confirm: bool) -> Result<(), ()> {
         // saved one only while it belongs to the original login.
         token = saved_access(&path, &binding)?;
         let remaining = deadline.checked_duration_since(Instant::now()).ok_or(())?;
-        let response = http
+        let response = match http
             .post(&endpoint)
             .timeout(remaining.min(grant_timeout))
             .bearer_auth(&token)
             .send()
             .await
-            .map_err(|_| ())?;
+        {
+            Ok(response) => response,
+            Err(err) if err.is_timeout() || err.is_connect() => return unavailable(),
+            Err(_) => return Err(()),
+        };
+        if matches!(
+            response.status().as_u16(),
+            408 | 429 | 500 | 502 | 503 | 504
+        ) {
+            return unavailable();
+        }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && !force {
             if invalid_token(response).await {
                 continue;
@@ -214,7 +231,11 @@ pub async fn issue(global: Global, confirm: bool) -> Result<(), ()> {
         if response.status() != reqwest::StatusCode::OK {
             return Err(());
         }
-        let grant = response.json::<Credential>().await.map_err(|_| ())?;
+        let grant = match response.json::<Credential>().await {
+            Ok(grant) => grant,
+            Err(err) if err.is_timeout() => return unavailable(),
+            Err(_) => return Err(()),
+        };
         if !(1..=300).contains(&grant.expires_in)
             || !grant.access_token.starts_with("grada_")
             || grant.access_token == token
@@ -225,7 +246,8 @@ pub async fn issue(global: Global, confirm: bool) -> Result<(), ()> {
         }
         let mut output = std::io::stdout().lock();
         serde_json::to_writer(&mut output, &grant).map_err(|_| ())?;
-        return output.flush().map_err(|_| ());
+        output.flush().map_err(|_| ())?;
+        return Ok(ExitCode::SUCCESS);
     }
     Err(())
 }

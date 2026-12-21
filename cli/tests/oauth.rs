@@ -1993,6 +1993,39 @@ fn sdk_credential_matches_the_once_normalized_profile_path() {
 }
 
 #[test]
+fn sdk_credential_distinguishes_outages_from_refusals() {
+    for (status, replace, exit) in [
+        (503, false, 6),
+        (429, false, 6),
+        (403, false, 1),
+        (503, true, 1),
+    ] {
+        let sb = Sandbox::new("sdk-endpoint");
+        let path = sb.config_path();
+        let srv = MockServer::start(move |_: &Recorded| {
+            if replace {
+                let mut config: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                config["profiles"]["work"]["oauth_session_id"] = json!("session-b");
+                std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            }
+            Reply::json(status, json!({}))
+        });
+        sb.write_config(&json!({"profiles":{"work":{
+            "base_url":srv.url, "access_token":"grada_old", "oauth_session_id":"session-a"
+        }}}));
+        let out = sdk_grant(&sb, "session-a", &srv.url);
+        assert_eq!(
+            out.status.code(),
+            Some(exit),
+            "status {status}, replaced {replace}"
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+    }
+}
+
+#[test]
 fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
         "/oauth/token" => Reply::json(503, json!({"error":"temporarily_unavailable"})),
