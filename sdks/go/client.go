@@ -170,7 +170,7 @@ type configFile struct {
 // configProfile reads the server, API key and CLI session ID. OAuth tokens stay with the CLI.
 type configProfile struct {
 	Name    string `json:"-"`
-	Session string `json:"oauth_session_id"`
+	Session any    `json:"oauth_session_id"`
 	BaseURL string `json:"base_url"`
 	APIKey  string `json:"api_key"`
 }
@@ -367,8 +367,10 @@ func NewClient(opts ...Option) *Client {
 		apiKey = ""
 	}
 	var login func(context.Context, string) (string, error)
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && fileProf.Session != "" && path == DefaultConfigPath(os.Getenv) {
-		login = cliLogin(baseURL, fileProf.Name, fileProf.Session)
+	session, _ := fileProf.Session.(string)
+	session = strings.TrimSpace(session)
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && path == DefaultConfigPath(os.Getenv) {
+		login = cliLogin(baseURL, fileProf.Name, session)
 	}
 	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
 		msg := MissingKeyMessage(baseURL)

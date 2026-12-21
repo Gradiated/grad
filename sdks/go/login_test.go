@@ -46,7 +46,7 @@ func TestCLILogin(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	config := fmt.Sprintf(`{"default_profile":"work","profiles":{"work":{"base_url":%q,"oauth_session_id":"fixture-session"}}}`, server.URL)
+	config := fmt.Sprintf(`{"default_profile":"work","profiles":{"work":{"base_url":%q,"oauth_session_id":" fixture-session "}}}`, server.URL)
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -127,8 +127,16 @@ func TestCLILogin(t *testing.T) {
 			}
 		})
 	}
+	// An unrelated malformed login hint must not disable a saved API key.
+	config = fmt.Sprintf(`{"profiles":{"default":{"base_url":%q,"api_key":"grad_saved","oauth_session_id":123}}}`, server.URL)
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grad.NewClient().Models.List(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	server.Close()
-	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key", "Bearer grada_rotated"}) {
+	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key", "Bearer grada_rotated", "Bearer grad_saved"}) {
 		t.Fatal("unexpected SDK credential sequence")
 	}
 }

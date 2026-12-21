@@ -28,7 +28,7 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     });
     let home = env::temp_dir().join(format!("grad-login-{}", std::process::id()));
     fs::create_dir_all(home.join("gradiated")).unwrap();
-    let config = json!({"default_profile":"work","profiles":{"work":{"base_url":server.url,"oauth_session_id":"fixture-session"}}});
+    let config = json!({"default_profile":"work","profiles":{"work":{"base_url":server.url,"oauth_session_id":" fixture-session "}}});
     fs::write(home.join("gradiated/config.json"), config.to_string()).unwrap();
     for var in [
         "GRADIATED_API_KEY",

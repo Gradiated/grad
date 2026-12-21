@@ -686,6 +686,7 @@ pub(crate) fn resolve_with_login(
             p.extra
                 .get("oauth_session_id")?
                 .as_str()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         })

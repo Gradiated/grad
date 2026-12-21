@@ -74,7 +74,7 @@ pub use trainer::{
 pub use usage::{UsageBound, UsageQuery, UsageSummaryQuery};
 pub use util::sha256_hex;
 
-/// Default total timeout of one JSON request.
+/// Default timeout for one JSON HTTP attempt.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default number of retries for retryable failures.
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -190,7 +190,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Total timeout of one JSON request (default 60 s). Downloads and SSE are not bounded by it.
+    /// Timeout for one JSON HTTP attempt (default 60 s). CLI login renewal
+    /// runs before the attempt and has a separate timeout. Downloads and SSE use idle timeouts.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = Some(d);
         self
@@ -362,7 +363,7 @@ impl Client {
         self
     }
 
-    /// Total timeout of one JSON request.
+    /// Timeout for one JSON HTTP attempt, excluding CLI login renewal.
     pub fn with_timeout(mut self, d: Duration) -> Self {
         self.transport.timeout = d;
         self

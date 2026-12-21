@@ -233,7 +233,11 @@ def resolve_config(
         resolved_key = resolved_key.strip()
         if any(ch.isspace() for ch in resolved_key):
             raise GradConfigError("The API key contains whitespace; check GRADIATED_API_KEY.")
-    session = _opt_str(entry, "oauth_session_id") if same_owner and resolved_key is None and path == default_config_path(os.environ) else None
+    # The CLI inherits the process environment, even when the SDK was given
+    # a custom mapping. Only select a session the helper can actually read.
+    session = None
+    if same_owner and resolved_key is None and path == default_config_path(os.environ):
+        session = _opt_str(entry, "oauth_session_id")
     if not resolved_key:
         if not session and require_key and resolved_key is None and not is_loopback(normalized):
             note = ""

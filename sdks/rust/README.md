@@ -141,6 +141,8 @@ Run `grad login` once and keep `grad` on your PATH. `Client::new()` uses your se
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login.
 
+The HTTP timeout starts after CLI login renewal. To bound the entire call, including login and retries, wrap the SDK future in `tokio::time::timeout`. A shared renewal can finish after the caller times out.
+
 Requests default to a 60 s per-attempt timeout (downloads, uploads, and SSE streams use connect/idle timeouts) and retry twice with jittered backoff on `408`, `429`, and `5xx`, reusing one `Idempotency-Key` per `POST`. A `Retry-After` over 60 s or `429 queue_limit` returns immediately.
 
 Every call returns `grad::Result<T>`. `grad::Error` maps each problem to a typed variant (`Authentication`, `PermissionDenied`, `NotFound`, `Conflict`, `Validation`, `RateLimit`, `QueueLimit`, `FeatureUnavailable`, `InferenceUnavailable`, `Server`, `TrainerOp`, `Connection`, `Timeout`, `ChecksumMismatch`, ...) carrying `code`, `detail`, and `request_id`.

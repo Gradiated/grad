@@ -1911,7 +1911,7 @@ async fn ensure_fresh_token_for(
     let resource = non_empty(profile.oauth_resource.as_deref()).unwrap_or(&effective_base_url);
 
     let resource = if inference.is_some() {
-        format!("{resource}/inference")
+        format!("{}/inference", resource.trim_end_matches('/'))
     } else {
         resource.to_owned()
     };
@@ -2268,7 +2268,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let profile = Profile {
             base_url: Some(base.clone()),
-            oauth_resource: Some(base.replace("http:", "HtTp:")),
+            oauth_resource: Some(format!("{}/", base.replace("http:", "HtTp:"))),
             token_endpoint: Some(format!("{base}/token")),
             access_token: Some("training".into()),
             refresh_token: Some("rotation0".into()),
@@ -2321,7 +2321,11 @@ mod tests {
                 } else {
                     format!("{base}/inference")
                 };
-                assert_eq!(form["resource"], resource.replace("http:", "HtTp:"));
+                let saved = resource.replace("http:", "HtTp:");
+                assert_eq!(
+                    form["resource"],
+                    if n == 4 { format!("{saved}/") } else { saved }
+                );
                 assert_eq!(form["refresh_token"], format!("rotation{n}"));
                 let payload = json!({"aud": resource, "scope": if n == 1 || n == 4 {"training"} else {"inference"}});
                 let token = format!(

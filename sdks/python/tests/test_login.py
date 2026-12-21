@@ -118,6 +118,20 @@ class HelperTests(unittest.TestCase):
             self.windows_lookup(path, installed, inaccessible=denied)
         self.assertEqual(self.windows_lookup(path + r";C:\Tools", installed, inaccessible=denied), local)
 
+    def test_login_requires_the_profile_used_by_the_cli_process(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            tempfile.TemporaryDirectory() as other,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": home}, clear=True),
+        ):
+            for root in (home, other):
+                path = Path(root) / "gradiated/config.json"
+                path.parent.mkdir()
+                path.write_text(json.dumps({"profiles": {"default": {"oauth_session_id": " fixture-session "}}}))
+            self.assertEqual(resolve_config().login_session, "fixture-session")
+            custom = resolve_config(env={"XDG_CONFIG_HOME": other}, require_key=False)
+            self.assertIsNone(custom.login_session)
+
     def test_session_hint_does_not_override_other_credentials(self):
         with (
             tempfile.TemporaryDirectory() as home,
