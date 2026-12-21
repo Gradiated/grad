@@ -114,6 +114,7 @@ fn typed_without_samples(scrape: &str) -> Vec<&str> {
         let (name, kind) = family.split_once(' ').unwrap();
         let suffixes: &[&str] = match kind {
             "histogram" => &["_bucket", "_sum", "_count"],
+            "summary" => &["", "_sum", "_count"],
             _ => &[""],
         };
         let sampled = scrape.lines().any(|line| {
@@ -146,7 +147,7 @@ fn exported(scrape: &str) -> BTreeSet<String> {
     for line in scrape.lines().filter(|l| !l.is_empty()) {
         if let Some(family) = line.strip_prefix("# TYPE ") {
             let (name, kind) = family.split_once(' ').unwrap();
-            if kind != "histogram" {
+            if !matches!(kind, "histogram" | "summary") {
                 names.insert(name.to_owned());
             }
         } else if !line.starts_with('#') {
@@ -230,7 +231,8 @@ fn could_match_grad(quoted: &str) -> bool {
         Some('?' | '*' | '{') => &literal[..literal.len().saturating_sub(1)],
         _ => &literal[..],
     };
-    pattern.contains('|') || literal.starts_with("grad_") || "grad_".starts_with(literal)
+    // An escape could spell `|` or anything else, so it isn't screened.
+    pattern.contains(['|', '\\']) || literal.starts_with("grad_") || "grad_".starts_with(literal)
 }
 
 /// The `grad_` series a PromQL query reads: every `grad_` name outside `#`
@@ -243,38 +245,36 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
     let label = r#"[A-Za-z_][A-Za-z0-9_]*|"(?:[^"\\]|\\.)*""#;
     let matcher = Regex::new(&format!(r"({label})\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
-    let (mut code, mut last) = (String::new(), 0);
+    // Prometheus 3 reads a quoted name whole (`{"grad_x.y"}`, `__name__="grad_x.y"`);
+    // one with a `$` is a template, not a name.
+    let quoted = |value: &str| {
+        let value = &value[1..value.len() - 1];
+        (value.starts_with("grad_") && !value.contains('$')).then(|| value.to_owned())
+    };
+    let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
     for found in matcher.captures_iter(&promql) {
         let name = found[1].trim_matches('"') == "__name__";
         match (name, &found[2]) {
             (true, "=~") if could_match_grad(&found[3]) => {
                 return Err("match a grad_ series by its exact __name__, not by regex")
             }
-            (true, "=") => {}
-            _ => {
-                let all = found.get(0).unwrap();
-                code.push_str(&promql[last..all.start()]);
-                last = all.end();
-            }
+            (true, "=") => names.extend(quoted(&found[3])),
+            _ => {}
         }
+        let all = found.get(0).unwrap();
+        code.push_str(&promql[last..all.start()]);
+        last = all.end();
     }
     code.push_str(&promql[last..]);
-    // A quoted name (`{"grad_x.y"}`, `__name__="grad_x.y"`) is read whole, as
-    // Prometheus 3 does; one with a `$` is a template, not a name.
-    let strings = Regex::new(literal).unwrap();
-    let mut names: Vec<String> = strings
-        .find_iter(&code)
-        .map(|m| &m.as_str()[1..m.as_str().len() - 1])
-        .filter(|quoted| quoted.starts_with("grad_") && !quoted.contains('$'))
-        .map(str::to_owned)
-        .collect();
-    let code = strings.replace_all(&code, "\"\"");
+    // A quoted string names a series only as a selector's first element.
+    let selector = Regex::new(&format!(r"\{{\s*({literal})\s*[,}}]")).unwrap();
+    names.extend(selector.captures_iter(&code).filter_map(|c| quoted(&c[1])));
+    let code = Regex::new(literal).unwrap().replace_all(&code, "\"\"");
     // Label names in grouping clauses, and Grafana variables, aren't series.
     let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
     let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
-    let code = Regex::new(r"\$\{?[A-Za-z0-9_:]+\}?")
-        .unwrap()
-        .replace_all(&code, "");
+    let variable = r"\$\{?[A-Za-z0-9_:]+\}?|\[\[[A-Za-z0-9_:]+\]\]";
+    let code = Regex::new(variable).unwrap().replace_all(&code, "");
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
     names.extend(metric.find_iter(&code).map(|m| m.as_str().to_owned()));
@@ -395,7 +395,13 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         let place = format!(
             "panel \"{}\"",
             panel["title"].as_str().unwrap_or("(untitled)")
+        ); // Its queries live outside the dashboard JSON.
+        let library = panel.get("libraryPanel").is_some();
+        assert!(
+            !library,
+            "{file} ({place}): inline library panels so they're checked"
         );
+
         for target in panel["targets"].as_array().into_iter().flatten() {
             if promql(&place, &target["datasource"], &panel["datasource"]) {
                 let expr = target["expr"].as_str();
@@ -440,6 +446,23 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
         assert!(found, "found no grad_ metric in {file}");
     }
     refs
+}
+
+/// A default install has Cloud billing off, so the series KEDA queries read
+/// need samples in that scrape too.
+fn check_scalers(refs: &BTreeMap<String, BTreeSet<String>>, scrape: &str) {
+    let sampled = sampled(scrape);
+    let scaler =
+        |places: &BTreeSet<String>| places.iter().any(|p| p.contains("keda-scaledobject.yaml"));
+    let missing: Vec<_> = refs
+        .iter()
+        .filter(|(name, places)| scaler(places) && !sampled.contains(*name))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "KEDA queries read series a server with Cloud billing off doesn't sample: {missing:?}"
+    );
 }
 
 /// Fail on a series an alert or panel reads but the scrape lacks, and on a
@@ -504,8 +527,13 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
     assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
     assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
+    assert!(series(r#"{__name__=~"up\x7cgrad_jobs_openn"}"#).is_err());
+    let labels =
+        r#"sum by ("grad_pool") (label_replace(grad_jobs, "grad_pool", "$1", "k", "(.*)"))"#;
+    assert_eq!(read(labels), ["grad_jobs"]);
+    assert_eq!(read("sum(grad_jobs) by ([[grad_group]])"), ["grad_jobs"]);
     let dotted = r#"{"grad_jobs_open.extra", kind="train"} or {__name__="grad_x.y"}"#;
-    assert_eq!(read(dotted), ["grad_jobs_open.extra", "grad_x.y"]);
+    assert_eq!(read(dotted), ["grad_x.y", "grad_jobs_open.extra"]);
     assert!(series(r#"{__name__=~"g?kube_.*"}"#).is_err());
     assert_eq!(
         read(r#"{__name__=~"kube_deployment_.*"}"#),
@@ -771,6 +799,9 @@ async fn exercise(url: String, refs: BTreeMap<String, BTreeSet<String>>) {
                 silent.is_empty(),
                 "# TYPE lines with no samples: {silent:?}"
             );
+        }
+        if mode == "public" {
+            check_scalers(&refs, &text);
         }
         assert!(text.contains("grad_maintenance_last_tick_timestamp_seconds "));
         assert!(text.contains(r#"grad_maintenance_step_errors_total{step="jobs"} 0"#));
