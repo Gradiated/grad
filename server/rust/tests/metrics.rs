@@ -305,6 +305,12 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
             Some(kind) => Some(kind.to_owned()),
             None => {
                 let uid = uid?;
+                // Grafana's own sources, as older dashboards name them.
+                match uid {
+                    "-- Grafana --" => return Some("grafana".into()),
+                    "-- Dashboard --" => return Some("datasource".into()),
+                    _ => {}
+                }
                 let name = uid.strip_prefix("${").and_then(|u| u.strip_suffix('}'));
                 // `${name:format}` names the same variable.
                 let name = name.or(uid.strip_prefix('$'))?.split(':').next();
