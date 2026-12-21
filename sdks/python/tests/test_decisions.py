@@ -503,6 +503,8 @@ class DiscoveryTests(unittest.TestCase):
         import subprocess
         import sys
 
+        from pathlib import Path
+
         # A child must not use either an inherited executor or its locked mutex.
         code = """
 import os, signal
@@ -523,7 +525,60 @@ with deployed._EXECUTOR_LOCK:
     assert os.waitpid(pid, 0)[1] == 0
 assert deployed.executor() is parent
 """
-        subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(__file__), check=True, timeout=10)
+        tests = Path(__file__).resolve().parent
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tests.parent), str(tests)))}
+        subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=10)
+
+    def test_versions_deadline_includes_decoding(self) -> None:
+        from grad.deploy import ModelVersion
+
+        release = threading.Event()
+        decode = ModelVersion.from_api
+
+        def slow_decode(row: Any) -> ModelVersion:
+            release.wait(5)
+            return decode(row)
+
+        with client(Cloud()) as sdk, mock.patch.object(ModelVersion, "from_api", side_effect=slow_decode) as convert:
+            started = time.monotonic()
+            try:
+                with self.assertRaises(DeadlineExceeded):
+                    sdk.model("support-triage").versions(timeout=0.25)
+                self.assertLess(time.monotonic() - started, 2)
+                convert.assert_called_once()
+            finally:
+                release.set()
+
+    def test_truncated_optional_manifest_keeps_the_http_status(self) -> None:
+        class Truncated(httpx.SyncByteStream):
+            def __iter__(self) -> Any:
+                yield b'{"detail":'
+                raise httpx.RemoteProtocolError("incomplete body")
+
+        class MissingManifest(Cloud):
+            def __call__(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.startswith("/v1/artifacts/"):
+                    return httpx.Response(404, stream=Truncated())
+                return super().__call__(request)
+
+        with client(MissingManifest(), max_retries=0) as sdk:
+            self.assertEqual(sdk.model("support-triage").contract().kind, "decision")
+
+    def test_metadata_retries_keep_the_same_request_id(self) -> None:
+        ids = []
+
+        class Busy(Cloud):
+            def __call__(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/versions"):
+                    ids.append(request.headers["x-request-id"])
+                    if len(ids) == 1:
+                        return httpx.Response(503)
+                return super().__call__(request)
+
+        with client(Busy()) as sdk:
+            self.assertTrue(sdk.model("support-triage").versions())
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1])
 
     def test_metadata_deadline_includes_waiting_for_a_slot(self) -> None:
         from grad.deployed import Slots

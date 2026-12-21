@@ -1949,36 +1949,61 @@ fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
 
 #[test]
 fn sdk_credential_rechecks_session_after_refresh_outage() {
+    check_sdk_session_after_outage("session-b", "a", false);
+    check_sdk_session_after_outage("session-a", "b", false);
+    check_sdk_session_after_outage("session-a", "a", true);
+}
+
+fn check_sdk_session_after_outage(session: &'static str, workspace: &str, allowed: bool) {
+    let access = |ws: &str, generation: u32| {
+        let claims = json!({"sub":"fixture", "ws":ws, "iat":generation});
+        format!(
+            "grada_header.{}.sig",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        )
+    };
+    let rotated = access(workspace, 2);
     let sb = Sandbox::new("sdk-replaced");
     let path = sb.config_path();
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
         "/oauth/token" => {
             let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            config["profiles"]["work"]["oauth_session_id"] = json!("session-b");
+            config["profiles"]["work"]["oauth_session_id"] = json!(session);
+            config["profiles"]["work"]["access_token"] = json!(rotated);
             std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
             Reply::json(503, json!({"error":"temporarily_unavailable"}))
         }
-        _ => Reply::json(
-            200,
-            json!({"access_token":"grada_training","expires_in":40}),
-        ),
+        "/api/auth/grad/sdk-token"
+            if r.header("authorization") == Some(format!("Bearer {rotated}").as_str()) =>
+        {
+            Reply::json(
+                200,
+                json!({"access_token":"grada_training","expires_in":40}),
+            )
+        }
+        _ => Reply::json(403, json!({})),
     });
     sb.write_config(&json!({"profiles":{"work":{
-        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
+        "base_url":srv.url, "access_token":access("a", 1),"refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_session_id":"session-a"
     }}}));
-    sb.grad()
+    let out = sb
+        .grad()
         .env("GRAD_SDK_SESSION", "session-a")
         .args([
             "__sdk-credential",
             "--profile=work",
             &format!("--base-url={}", srv.url),
         ])
-        .assert()
-        .failure()
-        .stdout("");
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), allowed);
+    assert_eq!(out.stdout.is_empty(), !allowed);
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
-    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 0);
+    assert_eq!(
+        srv.count("POST", "/api/auth/grad/sdk-token"),
+        usize::from(allowed)
+    );
 }
 
 #[cfg(unix)]

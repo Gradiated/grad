@@ -253,15 +253,22 @@ def timed_request(
                 if resp.is_stream_consumed:  # Already read (a mock transport).
                     outcome["value"] = resp
                     return
-                body = bytearray()
-                for chunk in resp.iter_raw():
-                    body += chunk
-                    if state["killed"] or time.monotonic() >= limit:
-                        raise TimeoutError("timed out")
-                # Raw bytes with the original headers: the copy decodes any content encoding.
-                outcome["value"] = httpx.Response(
-                    resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request, extensions=resp.extensions
-                )
+                try:
+                    body = bytearray()
+                    for chunk in resp.iter_raw():
+                        body += chunk
+                        if state["killed"] or time.monotonic() >= limit:
+                            raise TimeoutError("timed out")
+                    # The copy decodes the raw bytes using the original headers.
+                    outcome["value"] = httpx.Response(
+                        resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request, extensions=resp.extensions
+                    )
+                except (httpx.TransportError, httpx.DecodingError):
+                    # An optional manifest can be absent. Its 403/404 still
+                    # matters when the server truncates the error message.
+                    if method != "GET" or resp.is_success or time.monotonic() >= deadline:
+                        raise
+                    outcome["value"] = httpx.Response(resp.status_code, headers=resp.headers, content=b"", request=resp.request)
             finally:
                 with lock:
                     state["closing"] = True
@@ -538,9 +545,25 @@ class DeployedModel:
     def versions(self, *, timeout: float | None = None) -> list[ModelVersion]:
         """The model's versions, newest first."""
         deadline = self._deadline(timeout)
+        # Each network request has its own cutoff. The outer wait also
+        # covers JSON decoding and conversion of a large version history.
+        pending = executor().submit(self._load_versions, deadline)
+        try:
+            return pending.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeout:
+            pending.cancel()
+            raise DeadlineExceeded(f"Timed out loading {self.ref}'s versions.", code="timeout") from None
+
+    def _load_versions(self, deadline: float) -> list[ModelVersion]:
         identity = cloud_identity(self._client, deadline, self._get)
         data = self._get(f"{self._task_path(identity)}/versions", deadline)
-        return [ModelVersion.from_api(v) for v in data.get("data") or [] if isinstance(v, Mapping)]
+        versions = []
+        for row in data.get("data") or []:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+            if isinstance(row, Mapping):
+                versions.append(ModelVersion.from_api(row))
+        return versions
 
     def typed(self, typing: Any = None, **options: Any) -> Any:
         """The shape's typed handle for this model: ``client.decision(name, typing)`` for a decision
@@ -675,19 +698,19 @@ class DeployedModel:
         """Metadata and inference share one deadline through login, headers and body reads."""
         transport = self._client._transport
         url = transport.url(path)
+        headers = transport._headers(
+            accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
+        )
+        login = transport._login_for(url, headers)
         attempt = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout")
-            headers = transport._headers(
-                accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
-            )
-
             try:
                 resp, deadline = timed_request(
                     transport.http, method, url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
-                    login=transport._login_for(url, headers),
+                    login=login,
                 )
             except GradConfigError as exc:
                 raise DeployedModelError(str(exc), code="login_unavailable", cause=exc) from exc
