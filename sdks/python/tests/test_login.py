@@ -514,7 +514,7 @@ class HelperTests(unittest.TestCase):
 
     def test_late_confirmation_keeps_followers_waiting_for_the_same_grant(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        reading, release = threading.Event(), threading.Event()
+        closing, release = threading.Event(), threading.Event()
         monotonic = time.monotonic
         offset = 0
 
@@ -523,14 +523,18 @@ class HelperTests(unittest.TestCase):
             offset = 60
 
         def read(child, until):
-            nonlocal offset
-            offset = 75  # Past the startup limit, within the confirmed exchange.
-            reading.set()
-            release.wait(3)
             child.returncode = 0
             return b'{"access_token":"grada_new","expires_in":180}'
 
+        def close(child):
+            nonlocal offset
+            # The helper returned on time, but cleanup crosses its read deadline.
+            offset += _login_cli.HELPER_TIMEOUT + 1
+            closing.set()
+            release.wait(3)
+
         with (
+            patch("grad._login_cli._close_helper", side_effect=close),
             patch("time.monotonic", side_effect=lambda: monotonic() + offset),
             patch("grad._login_cli._windows_cli", return_value=sys.executable),
             patch("grad._login_cli.subprocess.Popen") as popen,
@@ -540,7 +544,7 @@ class HelperTests(unittest.TestCase):
         ):
             owner = pool.submit(login.token)
             try:
-                self.assertTrue(reading.wait(1))
+                self.assertTrue(closing.wait(1))
                 with self.assertRaises(TimeoutError):
                     login.token(deadline=time.monotonic() + 0.02)
                 pending = login._pending

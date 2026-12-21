@@ -13,6 +13,7 @@ from ._errors import GradConfigError
 
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
 _T = TypeVar("_T")
+_PUBLISH_GRACE = 5  # Allow cleanup and publication after the CLI returns.
 
 
 def _locked(lock: threading.RLock, action: Callable[[], _T], timeout: float = -1) -> _T:
@@ -43,7 +44,7 @@ class _Renewal(Future[str | None]):
         super().__init__()
         # Bound followers' waits separately from the lifetime of the CLI.
         self.started = time.monotonic()
-        self.until = self.started + _login_cli.HELPER_TIMEOUT + 5
+        self.until = self.started + _login_cli.HELPER_TIMEOUT + _PUBLISH_GRACE
         self.helper_lock = threading.Lock()
         self.helper_owner: threading.Thread | None = None
         self.dispatched = False
@@ -231,7 +232,7 @@ class CliLogin:
                 raise TimeoutError("timed out")
             # A slow launch must not consume the confirmed exchange's budget.
             until = now + _login_cli.HELPER_TIMEOUT
-            pending.until = max(pending.until, until)
+            pending.until = until + _PUBLISH_GRACE
             pending.helper_owner = threading.current_thread()
             return until
 
