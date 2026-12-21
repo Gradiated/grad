@@ -168,3 +168,21 @@ fn encoder_batches_are_typed_and_charge_all_inputs() {
         512
     );
 }
+
+#[test]
+fn encoder_documents_and_queries_are_distinct_and_duplicates_fail_before_admission() {
+    let t = json!({"model":"baai/bge-small-en-v1.5","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let mut both = json!({"data":[{"query":"q"},{"document":"d"}]});
+    assert_eq!(prepare("forward", &t, &mut both).unwrap(), 1024);
+    for row in [
+        json!({"query":"q","document":"d"}),
+        json!({"document":" "}),
+        json!({}),
+    ] {
+        assert!(prepare("forward", &t, &mut json!({"data":[row]})).is_err());
+    }
+    let mut batch = json!({"data":[{"query":"a","positive":"Felt pads"},{"query":"b","positive":" felt  PADS "}],"loss":{"type":"infonce","temp":0.05}});
+    assert!(prepare("forward_backward", &t, &mut batch).is_err());
+    batch["data"][1]["negatives"] = json!(["scratch repair kit"]);
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2560);
+}

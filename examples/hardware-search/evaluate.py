@@ -11,7 +11,11 @@ def evaluate(model_path: str, data: Path) -> None:
     rows = [json.loads(line) for line in data.read_text().splitlines()]
     titles = sorted({row["positive"] for row in rows})
     model = SentenceTransformer(model_path, local_files_only=True, device="cpu")
-    vectors = model.encode(titles + [row["query"] for row in rows], show_progress_bar=False)
+    metadata = Path(model_path) / "grad_embedding.json"
+    settings = json.loads(metadata.read_text()) if metadata.exists() else {}
+    documents = [settings.get("doc_prefix", "") + title for title in titles]
+    queries = [settings.get("query_prefix", "") + row["query"] for row in rows]
+    vectors = model.encode(documents + queries, show_progress_bar=False)
     np.testing.assert_allclose(np.linalg.norm(vectors, axis=1), 1, atol=1e-4)
     scores = vectors[len(titles):] @ vectors[:len(titles)].T
     order = np.argsort(-scores, axis=1, kind="stable")

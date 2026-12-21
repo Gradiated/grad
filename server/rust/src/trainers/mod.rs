@@ -264,6 +264,9 @@ async fn create(
         body["from_artifact"] = artifact["id"].clone();
         body["model"] = artifact["base_model"].clone();
         body["adapter"] = artifact["manifest"]["adapter"].clone();
+        if artifact["format"] == "encoder_safetensors" {
+            body["adapter"]["pooling"] = artifact["manifest"]["pooling"].clone();
+        }
     } else if let Some(reference) = body["from_checkpoint"].as_str() {
         let checkpoint = state
             .store
@@ -285,9 +288,7 @@ async fn create(
         .iter()
         .find(|m| {
             m["id"] == body["model"]
-                && ((m["family"] == "encoder"
-                    && mode == "train"
-                    && body["adapter"]["kind"] == "encoder_full")
+                && (m["family"] == "encoder"
                     || (m["family"] == "llm"
                         && (mode == "sample"
                             || m["recipes"]
@@ -302,10 +303,17 @@ async fn create(
         })?;
     let adapter = &body["adapter"];
     if entry["family"] == "encoder" {
-        if body["from_checkpoint"].is_null() {
+        if mode != "train" || adapter["kind"] != "encoder_full" {
+            return Err(Problem::invalid(
+                "Use train mode with adapter kind encoder_full for an encoder model.",
+            ));
+        }
+        if body["from_checkpoint"].is_null() && body["from_artifact"].is_null() {
             fields(adapter, &["kind"])?;
         }
-        body["adapter"]["pooling"] = json!(entry["default_pooling"].as_str().unwrap_or("mean"));
+        if adapter["pooling"].is_null() {
+            body["adapter"]["pooling"] = json!(entry["default_pooling"].as_str().unwrap_or("mean"));
+        }
     } else {
         if !adapter.is_null()
             && body["from_artifact"].is_null()

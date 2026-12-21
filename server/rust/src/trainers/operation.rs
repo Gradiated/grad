@@ -100,7 +100,7 @@ fn range(v: &Value, key: &str, min: f64, max: f64, strict_min: bool) -> Result<(
     Ok(())
 }
 
-fn encoder_tokens(kind: &str, body: &Value, max: usize) -> Result<i64> {
+fn encoder_tokens(kind: &str, body: &Value, max: usize, model: &Value) -> Result<i64> {
     let backward = kind == "forward_backward";
     if backward {
         fields(body, &["data", "loss"])?;
@@ -117,34 +117,52 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize) -> Result<i64> {
         .as_array()
         .filter(|a| (1..=512).contains(&a.len()))
         .ok_or_else(|| Problem::invalid("Expected 1 to 512 encoder inputs."))?;
+    // These BGE tokenizers ignore case and whitespace. The worker also
+    // checks the actual token IDs after prefixing and truncation.
+    let uncased = matches!(
+        model.as_str(),
+        Some("baai/bge-small-en-v1.5" | "baai/bge-base-en-v1.5")
+    );
+    let document_key = |v: &Value| {
+        let s = v.as_str().unwrap_or_default();
+        if uncased {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        } else {
+            s.to_owned()
+        }
+    };
     let mut docs = std::collections::HashSet::new();
     let mut count = 0;
+    let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
     for row in rows {
-        let keys: &[&str] = if backward {
-            &["query", "positive", "negatives"]
-        } else {
-            &["query"]
-        };
-        fields(row, keys)?;
-        let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
-        if !text(&row["query"]) {
-            return Err(Problem::invalid("Expected a query."));
-        }
-        count += 1;
-        if backward {
-            if !text(&row["positive"]) {
-                return Err(Problem::invalid("Expected a positive."));
+        if !backward {
+            fields(row, &["query", "document"])?;
+            if row.get("query").is_some() == row.get("document").is_some()
+                || !(text(&row["query"]) || text(&row["document"]))
+            {
+                return Err(Problem::invalid(
+                    "Expected exactly one non-empty query or document.",
+                ));
             }
-            docs.insert(&row["positive"]);
             count += 1;
-            if let Some(v) = row.get("negatives") {
-                let negatives = v
-                    .as_array()
-                    .filter(|a| a.len() <= 32 && a.iter().all(text))
-                    .ok_or_else(|| Problem::invalid("Expected up to 32 negative strings."))?;
-                count += negatives.len();
-                docs.extend(negatives);
-            }
+            continue;
+        }
+        fields(row, &["query", "positive", "negatives"])?;
+        if !text(&row["query"]) || !text(&row["positive"]) {
+            return Err(Problem::invalid("Expected a query and a positive."));
+        }
+        docs.insert(document_key(&row["positive"]));
+        count += 2;
+        if let Some(v) = row.get("negatives") {
+            let negatives = v
+                .as_array()
+                .filter(|a| a.len() <= 32 && a.iter().all(text))
+                .ok_or_else(|| Problem::invalid("Expected up to 32 negative strings."))?;
+            count += negatives.len();
+            docs.extend(negatives.iter().map(document_key));
         }
     }
     if count > 1024 || (backward && docs.len() < 2) {
@@ -159,7 +177,7 @@ fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
     let max = t["max_seq_len"].as_u64().ok_or_else(Problem::internal)? as usize;
     if t["adapter"]["kind"] == "encoder_full" {
         match kind {
-            "forward" | "forward_backward" => return encoder_tokens(kind, body, max),
+            "forward" | "forward_backward" => return encoder_tokens(kind, body, max, &t["model"]),
             "optim_step" | "save_state" | "export" => (),
             _ => {
                 return Err(Problem::invalid(

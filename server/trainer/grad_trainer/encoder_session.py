@@ -58,7 +58,10 @@ class EncoderSession:
     def run(self, op_type: str, request: dict[str, Any], **_: Any) -> Outcome:
         e = self.engine
         if op_type == "forward":
-            inputs = [e._tok(e.query_prefix + row["query"]) for row in request["data"]]
+            inputs = [
+                e._tok(e.doc_prefix + row["document"] if "document" in row else e.query_prefix + row["query"])
+                for row in request["data"]
+            ]
             e.model.eval()
             try:
                 vectors = e.encode(inputs, grad=False)
@@ -70,8 +73,7 @@ class EncoderSession:
             pairs = e._pairs(request["data"])
             if not pairs or len(pairs) != len(request["data"]):
                 raise RecipeDataError("Expected query and positive strings.")
-            e.temp = request["loss"]["temp"]
-            loss = e.backward(pairs)["loss"]
+            loss = e.backward(pairs, temp=request["loss"]["temp"])["loss"]
             tokens = sum(len(p["query"]) + len(p["positive"]) + sum(map(len, p["negatives"])) for p in pairs)
             return Outcome({"loss": loss, "loss_sum": loss * len(pairs), "weight_sum": len(pairs),
                             "metrics": {"tokens": tokens, "trained_tokens": tokens}}, tokens)

@@ -111,15 +111,29 @@ class EmbeddingTests(TorchCase):
         from grad_trainer.recipes.embedding import EmbeddingTask
         from grad_trainer.runner_types import BaseArtifact
 
-        config = {**EMBEDDING, "recipe_params": {"pool": "mean", "max_seq_len": 32, "query_prefix": "q: "}}
+        config = {**EMBEDDING, "recipe_params": {"pool": "mean", "max_seq_len": 32, "query_prefix": "rotate ", "doc_prefix": "open settings "}}
         task = EmbeddingTask(parse_train_spec("embedding", config), TRIPLETS[:8], TRIPLETS[8:9], self.tmpdir())
         self.assertIsNone(task.evaluate())
         self.assertIsNotNone(task.final_report()["mrr"])
         base = BaseArtifact("encoder", self.tmpdir())
         task.export(base.directory)
         spec = {"model": BERT_ID, "adapter": {"kind": "encoder_full", "pooling": "cls"}, "max_seq_len": 128}
-        engine = EncoderSession(spec, self.tmpdir(), base, None).engine
-        self.assertEqual((engine.pooling, engine.max_len, engine.query_prefix), ("mean", 32, "q: "))
+        session = EncoderSession(spec, self.tmpdir(), base, None)
+        engine = session.engine
+        self.assertEqual((engine.pooling, engine.max_len, engine.query_prefix), ("mean", 32, "rotate "))
+        inputs = [engine._tok("rotate key"), engine._tok("open settings key")]
+        engine.model.eval()
+        expected = engine.encode(inputs, grad=False).tolist()
+        result = session.run("forward", {"data": [{"query": "key"}, {"document": "key"}]})
+        self.assertEqual(result.result["embeddings"], expected)
+        self.assertEqual(result.tokens, sum(map(len, inputs)))
+        old_temp = engine.temp
+        with self.assertRaisesRegex(RecipeDataError, "tokenize identically"):
+            session.run("forward_backward", {
+                "data": [{"query": "key", "positive": "a " * 50, "negatives": ["a " * 50 + "b"]}],
+                "loss": {"type": "infonce", "temp": 0.3},
+            })
+        self.assertEqual(engine.temp, old_temp)
 
     def test_full_finetune_with_recall_report_and_loadable_encoder(self) -> None:
         import torch
@@ -312,8 +326,8 @@ class InteractiveEncoderTests(TorchCase):
         from grad_trainer.config import parse_train_spec
         from grad_trainer.recipes.embedding import EmbeddingTask
 
-        a = {"query": "q", "positive": "open settings"}
-        b = {"query": "q", "positive": "create new"}
+        a = {"id": "a", "query": "q", "positive": "open settings"}
+        b = {"id": "b", "query": "q", "positive": "create new"}
         task = EmbeddingTask(parse_train_spec("embedding", EMBEDDING), [a, a, b], [a, b], self.tmpdir())
         self.assertEqual(task.prepare_batch([0, 1]), [0, 1, 2])
         self.assertEqual(task.prepare_batch([1, 2]), [1, 2])
@@ -322,6 +336,7 @@ class InteractiveEncoderTests(TorchCase):
         self.assertEqual(metrics["recall_at_1"], 0.5)
         self.assertEqual(metrics["recall_at_5"], 1.)
         self.assertEqual(task.report_examples()[0]["embedding"]["positive"], "create new")
+        self.assertEqual(task.report_examples()[0]["record_id"], "b")
 
     def test_collapsed_vectors_do_not_get_perfect_recall(self):
         import torch

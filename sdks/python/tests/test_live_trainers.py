@@ -41,6 +41,7 @@ class TrainerLiveTests(_LiveCase):
         with client.trainers.create_encoder("test/tiny-bert", max_cost_usd=1) as t:
             before = t.embed(texts).result().embeddings
             self.assertEqual(len(before[0]), 32)
+            self.assertEqual(t.embed(texts, input_type="document").result().embeddings, before)
             self.assertTrue(math.isfinite(t.forward_backward(data, losses.InfoNCE()).result().loss))
             saved = t.save_state().result()
         with client.trainers.resume_encoder(saved, max_cost_usd=1) as t:

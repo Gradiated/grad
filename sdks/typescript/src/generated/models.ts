@@ -532,6 +532,8 @@ export interface DatasetVersionSummary {
 
 /** One training sequence: token ids with per-token fields, or a chat the trainer renders. */
 export type Datum = {
+  document: string;
+} | {
   query: string;
   positive?: string | undefined;
   negatives?: Array<string> | undefined;

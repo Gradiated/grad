@@ -200,10 +200,11 @@ class EncoderEngine(TorchTask):
                 outs.append(F.normalize(pooled, dim=-1))
         return torch.cat(outs)
 
-    def backward(self, pairs: list[dict[str, Any]]) -> dict[str, float]:
+    def backward(self, pairs: list[dict[str, Any]], *, temp: float | None = None) -> dict[str, float]:
+        temperature = self.temp if temp is None else temp
         doc_ids = [p["positive"] for p in pairs] + [n for p in pairs for n in p["negatives"]]
         if len({tuple(ids) for ids in doc_ids}) < 2:
-            raise RecipeDataError("InfoNCE needs at least two distinct tokenized documents.")
+            raise RecipeDataError("All documents tokenize identically after prefixing and truncation. Add a distinct negative or shorten the documents.")
         q = self.encode([p["query"] for p in pairs], grad=True)
         d = self.encode(doc_ids, grad=True)
         same = torch.tensor(
@@ -216,15 +217,16 @@ class EncoderEngine(TorchTask):
             if full_dim not in dims:
                 dims.append(full_dim)
             dim_losses = [
-                info_nce(F.normalize(q[:, :dim], dim=-1), F.normalize(d[:, :dim], dim=-1), positives, same, self.temp).mean()
+                info_nce(F.normalize(q[:, :dim], dim=-1), F.normalize(d[:, :dim], dim=-1), positives, same, temperature).mean()
                 for dim in dims
             ]
             loss = torch.stack(dim_losses).mean()
         else:
-            loss = info_nce(q, d, positives, same, self.temp).mean()
+            loss = info_nce(q, d, positives, same, temperature).mean()
         if not torch.isfinite(loss):
             raise RecipeDataError("Non-finite InfoNCE loss.")
         loss.backward()
+        self.temp = temperature
         return {"loss": float(loss.detach())}
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
@@ -408,12 +410,12 @@ class EmbeddingTask(EncoderEngine):
         # and may have several relevant documents.
         documents = {}
         queries = {}
-        relevant: dict[str, set[str]] = {}
+        relevant: dict[str, dict[str, str | None]] = {}
         for p in pairs:
             documents[p["positive_text"]] = p["positive"]
             documents.update(zip(p["negative_texts"], p["negatives"]))
-            queries[p["query_text"]] = p
-            relevant.setdefault(p["query_text"], set()).add(p["positive_text"])
+            queries[p["query_text"]] = p["query"]
+            relevant.setdefault(p["query_text"], {}).setdefault(p["positive_text"], p["record_id"])
         corpus = sorted(documents)
         index = {text: i for i, text in enumerate(corpus)}
         was_training = self.model.training
@@ -429,7 +431,7 @@ class EmbeddingTask(EncoderEngine):
                 texts = list(queries)
                 for start in range(0, len(texts), width):
                     chunk = texts[start:start + width]
-                    q = self.encode([queries[t]["query"] for t in chunk], grad=False)
+                    q = self.encode([queries[t] for t in chunk], grad=False)
                     order = (q @ docs.T).argsort(descending=True, stable=True)
                     # Invert the permutation in tensor space. Only copy the
                     # relevant ranks and three preview IDs per query to Python.
@@ -450,16 +452,20 @@ class EmbeddingTask(EncoderEngine):
                                     / sum(1 / math.log2(i + 2) for i in range(min(10, len(found)))))
                         if pairs is self.report and len(ranks) <= 500:
                             results = [corpus[i][:512] for i in preview]
-                            positive = corpus[found[0][1]][:512]
+                            title = corpus[found[0][1]]
+                            positive = title[:512]
+                            record_id = relevant[text][title]
                             if baseline:
                                 self.examples.append({
-                                    "id": str(len(ranks)), "record_id": queries[text]["record_id"],
+                                    "id": str(len(ranks)), "record_id": record_id,
                                     "messages": [{"role": "user", "content": text}],
                                     "embedding": {"positive": positive, "baseline_positive": positive,
                                                   "baseline_rank": rank, "baseline_results": results},
                                 })
                             else:
-                                self.examples[len(ranks)-1]["embedding"].update(rank=rank, results=results, positive=positive)
+                                example = self.examples[len(ranks) - 1]
+                                example["record_id"] = record_id
+                                example["embedding"].update(rank=rank, results=results, positive=positive)
         finally:
             self.model.train(was_training)
         metrics = {f"recall_at_{k}": recall[k] / len(ranks) for k in RECALL_KS}

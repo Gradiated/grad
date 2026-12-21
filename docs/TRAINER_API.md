@@ -275,6 +275,7 @@ with Grad().trainers.create_encoder(max_cost_usd=1) as encoder:
     loss = encoder.forward_backward(pairs, loss=losses.InfoNCE(temp=0.05)).result()
     encoder.optim_step(optim.AdamW(lr=0.00002)).result()
     vectors = encoder.embed([p["query"] for p in pairs]).result().embeddings
+    products = encoder.embed([p["positive"] for p in pairs], input_type="document").result().embeddings
     checkpoint = encoder.save_state().result().checkpoint
     artifact = encoder.export("hardware-search").result().artifact
 ```
@@ -283,8 +284,9 @@ For HTTP clients use the same trainer routes with `adapter={"kind":"encoder_full
 and a catalog model. On a saved start, pass the same adapter with `from_artifact`
 or `from_checkpoint` to reject non-encoders before billing or idempotent replay.
 Send `data` as pairs or triplets and
-`loss={"type":"infonce","temp":0.05}` to `forward_backward`. Send an array of
-`{"query":"..."}` in `data` to `forward` to receive ordered `embeddings`.
+`loss={"type":"infonce","temp":0.05}` to `forward_backward`. Send `{"query":"..."}` or `{"document":"..."}` rows in `data` to `forward`.
+The ordered `embeddings` use the corresponding prefix saved with the encoder.
+For InfoNCE, include at least two documents that remain distinct after tokenization and truncation.
 The cap is 512 rows and 1,024 total texts per operation. Supply a numeric
 learning rate. Generation, snapshots and chat rendering are unavailable.
 

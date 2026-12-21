@@ -2864,10 +2864,13 @@ class EncoderTrainer:
     def close(self, **kwargs: Any) -> Any:
         return self._trainer.close(**kwargs)
 
-    def embed(self, texts: list[str]) -> Future[EmbeddingResult]:
+    def embed(self, texts: list[str], *, input_type: Literal["query", "document"] = "query") -> Future[EmbeddingResult]:
+        """Embed in order with the saved query or document prefix."""
+        if input_type not in ("query", "document"):
+            raise ValueError("input_type must be 'query' or 'document'.")
         if isinstance(texts, str) or not texts:
             raise ValueError("Pass a list of non-empty strings.")
-        return self._trainer._submit("forward", {"data": [{"query": t} for t in texts]},
+        return self._trainer._submit("forward", {"data": [{input_type: t} for t in texts]},
                                      lambda r: EmbeddingResult(r["embeddings"]))
 
     def forward_backward(self, data: Any, loss: Any = None) -> Future[ForwardBackwardResult]:

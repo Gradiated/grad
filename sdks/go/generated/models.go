@@ -897,6 +897,7 @@ const (
 
 // Datum is a union of object shapes; set the fields of exactly one variant.
 type Datum struct {
+	Document         *string  `json:"document,omitempty"`
 	Query            *string  `json:"query,omitempty"`
 	Positive         *string  `json:"positive,omitempty"`
 	Negatives        []string `json:"negatives,omitzero"`

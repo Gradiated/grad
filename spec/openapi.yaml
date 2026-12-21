@@ -10124,6 +10124,14 @@ components:
     Datum:
       anyOf:
         - type: object
+          description: A document for encoder forward, using the saved document prefix.
+          properties:
+            document:
+              type: string
+              minLength: 1
+          required: [document]
+          additionalProperties: false
+        - type: object
           properties:
             query:
               type: string
