@@ -36,7 +36,9 @@ class RunCallbacks:
     (an emergency checkpoint before the worker's compute goes away).
     ``on_checkpoint(step, eval_score, checkpoint_dir, metadata)``: called after a
     checkpoint directory is complete. ``metadata["reason"]`` is ``"emergency"`` for the
-    checkpoint a ``"checkpoint"`` stop asked for, else ``"periodic"``. The loop calls it
+    checkpoint a ``"checkpoint"`` stop asked for, else ``"periodic"``, and
+    ``metadata["emergency"] = True`` also marks an emergency. The worker counts an unmarked
+    checkpoint at the step a reclaim stopped on as the emergency one. The loop calls it
     from a background thread, one checkpoint at a time and in order, while training
     continues, and deletes the directory after the call. An exception it raises surfaces
     on the training thread.
