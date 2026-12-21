@@ -340,6 +340,9 @@ class TemplateParityTests(TorchCase):
         self.assertTrue(short.truncated)
         self.assertEqual(len(short.input_ids), 5)
         self.assertEqual(short.num_trained, 0)
+        self.assertGreater(short.trained_before_truncation, 0)
+        self.assertEqual(short.trained_before_truncation, tok.trained_before_truncation)
+        self.assertEqual(tok.trained_before_truncation, tok.num_trained)
         # Compact storage: int32 ids and a bool mask (5 bytes a token).
         self.assertEqual((tok.input_ids.dtype.name, tok.trained.dtype.name), ("int32", "bool"))
 

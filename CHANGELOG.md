@@ -9,6 +9,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - Require OAuth service access tokens for internal Cloud product routes.
 - Local training no longer shows unreliable duration estimates or countdowns.
+- When SFT skips every training record, the error reports the training-split counts, sequence limit and how to fix missing turns or truncated answers without including record contents.
 
 ## [0.13.1] - 2026-12-30
 
