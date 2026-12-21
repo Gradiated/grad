@@ -142,12 +142,16 @@ struct DeviceAuthorizationResponse {
     interval: Option<u64>,
 }
 
-pub(crate) fn build_http(timeout: Duration) -> reqwest::Client {
+pub(crate) fn http_builder(timeout: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(timeout)
         .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
+}
+
+fn build_http(timeout: Duration) -> reqwest::Client {
+    http_builder(timeout)
         .build()
         .expect("reqwest client with rustls builds")
 }

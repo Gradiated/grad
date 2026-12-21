@@ -202,7 +202,12 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
     binding.refresh_deadline = Some(deadline);
     let binding = Arc::new(binding);
     let grant_timeout = Duration::from_secs(15);
-    let http = oauth::build_http(grant_timeout);
+    // Match the standalone CLI even when Cargo unifies reqwest features with
+    // the server. A single grant exchange needs no HTTP/2 stream retries.
+    let http = oauth::http_builder(grant_timeout)
+        .http1_only()
+        .build()
+        .map_err(|_| ())?;
     // EXIT_UNAVAILABLE lets the SDK keep an unexpired grant. A logout or
     // profile switch during the request must still be a definitive refusal.
     let unavailable = || {
