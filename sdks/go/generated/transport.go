@@ -373,6 +373,13 @@ type Transport struct {
 
 // NewTransport validates the base URL and builds a transport.
 func NewTransport(cfg Config) (*Transport, error) {
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	return NewResolvedTransport(cfg)
+}
+
+// NewResolvedTransport preserves the exact API root after profile resolution.
+// Removing /v1 from a configured path can leave a meaningful trailing slash.
+func NewResolvedTransport(cfg Config) (*Transport, error) {
 	parsed, err := url.Parse(cfg.BaseURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, &GradError{Code: "invalid_base_url", Message: fmt.Sprintf("invalid base URL %q: it must be an absolute http(s) URL", cfg.BaseURL), Cause: err}
@@ -385,7 +392,7 @@ func NewTransport(cfg Config) (*Transport, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client.Timeout = 0
 	t := &Transport{
-		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
+		baseURL:    cfg.BaseURL,
 		origin:     parsed.Scheme + "://" + parsed.Host,
 		apiKey:     cfg.APIKey,
 		login:      cfg.Login,

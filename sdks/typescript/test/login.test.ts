@@ -134,21 +134,22 @@ it.skipIf(process.platform === "win32").each([
 
 it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once on 401", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-login-"));
-  const url = "https://training.example/TeamA";
+  const url = "https://training.example/TeamA//v1";
   const seen: (string | null)[] = [];
   try {
     for (const name of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) {
       vi.stubEnv(name, undefined);
     }
     vi.stubEnv("XDG_CONFIG_HOME", home);
-    vi.stubEnv("TEST_GRAD_URL", url);
+    vi.stubEnv("TEST_GRAD_URL", "https://training.example/TeamA/");
     vi.stubEnv("GRADIATED_BASE_URL", url.replace("https:", "HtTpS:"));
     vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
     mkdirSync(join(home, "gradiated"));
     writeFileSync(join(home, "gradiated/config.json"), JSON.stringify({
       default_profile: "work", profiles: { work: { base_url: url, oauth_session_id: "fixture-session" } },
     }));
-    const fetch = (async (_url, init) => {
+    const fetch = (async (input, init) => {
+      expect(String(input)).toBe(url + "/base-models");
       const auth = new Headers(init?.headers).get("authorization");
       seen.push(auth);
       return Response.json({ data: [] }, { status: auth === "Bearer grada_rejected" ? 401 : 200 });

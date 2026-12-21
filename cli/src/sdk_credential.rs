@@ -107,7 +107,7 @@ fn saved_access(ctx: &Ctx, binding: &oauth::LoginSessionBinding) -> Result<Strin
     Ok(saved)
 }
 
-pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
+pub async fn issue(mut ctx: Ctx, confirm: bool) -> Result<(), ()> {
     if !confirm || std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
     }
@@ -137,10 +137,10 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         tokio::signal::windows::ctrl_break().map_err(|_| ())?,
     );
 
-    let requested = ctx.global.base_url.as_deref().ok_or(())?;
+    // The SDK sends the resolved URL. Keep it out of profile resolution
+    // on every read so a remaining slash or /v1 stays part of the path.
+    let requested = ctx.global.base_url.take().ok_or(())?;
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
-    // The SDK already removed the API suffix. Allow scheme casing to vary,
-    // but never strip a second /v1 or change the requested path here.
     let (scheme, address) = requested.split_once(':').ok_or(())?;
     let (owner_scheme, owner_address) = binding.base_url.split_once(':').ok_or(())?;
     if id.is_empty()
@@ -184,7 +184,7 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         }
         // A concurrent refresh can replace the bearer. Use the latest
         // saved one only while it belongs to the original login.
-        token = saved_access(ctx, &binding)?;
+        token = saved_access(&ctx, &binding)?;
         let remaining = deadline.checked_duration_since(Instant::now()).ok_or(())?;
         let response = http
             .post(&endpoint)
@@ -206,7 +206,7 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         if !(1..=300).contains(&grant.expires_in)
             || !grant.access_token.starts_with("grada_")
             || grant.access_token == token
-            || grant.access_token == saved_access(ctx, &binding)?
+            || grant.access_token == saved_access(&ctx, &binding)?
             || grant.access_token.chars().any(char::is_whitespace)
         {
             return Err(());

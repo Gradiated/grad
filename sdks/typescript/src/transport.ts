@@ -464,6 +464,8 @@ export type Sleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 export interface TransportOptions {
   baseURL: string;
+  /** A resolved root can end in a meaningful slash after /v1 was removed. */
+  baseURLResolved?: boolean;
   /** Resolve a short-lived bearer. On 401 replace only the rejected grant. */
   login?: { token(rejected?: string): Promise<string> } | undefined;
   /** A key, or a resolver (called once per request) for lazily loaded credentials. */
@@ -591,7 +593,7 @@ export class Transport implements TransportLike {
         code: "invalid_base_url",
       });
     }
-    this.baseURL = options.baseURL.replace(/\/+$/, "");
+    this.baseURL = options.baseURLResolved ? options.baseURL : options.baseURL.replace(/\/+$/, "");
     this.origin = parsed.origin;
     this.#apiKey = options.apiKey;
     this.#login = options.login;

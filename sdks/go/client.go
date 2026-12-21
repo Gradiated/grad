@@ -379,7 +379,7 @@ func NewClient(opts ...Option) *Client {
 		}
 		missingKey = &GradError{Code: "missing_api_key", Message: msg}
 	}
-	c.baseURL = strings.TrimRight(baseURL, "/")
+	c.baseURL = baseURL
 	c.apiKey = apiKey
 	c.httpClient = s.httpClient
 	if c.httpClient == nil {
@@ -398,7 +398,7 @@ func NewClient(opts ...Option) *Client {
 			Sleep:      s.sleep,
 			Rand:       s.rand,
 		}
-		t, err := generated.NewTransport(tcfg)
+		t, err := generated.NewResolvedTransport(tcfg)
 		if err != nil {
 			c.configErr = err
 		} else {

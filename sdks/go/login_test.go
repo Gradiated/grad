@@ -23,6 +23,9 @@ func TestCLILogin(t *testing.T) {
 	var seen []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
+		if strings.HasPrefix(auth, "Bearer grada_") && r.URL.Path != "/TeamA//v1/base-models" {
+			t.Error("API request changed the login path")
+		}
 		seen = append(seen, auth)
 		w.Header().Set("Content-Type", "application/json")
 		if auth == "Bearer grada_rejected" {
@@ -41,12 +44,13 @@ func TestCLILogin(t *testing.T) {
 	}
 	t.Setenv("PATH", cli+":/bin:/usr/bin")
 	t.Setenv("XDG_CONFIG_HOME", home)
-	t.Setenv("TEST_GRAD_URL", server.URL)
+	root := server.URL + "/TeamA/"
+	t.Setenv("TEST_GRAD_URL", root)
 	path := grad.DefaultConfigPath(os.Getenv)
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	config := fmt.Sprintf(`{"default_profile":"work","profiles":{"work":{"base_url":%q,"oauth_session_id":" fixture-session "}}}`, server.URL)
+	config := fmt.Sprintf(`{"default_profile":"work","profiles":{"work":{"base_url":%q,"oauth_session_id":" fixture-session "}}}`, root+"/v1")
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +62,7 @@ func TestCLILogin(t *testing.T) {
 		case "XDG_CONFIG_HOME":
 			return home
 		case "GRADIATED_BASE_URL":
-			return strings.Replace(server.URL, "http:", "HtTp:", 1)
+			return strings.Replace(root+"/v1", "http:", "HtTp:", 1)
 		}
 		return ""
 	}))

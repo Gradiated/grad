@@ -1930,6 +1930,33 @@ fn sdk_grant(sb: &Sandbox, session: &str, url: &str) -> std::process::Output {
 }
 
 #[test]
+fn sdk_credential_matches_the_once_normalized_profile_path() {
+    let srv = MockServer::start(|r: &Recorded| match r.path() {
+        "/TeamA//api/auth/grad/sdk-token" | "/TeamA/v1/api/auth/grad/sdk-token" => Reply::json(
+            200,
+            json!({"access_token":"grada_training","expires_in":40}),
+        ),
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk-profile-path");
+    let prefix = format!("{}/TeamA", srv.url);
+    for suffix in ["/", "/v1"] {
+        let owner = format!("{prefix}{suffix}");
+        sb.write_config(&json!({"profiles":{"work":{
+            "base_url":format!("{owner}/v1"), "access_token":"grada_old",
+            "oauth_session_id":"session-a"
+        }}}));
+        assert!(!sdk_grant(&sb, "session-a", &prefix).status.success());
+        assert!(sdk_grant(&sb, "session-a", &owner).status.success());
+        assert_eq!(
+            srv.count("POST", &format!("/TeamA{suffix}/api/auth/grad/sdk-token")),
+            1
+        );
+    }
+    assert_eq!(srv.count("POST", "/TeamA/api/auth/grad/sdk-token"), 0);
+}
+
+#[test]
 fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
         "/oauth/token" => Reply::json(503, json!({"error":"temporarily_unavailable"})),

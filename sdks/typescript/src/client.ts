@@ -166,6 +166,7 @@ class LazyTransport implements TransportLike {
       config,
       transport: new Transport({
         baseURL: config.baseURL,
+        baseURLResolved: true,
         apiKey: config.apiKey,
         login: config.login,
         timeoutMs: this.#options.timeoutMs,
