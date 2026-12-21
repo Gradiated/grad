@@ -31,9 +31,12 @@ use std::{
 
 pub struct Client {
     session: Option<deadpool_postgres::Client>,
-    /// Set when a watchdog gave up on one of its statements: the connection
-    /// stopped answering, so it is closed instead of pooled.
+    /// Set when a watchdog gave up on one of its statements, so the
+    /// connection stopped answering, or by `discard`: closed, not pooled.
     abandoned: AtomicBool,
+    /// Set while the session's settings differ from the pool's: closed, not
+    /// pooled, unless they are reset first.
+    changed: AtomicBool,
 }
 
 pub struct Transaction<'a> {
@@ -155,6 +158,7 @@ pub(crate) async fn checkout(pool: &Pool) -> Result<Client, PoolError> {
     Ok(Client {
         session: Some(session),
         abandoned: AtomicBool::new(false),
+        changed: AtomicBool::new(false),
     })
 }
 
@@ -240,7 +244,9 @@ impl Client {
     }
 
     pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
-        let Self { session, abandoned } = self;
+        let Self {
+            session, abandoned, ..
+        } = self;
         let session = session.as_mut().expect(SESSION);
         timed(Kind::Control, Some(abandoned), session.transaction())
             .await
@@ -255,18 +261,26 @@ impl Client {
     /// Closes the session when it drops, unless `pool_on_drop` comes first:
     /// for a session whose settings must not reach the pool.
     pub(crate) fn close_on_drop(&self) {
-        self.abandoned.store(true, Ordering::Relaxed);
+        self.changed.store(true, Ordering::Relaxed);
     }
 
-    /// Pools the session again once its settings are reset.
+    /// Pools the session again once its settings are reset, unless a
+    /// watchdog found it stalled.
     pub(crate) fn pool_on_drop(&self) {
-        self.abandoned.store(false, Ordering::Relaxed);
+        self.changed.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the connection still answers: no watchdog gave up on it, and
+    /// it isn't closed.
+    pub(crate) fn answering(&self) -> bool {
+        !self.abandoned.load(Ordering::Relaxed) && !self.driver().is_closed()
     }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        if let Some(session) = self.session.take().filter(|_| *self.abandoned.get_mut()) {
+        let close = *self.abandoned.get_mut() || *self.changed.get_mut();
+        if let Some(session) = self.session.take().filter(|_| close) {
             drop(deadpool_postgres::Client::take(session));
         }
     }

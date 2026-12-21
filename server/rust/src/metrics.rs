@@ -822,8 +822,12 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
         tokio::time::timeout(budget, usage)
     );
     // Without Valkey the ping returns at once, so one still running at the
-    // budget is a Valkey that didn't answer in time: down.
-    let valkey = valkey.unwrap_or(Some(false));
+    // budget means Valkey is set up but its state is unknown: its probe
+    // counters are served, `grad_valkey_up` isn't.
+    let valkey = match valkey {
+        Ok(up) => up.map(Some),
+        Err(_) => Some(None),
+    };
     let backlog = backlog.ok().and_then(Result::ok).flatten();
     // Without a snapshot the queue gauges are missing, but the failed queries
     // this process counted still reach the database error alert.
@@ -893,11 +897,13 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
             "# TYPE grad_redis_probe_failures_total counter\ngrad_redis_probe_failures_total {}",
             state.probe.failures.load(Ordering::Relaxed)
         );
-        let _ = writeln!(
-            body,
-            "# TYPE grad_valkey_up gauge\ngrad_valkey_up {}",
-            u8::from(up)
-        );
+        if let Some(up) = up {
+            let _ = writeln!(
+                body,
+                "# TYPE grad_valkey_up gauge\ngrad_valkey_up {}",
+                u8::from(up)
+            );
+        }
     }
     (
         [(

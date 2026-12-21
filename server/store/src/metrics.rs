@@ -278,10 +278,11 @@ impl Budget {
     }
 
     /// Runs a `query_typed` query with what is left of the budget as its
-    /// statement_timeout, and returns it with when it was sent: its now(),
-    /// and so its ages, are from then, give or take the connection's one-way
-    /// latency. A budget with less than a millisecond left sends nothing:
-    /// running out of time is no database failure.
+    /// statement_timeout, and returns it with when PostgreSQL most likely
+    /// started it, and so took its now() and its ages: halfway through the
+    /// round trip of the SET just ahead of it. A budget with less than a
+    /// millisecond left sends nothing: running out of time is no database
+    /// failure.
     async fn run<T>(
         &self,
         session: &Client,
@@ -293,13 +294,12 @@ impl Budget {
         }
         let timeout = format!("SET statement_timeout = {left}");
         let sent = Instant::now();
+        let set = async { (session.control(&timeout).await, Instant::now()) };
         // `join` polls the SET first, so PostgreSQL gets it first, and waits
         // for both: each is recorded with its own outcome.
-        let (set, rows) = self
-            .answered(join(session.control(&timeout), query))
-            .await?;
+        let ((set, answered), rows) = self.answered(join(set, query)).await?;
         set?;
-        Ok((rows?, sent))
+        Ok((rows?, sent + (answered - sent) / 2))
     }
 }
 
@@ -322,10 +322,9 @@ impl Store {
         // pooled again once it is reset.
         session.close_on_drop();
         let result = self.snapshot_queries(&session, by_workspace).await;
-        // After an error PostgreSQL returned, the session still answers, so
-        // it is reset too. After a watchdog, or with the connection gone, it
-        // is closed.
-        if matches!(result, Ok(_) | Err(StoreError::Query(_))) {
+        // A session that still answers is reset for the pool, after an error
+        // too. After a watchdog, or with the connection gone, it is closed.
+        if session.answering() {
             let reset = session.control("RESET statement_timeout");
             if let Some(Ok(())) = crate::db::watchdog(Duration::from_secs(5), reset).await {
                 session.pool_on_drop();
@@ -349,6 +348,11 @@ impl Store {
         by_workspace: bool,
     ) -> Result<(Snapshot, BTreeMap<String, Vec<String>>), StoreError> {
         let budget = Budget::start();
+        // Awaited on its own, so a SET PostgreSQL refuses stops the snapshot
+        // before any query runs without a limit. Later queries' SETs only
+        // lower it.
+        let limit = format!("SET statement_timeout = {}", budget.left().as_millis());
+        budget.answered(session.control(&limit)).await??;
         let mut snapshot = Snapshot::default();
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
@@ -577,6 +581,11 @@ mod tests {
             .unwrap();
     }
 
+    async fn backend_pid(session: &Client) -> i32 {
+        let row = session.query_one("SELECT pg_backend_pid()", &[]).await;
+        row.unwrap().get(0)
+    }
+
     /// A session whose settings changed reaches the pool only once reset.
     #[tokio::test]
     async fn a_snapshot_session_is_pooled_only_once_reset() {
@@ -610,5 +619,16 @@ mod tests {
         let (left, session) = timeout(store.db().await.unwrap()).await;
         assert_eq!(left, "1234ms");
         session.discard();
+        // A session a watchdog gave up on stays closed, reset or not.
+        let session = store.db().await.unwrap();
+        let stalled = backend_pid(&session).await;
+        let cut = crate::db::watchdog(
+            Duration::from_millis(50),
+            session.query("SELECT pg_sleep(1)", &[]),
+        );
+        assert!(cut.await.is_none());
+        session.pool_on_drop();
+        drop(session);
+        assert_ne!(backend_pid(&store.db().await.unwrap()).await, stalled);
     }
 }
