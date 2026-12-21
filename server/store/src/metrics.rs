@@ -225,9 +225,10 @@ pub struct Source {
     pub lag: Option<f64>,
 }
 
-/// Ages are seconds before `taken`, when the snapshot's transaction began,
-/// and None when nothing waits. A row committed after that reads as negative:
-/// its age at `taken` plus the time since is its age when served.
+/// Ages are seconds before `taken`, when PostgreSQL most likely started the
+/// snapshot's first query, and None when nothing waits. A row committed after
+/// that reads as negative: its age at `taken` plus the time since is its age
+/// when served.
 pub struct Snapshot {
     pub taken: Instant,
     pub kinds: BTreeMap<String, Kind>,
@@ -536,15 +537,15 @@ mod tests {
             budget.run(&session, session.query_typed(&slow, &[])),
         ))
         .await;
+        admin
+            .batch_execute(&format!("DROP TABLE {table}"))
+            .await
+            .unwrap();
         assert!(
             matches!(slow, Err(StoreError::Query(ref code)) if code == "57014"),
             "{slow:?}"
         );
         assert_eq!(counts, (1, 1, 0));
-        admin
-            .batch_execute(&format!("DROP TABLE {table}"))
-            .await
-            .unwrap();
     }
 
     /// A snapshot that PostgreSQL failed still resets its session for the
@@ -578,12 +579,13 @@ mod tests {
         };
         let before = backend().await;
         let failed = store.metrics_snapshot(false).await;
-        assert!(matches!(failed, Err(StoreError::Query(ref code)) if code == "42P01"));
-        assert_eq!(backend().await, before);
+        let after = backend().await;
         admin
             .batch_execute(&format!("DROP SCHEMA {schema}"))
             .await
             .unwrap();
+        assert!(matches!(failed, Err(StoreError::Query(ref code)) if code == "42P01"));
+        assert_eq!(after, before);
     }
 
     async fn backend_pid(session: &Client) -> i32 {
