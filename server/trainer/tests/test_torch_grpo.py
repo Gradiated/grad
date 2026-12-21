@@ -7,12 +7,14 @@ import math
 import time
 import tracemalloc
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
 
 from grad_trainer.bundles import bundle_directory, read_artifact_bundle
+from grad_trainer.engine import LoraEngine
 from grad_trainer.errors import RecipeConfigError, RecipeDataError
 from grad_trainer.losses import GRPOKL, Datum
 from grad_trainer.recipes.grpo import (
@@ -404,6 +406,49 @@ class GRPOTorchTests(TorchCase):
         out2 = run_recipe("grpo", cfg_no_skip, records, self.tmpdir())
         self.assertEqual(out2.status, "completed")
         self.assertEqual(out2.eval_report["zero_var_skip_rate"], 0.0)
+
+    def _run_with_replies(self, template: str, params: dict, replies: list[str], **config) -> dict:
+        """First-step metrics of a run whose model gives every prompt these ``replies``."""
+        group = [{"tokens": [5, 6], "logprobs": [-1.0, -1.0], "text": text} for text in replies]
+        rec = Recorder(self.tmpdir())
+        cfg = {
+            **BASE_CONFIG,
+            **config,
+            "split": {"eval_fraction": 0.0, "seed": 1},
+            "recipe_params": {"group_size": len(replies), "max_tokens": 8, "kl_coef": 0.0, "max_steps": 1, **params},
+        }
+        records = [{"id": f"p{i}", "prompt": f"q {i}", "expected_output": "4"} for i in range(4)]
+        with (
+            mock.patch.object(GRPOTask, "template_revision", return_value=template),
+            mock.patch.object(LoraEngine, "sample", side_effect=lambda prompts, **_: [group for _ in prompts]),
+        ):
+            run_recipe("grpo", cfg, records, self.tmpdir(), recorder=rec)
+        return rec.metrics[0]
+
+    def test_rewards_leave_out_the_reasoning(self) -> None:
+        right, wrong = "2 and 2.\n</think>\n\n4", "4? No, 5.\n</think>\n\n5"
+        # Qwen3.5+ prompts end inside the reasoning, so replies have no opening tag.
+        for template, opening in (("qwen3.5@1", ""), ("qwen3.8@1", ""), ("qwen3@3", "<think>\n")):
+            for validator in ("exact_match", "contains", "json"):
+                replies = [opening + right, opening + (wrong if validator != "json" else "4\n</think>\n\nfour")]
+                with self.subTest(template=template, validator=validator):
+                    m = self._run_with_replies(template, {"validator": validator}, replies)
+                    self.assertEqual(m["reward"], 0.5)
+                    self.assertEqual(m["zero_var_skipped"], 0.0)
+                    self.assertGreater(m["grad_norm"], 0.0)
+
+    def test_unfinished_reasoning_earns_no_reward(self) -> None:
+        for template, reply in (("qwen3.5@1", "#### 4\nwait"), ("qwen3@3", "<think>\n#### 4\nwait")):
+            for validator in ("math", "contains", "non_empty"):
+                with self.subTest(template=template, validator=validator):
+                    m = self._run_with_replies(template, {"validator": validator}, [reply, reply])
+                    self.assertEqual(m["reward"], 0.0)
+
+    def test_replies_without_reasoning_are_scored_whole(self) -> None:
+        m = self._run_with_replies("qwen3.5@1", {"validator": "contains"}, ["4 </think> 5", "5"], thinking="off")
+        self.assertEqual(m["reward"], 0.5)
+        m = self._run_with_replies("qwen3@3", {"validator": "exact_match"}, ["4", "5"])
+        self.assertEqual(m["reward"], 0.5)
 
     def test_budget_stop_and_cancel_and_resume_and_continued(self) -> None:
         # 1. Budget cap stops cleanly before finishing all steps.
