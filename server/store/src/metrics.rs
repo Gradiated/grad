@@ -321,12 +321,14 @@ impl Store {
         // Its statement_timeout must not reach the pool: the session is only
         // pooled again once it is reset.
         session.close_on_drop();
-        let result = self.snapshot_queries(&session, by_workspace).await;
+        let budget = Budget::start();
+        let result = self.snapshot_queries(&session, &budget, by_workspace).await;
         // A session that still answers is reset for the pool, after an error
-        // too. After a watchdog, or with the connection gone, it is closed.
+        // too, within the snapshot's deadline. After a watchdog, or with the
+        // connection gone, it is closed.
         if session.answering() {
             let reset = session.control("RESET statement_timeout");
-            if let Some(Ok(())) = crate::db::watchdog(Duration::from_secs(5), reset).await {
+            if let Ok(Ok(())) = budget.answered(reset).await {
                 session.pool_on_drop();
             }
         }
@@ -345,9 +347,9 @@ impl Store {
     async fn snapshot_queries(
         &self,
         session: &Client,
+        budget: &Budget,
         by_workspace: bool,
     ) -> Result<(Snapshot, BTreeMap<String, Vec<String>>), StoreError> {
-        let budget = Budget::start();
         // Awaited on its own, so a SET PostgreSQL refuses stops the snapshot
         // before any query runs without a limit. Later queries' SETs only
         // lower it.
@@ -546,7 +548,7 @@ mod tests {
     }
 
     /// A snapshot that PostgreSQL failed still resets its session for the
-    /// pool: the next checkout gets the same backend.
+    /// pool: the next checkout gets the same backend, with its own timeout.
     #[tokio::test]
     async fn a_failed_snapshot_keeps_its_session() {
         let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
@@ -566,10 +568,13 @@ mod tests {
         let backend = || async {
             let session = store.db().await.unwrap();
             let row = session
-                .query_one("SELECT pg_backend_pid()", &[])
+                .query_one(
+                    "SELECT pg_backend_pid(), current_setting('statement_timeout')",
+                    &[],
+                )
                 .await
                 .unwrap();
-            row.get::<_, i32>(0)
+            (row.get::<_, i32>(0), row.get::<_, String>(1))
         };
         let before = backend().await;
         let failed = store.metrics_snapshot(false).await;
