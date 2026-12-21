@@ -437,8 +437,9 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(out["result"]["status"], "abandoned")
 
     def test_the_worker_and_server_count_a_runners_marks_alike(self) -> None:
-        # The server's rule decides first. The worker adds a mark only where the runner
-        # left one free: (runner's marks, reclaimed, count, posted reason and emergency).
+        # The save a reclaimed run is handed back on is the emergency one. The worker adds a
+        # mark the server reads without replacing the runner's reason:
+        # (runner's marks, reclaimed, count, posted reason and emergency).
         for marks, reclaimed, reason, posted_marks in (
             ({"emergency": True}, False, "emergency", ("emergency", True)),
             ({"emergency": True, "reason": "periodic"}, False, "emergency", ("periodic", True)),
@@ -446,7 +447,10 @@ class WorkerProtocolTests(unittest.TestCase):
             ({"reason": "best"}, False, "periodic", ("best", None)),
             ({}, True, "emergency", ("emergency", None)),
             ({"reason": "best"}, True, "emergency", ("best", True)),
-            ({"emergency": False}, True, "periodic", ("periodic", False)),
+            ({"reason": "periodic"}, True, "emergency", ("periodic", True)),
+            ({"emergency": False}, True, "emergency", ("emergency", False)),
+            ({"emergency": None}, True, "emergency", ("emergency", None)),
+            ({"reason": "best", "emergency": False}, True, "emergency", ("best", True)),
         ):
             with self.subTest(marks=marks, reclaimed=reclaimed):
                 srv = self.server(jobs=[train_job()])
@@ -461,15 +465,20 @@ class WorkerProtocolTests(unittest.TestCase):
                 worker = self.worker(srv, runner, telemetry=labels)
                 with contextlib.redirect_stdout(io.StringIO()):
                     if reclaimed:
-                        thread, _ = self._run_until_progress(worker, srv, 3)
+                        thread, out = self._run_until_progress(worker, srv, 3)
                         worker.request_shutdown()
                         thread.join(10)
+                        self.assertFalse(thread.is_alive())
+                        self.assertEqual(out["result"]["status"], "abandoned")
                     else:
                         self.assertEqual(worker.run_once()["status"], "completed")
-                posted = srv.bodies("checkpoints")[-1]["metadata"]
-                self.assertEqual((posted.get("reason"), posted.get("emergency")), posted_marks)
-                self.assertEqual(checkpoint_reason(posted), reason)
-                self.assertEqual(labels.reasons[-1:], [reason])
+                (posted,) = srv.bodies("checkpoints")
+                if reclaimed:  # the save at the step the reclaim stopped on
+                    self.assertEqual(posted["step"], srv.bodies("progress")[-1]["metric"]["step"])
+                metadata = posted["metadata"]
+                self.assertEqual((metadata.get("reason"), metadata.get("emergency")), posted_marks)
+                self.assertEqual(checkpoint_reason(metadata), reason)
+                self.assertEqual(labels.reasons, [reason])
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

@@ -1518,22 +1518,19 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
-            # The runner's marks first, read as the server reads them (checkpoint_reason in
-            # grad_store::metrics), so both count a checkpoint alike. An emergency key the
-            # runner sent, true or not, is its mark. The loop marks a save when it takes it, so
-            # one still being written when a reclaim notice lands stays periodic. For a runner
-            # that marks neither, the save a reclaim asked for is the one at the step the run
-            # stopped on.
-            emergency = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
-            if emergency or metadata.get("reason") == "periodic" or "emergency" in metadata:
-                reason = "emergency" if emergency else "periodic"
-            else:
-                reason = "emergency" if state.emergency and step >= state.step else "periodic"
-            # Say so in a mark the runner left free, and never replace one it sent: a
-            # normalized reason when it sent none, else emergency for an inferred emergency.
+            # The emergency checkpoint is the last one taken: the worker hands the run back
+            # once it is in (an earlier one may still be uploading when the notice lands, and
+            # the loop marks each save when it takes it). Decide the hand-back here, and count
+            # that save as the emergency one, so the two never disagree.
+            hands_back = state.emergency and step >= state.step
+            marked = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
+            reason = "emergency" if marked or hands_back else "periodic"
+            # Tell the server (checkpoint_reason in grad_store::metrics reads these marks) and
+            # API clients without replacing the runner's reason: a normalized reason when it
+            # sent none, else emergency: true for an emergency it didn't mark.
             if "reason" not in metadata:
                 marks: dict[str, Any] = {"reason": reason}
-            elif reason == "emergency" and not emergency:
+            elif reason == "emergency" and not marked:
                 marks = {"emergency": True}
             else:
                 marks = {}
@@ -1587,9 +1584,7 @@ class TrainerWorker:
                 bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
-            # The emergency checkpoint is the last one taken (an earlier one may still be
-            # uploading when the notice lands): hand the run back once it is in.
-            if state.emergency and step >= state.step:
+            if hands_back:
                 raise _HandBack()
 
         def on_phase(phase: str, step: int) -> None:
