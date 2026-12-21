@@ -1518,12 +1518,18 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
-            # The loop sets the reason when it takes the checkpoint, so one still being written
-            # when a reclaim notice lands stays periodic. For a runner that doesn't, the save
-            # a reclaim asked for is the one at the step the run stopped on.
-            reason = metadata.get("reason")
-            if reason not in ("periodic", "emergency"):
+            # The runner's marks first, read as the server reads them (checkpoint_reason in
+            # grad_store::metrics), so both count a checkpoint alike. The loop marks a save when
+            # it takes it, so one still being written when a reclaim notice lands stays
+            # periodic. For a runner that marks neither, the save a reclaim asked for is the
+            # one at the step the run stopped on.
+            marked = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
+            if marked or metadata.get("reason") == "periodic":
+                reason = "emergency" if marked else "periodic"
+            else:
                 reason = "emergency" if state.emergency and step >= state.step else "periodic"
+            # Keep the runner's metadata; mark only an emergency it didn't.
+            inferred = {"emergency": True} if reason == "emergency" and not marked else {}
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
@@ -1545,8 +1551,7 @@ class TrainerWorker:
                         "eval_score": eval_score,
                         "upload_id": upload_id,
                         "format": fmt,
-                        # The server counts grad_checkpoints_total by this reason.
-                        "metadata": {**metadata, "upload_seconds": upload_seconds, "reason": reason},
+                        "metadata": {**metadata, "upload_seconds": upload_seconds, **inferred},
                     },
                 )
                 took = time.monotonic() - started

@@ -54,6 +54,7 @@ class StubRunner:
         examples: list[dict[str, Any]] | None = None,
         late_writer: bool = False,
         send_reason: bool = True,
+        checkpoint_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.examples = examples or []
         self.steps = steps
@@ -70,6 +71,7 @@ class StubRunner:
         # False: the emergency and late checkpoints leave metadata["reason"] out, as a runner
         # other than the training loop may.
         self.send_reason = send_reason
+        self.checkpoint_metadata = checkpoint_metadata or {}  # merged into periodic checkpoints
         self.oom_runs = oom_runs  # the first N calls run out of GPU memory at step 1
         self.step_sleep = step_sleep
         self.status = status
@@ -124,7 +126,7 @@ class StubRunner:
             if step in self.checkpoint_steps:
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
-                metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
+                metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, **self.checkpoint_metadata}
                 if self.late_writer:
                     # Like the real loop, the deferred checkpoint carries its reason. The
                     # immediate path leaves it out to exercise the worker's fallback.

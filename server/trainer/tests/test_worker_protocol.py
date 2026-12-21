@@ -17,12 +17,13 @@ from unittest import mock
 from pathlib import Path
 from typing import Any
 
-from fixtures.fake_protocol_server import FakeProtocolServer, segment_bytes
+from fixtures.fake_protocol_server import FakeProtocolServer, checkpoint_reason, segment_bytes
 from fixtures.stub_runners import StubImporter, StubRunner
 
 from grad_trainer import worker as worker_module
 from grad_trainer.bundles import bundle_directory, extract_bundle
 from grad_trainer.devices import Device
+from grad_trainer.telemetry import WorkerTelemetry
 from grad_trainer.worker import (
     FileToken,
     ProtocolClient,
@@ -91,6 +92,19 @@ def import_job(source: dict[str, Any]) -> dict[str, Any]:
 
 # The job's dataset: two records in one segment.
 DATASET = [{"id": "r1", "messages": [{"role": "user", "content": "hi"}]}, {"id": "r2", "messages": [{"role": "user", "content": "yo"}]}]
+
+
+class _CheckpointLabels(WorkerTelemetry):
+    """Worker telemetry that keeps the reason of each checkpoint the worker saved."""
+
+    def __init__(self) -> None:
+        super().__init__(gpus=lambda: [])
+        self.reasons: list[str] = []
+
+    def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
+        if ok:
+            self.reasons.append(reason)
+        super().observe_checkpoint(seconds, reason=reason, ok=ok)
 
 
 class WorkerProtocolTests(unittest.TestCase):
@@ -379,7 +393,7 @@ class WorkerProtocolTests(unittest.TestCase):
         checkpoint = srv.bodies("checkpoints")
         self.assertEqual([c["step"] for c in checkpoint], [progress[-1]])
         self.assertEqual(progress[-1], progress[0] + len(progress) - 1)
-        self.assertEqual(checkpoint[0]["metadata"]["reason"], "emergency")
+        self.assertEqual(checkpoint_reason(checkpoint[0]["metadata"]), "emergency")
         complete = srv.bodies("complete")[0]
         self.assertEqual((complete["status"], complete["reason"]), ("abandoned", "compute_reclaimed"))
         self.assertEqual(complete["tokens_processed"], 100 * len(progress))
@@ -413,10 +427,28 @@ class WorkerProtocolTests(unittest.TestCase):
                     worker.request_shutdown()
                     thread.join(10)
                 last = srv.bodies("progress")[-1]["metric"]["step"]
-                saved = [(c["step"], c["metadata"]["reason"]) for c in srv.bodies("checkpoints")]
+                saved = [(c["step"], checkpoint_reason(c["metadata"])) for c in srv.bodies("checkpoints")]
                 self.assertEqual(saved[-2:], [(last - 1, "periodic"), (last, "emergency")])
                 self.assertEqual({reason for _, reason in saved[:-1]}, {"periodic"}, saved)
                 self.assertEqual(out["result"]["status"], "abandoned")
+
+    def test_the_worker_and_server_count_a_runners_marks_alike(self) -> None:
+        # The server's rule decides first, and the runner's own metadata is kept.
+        for marks, reason in (
+            ({"emergency": True}, "emergency"),
+            ({"emergency": True, "reason": "periodic"}, "emergency"),
+            ({"reason": "best"}, "periodic"),
+        ):
+            with self.subTest(marks=marks):
+                srv = self.server(jobs=[train_job()])
+                labels = _CheckpointLabels()
+                worker = self.worker(srv, StubRunner(checkpoint_metadata=marks), telemetry=labels)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(worker.run_once()["status"], "completed")
+                posted = srv.bodies("checkpoints")[0]["metadata"]
+                self.assertEqual({key: posted.get(key) for key in marks}, marks)
+                self.assertEqual(checkpoint_reason(posted), reason)
+                self.assertEqual(labels.reasons, [reason])
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

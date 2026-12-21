@@ -63,8 +63,9 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   `bundles.bundle_directory(checkpoint_dir, out, manifest={**metadata["manifest"], "kind": "checkpoint", "step": step})`. To resume,
   `bundles.extract_bundle(downloaded, dir)` and pass `ResumeState(step, dir)`.
   `metadata["reason"]` is `"emergency"` for the save a `"checkpoint"` stop asked for and
-  `"periodic"` otherwise. Without it, the worker counts the checkpoint at the step a reclaim
-  stopped on as the emergency one.
+  `"periodic"` otherwise (`metadata["emergency"] = True` also marks an emergency). Without
+  either mark, the worker counts the checkpoint at the step a reclaim stopped on as the
+  emergency one.
 - The final artifact is `bundles.bundle_directory(out.artifact_dir, path, manifest=out.manifest, eval_report=out.eval_report)`.
   `bundle_directory` stamps `format_version` and `created_by`, and raises `ValueError` when the
   manifest or the format's config file breaks its schema; the worker then fails the job.

@@ -19,6 +19,12 @@ from grad_trainer import segments
 PROTOCOL = "grad.trainer-protocol/1"
 
 
+def checkpoint_reason(metadata: dict[str, Any]) -> str:
+    """How grad-server counts a registered checkpoint (checkpoint_reason in grad_store::metrics)."""
+    emergency = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
+    return "emergency" if emergency else "periodic"
+
+
 def segment_bytes(records: list[dict[str, Any]]) -> bytes:
     """``records`` (each with an id) as one grad.dataset/2 Parquet segment."""
     with tempfile.TemporaryDirectory() as tmp:
