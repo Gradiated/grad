@@ -1,0 +1,210 @@
+"""One bounded exchange with the Grad CLI. Only the CLI reads the saved login."""
+
+from collections.abc import Callable
+import errno
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+USAGE_ERROR = (
+    "Grad CLI rejected the login arguments. Check the profile, server URL and grad --version. "
+    "If the CLI is out of date, upgrade the Grad CLI on PATH."
+)
+if os.name == "nt":
+    USAGE_ERROR += " The SDK ignores the current directory and relative PATH entries on Windows."
+HELPER_TIMEOUT = 65
+
+
+class UsageError(Exception):
+    """The CLI rejected the invocation before contacting the server."""
+
+
+def _windows_cli(path: str) -> str:
+    # Windows searches the working directory before PATH for bare executables.
+    for entry in path.split(";"):
+        directory = entry.strip('"')
+        if not Path(directory).is_absolute():
+            continue
+        candidate = os.path.join(directory, "grad.exe")
+        if os.path.isfile(candidate) and not os.path.samefile(directory, os.curdir):
+            return candidate
+    raise FileNotFoundError("Grad CLI unavailable")
+
+
+def _read_pipe(child: subprocess.Popen[bytes], until: float, limit: int) -> bytearray:
+    """Drain the pipe as the CLI writes, without daemon threads or disk files."""
+    assert child.stdout is not None
+    fd = child.stdout.fileno()
+    data = bytearray()
+    if sys.platform == "win32":
+        import _winapi
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(fd)
+    else:
+        import select
+
+        poller = select.poll() if hasattr(select, "poll") else None
+        if poller is not None:
+            poller.register(fd, select.POLLIN)
+        else:
+            # select() cannot handle high-numbered file descriptors.
+            os.set_blocking(fd, False)
+
+    while len(data) < limit:
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("grad", HELPER_TIMEOUT)
+        size = limit - len(data)
+        try:
+            if sys.platform == "win32":
+                # Windows pipes cannot be selected, and Python 3.11 cannot
+                # put them into nonblocking mode. Only read available bytes.
+                size = min(size, int(_winapi.PeekNamedPipe(handle)[0]))
+                if size == 0:
+                    time.sleep(min(0.01, remaining))
+                    continue
+            elif poller is not None and not poller.poll(remaining * 1000):
+                raise subprocess.TimeoutExpired("grad", HELPER_TIMEOUT)
+            chunk = os.read(fd, size)
+        except BlockingIOError:
+            time.sleep(min(0.01, remaining))
+            continue
+        except BrokenPipeError:
+            break
+        if not chunk:
+            break
+        data.extend(chunk)
+
+    return data
+
+
+def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
+    data = _read_pipe(child, until, 65537)
+    if len(data) > 65536:
+        raise ValueError
+    child.wait(timeout=max(0.0, until - time.monotonic()))
+    return data
+
+
+def _wait_for_ready(child: subprocess.Popen[bytes], until: float) -> None:
+    # The CLI starts its budget before acknowledging the probe. It still
+    # needs a separate confirmation before it can touch the saved login.
+    if time.monotonic() >= until:
+        raise TimeoutError("timed out")
+    assert child.stdin is not None
+    try:
+        child.stdin.write(b"?")
+    except OSError as exc:
+        # Windows can report EINVAL when an older CLI rejects --confirm.
+        if not isinstance(exc, BrokenPipeError) and not (sys.platform == "win32" and exc.errno == errno.EINVAL):
+            raise
+    reply = _read_pipe(child, until, 1)
+    if reply == b"+":
+        return
+    if not reply and child.wait(timeout=max(0.0, until - time.monotonic())) == 2:
+        raise UsageError
+    raise ValueError
+
+
+def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exiting: bool) -> None:
+    # Rotation may already have consumed the old credential. Give the CLI
+    # one chance to finish on exit, and tolerate one extra Ctrl-C otherwise.
+    for _ in range(1 if exiting else 2):
+        if child.returncode is not None or time.monotonic() >= until:
+            return
+        try:
+            _read_output(child, until)
+            return
+        except KeyboardInterrupt:
+            continue
+        except Exception:
+            return
+
+
+def _close_input(child: subprocess.Popen[bytes]) -> None:
+    if child.stdin is not None:
+        try:
+            child.stdin.close()
+        except OSError:
+            pass
+
+
+def _close_helper(child: subprocess.Popen[bytes]) -> None:
+    # Popen.__exit__ can wait indefinitely, including during SystemExit.
+    _close_input(child)
+    if child.returncode is None:
+        try:
+            child.kill()
+        except OSError:
+            pass
+        try:
+            child.wait(timeout=1)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # Leave deferred reaping to subprocess.
+    if child.stdout is not None:
+        try:
+            child.stdout.close()
+        except OSError:
+            pass
+
+
+def exchange(args: list[str], session: str, startup_deadline: float, authorize: Callable[[], None]) -> tuple[str, int]:
+    """Probe first, then let the coordinator confirm this is still the active launch."""
+    executable = _windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad"
+    if time.monotonic() >= startup_deadline:
+        raise TimeoutError("timed out")
+    child = None
+    confirming = False
+    until = startup_deadline + HELPER_TIMEOUT
+    env = {**os.environ, "GRAD_SDK_PENDING_SESSION": session}
+    env.pop("GRAD_SDK_SESSION", None)
+    try:
+        child = subprocess.Popen(
+            [executable, *args],
+            env=env,
+            stdin=subprocess.PIPE,
+            bufsize=0,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+        _wait_for_ready(child, startup_deadline)
+        authorize()
+        until = time.monotonic() + HELPER_TIMEOUT
+        assert child.stdin is not None
+        # An interrupt inside the unbuffered write can arrive after the
+        # bytes reached the CLI. Only then can a save need draining.
+        confirming = True
+        child.stdin.write(b"!")
+        _close_input(child)
+        output = _read_output(child, until)
+        if child.returncode:
+            if child.returncode == 2:
+                raise UsageError
+            raise ValueError
+    except (KeyboardInterrupt, SystemExit) as exc:
+        if child is not None and confirming:
+            _close_input(child)
+            _drain_after_interrupt(
+                child, min(time.monotonic() + HELPER_TIMEOUT, until), exiting=isinstance(exc, SystemExit)
+            )
+        raise
+    finally:
+        if child is not None:
+            _close_helper(child)
+    grant = json.loads(output)
+    token, ttl = grant["access_token"], grant["expires_in"]
+    if (
+        not isinstance(token, str)
+        or not token.startswith("grada_")
+        or any(c.isspace() for c in token)
+        or type(ttl) is not int
+        or not 0 < ttl <= 300
+    ):
+        raise ValueError
+    return token, ttl

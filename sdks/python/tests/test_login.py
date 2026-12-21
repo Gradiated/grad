@@ -18,7 +18,9 @@ import httpx
 
 import grad
 from grad._config import resolve_config
-from grad._login import CliLogin, _read_output, _Renewal, _windows_cli
+from grad import _login_cli
+from grad._login import CliLogin, _Renewal
+from grad._login_cli import _read_output, _windows_cli
 from grad.deployed import Slots, timed_request
 
 
@@ -63,8 +65,8 @@ class HelperTests(unittest.TestCase):
         grant = """'{"access_token":"grada_fixture","expires_in":60}'"""
         login._args = ["-c", _CONFIRM + f"print({grant} + ' ' * 60000)"]
         popen = subprocess.Popen
-        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
-            "grad._login.subprocess.Popen", side_effect=lambda argv, **kw: popen([sys.executable, *argv[1:]], **kw)
+        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+            "grad._login_cli.subprocess.Popen", side_effect=lambda argv, **kw: popen([sys.executable, *argv[1:]], **kw)
         ), patch(
             "grad._login.threading.Thread", side_effect=AssertionError("threads unavailable")
         ):
@@ -82,8 +84,8 @@ class HelperTests(unittest.TestCase):
             self.assertIn("--confirm", argv)
             return popen([sys.executable, "-c", "raise SystemExit(2)"], **kwargs)
 
-        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
-            "grad._login.subprocess.Popen", side_effect=older_cli
+        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+            "grad._login_cli.subprocess.Popen", side_effect=older_cli
         ) as exchange:
             with self.assertRaisesRegex(grad.GradConfigError, "grad --version.*upgrade the Grad CLI"):
                 login.token()
@@ -92,10 +94,10 @@ class HelperTests(unittest.TestCase):
     def test_windows_closed_probe_pipe_preserves_usage_error(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with (
-            patch("grad._login.sys", SimpleNamespace(platform="win32")),
-            patch("grad._login._windows_cli", return_value=sys.executable),
-            patch("grad._login.subprocess.Popen") as popen,
-            patch("grad._login._read_pipe", return_value=b"") as read,
+            patch("grad._login_cli.sys", SimpleNamespace(platform="win32")),
+            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli.subprocess.Popen") as popen,
+            patch("grad._login_cli._read_pipe", return_value=b"") as read,
         ):
             child = popen.return_value
             child.stdin.write.side_effect = OSError(errno.EINVAL, "pipe closed")
@@ -105,12 +107,12 @@ class HelperTests(unittest.TestCase):
             child.stdin.write.assert_called_once_with(b"?")
             read.assert_called_once()
 
-    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
+    @patch("grad._login_cli._wait_for_ready", new=lambda child, until: None)
     def test_failed_exchange_does_not_suggest_upgrading(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
-            "grad._login.subprocess.Popen"
-        ) as popen, patch("grad._login._read_output", return_value=b""):
+        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+            "grad._login_cli.subprocess.Popen"
+        ) as popen, patch("grad._login_cli._read_output", return_value=b""):
             popen.return_value.returncode = 1
             with self.assertRaises(grad.GradConfigError) as failed:
                 login.token()
@@ -487,14 +489,13 @@ class HelperTests(unittest.TestCase):
 
     def test_slow_launch_cannot_start_an_exchange_after_startup_deadline(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
-            "grad._login.subprocess.Popen"
-        ) as popen, patch("grad._login._read_output") as read:
-            def slow_launch(*args, **kwargs):
-                login._pending.until = time.monotonic() - 1
-                return popen.return_value
-
-            popen.side_effect = slow_launch
+        with (
+            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli.subprocess.Popen") as popen,
+            patch("grad._login_cli._read_output") as read,
+            patch("grad._login_cli.time") as clock,
+        ):
+            clock.monotonic.side_effect = [time.monotonic(), time.monotonic() + 120]
             with self.assertRaises(grad.GradConfigError):
                 login.token()
             popen.return_value.stdin.write.assert_not_called()
@@ -510,9 +511,9 @@ class HelperTests(unittest.TestCase):
             login._pending.until = time.monotonic() - 1
             return b"+"
 
-        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
-            "grad._login.subprocess.Popen"
-        ) as popen, patch("grad._login._read_pipe", side_effect=slow_probe):
+        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+            "grad._login_cli.subprocess.Popen"
+        ) as popen, patch("grad._login_cli._read_pipe", side_effect=slow_probe):
             with self.assertRaises(grad.GradConfigError):
                 login.token()
             popen.return_value.stdin.write.assert_called_once_with(b"?")
@@ -537,8 +538,8 @@ class HelperTests(unittest.TestCase):
             children.append(child)
             return child
 
-        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
-            "grad._login.subprocess.Popen", side_effect=launch
+        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+            "grad._login_cli.subprocess.Popen", side_effect=launch
         ) as exchange, ThreadPoolExecutor(1) as pool:
             owner = pool.submit(login.token)
             try:
@@ -559,7 +560,7 @@ class HelperTests(unittest.TestCase):
                 self.assertTrue(child.stdin.closed)
                 self.assertTrue(child.stdout.closed)
 
-    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
+    @patch("grad._login_cli._wait_for_ready", new=lambda child, until: None)
     def test_expired_waiter_cannot_retire_a_running_helper(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         started, release = threading.Event(), threading.Event()
@@ -570,9 +571,9 @@ class HelperTests(unittest.TestCase):
             child.returncode = 0
             return b'{"access_token":"grada_new","expires_in":60}'
 
-        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
-            "grad._login.subprocess.Popen"
-        ) as exchange, patch("grad._login._read_output", side_effect=slow_read), ThreadPoolExecutor(1) as pool:
+        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+            "grad._login_cli.subprocess.Popen"
+        ) as exchange, patch("grad._login_cli._read_output", side_effect=slow_read), ThreadPoolExecutor(1) as pool:
             owner = pool.submit(login.token)
             try:
                 self.assertTrue(started.wait(1))
@@ -652,7 +653,7 @@ class HelperTests(unittest.TestCase):
 
     def test_expired_waiter_never_starts_an_exchange(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login.subprocess.Popen") as exchange, ThreadPoolExecutor(1) as pool:
+        with patch("grad._login_cli.subprocess.Popen") as exchange, ThreadPoolExecutor(1) as pool:
             with login._lock:
                 request = pool.submit(login.token, deadline=time.monotonic() + 0.05)
                 self.assertIsInstance(request.exception(timeout=1), TimeoutError)
@@ -695,12 +696,12 @@ with login._lock, pending.helper_lock:
         login = CliLogin("https://training.example", "work", "fixture-session")
 
         def interrupt(frame, event, arg):
-            if frame.f_code is CliLogin._exchange.__code__ and event == "line" and frame.f_locals.get("child") is not None:
+            if frame.f_code is _login_cli.exchange.__code__ and event == "line" and frame.f_locals.get("child") is not None:
                 raise SystemExit(143)
             return interrupt
 
-        with patch("grad._login.subprocess.Popen") as popen, patch(
-            "grad._login._read_output", side_effect=subprocess.TimeoutExpired("grad", 65)
+        with patch("grad._login_cli.subprocess.Popen") as popen, patch(
+            "grad._login_cli._read_output", side_effect=subprocess.TimeoutExpired("grad", 65)
         ):
             child = popen.return_value
             child.returncode = None
@@ -736,15 +737,15 @@ with login._lock, pending.helper_lock:
                     raise KeyboardInterrupt
                 return _read_output(child, until)
 
-            with patch("grad._login.subprocess.Popen", side_effect=start), patch(
-                "grad._login._read_output", side_effect=interrupt_twice
+            with patch("grad._login_cli.subprocess.Popen", side_effect=start), patch(
+                "grad._login_cli._read_output", side_effect=interrupt_twice
             ) as read, self.assertRaises(KeyboardInterrupt):
                 login.token()
             self.assertTrue(marker.exists())
             self.assertEqual(children[0].returncode, 0)
             self.assertEqual(len({call.args[1] for call in read.call_args_list}), 1)
 
-    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
+    @patch("grad._login_cli._wait_for_ready", new=lambda child, until: None)
     def test_exit_after_authorization_before_write_does_not_drain(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
 
@@ -753,7 +754,7 @@ with login._lock, pending.helper_lock:
                 raise SystemExit(143)
             return interrupt
 
-        with patch("grad._login.subprocess.Popen") as popen, patch("grad._login._read_output") as read:
+        with patch("grad._login_cli.subprocess.Popen") as popen, patch("grad._login_cli._read_output") as read:
             child = popen.return_value
             child.returncode = None
             trace = sys.gettrace()
@@ -768,10 +769,10 @@ with login._lock, pending.helper_lock:
             read.assert_not_called()
             child.kill.assert_called_once()
 
-    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
+    @patch("grad._login_cli._wait_for_ready", new=lambda child, until: None)
     def test_system_exit_allows_a_pending_save(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login.subprocess.Popen") as popen:
+        with patch("grad._login_cli.subprocess.Popen") as popen:
             child = popen.return_value
             child.returncode = None
             child.stdin.close.side_effect = OSError("pipe unavailable")
@@ -781,7 +782,7 @@ with login._lock, pending.helper_lock:
                     raise SystemExit(143)
                 process.returncode = 0
 
-            with patch("grad._login._read_output", side_effect=terminate_then_save) as read:
+            with patch("grad._login_cli._read_output", side_effect=terminate_then_save) as read:
                 with self.assertRaises(SystemExit) as caught:
                     login.token()
             self.assertEqual(caught.exception.code, 143)
@@ -791,12 +792,12 @@ with login._lock, pending.helper_lock:
             child.stdout.close.assert_called_once()
             self.assertIsNone(login._pending)
 
-    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
+    @patch("grad._login_cli._wait_for_ready", new=lambda child, until: None)
     def test_forced_stop_and_system_exit_during_drain(self):
         for signals in ([KeyboardInterrupt] * 3, [KeyboardInterrupt, SystemExit(143)], [SystemExit(143)] * 2):
             login = CliLogin("https://training.example", "work", "fixture-session")
-            with self.subTest(count=len(signals)), patch("grad._login.subprocess.Popen") as popen, patch(
-                "grad._login._read_output", side_effect=signals
+            with self.subTest(count=len(signals)), patch("grad._login_cli.subprocess.Popen") as popen, patch(
+                "grad._login_cli._read_output", side_effect=signals
             ) as read:
                 child = popen.return_value
                 child.returncode = None
@@ -813,11 +814,11 @@ with login._lock, pending.helper_lock:
                 popen.return_value.__exit__.assert_not_called()
                 self.assertIsNone(login._pending)
 
-    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
+    @patch("grad._login_cli._wait_for_ready", new=lambda child, until: None)
     def test_drain_failure_does_not_replace_the_original_interrupt(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login.subprocess.Popen") as popen, patch(
-            "grad._login._read_output", side_effect=[KeyboardInterrupt, subprocess.TimeoutExpired("grad", 65)]
+        with patch("grad._login_cli.subprocess.Popen") as popen, patch(
+            "grad._login_cli._read_output", side_effect=[KeyboardInterrupt, subprocess.TimeoutExpired("grad", 65)]
         ):
             child = popen.return_value
             child.returncode = None
@@ -841,7 +842,7 @@ with login._lock, pending.helper_lock:
                 read.side_effect = _read_output
                 raise KeyboardInterrupt
 
-            with patch("grad._login._read_output", side_effect=interrupt_once) as read, self.assertRaises(KeyboardInterrupt):
+            with patch("grad._login_cli._read_output", side_effect=interrupt_once) as read, self.assertRaises(KeyboardInterrupt):
                 login.token()
             self.assertEqual((Path(home) / "exchange").read_text().strip(), "short")
             self.assertEqual(login.token(), "grada_rejected")
