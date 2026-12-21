@@ -263,7 +263,7 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     // the query, so a series name built from one can't be checked.
     let templated = "write a series name without template variables";
     // Grafana's variable syntax, not a regex's `$` anchor.
-    let variable = Regex::new(r"\$\{|\$[A-Za-z_]|\[\[").unwrap();
+    let variable = Regex::new(r"\$\{|\$[A-Za-z_]|\[\[[A-Za-z_]").unwrap();
     let template = |name: &str| variable.is_match(name);
     // An escape could spell any name, so a quoted name may not use one.
     let escaped = "write a quoted series name without escapes";
@@ -617,6 +617,10 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert_eq!(read(r#"{__name__="grad_jobs_open$"}"#), ["grad_jobs_open$"]);
     assert!(series("sum(instance:grad_requests:rate5m)").is_err());
     assert_eq!(read(r#"{__name__=~"kube_.*$"}"#), Vec::<String>::new());
+    assert_eq!(
+        read(r#"{__name__=~"kube_[[:alpha:]]+_total"}"#),
+        Vec::<String>::new()
+    );
     assert!(series(r#"count by (__name__) ({__name__!~"kube_.*"})"#).is_err());
     assert!(series(r#"sum({namespace="x"})"#).is_err());
     assert_eq!(
