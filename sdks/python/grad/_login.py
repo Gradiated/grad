@@ -9,29 +9,32 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import TypeVar
 from weakref import WeakSet
 
 from ._errors import GradConfigError
 
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
 _HELPER_TIMEOUT = 65
+_T = TypeVar("_T")
 
 
-def _try_locked(lock: threading.RLock, timeout: float, action: Callable[[], None]) -> bool:
-    # Keep both native calls inside the protected region. An interrupt may
-    # arrive just after acquire or just before release.
+def _locked(lock: threading.RLock, action: Callable[[], _T], timeout: float = -1) -> _T:
+    # On CPython 3.14 an interrupt can land after RLock.__enter__ acquires
+    # the lock but before a with statement installs its cleanup handler.
+    # Protect both native calls, including when there is no deadline.
     try:
-        if not lock.acquire(timeout=timeout):
-            return False
-        action()
-        lock.release()
-        return True
+        if lock.acquire(timeout=timeout):
+            result = action()
+            lock.release()
+            return result
     except BaseException:
         try:
             lock.release()
         except RuntimeError:
             pass  # An RLock cannot release another thread's acquisition.
         raise
+    raise TimeoutError("timed out")
 
 
 class _Renewal(Future[str | None]):
@@ -221,13 +224,8 @@ class CliLogin:
                     self._pending = pending
 
         try:
-            if deadline is None:
-                with lock:
-                    select()
-            else:
-                timeout = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
-                if not _try_locked(lock, timeout, select):
-                    raise TimeoutError("timed out")
+            timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+            _locked(lock, select, timeout)
             if cached is not None:
                 return cached
             assert pending is not None
@@ -251,6 +249,8 @@ class CliLogin:
         # Ctrl-C can interrupt Future.set_result after it marks the result
         # complete but before it wakes waiters. Recheck even without a deadline.
         def recover() -> None:
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             if self._pending is pending:
                 self._in_flight()
 
@@ -269,7 +269,10 @@ class CliLogin:
                     grace = 0.01 if now >= pending.until else 0.0
                     if deadline is not None:
                         grace = min(grace, max(0.0, deadline - time.monotonic()))
-                    _try_locked(lock, grace, recover)
+                    try:
+                        _locked(lock, recover, grace)
+                    except TimeoutError:
+                        pass  # A publisher may still hold the lock.
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("timed out") from None
                 if now >= pending.until and not pending.done():
@@ -283,7 +286,7 @@ class CliLogin:
         self._grant = token, started + max(0, ttl - 30)
 
     def _finish(self, pending: Future[str | None]) -> None:
-        with self._lock:
+        def publish() -> None:
             if self._pending is not pending:
                 return
             # A Ctrl-C after the atomic save must still deliver this grant.
@@ -293,6 +296,8 @@ class CliLogin:
                 if pending.done():
                     self._pending = None
 
+        _locked(self._lock, publish)
+
     def _refresh(self, pending: _Renewal, started: float, background: bool = False) -> None:
         try:
             # Cover startup, the exchange and cleanup. A delayed worker must
@@ -300,13 +305,15 @@ class CliLogin:
             with pending.helper_lock:
                 if background and not pending.dispatched:
                     return
-                with self._lock:
-                    if self._pending is not pending:
-                        return
+                if not _locked(self._lock, lambda: self._pending is pending):
+                    return
                 grant = self._exchange(pending)
-                with self._lock:
+
+                def save() -> None:
                     if self._pending is pending:
                         self._save(grant, started)
+
+                _locked(self._lock, save)
         except Exception:
             # The helper handles credentials. Never forward its exception or
             # traceback to a caller, a shared Future, or threading.excepthook.
@@ -335,8 +342,11 @@ class CliLogin:
             # even a late launch so the CLI can finish a profile-locked save.
             # _refresh checks ownership again before caching any result.
             until = time.monotonic() + _HELPER_TIMEOUT
-            with self._lock:
+
+            def mark_running() -> None:
                 pending.helper_owner = threading.current_thread()
+
+            _locked(self._lock, mark_running)
             output = _read_output(child, until)
             if child.returncode:
                 raise ValueError

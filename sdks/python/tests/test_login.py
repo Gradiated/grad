@@ -307,6 +307,35 @@ class HelperTests(unittest.TestCase):
                 finally:
                     sys.settrace(trace)
 
+    @unittest.skipUnless(sys.implementation.name == "cpython", "native lock profiling")
+    def test_interrupt_on_native_acquisition_allows_cross_thread_retry(self):
+        # Interrupt after the native acquire, before the next Python statement.
+        for target in range(1, 5):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            count = 0
+
+            def interrupt(frame, event, arg):
+                nonlocal count
+                if event == "c_return" and getattr(arg, "__self__", None) is login._lock and arg.__name__ in (
+                    "acquire", "__enter__"
+                ):
+                    count += 1
+                    if count == target:
+                        raise KeyboardInterrupt
+
+            with self.subTest(target=target), patch.object(
+                login, "_exchange", return_value=("grada_fixture", 60)
+            ), ThreadPoolExecutor(1) as pool:
+                previous = sys.getprofile()
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        sys.setprofile(interrupt)
+                        login.token()
+                finally:
+                    sys.setprofile(previous)
+                retry = pool.submit(login.token, deadline=time.monotonic() + 1)
+                self.assertEqual(retry.result(timeout=2), "grada_fixture")
+
     def test_timed_release_can_be_interrupted_before_unlock(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_cached", 60), time.monotonic())
@@ -335,6 +364,32 @@ class HelperTests(unittest.TestCase):
         with patch.object(login, "_lock", SimpleNamespace(acquire=interrupt, release=lock.release)):
             with self.assertRaises(KeyboardInterrupt):
                 login.token(deadline=time.monotonic() + 1)
+            self.assertFalse(lock._is_owned())
+
+    def test_recovery_skips_pending_work_when_lock_wait_consumes_deadline(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        pending = login._pending = _Renewal()
+        lock = login._lock
+        now = time.monotonic()
+        deadline = now + 1
+
+        def acquire(*, timeout):
+            nonlocal now
+            if attempt.call_count == 2:
+                now = deadline
+            return lock.acquire(timeout=timeout)
+
+        with (
+            patch("grad._login.time.monotonic", side_effect=lambda: now),
+            patch.object(login, "_lock", SimpleNamespace(release=lock.release)),
+            patch.object(login._lock, "acquire", create=True, side_effect=acquire) as attempt,
+            patch.object(pending, "result", side_effect=TimeoutError),
+            patch.object(login, "_in_flight", wraps=login._in_flight) as recover,
+        ):
+            with self.assertRaises(TimeoutError):
+                login.token(deadline=deadline)
+            self.assertEqual(attempt.call_count, 2)
+            recover.assert_called_once()  # initial selection only
             self.assertFalse(lock._is_owned())
 
     def test_waiter_allows_publication_at_renewal_limit(self):
