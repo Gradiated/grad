@@ -698,6 +698,8 @@ export class Transport implements TransportLike {
       if (login && new URL(url).origin !== this.origin) {
         throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
       }
+      if (timeoutMs <= 0) throw timeoutError();
+
       // A 401 replay or redirect continues the same attempt, including its login budget.
       if (attempt !== lastAttempt) {
         lastAttempt = attempt;

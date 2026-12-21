@@ -362,6 +362,18 @@ describe("timeouts, aborts and decoding", () => {
       });
     }) as unknown as typeof fetch;
 
+  it.each([0, -1])("rejects a %i ms timeout without login, fetch or backoff", async (timeoutMs) => {
+    const clock = new FakeClock();
+    const token = vi.fn(async () => "grada_unused");
+    const fetch = vi.fn(async () => Response.json({}));
+    const t = new Transport({ baseURL: BASE, login: { token }, fetch, sleep: clock.sleep });
+
+    await expect(t.json({ method: "GET", path: "/v1/runs" }, { timeoutMs })).rejects.toBeInstanceOf(APITimeoutError);
+    expect(clock.sleeps).toEqual([]);
+    expect(token).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("times out each attempt and retries GETs", async () => {
     const signals: AbortSignal[] = [];
     const t = new Transport({ baseURL: BASE, fetch: hanging(signals), timeoutMs: 5, sleep: new FakeClock().sleep });
