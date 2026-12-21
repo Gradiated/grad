@@ -173,7 +173,10 @@ class Transport:
         self.retry = retry or RetryPolicy()
         self.clock = clock or Clock()
         self._default_headers = dict(default_headers or {})
+        # A timed request may only interrupt a socket it owns exclusively.
         self.http = httpx.Client(
+            http1=True,
+            http2=False,
             transport=http_transport,
             follow_redirects=False,
             limits=httpx.Limits(keepalive_expiry=idle_keepalive(self.base_url)),

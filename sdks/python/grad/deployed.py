@@ -23,7 +23,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ._errors import GradAPIError
+from ._errors import GradAPIError, GradConfigError
 from ._transport import RETRY_STATUSES
 from .contracts import Contract, ContractCheck, ContractMismatch, DeployedModelError, contract_from_version
 from .deploy import ModelVersion
@@ -159,9 +159,10 @@ def timed_request(
     :data:`MAX_DRAINING` drain places if one is free and finishes in the background, so its
     connection returns to the pool warm (closing it would make the next call pay a new TCP and
     TLS handshake, which from far away needn't fit in a router's deadline). Without a place it
-    is stopped at once. Either way its socket is shut down when its time is up, so the thread
-    ends; only a connection still being opened can't be stopped early, and its connect times
-    out by the same limit.
+    is stopped at once. Cancellation shuts down an exclusively held HTTP/1.1 socket
+    when available. Connection setup (including TLS) can continue until its phase
+    timeout. Custom transports must honor timeouts. HTTP/2 multiplexes requests
+    on a single socket, so timed calls reject it before sending request headers.
 
     A request sent on a reused connection that fails before any answer (the server, a NAT or a
     load balancer had dropped it) is sent once more at once, on a new connection, while the
@@ -192,7 +193,8 @@ def timed_request(
                 return  # The connection is back in the pool, or about to be: not ours to close.
             resp = state["response"]
             if resp is not None:
-                _shutdown_stream(resp.extensions.get("network_stream"))
+                if resp.http_version in ("HTTP/1.0", "HTTP/1.1"):
+                    _shutdown_stream(resp.extensions.get("network_stream"))
             elif state["pending"] is not None:
                 _shutdown_stream(_pending_stream(http, state["pending"]))
 
@@ -210,6 +212,8 @@ def timed_request(
                 if event.endswith((".connect_tcp.complete", ".connect_unix_socket.complete", ".start_tls.complete")):
                     setup_stream = info.get("return_value")
                 elif event.endswith(".send_request_headers.started"):
+                    if event.startswith("http2."):
+                        raise GradConfigError("Deadline-bound requests require an HTTP/1.1 transport. Disable HTTP/2.")
                     # Pool assignment alone doesn't mean we own this connection.
                     # HTTP/1.1 has now claimed it exclusively for this request.
                     with lock:
@@ -257,7 +261,7 @@ def timed_request(
                     outcome["value"] = resp
                     return
                 if resp.is_closed:
-                    raise httpx.StreamClosed()
+                    raise httpx.ReadError("Response closed before its body was read", request=resp.request)
                 body = bytearray()
                 try:
                     # iter_raw() closes on exhaustion. Keep ownership until the

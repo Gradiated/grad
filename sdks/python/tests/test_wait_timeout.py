@@ -298,3 +298,30 @@ class ImportWaitTests(unittest.TestCase):
             slots.acquire(deadline=time.monotonic() + 2)
             slots.release()
             self.assertEqual(sock.fileno(), -1)
+
+    def test_deadline_rejects_multiplexed_requests_before_sending_headers(self) -> None:
+        from grad import GradConfigError
+
+        def send(request: httpx.Request) -> httpx.Response:
+            request.extensions["trace"]("http2.send_request_headers.started", {"stream_id": 1})
+            self.fail("a timed request cannot take ownership of an HTTP/2 connection")
+
+        with Grad(api_key="grad_test_key", _http_transport=httpx.MockTransport(send), _env={}) as client:
+            with self.assertRaisesRegex(GradConfigError, "HTTP/1.1"):
+                client.imports.wait("imp_1", timeout=1)
+            self.assertEqual(client._transport._poll_slots.in_use, 0)
+
+    def test_prematurely_closed_response_is_retried(self) -> None:
+        def send(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                response = httpx.Response(200, stream=httpx.ByteStream(b""))
+                response.close()
+                return response
+            return httpx.Response(200, json={**RUNNING, "status": "completed"})
+
+        calls = 0
+        with Grad(api_key="grad_test_key", _http_transport=httpx.MockTransport(send), _clock=FakeClock(), _env={}) as client:
+            self.assertEqual(client.imports.wait("imp_1", timeout=1).status, "completed")
+        self.assertEqual(calls, 2)
