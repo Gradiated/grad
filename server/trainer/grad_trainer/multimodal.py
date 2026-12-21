@@ -776,12 +776,14 @@ def tokenize_multimodal(
             trained=tok.trained[:max_len].copy(),
             truncated=True,
             media=rendered.media,
+            trained_before_truncation=tok.trained_before_truncation,
         )
     return TokenizedExample(
         input_ids=tok.input_ids,
         trained=tok.trained,
         truncated=False,
         media=rendered.media,
+        trained_before_truncation=tok.trained_before_truncation,
     )
 
 

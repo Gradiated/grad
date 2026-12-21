@@ -90,6 +90,95 @@ class TrainingTokenMaskTests(TorchCase):
         with self.assertRaisesRegex(RecipeDataError, "preference pairs"):
             RewardTask(parse_train_spec("reward", CONFIG), records, [], self.tmpdir())
 
+    def test_all_skipped_error_reports_training_counts_and_recovery(self) -> None:
+        records = [
+            {"id": "secret-id-1", "messages": [{"role": "user", "content": "SECRET PROMPT ONE"}]},
+            {"id": "secret-id-2"},
+        ]
+        with self.assertRaises(RecipeDataError) as raised:
+            self.sft_task(records, max_seq_len=32)
+        message = str(raised.exception)
+        self.assertIn("at least one training record", message)
+        self.assertIn("Training split tokenization (2 records, max_seq_len 32)", message)
+        self.assertIn("0 usable", message)
+        self.assertIn("1 with no prompt/answer", message)
+        self.assertIn("1 with no trained assistant turn (missing turns)", message)
+        self.assertIn("0 with all trained tokens past the sequence limit (possible truncation)", message)
+        self.assertIn("0 of 2 records were longer than 32 tokens", message)
+        self.assertIn("train_on='last'", message)
+        self.assertIn("raise max_seq_len (recipe.max_seq_len) above 32", message)
+        self.assertIn("shorten the conversations", message)
+        self.assertNotIn("SECRET PROMPT ONE", message)
+        self.assertNotIn("secret-id-1", message)
+        self.assertNotIn("secret-id-2", message)
+
+    def test_all_skipped_error_distinguishes_possible_truncation(self) -> None:
+        records = [
+            {
+                "id": "secret-long",
+                "messages": [
+                    {"role": "user", "content": "SECRET-LONG-PROMPT " * 40},
+                    {"role": "assistant", "content": "SECRET-ANSWER"},
+                ],
+            }
+        ]
+        with self.assertRaises(RecipeDataError) as raised:
+            self.sft_task(records, max_seq_len=16)
+        message = str(raised.exception)
+        self.assertIn("Training split tokenization (1 record, max_seq_len 16)", message)
+        self.assertIn("0 with no prompt/answer", message)
+        self.assertIn("0 with no trained assistant turn (missing turns)", message)
+        self.assertIn("1 with all trained tokens past the sequence limit (possible truncation)", message)
+        self.assertIn("1 of 1 records were longer than 16 tokens and truncated", message)
+        self.assertIn("raise max_seq_len (recipe.max_seq_len) above 16", message)
+        self.assertNotIn("SECRET-LONG-PROMPT", message)
+        self.assertNotIn("SECRET-ANSWER", message)
+        self.assertNotIn("secret-long", message)
+
+    def test_all_skipped_error_reports_only_the_training_split(self) -> None:
+        train = [{"id": "train-missing", "messages": [{"role": "user", "content": "question"}]}]
+        held_out = [
+            {
+                "id": "held-out-long",
+                "messages": [
+                    {"role": "user", "content": "HELD-OUT-SECRET " * 40},
+                    {"role": "assistant", "content": "HELD-OUT-ANSWER"},
+                ],
+            }
+        ]
+        with self.assertRaises(RecipeDataError) as raised:
+            from grad_trainer.recipes.sft import SFTTask
+
+            SFTTask(parse_train_spec("sft", {**CONFIG, "max_seq_len": 16}), train, held_out, self.tmpdir())
+        message = str(raised.exception)
+        self.assertIn("Training split tokenization (1 record, max_seq_len 16)", message)
+        self.assertIn("1 with no trained assistant turn (missing turns)", message)
+        self.assertIn("0 with all trained tokens past the sequence limit (possible truncation)", message)
+        self.assertIn("0 of 1 records were longer than 16 tokens", message)
+        self.assertNotIn("HELD-OUT-SECRET", message)
+        self.assertNotIn("HELD-OUT-ANSWER", message)
+
+    def test_final_report_distinguishes_missing_turns_from_truncation(self) -> None:
+        usable = next(c["record"] for c in CASES if c["record"]["id"] == "pc")
+        truncated = {
+            "id": "long",
+            "messages": [
+                {"role": "user", "content": "word " * 100},
+                {"role": "assistant", "content": "answer"},
+            ],
+        }
+        task = self.sft_task(
+            [usable, truncated, {"id": "missing", "messages": [{"role": "user", "content": "q"}]}],
+            max_seq_len=40,
+        )
+        self.assertEqual(len(task.train_examples), 1)
+        self.assertEqual(task.train_stats["skipped_truncated"], 1)
+        self.assertEqual(task.train_stats["skipped_no_trained_tokens"], 2)
+        self.assertEqual(task.stats["skipped_truncated"], 1)
+        report = task.final_report()
+        self.assertEqual(report["skipped_truncated"], 1)
+        self.assertTrue(any("past max_seq_len 40 (possible truncation)" in w for w in report["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()
