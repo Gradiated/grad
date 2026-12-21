@@ -105,6 +105,22 @@ EMBEDDING = {"model": BERT_ID, "batch_size": 8, "epochs": 2, "lr": 1e-3, "warmup
 
 
 class EmbeddingTests(TorchCase):
+    def test_single_report_query_and_encoder_continuation(self) -> None:
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.encoder_session import EncoderSession
+        from grad_trainer.recipes.embedding import EmbeddingTask
+        from grad_trainer.runner_types import BaseArtifact
+
+        config = {**EMBEDDING, "recipe_params": {"pool": "mean", "max_seq_len": 32, "query_prefix": "q: "}}
+        task = EmbeddingTask(parse_train_spec("embedding", config), TRIPLETS[:8], TRIPLETS[8:9], self.tmpdir())
+        self.assertIsNone(task.evaluate())
+        self.assertIsNotNone(task.final_report()["mrr"])
+        base = BaseArtifact("encoder", self.tmpdir())
+        task.export(base.directory)
+        spec = {"model": BERT_ID, "adapter": {"kind": "encoder_full", "pooling": "cls"}, "max_seq_len": 128}
+        engine = EncoderSession(spec, self.tmpdir(), base, None).engine
+        self.assertEqual((engine.pooling, engine.max_len, engine.query_prefix), ("mean", 32, "q: "))
+
     def test_full_finetune_with_recall_report_and_loadable_encoder(self) -> None:
         import torch
         from transformers import AutoModel

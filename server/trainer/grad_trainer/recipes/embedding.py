@@ -313,6 +313,12 @@ class EmbeddingTask(EncoderEngine):
         self.train = self._pairs(train)
         pairs = self._pairs(held_out)
         self.held_out, self.report = two_folds(pairs, [p["query_text"] for p in pairs], spec.split.seed)
+        if pairs and not self.report:
+            # One query cannot support independent model selection. Report the
+            # final model instead. Keep duplicate queries on the same side.
+            first = pairs[0]["query_text"]
+            self.report = [p for p in pairs if p["query_text"] == first]
+            self.held_out = [p for p in pairs if p["query_text"] != first]
         if not self.train:
             raise RecipeDataError("EmbeddingRecipe needs records with non-empty 'query' and 'positive'.")
 

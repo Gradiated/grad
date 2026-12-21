@@ -246,6 +246,18 @@ async fn create(
                 "Expected a PEFT LoRA adapter or encoder.",
             ));
         }
+        if artifact["format"] == "encoder_safetensors"
+            && (artifact["manifest"]["adapter"]["kind"] != "encoder_full"
+                || !matches!(
+                    artifact["provenance"]["source"].as_str(),
+                    Some("run" | "trainer")
+                ))
+        {
+            return Err(invalid(
+                "artifact_not_trainable",
+                "Use an encoder exported by a Grad run or Trainer.",
+            ));
+        }
         body["from_artifact"] = artifact["id"].clone();
         body["model"] = artifact["base_model"].clone();
         body["adapter"] = artifact["manifest"]["adapter"].clone();
@@ -282,7 +294,10 @@ async fn create(
         })?;
     let adapter = &body["adapter"];
     if entry["family"] == "encoder" {
-        fields(adapter, &["kind"])?;
+        if body["from_checkpoint"].is_null() {
+            fields(adapter, &["kind"])?;
+        }
+        body["adapter"]["pooling"] = json!(entry["default_pooling"].as_str().unwrap_or("mean"));
     } else {
         if !adapter.is_null()
             && body["from_artifact"].is_null()
