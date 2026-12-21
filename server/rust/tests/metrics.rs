@@ -280,6 +280,8 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
             label.to_owned()
         } == "__name__";
         match (name, op) {
+            // Grafana expands a variable in the regex before Prometheus sees it.
+            (true, "=~") if template(&inside(value)) => return Err(templated),
             (true, "=~") if could_match_grad(value) => {
                 return Err("match a grad_ series by its exact __name__, not by regex")
             }
@@ -324,8 +326,10 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
         return Err(templated);
     }
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
-    let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
-    names.extend(metric.find_iter(&code).map(|m| m.as_str().to_owned()));
+    // Whole identifiers, so `cluster:grad_x` isn't `grad_x` and `grad_` counts.
+    let identifier = Regex::new(r"[A-Za-z_:][A-Za-z0-9_:]*").unwrap();
+    let bare = identifier.find_iter(&code).map(|m| m.as_str());
+    names.extend(bare.filter(|n| n.starts_with("grad_")).map(str::to_owned));
     names.retain(|name| !credential.is_match(name));
     Ok(names)
 }
@@ -575,6 +579,8 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert_eq!(read(key), ["grad_jobs"]);
     assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
     assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
+    assert!(series(r#"{__name__=~"kube_pod_info${extra:raw}"}"#).is_err());
+    assert_eq!(read("sum(grad_) + cluster:grad_queue"), ["grad_"]);
     assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
     assert!(series(r#"{__name__=~"up\x7cgrad_jobs_openn"}"#).is_err());
     assert!(series(r#"{__name__="\x67rad_x"}"#).is_err());
