@@ -9,7 +9,9 @@ if test -n "${GRAD_SDK_SESSION:-}"; then
     test "$GRAD_SDK_SESSION" = fixture-session
 else
     test "$GRAD_SDK_PENDING_SESSION" = fixture-session
-    test "$(cat)" = 1
+    confirmation=$(cat)
+    test "${#confirmation}" -eq 21
+    test "${confirmation#1}" != "$confirmation"
 fi
 state="$XDG_CONFIG_HOME/exchange"
 case "$(cat "$state" 2>/dev/null || true)" in

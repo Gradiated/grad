@@ -82,6 +82,17 @@ class HelperTests(unittest.TestCase):
                 login.token()
             exchange.assert_called_once()
 
+    def test_failed_exchange_does_not_suggest_upgrading(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
+            "grad._login.subprocess.Popen"
+        ) as popen, patch("grad._login._read_output", return_value=b""):
+            popen.return_value.returncode = 1
+            with self.assertRaises(grad.GradConfigError) as failed:
+                login.token()
+            self.assertNotIn("upgrade", str(failed.exception))
+            self.assertIn("grad login", str(failed.exception))
+
     def test_concurrent_callers_share_even_failed_or_short_lived_renewals(self):
         for outcome in (grad.GradConfigError("offline"), KeyboardInterrupt(), ("grada_short", 10)):
             login = CliLogin("https://training.example", "work", "fixture-session")
@@ -692,6 +703,29 @@ with login._lock, pending.helper_lock:
             self.assertTrue(marker.exists())
             self.assertEqual(children[0].returncode, 0)
             self.assertEqual(len({call.args[1] for call in read.call_args_list}), 1)
+
+    def test_exit_after_authorization_before_write_does_not_drain(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+
+        def interrupt(frame, event, arg):
+            if frame.f_code.co_name == "authorize" and event == "return":
+                raise SystemExit(143)
+            return interrupt
+
+        with patch("grad._login.subprocess.Popen") as popen, patch("grad._login._read_output") as read:
+            child = popen.return_value
+            child.returncode = None
+            trace = sys.gettrace()
+            try:
+                sys.settrace(interrupt)
+                with self.assertRaises(SystemExit) as caught:
+                    login.token()
+            finally:
+                sys.settrace(trace)
+            self.assertEqual(caught.exception.code, 143)
+            child.stdin.write.assert_not_called()
+            read.assert_not_called()
+            child.kill.assert_called_once()
 
     def test_system_exit_allows_a_pending_save(self):
         login = CliLogin("https://training.example", "work", "fixture-session")

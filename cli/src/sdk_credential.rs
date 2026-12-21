@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::{
     io::{IsTerminal, Read},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Deserialize, serde::Serialize)]
@@ -45,42 +45,58 @@ async fn invalid_token(response: reqwest::Response) -> bool {
 // A forked sibling can hold the pipe open after the SDK exits. A native
 // thread lets this one-shot command exit on timeout without Tokio waiting
 // for a blocking stdin read during runtime shutdown.
-async fn confirm_launch(mut input: impl Read + Send + 'static, limit: Duration) -> Result<(), ()> {
+async fn confirm_launch(
+    mut input: impl Read + Send + 'static,
+    limit: Duration,
+) -> Result<Instant, ()> {
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            let mut start = [0];
-            if input.read_exact(&mut start).is_ok() && start == *b"1" {
-                let _ = send.send(());
+            // Start byte followed by the SDK's absolute stop time in Unix
+            // milliseconds. Use a fixed width so no EOF is needed.
+            let mut start = [0; 21];
+            if input.read_exact(&mut start).is_ok() && start[0] == b'1' {
+                let _ = send.send(start);
             }
         })
         .map_err(|_| ())?;
-    tokio::time::timeout(limit, receive)
+    let start = tokio::time::timeout(limit, receive)
         .await
         .map_err(|_| ())?
-        .map_err(|_| ())
+        .map_err(|_| ())?;
+    let stop_ms = std::str::from_utf8(&start[1..])
+        .map_err(|_| ())?
+        .parse::<u64>()
+        .map_err(|_| ())?;
+    // Both processes run on the same host. Convert once, keeping the five
+    // seconds for the profile save even when the pipe was read late.
+    let now = Instant::now();
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ())?;
+    let budget = Duration::from_millis(stop_ms)
+        .checked_sub(elapsed)
+        .and_then(|left| left.checked_sub(Duration::from_secs(5)))
+        .ok_or(())?;
+    Ok(now + budget.min(Duration::from_secs(60)))
 }
 
 pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
     if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
     }
-    let id = if let Ok(id) = std::env::var("GRAD_SDK_SESSION") {
-        id
+    let (id, deadline) = if let Ok(id) = std::env::var("GRAD_SDK_SESSION") {
+        (id, Instant::now() + Duration::from_secs(60))
     } else {
-        // Python can abandon a stalled spawn. Wait for a single start byte
+        // Python can abandon a stalled spawn. Wait for confirmation
         // before touching the profile so a superseded child cannot rotate it.
         let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| ())?;
         let input = std::io::stdin();
         if input.is_terminal() {
             return Err(());
         }
-        confirm_launch(input, Duration::from_secs(70)).await?;
-        id
+        (id, confirm_launch(input, Duration::from_secs(70)).await?)
     };
-    // The SDK allows 65 seconds from confirmation. Reserve time to persist
-    // the rotated credential and write the response.
-    let deadline = Instant::now() + Duration::from_secs(60);
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)

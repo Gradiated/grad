@@ -1874,16 +1874,25 @@ fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
             .output()
             .unwrap()
     };
-    for start in ["", "0"] {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    for start in ["", "0", "1", &format!("1{now:020}")] {
         let out = issue(start);
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
     }
     assert_eq!(srv.count("POST", "/oauth/token"), 0);
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 0);
-    assert!(issue("1").status.success());
+    // Less than a token request remains. A late reader cannot start a
+    // rotation with a fresh budget, even with a valid confirmation.
+    let _ = issue(&format!("1{:020}", now + 15_000));
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    let exchanges = srv.count("POST", "/api/auth/grad/sdk-token");
+    assert!(issue(&format!("1{:020}", now + 65_000)).status.success());
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
-    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), exchanges + 1);
 }
 
 #[test]
