@@ -1535,6 +1535,7 @@ class TrainerWorker:
                 return reason, marks
 
             reason, marks = decide()
+            registering = False
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
@@ -1549,8 +1550,9 @@ class TrainerWorker:
                 )
                 upload_seconds = round(time.monotonic() - upload_started, 3)
                 # A reclaim noticed during the upload can make this the save the run is
-                # handed back on.
+                # handed back on. From here on the label is the one the server gets.
                 reason, marks = decide()
+                registering = True
                 self._post(
                     state,
                     "checkpoints",
@@ -1572,19 +1574,20 @@ class TrainerWorker:
                     upload_s=upload_seconds,
                     duration_s=round(took, 3),
                 )
-            # A failure is labelled as of now too: the notice may have landed during the upload.
+            # A save that failed before its registration is labelled as of now: the notice may
+            # have landed during the upload. One that failed registering keeps its label.
             except (LeaseLost, WorkerAuthError):
-                reason, _ = decide()
+                reason = reason if registering else decide()[0]
                 self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
                 raise
             except ServerError as exc:
-                reason, _ = decide()
+                reason = reason if registering else decide()[0]
                 if exc.status == 409:
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
                     checkpoint_failed(step, reason, exc)
             except Exception as exc:
-                reason, _ = decide()
+                reason = reason if registering else decide()[0]
                 checkpoint_failed(step, reason, exc)
             else:
                 state.checkpoint_failures = 0

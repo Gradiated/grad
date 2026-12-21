@@ -66,6 +66,8 @@ class FakeProtocolServer:
     # Seconds each storage PUT takes (a slow upload), and each /progress (a distant server).
     put_delay_s: float = 0.0
     put_status: int = 200  # another status fails every blob upload, after put_delay_s
+    # Requests that wait for their event before an answer: "put" (blob uploads) or a job action.
+    gates: dict[str, threading.Event] = field(default_factory=dict)
     progress_delay_s: float = 0.0
     upload_origin: str | None = None
     redirect_claim_to: str | None = None
@@ -214,6 +216,8 @@ class FakeProtocolServer:
             upload_id = path.rsplit("/", 1)[-1]
             if self.put_delay_s:
                 time.sleep(self.put_delay_s)
+            if "put" in self.gates:
+                self.gates["put"].wait(10)
             if self.put_status != 200:
                 return self._problem(self.put_status, "upload_failed")
             if int(rec.headers.get("content-length", "-1")) != len(rec.body):
@@ -235,6 +239,8 @@ class FakeProtocolServer:
                 return self._problem(404, "route_not_found")
             job_id, action = m.group(1), m.group(2)
 
+        if action in self.gates:
+            self.gates[action].wait(10)
         pending = self.fail_next.get(action)
         if pending:
             status = pending.pop(0)

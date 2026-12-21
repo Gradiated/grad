@@ -16,7 +16,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from unittest import mock
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fixtures.fake_protocol_server import FakeProtocolServer, checkpoint_reason, segment_bytes
 from fixtures.stub_runners import STUB_MANIFEST, StubImporter, StubRunner, write_lora
@@ -110,7 +110,15 @@ class _CheckpointLabels(WorkerTelemetry):
 
 class _SavesBeforeItsStep(StubRunner):
     """Hands step 3's checkpoint over before that step's on_step, as a Hugging Face callback
-    can, on a writer thread, so a reclaim notice that on_step(3) sees lands mid-upload."""
+    can, on a writer thread. on_step(3) waits for ``noticed`` (the reclaim notice is out)
+    and for ``held()`` (the checkpoint's held upload or registration reached the server),
+    then opens ``gate``, which holds it."""
+
+    def __init__(
+        self, *, noticed: threading.Event, held: Callable[[], bool], gate: threading.Event, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.noticed, self.held, self.gate = noticed, held, gate
 
     def run(self, config, records, *, callbacks, workdir, **kwargs):  # type: ignore[no-untyped-def]
         def on_step(metric: dict[str, Any]) -> bool | str:
@@ -121,8 +129,13 @@ class _SavesBeforeItsStep(StubRunner):
             metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, "reason": "periodic"}
             with ThreadPoolExecutor(1) as writer:
                 saved = writer.submit(callbacks.on_checkpoint, 3, None, ckpt, metadata)
-                time.sleep(0.5)  # the upload is under way
+                self.noticed.wait(10)
+                for _ in range(1000):
+                    if self.held():
+                        break
+                    time.sleep(0.01)
                 stop = callbacks.on_step(metric)
+                self.gate.set()
                 saved.result()  # its hand-back surfaces here, as the loop's writer's does
             return True if stop else stop  # step 3 is saved: a "checkpoint" stop needs no more
 
@@ -504,17 +517,34 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual(checkpoint_reason(metadata), reason)
                 self.assertEqual(labels.reasons, [reason])
 
-    def test_a_reclaim_noticed_during_an_upload_hands_back_on_that_save(self) -> None:
-        # Saved or not, the save is labelled emergency, and the run is handed back on it.
-        for put_status in (200, 400):
-            with self.subTest(put_status=put_status):
-                srv = self.server(jobs=[train_job()], put_delay_s=1.5, put_status=put_status)
+    def test_a_reclaim_noticed_while_a_save_is_sent_hands_back_on_that_save(self) -> None:
+        # Noticed during the upload, the save is the emergency one, saved or not. Noticed
+        # once its registration was sent, it was taken before the notice and stays periodic.
+        # The run is handed back on it either way.
+        for held, failing, reason in (
+            ("put", {"put_status": 400}, "emergency"),
+            ("put", {}, "emergency"),
+            ("checkpoints", {"checkpoint_status": 500}, "periodic"),
+            ("checkpoints", {}, "periodic"),
+        ):
+            with self.subTest(held=held, fails=bool(failing)):
+                gate, noticed = threading.Event(), threading.Event()
+                srv = self.server(jobs=[train_job()], gates={held: gate}, **failing)
                 labels = _CheckpointLabels()
-                runner = _SavesBeforeItsStep(steps=200, checkpoint_at=None, step_sleep=0.05)
+                method = "PUT" if held == "put" else "POST"
+
+                def arrived(srv: FakeProtocolServer = srv, method: str = method, held: str = held) -> bool:
+                    return any(r.method == method and (method == "PUT" or r.path.endswith(f"/{held}"))
+                               for r in list(srv.requests))
+
+                runner = _SavesBeforeItsStep(
+                    noticed=noticed, held=arrived, gate=gate, steps=200, checkpoint_at=None, step_sleep=0.05
+                )
                 worker = self.worker(srv, runner, telemetry=labels)
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     thread, out = self._run_until_progress(worker, srv, 2)
                     worker.request_shutdown()
+                    noticed.set()
                     thread.join(15)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(out["result"]["status"], "abandoned")
@@ -522,12 +552,12 @@ class WorkerProtocolTests(unittest.TestCase):
                     (c["step"], c["metadata"]["reason"], c["metadata"].get("emergency"))
                     for c in srv.bodies("checkpoints")
                 ]
-                if put_status == 200:
-                    self.assertEqual(posted, [(3, "emergency", True)])
-                    self.assertEqual((labels.reasons, labels.failed), (["emergency"], []))
+                if held == "put":
+                    self.assertEqual(posted, [] if failing else [(3, "emergency", True)])
                 else:
-                    self.assertEqual(posted, [])
-                    self.assertEqual((labels.reasons, labels.failed), ([], ["emergency"]))
+                    self.assertEqual(set(posted), {(3, "periodic", None)})
+                saved, lost = ([], [reason]) if failing else ([reason], [])
+                self.assertEqual((labels.reasons, labels.failed), (saved, lost))
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])
