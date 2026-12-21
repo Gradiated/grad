@@ -67,30 +67,26 @@ fn read_byte(input: &mut impl Read) -> Result<u8, ()> {
 }
 
 fn legacy_deadline(mut input: impl Read) -> Result<Instant, ()> {
-    let version = read_byte(&mut input)?;
-    let mut stop = [0; 20];
-    match version {
-        b'1' => {
-            // The original SDK closed stdin immediately after one byte.
-            // A later build appended a fixed-width Unix deadline instead.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            if input.read(&mut stop[..1]).map_err(|_| ())? == 0 {
-                return Ok(deadline);
-            }
-            input.read_exact(&mut stop[1..]).map_err(|_| ())?;
-        }
-        b'2' => input.read_exact(&mut stop).map_err(|_| ())?,
+    // Both legacy SDKs use one unbuffered pipe write, either b"1" or a
+    // 21-byte frame. Read the whole write at once. Waiting for EOF after
+    // b"1" would block if another process inherited the write end.
+    let mut frame = [0; 21];
+    let count = input.read(&mut frame).map_err(|_| ())?;
+    match (frame[0], count) {
+        (b'1', 1) => return Ok(Instant::now() + Duration::from_secs(60)),
+        (b'1' | b'2', 21) => {}
         _ => return Err(()),
     }
+    let stop = &frame[1..];
     if !stop.iter().all(u8::is_ascii_digit) {
         return Err(());
     }
-    let stop_ms = std::str::from_utf8(&stop)
+    let stop_ms = std::str::from_utf8(stop)
         .map_err(|_| ())?
         .parse::<u64>()
         .map_err(|_| ())?;
     let now = Instant::now();
-    let clock_ms = if version == b'1' {
+    let clock_ms = if frame[0] == b'1' {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| ())?
@@ -264,6 +260,24 @@ mod tests {
                 .unwrap()
                 .saturating_duration_since(Instant::now());
             assert!(left > Duration::ZERO && left <= Duration::from_secs(10));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_frames_do_not_need_eof_from_an_inherited_writer() {
+        for (frame, accepted) in [
+            ("1", true),
+            ("100000000000000000000", false),
+            ("100", false),
+            ("2", false),
+        ] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let sibling = writer.try_clone().unwrap();
+            writer.write_all(frame.as_bytes()).unwrap();
+            drop(writer);
+            let result = confirm_launch(reader, false, Duration::from_secs(2)).await;
+            drop(sibling);
+            assert_eq!(result.is_ok(), accepted, "{frame}");
         }
     }
 
