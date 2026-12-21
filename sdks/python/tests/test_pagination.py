@@ -70,6 +70,16 @@ class SyncPaginationTests(unittest.TestCase):
         self.assertIsNotNone(page.next_page())
         self.assertIsNotNone(page.next_page())  # asking the same page twice is not a loop
 
+    def test_a_list_can_be_walked_again(self) -> None:
+        pages = [with_cursor(RUNS_PAGE, "c1"), with_cursor(RUNS_PAGE, "c2"), with_cursor(RUNS_PAGE, None)]
+        # The second walk reuses the first page and fetches c1 and c2 again.
+        client, sender, _ = make_client({"GET /v1/runs": [json_reply(p) for p in pages + pages[1:]]})
+        page = client.runs.list()
+        first = [run.id for run in page]
+        self.assertEqual([run.id for run in page.to_list()], first)
+        self.assertEqual(len(first), 3 * len(RUNS_PAGE["data"]))
+        self.assertEqual([s.query.get("cursor") for s in sender.sent], [None, ["c1"], ["c2"], ["c1"], ["c2"]])
+
     def test_dataset_records_and_metrics_raise_on_repeated_cursor(self) -> None:
         client, sender, _ = make_client(
             {

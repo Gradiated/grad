@@ -195,12 +195,19 @@ class CursorTrail:
     def __init__(self, endpoint: str) -> None:
         self.endpoint = endpoint
         self._owners: dict[str, int] = {}
+        self._fetched: dict[str, int] = {}
         self._pages = 0
 
     def register(self) -> int:
         """A fresh id for a page in this walk."""
         self._pages += 1
         return self._pages
+
+    def page_for(self, cursor: str) -> int:
+        """The id of the page fetched with ``cursor``: walking the list again reaches the same page."""
+        if cursor not in self._fetched:
+            self._fetched[cursor] = self.register()
+        return self._fetched[cursor]
 
     def follow(self, next_cursor: Any, data: Sequence[Any], *, page_id: int = 0, allow_empty: bool = False) -> str | None:
         """The next cursor to request after a page with ``data`` and ``next_cursor``."""
@@ -248,9 +255,8 @@ class Page(Generic[T]):
         if cursor is None:
             return None
         page = self._fetch_next(cursor)
-        if page._trail is not self._trail:
-            page._trail = self._trail
-            page._id = self._trail.register()
+        page._trail = self._trail
+        page._id = self._trail.page_for(cursor)
         return page
 
     def iter_pages(self) -> Iterator[Page[T]]:
