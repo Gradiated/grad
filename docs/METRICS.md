@@ -22,6 +22,9 @@ The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshot
 | `grad_source_sync_lag_seconds` | gauge | `provider` | Longest time an active scheduled source has gone without a successful sync, by provider. |
 | `grad_sources` | gauge | `provider` | Sources by provider. |
 | `grad_sources_paused` | gauge | `provider` | Sources paused after repeated failed syncs, by provider. |
+| `grad_token_review_duration_seconds` | histogram |  | Kubernetes TokenReview call duration. |
+| `grad_token_reviews_in_flight` | gauge |  | Kubernetes TokenReviews in flight on this replica. |
+| `grad_token_reviews_total` | counter | `result` | Kubernetes TokenReviews, by result (authenticated, rejected, error, saturated: refused because 8 were in flight). |
 | `grad_usage_flush_lag_seconds` | gauge |  | Longest time a running attempt has gone without writing usage. |
 | `grad_worker_gpu_memory_used_bytes` | gauge | `kind` | Sum of the GPU memory leased workers last reported. |
 | `grad_worker_gpu_utilization_ratio` | gauge | `kind` | Mean GPU utilisation (0-1) leased workers last reported. |
