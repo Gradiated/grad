@@ -262,7 +262,9 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     // Grafana fills in `$var`, `${var}` and `[[var]]` before Prometheus sees
     // the query, so a series name built from one can't be checked.
     let templated = "write a series name without template variables";
-    let template = |name: &str| name.contains('$') || name.contains("[[");
+    // Grafana's variable syntax, not a regex's `$` anchor.
+    let variable = Regex::new(r"\$\{|\$[A-Za-z_]|\[\[").unwrap();
+    let template = |name: &str| variable.is_match(name);
     // An escape could spell any name, so a quoted name may not use one.
     let escaped = "write a quoted series name without escapes";
     let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
@@ -339,14 +341,21 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
         .replace_all(&code, "[]");
     let offset = r"\boffset\s+-?\$\{?[A-Za-z0-9_:]+\}?";
     let code = Regex::new(offset).unwrap().replace_all(&code, "offset");
-    if code.contains('$') {
+    if variable.is_match(&code) {
         return Err(templated);
     }
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
-    // Whole identifiers, so `cluster:grad_x` isn't `grad_x` and `grad_` counts.
+    // Whole identifiers, so `grad_` counts. A series recorded from a grad
+    // metric (`job:grad_x:rate5m`) depends on rules this check can't see.
     let identifier = Regex::new(r"[A-Za-z_:][A-Za-z0-9_:]*").unwrap();
-    let bare = identifier.find_iter(&code).map(|m| m.as_str());
-    names.extend(bare.filter(|n| n.starts_with("grad_")).map(str::to_owned));
+    for name in identifier.find_iter(&code).map(|m| m.as_str()) {
+        if name.contains(":grad_") {
+            return Err("read grad-server's series, not one recorded from them");
+        }
+        if name.starts_with("grad_") {
+            names.push(name.to_owned());
+        }
+    }
     names.retain(|name| !credential.is_match(name));
     Ok(names)
 }
@@ -604,7 +613,10 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
     assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
     assert!(series(r#"{__name__=~"kube_pod_info${extra:raw}"}"#).is_err());
-    assert_eq!(read("sum(grad_) + cluster:grad_queue"), ["grad_"]);
+    assert_eq!(read("sum(grad_)"), ["grad_"]);
+    assert_eq!(read(r#"{__name__="grad_jobs_open$"}"#), ["grad_jobs_open$"]);
+    assert!(series("sum(instance:grad_requests:rate5m)").is_err());
+    assert_eq!(read(r#"{__name__=~"kube_.*$"}"#), Vec::<String>::new());
     assert!(series(r#"count by (__name__) ({__name__!~"kube_.*"})"#).is_err());
     assert!(series(r#"sum({namespace="x"})"#).is_err());
     assert_eq!(
@@ -617,7 +629,6 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{"\x67rad_y"}"#).is_err());
     assert!(series(r#"{"__n\x61me__"=~"grad_.*"}"#).is_err());
     for templated in [
-        r#"{__name__="grad_jobs_open$"}"#,
         r#"{"grad_${kind}"}"#,
         "sum(grad_${kind})",
         "rate(grad_$kind[5m])",
