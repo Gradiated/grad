@@ -5,18 +5,25 @@ const LOGIN_PHASE_MS = 65_000;
 // Never let Windows search the working directory for a bare executable.
 export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   const { realpathSync, statSync } = await import("node:fs");
-  const { dirname, isAbsolute, join, parse } = await import("node:path");
-  const cwd = statSync(process.cwd(), { bigint: true });
+  const { dirname, isAbsolute, join, parse, relative, resolve, sep } = await import("node:path");
+  const cwd = process.cwd();
+  const roots = new Set([cwd, realpathSync.native(cwd)]);
+  const identity = statSync(cwd, { bigint: true });
 
-  // Windows can enable case sensitivity per directory. Compare physical ancestors.
   const inWorkingDirectory = (dir: string): boolean => {
-    for (;;) {
-      const current = statSync(dir, { bigint: true });
-      if (current.dev === cwd.dev && current.ino === cwd.ino) return true;
-      const parent = dirname(dir);
-      if (dir === parent) return false;
-      dir = parent;
+    for (const root of roots) {
+      const suffix = relative(root, dir);
+      if (isAbsolute(suffix) || suffix === ".." || suffix.startsWith(".." + sep)) continue;
+
+      // Windows allows case-sensitive siblings. Only stat the possible checkout root.
+      let ancestor = dir;
+      if (suffix) {
+        for (const _ of suffix.split(sep)) ancestor = dirname(ancestor);
+      }
+      const current = statSync(ancestor, { bigint: true });
+      if (current.dev === identity.dev && current.ino === identity.ino) return true;
     }
+    return false;
   };
 
   // Node worker threads can inherit a case-sensitive copy of the Windows environment.
@@ -26,9 +33,13 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
     const directory = entry.replace(/^"|"$/g, "");
     if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
     try {
-      const dir = realpathSync.native(directory);
+      // A junction inside the checkout can redirect to an otherwise external helper.
+      const original = resolve(directory);
+      if (inWorkingDirectory(original)) continue;
+      const dir = realpathSync.native(original);
+      if (dir !== original && inWorkingDirectory(dir)) continue;
       const target = realpathSync.native(join(dir, "grad.exe"));
-      if (!/\.exe$/i.test(target) || inWorkingDirectory(dir)) continue;
+      if (!/\.exe$/i.test(target)) continue;
       const targetDir = dirname(target);
       if (targetDir !== dir && inWorkingDirectory(targetDir)) continue;
       // Launch the checked path even if the PATH entry or link is redirected later.

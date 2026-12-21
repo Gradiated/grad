@@ -29,6 +29,54 @@ it("resolves the Windows helper only from absolute PATH entries outside the work
   }
 });
 
+it("rejects a Windows PATH junction inside the checkout even when it points outside", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grad-junction-"));
+  const cwd = join(root, "checkout");
+  const bin = join(root, "external");
+  const junction = join(cwd, "tools");
+  try {
+    mkdirSync(cwd);
+    mkdirSync(bin);
+    symlinkSync(bin, junction, "junction");
+    writeFileSync(join(bin, "grad.exe"), "");
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    await expect(windowsCli({ PATH: junction })).rejects.toThrow("unavailable");
+    await expect(windowsCli({ PATH: bin })).resolves.toBe(realpathSync.native(join(bin, "grad.exe")));
+  } finally {
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("finds a Windows helper without reading unrelated parent metadata", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grad-restricted-"));
+  const cwd = join(root, "checkout");
+  const bin = join(root, "installed", "bin");
+  try {
+    mkdirSync(cwd);
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, "grad.exe"), "");
+    const executable = realpathSync.native(join(bin, "grad.exe"));
+    const denied = realpathSync.native(join(root, "installed"));
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    vi.doMock("node:fs", async () => {
+      const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+      return {
+        ...fs,
+        statSync: (path: string, options?: { bigint: true }) => {
+          if (path === denied) throw new Error("Access denied");
+          return fs.statSync(path, options);
+        },
+      };
+    });
+    await expect(windowsCli({ PATH: bin })).resolves.toBe(executable);
+  } finally {
+    vi.doUnmock("node:fs");
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("distinguishes case-only Windows helper directories when the filesystem does", async () => {
   const root = mkdtempSync(join(tmpdir(), "grad-case-"));
   const cwd = join(root, "checkout");
