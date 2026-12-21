@@ -301,7 +301,9 @@ class Transport:
                 attempt_timeout=min(timeout, remaining),
             )
         except TimeoutError as exc:
-            raise PollExpired from exc
+            if time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline:
+                raise PollExpired from exc
+            raise httpx.TimeoutException(str(exc)) from exc
         return response
 
     def _execute(
@@ -316,6 +318,8 @@ class Transport:
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
         deadline = self._poll_deadline.get() if method == "GET" else None
+        if deadline == float("inf"):
+            deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         attempt = 0

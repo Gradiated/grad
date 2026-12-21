@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-import time
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
-from _fakes import FakeClock, make_client, problem, timed_out
+from _fakes import FakeClock, Reply, make_client, problem, timed_out
 
-from grad import Grad, WaitTimeoutError
+from grad import AuthenticationError, Grad, ImportFailedError, WaitTimeoutError
 
 STATUS = "GET /v1/imports/imp_1"
 RUNNING = {"id": "imp_1", "dataset": "logs", "status": "running"}
@@ -80,22 +81,86 @@ class ImportWaitTests(unittest.TestCase):
             self.assertEqual(client.imports.get("imp_1").status, "running")
             self.assertEqual(timeouts, [0.25, 60, 60])
 
-    def test_trickling_body_cannot_extend_the_wait(self) -> None:
-        class Trickle(httpx.SyncByteStream):
-            def __iter__(self):
-                for _ in range(30):
-                    time.sleep(0.025)
-                    yield b" "
-                yield b'{"id":"imp_1","dataset":"logs","status":"completed"}'
+    def test_trickling_body_times_out_and_releases_the_only_connection(self) -> None:
+        started = threading.Event()
+        stop = threading.Event()
 
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                if not started.is_set():
+                    started.set()
+                    try:
+                        for _ in range(100):
+                            self.wfile.write(b" ")
+                            if stop.wait(0.025):
+                                return
+                    except ConnectionError:
+                        return
+                self.wfile.write(b'{"id":"imp_1","dataset":"logs","status":"completed"}')
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            transport = httpx.HTTPTransport(limits=httpx.Limits(max_connections=1))
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                with Grad(api_key="", base_url=url, _http_transport=transport, _env={}, max_retries=0, timeout=1) as client:
+                    with self.assertRaises(WaitTimeoutError):
+                        client.imports.wait("imp_1", timeout=0.3)
+                    self.assertTrue(started.is_set())
+                    self.assertEqual(client.imports.get("imp_1").status, "completed")
+            finally:
+                stop.set()
+                server.shutdown()
+                thread.join()
+
+    def test_terminal_answers_at_deadline_are_honored(self) -> None:
+        def finish(_request):
+            clock.now += 1
+            return answer
+
+        for answer in ({**RUNNING, "status": "failed"}, {**RUNNING, "status": "completed"}):
+            client, _, clock = make_client({STATUS: finish})
+            with client, self.subTest(status=answer["status"]):
+                if answer["status"] == "failed":
+                    with self.assertRaises(ImportFailedError):
+                        client.imports.wait("imp_1", timeout=1)
+                else:
+                    self.assertEqual(client.imports.wait("imp_1", timeout=1).status, "completed")
+
+        answer = {"id": "ds_1", "name": "logs", "version": 2, "ready_version": 2}
+        client, _, clock = make_client({STATUS: COMPLETED, "GET /v1/datasets/logs": finish})
+        with client:
+            self.assertEqual(client.imports.wait("imp_1", timeout=1).status, "completed")
+
+    def test_error_headers_survive_a_truncated_body(self) -> None:
+        client, _, _ = make_client({STATUS: Reply(status=401, error=timed_out())})
+        with client, self.assertRaises(AuthenticationError):
+            client.imports.wait("imp_1", timeout=1)
+        busy = Reply(status=503, headers={"retry-after": "10"}, error=timed_out())
+        client, sender, _ = make_client({STATUS: busy})
+        with client, self.assertRaises(WaitTimeoutError):
+            client.imports.wait("imp_1", timeout=1)
+        self.assertEqual(sender.paths(), [STATUS])
+
+    def test_early_socket_timeout_is_retried(self) -> None:
+        client, _, _ = make_client({STATUS: [TimeoutError(), {**RUNNING, "status": "completed"}]})
+        with client:
+            self.assertEqual(client.imports.wait("imp_1", timeout=2).status, "completed")
+
+    def test_unbounded_wait_keeps_normal_http_timeout(self) -> None:
         def send(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, headers={"content-type": "application/json"}, stream=Trickle())
+            self.assertEqual(request.extensions["timeout"]["read"], 3)
+            return httpx.Response(200, json={**RUNNING, "status": "completed"})
 
-        with Grad(api_key="grad_test_key", _http_transport=httpx.MockTransport(send), _env={}) as client:
-            start = time.monotonic()
-            with self.assertRaises(WaitTimeoutError):
-                client.imports.wait("imp_1", timeout=0.15)
-            self.assertLess(time.monotonic() - start, 0.5)
+        with Grad(api_key="grad_test_key", _http_transport=httpx.MockTransport(send), _env={}, timeout=3) as client:
+            self.assertEqual(client.imports.wait("imp_1", timeout=float("inf")).status, "completed")
 
     def test_retry_after_applies_to_transport_and_poll_retries(self) -> None:
         for retries in (0, 2):

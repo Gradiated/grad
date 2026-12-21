@@ -203,7 +203,9 @@ def timed_request(
             def trace(event: str, info: Mapping[str, Any]) -> None:
                 used["traced"] = True
                 used["connected"] |= ".connect_" in event  # connect_tcp, connect_unix_socket, socks.connect_tcp
-                if state["killed"]:  # Stopped while connecting: never write the request.
+                # Stop before writing, but never interrupt httpcore's response_closed
+                # or other cleanup events: they release the connection to the pool.
+                if state["killed"] and event.endswith(".send_request_headers.started"):
                     raise TimeoutError("timed out")
 
             left = limit - time.monotonic()
@@ -233,10 +235,17 @@ def timed_request(
                     outcome["value"] = resp
                     return
                 body = bytearray()
-                for chunk in resp.iter_raw():
-                    body += chunk
-                    if state["killed"] or time.monotonic() >= limit:
-                        raise TimeoutError("timed out")
+                try:
+                    for chunk in resp.iter_raw():
+                        body += chunk
+                        if state["killed"] or time.monotonic() >= limit:
+                            raise TimeoutError("timed out")
+                except httpx.TransportError:
+                    if attempt_timeout is None or resp.is_success:
+                        raise
+                    # Match Transport._execute: status and Retry-After still apply
+                    # when the error body is missing or incomplete.
+                    body.clear()
                 # Raw bytes with the original headers: the copy decodes any content encoding.
                 outcome["value"] = httpx.Response(
                     resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request, extensions=resp.extensions

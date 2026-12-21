@@ -993,14 +993,15 @@ class Imports(_Resource):
             try:
                 with self._client._transport.poll_deadline(deadline):
                     job = self.get(import_id)
-                    if self._expired(deadline):
-                        break
                     if job.status == "failed":
                         raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
-                    if job.status in TERMINAL_IMPORT_STATUSES and (job.dataset_version is None or self._ready(job)):
+                    if job.status in TERMINAL_IMPORT_STATUSES:
+                        if job.dataset_version is None:
+                            return job
                         if self._expired(deadline):
                             break
-                        return job
+                        if self._ready(job):
+                            return job
             except PollExpired:
                 break
             except APIConnectionError:
