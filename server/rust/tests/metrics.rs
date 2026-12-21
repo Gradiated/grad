@@ -28,13 +28,12 @@ const NOT_EXPORTED: &[(&str, &str)] = &[
     ),
     (
         "grad_run_phase_duration_seconds_bucket",
-        "gradiated-internal#187",
+        "gradiated-internal#208",
     ),
     (
         "grad_run_phase_duration_seconds_sum",
-        "gradiated-internal#187",
+        "gradiated-internal#208",
     ),
-    ("grad_http_errors_total", "gradiated-internal#188"),
     ("grad_checkpoints_total", "gradiated-internal#189"),
     (
         "grad_db_query_duration_seconds_bucket",
@@ -62,10 +61,13 @@ const NOT_EXPORTED: &[(&str, &str)] = &[
     ("grad_auth_cache_lookups_total", NOT_RESTORED),
     ("grad_billed_cost_usd_total", NOT_RESTORED),
     ("grad_billing_checks_total", NOT_RESTORED),
-    ("grad_checkpoint_upload_bytes_total", NOT_RESTORED),
+    (
+        "grad_checkpoint_upload_bytes_total",
+        "gradiated-internal#200",
+    ),
     (
         "grad_checkpoint_upload_duration_seconds_bucket",
-        NOT_RESTORED,
+        "gradiated-internal#200",
     ),
     ("grad_cloud_auth_lookups_total", NOT_RESTORED),
     ("grad_dataset_part_bytes_total", NOT_RESTORED),
