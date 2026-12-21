@@ -1,6 +1,7 @@
 use crate::{config::ResolvedConfig, transport::TokenRefresher};
 use serde::Deserialize;
 use std::{
+    path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -23,9 +24,14 @@ struct Grant {
 // Never let Windows search the caller's working directory for a helper.
 // Compare directory handles so junctions and alternate spellings count too.
 #[cfg(any(windows, test))]
-fn windows_cli(path: &std::ffi::OsStr, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+fn start_windows<T>(
+    path: &std::ffi::OsStr,
+    cwd: &Path,
+    mut spawn: impl FnMut(&Path) -> std::io::Result<T>,
+) -> Option<T> {
+    const ERROR_BAD_EXE_FORMAT: i32 = 193;
     let cwd = same_file::Handle::from_path(cwd).ok()?;
-    std::env::split_paths(path).find_map(|dir| {
+    let candidates = std::env::split_paths(path).filter_map(|dir| {
         if !dir.is_absolute() || same_file::Handle::from_path(&dir).ok()? == cwd {
             return None;
         }
@@ -40,29 +46,45 @@ fn windows_cli(path: &std::ffi::OsStr, cwd: &std::path::Path) -> Option<std::pat
         }
         (target.is_file() && same_file::Handle::from_path(target.parent()?).ok()? != cwd)
             .then_some(candidate)
-    })
+    });
+    for candidate in candidates {
+        match spawn(&candidate) {
+            Err(err) if err.raw_os_error() == Some(ERROR_BAD_EXE_FORMAT) => continue,
+            result => return result.ok(),
+        }
+    }
+    None
 }
 
 fn start(args: [String; 2], session: String) -> Option<Child> {
+    let spawn = |cli: &Path| {
+        Command::new(cli)
+            .arg("__sdk-credential")
+            .args(&args)
+            .arg("--confirm")
+            .env_remove("GRAD_SDK_SESSION")
+            .env("GRAD_SDK_PENDING_SESSION", &session)
+            // The builder already selected a saved login, including for ignore_env.
+            .env_remove(crate::config::ENV_API_KEY)
+            .env_remove(crate::config::ENV_API_KEY_ALT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+    };
     #[cfg(windows)]
-    let cli = windows_cli(&std::env::var_os("PATH")?, &std::env::current_dir().ok()?)?;
+    {
+        start_windows(
+            &std::env::var_os("PATH")?,
+            &std::env::current_dir().ok()?,
+            spawn,
+        )
+    }
     #[cfg(not(windows))]
-    let cli = "grad";
-    Command::new(cli)
-        .arg("__sdk-credential")
-        .args(args)
-        .arg("--confirm")
-        .env_remove("GRAD_SDK_SESSION")
-        .env("GRAD_SDK_PENDING_SESSION", session)
-        // The builder already selected a saved login, including for ignore_env.
-        .env_remove(crate::config::ENV_API_KEY)
-        .env_remove(crate::config::ENV_API_KEY_ALT)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()
+    {
+        spawn(Path::new("grad")).ok()
+    }
 }
 
 async fn probe(child: &mut Child) -> Option<()> {
@@ -266,6 +288,7 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
     fs::write(cwd.join("grad.exe"), b"").unwrap();
     fs::write(bin.join("grad.exe"), b"").unwrap();
 
+    let select = |path: &Path| Ok(path.to_owned());
     let mut entries = vec![
         PathBuf::new(),
         PathBuf::from("."),
@@ -292,14 +315,38 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
         entries.push(link_helper("wrapper.BAT"));
         let native = link_helper("grad-native.bin");
         assert_eq!(
-            windows_cli(native.as_os_str(), &cwd),
+            start_windows(native.as_os_str(), &cwd, select),
             Some(native.join("grad.exe"))
         );
     }
-    assert!(windows_cli(&join_paths(&entries).unwrap(), &cwd).is_none());
+    assert!(start_windows(&join_paths(&entries).unwrap(), &cwd, select).is_none());
     entries.push(bin.clone());
     assert_eq!(
-        windows_cli(&join_paths(&entries).unwrap(), &cwd),
+        start_windows(&join_paths(&entries).unwrap(), &cwd, select),
         Some(bin.join("grad.exe"))
     );
+}
+
+#[test]
+fn windows_cli_only_retries_bad_executable_format() {
+    use std::{env::join_paths, fs, io};
+
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    for dir in [&first, &second] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("grad.exe"), b"").unwrap();
+    }
+    let path = join_paths([&first, &second]).unwrap();
+    for (error, expected) in [(193, Some(second.join("grad.exe"))), (5, None)] {
+        let launched = start_windows(&path, root.path(), |candidate| {
+            if candidate.starts_with(&first) {
+                Err(io::Error::from_raw_os_error(error))
+            } else {
+                Ok(candidate.to_owned())
+            }
+        });
+        assert_eq!(launched, expected);
+    }
 }

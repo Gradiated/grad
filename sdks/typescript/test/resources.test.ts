@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
@@ -22,7 +22,7 @@ import {
   Trajectory,
   ValidationError,
 } from "../src/index.js";
-import { BASE, FakeServer, json, makeGrad, problemFixture, wire } from "./helpers.js";
+import { BASE, FakeServer, json, makeGrad, problemFixture, repoRoot, wire } from "./helpers.js";
 
 const scratch = () => mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "grad-ts-"));
 
@@ -167,14 +167,11 @@ describe("configuration", () => {
     expect(() => new Grad({ baseUrl: "http://x" } as never)).toThrow(/Unknown Grad option 'baseUrl'; did you mean 'baseURL'\?/);
   });
 
-  it("finds the config under XDG_CONFIG_HOME, then HOME", async ({ onTestFinished }) => {
+  it("finds the config under XDG_CONFIG_HOME, then HOME", async () => {
     delete process.env.GRADIATED_API_KEY;
     delete process.env.GRADIATED_BASE_URL;
-    const xdg = mkdtempSync(".grad-xdg-");
-    onTestFinished(() => rmSync(xdg, { recursive: true, force: true }));
-    mkdirSync(path.join(xdg, "gradiated"));
-    writeFileSync(path.join(xdg, "gradiated", "config.json"), JSON.stringify({ profiles: { default: { base_url: "http://xdg", api_key: "k" } } }));
-    process.env.XDG_CONFIG_HOME = path.resolve(xdg);
+    const xdg = path.join(repoRoot, "sdks/typescript/test/fixtures/xdg");
+    process.env.XDG_CONFIG_HOME = xdg;
     expect((await new Grad().config()).baseURL).toBe("http://xdg");
     delete process.env.XDG_CONFIG_HOME;
     const home = scratch();
@@ -182,7 +179,7 @@ describe("configuration", () => {
     writeFileSync(path.join(home, ".config", "gradiated", "config.json"), JSON.stringify({ profiles: { default: { base_url: "http://home" } } }));
     process.env.HOME = home;
     expect(await new Grad().config()).toEqual({ baseURL: "http://home", apiKeySource: "none" });
-    process.env.XDG_CONFIG_HOME = xdg;
+    process.env.XDG_CONFIG_HOME = path.relative(process.cwd(), xdg);
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
