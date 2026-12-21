@@ -1877,6 +1877,9 @@ fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
     for start in [
         "",
         "0",
+        "10",
+        "100000000000000000000",
+        "1invalid-deadline!!!!",
         "2",
         "200000000000000000000",
         "2invalid-deadline!!!!",
@@ -1895,14 +1898,48 @@ fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
         let ts = clock_gettime(ClockId::Monotonic);
         ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
     };
-    #[cfg(unix)]
+    #[cfg(windows)]
+    let now = {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetTickCount64() -> u64;
+        }
+        // SAFETY: this reads the system tick count without pointer arguments.
+        unsafe { GetTickCount64() }
+    };
     let _ = issue(&format!("2{:020}", now + 15_000));
     assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    let wall = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let _ = issue(&format!("1{:020}", wall + 15_000));
+    let confirm = |start: &str| {
+        sb.grad()
+            .env_remove("GRAD_SDK_SESSION")
+            .env("GRAD_SDK_PENDING_SESSION", "session-a")
+            .args([
+                "__sdk-credential",
+                "--confirm",
+                "--profile=work",
+                &format!("--base-url={}", srv.url),
+            ])
+            .write_stdin(start)
+            .output()
+            .unwrap()
+    };
+    let abandoned = confirm("?");
+    assert!(!abandoned.status.success());
+    assert_eq!(abandoned.stdout, b"+");
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
     let exchanges = srv.count("POST", "/api/auth/grad/sdk-token");
-    assert!(issue("1").status.success());
+    let confirmed = confirm("?!");
+    assert!(confirmed.status.success());
+    assert!(confirmed.stdout.starts_with(b"+{"));
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), exchanges + 1);
-    #[cfg(unix)]
+    assert!(issue("1").status.success());
+    assert!(issue(&format!("1{:020}", wall + 65_000)).status.success());
     assert!(issue(&format!("2{:020}", now + 65_000)).status.success());
 }
 

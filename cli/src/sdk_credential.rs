@@ -3,7 +3,7 @@
 use crate::{commands::Ctx, oauth};
 use serde::Deserialize;
 use std::{
-    io::{IsTerminal, Read},
+    io::{IsTerminal, Read, Write},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -42,8 +42,7 @@ async fn invalid_token(response: reqwest::Response) -> bool {
         .is_ok_and(|body| body["error"] == "invalid_token" || body["code"] == "invalid_token")
 }
 
-// Use the same host clock as Python's _confirmation_clock_ms. Neither
-// Instant's epoch nor a wall-clock timestamp is suitable across processes.
+// Only the pre-release v2 sender used an absolute host monotonic timestamp.
 #[cfg(unix)]
 fn confirmation_clock_ms() -> u64 {
     use rustix::time::{clock_gettime, ClockId};
@@ -61,61 +60,100 @@ fn confirmation_clock_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-// A forked sibling can hold the pipe open after the SDK exits. A native
-// thread lets this one-shot command exit on timeout without Tokio waiting
-// for a blocking stdin read during runtime shutdown.
-async fn confirm_launch(
-    mut input: impl Read + Send + 'static,
-    limit: Duration,
-) -> Result<Instant, ()> {
-    let legacy_deadline = Instant::now() + Duration::from_secs(60);
-    let (send, receive) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .spawn(move || {
-            // Version 1 was just a start byte. Version 2 requires the full
-            // deadline and cannot fall back to v1 on a truncated write.
-            let mut version = [0];
-            if input.read_exact(&mut version).is_err() {
-                return;
+fn read_byte(input: &mut impl Read) -> Result<u8, ()> {
+    let mut byte = [0];
+    input.read_exact(&mut byte).map_err(|_| ())?;
+    Ok(byte[0])
+}
+
+fn legacy_deadline(mut input: impl Read) -> Result<Instant, ()> {
+    let version = read_byte(&mut input)?;
+    let mut stop = [0; 20];
+    match version {
+        b'1' => {
+            // The original SDK closed stdin immediately after one byte.
+            // A later build appended a fixed-width Unix deadline instead.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            if input.read(&mut stop[..1]).map_err(|_| ())? == 0 {
+                return Ok(deadline);
             }
-            match version[0] {
-                b'1' => {
-                    let _ = send.send(None);
-                }
-                b'2' => {
-                    let mut stop = [0; 20];
-                    if input.read_exact(&mut stop).is_ok() {
-                        let _ = send.send(Some(stop));
-                    }
-                }
-                _ => {}
-            }
-        })
-        .map_err(|_| ())?;
-    let Some(stop) = tokio::time::timeout(limit, receive)
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
-    else {
-        return Ok(legacy_deadline);
-    };
+            input.read_exact(&mut stop[1..]).map_err(|_| ())?;
+        }
+        b'2' => input.read_exact(&mut stop).map_err(|_| ())?,
+        _ => return Err(()),
+    }
+    if !stop.iter().all(u8::is_ascii_digit) {
+        return Err(());
+    }
     let stop_ms = std::str::from_utf8(&stop)
         .map_err(|_| ())?
         .parse::<u64>()
         .map_err(|_| ())?;
-    // Both processes run on the same host. Convert once, keeping the five
-    // seconds for the profile save even when the pipe was read late.
     let now = Instant::now();
-    let left_ms = stop_ms.checked_sub(confirmation_clock_ms()).ok_or(())?;
-    let budget_ms = left_ms.checked_sub(5000).ok_or(())?;
-    Ok(now + Duration::from_millis(budget_ms.min(60_000)))
+    let clock_ms = if version == b'1' {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| ())?
+            .as_millis() as u64
+    } else {
+        confirmation_clock_ms()
+    };
+    let left_ms = stop_ms.checked_sub(clock_ms).ok_or(())?;
+    if !(5_001..=65_000).contains(&left_ms) {
+        return Err(());
+    }
+    Ok(now + Duration::from_millis(left_ms - 5000))
 }
 
-pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
+// Start the CLI timer before replying. Python starts its longer timer
+// after seeing the reply, then confirms that this launch is still current.
+// Neither process needs to know the other's clock or when it was spawned.
+fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, ()> {
+    if read_byte(&mut input)? != b'?' {
+        return Err(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    output.write_all(b"+").map_err(|_| ())?;
+    output.flush().map_err(|_| ())?;
+    if read_byte(&mut input)? != b'!' || Instant::now() >= deadline {
+        return Err(());
+    }
+    Ok(deadline)
+}
+
+// A forked sibling can hold the pipe open after the SDK exits. A native
+// thread lets this one-shot command exit on timeout without Tokio waiting
+// for a blocking stdin read during runtime shutdown.
+async fn confirm_launch(
+    input: impl Read + Send + 'static,
+    confirm: bool,
+    limit: Duration,
+) -> Result<Instant, ()> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = if confirm {
+                handshake(input, std::io::stdout())
+            } else {
+                legacy_deadline(input)
+            };
+            let _ = send.send(result);
+        })
+        .map_err(|_| ())?;
+    tokio::time::timeout(limit, receive)
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?
+}
+
+pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
     if std::io::stdout().is_terminal() || ctx.global.api_key.is_some() {
         return Err(());
     }
     let (id, deadline) = if let Ok(id) = std::env::var("GRAD_SDK_SESSION") {
+        if confirm {
+            return Err(());
+        }
         (id, Instant::now() + Duration::from_secs(60))
     } else {
         // Python can abandon a stalled spawn. Wait for confirmation
@@ -125,7 +163,10 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
         if input.is_terminal() {
             return Err(());
         }
-        (id, confirm_launch(input, Duration::from_secs(70)).await?)
+        (
+            id,
+            confirm_launch(input, confirm, Duration::from_secs(70)).await?,
+        )
     };
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
     if id.is_empty()
@@ -197,26 +238,39 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn accepts_legacy_confirmation_without_eof_and_bounds_the_new_budget() {
-        use std::io::Write;
-        let (reader, mut writer) = std::io::pipe().unwrap();
-        writer.write_all(b"1").unwrap();
-        let limit = Duration::from_secs(2);
-        assert!(confirm_launch(reader, limit).await.is_ok());
-        drop(writer);
+    #[test]
+    fn only_a_confirmed_handshake_can_authorize_refresh() {
+        for request in [b"".as_slice(), b"!", b"?", b"?x", b"1"] {
+            assert!(handshake(request, Vec::new()).is_err());
+        }
+        let mut reply = Vec::new();
+        assert!(handshake(b"?!".as_slice(), &mut reply).is_ok());
+        assert_eq!(reply, b"+");
+    }
 
-        let stop = confirmation_clock_ms() + 15_000;
-        let input = std::io::Cursor::new(format!("2{stop:020}"));
-        let deadline = confirm_launch(input, limit).await.unwrap();
-        let left = deadline.saturating_duration_since(Instant::now());
-        assert!(left > Duration::ZERO && left <= Duration::from_secs(10));
+    #[test]
+    fn legacy_confirmation_honors_both_deadline_formats() {
+        let start = Instant::now();
+        assert!(legacy_deadline(b"1".as_slice()).unwrap() >= start + Duration::from_secs(60));
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for (version, now) in [(1, wall), (2, confirmation_clock_ms())] {
+            let read = |stop| legacy_deadline(format!("{version}{stop:020}").as_bytes());
+            assert!(read(now).is_err());
+            assert!(read(now + 90_000).is_err());
+            let left = read(now + 15_000)
+                .unwrap()
+                .saturating_duration_since(Instant::now());
+            assert!(left > Duration::ZERO && left <= Duration::from_secs(10));
+        }
     }
 
     #[tokio::test]
     async fn inherited_writer_cannot_keep_confirmation_open() {
         let (reader, writer) = std::io::pipe().unwrap();
-        assert!(confirm_launch(reader, Duration::from_millis(25))
+        assert!(confirm_launch(reader, false, Duration::from_millis(25))
             .await
             .is_err());
         drop(writer);

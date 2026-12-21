@@ -22,6 +22,12 @@ from grad._login import CliLogin, _read_output, _Renewal, _windows_cli
 from grad.deployed import Slots, timed_request
 
 
+_CONFIRM = (
+    "import sys; assert sys.stdin.buffer.read(1) == b'?'; "
+    "print('+', end='', flush=True); assert sys.stdin.buffer.read(1) == b'!'; "
+)
+
+
 class HelperTests(unittest.TestCase):
     def test_windows_lookup_excludes_working_directory(self):
         with tempfile.TemporaryDirectory() as home:
@@ -55,8 +61,7 @@ class HelperTests(unittest.TestCase):
     def test_training_login_does_not_require_a_background_thread(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         grant = """'{"access_token":"grada_fixture","expires_in":60}'"""
-        confirm = "import sys; assert sys.stdin.buffer.read(21).startswith(b'2'); "
-        login._args = ["-c", confirm + f"print({grant} + ' ' * 60000)"]
+        login._args = ["-c", _CONFIRM + f"print({grant} + ' ' * 60000)"]
         popen = subprocess.Popen
         with patch("grad._login._windows_cli", return_value=sys.executable), patch(
             "grad._login.subprocess.Popen", side_effect=lambda argv, **kw: popen([sys.executable, *argv[1:]], **kw)
@@ -65,7 +70,7 @@ class HelperTests(unittest.TestCase):
         ):
             self.assertEqual(login.token(), "grada_fixture")
             for output in (f"{grant} + ' ' * 70000", "'[' * 2000 + ']' * 2000"):
-                login._args = ["-c", confirm + f"print({output})"]
+                login._args = ["-c", _CONFIRM + f"print({output})"]
                 with self.assertRaises(grad.GradConfigError):
                     login.token(rejected="grada_fixture")
 
@@ -74,6 +79,7 @@ class HelperTests(unittest.TestCase):
         popen = subprocess.Popen
 
         def older_cli(argv, **kwargs):
+            self.assertIn("--confirm", argv)
             return popen([sys.executable, "-c", "raise SystemExit(2)"], **kwargs)
 
         with patch("grad._login._windows_cli", return_value=sys.executable), patch(
@@ -83,24 +89,23 @@ class HelperTests(unittest.TestCase):
                 login.token()
             exchange.assert_called_once()
 
-    def test_windows_closed_pipe_preserves_usage_error_and_monotonic_deadline(self):
+    def test_windows_closed_probe_pipe_preserves_usage_error(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with (
-            patch("grad._login.sys.platform", "win32"),
+            patch("grad._login.sys", SimpleNamespace(platform="win32")),
             patch("grad._login._windows_cli", return_value=sys.executable),
-            patch("grad._login._confirmation_clock_ms", return_value=12345),
-            patch("grad._login.time.time_ns", side_effect=AssertionError("wall clock read")),
             patch("grad._login.subprocess.Popen") as popen,
-            patch("grad._login._read_output", return_value=b"") as read,
+            patch("grad._login._read_pipe", return_value=b"") as read,
         ):
             child = popen.return_value
             child.stdin.write.side_effect = OSError(errno.EINVAL, "pipe closed")
-            child.returncode = 2
+            child.returncode = child.wait.return_value = 2
             with self.assertRaisesRegex(grad.GradConfigError, "grad --version"):
                 login.token()
-            child.stdin.write.assert_called_once_with(f"2{12345 + 65000:020d}".encode("ascii"))
+            child.stdin.write.assert_called_once_with(b"?")
             read.assert_called_once()
 
+    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
     def test_failed_exchange_does_not_suggest_upgrading(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with patch("grad._login._windows_cli", return_value=sys.executable), patch(
@@ -497,6 +502,22 @@ class HelperTests(unittest.TestCase):
             read.assert_not_called()
             self.assertIsNone(login._pending)
 
+    def test_late_ready_reply_cannot_authorize_an_expired_launch(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+
+        def slow_probe(child, until, limit):
+            self.assertEqual(limit, 1)
+            login._pending.until = time.monotonic() - 1
+            return b"+"
+
+        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
+            "grad._login.subprocess.Popen"
+        ) as popen, patch("grad._login._read_pipe", side_effect=slow_probe):
+            with self.assertRaises(grad.GradConfigError):
+                login.token()
+            popen.return_value.stdin.write.assert_called_once_with(b"?")
+            self.assertIsNone(login._pending)
+
     def test_stalled_spawn_can_be_retried_without_authorizing_the_late_helper(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         started, release = threading.Event(), threading.Event()
@@ -511,7 +532,7 @@ class HelperTests(unittest.TestCase):
                     raise TimeoutError
             name = "late" if late else "current"
             grant = json.dumps({"access_token": "grada_" + name, "expires_in": 120})
-            script = f"import sys; sys.stdin.buffer.read(21).startswith(b'2') and print({grant!r})"
+            script = _CONFIRM + f"print({grant!r})"
             child = popen([sys.executable, "-c", script], **kwargs)
             children.append(child)
             return child
@@ -538,6 +559,7 @@ class HelperTests(unittest.TestCase):
                 self.assertTrue(child.stdin.closed)
                 self.assertTrue(child.stdout.closed)
 
+    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
     def test_expired_waiter_cannot_retire_a_running_helper(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         started, release = threading.Event(), threading.Event()
@@ -703,8 +725,7 @@ with login._lock, pending.helper_lock:
 
             def start(argv, **kwargs):
                 child = popen(
-                    [sys.executable, "-c", "from pathlib import Path; import sys; "
-                     "assert sys.stdin.buffer.read(21).startswith(b'2'); Path(sys.argv[1]).touch()", str(marker)],
+                    [sys.executable, "-c", _CONFIRM + "from pathlib import Path; Path(sys.argv[1]).touch()", str(marker)],
                     **kwargs,
                 )
                 children.append(child)
@@ -723,6 +744,7 @@ with login._lock, pending.helper_lock:
             self.assertEqual(children[0].returncode, 0)
             self.assertEqual(len({call.args[1] for call in read.call_args_list}), 1)
 
+    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
     def test_exit_after_authorization_before_write_does_not_drain(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
 
@@ -746,6 +768,7 @@ with login._lock, pending.helper_lock:
             read.assert_not_called()
             child.kill.assert_called_once()
 
+    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
     def test_system_exit_allows_a_pending_save(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with patch("grad._login.subprocess.Popen") as popen:
@@ -768,6 +791,7 @@ with login._lock, pending.helper_lock:
             child.stdout.close.assert_called_once()
             self.assertIsNone(login._pending)
 
+    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
     def test_forced_stop_and_system_exit_during_drain(self):
         for signals in ([KeyboardInterrupt] * 3, [KeyboardInterrupt, SystemExit(143)], [SystemExit(143)] * 2):
             login = CliLogin("https://training.example", "work", "fixture-session")
@@ -789,6 +813,7 @@ with login._lock, pending.helper_lock:
                 popen.return_value.__exit__.assert_not_called()
                 self.assertIsNone(login._pending)
 
+    @patch("grad._login._wait_for_ready", new=lambda child, pending: None)
     def test_drain_failure_does_not_replace_the_original_interrupt(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with patch("grad._login.subprocess.Popen") as popen, patch(

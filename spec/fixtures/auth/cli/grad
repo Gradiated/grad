@@ -1,17 +1,19 @@
 #!/bin/sh
 # Fake CLI for the four SDKs. First grant is near expiry, second is rejected.
 set -eu
-test "$#" = 3
 test "$1" = __sdk-credential
 test "$2" = --profile=work
 test "$3" = "--base-url=$TEST_GRAD_URL"
 if test -n "${GRAD_SDK_SESSION:-}"; then
+    test "$#" = 3
     test "$GRAD_SDK_SESSION" = fixture-session
 else
     test "$GRAD_SDK_PENDING_SESSION" = fixture-session
-    confirmation=$(cat)
-    test "${#confirmation}" -eq 21
-    test "${confirmation#2}" != "$confirmation"
+    test "$#" = 4
+    test "$4" = --confirm
+    test "$(dd bs=1 count=1 2>/dev/null)" = '?'
+    printf '+'
+    test "$(cat)" = '!'
 fi
 state="$XDG_CONFIG_HOME/exchange"
 case "$(cat "$state" 2>/dev/null || true)" in

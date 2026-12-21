@@ -26,17 +26,6 @@ _HELPER_TIMEOUT = 65
 _T = TypeVar("_T")
 
 
-def _confirmation_clock_ms() -> int:
-    # Both processes must use the same OS clock, including its epoch.
-    if sys.platform == "win32":
-        import ctypes
-
-        ticks = ctypes.WinDLL("kernel32").GetTickCount64
-        ticks.restype = ctypes.c_uint64
-        return int(ticks())
-    return time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000
-
-
 def _locked(lock: threading.RLock, action: Callable[[], _T], timeout: float = -1) -> _T:
     # A signal handler must not enter a half-updated login or release the
     # interrupted call's acquisition. Login transitions never nest.
@@ -83,7 +72,7 @@ def _windows_cli(path: str) -> str:
     raise FileNotFoundError("Grad CLI unavailable")
 
 
-def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
+def _read_pipe(child: subprocess.Popen[bytes], until: float, limit: int) -> bytearray:
     """Drain the pipe as the CLI writes, without daemon threads or disk files."""
     assert child.stdout is not None
     fd = child.stdout.fileno()
@@ -103,11 +92,11 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
             # select() cannot handle high-numbered file descriptors.
             os.set_blocking(fd, False)
 
-    while len(data) <= 65536:
+    while len(data) < limit:
         remaining = until - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired("grad", _HELPER_TIMEOUT)
-        size = 65537 - len(data)
+        size = limit - len(data)
         try:
             if sys.platform == "win32":
                 # Windows pipes cannot be selected, and Python 3.11 cannot
@@ -128,10 +117,35 @@ def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
             break
         data.extend(chunk)
 
+    return data
+
+
+def _read_output(child: subprocess.Popen[bytes], until: float) -> bytearray:
+    data = _read_pipe(child, until, 65537)
     if len(data) > 65536:
         raise ValueError
     child.wait(timeout=max(0.0, until - time.monotonic()))
     return data
+
+
+def _wait_for_ready(child: subprocess.Popen[bytes], pending: _Renewal) -> None:
+    # The CLI starts its budget before acknowledging the probe. It still
+    # needs a separate confirmation before it can touch the saved login.
+    if time.monotonic() >= pending.until:
+        raise TimeoutError("timed out")
+    assert child.stdin is not None
+    try:
+        child.stdin.write(b"?")
+    except OSError as exc:
+        # Windows can report EINVAL when an older CLI rejects --confirm.
+        if not isinstance(exc, BrokenPipeError) and not (sys.platform == "win32" and exc.errno == errno.EINVAL):
+            raise
+    reply = _read_pipe(child, pending.until, 1)
+    if reply == b"+":
+        return
+    if not reply and child.wait(timeout=max(0.0, pending.until - time.monotonic())) == 2:
+        pending.error = _USAGE_ERROR
+    raise ValueError
 
 
 def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exiting: bool) -> None:
@@ -194,6 +208,7 @@ class CliLogin:
             "__sdk-credential",
             f"--profile={profile}",
             f"--base-url={base_url}",
+            "--confirm",
         ]
         self._session = session
         self._grant: tuple[str, float] | None = None
@@ -369,12 +384,10 @@ class CliLogin:
                 start_new_session=os.name == "posix",
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
-            # Popen may have stalled while a replacement took over. The CLI
-            # cannot start an exchange until it receives our confirmation.
-            # Sample first so a delayed handoff can only shorten the CLI budget.
-            stop_ms = _confirmation_clock_ms() + _HELPER_TIMEOUT * 1000
-            confirmation = f"2{stop_ms:020d}".encode("ascii")
+            _wait_for_ready(child, pending)
 
+            # Process launch or the probe may have stalled while another
+            # caller took over. Only the current owner can confirm.
             def authorize() -> float:
                 now = time.monotonic()
                 if self._pending is not pending or now >= pending.until:
@@ -386,14 +399,8 @@ class CliLogin:
             assert child.stdin is not None
             # An interrupt inside the unbuffered write can arrive after the
             # bytes reached the CLI. Only then can a save need draining.
-            try:
-                confirming = True
-                child.stdin.write(confirmation)
-            except OSError as exc:
-                # Windows can report EINVAL when a child closes the pipe.
-                if not isinstance(exc, BrokenPipeError) and not (sys.platform == "win32" and exc.errno == errno.EINVAL):
-                    raise
-                confirming = False
+            confirming = True
+            child.stdin.write(b"!")
             _close_input(child)
             output = _read_output(child, until)
             if child.returncode:
