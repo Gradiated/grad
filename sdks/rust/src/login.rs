@@ -29,13 +29,17 @@ fn windows_cli(path: &std::ffi::OsStr, cwd: &std::path::Path) -> Option<std::pat
         if !dir.is_absolute() || same_file::Handle::from_path(&dir).ok()? == cwd {
             return None;
         }
-        let exe = dir.join("grad.exe").canonicalize().ok()?;
-        // Command launches batch scripts through cmd.exe. Check the target
-        // after resolving symlinks, even though the PATH entry says grad.exe.
-        if !exe.extension()?.to_str()?.eq_ignore_ascii_case("exe") || !exe.is_file() {
+        let candidate = dir.join("grad.exe");
+        let target = candidate.canonicalize().ok()?;
+        // Never select a batch script. Keep the absolute .exe spelling when
+        // launching so Command won't try appending .exe to a native target.
+        let name = target.file_name()?.to_ascii_lowercase();
+        if name.as_encoded_bytes().ends_with(b".cmd") || name.as_encoded_bytes().ends_with(b".bat")
+        {
             return None;
         }
-        (same_file::Handle::from_path(exe.parent()?).ok()? != cwd).then_some(exe)
+        (target.is_file() && same_file::Handle::from_path(target.parent()?).ok()? != cwd)
+            .then_some(candidate)
     })
 }
 
@@ -276,19 +280,26 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
         fs::create_dir(&linked).unwrap();
         std::os::unix::fs::symlink(cwd.join("grad.exe"), linked.join("grad.exe")).unwrap();
         entries.push(linked);
-        for name in ["wrapper.cmd", "wrapper.BAT"] {
-            let script = root.path().join(name);
-            fs::write(&script, b"").unwrap();
+        let link_helper = |name: &str| {
+            let target = root.path().join(name);
+            fs::write(&target, b"").unwrap();
             let shim = root.path().join(format!("{name}-bin"));
             fs::create_dir(&shim).unwrap();
-            std::os::unix::fs::symlink(script, shim.join("grad.exe")).unwrap();
-            entries.push(shim);
-        }
+            std::os::unix::fs::symlink(&target, shim.join("grad.exe")).unwrap();
+            shim
+        };
+        entries.push(link_helper("wrapper.cmd"));
+        entries.push(link_helper("wrapper.BAT"));
+        let native = link_helper("grad-native.bin");
+        assert_eq!(
+            windows_cli(native.as_os_str(), &cwd),
+            Some(native.join("grad.exe"))
+        );
     }
     assert!(windows_cli(&join_paths(&entries).unwrap(), &cwd).is_none());
     entries.push(bin.clone());
     assert_eq!(
         windows_cli(&join_paths(&entries).unwrap(), &cwd),
-        Some(bin.join("grad.exe").canonicalize().unwrap())
+        Some(bin.join("grad.exe"))
     );
 }
