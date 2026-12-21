@@ -764,9 +764,10 @@ export class Transport implements TransportLike {
         throw wrapped;
       }
 
+      // A cloned stream can keep cancellation pending until its other reader closes.
       if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400 && response.status !== 304)) {
         done();
-        await response.body?.cancel().catch(() => undefined);
+        void response.body?.cancel().catch(() => undefined);
         const location = response.headers.get("location");
         const target = location ? new URL(location, url) : undefined;
         if (target && target.origin === this.origin && (method === "GET" || method === "HEAD") && redirects < MAX_REDIRECTS) {
@@ -783,7 +784,7 @@ export class Transport implements TransportLike {
 
       if (response.status === 401 && login && !rejected && !(body instanceof ReadableStream)) {
         done();
-        await response.body?.cancel().catch(() => undefined);
+        void response.body?.cancel().catch(() => undefined);
         rejected = headers.get("Authorization")!.slice(7);
         attempt -= 1;
         continue;

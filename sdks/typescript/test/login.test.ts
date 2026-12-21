@@ -113,6 +113,22 @@ it.each([false, true])("respects POST idempotency when renewal times out after a
   }
 });
 
+it("replays a 401 without waiting for an open response clone to close", async () => {
+  const response = new Response(new ReadableStream<Uint8Array>(), { status: 401 });
+  const clone = response.clone();
+  const token = vi.fn(async () => "grada_fresh").mockResolvedValueOnce("grada_old");
+  const fetch = vi.fn(async () => Response.json({ ok: true })).mockResolvedValueOnce(response);
+  const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch });
+  try {
+    await expect(transport.json({ method: "GET", path: "/v1/models" }, { maxRetries: 0, timeoutMs: 1000 }))
+      .resolves.toEqual({ ok: true });
+    expect(token).toHaveBeenLastCalledWith("grada_old");
+    expect(response.bodyUsed).toBe(true);
+  } finally {
+    void clone.body?.cancel().catch(() => undefined);
+  }
+});
+
 it("does not start a fresh login budget for a 401 replay", async () => {
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
   try {
