@@ -20,8 +20,26 @@ struct Grant {
     expires_in: u64,
 }
 
+// Never let Windows search the caller's working directory for a helper.
+// Compare directory handles so junctions and alternate spellings count too.
+#[cfg(any(windows, test))]
+fn windows_cli(path: &std::ffi::OsStr, cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    let cwd = same_file::Handle::from_path(cwd).ok()?;
+    std::env::split_paths(path).find_map(|dir| {
+        if !dir.is_absolute() || same_file::Handle::from_path(&dir).ok()? == cwd {
+            return None;
+        }
+        let exe = dir.join("grad.exe").canonicalize().ok()?;
+        (exe.is_file() && same_file::Handle::from_path(exe.parent()?).ok()? != cwd).then_some(exe)
+    })
+}
+
 fn start(args: [String; 2], session: String) -> Option<Child> {
-    Command::new("grad")
+    #[cfg(windows)]
+    let cli = windows_cli(&std::env::var_os("PATH")?, &std::env::current_dir().ok()?)?;
+    #[cfg(not(windows))]
+    let cli = "grad";
+    Command::new(cli)
         .arg("__sdk-credential")
         .args(args)
         .arg("--confirm")
@@ -225,4 +243,39 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
     assert!(receive.await.unwrap());
     assert!(child.id().is_none());
     assert!(!child.try_wait().unwrap().unwrap().success());
+}
+
+#[test]
+fn windows_cli_skips_relative_and_working_directory_candidates() {
+    use std::{env::join_paths, fs, path::PathBuf};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("checkout");
+    let bin = root.path().join("installed tools");
+    fs::create_dir_all(cwd.join("nested")).unwrap();
+    fs::create_dir(&bin).unwrap();
+    fs::write(cwd.join("grad.exe"), b"").unwrap();
+    fs::write(bin.join("grad.exe"), b"").unwrap();
+
+    let mut entries = vec![
+        PathBuf::new(),
+        PathBuf::from("."),
+        PathBuf::from("tools"),
+        cwd.clone(),
+        cwd.join("nested").join(".."),
+        root.path().join("missing"),
+    ];
+    #[cfg(unix)]
+    {
+        let linked = root.path().join("linked");
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(cwd.join("grad.exe"), linked.join("grad.exe")).unwrap();
+        entries.push(linked);
+    }
+    assert!(windows_cli(&join_paths(&entries).unwrap(), &cwd).is_none());
+    entries.push(bin.clone());
+    assert_eq!(
+        windows_cli(&join_paths(&entries).unwrap(), &cwd),
+        Some(bin.join("grad.exe").canonicalize().unwrap())
+    );
 }
