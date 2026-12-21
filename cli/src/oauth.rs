@@ -1220,12 +1220,29 @@ fn token_payload(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn matches_inference_audience(audience: &str, resource: &str) -> bool {
+    if audience == resource {
+        return true;
+    }
+    // Some issuers lowercase the HTTP scheme on the way back. The rest
+    // of the identifier must still match exactly, including the path.
+    match (audience.split_once(':'), resource.split_once(':')) {
+        (Some((scheme @ ("http" | "https"), actual)), Some((saved, expected))) => {
+            scheme.eq_ignore_ascii_case(saved) && actual == expected
+        }
+        _ => false,
+    }
+}
+
 fn is_inference_token(token: &str, resource: &str) -> bool {
     token_payload(token).is_some_and(|claims| {
-        (claims["aud"].as_str() == Some(resource)
-            || claims["aud"]
-                .as_array()
-                .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some(resource)))
+        let audience = match &claims["aud"] {
+            serde_json::Value::Array(items) if items.len() == 1 => &items[0],
+            value => value,
+        };
+        audience
+            .as_str()
+            .is_some_and(|aud| matches_inference_audience(aud, resource))
             && claims["scope"]
                 .as_str()
                 .is_some_and(|scope| scope.split_whitespace().any(|s| s == "inference"))
@@ -2251,6 +2268,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let profile = Profile {
             base_url: Some(base.clone()),
+            oauth_resource: Some(base.replace("http:", "HtTp:")),
             token_endpoint: Some(format!("{base}/token")),
             access_token: Some("training".into()),
             refresh_token: Some("rotation0".into()),
@@ -2303,7 +2321,7 @@ mod tests {
                 } else {
                     format!("{base}/inference")
                 };
-                assert_eq!(form["resource"], resource);
+                assert_eq!(form["resource"], resource.replace("http:", "HtTp:"));
                 assert_eq!(form["refresh_token"], format!("rotation{n}"));
                 let payload = json!({"aud": resource, "scope": if n == 1 || n == 4 {"training"} else {"inference"}});
                 let token = format!(
@@ -2390,6 +2408,18 @@ mod tests {
                 )
             )
         };
+        let saved = "HTTPS://training.example/TeamA/inference";
+        let canonical = "https://training.example/TeamA/inference";
+        assert!(is_inference_token(&jwt(json!(saved)), saved));
+        assert!(is_inference_token(&jwt(json!([canonical])), saved));
+        for other in [
+            "https://training.example/teama/inference",
+            "https://other.example/TeamA/inference",
+            "http://training.example/TeamA/inference",
+            "https://training.example/TeamA/inference/",
+        ] {
+            assert!(!is_inference_token(&jwt(json!(other)), saved));
+        }
         let single = jwt(json!(["chat"]));
         assert!(is_inference_token(&single, "chat"));
         assert!(!is_inference_token(
