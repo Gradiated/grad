@@ -13,6 +13,8 @@ from ._errors import GradConfigError
 
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
 _T = TypeVar("_T")
+_RENEW_EARLY = 30
+_EXPIRY_GUARD = 5  # Leave time for an inference request to reach the server.
 _PUBLISH_GRACE = 5  # Allow cleanup and publication after the CLI returns.
 
 
@@ -49,6 +51,7 @@ class _Renewal(Future[str | None]):
         self.helper_owner: threading.Thread | None = None
         self.dispatched = False
         self.error = ERROR
+        self.previous: tuple[str, float] | None = None
 
 
 _logins: WeakSet["CliLogin"] = WeakSet()
@@ -98,8 +101,8 @@ class CliLogin:
     def _cached(self, now: float, rejected: str | None) -> str | None:
         if self._grant is None:
             return None
-        token, renew_at = self._grant
-        return token if now < renew_at and token != rejected else None
+        token, expires_at = self._grant
+        return token if now + _RENEW_EARLY < expires_at and token != rejected else None
 
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
         # Only the owner runs the CLI. Overlapping callers share even a failure
@@ -112,15 +115,17 @@ class CliLogin:
             if deadline is not None and now >= deadline:
                 raise TimeoutError("timed out")
             pending = self._in_flight()
-            if pending is not None:
-                return pending
-            cached = self._cached(now, rejected)
-            if cached is not None:
-                return cached
-            owner = _Renewal()
-            self._grant = None
-            self._pending = owner
-            return owner
+            if pending is None:
+                cached = self._cached(now, rejected)
+                if cached is not None:
+                    return cached
+                owner = pending = _Renewal()
+                pending.previous = self._grant
+                self._grant = None
+                self._pending = pending
+            if pending.previous and pending.previous[0] == rejected:
+                pending.previous = None
+            return pending
 
         try:
             timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
@@ -144,6 +149,19 @@ class CliLogin:
             if owner is not None and not owner.dispatched and not owner.done():
                 self._finish(owner)
 
+        # A proactive renewal must not consume a short inference deadline.
+        # Recheck after dispatch in case another request received a 401.
+        if deadline is not None and pending.previous is not None:
+            def usable() -> str | None:
+                previous = pending.previous
+                if self._pending is pending and previous and time.monotonic() + _EXPIRY_GUARD < previous[1]:
+                    return previous[0]
+                return None
+
+            remaining = min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
+            current = _locked(self._lock, usable, remaining)
+            if current is not None:
+                return current
         return self._wait(pending, deadline)
 
     def _wait(self, pending: _Renewal, deadline: float | None) -> str:
@@ -184,7 +202,8 @@ class CliLogin:
 
     def _save(self, grant: tuple[str, int], started: float) -> None:
         token, ttl = grant
-        self._grant = token, started + max(0, ttl - 30)
+        # Short grants are only for callers already waiting on this exchange.
+        self._grant = token, started + (ttl if ttl > _RENEW_EARLY else 0)
 
     def _publish(self, pending: _Renewal) -> None:
         """Complete a renewal under the login lock, including interrupted saves."""

@@ -142,6 +142,44 @@ class HelperTests(unittest.TestCase):
             os.environ["GRADIATED_API_KEY"] = "grad_env"
             self.assertEqual(resolve_config().api_key, "grad_env")
 
+    def test_rejection_stops_reuse_during_background_renewal(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic() - 280)
+        release = threading.Event()
+
+        def refresh(_pending):
+            release.wait(5)
+            return "grada_new", 300
+
+        with patch.object(login, "_exchange", side_effect=refresh) as helper:
+            try:
+                self.assertEqual(login.token(deadline=time.monotonic() + 0.3), "grada_old")
+                for rejected in ("grada_old", None):
+                    with self.assertRaises(TimeoutError):
+                        login.token(rejected, deadline=time.monotonic() + 0.05)
+            finally:
+                release.set()
+            self.assertEqual(login.token(), "grada_new")
+            helper.assert_called_once()
+
+    def test_timed_calls_wait_for_renewal_near_expiry_or_after_rejection(self):
+        for age, rejected in ((296, None), (301, None), (280, "grada_old")):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            login._save(("grada_old", 300), time.monotonic() - age)
+            release = threading.Event()
+
+            def refresh(_pending):
+                release.wait(5)
+                return "grada_new", 300
+
+            with self.subTest(age=age), patch.object(login, "_exchange", side_effect=refresh):
+                try:
+                    with self.assertRaises(TimeoutError):
+                        login.token(rejected, deadline=time.monotonic() + 0.05)
+                finally:
+                    release.set()
+                self.assertEqual(login.token(), "grada_new")
+
     def test_training_login_does_not_require_a_background_thread(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         grant = """'{"access_token":"grada_fixture","expires_in":60}'"""

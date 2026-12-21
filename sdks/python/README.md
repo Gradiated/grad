@@ -242,7 +242,7 @@ On Windows, install the native `grad.exe` in an absolute directory on `PATH`. Th
 
 A confirmed helper has 65 seconds to finish. Other callers can wait up to 70 seconds for startup. Once the CLI confirms, they can wait up to 65 seconds for the exchange plus five seconds for the SDK to finish cleanup and share the result. Each request still stops waiting at its own earlier deadline. When an ordinary request runs the CLI inline, Ctrl-C or Python `SystemExit` gives it the rest of its timeout to save the login. Allow for this delay when setting a service shutdown timeout. A third Ctrl-C, another interrupt during exit, or a `SystemExit` during that save forces a stop. If that interrupts a save you may need to run `grad login` again. For inference, Ctrl-C interrupts the caller while renewal runs in a background thread. Keep Python running for that renewal to finish.
 
-Inference requests stop waiting at their deadline while the CLI finishes saving the renewed login. When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
+During proactive renewal, inference requests can use the current grant until five seconds before it expires. A 401 stops reuse immediately. Requests that need a new grant stop waiting at their deadline while the CLI finishes saving the renewed login. When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
 
 ## Errors
 

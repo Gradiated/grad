@@ -130,6 +130,31 @@ def client(cloud: Cloud, **kwargs: Any) -> Grad:
 
 
 class DecideTests(unittest.TestCase):
+    def test_decisions_keep_using_a_valid_grant_during_slow_renewal(self) -> None:
+        login = CliLogin("https://api.test", "work", "fixture")
+        login._save(("grada_old", 300), time.monotonic() - 280)
+        release, started = threading.Event(), threading.Event()
+
+        def exchange(_: Any) -> tuple[str, int]:
+            started.set()
+            release.wait(5)
+            return "grada_renewed", 300
+
+        cloud = Cloud()
+        with client(cloud) as sdk, mock.patch.object(
+            sdk._transport, "_login_for", return_value=login
+        ), mock.patch.object(login, "_exchange", side_effect=exchange) as helper:
+            triage = sdk.decision("support-triage", schema=TRIAGE)
+            try:
+                for _ in range(2):
+                    self.assertFalse(triage.decide(TICKET, timeout=0.3, default={}).fallback)
+                self.assertTrue(started.wait(1))
+                self.assertTrue(all(r.headers["authorization"] == "Bearer grada_old" for r in cloud.seen))
+            finally:
+                release.set()
+            self.assertEqual(login.token(), "grada_renewed")
+            helper.assert_called_once()
+
     def test_versions_deadline_limits_login_even_after_unauthorized(self) -> None:
         for rejected in (False, True):
             release = threading.Event()
