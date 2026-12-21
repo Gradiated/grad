@@ -704,37 +704,29 @@ export class Transport implements TransportLike {
         deadline = performance.now() + timeoutMs;
       }
       const remaining = Math.ceil(deadline - performance.now());
-      if (remaining <= 0) throw timeoutError();
       const controller = new AbortController();
       const onUserAbort = () => controller.abort(userSignal?.reason);
       userSignal?.addEventListener("abort", onUserAbort, { once: true });
-      // An infinite timeout (uploads: they take as long as their bytes take) arms no timer.
-      let timer: ReturnType<typeof setTimeout> | undefined = Number.isFinite(timeoutMs)
-        ? setTimeout(() => controller.abort(TIMEOUT), remaining)
-        : undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
         if (timer !== undefined) clearTimeout(timer);
         timer = undefined;
         userSignal?.removeEventListener("abort", onUserAbort);
       };
 
-      if (login) {
-        try {
+      let response: Response;
+      let fetching = false;
+      try {
+        if (remaining <= 0) throw TIMEOUT;
+        if (Number.isFinite(remaining)) timer = setTimeout(() => controller.abort(TIMEOUT), remaining);
+
+        if (login) {
           const token = await this.waitForLogin(login.token(rejected), controller.signal);
           if (controller.signal.aborted || performance.now() >= deadline) throw TIMEOUT;
           headers.set("Authorization", "Bearer " + token);
-        } catch (error) {
-          done();
-          if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
-          if (error === TIMEOUT || controller.signal.reason === TIMEOUT) {
-            throw timeoutError();
-          }
-          throw error;
         }
-      }
 
-      let response: Response;
-      try {
+        fetching = true;
         response = await this.fetchImpl(url, {
           method,
           headers,
@@ -745,10 +737,13 @@ export class Transport implements TransportLike {
       } catch (error) {
         done();
         if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
-        const timedOut = controller.signal.reason === TIMEOUT;
+        const timedOut = error === TIMEOUT || controller.signal.reason === TIMEOUT;
+        // Login failures keep their original error. Only timeouts share the fetch retry policy.
+        if (!fetching && !timedOut) throw error;
+
         const neverSent = errorCodes(error).some((code) => NEVER_SENT_CODES.has(code));
         const wrapped = timedOut
-          ? timeoutError(error)
+          ? timeoutError(fetching ? error : undefined)
           : new APIConnectionError(
               `${method} ${redactURL(url)} failed: could not reach ${this.origin} (${describeCause(error)}). Is the server running? Check GRADIATED_BASE_URL or \`baseURL\`.`,
               { code: "connection_error", cause: error },
