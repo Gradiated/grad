@@ -66,17 +66,7 @@ fn read_byte(input: &mut impl Read) -> Result<u8, ()> {
     Ok(byte[0])
 }
 
-fn legacy_deadline(mut input: impl Read) -> Result<Instant, ()> {
-    // Both legacy SDKs use one unbuffered pipe write, either b"1" or a
-    // 21-byte frame. Read the whole write at once. Waiting for EOF after
-    // b"1" would block if another process inherited the write end.
-    let mut frame = [0; 21];
-    let count = input.read(&mut frame).map_err(|_| ())?;
-    match (frame[0], count) {
-        (b'1', 1) => return Ok(Instant::now() + Duration::from_secs(60)),
-        (b'1' | b'2', 21) => {}
-        _ => return Err(()),
-    }
+fn legacy_deadline(frame: &[u8; 21]) -> Result<Instant, ()> {
     let stop = &frame[1..];
     if !stop.iter().all(u8::is_ascii_digit) {
         return Err(());
@@ -117,6 +107,51 @@ fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, ()
     Ok(deadline)
 }
 
+// A legacy b"1" was both a complete message and the prefix of a
+// timestamped one. A forwarding process can split the SDK's single write.
+// Allow a short gap, but never downgrade a partial timestamp to a bare "1".
+const LEGACY_GAP: Duration = Duration::from_millis(500);
+
+enum Confirmation {
+    Bare(Instant),
+    ExpectDeadline,
+    Finished(Result<Instant, ()>),
+}
+
+fn legacy_confirmation(
+    mut input: impl Read,
+    events: &tokio::sync::mpsc::UnboundedSender<Confirmation>,
+) -> Result<Instant, ()> {
+    let mut frame = [0; 21];
+    let mut used = 0;
+    let mut bare = None;
+    while used < frame.len() {
+        let n = match input.read(&mut frame[used..]) {
+            Ok(0) => return bare.ok_or(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(()),
+        };
+        used += n;
+        if !matches!(frame[0], b'1' | b'2') {
+            return Err(());
+        }
+        if used == frame.len() {
+            break;
+        }
+        let event = if used == 1 && frame[0] == b'1' {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            bare = Some(deadline);
+            Confirmation::Bare(deadline)
+        } else {
+            bare = None;
+            Confirmation::ExpectDeadline
+        };
+        events.send(event).map_err(|_| ())?;
+    }
+    legacy_deadline(&frame)
+}
+
 // A forked sibling can hold the pipe open after the SDK exits. A native
 // thread lets this one-shot command exit on timeout without Tokio waiting
 // for a blocking stdin read during runtime shutdown.
@@ -125,21 +160,34 @@ async fn confirm_launch(
     confirm: bool,
     limit: Duration,
 ) -> Result<Instant, ()> {
-    let (send, receive) = tokio::sync::oneshot::channel();
+    // At most one event per byte plus the final result.
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
     std::thread::Builder::new()
         .spawn(move || {
             let result = if confirm {
                 handshake(input, std::io::stdout())
             } else {
-                legacy_deadline(input)
+                legacy_confirmation(input, &send)
             };
-            let _ = send.send(result);
+            let _ = send.send(Confirmation::Finished(result));
         })
         .map_err(|_| ())?;
-    tokio::time::timeout(limit, receive)
-        .await
-        .map_err(|_| ())?
-        .map_err(|_| ())?
+    tokio::time::timeout(limit, async {
+        let mut event = receive.recv().await.ok_or(())?;
+        loop {
+            let on_gap = match event {
+                Confirmation::Finished(result) => return result,
+                Confirmation::Bare(deadline) => Ok(deadline),
+                Confirmation::ExpectDeadline => Err(()),
+            };
+            event = match tokio::time::timeout(LEGACY_GAP, receive.recv()).await {
+                Err(_) => return on_gap,
+                Ok(next) => next.ok_or(())?,
+            };
+        }
+    })
+    .await
+    .map_err(|_| ())?
 }
 
 pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
@@ -244,25 +292,6 @@ mod tests {
         assert_eq!(reply, b"+");
     }
 
-    #[test]
-    fn legacy_confirmation_honors_both_deadline_formats() {
-        let start = Instant::now();
-        assert!(legacy_deadline(b"1".as_slice()).unwrap() >= start + Duration::from_secs(60));
-        let wall = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        for (version, now) in [(1, wall), (2, confirmation_clock_ms())] {
-            let read = |stop| legacy_deadline(format!("{version}{stop:020}").as_bytes());
-            assert!(read(now).is_err());
-            assert!(read(now + 90_000).is_err());
-            let left = read(now + 15_000)
-                .unwrap()
-                .saturating_duration_since(Instant::now());
-            assert!(left > Duration::ZERO && left <= Duration::from_secs(10));
-        }
-    }
-
     #[tokio::test]
     async fn legacy_frames_do_not_need_eof_from_an_inherited_writer() {
         for (frame, accepted) in [
@@ -275,9 +304,36 @@ mod tests {
             let sibling = writer.try_clone().unwrap();
             writer.write_all(frame.as_bytes()).unwrap();
             drop(writer);
-            let result = confirm_launch(reader, false, Duration::from_secs(2)).await;
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                confirm_launch(reader, false, Duration::from_secs(70)),
+            )
+            .await
+            .expect("legacy parsing must finish before the launch timeout");
             drop(sibling);
             assert_eq!(result.is_ok(), accepted, "{frame}");
+        }
+    }
+
+    #[tokio::test]
+    async fn split_deadlines_are_never_treated_as_bare_confirmations() {
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for (version, now) in [(1, wall), (2, confirmation_clock_ms())] {
+            for (stop, accepted) in [(now, false), (now + 90_000, false), (now + 15_000, true)] {
+                let frame = format!("{version}{stop:020}").into_bytes();
+                let chunks = std::io::Cursor::new(frame[..1].to_vec())
+                    .chain(std::io::Cursor::new(frame[1..4].to_vec()))
+                    .chain(std::io::Cursor::new(frame[4..].to_vec()));
+                let result = confirm_launch(chunks, false, Duration::from_secs(2)).await;
+                assert_eq!(result.is_ok(), accepted);
+                if let Ok(deadline) = result {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(left > Duration::ZERO && left <= Duration::from_secs(10));
+                }
+            }
         }
     }
 
