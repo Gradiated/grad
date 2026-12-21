@@ -211,26 +211,22 @@ fn without_comments(promql: &str) -> String {
     out
 }
 
-/// The `grad_` series a PromQL query reads: names outside strings and `#`
-/// comments, and the value of each `__name__="…"` matcher. A `__name__` regex
-/// can't be checked, so it's an error.
+/// The `grad_` series a PromQL query reads: every `grad_` name outside `#`
+/// comments, strings included, so `{"grad_x"}` and `__name__="grad_x"` count.
+/// grad's API keys (`grad_` and 48 hex digits) and endpoint tokens (`grad_ep_`
+/// and 64) aren't names. A `__name__` regex can't be checked, so it's an error.
 fn series(promql: &str) -> Result<Vec<String>, &'static str> {
-    let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
-    let by_name = Regex::new(&format!(r"\b__name__\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
     let promql = without_comments(promql);
-    let mut names = Vec::new();
-    for found in by_name.captures_iter(&promql) {
-        let value = &found[2][1..found[2].len() - 1];
-        match &found[1] {
-            "=" => names.push(value.to_owned()),
-            "=~" if value.contains("grad_") => return Err("match __name__ exactly, not by regex"),
-            _ => {}
-        }
+    if Regex::new(r"\b__name__\s*=~").unwrap().is_match(&promql) {
+        return Err("match __name__ exactly, not by regex");
     }
-    let code = Regex::new(literal).unwrap().replace_all(&promql, "\"\"");
+    let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
-    names.extend(metric.find_iter(&code).map(|m| m.as_str().to_owned()));
-    Ok(names)
+    let names = metric.find_iter(&promql).map(|m| m.as_str());
+    Ok(names
+        .filter(|name| !credential.is_match(name))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Every `grad_` series in the PromQL of the chart's rendered alerts and KEDA
@@ -395,8 +391,13 @@ fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, exported: &BTreeS
         let scaler = places.iter().any(|p| p.contains("keda-scaledobject.yaml"));
         if !exported.contains(name) && (scaler || !listed(name)) {
             let places = places.iter().cloned().collect::<Vec<_>>().join("\n    ");
+            let why = if listed(name) {
+                ": NOT_EXPORTED doesn't excuse a KEDA query, whose `or vector(0)` would scale on zero"
+            } else {
+                ""
+            };
             problems.push(format!(
-                "{name} is not exported, but these read it:\n    {places}"
+                "{name} is not exported{why}, but these read it:\n    {places}"
             ));
         }
     }
@@ -420,17 +421,23 @@ fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, exported: &BTreeS
 }
 
 #[test]
-fn label_values_are_not_reads() {
+fn every_grad_name_is_a_read_but_credentials() {
     let read = |promql| series(promql).unwrap();
     assert_eq!(
-        read(r#"sum(grad_jobs_open{job="grad_api"})"#),
+        read(r#"sum({"grad_jobs_open", kind="train"})"#),
         ["grad_jobs_open"]
     );
     assert_eq!(
-        read(r#"{__name__="grad_jobs", kind='grad_x'}"#),
+        read(r#"{__name__="grad_jobs"} or {__name__="up"}"#),
         ["grad_jobs"]
     );
-    assert!(series(r#"{__name__=~"grad_jobs.*"}"#).is_err());
+    assert_eq!(
+        read(r#"grad_jobs{job="grad_api"}"#),
+        ["grad_jobs", "grad_api"]
+    );
+    let keys = r#"grad_jobs{key="grad_0123456789abcdef0123456789abcdef0123456789abcdef", ep="grad_ep_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+    assert_eq!(read(keys), ["grad_jobs"]);
+    assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
 }
 
 #[test]
