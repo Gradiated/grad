@@ -270,10 +270,14 @@ impl Budget {
         self.0.saturating_duration_since(Instant::now())
     }
 
-    /// `work`, cut off 5 s after the budget ran out.
+    /// Until 5 s after the budget ran out: the snapshot's cutoff.
+    fn grace(&self) -> Duration {
+        (self.0 + Duration::from_secs(5)).saturating_duration_since(Instant::now())
+    }
+
+    /// `work`, cut off at the snapshot's cutoff.
     async fn answered<T>(&self, work: impl Future<Output = T>) -> Result<T, StoreError> {
-        let limit = (self.0 + Duration::from_secs(5)).saturating_duration_since(Instant::now());
-        crate::db::watchdog(limit, work)
+        crate::db::watchdog(self.grace(), work)
             .await
             .ok_or(StoreError::Unavailable)
     }
@@ -281,18 +285,20 @@ impl Budget {
     /// Runs a `query_typed` query with what is left of the budget as its
     /// statement_timeout, and returns it with when PostgreSQL most likely
     /// started it, and so took its now() and its ages: halfway through the
-    /// round trip of the SET just ahead of it. A budget with less than a
-    /// millisecond left sends nothing: running out of time is no database
-    /// failure.
+    /// round trip of the SET just ahead of it. With under 100 ms left it sends
+    /// nothing: the query would hardly finish, and running out of time is no
+    /// database failure. So the session's timeout never drops below 100 ms,
+    /// which leaves the RESET after the snapshot room to run.
     async fn run<T>(
         &self,
         session: &Client,
         query: impl Future<Output = Result<T, PgError>>,
     ) -> Result<(T, Instant), StoreError> {
-        let left = self.left().as_millis();
-        if left == 0 {
+        let left = self.left();
+        if left < Duration::from_millis(100) {
             return Err(StoreError::Unavailable);
         }
+        let left = left.as_millis();
         let timeout = format!("SET statement_timeout = {left}");
         let sent = Instant::now();
         let set = async { (session.control(&timeout).await, Instant::now()) };
@@ -325,11 +331,14 @@ impl Store {
         let budget = Budget::start();
         let result = self.snapshot_queries(&session, &budget, by_workspace).await;
         // A session that still answers is reset for the pool, after an error
-        // too, within the snapshot's deadline. After a watchdog, or with the
-        // connection gone, it is closed.
-        if session.answering() {
+        // too, within 5 s and the snapshot's cutoff. With under a second of
+        // that left it is closed unasked, as a reset cut short would count a
+        // healthy connection's statement as failed. After a watchdog, or with
+        // the connection gone, it is closed.
+        let limit = budget.grace().min(Duration::from_secs(5));
+        if session.answering() && limit >= Duration::from_secs(1) {
             let reset = session.control("RESET statement_timeout");
-            if let Ok(Ok(())) = budget.answered(reset).await {
+            if let Some(Ok(())) = crate::db::watchdog(limit, reset).await {
                 session.pool_on_drop();
             }
         }
@@ -505,11 +514,13 @@ mod tests {
             .unwrap();
         let left: f64 = row.get(0);
         assert!(left > 25. && left <= 30., "{left}");
-        let spent = Budget(Instant::now());
-        let (counts, skipped) =
-            recorded(spent.run(&session, session.query_typed_one("SELECT 1", &[]))).await;
-        assert!(matches!(skipped, Err(StoreError::Unavailable)));
-        assert_eq!(counts, (0, 0, 0));
+        for spent in [Instant::now(), Instant::now() + Duration::from_millis(50)] {
+            let spent = Budget(spent);
+            let (counts, skipped) =
+                recorded(spent.run(&session, session.query_typed_one("SELECT 1", &[]))).await;
+            assert!(matches!(skipped, Err(StoreError::Unavailable)));
+            assert_eq!(counts, (0, 0, 0));
+        }
 
         // A lock wait of 0.7 s and a run of 0.6 s each fit a 1 s budget, but
         // not together.
