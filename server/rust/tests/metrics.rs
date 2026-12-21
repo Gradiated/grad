@@ -253,12 +253,15 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let matcher = Regex::new(&format!(r"({label})\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
     // A string literal without its delimiters.
     let inside = |quoted: &str| quoted[1..quoted.len() - 1].to_owned();
-    // Prometheus 3 reads a quoted name whole and literally (`{"grad_x.y"}`,
-    // `__name__="grad_x$"`), so a templated one fails rather than going unread.
+    // Prometheus 3 reads a quoted name whole (`{"grad_x.y"}`, `__name__="grad_x.y"`).
     let quoted = |value: &str| {
         let value = inside(value);
         value.starts_with("grad_").then_some(value)
     };
+    // Grafana fills in `$var`, `${var}` and `[[var]]` before Prometheus sees
+    // the query, so a series name built from one can't be checked.
+    let templated = "write a series name without template variables";
+    let template = |name: &str| name.contains('$') || name.contains("[[");
     // An escape could spell any name, so a quoted name may not use one.
     let escaped = "write a quoted series name without escapes";
     let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
@@ -280,6 +283,7 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
                 return Err("match a grad_ series by its exact __name__, not by regex")
             }
             (true, "=") if value.contains('\\') => return Err(escaped),
+            (true, "=") if quoted(value).is_some_and(|n| template(&n)) => return Err(templated),
             (true, "=") => names.extend(quoted(value)),
             _ => {}
         }
@@ -295,6 +299,9 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
             if name.as_str().contains('\\') {
                 return Err(escaped);
             }
+            if quoted(name.as_str()).is_some_and(|n| template(&n)) {
+                return Err(templated);
+            }
             names.extend(quoted(name.as_str()));
         }
     }
@@ -302,6 +309,12 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     // Label names in grouping clauses, and Grafana variables, aren't series.
     let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
     let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
+    if Regex::new(r"\bgrad_[A-Za-z0-9_:]*(\$|\[\[)")
+        .unwrap()
+        .is_match(&code)
+    {
+        return Err(templated);
+    }
     let variable = r"\$\{?[A-Za-z0-9_:]+\}?|\[\[[A-Za-z0-9_:]+\]\]";
     let code = Regex::new(variable).unwrap().replace_all(&code, "");
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
@@ -560,8 +573,15 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__="\x67rad_x"}"#).is_err());
     assert!(series(r#"{"\x67rad_y"}"#).is_err());
     assert!(series(r#"{"__n\x61me__"=~"grad_.*"}"#).is_err());
-    let dollar = r#"{__name__="grad_jobs_open$"} or {"grad_${kind}"}"#;
-    assert_eq!(read(dollar), ["grad_jobs_open$", "grad_${kind}"]);
+    for templated in [
+        r#"{__name__="grad_jobs_open$"}"#,
+        r#"{"grad_${kind}"}"#,
+        "sum(grad_${kind})",
+        "rate(grad_$kind[5m])",
+        "sum(grad_[[kind]])",
+    ] {
+        assert!(series(templated).is_err(), "{templated}");
+    }
     let inner = r#"{"grad_jobs_open'team'='ops'"}"#;
     assert_eq!(read(inner), ["grad_jobs_open'team'='ops'"]);
     assert_eq!(
