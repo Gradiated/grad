@@ -1535,7 +1535,7 @@ class TrainerWorker:
                 return reason, marks
 
             reason, marks = decide()
-            registering = registered = False
+            registering = False
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
@@ -1564,17 +1564,6 @@ class TrainerWorker:
                         "metadata": {**metadata, "upload_seconds": upload_seconds, **marks},
                     },
                 )
-                registered = True
-                took = time.monotonic() - started
-                self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
-                _log(
-                    f"checkpoint step {step} saved",
-                    step=step,
-                    reason=reason,
-                    size_bytes=info.size_bytes,
-                    upload_s=upload_seconds,
-                    duration_s=round(took, 3),
-                )
             # A save that failed before its registration is labelled as of now: the notice may
             # have landed during the upload. One that failed registering keeps its label.
             except (LeaseLost, WorkerAuthError):
@@ -1588,13 +1577,24 @@ class TrainerWorker:
                 else:
                     checkpoint_failed(step, reason, exc)
             except Exception as exc:
-                if registered:  # saved: only reporting it failed, so it isn't a lost save
-                    _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
-                else:
-                    reason = reason if registering else decide()[0]
-                    checkpoint_failed(step, reason, exc)
+                reason = reason if registering else decide()[0]
+                checkpoint_failed(step, reason, exc)
             else:
+                # Registered: nothing from here on can count it as a lost save.
                 state.checkpoint_failures = 0
+                took = time.monotonic() - started
+                try:
+                    self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
+                    _log(
+                        f"checkpoint step {step} saved",
+                        step=step,
+                        reason=reason,
+                        size_bytes=info.size_bytes,
+                        upload_s=upload_seconds,
+                        duration_s=round(took, 3),
+                    )
+                except Exception:
+                    _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
             finally:
                 bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:

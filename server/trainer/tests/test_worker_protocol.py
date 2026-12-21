@@ -109,12 +109,16 @@ class _CheckpointLabels(WorkerTelemetry):
 
 
 class _ReportFails(_CheckpointLabels):
-    """Worker telemetry that raises after counting each saved checkpoint."""
+    """Worker telemetry that raises ``error`` after counting each saved checkpoint."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
 
     def observe_checkpoint(self, seconds: float | None, *, reason: str = "periodic", ok: bool = True) -> None:
         super().observe_checkpoint(seconds, reason=reason, ok=ok)
         if ok:
-            raise RuntimeError("telemetry is down")
+            raise self.error
 
 
 class _SavesBeforeItsStep(StubRunner):
@@ -575,15 +579,22 @@ class WorkerProtocolTests(unittest.TestCase):
                 self.assertEqual((labels.reasons, labels.failed), (saved, lost))
 
     def test_a_saved_checkpoint_whose_report_fails_is_not_counted_lost(self) -> None:
-        srv = self.server(jobs=[train_job()])
-        labels = _ReportFails()
-        worker = self.worker(srv, StubRunner(), telemetry=labels)
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(worker.run_once()["status"], "completed")
-        self.assertEqual(len(srv.bodies("checkpoints")), 1)
-        self.assertEqual((labels.reasons, labels.failed), (["periodic"], []))
-        warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
-        self.assertFalse([w for w in warnings if "was not saved" in w], warnings)
+        # Steps 1 and 3 fail to upload; step 2 registers, then reporting it raises. Step 2
+        # is saved, not lost, and ends the streak, so step 3's failure warns again.
+        for error in (RuntimeError("telemetry is down"), ServerError(503, "down", "push failed", "push")):
+            with self.subTest(error=type(error).__name__):
+                srv = self.server(jobs=[train_job()], fail_next={"uploads": [500, 500, 500, None, 500, 500, 500]})
+                labels = _ReportFails(error)
+                worker = self.worker(srv, StubRunner(checkpoint_at=(1, 2, 3)), telemetry=labels)
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(worker.run_once()["status"], "completed")
+                self.assertEqual([c["step"] for c in srv.bodies("checkpoints")], [2])
+                self.assertEqual((labels.reasons, labels.failed), (["periodic"], ["periodic", "periodic"]))
+                warnings = [e["message"] for e in srv.bodies("events") if e["type"] == "warning"]
+                lost = [w for w in warnings if "was not saved" in w]
+                self.assertEqual(len(lost), 2, warnings)
+                self.assertIn("step 1", lost[0])
+                self.assertIn("step 3", lost[1])
 
     def test_reclaimed_compute_without_time_to_save_hands_back_at_once(self) -> None:
         srv = self.server(jobs=[train_job()])

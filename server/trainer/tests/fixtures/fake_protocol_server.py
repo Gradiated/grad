@@ -57,7 +57,7 @@ class FakeProtocolServer:
     api_key: str | None = None
     jobs: list[dict[str, Any]] = field(default_factory=list)
     blobs: dict[str, bytes] = field(default_factory=dict)
-    fail_next: dict[str, list[int]] = field(default_factory=dict)
+    fail_next: dict[str, list[int | None]] = field(default_factory=dict)  # None: answer normally
     # Replies to source-page calls (a gradiated source sync), handed out in order.
     source_pages: list[dict[str, Any]] = field(default_factory=list)
     progress_reply: Callable[[int], dict[str, Any]] | None = None
@@ -242,8 +242,7 @@ class FakeProtocolServer:
         if action in self.gates and not self.gates[action].wait(10):
             return self._problem(504, "gate_never_opened")
         pending = self.fail_next.get(action)
-        if pending:
-            status = pending.pop(0)
+        if pending and (status := pending.pop(0)) is not None:
             return (0, None, None, None) if status == 0 else self._problem(status, "injected")
 
         if action == "claim":
