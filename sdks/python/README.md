@@ -234,7 +234,7 @@ Explicit API keys, environment keys and saved profile keys take precedence over 
 
 The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). Ordinary SDK requests, including metadata reads such as `model.versions()`, can also wait for CLI login renewal. Use the matching Grad CLI for login. Python confirms each launch before the CLI can refresh your login. If process creation stalls for 70 seconds, another request can retry. The original caller can remain blocked in the operating system, but its late helper cannot refresh the login.
 
-SDK login requires the Grad CLI from 0.8.0 or later. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. Signing in again with an older CLI cannot enable SDK login.
+SDK login requires the Grad CLI from 0.8.0 or later. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. Signing in again with an older CLI cannot enable SDK login. If you build from source, use the same revision for the SDK and CLI. Earlier development builds used an incompatible login handshake.
 
 A confirmed helper has 65 seconds to finish. Other callers wait up to 70 seconds from the start of renewal, or until their own earlier deadline. When an ordinary request runs the CLI inline, Ctrl-C or Python `SystemExit` gives it the rest of its timeout to save the login. Allow for this delay when setting a service shutdown timeout. A third Ctrl-C, another interrupt during exit, or a `SystemExit` during that save forces a stop. If that interrupts a save you may need to run `grad login` again. For inference, Ctrl-C interrupts the caller while renewal runs in a background thread. Keep Python running for that renewal to finish.
 
