@@ -259,6 +259,16 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
         }
     }
     code.push_str(&promql[last..]);
+    // A quoted name (`{"grad_x.y"}`, `__name__="grad_x.y"`) is read whole, as
+    // Prometheus 3 does; one with a `$` is a template, not a name.
+    let strings = Regex::new(literal).unwrap();
+    let mut names: Vec<String> = strings
+        .find_iter(&code)
+        .map(|m| &m.as_str()[1..m.as_str().len() - 1])
+        .filter(|quoted| quoted.starts_with("grad_") && !quoted.contains('$'))
+        .map(str::to_owned)
+        .collect();
+    let code = strings.replace_all(&code, "\"\"");
     // Label names in grouping clauses, and Grafana variables, aren't series.
     let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
     let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
@@ -267,11 +277,9 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
         .replace_all(&code, "");
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
-    let names = metric.find_iter(&code).map(|m| m.as_str());
-    Ok(names
-        .filter(|name| !credential.is_match(name))
-        .map(str::to_owned)
-        .collect())
+    names.extend(metric.find_iter(&code).map(|m| m.as_str().to_owned()));
+    names.retain(|name| !credential.is_match(name));
+    Ok(names)
 }
 
 /// Every `grad_` series in the PromQL of the chart's rendered alerts and KEDA
@@ -495,6 +503,9 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert_eq!(read(key), ["grad_jobs"]);
     assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
     assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
+    assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
+    let dotted = r#"{"grad_jobs_open.extra", kind="train"} or {__name__="grad_x.y"}"#;
+    assert_eq!(read(dotted), ["grad_jobs_open.extra", "grad_x.y"]);
     assert!(series(r#"{__name__=~"g?kube_.*"}"#).is_err());
     assert_eq!(
         read(r#"{__name__=~"kube_deployment_.*"}"#),
