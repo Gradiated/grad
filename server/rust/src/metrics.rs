@@ -806,11 +806,15 @@ fn scrape_budget(headers: &HeaderMap) -> Duration {
 }
 
 async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Response {
+    // Every part answers within the budget, or is left out, so the scrape
+    // reaches Prometheus before it gives up.
+    let budget = scrape_budget(&headers);
     let (snapshot, valkey, backlog) = tokio::join!(
-        state.current(scrape_budget(&headers)),
-        state.store.valkey_healthy(),
-        state.usage()
+        state.current(budget),
+        tokio::time::timeout(budget, state.store.valkey_healthy()),
+        tokio::time::timeout(budget, state.usage())
     );
+    let (valkey, backlog) = (valkey.ok().flatten(), backlog.ok().flatten());
     // Without a snapshot the queue gauges are missing, but the failed queries
     // this process counted still reach the database error alert.
     let mut body = match &snapshot {
