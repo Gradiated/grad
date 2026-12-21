@@ -2,6 +2,7 @@
 
 import errno
 import json
+import ntpath
 import os
 import subprocess
 import sys
@@ -57,31 +58,53 @@ class HelperTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    @staticmethod
+    def windows_lookup(entry, installations, cwd=r"C:\work"):
+        paths = SimpleNamespace(
+            join=ntpath.join,
+            isfile=installations.__contains__,
+            samefile=lambda directory, _: PureWindowsPath(directory) == PureWindowsPath(cwd),
+        )
+        with (
+            patch("grad._login_cli.Path", PureWindowsPath),
+            patch("grad._login_cli.os", SimpleNamespace(path=paths, curdir=".")),
+        ):
+            return _windows_cli(entry)
+
     def test_windows_lookup_distinguishes_padding_from_literal_spaces(self):
         ordinary = r"C:\Tools\Grad"
         extended = r"\\?\C:\Tools\Grad"
-        installations = {os.path.join(ordinary, "grad.exe"), os.path.join(extended, "grad.exe")}
-        with (
-            patch("grad._login_cli.Path", PureWindowsPath),
-            patch("os.path.isfile", side_effect=installations.__contains__),
-            patch("os.path.samefile", return_value=False),
-        ):
-            for entry in (ordinary + "\t", ordinary + " ", f'"{ordinary}  "'):
+        installations = {ntpath.join(ordinary, "grad.exe"), ntpath.join(extended, "grad.exe")}
+        for entry in (ordinary + "\t", ordinary + " ", f'"{ordinary}  "'):
+            with self.subTest(entry=entry):
+                self.assertEqual(self.windows_lookup(entry, installations), ntpath.join(ordinary, "grad.exe"))
+
+        # Extended paths have no padding fallback.
+        with self.assertRaises(FileNotFoundError):
+            self.windows_lookup(f'"{extended} "', installations)
+
+        # When both installations exist, the literal directory wins.
+        for base in (ordinary, extended):
+            directory = base + " "
+            binary = ntpath.join(directory, "grad.exe")
+            installations.add(binary)
+            for entry in (f'  "{directory}"  ', directory, "  " + directory):
                 with self.subTest(entry=entry):
-                    self.assertEqual(_windows_cli(entry), os.path.join(ordinary, "grad.exe"))
+                    self.assertEqual(self.windows_lookup(entry, installations), binary)
 
-            # Extended paths have no padding fallback.
-            with self.assertRaises(FileNotFoundError):
-                _windows_cli(f'"{extended} "')
+        # A literal match in the working directory is never eligible.
+        self.assertEqual(
+            self.windows_lookup(ordinary + " ", installations, cwd=ordinary + " "),
+            ntpath.join(ordinary, "grad.exe"),
+        )
+        with self.assertRaises(FileNotFoundError):
+            self.windows_lookup(extended + " ", installations, cwd=extended + " ")
 
-            # When both installations exist, the literal directory wins.
-            for base in (ordinary, extended):
-                directory = base + " "
-                binary = os.path.join(directory, "grad.exe")
-                installations.add(binary)
-                for entry in (f'  "{directory}"  ', directory, "  " + directory):
-                    with self.subTest(entry=entry):
-                        self.assertEqual(_windows_cli(entry), binary)
+    def test_windows_lookup_joins_bare_unc_share_roots(self):
+        for root in (r"\\server\tools", r"\\?\UNC\server\tools"):
+            binary = root + r"\grad.exe"
+            with self.subTest(root=root):
+                self.assertEqual(self.windows_lookup(root, {binary}), binary)
 
     def test_session_hint_does_not_override_other_credentials(self):
         with (

@@ -26,25 +26,22 @@ def _windows_cli(path: str) -> str:
     # Windows searches the working directory before PATH for bare executables.
     for entry in path.split(";"):
         padded = entry.strip(" \t")
-        directory = padded[1:-1] if padded.startswith('"') and padded.endswith('"') else entry
-        directory = directory.lstrip(" \t")
-        if not Path(directory).is_absolute():
-            continue
-        # Keep the trailing separator so the directory is a non-final
-        # component for both the executable lookup and the current-dir check.
-        prefix = os.path.join(directory, "")
-        candidate = prefix + "grad.exe"
-        if not os.path.isfile(candidate):
-            # Only ordinary PATH entries allow a padding fallback.
-            trimmed = directory.rstrip(" \t")
-            if trimmed == directory or directory.startswith("\\\\?\\"):
+        literal = padded[1:-1] if padded.startswith('"') and padded.endswith('"') else entry
+        literal = literal.lstrip(" \t")
+        directories = [literal]
+        trimmed = literal.rstrip(" \t")
+        if trimmed != literal and not literal.startswith("\\\\?\\"):
+            directories.append(trimmed)
+
+        for directory in directories:
+            if not Path(directory).is_absolute():
                 continue
-            prefix = os.path.join(trimmed, "")
-            candidate = prefix + "grad.exe"
-            if not os.path.isfile(candidate):
-                continue
-        if not os.path.samefile(prefix, os.curdir):
-            return candidate
+            candidate = os.path.join(directory, "grad.exe")
+            # Retain the separator for the current-directory check, including
+            # when the directory name ends in a literal space.
+            prefix = candidate.removesuffix("grad.exe")
+            if os.path.isfile(candidate) and not os.path.samefile(prefix, os.curdir):
+                return candidate
     raise FileNotFoundError("Grad CLI unavailable")
 
 
