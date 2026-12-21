@@ -167,6 +167,12 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
                     && err.exit == crate::output::EXIT_ERROR => {}
             _ => return Err(()),
         }
+        // A logout or profile replacement during refresh must also stop
+        // the fallback to a still-valid access token.
+        let (saved, current) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
+        if current.session_id != binding.session_id || saved != token {
+            return Err(());
+        }
         let remaining = deadline.checked_duration_since(Instant::now()).ok_or(())?;
         let response = http
             .post(&endpoint)

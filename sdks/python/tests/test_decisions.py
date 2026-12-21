@@ -498,6 +498,77 @@ class DecideTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fresh_client_after_fork_uses_its_own_metadata_workers(self) -> None:
+        import subprocess
+        import sys
+
+        # A child must not use either an inherited executor or its locked mutex.
+        code = """
+import os, signal
+from test_decisions import Cloud, client
+from grad import deployed
+
+parent = deployed.executor()
+with deployed._EXECUTOR_LOCK:
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(5)
+        with client(Cloud()) as sdk:
+            model = sdk.model("support-triage")
+            assert model.versions(timeout=1)
+            assert model.contract(timeout=1).kind == "decision"
+            assert deployed.executor() is not parent
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+assert deployed.executor() is parent
+"""
+        subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(__file__), check=True, timeout=10)
+
+    def test_metadata_deadline_includes_waiting_for_a_slot(self) -> None:
+        from grad.deployed import Slots
+
+        cloud = Cloud()
+        with client(cloud) as sdk:
+            model = sdk.model("support-triage")
+            model._slots = Slots(1)
+            model._slots.acquire()
+            try:
+                with self.assertRaises(DeadlineExceeded):
+                    model.versions(timeout=0.02)
+                self.assertEqual(cloud.seen, [])
+            finally:
+                model._slots.release()
+            self.assertTrue(model.versions())
+
+    def test_versions_closes_a_connection_with_incomplete_headers(self) -> None:
+        import socket
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        self.addCleanup(srv.close)
+        stopped = threading.Event()
+
+        def trickle() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nX-Incomplete: ")
+                try:
+                    for _ in range(80):
+                        time.sleep(0.05)
+                        conn.sendall(b"x")
+                except OSError:
+                    stopped.set()
+
+        threading.Thread(target=trickle, daemon=True).start()
+        with Grad(base_url=f"http://127.0.0.1:{srv.getsockname()[1]}", api_key="", _env={}) as sdk:
+            model = sdk.model("support-triage")
+            with mock.patch("grad.deployed.DRAIN_GRACE", 0.1), self.assertRaises(DeadlineExceeded):
+                model.versions(timeout=0.25)
+            self.assertTrue(stopped.wait(1.5), "the metadata connection kept reading past its grace period")
+
     def test_model_kind_contract_versions_and_typed(self) -> None:
         g = client(Cloud())
         m = g.model("support-triage")

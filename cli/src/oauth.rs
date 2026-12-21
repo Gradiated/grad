@@ -1543,7 +1543,7 @@ pub async fn refresh_login_token(
     match handle.await {
         Ok(res) => res,
         Err(e) => Err(CliError::general(
-            "oauth_refresh_failed",
+            "oauth_refresh_task_failed",
             format!("OAuth refresh task panicked: {}", e),
         )),
     }
@@ -1705,8 +1705,8 @@ async fn refresh_lock(path: &Path, deadline: Option<Instant>) -> CliResult<confi
             .await
             .map_err(|_| {
                 CliError::general(
-                    "oauth_refresh_failed",
-                    "Timed out waiting for the OAuth config lock.",
+                    "oauth_lock_failed",
+                    "Could not acquire the OAuth config lock within the refresh budget.",
                 )
             })??);
     }
@@ -2185,7 +2185,7 @@ mod tests {
         let result =
             tokio::time::timeout(Duration::from_secs(2), refresh_lock(&path, Some(deadline))).await;
         drop(held);
-        assert_eq!(result.unwrap().unwrap_err().code, "oauth_refresh_failed");
+        assert_eq!(result.unwrap().unwrap_err().code, "oauth_lock_failed");
         let deadline = Instant::now() + TOKEN_TIMEOUT + Duration::from_secs(2);
         assert!(refresh_lock(&path, Some(deadline)).await.is_ok());
     }

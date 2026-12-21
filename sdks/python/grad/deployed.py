@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import socket
 import threading
 import time
@@ -62,6 +63,17 @@ _EXECUTOR: ThreadPoolExecutor | None = None
 _EXECUTOR_LOCK = threading.Lock()
 
 
+def _reset_after_fork() -> None:
+    # Parent workers and the thread holding the lock do not survive fork.
+    global _EXECUTOR, _EXECUTOR_LOCK
+    _EXECUTOR = None
+    _EXECUTOR_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 def executor() -> ThreadPoolExecutor:
     global _EXECUTOR
     with _EXECUTOR_LOCK:
@@ -104,14 +116,17 @@ class Slots:
                 self._limit = limit
                 self._cond.notify_all()
 
-    def acquire(self) -> float:
-        """Take a slot; returns the seconds spent waiting for one."""
+    def acquire(self, deadline: float | None = None) -> float:
+        """Only inference calls exclude time queued behind other calls."""
         started = time.monotonic()
         with self._cond:
             while self._used >= self._limit:
-                self._cond.wait()
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError("timed out waiting for a request slot")
+                self._cond.wait(remaining)
             self._used += 1
-        return time.monotonic() - started
+        return time.monotonic() - started if deadline is None else 0.0
 
     def release(self) -> None:
         with self._cond:
@@ -142,7 +157,7 @@ def timed_request(
     login: CliLogin | None = None,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
-    the deadline moved later by the time spent waiting for a slot.
+    the deadline adjusted for time spent waiting for an inference slot.
 
     httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
     trickling body could outlast them: the request runs on its own thread, the caller stops
@@ -162,7 +177,7 @@ def timed_request(
     caller still waits: inference requests are idempotent, and httpx retries no POST itself.
     The server may have read the request before dropping the connection, so this can, rarely,
     run it twice."""
-    deadline += slots.acquire()
+    deadline += slots.acquire(deadline if method == "GET" else None)
     outcome: dict[str, Any] = {}
     lock = threading.Lock()
     state: dict[str, Any] = {
@@ -425,14 +440,12 @@ class CloudIdentity:
     org: str
 
 
-def cloud_identity(client: Grad, deadline: float, get: Callable[[str, float], Mapping[str, Any]] | None = None) -> CloudIdentity:
-    """The workspace and organization of the client's credential, read once per client. ``get``
-    reads a path (default: with the client's retries)."""
+def cloud_identity(client: Grad, deadline: float, get: Callable[[str, float], Mapping[str, Any]]) -> CloudIdentity:
+    """The workspace and organization of the client's credential, read once per client."""
     cached = getattr(client, "_cloud_identity", None)
     if isinstance(cached, CloudIdentity):
         return cached
-    read = get or (lambda path, until: get_json(client, path, until))
-    whoami = read("/v1/whoami", deadline)
+    whoami = get("/v1/whoami", deadline)
     if whoami.get("deployment_mode") != "cloud":
         raise ModelNotFound(
             f"Deployed models are served on Gradiated Cloud only; {client.base_url} is a "
@@ -440,7 +453,7 @@ def cloud_identity(client: Grad, deadline: float, get: Callable[[str, float], Ma
             "loaders in docs/ARTIFACT_FORMATS.md instead.",
             code="cloud_only",
         )
-    credential = read("/api/v1/credentials/current", deadline)
+    credential = get("/api/v1/credentials/current", deadline)
     workspace = credential.get("workspace_id") or whoami.get("workspace_id")
     org = credential.get("organization_slug")
     if not isinstance(workspace, str) or not workspace or not isinstance(org, str) or not org:
@@ -448,20 +461,6 @@ def cloud_identity(client: Grad, deadline: float, get: Callable[[str, float], Ma
     identity = CloudIdentity(workspace, org)
     client._cloud_identity = identity  # type: ignore[attr-defined]
     return identity
-
-
-def get_json(client: Grad, path: str, deadline: float) -> dict[str, Any]:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise DeadlineExceeded(f"Timed out reading {path}.", code="timeout")
-    try:
-        data = client._transport.request("GET", path, timeout=remaining, deadline=deadline)
-    except TimeoutError:
-        raise DeadlineExceeded(f"Timed out reading {path}.", code="timeout") from None
-    except GradConfigError as exc:
-        # Match inference failures even on the first contract or manifest read.
-        raise DeployedModelError(str(exc), code="login_unavailable", cause=exc) from exc
-    return data if isinstance(data, dict) else {}
 
 
 # -- the handle ----------------------------------------------------------------------------
@@ -539,16 +538,6 @@ class DeployedModel:
     def versions(self, *, timeout: float | None = None) -> list[ModelVersion]:
         """The model's versions, newest first."""
         deadline = self._deadline(timeout)
-        # Like a contract load, this can span several requests and body
-        # reads. HTTPX only bounds each individual network operation.
-        pending = executor().submit(self._load_versions, deadline)
-        try:
-            return pending.result(timeout=max(0.0, deadline - time.monotonic()))
-        except FutureTimeout:
-            pending.cancel()
-            raise DeadlineExceeded(f"Timed out loading {self.ref}'s versions.", code="timeout") from None
-
-    def _load_versions(self, deadline: float) -> list[ModelVersion]:
         identity = cloud_identity(self._client, deadline, self._get)
         data = self._get(f"{self._task_path(identity)}/versions", deadline)
         return [ModelVersion.from_api(v) for v in data.get("data") or [] if isinstance(v, Mapping)]
@@ -653,8 +642,8 @@ class DeployedModel:
         if not isinstance(artifact, str) or not artifact:
             return {}
         try:
-            manifest = get_json(self._client, f"/v1/artifacts/{quote(artifact, safe='')}", deadline).get("manifest")
-        except GradAPIError as exc:
+            manifest = self._get(f"/v1/artifacts/{quote(artifact, safe='')}", deadline).get("manifest")
+        except DeployedModelError as exc:
             if exc.status in (403, 404):
                 return {}
             raise
@@ -665,10 +654,8 @@ class DeployedModel:
         return f"/api/v1/workspaces/{quote(identity.workspace_id, safe='')}/tasks/{quote(self.ref.model, safe='')}"
 
     def _get(self, path: str, deadline: float) -> dict[str, Any]:
-        try:
-            return get_json(self._client, path, deadline)
-        except GradAPIError as exc:
-            raise from_api_error(exc, str(self.ref)) from exc
+        data, _ = self._request("GET", path, deadline)
+        return data if isinstance(data, dict) else {}
 
     def _forget(self) -> None:
         with self._lock:
@@ -679,22 +666,27 @@ class DeployedModel:
         return time.monotonic() + positive(timeout if timeout is not None else self.timeout, "timeout")
 
     def _post(self, path: str, body: Any, deadline: float, *, retries: bool = True) -> tuple[Any, httpx.Headers]:
-        """One inference request (idempotent): transient failures are retried while the deadline
-        allows a backoff; failures raise typed errors. A 4xx drops the cached contract (the version
-        may have changed)."""
+        payload = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+        return self._request("POST", path, deadline, payload, retries=retries)
+
+    def _request(
+        self, method: str, path: str, deadline: float, payload: bytes | None = None, *, retries: bool = True,
+    ) -> tuple[Any, httpx.Headers]:
+        """Metadata and inference share one deadline through login, headers and body reads."""
         transport = self._client._transport
         url = transport.url(path)
-        payload = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
         attempt = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout")
-            headers = transport._headers(accept="application/json", content_type="application/json", extra=None, auth=True)
+            headers = transport._headers(
+                accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
+            )
 
             try:
                 resp, deadline = timed_request(
-                    transport.http, "POST", url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
+                    transport.http, method, url, headers=headers, content=payload, deadline=deadline, slots=self._slots,
                     login=transport._login_for(url, headers),
                 )
             except GradConfigError as exc:
@@ -705,17 +697,27 @@ class DeployedModel:
                 if retries and self._backoff(attempt, None, deadline):
                     attempt += 1
                     continue
-                raise Unavailable(f"{self.ref} is unreachable: {transport.connection_error('POST', url, exc)}", code="connection_error", cause=exc) from exc
+                raise Unavailable(f"{self.ref} is unreachable: {transport.connection_error(method, url, exc)}", code="connection_error", cause=exc) from exc
             if resp.is_success:
+                if method == "GET" and (resp.status_code in (204, 205) or not resp.content.strip()):
+                    return {}, resp.headers
                 try:
                     return resp.json(), resp.headers
                 except ValueError:
                     raise Unavailable(f"{self.ref} answered with invalid JSON.", code="invalid_response", status=resp.status_code) from None
-            error = transport._api_error("POST", url, resp, resp.content)
-            if retries and resp.status_code in RETRY_STATUSES and self._backoff(attempt, error.retry_after, deadline):
-                attempt += 1
-                continue
-            if 400 <= resp.status_code < 500 and resp.status_code != 429:
+            error = transport._api_error(method, url, resp, resp.content)
+            retryable = resp.status_code in RETRY_STATUSES
+            if method == "GET":
+                retryable = error.code != "queue_limit" and transport._retry_status(
+                    method, resp.status_code, attempt, keyed=False, retry_after=error.retry_after,
+                )
+            if retries and retryable:
+                if self._backoff(attempt, error.retry_after, deadline):
+                    attempt += 1
+                    continue
+                if method == "GET":
+                    raise DeadlineExceeded(f"Timed out reading {path}.", code="timeout") from error
+            if method == "POST" and 400 <= resp.status_code < 500 and resp.status_code != 429:
                 self._forget()
             raise from_api_error(error, str(self.ref)) from error
 

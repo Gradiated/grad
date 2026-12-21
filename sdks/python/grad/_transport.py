@@ -145,19 +145,6 @@ def idle_keepalive(base_url: str) -> float:
     return CLOUD_KEEPALIVE if host == CLOUD_HOST else SELF_HOSTED_KEEPALIVE
 
 
-def _response_body(resp: httpx.Response, deadline: float | None) -> bytes:
-    if deadline is None:
-        return resp.read()
-    # The caller can stop waiting before a blocked read returns. Stop the
-    # worker too, even when a server keeps trickling successful reads.
-    body = bytearray()
-    for chunk in resp.iter_bytes():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("timed out")
-        body.extend(chunk)
-    return bytes(body)
-
-
 class Transport:
     """The policy layer over one pooled ``httpx.Client``."""
 
@@ -238,12 +225,6 @@ class Transport:
         base: float = min(self.retry.max_backoff, self.retry.initial_backoff * (2.0**attempt))
         return base * (0.5 + self.clock.random() / 2)
 
-    def _wait_to_retry(self, attempt: int, retry_after: float | None, deadline: float | None) -> None:
-        delay = self._backoff(attempt, retry_after)
-        if deadline is not None and time.monotonic() + delay >= deadline:
-            raise TimeoutError("timed out")
-        self.clock.sleep(delay)
-
     def connection_error(self, method: str, url: str, exc: BaseException) -> APIConnectionError:
         """The typed error for a network failure of ``method url``."""
         where = f"{method} {url}"
@@ -290,7 +271,6 @@ class Transport:
         *,
         headers: dict[str, str],
         timeout: float,
-        deadline: float | None = None,
         body: bytes | None = None,
         fileobj: IO[bytes] | None = None,
         auth: bool = True,
@@ -304,14 +284,8 @@ class Transport:
         attempt = 0
         while True:
             if login:
-                token = login.token(rejected, deadline=deadline)
+                token = login.token(rejected)
                 headers["Authorization"] = f"Bearer {token}"
-            # A deployed-model deadline spans login, 401 replay and retries.
-            # Ordinary requests keep their per-operation HTTP timeout.
-            if deadline is not None:
-                timeout = min(timeout, deadline - time.monotonic())
-                if timeout <= 0:
-                    raise TimeoutError("timed out")
             content: bytes | Iterator[bytes] | None = body
             if fileobj is not None:
                 if start is not None:
@@ -323,7 +297,7 @@ class Transport:
                 resp = self.http.send(request, stream=True)
             except httpx.TransportError as exc:
                 if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
-                    self._wait_to_retry(attempt, None, deadline)
+                    self.clock.sleep(self._backoff(attempt, None))
                     attempt += 1
                     continue
                 raise self.connection_error(method, url, exc) from exc
@@ -334,7 +308,7 @@ class Transport:
                 rejected = token
                 continue
             try:
-                data = _response_body(resp, deadline)
+                data = resp.read()
             except httpx.TransportError:
                 data = b""
             finally:
@@ -345,14 +319,14 @@ class Transport:
                 and not (resp.status_code == 429 and _problem_code(data) == "queue_limit")
                 and self._retry_status(method, resp.status_code, attempt, keyed=keyed, retry_after=retry_after)
             ):
-                self._wait_to_retry(attempt, retry_after, deadline)
+                self.clock.sleep(self._backoff(attempt, retry_after))
                 attempt += 1
                 continue
             raise self._api_error(method, url, resp, data)
 
-    def _read(self, method: str, url: str, resp: httpx.Response, deadline: float | None = None) -> bytes:
+    def _read(self, method: str, url: str, resp: httpx.Response) -> bytes:
         try:
-            return _response_body(resp, deadline)
+            return resp.read()
         except httpx.TransportError as exc:
             raise self.connection_error(method, url, exc) from exc
         finally:
@@ -367,7 +341,6 @@ class Transport:
         json_body: Any = None,
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
-        deadline: float | None = None,
         auth: bool = True,
     ) -> Any:
         """Send a JSON request and return the decoded JSON body (``None`` when empty).
@@ -384,8 +357,8 @@ class Transport:
             extra=headers,
             auth=auth,
         )
-        resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, deadline=deadline, body=body, auth=auth)
-        data = self._read(method, url, resp, deadline)
+        resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, body=body, auth=auth)
+        data = self._read(method, url, resp)
         if not data.strip() or resp.status_code in (204, 205):
             return None
         if auth and not _is_json(resp.headers):
