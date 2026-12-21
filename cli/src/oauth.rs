@@ -859,6 +859,17 @@ pub async fn run_pkce_flow(
     })
 }
 
+// A slash left by removing /v1 belongs to the authorized identifier.
+// Ignore extra trailing slashes only on a separately supplied resource.
+fn inference_resource(server: &str, saved: Option<&str>) -> String {
+    let prefix = match saved {
+        None => server,
+        Some(resource) if server.ends_with('/') => resource,
+        Some(resource) => resource.trim_end_matches('/'),
+    };
+    format!("{prefix}/inference")
+}
+
 /// Flow B: RFC 8628 Device Authorization Grant.
 pub async fn run_device_flow(
     metadata: &OAuthMetadata,
@@ -881,7 +892,7 @@ pub async fn run_device_flow(
     let resource = config::normalize_base_url(base_url);
     let http = build_http(TOKEN_TIMEOUT);
 
-    let inference = format!("{resource}/inference");
+    let inference = inference_resource(&resource, None);
     let mut fields = vec![
         ("client_id", client_id.as_str()),
         ("scope", scope),
@@ -1908,12 +1919,11 @@ async fn ensure_fresh_token_for(
         .unwrap_or(DEFAULT_CLIENT_ID)
         .to_string();
     // The issuer can match the original resource identifier byte for byte.
-    let resource = non_empty(profile.oauth_resource.as_deref()).unwrap_or(&effective_base_url);
-
+    let saved_resource = non_empty(profile.oauth_resource.as_deref());
     let resource = if inference.is_some() {
-        format!("{}/inference", resource.trim_end_matches('/'))
+        inference_resource(&effective_base_url, saved_resource)
     } else {
-        resource.to_owned()
+        saved_resource.unwrap_or(&effective_base_url).to_owned()
     };
     let requested = Instant::now();
     // Check under the profile lock. A different process may have used most
@@ -2244,6 +2254,21 @@ mod tests {
         assert!(parse_rfc3339("2026-11-30T25:00:00Z").is_none());
     }
 
+    #[test]
+    fn inference_keeps_the_device_grant_separator() {
+        let server = "https://training.example/TeamA";
+        let saved = "HTTPS://training.example/TeamA/";
+        assert_eq!(
+            inference_resource(server, Some(saved)),
+            "HTTPS://training.example/TeamA/inference"
+        );
+        let granted = config::normalize_base_url("https://training.example/TeamA//v1");
+        assert_eq!(
+            inference_resource(&granted, None),
+            "https://training.example/TeamA//inference"
+        );
+    }
+
     #[tokio::test]
     async fn inference_rotates_only_the_refresh_token() {
         // Isolate the profile environment from parallel CLI tests.
@@ -2267,7 +2292,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let profile = Profile {
-            base_url: Some(base.clone()),
+            base_url: Some(format!("{base}//v1")),
             oauth_resource: Some(format!("{}/", base.replace("http:", "HtTp:"))),
             token_endpoint: Some(format!("{base}/token")),
             access_token: Some("training".into()),
@@ -2289,7 +2314,7 @@ mod tests {
         let login = std::sync::Arc::new(InferenceSession::new(
             Default::default(),
             LoginSessionBinding::from_profile(
-                base.clone(),
+                config::normalize_base_url(profile.base_url.as_deref().unwrap()),
                 DEFAULT_PROFILE.into(),
                 &profile,
                 "training",
@@ -2316,16 +2341,14 @@ mod tests {
                 stream.read_exact(&mut body).await.unwrap();
                 let form: std::collections::HashMap<_, _> =
                     url::form_urlencoded::parse(&body).collect();
+                // The device flow appended /inference to the original grant,
+                // including the slash left after stripping /v1.
                 let resource = if n == 4 {
-                    base.clone()
+                    format!("{base}/")
                 } else {
-                    format!("{base}/inference")
+                    format!("{base}//inference")
                 };
-                let saved = resource.replace("http:", "HtTp:");
-                assert_eq!(
-                    form["resource"],
-                    if n == 4 { format!("{saved}/") } else { saved }
-                );
+                assert_eq!(form["resource"], resource.replace("http:", "HtTp:"));
                 assert_eq!(form["refresh_token"], format!("rotation{n}"));
                 let payload = json!({"aud": resource, "scope": if n == 1 || n == 4 {"training"} else {"inference"}});
                 let token = format!(
