@@ -108,17 +108,22 @@ func TestCLILogin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("inherited pipes do not strand renewal", func(t *testing.T) {
-		t.Setenv("PATH", home+":/bin:/usr/bin")
-		if err := os.WriteFile(filepath.Join(home, "grad"), []byte("#!/bin/sh\nsleep 5 &\nexit 1\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		if _, err := grad.NewClient().Models.List(ctx); !errors.As(err, &loginErr) || loginErr.Code != "login_unavailable" {
-			t.Fatal("expected the launcher failure before the caller deadline")
-		}
-	})
+	for name, script := range map[string]string{
+		"inherited pipes do not strand renewal":    "sleep 5 &\nexit 1",
+		"invalid readiness stops a stalled helper": "printf x\nexec sleep 5",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("PATH", home+":/bin:/usr/bin")
+			if err := os.WriteFile(filepath.Join(home, "grad"), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if _, err := grad.NewClient().Models.List(ctx); !errors.As(err, &loginErr) || loginErr.Code != "login_unavailable" {
+				t.Fatal("expected the launcher failure before the caller deadline")
+			}
+		})
+	}
 	server.Close()
 	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key", "Bearer grada_rotated"}) {
 		t.Fatal("unexpected SDK credential sequence")

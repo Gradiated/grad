@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
-import { windowsCli } from "../src/login.js";
+import { CliLogin, windowsCli } from "../src/login.js";
 import { Transport } from "../src/transport.js";
 
 it("resolves the Windows helper only from absolute PATH entries outside the working directory", async () => {
@@ -101,6 +101,26 @@ it("does not start a fresh login budget for a 401 replay", async () => {
     expect(fetch).toHaveBeenCalledTimes(1);
   } finally {
     clock.mockRestore();
+  }
+});
+
+it.skipIf(process.platform === "win32")("rejects late readiness even before the startup timer callback runs", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-late-"));
+  const url = "https://training.example";
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  try {
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", url);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+
+    const request = new CliLogin(url, "work", "fixture-session").token();
+    clock.mockReturnValue(65_001);
+    await expect(request).rejects.toMatchObject({ code: "login_unavailable" });
+    expect(existsSync(join(home, "exchange"))).toBe(false);
+  } finally {
+    clock.mockRestore();
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

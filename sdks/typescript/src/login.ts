@@ -1,5 +1,7 @@
 import { GradUsageError } from "./errors.js";
 
+const LOGIN_PHASE_MS = 65_000;
+
 // Never let Windows search the working directory for a bare executable.
 export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   const { realpathSync, statSync } = await import("node:fs");
@@ -71,12 +73,14 @@ export class CliLogin {
           child.stderr?.destroy();
           reject(new Error("Grad login unavailable"));
         };
-        const timer = setTimeout(stop, 65_000);
+        const timer = setTimeout(stop, LOGIN_PHASE_MS);
         child.stdin?.on("error", () => {
           if (!confirmed) stop();
         });
         child.stdout?.once("data", (chunk: string | Buffer) => {
-          if (child.killed || chunk.toString() !== "+") return stop();
+          // A busy event loop can dispatch stdout before an overdue timer.
+          if (child.killed || performance.now() - start >= LOGIN_PHASE_MS || chunk.toString() !== "+") return stop();
+
           // The CLI's 60-second timer is running. Give it a fresh window
           // to finish and persist rotation before confirming this launch.
           timer.refresh();

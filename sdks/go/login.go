@@ -65,22 +65,31 @@ const loginPhaseTimeout = 65 * time.Second
 // The CLI starts its 60-second rotation budget before replying "+". Only
 // authorize rotation once we've given it a fresh window to save the result.
 type loginOutput struct {
-	input io.WriteCloser
-	timer *time.Timer
-	data  bytes.Buffer
+	input  io.WriteCloser
+	timer  *time.Timer
+	cancel context.CancelFunc
+	data   bytes.Buffer
 }
 
 func (out *loginOutput) Write(p []byte) (int, error) {
 	if out.input != nil {
 		if !bytes.Equal(p, []byte("+")) || !out.timer.Reset(loginPhaseTimeout) {
+			// Returning a copy error alone leaves cmd.Run waiting for the helper.
+			out.cancel()
+			out.input.Close()
 			return 0, io.ErrUnexpectedEOF
 		}
 		_, err := io.WriteString(out.input, "!")
 		out.input.Close()
 		out.input = nil
-		return len(p), err
+		if err != nil {
+			out.cancel()
+			return 0, err
+		}
+		return len(p), nil
 	}
 	if out.data.Len()+len(p) > 65536 {
+		out.cancel()
 		return 0, io.ErrShortBuffer
 	}
 	return out.data.Write(p)
@@ -107,7 +116,7 @@ func runLogin(baseURL, profile, session string) ([]byte, error) {
 	}
 	timer := time.AfterFunc(loginPhaseTimeout, cancel)
 	defer timer.Stop()
-	out := &loginOutput{input: input, timer: timer}
+	out := &loginOutput{input: input, timer: timer, cancel: cancel}
 	cmd.Stdout = out
 	if _, err := io.WriteString(input, "?"); err != nil {
 		input.Close()
