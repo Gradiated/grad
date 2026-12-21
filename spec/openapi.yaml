@@ -9370,21 +9370,21 @@ components:
       description: "Content-addressed image (<= 5 MiB: PNG, JPEG, WebP) or WAV audio (<= 10 MiB) upload. Also accepts raw
         binary bodies with Content-Type image/png, image/jpeg, image/webp, or audio/wav."
     CreateTrainerRequest:
+      description: On a saved start, omit adapter to inherit its settings or pass kind encoder_full to require an encoder.
       type: object
       properties:
         model:
           type: string
           minLength: 1
           maxLength: 160
-          description: A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.
+          description: A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
         mode:
           $ref: "#/components/schemas/TrainerMode"
         from_artifact:
           type: string
           minLength: 1
           maxLength: 200
-          description: "Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage
-            transition."
+          description: "Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer."
         from_checkpoint:
           type: string
           minLength: 1

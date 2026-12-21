@@ -276,11 +276,11 @@ def op_posts(sender: Any) -> list[Sent]:
 
 
 class EncoderTrainerTests(unittest.TestCase):
-    def test_wrong_trainer_kind_is_closed(self) -> None:
+    def test_wrong_trainer_kind_does_not_abort_a_replay(self) -> None:
         trainer = mock.Mock(adapter={"kind": "lora"})
         with self.assertRaisesRegex(ValueError, "Expected an encoder"):
             tr.EncoderTrainer(trainer)
-        trainer.close.assert_called_once_with(abort=True)
+        trainer.close.assert_not_called()
 
 
 class SeqAndFutures(unittest.TestCase):

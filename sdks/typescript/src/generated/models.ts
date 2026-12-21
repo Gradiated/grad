@@ -379,11 +379,12 @@ export interface CreateTrainerEndpointTokenRequest {
   reasoningEffort?: ReasoningEffort | undefined;
 }
 
+/** On a saved start, omit adapter to inherit its settings or pass kind encoder_full to require an encoder. */
 export interface CreateTrainerRequest {
-  /** A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`. */
+  /** A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
   mode?: TrainerMode | undefined;
-  /** Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition. */
+  /** Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer. */
   fromArtifact?: string | undefined;
   /** Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step. */
   fromCheckpoint?: string | undefined;

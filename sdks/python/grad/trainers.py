@@ -2848,7 +2848,6 @@ class EncoderTrainer:
 
     def __init__(self, trainer: Trainer):
         if trainer.adapter.get("kind") != "encoder_full":
-            trainer.close(abort=True)
             raise ValueError("Expected an encoder trainer.")
         self._trainer = trainer
 
@@ -2902,13 +2901,20 @@ class Trainers(_Resource):
     ) -> EncoderTrainer:
         """Start a full encoder from a catalog model or an encoder artifact."""
         body: dict[str, Any] = {**_start(model), "max_cost_usd": _check_max_cost_usd(max_cost_usd)}
-        if "model" in body:
-            body["adapter"] = {"kind": "encoder_full"}
+        body["adapter"] = {"kind": "encoder_full"}
         return EncoderTrainer(self._create(body, idle_timeout_s, autosave_every, None, None, None, None,
                                            name, idempotency_key))
 
-    def resume_encoder(self, checkpoint: Any, *, max_cost_usd: float, **kwargs: Any) -> EncoderTrainer:
-        return EncoderTrainer(self.resume(checkpoint, max_cost_usd=max_cost_usd, **kwargs))
+    def resume_encoder(
+        self, checkpoint: Any, *, max_cost_usd: float,
+        name: str | None = None, idle_timeout_s: int | None = None, autosave_every: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> EncoderTrainer:
+        """Continue a saved encoder, including gradients and optimizer state."""
+        body = {"from_checkpoint": _checkpoint_id(checkpoint), "max_cost_usd": _check_max_cost_usd(max_cost_usd),
+                "adapter": {"kind": "encoder_full"}}
+        return EncoderTrainer(self._create(body, idle_timeout_s, autosave_every, None, None, None, None,
+                                           name, idempotency_key))
 
     def create(
         self,

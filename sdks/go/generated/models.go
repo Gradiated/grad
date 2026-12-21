@@ -649,12 +649,12 @@ const (
 	CreateTrainerEndpointTokenRequestThinkingOff  CreateTrainerEndpointTokenRequestThinking = "off"
 )
 
-// CreateTrainerRequest is generated from the OpenAPI schema.
+// CreateTrainerRequest On a saved start, omit adapter to inherit its settings or pass kind encoder_full to require an encoder.
 type CreateTrainerRequest struct {
-	// Model A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.
+	// Model A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
 	Model *string      `json:"model,omitempty"`
 	Mode  *TrainerMode `json:"mode,omitempty"`
-	// FromArtifact Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition.
+	// FromArtifact Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer.
 	FromArtifact *string `json:"from_artifact,omitempty"`
 	// FromCheckpoint Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step.
 	FromCheckpoint *string         `json:"from_checkpoint,omitempty"`

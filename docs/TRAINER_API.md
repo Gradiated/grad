@@ -280,7 +280,9 @@ with Grad().trainers.create_encoder(max_cost_usd=1) as encoder:
 ```
 
 For HTTP clients use the same trainer routes with `adapter={"kind":"encoder_full"}`
-and a catalog model. Send `data` as pairs or triplets and
+and a catalog model. On a saved start, pass the same adapter with `from_artifact`
+or `from_checkpoint` to reject non-encoders before billing or idempotent replay.
+Send `data` as pairs or triplets and
 `loss={"type":"infonce","temp":0.05}` to `forward_backward`. Send an array of
 `{"query":"..."}` in `data` to `forward` to receive ordered `embeddings`.
 The cap is 512 rows and 1,024 total texts per operation. Supply a numeric

@@ -55,6 +55,15 @@ class TrainerLiveTests(_LiveCase):
         with client.trainers.create_encoder(artifact, max_cost_usd=1) as t:
             self.assertEqual(t.embed(texts).result().embeddings, after)
 
+    def test_encoder_rejects_lora_before_replaying(self) -> None:
+        client = Grad()
+        with client.trainers.create(LLM, max_cost_usd=1) as trainer:
+            saved = trainer.save_state().result()
+        with client.trainers.resume(saved, max_cost_usd=1, idempotency_key="resume-lora") as trainer:
+            with self.assertRaises(grad.GradAPIError):
+                client.trainers.resume_encoder(saved, max_cost_usd=1, idempotency_key="resume-lora")
+            self.assertTrue(trainer.save_state().result().id)
+
     def test_a_training_loop_samples_saves_exports_and_resumes(self) -> None:
         # docs: TRAINER_API.md "Quick look" (the tiny model, a cap of $1)
         client = Grad()

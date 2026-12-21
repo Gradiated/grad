@@ -185,12 +185,15 @@ async fn create(
             "total_steps",
         ],
     )?;
+    // On a saved start, encoder_full asserts the session kind without
+    // overriding any saved settings. Reject mismatches before billing or replay.
+    let expect_encoder = body["adapter"] == json!({"kind": "encoder_full"});
     if ["model", "from_artifact", "from_checkpoint"]
         .iter()
         .filter(|k| body.get(**k).is_some())
         .count()
         != 1
-        || (body.get("model").is_none() && body.get("adapter").is_some())
+        || (body.get("model").is_none() && body.get("adapter").is_some() && !expect_encoder)
     {
         return Err(Problem::invalid(
             "Choose one model, artifact or checkpoint. Saved adapters keep their settings.",
@@ -271,6 +274,11 @@ async fn create(
             body[key] = checkpoint[key].clone();
         }
         body["from_artifact"] = checkpoint["from_artifact_id"].clone();
+    }
+    if expect_encoder && body["adapter"]["kind"] != "encoder_full" {
+        return Err(Problem::invalid(
+            "Expected an encoder artifact or checkpoint.",
+        ));
     }
     let entry = state
         .models
