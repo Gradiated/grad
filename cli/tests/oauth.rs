@@ -1994,6 +1994,7 @@ fn sdk_credential_matches_the_once_normalized_profile_path() {
 
 #[test]
 fn sdk_credential_distinguishes_outages_from_refusals() {
+    #[track_caller]
     fn check(reply: impl Fn() -> Reply + Send + Sync + 'static, replace: bool, exit: i32) {
         let sb = Sandbox::new("sdk-endpoint");
         let path = sb.config_path();
@@ -2030,6 +2031,17 @@ fn sdk_credential_distinguishes_outages_from_refusals() {
         },
         false,
         6,
+    );
+    // A malformed status line or invalid chunk size is a protocol failure.
+    check(|| Reply::json(1000, json!({})), false, 1);
+    check(
+        || Reply::Stream {
+            status: 200,
+            headers: vec![("transfer-encoding".into(), "chunked".into())],
+            chunks: vec![(Duration::ZERO, b"X\r\n".to_vec())],
+        },
+        false,
+        1,
     );
     check(|| Reply::bytes(200, vec![], b"{".to_vec()), false, 1);
 }

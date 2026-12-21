@@ -3,7 +3,8 @@
 use crate::{cli::Global, oauth};
 use serde::Deserialize;
 use std::{
-    io::{IsTerminal, Read, Write},
+    error::Error,
+    io::{ErrorKind, IsTerminal, Read, Write},
     process::ExitCode,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
@@ -13,6 +14,35 @@ use std::{
 struct Credential {
     access_token: String,
     expires_in: u64,
+}
+
+// Request and body errors also include malformed HTTP. Only allow cached
+// grants for known transport interruptions, never for a protocol error.
+fn interrupted(err: &reqwest::Error) -> bool {
+    if err.is_timeout() || err.is_connect() {
+        return true;
+    }
+    let mut cause = err.source();
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return true;
+        }
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                ErrorKind::UnexpectedEof
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+                    | ErrorKind::TimedOut
+            );
+        }
+        cause = error.source();
+    }
+    false
 }
 
 // Only an explicit token rejection warrants rotating the CLI login. A proxy
@@ -213,8 +243,7 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
             .await
         {
             Ok(response) => response,
-            // Request errors include a connection closed before headers arrive.
-            Err(err) if err.is_request() || err.is_timeout() => return unavailable(),
+            Err(err) if interrupted(&err) => return unavailable(),
             Err(_) => return Err(()),
         };
         if matches!(
@@ -232,13 +261,11 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
         if response.status() != reqwest::StatusCode::OK {
             return Err(());
         }
-        // An interrupted download can be retried. A complete but malformed
-        // reply must never authorize fallback.
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(_) => return unavailable(),
+        let grant = match response.json::<Credential>().await {
+            Ok(grant) => grant,
+            Err(err) if interrupted(&err) => return unavailable(),
+            Err(_) => return Err(()),
         };
-        let grant: Credential = serde_json::from_slice(&body).map_err(|_| ())?;
         if !(1..=300).contains(&grant.expires_in)
             || !grant.access_token.starts_with("grada_")
             || grant.access_token == token
