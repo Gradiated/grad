@@ -246,7 +246,8 @@ fn could_match_grad(quoted: &str) -> bool {
 fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let promql = without_comments(promql);
     let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
-    let label = r#"[A-Za-z_][A-Za-z0-9_]*|"(?:[^"\\]|\\.)*""#;
+    // A label name is an identifier or, in Prometheus 3, any string literal.
+    let label = format!(r"[A-Za-z_][A-Za-z0-9_]*|{literal}");
     let matcher = Regex::new(&format!(r"({label})\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
     // Prometheus 3 reads a quoted name whole (`{"grad_x.y"}`, `__name__="grad_x.y"`);
     // one with a `$` is a template, not a name.
@@ -258,7 +259,11 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let escaped = "write a quoted series name without escapes";
     let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
     for found in matcher.captures_iter(&promql) {
-        let name = found[1].trim_matches('"') == "__name__";
+        // An escape could spell `__name__`, so a quoted label name can't use one.
+        if found[1].contains('\\') {
+            return Err("write a quoted label name without escapes");
+        }
+        let name = found[1].trim_matches(['"', '\'', '`']) == "__name__";
         match (name, &found[2]) {
             (true, "=~") if could_match_grad(&found[3]) => {
                 return Err("match a grad_ series by its exact __name__, not by regex")
@@ -549,7 +554,11 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
     assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
     assert!(series(r#"{__name__=~"up\x7cgrad_jobs_openn"}"#).is_err());
-    assert!(series(r#"{__name__="\x67rad_x"} or {"\x67rad_y"}"#).is_err());
+    assert!(series(r#"{__name__="\x67rad_x"}"#).is_err());
+    assert!(series(r#"{"\x67rad_y"}"#).is_err());
+    assert!(series(r#"{"__n\x61me__"=~"grad_.*"}"#).is_err());
+    let quoted = r#"grad_jobs{'service.name'="grad_api", `__name__`!="grad_old"}"#;
+    assert_eq!(read(quoted), ["grad_jobs"]);
     assert_eq!(
         read(r#"sum({"grad_queue{legacy}"})"#),
         ["grad_queue{legacy}"]
