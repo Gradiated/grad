@@ -801,6 +801,7 @@ fn scrape_budget(headers: &HeaderMap) -> Duration {
     headers
         .get("x-prometheus-scrape-timeout-seconds")
         .and_then(|value| value.to_str().ok()?.trim().parse::<f64>().ok())
+        .filter(|seconds| *seconds > 0.)
         .and_then(|seconds| Duration::try_from_secs_f64(seconds * 0.8).ok())
         .map_or(SNAPSHOT_BUDGET, |budget| budget.min(SNAPSHOT_BUDGET))
 }
@@ -1139,7 +1140,7 @@ mod tests {
         assert_eq!(budget("5"), Duration::from_secs(4));
         assert_eq!(budget("0.5"), Duration::from_millis(400));
         assert_eq!(budget("60"), SNAPSHOT_BUDGET);
-        for invalid in ["-1", "NaN", "inf", "1e400", "ten"] {
+        for invalid in ["0", "-1", "NaN", "inf", "1e400", "ten"] {
             assert_eq!(budget(invalid), SNAPSHOT_BUDGET, "{invalid}");
         }
     }

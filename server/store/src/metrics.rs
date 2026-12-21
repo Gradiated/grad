@@ -297,18 +297,19 @@ impl Budget {
     }
 
     /// Runs a `query_typed` query with what is left of the budget as its
-    /// statement_timeout, sent together in one round trip. A spent budget
-    /// sends nothing: running out of time is no database failure.
+    /// statement_timeout, sent together in one round trip. A budget with less
+    /// than a millisecond left sends nothing: running out of time is no
+    /// database failure.
     async fn run<T>(
         &self,
         tx: &Transaction<'_>,
         query: impl Future<Output = Result<T, PgError>>,
     ) -> Result<T, StoreError> {
-        let left = self.left();
-        if left.is_zero() {
+        let left = self.left().as_millis();
+        if left == 0 {
             return Err(StoreError::Unavailable);
         }
-        let timeout = format!("SET LOCAL statement_timeout = {}", left.as_millis().max(1));
+        let timeout = format!("SET LOCAL statement_timeout = {left}");
         // `join` polls the SET first, so PostgreSQL gets it first, and waits
         // for both: each is recorded with its own outcome.
         let (set, rows) = self.answered(join(tx.control(&timeout), query)).await?;
@@ -339,6 +340,23 @@ impl Store {
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
         }
+        for row in budget.run(&client, client.query_typed("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
+            coalesce(max(consecutive_failures),0)::int,
+            (max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL))::float8
+            FROM grad_sources GROUP BY provider",&[])).await?{
+            snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
+        }
+        // As v0.4.2: a view's empty version waits for its filter, not a fold.
+        snapshot.unfolded_age = budget.run(&client, client.query_typed_one(
+            "SELECT extract(epoch FROM now()-min(v.created_at))::float8 FROM grad_dataset_versions v
+             WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
+               WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
+            &[],
+        ))
+        .await?
+        .try_get(0)?;
+        // grad_jobs goes last, so the snapshot holds its lock only through its
+        // own query: DDL queued behind that lock blocks every job query.
         let rows=budget.run(&client, client.query_typed("WITH jobs AS (
             SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
               CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
@@ -426,21 +444,6 @@ impl Store {
                 }
             }
         }
-        for row in budget.run(&client, client.query_typed("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
-            coalesce(max(consecutive_failures),0)::int,
-            (max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL))::float8
-            FROM grad_sources GROUP BY provider",&[])).await?{
-            snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
-        }
-        // As v0.4.2: a view's empty version waits for its filter, not a fold.
-        snapshot.unfolded_age = budget.run(&client, client.query_typed_one(
-            "SELECT extract(epoch FROM now()-min(v.created_at))::float8 FROM grad_dataset_versions v
-             WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
-               WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
-            &[],
-        ))
-        .await?
-        .try_get(0)?;
         budget.answered(client.commit()).await??;
         drop(session);
         futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {

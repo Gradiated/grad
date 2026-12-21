@@ -48,6 +48,19 @@ struct Cut {
     fired: AtomicBool,
     /// A statement it dropped was counted as the failure.
     counted: AtomicBool,
+    /// The watchdog this one runs inside, if any.
+    outer: Option<Arc<Cut>>,
+}
+
+impl Cut {
+    /// The innermost watchdog around a statement that gave up, if one did.
+    fn fired(&self) -> Option<&Cut> {
+        if self.fired.load(Ordering::Relaxed) {
+            Some(self)
+        } else {
+            self.outer.as_deref()?.fired()
+        }
+    }
 }
 
 tokio::task_local! {
@@ -58,7 +71,10 @@ tokio::task_local! {
 /// connection that never reaches its statement_timeout. When it fires, the
 /// statements or checkout in flight are one failed query.
 pub(crate) async fn watchdog<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
-    let cut = Arc::new(Cut::default());
+    let cut = Arc::new(Cut {
+        outer: CUT_OFF.try_with(Arc::clone).ok(),
+        ..Cut::default()
+    });
     let mut work = std::pin::pin!(CUT_OFF.scope(cut.clone(), work));
     let done = tokio::time::timeout(limit, work.as_mut()).await.ok();
     // `work` drops after this, inside its scope, where its statements see it.
@@ -96,9 +112,8 @@ impl Drop for InFlight<'_> {
             return;
         }
         let cut = CUT_OFF.try_with(|cut| {
-            cut.fired
-                .load(Ordering::Relaxed)
-                .then(|| cut.counted.swap(true, Ordering::Relaxed))
+            cut.fired()
+                .map(|cut| cut.counted.swap(true, Ordering::Relaxed))
         });
         match cut {
             Ok(Some(counted)) => {
@@ -329,6 +344,15 @@ mod tests {
             );
             assert_eq!(counts(stalled).await, (1, 1, 0));
         }
+        // An outer watchdog that gives up fails what an inner one runs.
+        let nested = watchdog(
+            Duration::ZERO,
+            watchdog(
+                Duration::from_secs(60),
+                timed(Kind::Query, None, pending::<Result<(), ()>>()),
+            ),
+        );
+        assert_eq!(counts(nested).await, (1, 1, 0));
         // Statements sent together and stalled together are one failure.
         let both = watchdog(
             Duration::ZERO,
