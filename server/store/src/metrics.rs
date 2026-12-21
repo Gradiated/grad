@@ -321,12 +321,39 @@ impl Store {
         // Its statement_timeout must not reach the pool: the session is only
         // pooled again once it is reset.
         session.close_on_drop();
+        let result = self.snapshot_queries(&session, by_workspace).await;
+        // After an error PostgreSQL returned, the session still answers, so
+        // it is reset too. After a watchdog, or with the connection gone, it
+        // is closed.
+        if matches!(result, Ok(_) | Err(StoreError::Query(_))) {
+            let reset = session.control("RESET statement_timeout");
+            if let Some(Ok(())) = crate::db::watchdog(Duration::from_secs(5), reset).await {
+                session.pool_on_drop();
+            }
+        }
+        drop(session);
+        let (mut snapshot, mut leased) = result?;
+        futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
+            leased
+                .remove(kind)
+                .map(|attempts| self.worker_stats(attempts, entry))
+        }))
+        .await;
+        Ok(snapshot)
+    }
+
+    /// The snapshot's queries, and the attempts each kind's workers lease.
+    async fn snapshot_queries(
+        &self,
+        session: &Client,
+        by_workspace: bool,
+    ) -> Result<(Snapshot, BTreeMap<String, Vec<String>>), StoreError> {
         let budget = Budget::start();
         let mut snapshot = Snapshot::default();
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
         }
-        let (rows, taken)=budget.run(&session, session.query_typed("WITH jobs AS (
+        let (rows, taken)=budget.run(session, session.query_typed("WITH jobs AS (
             SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
               CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
                    WHEN j.status='queued' AND j.waiting_on IS NOT NULL THEN 'blocked'
@@ -417,7 +444,7 @@ impl Store {
         // later it was sent.
         snapshot.taken = taken;
         let shift = |sent: Instant| sent.duration_since(taken).as_secs_f64();
-        let (rows, sent) = budget.run(&session, session.query_typed("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
+        let (rows, sent) = budget.run(session, session.query_typed("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
             coalesce(max(consecutive_failures),0)::int,
             (max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL))::float8
             FROM grad_sources GROUP BY provider",&[])).await?;
@@ -434,7 +461,7 @@ impl Store {
             });
         }
         // As v0.4.2: a view's empty version waits for its filter, not a fold.
-        let (row, sent) = budget.run(&session, session.query_typed_one(
+        let (row, sent) = budget.run(session, session.query_typed_one(
             "SELECT extract(epoch FROM now()-min(v.created_at))::float8 FROM grad_dataset_versions v
              WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
                WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
@@ -444,18 +471,7 @@ impl Store {
         snapshot.unfolded_age = row
             .try_get::<_, Option<f64>>(0)?
             .map(|age| age - shift(sent));
-        budget
-            .answered(session.control("RESET statement_timeout"))
-            .await??;
-        session.pool_on_drop();
-        drop(session);
-        futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
-            leased
-                .remove(kind)
-                .map(|attempts| self.worker_stats(attempts, entry))
-        }))
-        .await;
-        Ok(snapshot)
+        Ok((snapshot, leased))
     }
 }
 
@@ -521,6 +537,42 @@ mod tests {
         assert_eq!(counts, (1, 1, 0));
         admin
             .batch_execute(&format!("DROP TABLE {table}"))
+            .await
+            .unwrap();
+    }
+
+    /// A snapshot that PostgreSQL failed still resets its session for the
+    /// pool: the next checkout gets the same backend.
+    #[tokio::test]
+    async fn a_failed_snapshot_keeps_its_session() {
+        let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+            return;
+        };
+        let admin = Store::connect_lazy(&url).unwrap().db().await.unwrap();
+        let schema = crate::new_id("grad_empty");
+        admin
+            .batch_execute(&format!("CREATE SCHEMA {schema}"))
+            .await
+            .unwrap();
+        let mut empty = url::Url::parse(&url).unwrap();
+        empty
+            .query_pairs_mut()
+            .append_pair("options", &format!("-csearch_path={schema}"));
+        let store = Store::from_pool(crate::connection::pool(empty.as_str(), 1).unwrap()).unwrap();
+        let backend = || async {
+            let session = store.db().await.unwrap();
+            let row = session
+                .query_one("SELECT pg_backend_pid()", &[])
+                .await
+                .unwrap();
+            row.get::<_, i32>(0)
+        };
+        let before = backend().await;
+        let failed = store.metrics_snapshot(false).await;
+        assert!(matches!(failed, Err(StoreError::Query(ref code)) if code == "42P01"));
+        assert_eq!(backend().await, before);
+        admin
+            .batch_execute(&format!("DROP SCHEMA {schema}"))
             .await
             .unwrap();
     }
