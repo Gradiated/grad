@@ -36,15 +36,6 @@ const NOT_EXPORTED: &[(&str, &str)] = &[
     ),
     ("grad_checkpoints_total", "gradiated-internal#189"),
     (
-        "grad_db_query_duration_seconds_bucket",
-        "gradiated-internal#190",
-    ),
-    (
-        "grad_db_query_duration_seconds_count",
-        "gradiated-internal#190",
-    ),
-    ("grad_db_query_errors_total", "gradiated-internal#190"),
-    (
         "grad_storage_operation_duration_seconds_bucket",
         "gradiated-internal#191",
     ),
