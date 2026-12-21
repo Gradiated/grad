@@ -257,9 +257,9 @@ impl Reviewer {
     ) -> Result<Option<Worker>> {
         let start = Instant::now();
         let reply = Self::call(client, url, own, token).await;
-        lock(self.reviews)
-            .duration
-            .observe(start.elapsed().as_secs_f64());
+        // Stop the clock first, so waiting for the lock isn't billed to Kubernetes.
+        let seconds = start.elapsed().as_secs_f64();
+        lock(self.reviews).duration.observe(seconds);
         Ok(self.principal(&reply?["status"]))
     }
 
