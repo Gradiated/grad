@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -160,7 +161,9 @@ class ImportWaitTests(unittest.TestCase):
             return httpx.Response(200, json={**RUNNING, "status": "completed"})
 
         with Grad(api_key="grad_test_key", _http_transport=httpx.MockTransport(send), _env={}, timeout=3) as client:
-            self.assertEqual(client.imports.wait("imp_1", timeout=float("inf")).status, "completed")
+            for timeout in (float("inf"), threading.TIMEOUT_MAX * 2):
+                with self.subTest(timeout=timeout):
+                    self.assertEqual(client.imports.wait("imp_1", timeout=timeout).status, "completed")
 
     def test_retry_after_applies_to_transport_and_poll_retries(self) -> None:
         for retries in (0, 2):
@@ -187,3 +190,75 @@ class ImportWaitTests(unittest.TestCase):
         with client:
             self.assertEqual(client.imports.wait("imp_1", timeout=2).status, "completed")
         self.assertEqual(sender.paths(), [STATUS, STATUS])
+
+    def test_deadline_during_close_cannot_shutdown_a_released_socket(self) -> None:
+        from unittest.mock import Mock
+
+        closing = threading.Event()
+        resume = threading.Event()
+        finished = threading.Event()
+        network = Mock()
+        traces = []
+
+        class Body(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"{}"
+
+            def close(self) -> None:
+                closing.set()
+                resume.wait(3)
+                finished.set()
+
+        def send(request: httpx.Request) -> httpx.Response:
+            traces.append(request.extensions["trace"])
+            return httpx.Response(200, stream=Body(), extensions={"network_stream": network})
+
+        with Grad(api_key="grad_test_key", _http_transport=httpx.MockTransport(send), _env={}) as client:
+            try:
+                with self.assertRaises(WaitTimeoutError):
+                    client.imports.wait("imp_1", timeout=0.3)
+                self.assertTrue(closing.is_set())
+                network.get_extra_info.return_value.shutdown.assert_not_called()
+                trace = traces[0]
+                trace("http11.response_closed.started", {})
+                for event in ("connection.connect_tcp.started", "connection.start_tls.started"):
+                    with self.assertRaises(TimeoutError):
+                        trace(event, {})
+            finally:
+                resume.set()
+                finished.wait(2)
+
+    def test_deadline_cancels_trickling_headers_through_a_proxy(self) -> None:
+        from grad.deployed import Slots, timed_request
+
+        disconnected = threading.Event()
+        stop = threading.Event()
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                try:
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nX-Trickle: ")
+                    while not stop.wait(0.025):
+                        self.wfile.write(b"x")
+                except ConnectionError:
+                    disconnected.set()
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            proxy = httpx.HTTPTransport(proxy=f"http://127.0.0.1:{server.server_port}")
+            try:
+                with httpx.Client(mounts={"http://": proxy}, trust_env=False) as http:
+                    with self.assertRaises(TimeoutError):
+                        timed_request(
+                            http, "GET", "http://example.test/status", headers={}, content=None,
+                            deadline=time.monotonic() + 0.3, slots=Slots(1), attempt_timeout=2,
+                        )
+                    self.assertTrue(disconnected.wait(1))
+            finally:
+                stop.set()
+                server.shutdown()
+                thread.join()

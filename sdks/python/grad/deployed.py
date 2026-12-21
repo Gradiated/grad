@@ -111,7 +111,7 @@ class Slots:
                 left = None if deadline is None else deadline - time.monotonic()
                 if left is not None and left <= 0:
                     raise TimeoutError("timed out waiting for a request slot")
-                self._cond.wait(left)
+                self._cond.wait(None if left is None else min(left, threading.TIMEOUT_MAX))
             self._used += 1
         return time.monotonic() - started
 
@@ -191,7 +191,7 @@ def timed_request(
             if state["closing"] or state["done"]:
                 return  # The connection is back in the pool, or about to be: not ours to close.
             resp, extensions = state["response"], state["extensions"]
-            stream = resp.extensions.get("network_stream") if resp is not None else _pending_stream(http, extensions)
+            stream = resp.extensions.get("network_stream") if resp is not None else _pending_stream(http, url, extensions)
             _shutdown_stream(stream)
 
     def send() -> httpx.Response:
@@ -205,7 +205,10 @@ def timed_request(
                 used["connected"] |= ".connect_" in event  # connect_tcp, connect_unix_socket, socks.connect_tcp
                 # Stop before writing, but never interrupt httpcore's response_closed
                 # or other cleanup events: they release the connection to the pool.
-                if state["killed"] and event.endswith(".send_request_headers.started"):
+                if state["killed"] and event.endswith((
+                    ".connect_tcp.started", ".connect_unix_socket.started",
+                    ".start_tls.started", ".send_request_headers.started",
+                )):
                     raise TimeoutError("timed out")
 
             left = limit - time.monotonic()
@@ -231,12 +234,16 @@ def timed_request(
             try:
                 with lock:
                     state["response"] = resp
+                    state["closing"] = resp.is_closed
                 if resp.is_stream_consumed:  # Already read (a mock transport).
                     outcome["value"] = resp
                     return
                 body = bytearray()
                 try:
-                    for chunk in resp.iter_raw():
+                    # iter_raw() closes on exhaustion. Keep ownership until the
+                    # finally block marks the socket off limits to kill().
+                    assert isinstance(resp.stream, httpx.SyncByteStream)
+                    for chunk in resp.stream:
                         body += chunk
                         if state["killed"] or time.monotonic() >= limit:
                             raise TimeoutError("timed out")
@@ -272,7 +279,12 @@ def timed_request(
     except BaseException:
         slots.release()
         raise
-    worker.join(max(0.0, deadline - time.monotonic()))
+    # Platform locks limit individual waits even for a finite deadline.
+    while worker.is_alive():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        worker.join(min(remaining, threading.TIMEOUT_MAX))
     if worker.is_alive():
         # The caller gives up now; the request drains if a place is free, else it stops.
         with lock:
@@ -292,18 +304,26 @@ def timed_request(
     return outcome["value"], deadline
 
 
-def _pending_stream(http: httpx.Client, extensions: Any) -> Any:
+def _pending_stream(http: httpx.Client, url: str, extensions: Any) -> Any:
     """The network stream of the pooled connection carrying the request whose extensions are
     ``extensions`` before its response arrives (httpcore internals; ``None`` when it can't be
     found: another transport, or no connection yet)."""
     if extensions is None:
         return None
     try:
-        pool = http._transport._pool  # type: ignore[attr-defined]
+        # Select the same mount as HTTPX, including environment proxies.
+        transport = http._transport_for_url(httpx.URL(url))
+        pool = transport._pool  # type: ignore[attr-defined]
         for pending in list(pool._requests):
             if pending.request.extensions is extensions:
-                connection = getattr(pending.connection, "_connection", None)
-                return getattr(connection, "_network_stream", None)
+                # A forwarding proxy wraps the HTTP connection one level deeper.
+                connection = pending.connection
+                for _ in range(3):
+                    stream = getattr(connection, "_network_stream", None)
+                    if stream is not None:
+                        return stream
+                    connection = getattr(connection, "_connection", None)
+                return None
     except Exception:  # noqa: BLE001 - best effort: the phase timeouts still bound the request
         return None
     return None
