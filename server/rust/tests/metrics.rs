@@ -176,20 +176,40 @@ fn without_comments(promql: &str) -> String {
     out
 }
 
+/// The `grad_` series a PromQL query reads: names outside strings and `#`
+/// comments, and the value of each `__name__="…"` matcher. A `__name__` regex
+/// can't be checked, so it's an error.
+fn series(promql: &str) -> Result<Vec<String>, &'static str> {
+    let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
+    let by_name = Regex::new(&format!(r"\b__name__\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
+    let promql = without_comments(promql);
+    let mut names = Vec::new();
+    for found in by_name.captures_iter(&promql) {
+        let value = &found[2][1..found[2].len() - 1];
+        match &found[1] {
+            "=" => names.push(value.to_owned()),
+            "=~" if value.contains("grad_") => return Err("match __name__ exactly, not by regex"),
+            _ => {}
+        }
+    }
+    let code = Regex::new(literal).unwrap().replace_all(&promql, "\"\"");
+    let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
+    names.extend(metric.find_iter(&code).map(|m| m.as_str().to_owned()));
+    Ok(names)
+}
+
 /// Every `grad_` series in the PromQL of the chart's rendered alerts and KEDA
 /// queries and of the dashboard, except the workers' `grad_trainer_*`, with the
 /// alert, ScaledObject or panel that reads it. A recording rule fails the test.
 fn referenced() -> BTreeMap<String, BTreeSet<String>> {
-    let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
     let mut refs = BTreeMap::<String, BTreeSet<String>>::new();
     let mut read = |file: &str, place: &str, expr: &str| {
-        let expr = without_comments(expr);
-        let names = metric
-            .find_iter(&expr)
-            .map(|m| m.as_str())
-            .filter(|n| !n.starts_with("grad_trainer_"));
-        for name in names {
-            refs.entry(name.into())
+        let names = series(expr).unwrap_or_else(|e| panic!("{file} ({place}): {e}"));
+        for name in names
+            .into_iter()
+            .filter(|n| !n.starts_with("grad_trainer_"))
+        {
+            refs.entry(name)
                 .or_default()
                 .insert(format!("{file} ({place})"));
         }
@@ -316,7 +336,10 @@ fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, exported: &BTreeS
     let listed = |name: &str| NOT_EXPORTED.iter().any(|(entry, _)| *entry == name);
     let mut problems = Vec::new();
     for (name, places) in refs {
-        if !exported.contains(name) && !listed(name) {
+        // A scaler's `or vector(0)` turns a missing series into no work, so a
+        // KEDA query is never excused.
+        let scaler = places.iter().any(|p| p.contains("keda-scaledobject.yaml"));
+        if !exported.contains(name) && (scaler || !listed(name)) {
             let places = places.iter().cloned().collect::<Vec<_>>().join("\n    ");
             problems.push(format!(
                 "{name} is not exported, but these read it:\n    {places}"
@@ -340,6 +363,20 @@ fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, exported: &BTreeS
         "Alerts and dashboards must read only exported metrics (see CONTRIBUTING.md):\n{}",
         problems.join("\n")
     );
+}
+
+#[test]
+fn label_values_are_not_reads() {
+    let read = |promql| series(promql).unwrap();
+    assert_eq!(
+        read(r#"sum(grad_jobs_open{job="grad_api"})"#),
+        ["grad_jobs_open"]
+    );
+    assert_eq!(
+        read(r#"{__name__="grad_jobs", kind='grad_x'}"#),
+        ["grad_jobs"]
+    );
+    assert!(series(r#"{__name__=~"grad_jobs.*"}"#).is_err());
 }
 
 #[test]
