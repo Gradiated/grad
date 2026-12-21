@@ -253,11 +253,11 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let matcher = Regex::new(&format!(r"({label})\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
     // A string literal without its delimiters.
     let inside = |quoted: &str| quoted[1..quoted.len() - 1].to_owned();
-    // Prometheus 3 reads a quoted name whole (`{"grad_x.y"}`, `__name__="grad_x.y"`);
-    // one with a `$` is a template, not a name.
+    // Prometheus 3 reads a quoted name whole and literally (`{"grad_x.y"}`,
+    // `__name__="grad_x$"`), so a templated one fails rather than going unread.
     let quoted = |value: &str| {
         let value = inside(value);
-        (value.starts_with("grad_") && !value.contains('$')).then_some(value)
+        value.starts_with("grad_").then_some(value)
     };
     // An escape could spell any name, so a quoted name may not use one.
     let escaped = "write a quoted series name without escapes";
@@ -560,6 +560,8 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__="\x67rad_x"}"#).is_err());
     assert!(series(r#"{"\x67rad_y"}"#).is_err());
     assert!(series(r#"{"__n\x61me__"=~"grad_.*"}"#).is_err());
+    let dollar = r#"{__name__="grad_jobs_open$"} or {"grad_${kind}"}"#;
+    assert_eq!(read(dollar), ["grad_jobs_open$", "grad_${kind}"]);
     let inner = r#"{"grad_jobs_open'team'='ops'"}"#;
     assert_eq!(read(inner), ["grad_jobs_open'team'='ops'"]);
     assert_eq!(
