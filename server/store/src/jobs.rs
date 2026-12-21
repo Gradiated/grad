@@ -10,7 +10,7 @@ use crate::{
     events::event,
     new_id,
     outcomes::{self, Failure, Finished},
-    text, DatasetRecords, Store, StoreError,
+    text, timing, DatasetRecords, Store, StoreError,
 };
 
 pub struct Claim {
@@ -333,14 +333,15 @@ impl Store {
             return Ok(None);
         };
         let row = tx.query_one(
-            "UPDATE grad_jobs j SET status='running', worker_id=$1,attempt=attempt+1,lease_seconds=120,
+            &format!("UPDATE grad_jobs j SET status='running', worker_id=$1,attempt=attempt+1,lease_seconds=120,
                 lease_expires_at=now()+interval '120 seconds', updated_at=now()
             FROM grad_runs r WHERE j.id=$2 AND r.id=j.id
             RETURNING j.id,j.workspace_id,j.attempt,r.resolved_config,r.dataset_id,r.dataset_version,
                 CASE WHEN r.max_cost_usd IS NOT NULL THEN greatest(0,
                   r.max_cost_usd-(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000) END,
-                r.price_per_million_tokens,r.current_step,j.max_attempts",
+                r.price_per_million_tokens,r.current_step,j.max_attempts,{}", timing::columns("j")),
             &[&worker_id, &id]).await?;
+        let timed = timing::Timed::claim(&row)?;
         let mut claim = Claim {
             id: row.try_get(0)?,
             workspace_id: row.try_get(1)?,
@@ -378,6 +379,7 @@ impl Store {
         )
         .await?;
         outcomes::commit(tx, expired).await?;
+        timed.record();
         drop(client);
         if claim.max_cost_usd == Some(0.) {
             self.stop_budget(&claim).await?;

@@ -1,6 +1,6 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
-//! Job outcomes and queries are counted in this process, per replica.
+//! Job outcomes, claims and queries are counted in this process, per replica.
 use crate::{db::Client, Store, StoreError};
 use deadpool_postgres::tokio_postgres::{types::Type, Error as PgError};
 use futures_util::future::join;
@@ -67,6 +67,12 @@ pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
 /// grad_job_duration_seconds buckets, from minutes of setup to two days.
 pub const JOB_DURATION_BUCKETS: &[f64] = &[
     10., 30., 60., 300., 600., 1800., 3600., 7200., 14400., 28800., 86400., 172800.,
+];
+
+/// grad_job_claim_latency_seconds buckets: from a job becoming claimable to
+/// its first claim, waiting for a worker.
+pub const CLAIM_LATENCY_BUCKETS: &[f64] = &[
+    1., 5., 15., 30., 60., 120., 300., 600., 1800., 3600., 7200., 21600., 86400.,
 ];
 
 /// A Prometheus histogram: observations per bucket (not cumulative), with
@@ -224,6 +230,30 @@ pub(crate) fn count_checkpoint(recipe_kind: &str, reason: &'static str) {
         .unwrap_or_else(PoisonError::into_inner)
         .entry((recipe_kind.to_owned(), reason))
         .or_default() += 1;
+}
+
+/// Claims by kind: attempts, and first claims' waits.
+#[derive(Clone, Debug, Default)]
+pub struct JobTimings {
+    pub attempts: BTreeMap<String, u64>,
+    pub claim_latency: BTreeMap<String, Histogram>,
+}
+
+static TIMINGS: Mutex<JobTimings> = Mutex::new(JobTimings {
+    attempts: BTreeMap::new(),
+    claim_latency: BTreeMap::new(),
+});
+
+/// The claims this process has counted since it started.
+pub fn job_timings() -> JobTimings {
+    TIMINGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn time(f: impl FnOnce(&mut JobTimings)) {
+    f(&mut TIMINGS.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
