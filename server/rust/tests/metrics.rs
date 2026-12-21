@@ -215,6 +215,24 @@ fn without_comments(promql: &str) -> String {
     out
 }
 
+/// Whether a `__name__` regex (quotes included) might match a `grad_` name.
+/// Prometheus anchors it, so one that starts with another literal can't, as
+/// long as it has no alternation.
+fn could_match_grad(quoted: &str) -> bool {
+    let pattern = &quoted[1..quoted.len() - 1];
+    let literal: String = pattern
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
+        .collect();
+    let next = pattern[literal.len()..].chars().next();
+    // A quantifier after the literal makes its last character optional.
+    let literal = match next {
+        Some('?' | '*' | '{') => &literal[..literal.len().saturating_sub(1)],
+        _ => &literal[..],
+    };
+    pattern.contains('|') || literal.starts_with("grad_") || "grad_".starts_with(literal)
+}
+
 /// The `grad_` series a PromQL query reads: every `grad_` name outside `#`
 /// comments, so a quoted `{"grad_x"}` and `__name__="grad_x"` count. Label
 /// matchers' values don't, nor a negative `__name__` matcher's, nor grad's API
@@ -229,7 +247,9 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     for found in matcher.captures_iter(&promql) {
         let name = found[1].trim_matches('"') == "__name__";
         match (name, &found[2]) {
-            (true, "=~") => return Err("match __name__ exactly, not by regex"),
+            (true, "=~") if could_match_grad(&found[3]) => {
+                return Err("match a grad_ series by its exact __name__, not by regex")
+            }
             (true, "=") => {}
             _ => {
                 let all = found.get(0).unwrap();
@@ -474,6 +494,12 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     let key = r#"label_replace(grad_jobs, "key", "grad_0123456789abcdef0123456789abcdef0123456789abcdef", "", "")"#;
     assert_eq!(read(key), ["grad_jobs"]);
     assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
+    assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
+    assert!(series(r#"{__name__=~"g?kube_.*"}"#).is_err());
+    assert_eq!(
+        read(r#"{__name__=~"kube_deployment_.*"}"#),
+        Vec::<String>::new()
+    );
     assert!(series(r#"{"__name__"=~"grad_.*"}"#).is_err());
 }
 
