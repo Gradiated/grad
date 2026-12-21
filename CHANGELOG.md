@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Add `json_fenced` validator across GRPO, eval rubrics, CLI, OpenAPI, and SDKs: accepts plain valid JSON or a single markdown code fence (```` ``` ```` or ```` ```json ````, case-insensitive) and rejects surrounding prose, multiple fences, unclosed fences, or other language tags ([#234](https://github.com/Gradiated/grad/issues/234)).
+- New `json_fenced` validator for GRPO rewards and eval rubrics: passes plain JSON or a single ```` ```json ```` block with nothing around it ([#282](https://github.com/Gradiated/grad/pull/282)).
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
 - Document local/server data flows, trace capture, and private self-hosted judge routing.
 - TypeScript SDK: dataset pushes measure `maxBatchBytes` in UTF-8 bytes instead of UTF-16 code units.

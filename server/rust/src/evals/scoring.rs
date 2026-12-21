@@ -1104,7 +1104,10 @@ mod tests {
             "```json\n{\"snippet\": \"```py\\nprint(1)\\n```\"}\n```",
             "<think>plan</think>\n```json\n{\"a\": 1}\n```",
         ] {
-            assert!(is_valid_json_fenced(strip_think(ok)), "expected valid: {ok:?}");
+            assert!(
+                is_valid_json_fenced(strip_think(ok)),
+                "expected valid: {ok:?}"
+            );
         }
         for bad in [
             "Here is JSON:\n```json\n{\"a\": 1}\n```",
@@ -1117,7 +1120,10 @@ mod tests {
             "{\"score\": NaN}",
             "   ",
         ] {
-            assert!(!is_valid_json_fenced(strip_think(bad)), "expected invalid: {bad:?}");
+            assert!(
+                !is_valid_json_fenced(strip_think(bad)),
+                "expected invalid: {bad:?}"
+            );
         }
     }
 }
