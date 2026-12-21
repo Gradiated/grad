@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- New `json_fenced` validator for GRPO rewards and eval rubrics: passes plain JSON or a single ```` ```json ```` block with nothing around it ([#282](https://github.com/Gradiated/grad/pull/282)).
+
 - Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - Agent evals now pin thinking settings. After upgrading, resume a 0.7 eval by ID with `--resume EVAL_ID`. Replaying a previous creation key can return a conflict ([migration notes](docs/ENVIRONMENTS.md#execution-lifecycle)).

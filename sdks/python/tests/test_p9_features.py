@@ -32,6 +32,20 @@ class P9PythonSDKTests(unittest.TestCase):
         self.assertEqual(ie("hello world", '{"instruction_id_list": ["keywords:existence"], "kwargs": [{"keywords": ["hello"]}]}'), 1.0)
         self.assertEqual(ie("hello world", '{"instruction_id_list": ["keywords:forbidden_words"], "kwargs": [{"forbidden_words": ["hello"]}]}'), 0.0)
 
+    def test_json_fenced_validator(self) -> None:
+        jf = validators.JSONFenced()
+        self.assertEqual(jf.to_wire_item(), {"name": "valid_json_fenced", "kind": "validator", "validator": "json_fenced", "weight": 1.0})
+        self.assertIsInstance(validators.json_fenced(), validators.JSONFenced)
+        self.assertEqual(jf('{"a": 1}'), 1.0)
+        self.assertEqual(jf('```json\n{"a": 1}\n```'), 1.0)
+        self.assertEqual(jf('<think>plan</think>\n```json\n{"a": 1}\n```'), 1.0)
+        self.assertEqual(jf('```json\n{"snippet": "```py\\nprint(1)\\n```"}\n```'), 1.0)
+        self.assertEqual(jf('Here:\n```json\n{"a": 1}\n```'), 0.0)
+        self.assertEqual(jf('```json\n{"a": 1}\n```\n```json\n{"b": 2}\n```'), 0.0)
+        self.assertEqual(jf('```python\n{"a": 1}\n```'), 0.0)
+        self.assertEqual(jf('{"score": NaN}'), 0.0)
+        self.assertEqual(jf("[" * 100_000), 0.0)
+
     def test_stable_reinforce_spec_and_wire(self) -> None:
         self.assertIs(StableReinforce, losses.StableReinforce)
         spec = StableReinforce()

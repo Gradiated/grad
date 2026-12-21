@@ -1189,6 +1189,7 @@ components:
           type: string
           enum:
             - json
+            - json_fenced
             - non_empty
             - exact_match
             - final_number
@@ -3133,6 +3134,7 @@ components:
             - choice
             - json
             - json_valid
+            - json_fenced
             - non_empty
             - regex
           description: "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases

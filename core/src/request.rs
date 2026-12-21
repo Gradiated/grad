@@ -648,6 +648,7 @@ impl Recipe {
                 "final_number",
                 "choice",
                 "json",
+                "json_fenced",
                 "non_empty",
                 "regex",
             ],

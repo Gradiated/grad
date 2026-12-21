@@ -1425,7 +1425,7 @@ pub struct RunSpecArgs {
     #[arg(long, value_name = "FLOAT")]
     pub temp: Option<f64>,
     /// GRPO: deterministic reward validator (default: exact_match)
-    #[arg(long, value_parser = ["exact_match", "contains", "math", "math_equivalence", "final_number", "choice", "json", "json_valid", "non_empty", "regex"])]
+    #[arg(long, value_parser = ["exact_match", "contains", "math", "math_equivalence", "final_number", "choice", "json", "json_valid", "json_fenced", "non_empty", "regex"])]
     pub validator: Option<String>,
     /// GRPO: regular expression pattern when --validator regex is used
     #[arg(long, value_name = "REGEX")]

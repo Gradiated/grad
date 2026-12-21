@@ -114,6 +114,7 @@ export const BENCHMARK_LABELS: Record<string, string> = {
 
 export const VALIDATOR_LABELS: Record<string, string> = {
   json: "JSON",
+  json_fenced: "JSON (fenced)",
   non_empty: "Non-empty",
   exact_match: "Exact match",
   final_number: "Final number",

@@ -1999,6 +1999,7 @@ type EvalRubricItemValidator string
 // Values of EvalRubricItemValidator.
 const (
 	EvalRubricItemValidatorJSON            EvalRubricItemValidator = "json"
+	EvalRubricItemValidatorJSONFenced      EvalRubricItemValidator = "json_fenced"
 	EvalRubricItemValidatorNonEmpty        EvalRubricItemValidator = "non_empty"
 	EvalRubricItemValidatorExactMatch      EvalRubricItemValidator = "exact_match"
 	EvalRubricItemValidatorFinalNumber     EvalRubricItemValidator = "final_number"
@@ -3823,6 +3824,7 @@ const (
 	RecipeSpecValidatorChoice          RecipeSpecValidator = "choice"
 	RecipeSpecValidatorJSON            RecipeSpecValidator = "json"
 	RecipeSpecValidatorJSONValid       RecipeSpecValidator = "json_valid"
+	RecipeSpecValidatorJSONFenced      RecipeSpecValidator = "json_fenced"
 	RecipeSpecValidatorNonEmpty        RecipeSpecValidator = "non_empty"
 	RecipeSpecValidatorRegex           RecipeSpecValidator = "regex"
 )

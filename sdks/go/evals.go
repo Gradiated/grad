@@ -85,6 +85,7 @@ type Validator string
 // Built-in validators.
 const (
 	ValidatorJSON            Validator = "json"
+	ValidatorJSONFenced      Validator = "json_fenced"
 	ValidatorNonEmpty        Validator = "non_empty"
 	ValidatorExactMatch      Validator = "exact_match"
 	ValidatorMathEquivalence Validator = "math_equivalence"
