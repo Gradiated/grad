@@ -810,12 +810,21 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
     // Every part answers within the budget, or is left out, so the scrape
     // reaches Prometheus before it gives up.
     let budget = scrape_budget(&headers);
+    // On its own task, so a short scrape can't cut the shared billing sample
+    // off and leave its cache empty.
+    let usage = tokio::spawn({
+        let state = state.clone();
+        async move { state.usage().await }
+    });
     let (snapshot, valkey, backlog) = tokio::join!(
         state.current(budget),
         tokio::time::timeout(budget, state.store.valkey_healthy()),
-        tokio::time::timeout(budget, state.usage())
+        tokio::time::timeout(budget, usage)
     );
-    let (valkey, backlog) = (valkey.ok().flatten(), backlog.ok().flatten());
+    // Without Valkey the ping returns at once, so one still running at the
+    // budget is a Valkey that didn't answer in time: down.
+    let valkey = valkey.unwrap_or(Some(false));
+    let backlog = backlog.ok().and_then(Result::ok).flatten();
     // Without a snapshot the queue gauges are missing, but the failed queries
     // this process counted still reach the database error alert.
     let mut body = match &snapshot {

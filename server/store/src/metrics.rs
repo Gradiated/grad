@@ -1,10 +1,7 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
 //! Job outcomes and queries are counted in this process, per replica.
-use crate::{
-    db::{Client, Transaction},
-    Store, StoreError,
-};
+use crate::{db::Client, Store, StoreError};
 use deadpool_postgres::tokio_postgres::{types::Type, Error as PgError};
 use futures_util::future::join;
 use std::{
@@ -255,12 +252,12 @@ impl Default for Snapshot {
 }
 
 /// A queue snapshot gets 30 s after its checkout, the TypeScript server's
-/// statement_timeout, and PostgreSQL enforces it: each query goes out with
-/// what is left as its statement_timeout, in one protocol exchange so its
-/// parsing and lock waits count too, and a transaction left idle ends after
-/// 5 s, so the snapshot's locks don't outlast it. A statement still
-/// unanswered 5 s after the budget ran out is on a connection that stopped
-/// answering: it counts as failed and its session is closed, not pooled.
+/// statement_timeout, and PostgreSQL enforces it. Each query runs on its own,
+/// so it holds its locks and its now() only while it runs, behind a
+/// `SET statement_timeout` of what is left, sent with it in one round trip.
+/// It is one protocol exchange, so its parsing and lock waits count too. A
+/// statement still unanswered 5 s after the budget ran out is on a connection
+/// that stopped answering: it counts as failed, and the session is closed.
 struct Budget(Instant);
 
 impl Budget {
@@ -280,41 +277,29 @@ impl Budget {
             .ok_or(StoreError::Unavailable)
     }
 
-    /// Begins the snapshot's transaction, and returns it with when its now()
-    /// most likely is: halfway through BEGIN's round trip. Anything queued
-    /// ahead of BEGIN on the connection, such as the ROLLBACK of a transaction
-    /// dropped unfinished, moves the estimate by half its time: milliseconds.
-    async fn begin<'a>(
-        &self,
-        session: &'a mut Client,
-    ) -> Result<(Transaction<'a>, Instant), StoreError> {
-        let sent = Instant::now();
-        let tx = self.answered(session.transaction()).await??;
-        let taken = sent + sent.elapsed() / 2;
-        self.answered(tx.control("SET LOCAL idle_in_transaction_session_timeout = '5s'"))
-            .await??;
-        Ok((tx, taken))
-    }
-
     /// Runs a `query_typed` query with what is left of the budget as its
-    /// statement_timeout, sent together in one round trip. A budget with less
-    /// than a millisecond left sends nothing: running out of time is no
-    /// database failure.
+    /// statement_timeout, and returns it with when it was sent: its now(),
+    /// and so its ages, are from then, give or take the connection's one-way
+    /// latency. A budget with less than a millisecond left sends nothing:
+    /// running out of time is no database failure.
     async fn run<T>(
         &self,
-        tx: &Transaction<'_>,
+        session: &Client,
         query: impl Future<Output = Result<T, PgError>>,
-    ) -> Result<T, StoreError> {
+    ) -> Result<(T, Instant), StoreError> {
         let left = self.left().as_millis();
         if left == 0 {
             return Err(StoreError::Unavailable);
         }
-        let timeout = format!("SET LOCAL statement_timeout = {left}");
+        let timeout = format!("SET statement_timeout = {left}");
+        let sent = Instant::now();
         // `join` polls the SET first, so PostgreSQL gets it first, and waits
         // for both: each is recorded with its own outcome.
-        let (set, rows) = self.answered(join(tx.control(&timeout), query)).await?;
+        let (set, rows) = self
+            .answered(join(session.control(&timeout), query))
+            .await?;
         set?;
-        Ok(rows?)
+        Ok((rows?, sent))
     }
 }
 
@@ -332,32 +317,16 @@ impl Store {
     }
 
     pub async fn metrics_snapshot(&self, by_workspace: bool) -> Result<Snapshot, StoreError> {
-        let mut session = self.db().await?;
+        let session = self.db().await?;
+        // Its statement_timeout must not reach the pool: the session is only
+        // pooled again once it is reset.
+        session.close_on_drop();
         let budget = Budget::start();
         let mut snapshot = Snapshot::default();
-        let (client, taken) = budget.begin(&mut session).await?;
-        snapshot.taken = taken;
         for kind in KINDS {
             snapshot.kinds.insert(kind.into(), Kind::default());
         }
-        for row in budget.run(&client, client.query_typed("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
-            coalesce(max(consecutive_failures),0)::int,
-            (max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL))::float8
-            FROM grad_sources GROUP BY provider",&[])).await?{
-            snapshot.sources.push(Source{provider:row.try_get(0)?,count:row.try_get(1)?,paused:row.try_get(2)?,failures:row.try_get(3)?,lag:row.try_get(4)?});
-        }
-        // As v0.4.2: a view's empty version waits for its filter, not a fold.
-        snapshot.unfolded_age = budget.run(&client, client.query_typed_one(
-            "SELECT extract(epoch FROM now()-min(v.created_at))::float8 FROM grad_dataset_versions v
-             WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
-               WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
-            &[],
-        ))
-        .await?
-        .try_get(0)?;
-        // grad_jobs goes last, so the snapshot holds its lock only through its
-        // own query: DDL queued behind that lock blocks every job query.
-        let rows=budget.run(&client, client.query_typed("WITH jobs AS (
+        let (rows, taken)=budget.run(&session, session.query_typed("WITH jobs AS (
             SELECT j.kind AS pool, CASE WHEN j.kind='import' AND j.payload->'source' ? 'source_id' THEN 'sync' ELSE j.kind END AS kind,
               CASE WHEN j.status='running' AND j.lease_expires_at<=now() THEN 'queued'
                    WHEN j.status='queued' AND j.waiting_on IS NOT NULL THEN 'blocked'
@@ -444,7 +413,41 @@ impl Store {
                 }
             }
         }
-        budget.answered(client.commit()).await??;
+        // Ages are kept as of `taken`: a later query's shift back by how much
+        // later it was sent.
+        snapshot.taken = taken;
+        let shift = |sent: Instant| sent.duration_since(taken).as_secs_f64();
+        let (rows, sent) = budget.run(&session, session.query_typed("SELECT provider,count(*),count(*) FILTER(WHERE status='paused'),
+            coalesce(max(consecutive_failures),0)::int,
+            (max(EXTRACT(epoch FROM now()-coalesce(last_synced_at,created_at))) FILTER(WHERE status='active' AND schedule IS NOT NULL))::float8
+            FROM grad_sources GROUP BY provider",&[])).await?;
+        for row in rows {
+            let lag = row
+                .try_get::<_, Option<f64>>(4)?
+                .map(|age| age - shift(sent));
+            snapshot.sources.push(Source {
+                provider: row.try_get(0)?,
+                count: row.try_get(1)?,
+                paused: row.try_get(2)?,
+                failures: row.try_get(3)?,
+                lag,
+            });
+        }
+        // As v0.4.2: a view's empty version waits for its filter, not a fold.
+        let (row, sent) = budget.run(&session, session.query_typed_one(
+            "SELECT extract(epoch FROM now()-min(v.created_at))::float8 FROM grad_dataset_versions v
+             WHERE v.state='pending' AND EXISTS (SELECT 1 FROM grad_dataset_parts p
+               WHERE p.dataset_id=v.dataset_id AND p.version=v.version)",
+            &[],
+        ))
+        .await?;
+        snapshot.unfolded_age = row
+            .try_get::<_, Option<f64>>(0)?
+            .map(|age| age - shift(sent));
+        budget
+            .answered(session.control("RESET statement_timeout"))
+            .await??;
+        session.pool_on_drop();
         drop(session);
         futures_util::future::join_all(snapshot.kinds.iter_mut().filter_map(|(kind, entry)| {
             leased
@@ -460,7 +463,7 @@ impl Store {
 mod tests {
     use super::*;
 
-    /// The snapshot's limits as PostgreSQL sees them, one deadline across a
+    /// The snapshot's limit as PostgreSQL sees it, one deadline across a
     /// query's lock wait and run, and a spent budget that sends nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn the_snapshot_budget_reaches_postgres() {
@@ -468,29 +471,22 @@ mod tests {
             return;
         };
         let store = Store::connect_lazy(&url).unwrap();
-        let mut session = store.db().await.unwrap();
+        let session = store.db().await.unwrap();
+        session.close_on_drop();
         let budget = Budget::start();
-        let (tx, _) = budget.begin(&mut session).await.unwrap();
-        let show = "SHOW idle_in_transaction_session_timeout";
-        let idle: String = budget
-            .run(&tx, tx.query_typed_one(show, &[]))
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(idle, "5s");
         let left =
             "SELECT extract(epoch FROM current_setting('statement_timeout')::interval)::float8";
-        let left: f64 = budget
-            .run(&tx, tx.query_typed_one(left, &[]))
+        let (row, _) = budget
+            .run(&session, session.query_typed_one(left, &[]))
             .await
-            .unwrap()
-            .get(0);
+            .unwrap();
+        let left: f64 = row.get(0);
         assert!(left > 25. && left <= 30., "{left}");
         let spent = Budget(Instant::now());
-        let (counts, skipped) = recorded(spent.run(&tx, tx.query_typed_one("SELECT 1", &[]))).await;
+        let (counts, skipped) =
+            recorded(spent.run(&session, session.query_typed_one("SELECT 1", &[]))).await;
         assert!(matches!(skipped, Err(StoreError::Unavailable)));
         assert_eq!(counts, (0, 0, 0));
-        drop(tx);
 
         // A lock wait of 0.7 s and a run of 0.6 s each fit a 1 s budget, but
         // not together.
@@ -512,29 +508,55 @@ mod tests {
             lock.commit().await.unwrap();
         };
         let budget = Budget(Instant::now() + Duration::from_secs(1));
-        let (tx, _) = budget.begin(&mut session).await.unwrap();
         let slow = format!("SELECT pg_sleep(0.6) FROM {table}");
-        let (counts, ((), slow)) =
-            recorded(join(release, budget.run(&tx, tx.query_typed(&slow, &[])))).await;
+        let (counts, ((), slow)) = recorded(join(
+            release,
+            budget.run(&session, session.query_typed(&slow, &[])),
+        ))
+        .await;
         assert!(
             matches!(slow, Err(StoreError::Query(ref code)) if code == "57014"),
             "{slow:?}"
         );
         assert_eq!(counts, (1, 1, 0));
-        // In the aborted transaction the SET fails, and so does the query
-        // sent with it: two failures, each recorded once.
-        let budget = Budget::start();
-        let (counts, aborted) =
-            recorded(budget.run(&tx, tx.query_typed_one("SELECT 1", &[]))).await;
-        assert!(
-            matches!(aborted, Err(StoreError::Query(ref code)) if code == "25P02"),
-            "{aborted:?}"
-        );
-        assert_eq!(counts, (2, 2, 0));
-        drop(tx);
         admin
             .batch_execute(&format!("DROP TABLE {table}"))
             .await
             .unwrap();
+    }
+
+    /// A session whose settings changed reaches the pool only once reset.
+    #[tokio::test]
+    async fn a_snapshot_session_is_pooled_only_once_reset() {
+        let Ok(url) = std::env::var("GRAD_TEST_DATABASE_URL") else {
+            return;
+        };
+        let store = Store::from_pool(crate::connection::pool(&url, 1).unwrap()).unwrap();
+        let timeout = |session: Client| async move {
+            let row = session
+                .query_one("SHOW statement_timeout", &[])
+                .await
+                .unwrap();
+            (row.get::<_, String>(0), session)
+        };
+        let session = store.db().await.unwrap();
+        session.close_on_drop();
+        session
+            .control("SET statement_timeout = 1234")
+            .await
+            .unwrap();
+        drop(session);
+        let (left, session) = timeout(store.db().await.unwrap()).await;
+        assert_ne!(left, "1234ms");
+        session.close_on_drop();
+        session
+            .control("SET statement_timeout = 1234")
+            .await
+            .unwrap();
+        session.pool_on_drop();
+        drop(session);
+        let (left, session) = timeout(store.db().await.unwrap()).await;
+        assert_eq!(left, "1234ms");
+        session.discard();
     }
 }

@@ -7,7 +7,7 @@
 //!
 //! As in the TypeScript server, checkouts and transaction control (the BEGIN,
 //! COMMIT, ROLLBACK and savepoints of `transaction`, `commit` and `rollback`,
-//! and the `SET LOCAL`s of `control`) are not queries. Unlike it, one that
+//! and the `SET`s of `control`) are not queries. Unlike it, one that
 //! fails is a failed query. A query whose caller stops waiting for it is
 //! counted on grad_db_queries_cancelled_total instead, as its outcome is
 //! unknown, unless a [`watchdog`] gave up on it: a watchdog that gives up is
@@ -219,6 +219,11 @@ macro_rules! statements {
             pub async fn simple_query(&self, query: &str) -> Result<Vec<SimpleQueryMessage>, Error> {
                 timed(Kind::Query, Some(self.flag()), self.driver().simple_query(query)).await
             }
+
+            /// Transaction control and `SET`s.
+            pub(crate) async fn control(&self, statements: &str) -> Result<(), Error> {
+                timed(Kind::Control, Some(self.flag()), self.driver().batch_execute(statements)).await
+            }
         }
     )+};
 }
@@ -246,6 +251,17 @@ impl Client {
     pub fn discard(self) {
         self.abandoned.store(true, Ordering::Relaxed);
     }
+
+    /// Closes the session when it drops, unless `pool_on_drop` comes first:
+    /// for a session whose settings must not reach the pool.
+    pub(crate) fn close_on_drop(&self) {
+        self.abandoned.store(true, Ordering::Relaxed);
+    }
+
+    /// Pools the session again once its settings are reset.
+    pub(crate) fn pool_on_drop(&self) {
+        self.abandoned.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Client {
@@ -271,16 +287,6 @@ impl<'a> Transaction<'a> {
         timed(Kind::Control, Some(abandoned), self.tx.transaction())
             .await
             .map(|tx| Transaction { tx, abandoned })
-    }
-
-    /// Transaction control and `SET LOCAL`.
-    pub(crate) async fn control(&self, statements: &str) -> Result<(), Error> {
-        timed(
-            Kind::Control,
-            Some(self.flag()),
-            self.driver().batch_execute(statements),
-        )
-        .await
     }
 
     pub async fn commit(self) -> Result<(), Error> {
