@@ -275,6 +275,14 @@ def op_posts(sender: Any) -> list[Sent]:
     return [s for s in sender.sent if s.method == "POST" and s.path.rsplit("/", 1)[1] in RESULTS | {"forward": 0}]
 
 
+class EncoderTrainerTests(unittest.TestCase):
+    def test_wrong_trainer_kind_is_closed(self) -> None:
+        trainer = mock.Mock(adapter={"kind": "lora"})
+        with self.assertRaisesRegex(ValueError, "Expected an encoder"):
+            tr.EncoderTrainer(trainer)
+        trainer.close.assert_called_once_with(abort=True)
+
+
 class SeqAndFutures(unittest.TestCase):
     def test_seqs_start_at_next_seq_and_one_poll_resolves_every_future(self) -> None:
         trainer, server, sender = setup(next_seq=5)

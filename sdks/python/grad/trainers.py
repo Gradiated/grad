@@ -2848,6 +2848,7 @@ class EncoderTrainer:
 
     def __init__(self, trainer: Trainer):
         if trainer.adapter.get("kind") != "encoder_full":
+            trainer.close(abort=True)
             raise ValueError("Expected an encoder trainer.")
         self._trainer = trainer
 
