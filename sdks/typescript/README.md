@@ -232,6 +232,8 @@ Configuration resolves in the standard order: constructor options (`new Grad({ b
 
 Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login works in Node.js only.
 
+On Windows, install `grad.exe` in an absolute PATH directory outside the working directory and its subdirectories. Links must also resolve to an `.exe` file outside that tree.
+
 When a request starts with 30 seconds or less left on a grant, the SDK tries to renew it. If the CLI confirms a temporary outage, the SDK can use the current grant until five seconds before expiry. A rejected grant or a changed login prevents fallback.
 
 A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -8,14 +8,17 @@ import { Transport } from "../src/transport.js";
 
 it("resolves the Windows helper only from absolute PATH entries outside the working directory", async () => {
   const root = mkdtempSync(join(tmpdir(), "grad-path-"));
-  const bin = join(root, "bin");
+  const cwd = join(root, "checkout");
+  const nested = join(cwd, "node_modules", ".bin");
+  const bin = join(root, "checkout-tools");
   try {
-    vi.spyOn(process, "cwd").mockReturnValue(root);
+    mkdirSync(nested, { recursive: true });
     mkdirSync(bin);
-    writeFileSync(join(root, "grad.exe"), "");
-    writeFileSync(join(bin, "grad.exe"), "");
-    await expect(windowsCli({ Path: `.;${root};${bin}` })).resolves.toBe(join(bin, "grad.exe"));
-    await expect(windowsCli({ PATH: `.;${root}` })).rejects.toThrow("unavailable");
+    for (const dir of [cwd, nested, bin]) writeFileSync(join(dir, "grad.exe"), "");
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    const local = `.;${cwd};${nested}`;
+    await expect(windowsCli({ Path: `${local};${bin}` })).resolves.toBe(realpathSync.native(join(bin, "grad.exe")));
+    await expect(windowsCli({ PATH: local })).rejects.toThrow("unavailable");
     if (process.platform === "win32") {
       const rooted = "\\" + bin.slice(win32.parse(bin).root.length);
       await expect(windowsCli({ PATH: rooted })).rejects.toThrow("unavailable");
@@ -26,20 +29,36 @@ it("resolves the Windows helper only from absolute PATH entries outside the work
   }
 });
 
-it.skipIf(process.platform === "win32")("skips Windows helper links to the checkout or batch scripts", async () => {
+it("resolves Windows helper links only to external .exe files and returns the checked path", async ({ skip }) => {
   const root = mkdtempSync(join(tmpdir(), "grad-links-"));
   const cwd = join(root, "checkout");
   const bin = join(root, "bin");
   try {
-    mkdirSync(cwd);
+    mkdirSync(join(cwd, "bin"), { recursive: true });
     mkdirSync(bin);
     vi.spyOn(process, "cwd").mockReturnValue(cwd);
-    writeFileSync(join(bin, "grad.exe"), "");
-    for (const target of [join(cwd, "grad.exe"), join(root, "shim.CMD"), join(root, "shim.bat")]) {
-      const shim = mkdtempSync(join(root, "shim-"));
+    const executable = join(root, "installed.EXE");
+    const link = (target: string, dir: string) => {
       writeFileSync(target, "");
-      symlinkSync(target, join(shim, "grad.exe"));
-      await expect(windowsCli({ PATH: `${shim};${bin}` })).resolves.toBe(join(bin, "grad.exe"));
+      try {
+        symlinkSync(target, join(dir, "grad.exe"), "file");
+      } catch (error) {
+        if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+          skip("Creating file symlinks requires Windows Developer Mode or symlink privileges");
+        }
+        throw error;
+      }
+    };
+    link(executable, bin);
+    const expected = realpathSync.native(executable);
+    await expect(windowsCli({ PATH: bin })).resolves.toBe(expected);
+    for (const target of [
+      join(cwd, "grad.exe"), join(cwd, "bin", "grad.exe"),
+      join(root, "shim.CMD"), join(root, "shim.bat"), join(root, "shim.ps1"), join(root, "shim.com"),
+    ]) {
+      const shim = mkdtempSync(join(root, "shim-"));
+      link(target, shim);
+      await expect(windowsCli({ PATH: `${shim};${bin}` })).resolves.toBe(expected);
     }
   } finally {
     vi.restoreAllMocks();

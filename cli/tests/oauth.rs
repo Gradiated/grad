@@ -2342,6 +2342,19 @@ fn check_sdk_rotation_with_expiry(expires_at: Option<&str>, rejection: fn() -> R
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         json!({"access_token":"grada_training","expires_in":290})
     );
+    let requests = srv.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].path(), "/api/auth/grad/sdk-token");
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer grada_old")
+    );
+    assert_eq!(requests[1].path(), "/oauth/token");
+    assert_eq!(requests[2].path(), "/api/auth/grad/sdk-token");
+    assert_eq!(
+        requests[2].header("authorization"),
+        Some("Bearer grada_rotated")
+    );
     let saved = sb.read_config();
     assert_eq!(saved["profiles"]["work"]["refresh_token"], "rt_next");
     assert_eq!(saved["profiles"]["work"]["access_token"], "grada_rotated");

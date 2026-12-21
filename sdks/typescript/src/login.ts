@@ -5,8 +5,13 @@ const LOGIN_PHASE_MS = 65_000;
 // Never let Windows search the working directory for a bare executable.
 export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   const { realpathSync, statSync } = await import("node:fs");
-  const { dirname, isAbsolute, join, parse } = await import("node:path");
-  const cwd = realpathSync.native(process.cwd()).toLowerCase();
+  const { isAbsolute, join, parse, relative, sep } = await import("node:path");
+  const cwd = realpathSync.native(process.cwd());
+  const inWorkingDirectory = (path: string): boolean => {
+    const rel = relative(cwd, path);
+    return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+  };
+
   // Node worker threads can inherit a case-sensitive copy of the Windows environment.
   const path = env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
 
@@ -14,11 +19,12 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
     const directory = entry.replace(/^"|"$/g, "");
     if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
     try {
-      if (realpathSync.native(directory).toLowerCase() === cwd) continue;
-      const candidate = join(directory, "grad.exe");
-      const target = realpathSync.native(candidate);
-      if (dirname(target).toLowerCase() === cwd || /\.(cmd|bat)$/i.test(target)) continue;
-      if (statSync(target).isFile()) return candidate;
+      const dir = realpathSync.native(directory);
+      if (inWorkingDirectory(dir)) continue;
+      const target = realpathSync.native(join(dir, "grad.exe"));
+      if (inWorkingDirectory(target) || !/\.exe$/i.test(target)) continue;
+      // Launch the checked path even if the PATH entry or link is redirected later.
+      if (statSync(target).isFile()) return target;
     } catch {
       // Ignore missing PATH entries.
     }
