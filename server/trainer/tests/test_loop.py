@@ -229,6 +229,7 @@ class LoopTests(TempDirCase):
         result = loop(FakeTask(), self.tmpdir(), recorder=rec, checkpoint_every_steps=100).run()
         self.assertEqual((result.status, result.step), ("cancelled", 3))
         self.assertEqual([c[0] for c in rec.checkpoints], [3])
+        self.assertEqual(rec.checkpoints[0][3]["reason"], "periodic")  # a cancel is no emergency
 
     def test_emergency_stop_checkpoints_the_current_step_without_an_eval(self) -> None:
         task = FakeTask(scores=[1.0] * 20)
@@ -237,6 +238,7 @@ class LoopTests(TempDirCase):
         self.assertEqual((result.status, result.step), ("cancelled", 3))
         self.assertEqual([c[0] for c in rec.checkpoints], [2, 3])
         self.assertEqual(rec.checkpoints[-1][1], None)  # no eval at the emergency step
+        self.assertEqual([c[3]["reason"] for c in rec.checkpoints], ["periodic", "emergency"])
         self.assertEqual(
             rec.phases,
             [("training", 0), ("evaluating", 2), ("training", 2), ("checkpointing", 2), ("training", 2), ("checkpointing", 3)],

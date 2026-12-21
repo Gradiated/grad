@@ -19,6 +19,12 @@ from grad_trainer import segments
 PROTOCOL = "grad.trainer-protocol/1"
 
 
+def checkpoint_reason(metadata: dict[str, Any]) -> str:
+    """How grad-server counts a registered checkpoint (checkpoint_reason in grad_store::metrics)."""
+    emergency = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
+    return "emergency" if emergency else "periodic"
+
+
 def segment_bytes(records: list[dict[str, Any]]) -> bytes:
     """``records`` (each with an id) as one grad.dataset/2 Parquet segment."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -51,7 +57,7 @@ class FakeProtocolServer:
     api_key: str | None = None
     jobs: list[dict[str, Any]] = field(default_factory=list)
     blobs: dict[str, bytes] = field(default_factory=dict)
-    fail_next: dict[str, list[int]] = field(default_factory=dict)
+    fail_next: dict[str, list[int | None]] = field(default_factory=dict)  # None: answer normally
     # Replies to source-page calls (a gradiated source sync), handed out in order.
     source_pages: list[dict[str, Any]] = field(default_factory=list)
     progress_reply: Callable[[int], dict[str, Any]] | None = None
@@ -59,6 +65,9 @@ class FakeProtocolServer:
     checkpoint_status: int = 201
     # Seconds each storage PUT takes (a slow upload), and each /progress (a distant server).
     put_delay_s: float = 0.0
+    put_status: int = 200  # another status fails every blob upload, after put_delay_s
+    # Requests that wait for their event before an answer: "put" (blob uploads) or a job action.
+    gates: dict[str, threading.Event] = field(default_factory=dict)
     progress_delay_s: float = 0.0
     upload_origin: str | None = None
     redirect_claim_to: str | None = None
@@ -207,6 +216,10 @@ class FakeProtocolServer:
             upload_id = path.rsplit("/", 1)[-1]
             if self.put_delay_s:
                 time.sleep(self.put_delay_s)
+            if "put" in self.gates and not self.gates["put"].wait(10):
+                return self._problem(504, "gate_never_opened")
+            if self.put_status != 200:
+                return self._problem(self.put_status, "upload_failed")
             if int(rec.headers.get("content-length", "-1")) != len(rec.body):
                 return self._problem(400, "bad_length")
             self.uploads[upload_id] = rec.body
@@ -226,9 +239,10 @@ class FakeProtocolServer:
                 return self._problem(404, "route_not_found")
             job_id, action = m.group(1), m.group(2)
 
+        if action in self.gates and not self.gates[action].wait(10):
+            return self._problem(504, "gate_never_opened")
         pending = self.fail_next.get(action)
-        if pending:
-            status = pending.pop(0)
+        if pending and (status := pending.pop(0)) is not None:
             return (0, None, None, None) if status == 0 else self._problem(status, "injected")
 
         if action == "claim":

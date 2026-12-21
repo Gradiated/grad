@@ -28,3 +28,4 @@ WHERE a.run_id = $1 AND a.kind = 'checkpoint' AND (
     (NOT closing AND a.id IN (SELECT id FROM eligible WHERE position > 3)
         AND a.id IS DISTINCT FROM best_id AND NOT a.best AND NOT a.final AND a.expires_at IS NOT NULL)
 )
+RETURNING a.id

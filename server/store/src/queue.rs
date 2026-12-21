@@ -391,18 +391,23 @@ impl Store {
             .unwrap_or(30)
             .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
+        let id = new_id("ckpt");
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
+        let recipe = text(&claim.config, "recipe_kind")?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
             storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now()+make_interval(days => $14))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
               WHERE grad_artifacts.sha256=excluded.sha256 RETURNING id",
-            &[&claim.workspace_id,&new_id("ckpt"),&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
-               &text(&claim.config,"recipe_kind")?,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
+            &[&claim.workspace_id,&id,&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
+               &recipe,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
         let ckpt: &str = row.get(0);
-        crate::checkpoints::trim(&tx, &claim.id).await?;
+        // A retried registration returns the checkpoint already there. Retention can expire
+        // a new one at once (below a resumed run's newer ones); the worker then gets a 409.
+        let expired = crate::checkpoints::trim(&tx, &claim.id).await?;
+        let counted = ckpt == id && !expired.iter().any(|e| e == ckpt);
         event(
             &tx,
             &claim.id,
@@ -415,6 +420,9 @@ impl Store {
         .await?;
         tx.commit().await?;
         drop(client);
+        if counted {
+            crate::metrics::count_checkpoint(recipe, crate::metrics::checkpoint_reason(&metadata));
+        }
         self.checkpoint(&claim.workspace_id, ckpt, None).await
     }
 
