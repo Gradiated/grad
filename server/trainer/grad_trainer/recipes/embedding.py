@@ -31,6 +31,7 @@ from ..config import TrainSpec
 from ..errors import RecipeConfigError, RecipeDataError
 from ..models import describe_model
 from ..runner_types import BaseArtifact
+from ..splits import two_folds
 from ..trainer import EvalResult
 from .base import RecipeRunner
 
@@ -92,7 +93,7 @@ def info_nce(query: torch.Tensor, docs: torch.Tensor, positives: list[int], same
     return F.cross_entropy(logits, target, reduction="none")
 
 
-class EmbeddingTask(TorchTask):
+class EncoderEngine(TorchTask):
     kind = "embedding"
     artifact_format = "encoder_safetensors"
     metric_name = "mrr"
@@ -101,8 +102,6 @@ class EmbeddingTask(TorchTask):
     def __init__(
         self,
         spec: TrainSpec,
-        train: list[dict[str, Any]],
-        held_out: list[dict[str, Any]],
         workdir: Path,
         base: BaseArtifact | None = None,
     ) -> None:
@@ -154,30 +153,9 @@ class EmbeddingTask(TorchTask):
         else:
             self.max_len = min(model_max, tok_max)
         self.dropped = 0
-        self.train = self._pairs(train)
-        self.held_out = self._pairs(held_out)
-        if not self.train:
-            raise RecipeDataError("EmbeddingRecipe needs records with non-empty 'query' and 'positive'.")
-
-        n = len(self.train)
-        bs = spec.batch_size
-        rem = n % bs
-        floor = min(MIN_CONTRASTIVE_REMAINDER, bs)
-        if n > bs and 0 < rem < floor:
-            self._effective_train_len = n - rem
-            self.warnings.append(
-                f"Dropped {rem} remainder training pair(s) so every contrastive batch has at least {floor} examples."
-            )
-        else:
-            self._effective_train_len = n
-
-        self._step = 0
-        self._total_steps = max(1, math.ceil(self._effective_train_len / bs)) * spec.epochs
-
         self.model.train()
         self.init_optimizer(self.model)
         self.pad_id = int(self.tokenizer.pad_token_id)
-        self.baseline: dict[str, Any] | None = self._retrieval() if self.held_out else None
 
     def _tok(self, text: str) -> list[int]:
         return list(self.tokenizer(text, truncation=True, max_length=self.max_len)["input_ids"])
@@ -195,6 +173,8 @@ class EmbeddingTask(TorchTask):
             negatives = [n for n in rec.get("negatives") or [] if isinstance(n, str) and n.strip() and n != positive]
             out.append(
                 {
+                    "query_text": query,
+                    "record_id": rec.get("id"),
                     "query": self._tok(f"{self.query_prefix}{query}"),
                     "positive_text": positive,
                     "positive": self._tok(f"{self.doc_prefix}{positive}"),
@@ -220,22 +200,14 @@ class EmbeddingTask(TorchTask):
                 outs.append(F.normalize(pooled, dim=-1))
         return torch.cat(outs)
 
-    def num_train_items(self) -> int:
-        return self._effective_train_len
-
-    def item_tokens(self, index: int) -> int:
-        p = self.train[index]
-        return len(p["query"]) + len(p["positive"]) + sum(len(n) for n in p["negatives"])
-
-    def accumulate(self, indices: list[int]) -> dict[str, float]:
-        # In-batch negatives need the whole batch in one graph.
-        pairs = [self.train[i] for i in indices]
-        doc_texts = [p["positive_text"] for p in pairs] + [n for p in pairs for n in p["negative_texts"]]
+    def backward(self, pairs: list[dict[str, Any]]) -> dict[str, float]:
         doc_ids = [p["positive"] for p in pairs] + [n for p in pairs for n in p["negatives"]]
+        if len({tuple(ids) for ids in doc_ids}) < 2:
+            raise RecipeDataError("InfoNCE needs at least two distinct tokenized documents.")
         q = self.encode([p["query"] for p in pairs], grad=True)
         d = self.encode(doc_ids, grad=True)
         same = torch.tensor(
-            [[doc == p["positive_text"] for doc in doc_texts] for p in pairs], dtype=torch.bool, device=self.device
+            [[doc == p["positive"] for doc in doc_ids] for p in pairs], dtype=torch.bool, device=self.device
         )
         positives = list(range(len(pairs)))
         if self.matryoshka_dims:
@@ -252,65 +224,6 @@ class EmbeddingTask(TorchTask):
             loss = info_nce(q, d, positives, same, self.temp).mean()
         loss.backward()
         return {"loss": float(loss.detach())}
-
-    def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
-        stats = super().train_step(indices, lr)
-        self._step += 1
-        return stats
-
-    def load_state(self, directory: Path) -> None:
-        super().load_state(directory)
-        assert self.optimizer is not None
-        self._step = max((int(s.get("step", 0)) for s in self.optimizer.state.values()), default=0)
-
-    def snapshot(self) -> dict[str, Any]:
-        """Skip copying full optimizer state once the run reaches its final planned step."""
-        assert self.optimizer is not None
-        final_step = self._step >= self._total_steps
-        return {
-            "params": {n: p.detach().to("cpu", copy=True) for n, p in self.params.items()},
-            "optimizer": None if final_step else tc.to_cpu(self.optimizer.state_dict()),
-            "rng": None if final_step else tc.rng_state(),
-        }
-
-    def write_snapshot(self, snapshot: dict[str, Any], directory: Path, weights_dir: Path, state_dir: Path) -> None:
-        self.export(directory, params=snapshot["params"])
-        if snapshot["optimizer"] is not None:
-            tc.save_named(snapshot["params"], weights_dir)
-            tc.save_state_dict(snapshot["optimizer"], snapshot["rng"], state_dir)
-
-    def _retrieval(self) -> dict[str, Any]:
-        corpus_texts: list[str] = []
-        corpus_ids: list[list[int]] = []
-        index: dict[str, int] = {}
-        for p in self.held_out:
-            for text, ids in [(p["positive_text"], p["positive"])] + list(zip(p["negative_texts"], p["negatives"])):
-                if text not in index:
-                    index[text] = len(corpus_texts)
-                    corpus_texts.append(text)
-                    corpus_ids.append(ids)
-        was_training = self.model.training
-        self.model.eval()
-        with torch.no_grad():
-            q = self.encode([p["query"] for p in self.held_out], grad=False)
-            d = self.encode(corpus_ids, grad=False)
-        self.model.train(was_training)
-        scores = q @ d.T
-        target = torch.tensor([index[p["positive_text"]] for p in self.held_out], device=self.device)
-        target_score = scores.gather(1, target[:, None])
-        ranks = (scores > target_score).sum(1) + 1  # ties count in the query's favour
-        metrics: dict[str, Any] = {f"recall_at_{k}": float((ranks <= k).float().mean()) for k in RECALL_KS}
-        ndcg = torch.where(ranks <= 10, 1.0 / torch.log2(ranks.float() + 1.0), torch.zeros_like(ranks, dtype=torch.float32))
-        metrics["ndcg_at_10"] = float(ndcg.mean())
-        metrics["mrr"] = float((1.0 / ranks.float()).mean())
-        metrics["corpus_size"] = len(corpus_texts)
-        return metrics
-
-    def evaluate(self) -> EvalResult | None:
-        if not self.held_out:
-            return None
-        metrics = self._retrieval()
-        return EvalResult(score=metrics.pop("mrr"), metrics=metrics)
 
     def export(self, directory: Path, params: dict[str, Any] | None = None) -> None:
         directory.mkdir(parents=True, exist_ok=True)
@@ -387,8 +300,140 @@ class EmbeddingTask(TorchTask):
             out["doc_prefix"] = self.doc_prefix
         return out
 
+class EmbeddingTask(EncoderEngine):
+    def __init__(
+        self,
+        spec: TrainSpec,
+        train: list[dict[str, Any]],
+        held_out: list[dict[str, Any]],
+        workdir: Path,
+        base: BaseArtifact | None = None,
+    ) -> None:
+        super().__init__(spec, workdir, base)
+        self.train = self._pairs(train)
+        pairs = self._pairs(held_out)
+        self.held_out, self.report = two_folds(pairs, [p["query_text"] for p in pairs], spec.split.seed)
+        if not self.train:
+            raise RecipeDataError("EmbeddingRecipe needs records with non-empty 'query' and 'positive'.")
+
+        n = len(self.train)
+        bs = spec.batch_size
+        rem = n % bs
+        floor = min(MIN_CONTRASTIVE_REMAINDER, bs)
+        if n > bs and 0 < rem < floor:
+            self._effective_train_len = n - rem
+            self.warnings.append(
+                f"Dropped {rem} remainder training pair(s) so every contrastive batch has at least {floor} examples."
+            )
+        else:
+            self._effective_train_len = n
+
+        self._step = 0
+        self._total_steps = max(1, math.ceil(self._effective_train_len / bs)) * spec.epochs
+
+        self.examples: list[dict[str, Any]] = []
+        self.baseline = self._retrieval(self.report, baseline=True) if self.report else None
+
+    def num_train_items(self) -> int:
+        return self._effective_train_len
+
+    def item_tokens(self, index: int) -> int:
+        p = self.train[index]
+        return len(p["query"]) + len(p["positive"]) + sum(len(n) for n in p["negatives"])
+
+    def accumulate(self, indices: list[int]) -> dict[str, float]:
+        # In-batch negatives need the whole batch in one graph.
+        pairs = [self.train[i] for i in indices]
+        return self.backward(pairs)
+
+    def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
+        stats = super().train_step(indices, lr)
+        self._step += 1
+        return stats
+
+    def load_state(self, directory: Path) -> None:
+        super().load_state(directory)
+        assert self.optimizer is not None
+        self._step = max((int(s.get("step", 0)) for s in self.optimizer.state.values()), default=0)
+
+    def snapshot(self) -> dict[str, Any]:
+        """Skip copying full optimizer state once the run reaches its final planned step."""
+        assert self.optimizer is not None
+        final_step = self._step >= self._total_steps
+        return {
+            "params": {n: p.detach().to("cpu", copy=True) for n, p in self.params.items()},
+            "optimizer": None if final_step else tc.to_cpu(self.optimizer.state_dict()),
+            "rng": None if final_step else tc.rng_state(),
+        }
+
+    def write_snapshot(self, snapshot: dict[str, Any], directory: Path, weights_dir: Path, state_dir: Path) -> None:
+        self.export(directory, params=snapshot["params"])
+        if snapshot["optimizer"] is not None:
+            tc.save_named(snapshot["params"], weights_dir)
+            tc.save_state_dict(snapshot["optimizer"], snapshot["rng"], state_dir)
+
+    def _retrieval(self, pairs: list[dict[str, Any]], *, baseline: bool = False) -> dict[str, Any]:
+        # Sort the corpus independently of query order. Each query has one rank
+        # and may have several relevant documents.
+        documents = {}
+        queries = {}
+        relevant: dict[str, set[str]] = {}
+        for p in pairs:
+            documents[p["positive_text"]] = p["positive"]
+            documents.update(zip(p["negative_texts"], p["negatives"]))
+            queries[p["query_text"]] = p
+            relevant.setdefault(p["query_text"], set()).add(p["positive_text"])
+        corpus = sorted(documents)
+        index = {text: i for i, text in enumerate(corpus)}
+        was_training = self.model.training
+        self.model.eval()
+        ranks = []
+        ndcg = []
+        try:
+            with torch.no_grad():
+                docs = self.encode([documents[t] for t in corpus], grad=False)
+                # Bound score and sort buffers even for large validation sets.
+                width = max(1, min(256, 1_000_000 // len(corpus)))
+                texts = list(queries)
+                for start in range(0, len(texts), width):
+                    chunk = texts[start:start + width]
+                    q = self.encode([queries[t]["query"] for t in chunk], grad=False)
+                    order = (q @ docs.T).argsort(descending=True, stable=True).cpu()
+                    for text, row in zip(chunk, order):
+                        targets = {index[t] for t in relevant[text]}
+                        positions = [i for i, doc in enumerate(row.tolist(), 1) if doc in targets]
+                        rank = positions[0]
+                        ranks.append(rank)
+                        ndcg.append(sum(1 / math.log2(i + 1) for i in positions if i <= 10)
+                                    / sum(1 / math.log2(i + 2) for i in range(min(10, len(targets)))))
+                        if pairs is self.report and len(ranks) <= 500:
+                            results = [corpus[i][:512] for i in row[:3].tolist()]
+                            if baseline:
+                                self.examples.append({
+                                    "id": str(len(ranks)), "record_id": queries[text]["record_id"],
+                                    "messages": [{"role": "user", "content": text}],
+                                    "embedding": {"positive": sorted(relevant[text])[0][:512],
+                                                  "baseline_rank": rank, "baseline_results": results},
+                                })
+                            else:
+                                self.examples[len(ranks)-1]["embedding"].update(rank=rank, results=results)
+        finally:
+            self.model.train(was_training)
+        metrics = {f"recall_at_{k}": sum(r <= k for r in ranks) / len(ranks) for k in RECALL_KS}
+        return {**metrics, "ndcg_at_10": sum(ndcg) / len(ndcg),
+                "mrr": sum(1 / r for r in ranks) / len(ranks), "corpus_size": len(corpus)}
+
+    def report_examples(self) -> list[dict[str, Any]]:
+        return self.examples
+
+    def evaluate(self) -> EvalResult | None:
+        if not self.held_out:
+            return None
+        metrics = self._retrieval(self.held_out)
+        return EvalResult(score=metrics.pop("mrr"), metrics=metrics)
+
     def final_report(self) -> dict[str, Any]:
-        metrics = self._retrieval() if self.held_out else None
+        metrics = self._retrieval(self.report) if self.report else None
         report: dict[str, Any] = {f"recall_at_{k}": None for k in RECALL_KS}
         report.update({"ndcg_at_10": None, "mrr": None})
         if metrics:
@@ -400,9 +445,11 @@ class EmbeddingTask(TorchTask):
                 "temp": self.temp,
                 "pooling": self.pooling,
                 "train_pairs": len(self.train),
-                "eval_pairs": len(self.held_out),
+                "eval_pairs": len(self.report),
+                "selection_examples": len(self.held_out),
+                "eval_examples": len({p["query_text"] for p in self.report}),
                 "dropped_records": self.dropped,
-                "warnings": ([] if metrics else ["No held-out pairs: retrieval metrics are null."])
+                "warnings": ([] if metrics else ["No held-out pairs for independent reporting: retrieval metrics are null."])
                 + ([f"{self.dropped} records had no 'query' and 'positive' and were skipped."] if self.dropped else []),
             }
         )

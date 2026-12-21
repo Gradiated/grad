@@ -701,6 +701,17 @@ DroLoss = TypedDict(
     },
 )
 
+EmbeddingExample = TypedDict(
+    "EmbeddingExample",
+    {
+        "positive": "str",
+        "baseline_rank": "int",
+        "rank": "int",
+        "baseline_results": "list[str]",
+        "results": "list[str]",
+    },
+)
+
 Environment = TypedDict(
     "Environment",
     {
@@ -1019,6 +1030,7 @@ ForwardResult = TypedDict(
     "ForwardResult",
     {
         "type": "Literal['forward']",
+        "embeddings": "NotRequired[list[list[float]]]",
         "logprobs": "list[Tensor]",
         "loss": "float | None",
         "loss_sum": "float | None",
@@ -1096,6 +1108,14 @@ ImportanceSamplingLoss = TypedDict(
     {
         "type": "Literal['importance_sampling']",
         "scale": "NotRequired[float]",
+    },
+)
+
+InfoNCELoss = TypedDict(
+    "InfoNCELoss",
+    {
+        "type": "Literal['infonce']",
+        "temp": "float",
     },
 )
 
@@ -1999,6 +2019,7 @@ RunExample = TypedDict(
         "fold": "Literal['report', 'selection']",
         "messages": "list[ExampleMessage]",
         "truncated": "NotRequired[bool]",
+        "embedding": "NotRequired[EmbeddingExample]",
         "router": "NotRequired[RouterExample]",
         "decision": "NotRequired[DecisionExample]",
     },
@@ -2427,7 +2448,7 @@ Trainer = TypedDict(
 TrainerAdapter = TypedDict(
     "TrainerAdapter",
     {
-        "kind": "NotRequired[Literal['lora']]",
+        "kind": "NotRequired[Literal['lora', 'encoder_full']]",
         "rank": "NotRequired[int]",
         "alpha": "NotRequired[int]",
         "train_multimodal_projector": "NotRequired[bool]",
@@ -2614,7 +2635,7 @@ TrainerListEvalOutputsResponse = TypedDict(
     },
 )
 
-TrainerLoss: TypeAlias = "CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss"
+TrainerLoss: TypeAlias = "InfoNCELoss | CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss"
 
 TrainerLossMetrics = TypedDict(
     "TrainerLossMetrics",
@@ -3323,6 +3344,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
     "DeploymentPlaygroundCredential": frozenset({"expires_at", "secret"}),
     "DroLoss": frozenset({"beta", "scale", "type"}),
+    "EmbeddingExample": frozenset({"baseline_rank", "baseline_results", "positive", "rank", "results"}),
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
     "EnvironmentTaskMeta": frozenset({"cpus", "instruction_summary", "memory_mb", "name", "requires_compose", "timeout_s"}),
     "EvalBaselineRef": frozenset({"id", "model"}),
@@ -3341,11 +3363,12 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "ForwardBackwardRequest": frozenset({"data", "loss", "seq", "temperature"}),
     "ForwardBackwardResult": frozenset({"loss", "loss_sum", "metrics", "type", "weight_sum"}),
     "ForwardRequest": frozenset({"data", "seq", "temperature", "weights"}),
-    "ForwardResult": frozenset({"logprobs", "loss", "loss_sum", "metrics", "type", "weight_sum"}),
+    "ForwardResult": frozenset({"embeddings", "logprobs", "loss", "loss_sum", "metrics", "type", "weight_sum"}),
     "GpuInfo": frozenset({"memory_gb", "name"}),
     "HfColumnMapping": frozenset({"answer", "chosen", "completion", "expected_output", "group_id", "id", "input", "label", "messages", "negatives", "output", "positive", "prompt", "query", "rejected", "scores", "session_id", "system", "tools"}),
     "ImportJob": frozenset({"attempt", "connector", "created_at", "dataset", "dataset_version", "detected_scores", "drop_reasons", "dropped_count", "error", "id", "imported_count", "source", "status", "sync", "sync_request", "updated_at", "workspace_id"}),
     "ImportanceSamplingLoss": frozenset({"scale", "type"}),
+    "InfoNCELoss": frozenset({"temp", "type"}),
     "Integration": frozenset({"created_at", "host", "id", "last_checked_at", "last_error", "name", "provider", "status", "updated_at", "used_by", "workspace_id"}),
     "IntegrationCredentials": frozenset({"api_key", "personal_api_key", "public_key", "secret_key", "token"}),
     "IntegrationUsage": frozenset({"count", "imports", "runs", "sources"}),
@@ -3413,7 +3436,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Run": frozenset({"artifact_id", "attempt", "autoscaling", "checkpoint_evals", "console_url", "cost_usd", "created_at", "current_step", "dataset_id", "dataset_name", "dataset_version", "error", "eval_report", "finished_at", "id", "last_interruption", "latest_metric", "max_attempts", "max_cost_usd", "min_gpu_memory_gb", "name", "phase", "phase_since", "price_per_million_tokens", "queue_message", "queue_position", "recipe_kind", "resolved_config", "status", "tokens_processed", "total_steps", "updated_at", "warnings", "workers_online", "workspace_id"}),
     "RunCounts": frozenset({"by_status", "total"}),
     "RunEventsPage": frozenset({"data", "next_cursor", "run_id", "status", "tail_cursor"}),
-    "RunExample": frozenset({"decision", "fold", "id", "messages", "record_id", "router", "session_id", "truncated"}),
+    "RunExample": frozenset({"decision", "embedding", "fold", "id", "messages", "record_id", "router", "session_id", "truncated"}),
     "RunExamplesPage": frozenset({"available", "data", "next_cursor", "run_id", "total"}),
     "RunInterruption": frozenset({"at", "attempt", "message", "reason", "resume_step", "step"}),
     "SampleChunk": frozenset({"delta_logprobs", "delta_text", "delta_tokens", "done", "index"}),
@@ -3945,7 +3968,7 @@ class GeneratedApiClient:
         headers = {"Last-Event-ID": last_event_id} if last_event_id is not None else None
         return self._t.stream("GET", f"/v1/runs/{quote_path_param(id, 'id')}/events", query={"cursor": cursor, "limit": limit}, accept="text/event-stream", headers=headers, timeout=timeout)
 
-    def list_run_examples(self, id: str, *, limit: int | None = None, cursor: str | None = None, fold: Literal['selection', 'report'] | None = None, example_id: str | None = None, q: str | None = None, filter: Literal['disagree', 'cheap', 'strong', 'quality_lost', 'wrong', 'low_confidence'] | None = None, pick: str | None = None, question: str | None = None, class_: str | None = None, timeout: float | None = None) -> RunExamplesPage:
+    def list_run_examples(self, id: str, *, limit: int | None = None, cursor: str | None = None, fold: Literal['selection', 'report'] | None = None, example_id: str | None = None, q: str | None = None, filter: Literal['disagree', 'cheap', 'strong', 'quality_lost', 'wrong', 'low_confidence', 'improved', 'regressed', 'unchanged'] | None = None, pick: str | None = None, question: str | None = None, class_: str | None = None, timeout: float | None = None) -> RunExamplesPage:
         """Held-out examples with the trained model's predictions."""
         return cast("RunExamplesPage", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}/examples", query={"limit": limit, "cursor": cursor, "fold": fold, "example_id": example_id, "q": q, "filter": filter, "pick": pick, "question": question, "class": class_}, timeout=timeout))
 

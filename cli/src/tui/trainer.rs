@@ -310,7 +310,10 @@ fn header(f: &mut Frame, a: Rect, b: Rect, m: &TrainerModel) {
     cfg.push(Span::raw("   "));
     cfg.extend(kv(
         "adapter",
-        format!("{} r={}", t.adapter.kind.as_str(), t.adapter.rank),
+        t.adapter.rank.map_or_else(
+            || t.adapter.kind.as_str().to_owned(),
+            |rank| format!("{} r={rank}", t.adapter.kind.as_str()),
+        ),
     ));
     let right_bot = Line::from(kv("elapsed", fmt_duration(elapsed(m))));
     row(f, b, Line::from(cfg), right_bot);

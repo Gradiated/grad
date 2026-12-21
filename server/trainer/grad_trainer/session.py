@@ -1126,27 +1126,34 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     tc.setup_torch(0)
     engine: LoraEngine | None = None
     try:
-        engine = LoraEngine.load(
-            str(spec["model"]),
-            dict(spec["adapter"]),
-            device=device,
-            seed=0,
-            adapter_dir=adapter_dir,
-            max_seq_len=int(spec["max_seq_len"]),
-            work_dir=job_dir,
-            sample_only=sample_only,
-        )
-        expected = spec.get("applied_seq")
-        session = Session(engine, applied_seq=int(expected or 0))
-        if resume:
-            meta = engine.load_state(resume.checkpoint_dir)
-            if not sample_only and expected is not None and int(meta.get("last_applied_seq", -1)) != int(expected):
-                raise RecipeConfigError(
-                    f"The saved state applied ops through seq {meta.get('last_applied_seq')}, but the trainer applied {expected}: "
-                    "it is not the state to resume."
-                )
+        encoder = spec["adapter"]["kind"] == "encoder_full"
+        if encoder:
+            from .encoder_session import EncoderSession
+
+            session = EncoderSession(spec, job_dir, base, resume)
+            engine = session.engine
+        else:
+            engine = LoraEngine.load(
+                str(spec["model"]),
+                dict(spec["adapter"]),
+                device=device,
+                seed=0,
+                adapter_dir=adapter_dir,
+                max_seq_len=int(spec["max_seq_len"]),
+                work_dir=job_dir,
+                sample_only=sample_only,
+            )
+            expected = spec.get("applied_seq")
+            session = Session(engine, applied_seq=int(expected or 0))
+            if resume:
+                meta = engine.load_state(resume.checkpoint_dir)
+                if not sample_only and expected is not None and int(meta.get("last_applied_seq", -1)) != int(expected):
+                    raise RecipeConfigError(
+                        f"The saved state applied ops through seq {meta.get('last_applied_seq')}, but the trainer applied {expected}: "
+                        "it is not the state to resume."
+                    )
     except (RecipeConfigError, RecipeDataError) as exc:
-        if engine is not None:
+        if engine is not None and not encoder:
             engine.close()
         return worker._complete(state, {"status": "failed", "error": f"The trainer could not load: {exc}"[:4000]})
     ref = worker._ref(state)
@@ -1156,8 +1163,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         {
             "tokenizer_repo": engine.resolved.repo,
             "tokenizer_revision": engine.resolved.revision,
-            "template_revision": engine.template_revision,
-            "stop_token_ids": engine.stop_ids()[:64],
+            "template_revision": engine.resolved.template_revision if encoder else engine.template_revision,
+            "stop_token_ids": [] if encoder else engine.stop_ids()[:64],
             "max_seq_len": engine.max_len,
         },
     )
@@ -1170,17 +1177,18 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     adapter_cache = _AdapterCache(
         job_dir / "hotswap-adapters",
         max_entries=8,
-        on_evict=engine.evict_external_adapter,
+        on_evict=None if encoder else engine.evict_external_adapter,
     )
     # Dedicated tokenizer + processor for the prefetch thread so it never shares mutable Rust
     # tokenizer state with LoraEngine.sample on the main thread.
-    prefetch_tok = tc.load_tokenizer(engine.resolved)
-    prefetch_renderer = TokenizerRenderer(
-        prefetch_tok,
-        engine.template_revision,
-        engine.max_len,
-        processor=load_processor(engine.resolved, tokenizer=prefetch_tok),
-    )
+    if not encoder:
+        prefetch_tok = tc.load_tokenizer(engine.resolved)
+        prefetch_renderer = TokenizerRenderer(
+            prefetch_tok,
+            engine.template_revision,
+            engine.max_len,
+            processor=load_processor(engine.resolved, tokenizer=prefetch_tok),
+        )
     max_in_flight_results = 64
 
     def _resolver_for(op: Mapping[str, Any]) -> MediaResolver | None:
@@ -1232,6 +1240,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         op = out.get("op")
         if op:
             req = _download_request(op, f"op-{op['seq']}")
+            if encoder:
+                return out
             # Render chats and prompts on this prefetch thread, off the GPU critical path.
             try:
                 resolver = _resolver_for(op)
@@ -1320,7 +1330,10 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     def export(seq: int) -> tuple[str, dict[str, Any]]:
         directory = job_dir / f"export-{seq}"
         shutil.rmtree(directory, ignore_errors=True)
-        engine.export_peft(directory)
+        if encoder:
+            engine.export(directory)
+        else:
+            engine.export_peft(directory)
         manifest = {**session.bundle_manifest("final"), "provenance": {"source": "trainer", "trainer_id": state.job_id}}
         bundle = job_dir / f"export-{seq}.grad.tar.gz"
         info = bundle_directory(directory, bundle, manifest=manifest)
@@ -1500,7 +1513,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 idle_since = time.monotonic()  # ops arrived while it saved: keep serving
                 continue
             answer = fetcher.get(taken, min(20.0, max(idle_left, 0.0)))
-            if "snapshots" in answer:
+            if not encoder and "snapshots" in answer:
                 active_snaps = [int(s) for s in answer["snapshots"]]
                 if sample_only:
                     for snap_seq in active_snaps:
@@ -1607,6 +1620,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         chunk_pool.shutdown(wait=False)
         results.shutdown(wait=True)
         adapter_cache.close()
-        engine.close()
+        if not encoder:
+            engine.close()
         del ref
         _sync(device)

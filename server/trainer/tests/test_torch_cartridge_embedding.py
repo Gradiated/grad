@@ -265,3 +265,39 @@ class EmbeddingTests(TorchCase):
                 run_recipe("embedding", {**EMBEDDING, **change}, TRIPLETS, self.tmpdir())
         with self.assertRaisesRegex(RecipeDataError, "query"):
             run_recipe("embedding", EMBEDDING, [{"query": "q"}], self.tmpdir())
+
+
+class InteractiveEncoderTests(TorchCase):
+    def test_resume_with_pending_gradients_and_export(self):
+        from grad_trainer.encoder_session import EncoderSession
+        from grad_trainer.runner_types import ResumeState
+
+        spec = dict(model=BERT_ID, adapter={"kind": "encoder_full"}, max_seq_len=64)
+        session = EncoderSession(spec, self.tmpdir(), None, None)
+        data = {"data": [{"query": "first"}, {"query": "second"}]}
+        before = session.run("forward", data)
+        self.assertEqual(len(before.result["embeddings"]), 2)
+        self.assertGreater(before.tokens, 0)
+        backward = session.run("forward_backward", {"data": TRIPLETS[:4], "loss": {"temp": 0.05}})
+        self.assertGreater(backward.tokens, before.tokens)
+        directory = self.tmpdir()
+        session.applied_seq = 2
+        session.save(directory)
+        restored = EncoderSession(spec, self.tmpdir(), None, ResumeState(step=0, checkpoint_dir=directory))
+        for t in (session, restored):
+            t.run("optim_step", dict(lr=0.001, beta1=0.9, beta2=0.95, eps=1e-8, weight_decay=0, grad_clip_norm=1))
+        after = restored.run("forward", data).result
+        self.assertNotEqual(before.result, after)
+        self.assertEqual(session.run("forward", data).result, after)
+        self.assertEqual(restored.bundle_manifest("final")["format"], "encoder_safetensors")
+
+    def test_collapsed_vectors_do_not_get_perfect_recall(self):
+        import torch
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.embedding import EmbeddingTask
+
+        task = EmbeddingTask(parse_train_spec("embedding", EMBEDDING), TRIPLETS[:8], TRIPLETS[8:24], self.tmpdir())
+        task.encode = lambda rows, grad: torch.ones(len(rows), 4)
+        self.assertLess(task.final_report()["recall_at_1"], 1)
+        self.assertTrue(task.report_examples())
+        self.assertFalse({p["query_text"] for p in task.report} & {p["query_text"] for p in task.held_out})

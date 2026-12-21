@@ -4963,6 +4963,24 @@ components:
         - total
         - data
         - next_cursor
+    EmbeddingExample:
+      type: object
+      properties:
+        positive:
+          type: string
+        baseline_rank:
+          type: integer
+        rank:
+          type: integer
+        baseline_results:
+          type: array
+          items:
+            type: string
+        results:
+          type: array
+          items:
+            type: string
+      required: [positive, baseline_rank, rank, baseline_results, results]
     RunExample:
       type: object
       properties:
@@ -4995,6 +5013,8 @@ components:
           type: boolean
           default: false
           description: Messages were dropped or shortened to fit the bounds.
+        embedding:
+          $ref: "#/components/schemas/EmbeddingExample"
         router:
           $ref: "#/components/schemas/RouterExample"
         decision:
@@ -5004,7 +5024,7 @@ components:
         - record_id
         - fold
         - messages
-      description: "One held-out example with the trained model's prediction (router and decision runs), bounded in size: long
+      description: "One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long
         messages are shortened."
     ExampleMessage:
       type: object
@@ -7357,6 +7377,7 @@ components:
               type: string
               enum:
                 - lora
+                - encoder_full
             rank:
               type: integer
               minimum: 1
@@ -7367,8 +7388,6 @@ components:
               type: boolean
           required:
             - kind
-            - rank
-            - alpha
         status:
           $ref: "#/components/schemas/TrainerStatus"
         step:
@@ -7669,7 +7688,7 @@ components:
         examples:
           type: array
           items: {}
-          description: "Completed router and decision runs: held-out examples with predictions (RunExample, bounded;
+          description: "Completed router, decision and embedding runs: held-out examples with predictions (RunExample, bounded;
             docs/RUN_REPORTS.md), served by GET /v1/runs/{id}/examples. Examples that don't match or exceed the bounds
             are dropped with a warning; they never fail the run."
         tokens_processed:
@@ -9427,6 +9446,7 @@ components:
           type: string
           enum:
             - lora
+            - encoder_full
           default: lora
         rank:
           type: integer
@@ -9717,6 +9737,12 @@ components:
           type: string
           enum:
             - forward
+        embeddings:
+          type: array
+          items:
+            type: array
+            items:
+              type: number
         logprobs:
           type: array
           items:
@@ -10097,6 +10123,18 @@ components:
       anyOf:
         - type: object
           properties:
+            query:
+              type: string
+            positive:
+              type: string
+            negatives:
+              type: array
+              items:
+                type: string
+          required: [query]
+          additionalProperties: false
+        - type: object
+          properties:
             tokens:
               $ref: "#/components/schemas/Tensor"
             weights:
@@ -10160,8 +10198,21 @@ components:
           description: A chat the trainer renders with the base's pinned template into tokens, weight 1 on the trained assistant
             tokens and 0 elsewhere (`render` shows the result).
       description: "One training sequence: token ids with per-token fields, or a chat the trainer renders."
+    InfoNCELoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [infonce]
+        temp:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 1
+      required: [type, temp]
+      additionalProperties: false
     TrainerLoss:
       oneOf:
+        - $ref: "#/components/schemas/InfoNCELoss"
         - $ref: "#/components/schemas/CrossEntropyLoss"
         - $ref: "#/components/schemas/LinearLoss"
         - $ref: "#/components/schemas/ImportanceSamplingLoss"
@@ -10177,6 +10228,7 @@ components:
       discriminator:
         propertyName: type
         mapping:
+          infonce: "#/components/schemas/InfoNCELoss"
           cross_entropy: "#/components/schemas/CrossEntropyLoss"
           linear: "#/components/schemas/LinearLoss"
           importance_sampling: "#/components/schemas/ImportanceSamplingLoss"
@@ -14713,6 +14765,9 @@ paths:
               - quality_lost
               - wrong
               - low_confidence
+              - improved
+              - regressed
+              - unchanged
             description: "Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the
               fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only
               that question's answer counts."

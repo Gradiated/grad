@@ -531,6 +531,10 @@ export interface DatasetVersionSummary {
 
 /** One training sequence: token ids with per-token fields, or a chat the trainer renders. */
 export type Datum = {
+  query: string;
+  positive?: string | undefined;
+  negatives?: Array<string> | undefined;
+} | {
   tokens: Tensor;
   weights?: Tensor | undefined;
   coefficients?: Tensor | undefined;
@@ -723,6 +727,14 @@ export interface DroLoss {
   /** Default `1 / sum(weights)` of this call. */
   scale?: number | undefined;
   beta?: number | undefined;
+}
+
+export interface EmbeddingExample {
+  positive: string;
+  baselineRank: number;
+  rank: number;
+  baselineResults: Array<string>;
+  results: Array<string>;
 }
 
 export interface Environment {
@@ -1139,6 +1151,7 @@ export interface ForwardRequest {
 /** `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null. */
 export interface ForwardResult {
   type: "forward";
+  embeddings?: Array<Array<number>> | undefined;
   logprobs: Array<Tensor>;
   loss: number | null;
   lossSum: number | null;
@@ -1247,6 +1260,11 @@ export interface ImportanceSamplingLoss {
   type: "importance_sampling";
   /** Default `1 / sum(weights)` of this call. */
   scale?: number | undefined;
+}
+
+export interface InfoNCELoss {
+  type: "infonce";
+  temp: number;
 }
 
 /** A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only. */
@@ -2234,7 +2252,7 @@ export interface RunEventsPage {
   tailCursor: string;
 }
 
-/** One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened. */
+/** One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened. */
 export interface RunExample {
   id: string;
   recordId: string | null;
@@ -2243,6 +2261,7 @@ export interface RunExample {
   messages: Array<ExampleMessage>;
   /** Messages were dropped or shortened to fit the bounds. */
   truncated?: boolean | undefined;
+  embedding?: EmbeddingExample | undefined;
   router?: RouterExample | null | undefined;
   decision?: DecisionExample | null | undefined;
 }
@@ -2625,9 +2644,9 @@ export interface Trainer {
   modalities: Array<Modality>;
   mode: TrainerMode;
   adapter: {
-    kind: "lora";
-    rank: number;
-    alpha: number;
+    kind: "lora" | "encoder_full";
+    rank?: number | undefined;
+    alpha?: number | undefined;
     trainMultimodalProjector?: boolean | undefined;
   };
   status: TrainerStatus;
@@ -2691,7 +2710,7 @@ export interface Trainer {
 
 /** The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings. */
 export interface TrainerAdapter {
-  kind?: "lora" | undefined;
+  kind?: "lora" | "encoder_full" | undefined;
   rank?: number | undefined;
   alpha?: number | undefined;
   /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */
@@ -2718,7 +2737,7 @@ export interface TrainerExportRequest {
 }
 
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
-export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
+export type TrainerLoss = InfoNCELoss | CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
 
 /** Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
 export interface TrainerLossMetrics {

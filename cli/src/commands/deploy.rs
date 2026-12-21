@@ -491,7 +491,10 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     }
     spinner.finish();
 
-    let call_as = if status == "production" && smoke_result.is_none() {
+    let call_as = if status == "production"
+        && smoke_result.is_none()
+        && artifact.format != ArtifactFormat::EncoderSafetensors
+    {
         &served
     } else {
         &pinned

@@ -34,6 +34,24 @@ class NegativeCrossEntropy(losses.CustomLoss):
 class TrainerLiveTests(_LiveCase):
     worker = "torch"
 
+    def test_encoder_loop(self) -> None:
+        client = Grad()
+        texts = ["repair a scratch", "stop scratches"]
+        data = [grad.Triplet(texts[0], "repair kit"), grad.Triplet(texts[1], "felt pads")]
+        with client.trainers.create_encoder("test/tiny-bert", max_cost_usd=1) as t:
+            before = t.embed(texts).result().embeddings
+            self.assertEqual(len(before[0]), 32)
+            self.assertTrue(math.isfinite(t.forward_backward(data, losses.InfoNCE()).result().loss))
+            saved = t.save_state().result()
+        with client.trainers.resume_encoder(saved, max_cost_usd=1) as t:
+            self.assertEqual(t.optim_step(optim.AdamW(lr=0.001)).result().step, 1)
+            after = t.embed(texts).result().embeddings
+            self.assertNotEqual(before, after)
+            artifact = t.export("live-encoder").result().artifact
+            self.assertEqual(artifact.format, "encoder_safetensors")
+        with client.trainers.create_encoder(artifact, max_cost_usd=1) as t:
+            self.assertEqual(t.embed(texts).result().embeddings, after)
+
     def test_a_training_loop_samples_saves_exports_and_resumes(self) -> None:
         # docs: TRAINER_API.md "Quick look" (the tiny model, a cap of $1)
         client = Grad()

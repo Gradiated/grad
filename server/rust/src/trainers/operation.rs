@@ -100,8 +100,74 @@ fn range(v: &Value, key: &str, min: f64, max: f64, strict_min: bool) -> Result<(
     Ok(())
 }
 
+fn encoder_tokens(kind: &str, body: &Value, max: usize) -> Result<i64> {
+    let backward = kind == "forward_backward";
+    if backward {
+        fields(body, &["data", "loss"])?;
+        let loss = &body["loss"];
+        fields(loss, &["type", "temp"])?;
+        if loss["type"] != "infonce" {
+            return Err(Problem::invalid("Encoder training requires InfoNCE."));
+        }
+        range(loss, "temp", 0., 1., true)?;
+    } else {
+        fields(body, &["data"])?;
+    }
+    let rows = body["data"]
+        .as_array()
+        .filter(|a| (1..=512).contains(&a.len()))
+        .ok_or_else(|| Problem::invalid("Expected 1 to 512 encoder inputs."))?;
+    let mut docs = std::collections::HashSet::new();
+    let mut count = 0;
+    for row in rows {
+        let keys: &[&str] = if backward {
+            &["query", "positive", "negatives"]
+        } else {
+            &["query"]
+        };
+        fields(row, keys)?;
+        let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+        if !text(&row["query"]) {
+            return Err(Problem::invalid("Expected a query."));
+        }
+        count += 1;
+        if backward {
+            if !text(&row["positive"]) {
+                return Err(Problem::invalid("Expected a positive."));
+            }
+            docs.insert(&row["positive"]);
+            count += 1;
+            if let Some(v) = row.get("negatives") {
+                let negatives = v
+                    .as_array()
+                    .filter(|a| a.len() <= 32 && a.iter().all(text))
+                    .ok_or_else(|| Problem::invalid("Expected up to 32 negative strings."))?;
+                count += negatives.len();
+                docs.extend(negatives);
+            }
+        }
+    }
+    if count > 1024 || (backward && docs.len() < 2) {
+        return Err(Problem::invalid(
+            "Use at most 1024 texts with at least two distinct training documents.",
+        ));
+    }
+    Ok((count * max) as i64)
+}
+
 fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
     let max = t["max_seq_len"].as_u64().ok_or_else(Problem::internal)? as usize;
+    if t["adapter"]["kind"] == "encoder_full" {
+        match kind {
+            "forward" | "forward_backward" => return encoder_tokens(kind, body, max),
+            "optim_step" | "save_state" | "export" => (),
+            _ => {
+                return Err(Problem::invalid(
+                    "This operation requires a language model.",
+                ))
+            }
+        }
+    }
     if t["mode"] == "sample"
         && matches!(
             kind,

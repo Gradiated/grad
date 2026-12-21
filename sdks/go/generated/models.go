@@ -897,12 +897,15 @@ const (
 
 // Datum is a union of object shapes; set the fields of exactly one variant.
 type Datum struct {
-	Tokens           *Tensor `json:"tokens,omitempty"`
-	Weights          *Tensor `json:"weights,omitempty"`
-	Coefficients     *Tensor `json:"coefficients,omitempty"`
-	SamplingLogprobs *Tensor `json:"sampling_logprobs,omitempty"`
-	Advantages       *Tensor `json:"advantages,omitempty"`
-	RefLogprobs      *Tensor `json:"ref_logprobs,omitempty"`
+	Query            *string  `json:"query,omitempty"`
+	Positive         *string  `json:"positive,omitempty"`
+	Negatives        []string `json:"negatives,omitzero"`
+	Tokens           *Tensor  `json:"tokens,omitempty"`
+	Weights          *Tensor  `json:"weights,omitempty"`
+	Coefficients     *Tensor  `json:"coefficients,omitempty"`
+	SamplingLogprobs *Tensor  `json:"sampling_logprobs,omitempty"`
+	Advantages       *Tensor  `json:"advantages,omitempty"`
+	RefLogprobs      *Tensor  `json:"ref_logprobs,omitempty"`
 	// Media Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`.
 	Media           []MediaItem      `json:"media,omitzero"`
 	Messages        []ChatMessage    `json:"messages,omitzero"`
@@ -1553,6 +1556,15 @@ type DroLossType string
 const (
 	DroLossTypeDro DroLossType = "dro"
 )
+
+// EmbeddingExample is generated from the OpenAPI schema.
+type EmbeddingExample struct {
+	Positive        string   `json:"positive"`
+	BaselineRank    int      `json:"baseline_rank"`
+	Rank            int      `json:"rank"`
+	BaselineResults []string `json:"baseline_results"`
+	Results         []string `json:"results"`
+}
 
 // Environment is generated from the OpenAPI schema.
 type Environment struct {
@@ -2211,12 +2223,13 @@ type ForwardRequest struct {
 
 // ForwardResult `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null.
 type ForwardResult struct {
-	Type      ForwardResultType   `json:"type"`
-	Logprobs  []Tensor            `json:"logprobs"`
-	Loss      *float64            `json:"loss"`
-	LossSum   *float64            `json:"loss_sum"`
-	WeightSum *float64            `json:"weight_sum"`
-	Metrics   *TrainerLossMetrics `json:"metrics"`
+	Type       ForwardResultType   `json:"type"`
+	Embeddings [][]float64         `json:"embeddings,omitzero"`
+	Logprobs   []Tensor            `json:"logprobs"`
+	Loss       *float64            `json:"loss"`
+	LossSum    *float64            `json:"loss_sum"`
+	WeightSum  *float64            `json:"weight_sum"`
+	Metrics    *TrainerLossMetrics `json:"metrics"`
 }
 
 // ForwardResultType is an enumeration of allowed values.
@@ -2443,6 +2456,20 @@ type ImportanceSamplingLossType string
 // Values of ImportanceSamplingLossType.
 const (
 	ImportanceSamplingLossTypeImportanceSampling ImportanceSamplingLossType = "importance_sampling"
+)
+
+// InfoNceLoss is generated from the OpenAPI schema.
+type InfoNceLoss struct {
+	Type InfoNceLossType `json:"type"`
+	Temp float64         `json:"temp"`
+}
+
+// InfoNceLossType is an enumeration of allowed values.
+type InfoNceLossType string
+
+// Values of InfoNceLossType.
+const (
+	InfoNceLossTypeInfonce InfoNceLossType = "infonce"
 )
 
 // Integration A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only.
@@ -2886,6 +2913,9 @@ const (
 	ListRunExamplesParamsFilterQualityLost   ListRunExamplesParamsFilter = "quality_lost"
 	ListRunExamplesParamsFilterWrong         ListRunExamplesParamsFilter = "wrong"
 	ListRunExamplesParamsFilterLowConfidence ListRunExamplesParamsFilter = "low_confidence"
+	ListRunExamplesParamsFilterImproved      ListRunExamplesParamsFilter = "improved"
+	ListRunExamplesParamsFilterRegressed     ListRunExamplesParamsFilter = "regressed"
+	ListRunExamplesParamsFilterUnchanged     ListRunExamplesParamsFilter = "unchanged"
 )
 
 // ListRunExamplesParamsFold Only the tuning (selection) or final evaluation (report) fold.
@@ -4765,7 +4795,7 @@ type RunEventsPage struct {
 	TailCursor string `json:"tail_cursor"`
 }
 
-// RunExample One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened.
+// RunExample One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened.
 type RunExample struct {
 	ID        string           `json:"id"`
 	RecordID  *string          `json:"record_id"`
@@ -4773,9 +4803,10 @@ type RunExample struct {
 	Fold      RunExampleFold   `json:"fold"`
 	Messages  []ExampleMessage `json:"messages"`
 	// Truncated Messages were dropped or shortened to fit the bounds.
-	Truncated *bool            `json:"truncated,omitempty"`
-	Router    *RouterExample   `json:"router,omitempty"`
-	Decision  *DecisionExample `json:"decision,omitempty"`
+	Truncated *bool             `json:"truncated,omitempty"`
+	Embedding *EmbeddingExample `json:"embedding,omitempty"`
+	Router    *RouterExample    `json:"router,omitempty"`
+	Decision  *DecisionExample  `json:"decision,omitempty"`
 }
 
 // RunExampleFold is an enumeration of allowed values.
@@ -5503,14 +5534,15 @@ type TrainerAdapterKind string
 
 // Values of TrainerAdapterKind.
 const (
-	TrainerAdapterKindLora TrainerAdapterKind = "lora"
+	TrainerAdapterKindLora        TrainerAdapterKind = "lora"
+	TrainerAdapterKindEncoderFull TrainerAdapterKind = "encoder_full"
 )
 
 // TrainerAdapterType is generated from the OpenAPI schema.
 type TrainerAdapterType struct {
 	Kind                     TrainerAdapterTypeKind `json:"kind"`
-	Rank                     int                    `json:"rank"`
-	Alpha                    int                    `json:"alpha"`
+	Rank                     *int                   `json:"rank,omitempty"`
+	Alpha                    *int                   `json:"alpha,omitempty"`
 	TrainMultimodalProjector *bool                  `json:"train_multimodal_projector,omitempty"`
 }
 
@@ -5519,7 +5551,8 @@ type TrainerAdapterTypeKind string
 
 // Values of TrainerAdapterTypeKind.
 const (
-	TrainerAdapterTypeKindLora TrainerAdapterTypeKind = "lora"
+	TrainerAdapterTypeKindLora        TrainerAdapterTypeKind = "lora"
+	TrainerAdapterTypeKindEncoderFull TrainerAdapterTypeKind = "encoder_full"
 )
 
 // TrainerEndpointTokenResponse is generated from the OpenAPI schema.
@@ -5546,6 +5579,7 @@ type TrainerExportRequest struct {
 // TrainerLoss is a union of object shapes; set the fields of exactly one variant.
 type TrainerLoss struct {
 	Type TrainerLossType `json:"type"`
+	Temp *float64        `json:"temp,omitempty"`
 	// Scale Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole batch.
 	Scale             *float64         `json:"scale,omitempty"`
 	ClipLow           *float64         `json:"clip_low,omitempty"`
@@ -5609,6 +5643,7 @@ type TrainerLossType string
 
 // Values of TrainerLossType.
 const (
+	TrainerLossTypeInfonce            TrainerLossType = "infonce"
 	TrainerLossTypeCrossEntropy       TrainerLossType = "cross_entropy"
 	TrainerLossTypeLinear             TrainerLossType = "linear"
 	TrainerLossTypeImportanceSampling TrainerLossType = "importance_sampling"
@@ -5718,11 +5753,12 @@ type TrainerOpResult struct {
 	// LossSum `sum(w * term)` before scale.
 	LossSum *float64 `json:"loss_sum,omitempty"`
 	// WeightSum `sum(w)`: the weights (or coefficients) the loss read.
-	WeightSum *float64            `json:"weight_sum,omitempty"`
-	Metrics   *TrainerLossMetrics `json:"metrics,omitempty"`
-	Logprobs  []Tensor            `json:"logprobs,omitzero"`
-	Step      *int                `json:"step,omitempty"`
-	GradNorm  *float64            `json:"grad_norm,omitempty"`
+	WeightSum  *float64            `json:"weight_sum,omitempty"`
+	Metrics    *TrainerLossMetrics `json:"metrics,omitempty"`
+	Embeddings [][]float64         `json:"embeddings,omitzero"`
+	Logprobs   []Tensor            `json:"logprobs,omitzero"`
+	Step       *int                `json:"step,omitempty"`
+	GradNorm   *float64            `json:"grad_norm,omitempty"`
 	// Skipped No gradients were pending: nothing changed.
 	Skipped *bool `json:"skipped,omitempty"`
 	// LR The numeric learning rate applied (resolved when `lr: "auto"` was requested).

@@ -500,11 +500,10 @@ class CartridgeRecipe(Recipe):
 class EmbeddingRecipe(Recipe):
     """Contrastive fine-tuning of a full embedding encoder on query/positive(/negatives) records.
 
-    Requires a self-hosted encoder model configured via ``GRAD_EXTRA_MODELS_JSON``
-    (no built-in encoder default is configured on a stock server).
+    Defaults to BGE-small with CLS pooling.
 
     Attributes:
-        model: Explicit encoder model id registered on the server.
+        model: Encoder model id, e.g. ``baai/bge-base-en-v1.5``.
         pool: ``pooling.CLS()``, ``pooling.Mean()``, or ``pooling.LastToken()`` (default: the
             model's native pooling from the catalog).
         loss: ``losses.InfoNCE(temp=0.05)``.

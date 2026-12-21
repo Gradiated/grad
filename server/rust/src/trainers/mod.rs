@@ -237,10 +237,13 @@ async fn create(
             .artifact(ws, reference)
             .await?
             .ok_or_else(|| Problem::missing("artifact", "artifact_not_found", reference))?;
-        if artifact["format"] != "peft_lora" {
+        if !matches!(
+            artifact["format"].as_str(),
+            Some("peft_lora" | "encoder_safetensors")
+        ) {
             return Err(invalid(
                 "artifact_not_trainable",
-                "Expected a PEFT LoRA adapter.",
+                "Expected a PEFT LoRA adapter or encoder.",
             ));
         }
         body["from_artifact"] = artifact["id"].clone();
@@ -262,45 +265,55 @@ async fn create(
         .iter()
         .find(|m| {
             m["id"] == body["model"]
-                && m["family"] == "llm"
-                && (mode == "sample"
-                    || m["recipes"]
-                        .as_array()
-                        .is_some_and(|list| list.iter().any(|v| v == "sft")))
+                && ((m["family"] == "encoder"
+                    && mode == "train"
+                    && body["adapter"]["kind"] == "encoder_full")
+                    || (m["family"] == "llm"
+                        && (mode == "sample"
+                            || m["recipes"]
+                                .as_array()
+                                .is_some_and(|list| list.iter().any(|v| v == "sft")))))
         })
         .ok_or_else(|| {
             invalid(
                 "unknown_model",
-                "Select a compatible language model from /v1/base-models.",
+                "Select a compatible model from /v1/base-models.",
             )
         })?;
     let adapter = &body["adapter"];
-    if !adapter.is_null() && body["from_artifact"].is_null() && body["from_checkpoint"].is_null() {
-        fields(
-            adapter,
-            &["kind", "rank", "alpha", "train_multimodal_projector"],
-        )?;
-    }
-    if adapter.get("kind").is_some_and(|v| v != "lora")
-        || adapter
-            .get("train_multimodal_projector")
-            .is_some_and(|v| !v.is_boolean())
-    {
-        return Err(Problem::invalid(
-            "Expected a LoRA adapter with a boolean projector setting.",
-        ));
-    }
-    let mut config = json!({"kind":"lora","rank":number(adapter,"rank",1,256,Some(32))?,"alpha":number(adapter,"alpha",1,512,Some(32))?});
-    if adapter["train_multimodal_projector"] == true {
-        if entry["modalities"] == json!(["text"]) {
-            return Err(invalid(
-                "unsupported_modality",
-                "A text-only model has no multimodal projector.",
+    if entry["family"] == "encoder" {
+        fields(adapter, &["kind"])?;
+    } else {
+        if !adapter.is_null()
+            && body["from_artifact"].is_null()
+            && body["from_checkpoint"].is_null()
+        {
+            fields(
+                adapter,
+                &["kind", "rank", "alpha", "train_multimodal_projector"],
+            )?;
+        }
+        if adapter.get("kind").is_some_and(|v| v != "lora")
+            || adapter
+                .get("train_multimodal_projector")
+                .is_some_and(|v| !v.is_boolean())
+        {
+            return Err(Problem::invalid(
+                "Expected a LoRA adapter with a boolean projector setting.",
             ));
         }
-        config["train_multimodal_projector"] = true.into();
+        let mut config = json!({"kind":"lora","rank":number(adapter,"rank",1,256,Some(32))?,"alpha":number(adapter,"alpha",1,512,Some(32))?});
+        if adapter["train_multimodal_projector"] == true {
+            if entry["modalities"] == json!(["text"]) {
+                return Err(invalid(
+                    "unsupported_modality",
+                    "A text-only model has no multimodal projector.",
+                ));
+            }
+            config["train_multimodal_projector"] = true.into();
+        }
+        body["adapter"] = config;
     }
-    body["adapter"] = config;
     let prices = state.billing.prices().await?;
     if let Some(version) = prices.version() {
         body["price_version"] = json!(version);

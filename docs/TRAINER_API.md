@@ -255,3 +255,37 @@ Usage appears in `GET /v1/usage` and `GET /v1/usage/summary` under `kind: "train
 | `billing_denied` | 403 / op | Cloud workspace out of balance. |
 | `trainer_lost` / `op_failed` / `deadline_exceeded` | op error | Worker lost (resume from error's `checkpoint_id`), GPU OOM/execution error, or sample deadline expired. |
 | `result_expired` / `result_too_large` | op error | Per-token/large result expired after 24 h, or worker result exceeded payload limit. |
+
+## Encoder training
+
+Use `EmbeddingRecipe()` for managed training with BGE-small, or set
+`model="baai/bge-base-en-v1.5"` for BGE-base. For a custom loop, start an
+encoder session. The session owns the weights and AdamW optimizer. Each
+backward call uses its own batch of in-batch negatives. Accumulating gradients
+across calls does not extend the negative pool.
+
+```python
+from grad import Grad, losses, optim
+
+pairs = [
+    {"query": "stop my chair scratching the floor", "positive": "felt furniture pads"},
+    {"query": "hide scratches in the floor", "positive": "wood scratch repair kit"},
+]
+with Grad().trainers.create_encoder(max_cost_usd=1) as encoder:
+    loss = encoder.forward_backward(pairs, loss=losses.InfoNCE(temp=0.05)).result()
+    encoder.optim_step(optim.AdamW(lr=0.00002)).result()
+    vectors = encoder.embed([p["query"] for p in pairs]).result().embeddings
+    checkpoint = encoder.save_state().result().checkpoint
+    artifact = encoder.export("hardware-search").result().artifact
+```
+
+For HTTP clients use the same trainer routes with `adapter={"kind":"encoder_full"}`
+and a catalog model. Send `data` as pairs or triplets and
+`loss={"type":"infonce","temp":0.05}` to `forward_backward`. Send an array of
+`{"query":"..."}` in `data` to `forward` to receive ordered `embeddings`.
+The cap is 512 rows and 1,024 total texts per operation. Supply a numeric
+learning rate. Generation, snapshots and chat rendering are unavailable.
+
+Use `resume_encoder(checkpoint, max_cost_usd=1)` to retain optimizer and
+pending gradients, or `create_encoder(artifact, max_cost_usd=1)` for a fresh
+optimizer. Export writes an independent Sentence Transformers directory.

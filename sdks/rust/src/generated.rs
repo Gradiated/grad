@@ -1005,6 +1005,17 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `EmbeddingExample`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddingExample {
+    pub positive: String,
+    pub baseline_rank: i64,
+    pub rank: i64,
+    pub baseline_results: Vec<String>,
+    pub results: Vec<String>,
+}
+
 /// Generated from the OpenAPI schema `Environment`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1680,6 +1691,8 @@ string_enum! {
 #[serde(default)]
 pub struct ForwardResult {
     pub r#type: ForwardResultType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Vec<f64>>>,
     pub logprobs: Vec<Tensor>,
     pub loss: Option<f64>,
     pub loss_sum: Option<f64>,
@@ -3271,7 +3284,7 @@ pub struct RunCountsByStatus {
     pub stopped_balance: i64,
 }
 
-/// One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened.
+/// One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunExample {
@@ -3284,6 +3297,8 @@ pub struct RunExample {
     /// Messages were dropped or shortened to fit the bounds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingExample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<RouterExample>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3743,8 +3758,10 @@ pub struct Trainer {
 #[serde(default)]
 pub struct TrainerAdapter {
     pub kind: TrainerAdapterKind,
-    pub rank: i64,
-    pub alpha: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub train_multimodal_projector: Option<bool>,
 }
@@ -3753,6 +3770,7 @@ string_enum! {
     /// Allowed values of `TrainerAdapterKind`.
     TrainerAdapterKind {
         Lora => "lora",
+        EncoderFull => "encoder_full",
     }
 }
 
@@ -3893,6 +3911,8 @@ pub struct TrainerOpResult {
     pub weight_sum: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<TrainerLossMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Vec<f64>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<Vec<Tensor>>,
     #[serde(skip_serializing_if = "Option::is_none")]

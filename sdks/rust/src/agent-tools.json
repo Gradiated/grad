@@ -3497,7 +3497,10 @@
               "strong",
               "quality_lost",
               "wrong",
-              "low_confidence"
+              "low_confidence",
+              "improved",
+              "regressed",
+              "unchanged"
             ],
             "description": "Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts."
           },

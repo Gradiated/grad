@@ -152,3 +152,19 @@ fn optimizer_and_state_constraints() {
     assert!(deadline(30.).is_ok());
     assert!(deadline(f64::NAN).is_err());
 }
+
+#[test]
+fn encoder_batches_are_typed_and_charge_all_inputs() {
+    let t = json!({"mode":"train","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let mut pair =
+        json!({"data":[{"query":"q","positive":"a"}],"loss":{"type":"infonce","temp":0.05}});
+    assert!(prepare("forward_backward", &t, &mut pair).is_err());
+    pair["data"][0]["negatives"] = json!(["b"]);
+    assert_eq!(prepare("forward_backward", &t, &mut pair).unwrap(), 1536);
+    assert!(prepare("forward_backward", &trainer(), &mut pair).is_err());
+    assert!(prepare("sample", &t, &mut json!({})).is_err());
+    assert_eq!(
+        prepare("forward", &t, &mut json!({"data":[{"query":"q"}]})).unwrap(),
+        512
+    );
+}

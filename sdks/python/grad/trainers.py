@@ -2838,8 +2838,76 @@ class SamplingClient:
         return self
 
 
+@dataclass
+class EmbeddingResult:
+    embeddings: list[list[float]]
+
+
+class EncoderTrainer:
+    """Full-encoder session. Each backward call defines its own pool of negatives."""
+
+    def __init__(self, trainer: Trainer):
+        if trainer.adapter.get("kind") != "encoder_full":
+            raise ValueError("Expected an encoder trainer.")
+        self._trainer = trainer
+
+    @property
+    def id(self) -> str:
+        return self._trainer.id
+
+    def __enter__(self) -> EncoderTrainer:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self._trainer.__exit__(exc_type, exc, tb)
+
+    def close(self, **kwargs: Any) -> Any:
+        return self._trainer.close(**kwargs)
+
+    def embed(self, texts: list[str]) -> Future[EmbeddingResult]:
+        if isinstance(texts, str) or not texts:
+            raise ValueError("Pass a list of non-empty strings.")
+        return self._trainer._submit("forward", {"data": [{"query": t} for t in texts]},
+                                     lambda r: EmbeddingResult(r["embeddings"]))
+
+    def forward_backward(self, data: Any, loss: Any = None) -> Future[ForwardBackwardResult]:
+        spec = loss.to_dict() if loss is not None else {"kind": "infonce", "temp": 0.05}
+        if spec.get("kind") != "infonce":
+            raise ValueError("Encoder training requires losses.InfoNCE().")
+        rows = []
+        for item in data:
+            row = item.to_dict() if hasattr(item, "to_dict") else item
+            rows.append({k: row[k] for k in ("query", "positive", "negatives") if k in row})
+        body = {"data": rows, "loss": {"type": "infonce", "temp": spec["temp"]}}
+        return self._trainer._submit("forward_backward", body, self._trainer._decoder(ForwardBackwardResult))
+
+    def optim_step(self, optimizer: Any) -> Future[OptimStepResult]:
+        return self._trainer.optim_step(optimizer)
+
+    def save_state(self, name: str | None = None, **kwargs: Any) -> Future[SaveStateResult]:
+        return self._trainer.save_state(name, **kwargs)
+
+    def export(self, name: str | None = None) -> Future[ExportResult]:
+        return self._trainer.export(name)
+
+
 class Trainers(_Resource):
     """``client.trainers``: start, resume, get, list and close trainers."""
+
+    def create_encoder(
+        self, model: Any = "baai/bge-small-en-v1.5", *, max_cost_usd: float,
+        name: str | None = None, idle_timeout_s: int | None = None, autosave_every: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> EncoderTrainer:
+        """Start a full encoder from a catalog model or an encoder artifact."""
+        body: dict[str, Any] = {**_start(model), "max_cost_usd": _check_max_cost_usd(max_cost_usd)}
+        if "model" in body:
+            body["adapter"] = {"kind": "encoder_full"}
+        return EncoderTrainer(self._create(body, idle_timeout_s, autosave_every, None, None, None, None,
+                                           name, idempotency_key))
+
+    def resume_encoder(self, checkpoint: Any, *, max_cost_usd: float, **kwargs: Any) -> EncoderTrainer:
+        return EncoderTrainer(self.resume(checkpoint, max_cost_usd=max_cost_usd, **kwargs))
 
     def create(
         self,
