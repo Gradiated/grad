@@ -1033,7 +1033,8 @@ with login._lock, pending.helper_lock:
             transport = httpx.MockTransport(send)
             # A stale helper variable in the shell must not override the
             # selected profile. The fixture checks the session passed to it.
-            with patch.dict(os.environ, {"GRAD_SDK_SESSION": "other"}), grad.Grad(_http_transport=transport) as client:
+            env = {"GRAD_SDK_SESSION": "other", "GRADIATED_API_KEY": "ignored", "GRAD_API_KEY": "ignored"}
+            with patch.dict(os.environ, env), grad.Grad(_env={"XDG_CONFIG_HOME": home}, _http_transport=transport) as client:
                 client.model("acme/model")._post("/v1/example", {}, time.monotonic() + 5)
                 client.router("acme/router")._send("POST", "/v1/example", time.monotonic() + 5, {})
                 self.assertIsNone(client._transport._login_for("https://other.invalid/v1", {}))

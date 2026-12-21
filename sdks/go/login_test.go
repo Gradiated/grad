@@ -50,12 +50,22 @@ func TestCLILogin(t *testing.T) {
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c := grad.NewClient()
+	t.Setenv("GRADIATED_API_KEY", "ignored")
+	t.Setenv("GRAD_API_KEY", "ignored")
+	t.Setenv("GRAD_SDK_SESSION", "other")
+	c := grad.NewClient(grad.WithEnv(func(key string) string {
+		if key == "XDG_CONFIG_HOME" {
+			return home
+		}
+		return ""
+	}))
 	for _, client := range []*grad.Client{c, c, c, grad.NewClient(grad.WithAPIKey("grad_key"))} {
 		if _, err := client.Models.List(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("GRADIATED_API_KEY", "")
+	t.Setenv("GRAD_API_KEY", "")
 	var loginErr *grad.GradError
 	if _, err := grad.NewClient().Models.List(context.Background()); !errors.As(err, &loginErr) || loginErr.Code != "login_unavailable" || !strings.Contains(err.Error(), "grad login") {
 		t.Fatal("a failed login exchange should point to grad login")

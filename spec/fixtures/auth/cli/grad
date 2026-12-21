@@ -4,17 +4,15 @@ set -eu
 test "$1" = __sdk-credential
 test "$2" = --profile=work
 test "$3" = "--base-url=$TEST_GRAD_URL"
-if test -n "${GRAD_SDK_SESSION:-}"; then
-    test "$#" = 3
-    test "$GRAD_SDK_SESSION" = fixture-session
-else
-    test "$GRAD_SDK_PENDING_SESSION" = fixture-session
-    test "$#" = 4
-    test "$4" = --confirm
-    test "$(dd bs=1 count=1 2>/dev/null)" = '?'
-    printf '+'
-    test "$(cat)" = '!'
-fi
+test -z "${GRADIATED_API_KEY:-}"
+test -z "${GRAD_API_KEY:-}"
+test -z "${GRAD_SDK_SESSION:-}"
+test "$GRAD_SDK_PENDING_SESSION" = fixture-session
+test "$#" = 4
+test "$4" = --confirm
+test "$(dd bs=1 count=1 2>/dev/null)" = '?'
+printf '+'
+test "$(cat)" = '!'
 state="$XDG_CONFIG_HOME/exchange"
 case "$(cat "$state" 2>/dev/null || true)" in
   "") token=short; ttl=10 ;;

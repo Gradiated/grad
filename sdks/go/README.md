@@ -166,6 +166,8 @@ Run `grad login` once and keep `grad` on your PATH. `grad.NewClient()` uses your
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login.
 
+Use a context deadline to bound the entire call, including login. `grad.WithTimeout` applies to each HTTP attempt. The CLI has separate 65-second windows for startup and renewal. Cancelling a request stops its wait while the shared helper finishes saving the login.
+
 Requests retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After` (reusing one `Idempotency-Key` per `POST`). Redirects leaving the API origin are refused.
 
 Every error unwraps to `*grad.GradError` (`Status`, `Code`, `RequestID`). Match specific errors with `errors.As`:

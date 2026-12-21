@@ -106,6 +106,9 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         &helper,
         r#"#!/bin/sh
 [ -z "$GRADIATED_API_KEY" ] && [ -z "$GRAD_API_KEY" ] || exit 1
+[ "$(dd bs=1 count=1 2>/dev/null)" = '?' ] || exit 1
+printf '+'
+[ "$(cat)" = '!' ] || exit 1
 if [ ! -f "$XDG_CONFIG_HOME/attempted" ]; then
     touch "$XDG_CONFIG_HOME/attempted"
     sleep 0.2

@@ -50,7 +50,7 @@ fn read_byte(input: &mut impl Read) -> Result<u8, ()> {
     Ok(byte[0])
 }
 
-// Start the CLI timer before replying. Python starts its longer timer
+// Start the CLI timer before replying. The SDK starts its longer timer
 // after seeing the reply, then confirms that this launch is still current.
 // Neither process needs to know the other's clock or when it was spawned.
 fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, ()> {
@@ -112,7 +112,7 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         return Err(());
     }
     let (id, deadline) = if confirm {
-        // Python can abandon a stalled spawn. Require the complete round
+        // SDKs can abandon a stalled spawn. Require the complete round
         // trip before accessing the profile, even if a writer stays open.
         let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| ())?;
         let input = std::io::stdin();
@@ -122,7 +122,7 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
         let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70)).await?;
         (id, deadline)
     } else {
-        // The other SDKs pass a bound session directly. Never infer a
+        // Older helpers pass a bound session directly. Never infer a
         // confirmation protocol from the timing or contents of stdin.
         let id = std::env::var("GRAD_SDK_SESSION").map_err(|_| ())?;
         (id, Instant::now() + Duration::from_secs(60))
@@ -177,7 +177,10 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
             // access token. The exchange still checks its validity.
             Err(err)
                 if !force
-                    && err.code == "oauth_refresh_failed"
+                    && matches!(
+                        err.code.as_str(),
+                        "oauth_refresh_failed" | "oauth_lock_failed"
+                    )
                     && err.exit == crate::output::EXIT_ERROR => {}
             _ => return Err(()),
         }

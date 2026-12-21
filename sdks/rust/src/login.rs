@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::watch,
     time::timeout,
@@ -24,11 +24,13 @@ fn start(args: [String; 2], session: String) -> Option<Child> {
     Command::new("grad")
         .arg("__sdk-credential")
         .args(args)
-        .env("GRAD_SDK_SESSION", session)
+        .arg("--confirm")
+        .env_remove("GRAD_SDK_SESSION")
+        .env("GRAD_SDK_PENDING_SESSION", session)
         // The builder already selected a saved login, including for ignore_env.
         .env_remove(crate::config::ENV_API_KEY)
         .env_remove(crate::config::ENV_API_KEY_ALT)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
@@ -36,8 +38,22 @@ fn start(args: [String; 2], session: String) -> Option<Child> {
         .ok()
 }
 
+async fn probe(child: &mut Child) -> Option<()> {
+    child.stdin.as_mut()?.write_all(b"?").await.ok()?;
+    (child.stdout.as_mut()?.read_u8().await.ok()? == b'+').then_some(())
+}
+
 async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option<Grant>)) {
-    finish(read_grant(child, limit).await);
+    // The CLI has started its 60-second timer when it replies. Start a fresh
+    // SDK timeout before authorizing rotation, regardless of launch latency.
+    let grant = match timeout(limit, probe(child)).await {
+        Ok(Some(())) => timeout(limit, read_grant(child)).await.ok().flatten(),
+        _ => None,
+    };
+    if grant.is_none() {
+        let _ = child.start_kill();
+    }
+    finish(grant);
     // The callback consumes the reply channel. Keep the
     // private runtime alive to reap a slow child without blocking any caller.
     if child.id().is_some() {
@@ -45,22 +61,17 @@ async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option
     }
 }
 
-async fn read_grant(child: &mut Child, limit: Duration) -> Option<Grant> {
+async fn read_grant(child: &mut Child) -> Option<Grant> {
+    child.stdin.take()?.write_all(b"!").await.ok()?;
     let mut output = Vec::new();
-    let result = timeout(limit, async {
-        let stdout = child.stdout.take()?;
-        stdout.take(65537).read_to_end(&mut output).await.ok()?;
-        if output.len() > 65536 {
-            return None;
-        }
-        child.wait().await.ok()
-    })
-    .await;
-    let Ok(Some(status)) = result else {
-        let _ = child.start_kill();
-        return None;
-    };
-    if !status.success() {
+    child
+        .stdout
+        .take()?
+        .take(65537)
+        .read_to_end(&mut output)
+        .await
+        .ok()?;
+    if output.len() > 65536 || !child.wait().await.ok()?.success() {
         return None;
     }
     let grant: Grant = serde_json::from_slice(&output).ok()?;
@@ -144,6 +155,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
 async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
     let mut child = Command::new("sleep")
         .arg("30")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()

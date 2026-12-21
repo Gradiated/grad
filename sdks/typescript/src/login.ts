@@ -31,7 +31,7 @@ export class CliLogin {
   readonly #session: string;
 
   constructor(baseURL: string, profile: string, session: string) {
-    this.#args = ["__sdk-credential", "--profile=" + profile, "--base-url=" + baseURL];
+    this.#args = ["__sdk-credential", "--profile=" + profile, "--base-url=" + baseURL, "--confirm"];
     this.#session = session;
   }
 
@@ -48,13 +48,42 @@ export class CliLogin {
     try {
       const { execFile } = await import("node:child_process");
       const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
+      const env = { ...process.env };
+      for (const key of Object.keys(env)) {
+        if (["GRADIATED_API_KEY", "GRAD_API_KEY", "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION"].includes(key.toUpperCase())) {
+          delete env[key];
+        }
+      }
+      env.GRAD_SDK_PENDING_SESSION = this.#session;
+
       const output = await new Promise<string>((resolve, reject) => {
-        execFile(cli, this.#args, {
-          env: { ...process.env, GRAD_SDK_SESSION: this.#session }, windowsHide: true,
-          // The helper shields rotation from SIGTERM. Enforce the outer limit
-          // only after its own 60-second exchange budget has elapsed.
-          timeout: 65_000, killSignal: "SIGKILL",
-        }, (error, stdout) => error ? reject(error) : resolve(stdout));
+        let confirmed = false;
+        const child = execFile(cli, this.#args, { env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
+          clearTimeout(timer);
+          if (error || !confirmed) reject(new Error("Grad login failed"));
+          else resolve(stdout.slice(1));
+        });
+
+        const stop = () => {
+          clearTimeout(timer);
+          child.kill("SIGKILL");
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          reject(new Error("Grad login unavailable"));
+        };
+        const timer = setTimeout(stop, 65_000);
+        child.stdin?.on("error", () => {
+          if (!confirmed) stop();
+        });
+        child.stdout?.once("data", (chunk: string | Buffer) => {
+          if (child.killed || chunk.toString() !== "+") return stop();
+          // The CLI's 60-second timer is running. Give it a fresh window
+          // to finish and persist rotation before confirming this launch.
+          timer.refresh();
+          confirmed = true;
+          child.stdin?.end("!");
+        });
+        child.stdin?.write("?");
       });
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
       if (typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= 300) {

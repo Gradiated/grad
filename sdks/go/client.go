@@ -135,7 +135,8 @@ func defaultHTTPClient(baseURL string) *http.Client {
 // WithHTTPClient uses a custom *http.Client (its redirect policy is replaced by the SDK's same-origin policy).
 func WithHTTPClient(c *http.Client) Option { return func(s *settings) { s.httpClient = c } }
 
-// WithTimeout bounds each request attempt until its response headers (and the body for JSON calls). Default 60 s.
+// WithTimeout bounds each HTTP attempt until its response headers (and the body for JSON calls). Default 60 s.
+// Use a context deadline to also bound the wait for a shared CLI login renewal.
 func WithTimeout(d time.Duration) Option { return func(s *settings) { s.timeout = d } }
 
 // WithMaxRetries sets the retry budget for transient failures (default 2).

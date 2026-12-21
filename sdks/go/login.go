@@ -1,8 +1,10 @@
 package grad
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -58,14 +60,65 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 	}
 }
 
-func exchangeLogin(baseURL, profile, session string) (string, time.Duration, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+const loginPhaseTimeout = 65 * time.Second
+
+// The CLI starts its 60-second rotation budget before replying "+". Only
+// authorize rotation once we've given it a fresh window to save the result.
+type loginOutput struct {
+	input io.WriteCloser
+	timer *time.Timer
+	data  bytes.Buffer
+}
+
+func (out *loginOutput) Write(p []byte) (int, error) {
+	if out.input != nil {
+		if !bytes.Equal(p, []byte("+")) || !out.timer.Reset(loginPhaseTimeout) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		_, err := io.WriteString(out.input, "!")
+		out.input.Close()
+		out.input = nil
+		return len(p), err
+	}
+	if out.data.Len()+len(p) > 65536 {
+		return 0, io.ErrShortBuffer
+	}
+	return out.data.Write(p)
+}
+
+func runLogin(baseURL, profile, session string) ([]byte, error) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "grad", "__sdk-credential", "--profile="+profile, "--base-url="+baseURL)
-	cmd.Env = append(os.Environ(), "GRAD_SDK_SESSION="+session)
+	cmd := exec.CommandContext(ctx, "grad", "__sdk-credential", "--profile="+profile, "--base-url="+baseURL, "--confirm")
+	cmd.Env = []string{"GRAD_SDK_PENDING_SESSION=" + session}
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case EnvAPIKey, EnvAPIKeyAlt, "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION":
+			continue
+		}
+		cmd.Env = append(cmd.Env, entry)
+	}
 	// A launcher may exit while its descendants still hold the output pipes.
 	cmd.WaitDelay = time.Second
-	data, err := cmd.Output()
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	timer := time.AfterFunc(loginPhaseTimeout, cancel)
+	defer timer.Stop()
+	out := &loginOutput{input: input, timer: timer}
+	cmd.Stdout = out
+	if _, err := io.WriteString(input, "?"); err != nil {
+		input.Close()
+		return nil, err
+	}
+	err = cmd.Run()
+	return out.data.Bytes(), err
+}
+
+func exchangeLogin(baseURL, profile, session string) (string, time.Duration, error) {
+	data, err := runLogin(baseURL, profile, session)
 	var grant struct {
 		Token string `json:"access_token"`
 		TTL   int    `json:"expires_in"`

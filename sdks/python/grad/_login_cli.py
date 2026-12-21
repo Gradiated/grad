@@ -177,7 +177,8 @@ def exchange(args: list[str], session: str, startup_deadline: float, authorize: 
     confirming = False
     until = startup_deadline + HELPER_TIMEOUT
     env = {**os.environ, "GRAD_SDK_PENDING_SESSION": session}
-    env.pop("GRAD_SDK_SESSION", None)
+    for key in ("GRAD_SDK_SESSION", "GRADIATED_API_KEY", "GRAD_API_KEY"):
+        env.pop(key, None)
     try:
         child = subprocess.Popen(
             [executable, *args],
