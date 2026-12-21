@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -11,6 +12,13 @@ import (
 	"sync"
 	"time"
 )
+
+// Only a confirmed, empty EXIT_UNAVAILABLE response permits fallback.
+var errTemporaryLogin = errors.New("temporary CLI login outage")
+
+func loginError() error {
+	return &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
+}
 
 // A request may stop waiting, but the CLI must be allowed to persist a
 // rotated refresh token. Concurrent callers share the bounded exchange.
@@ -23,26 +31,27 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 	var mu sync.Mutex
 	var pending *exchange
 	var token string
-	var renewAt time.Time
+	var expiresAt time.Time
 	return func(ctx context.Context, rejected string) (string, error) {
 		mu.Lock()
-		if token != rejected && time.Now().Before(renewAt) {
+		if token == rejected {
+			token = ""
+		}
+		if token != "" && time.Now().Add(30*time.Second).Before(expiresAt) {
 			cached := token
 			mu.Unlock()
 			return cached, nil
 		}
 		flight := pending
 		if flight == nil {
-			renewAt = time.Time{}
 			flight = &exchange{done: make(chan struct{})}
 			pending = flight
 			go func() {
-				fresh, nextRenewal, err := exchangeLogin(baseURL, profile, session)
+				fresh, expiry, err := exchangeLogin(baseURL, profile, session)
 				mu.Lock()
 				defer mu.Unlock()
-				if err == nil {
-					token = fresh
-					renewAt = nextRenewal
+				if err != errTemporaryLogin {
+					token, expiresAt = fresh, expiry
 				}
 				flight.token, flight.err = fresh, err
 				pending = nil
@@ -54,7 +63,16 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 		case <-ctx.Done():
 			return "", &GradError{Code: "aborted", Message: "Grad login wait was cancelled", Cause: ctx.Err()}
 		case <-flight.done:
-			return flight.token, flight.err
+			if flight.err != errTemporaryLogin {
+				return flight.token, flight.err
+			}
+			// Recheck after waking. Another caller may have received a 401.
+			mu.Lock()
+			defer mu.Unlock()
+			if token != "" && time.Now().Add(5*time.Second).Before(expiresAt) {
+				return token, nil
+			}
+			return "", loginError()
 		}
 	}
 }
@@ -81,7 +99,7 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 		}
 		// No grant can be issued before confirmation. Exclude CLI startup
 		// while still accounting for time spent exchanging the grant.
-		out.confirmedAt = time.Now()
+		confirmedAt := time.Now()
 		_, err := io.WriteString(out.input, "!")
 		out.input.Close()
 		out.input = nil
@@ -89,6 +107,7 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 			out.cancel()
 			return 0, err
 		}
+		out.confirmedAt = confirmedAt
 		return len(p), nil
 	}
 	if out.data.Len()+len(p) > 65536 {
@@ -131,12 +150,15 @@ func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 
 func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) {
 	out, err := runLogin(baseURL, profile, session)
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out != nil && !out.confirmedAt.IsZero() && out.data.Len() == 0 {
+		return "", time.Time{}, errTemporaryLogin
+	}
 	var grant struct {
 		Token string `json:"access_token"`
 		TTL   int    `json:"expires_in"`
 	}
 	if err != nil || json.Unmarshal(out.data.Bytes(), &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > 300 {
-		return "", time.Time{}, &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
+		return "", time.Time{}, loginError()
 	}
-	return grant.Token, out.confirmedAt.Add(time.Duration(grant.TTL-30) * time.Second), nil
+	return grant.Token, out.confirmedAt.Add(time.Duration(grant.TTL) * time.Second), nil
 }

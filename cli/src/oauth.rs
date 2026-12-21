@@ -1771,7 +1771,8 @@ async fn refresh_lock(path: &Path, deadline: Option<Instant>) -> CliResult<confi
         return Ok(crate::sdk_credential::wait_for_io(limit, acquire)
             .await
             .map_err(|_| {
-                CliError::general(
+                CliError::new(
+                    crate::output::EXIT_UNAVAILABLE,
                     "oauth_lock_failed",
                     "Could not acquire the OAuth config lock within the refresh budget.",
                 )
@@ -1961,7 +1962,8 @@ async fn ensure_fresh_token_for(
     if refresh_deadline
         .is_some_and(|deadline| deadline.saturating_duration_since(requested) < TOKEN_TIMEOUT)
     {
-        return Err(CliError::general(
+        return Err(CliError::new(
+            crate::output::EXIT_UNAVAILABLE,
             "oauth_refresh_failed",
             "Too little time left to refresh the login safely.",
         ));
@@ -2238,7 +2240,9 @@ mod tests {
         let result =
             tokio::time::timeout(Duration::from_secs(2), refresh_lock(&path, Some(deadline))).await;
         drop(held);
-        assert_eq!(result.unwrap().unwrap_err().code, "oauth_lock_failed");
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(error.code, "oauth_lock_failed");
+        assert_eq!(error.exit, crate::output::EXIT_UNAVAILABLE);
         let deadline = Instant::now() + TOKEN_TIMEOUT + Duration::from_secs(2);
         assert!(refresh_lock(&path, Some(deadline)).await.is_ok());
     }

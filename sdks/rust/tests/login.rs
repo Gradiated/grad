@@ -18,7 +18,7 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         let auth = r.header("authorization").unwrap_or_default();
         record.lock().unwrap().push(auth.to_owned());
         Reply::json(
-            if auth == "Bearer grada_rejected" {
+            if matches!(auth, "Bearer grada_rejected" | "Bearer grada_revoked") {
                 401
             } else {
                 200
@@ -64,6 +64,29 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         .unwrap();
     let err = Client::new().models().list().await.unwrap_err();
     assert!(err.to_string().contains("grad login"));
+
+    let state = home.join("exchange");
+    for (initial, failure) in [
+        ("early", "invalid"),
+        ("early", "denied"),
+        ("last", "outage"),
+    ] {
+        fs::write(&state, initial).unwrap();
+        let login = Client::new();
+        login.models().list().await.unwrap();
+        if initial == "early" {
+            login.models().list().await.unwrap();
+        }
+        fs::write(&state, failure).unwrap();
+        assert!(login.models().list().await.is_err());
+        fs::write(&state, "outage").unwrap();
+        assert!(login.models().list().await.is_err());
+    }
+
+    fs::write(&state, "reject-early").unwrap();
+    let rejected = Client::new();
+    assert!(rejected.models().list().await.is_err());
+    assert!(rejected.models().list().await.is_err());
 
     fs::write(home.join("exchange"), "pause").unwrap();
     let renewing = Client::new();
@@ -137,6 +160,12 @@ echo '{"access_token":"grada_retry","expires_in":300}'
             "Bearer grada_current",
             "Bearer grada_current",
             "Bearer grad_key",
+            "Bearer grada_near",
+            "Bearer grada_near",
+            "Bearer grada_near",
+            "Bearer grada_near",
+            "Bearer grada_expiring",
+            "Bearer grada_revoked",
             "Bearer grada_rotated",
             "Bearer grada_retry"
         ]

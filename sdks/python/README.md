@@ -232,7 +232,7 @@ Run `grad login` once and keep `grad` on your PATH. `Grad()` uses your selected 
 
 A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.
 
-Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. Pass `api_key=""` for an unauthenticated server.
+Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login. Pass `api_key=""` for an unauthenticated server.
 
 The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). Ordinary SDK requests can also wait for CLI login renewal. Deployed model calls, including `model.versions(timeout=...)`, count that wait against their deadline. Use the matching Grad CLI for login. Python confirms each launch before the CLI can refresh your login. If process creation stalls for 70 seconds, another request can retry. The original caller can remain blocked in the operating system, but its late helper cannot refresh the login.
 

@@ -43,7 +43,12 @@ async fn probe(child: &mut Child) -> Option<()> {
     (child.stdout.as_mut()?.read_u8().await.ok()? == b'+').then_some(())
 }
 
-async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option<Grant>)) {
+enum Reply {
+    Issued { token: String, expires_at: Instant },
+    Unavailable,
+}
+
+async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option<Reply>)) {
     // The CLI has started its 60-second timer when it replies. Start a fresh
     // SDK timeout before authorizing rotation, regardless of launch latency.
     let grant = match timeout(limit, probe(child)).await {
@@ -61,7 +66,8 @@ async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option
     }
 }
 
-async fn read_grant(child: &mut Child) -> Option<Grant> {
+async fn read_grant(child: &mut Child) -> Option<Reply> {
+    let confirmed = Instant::now();
     child.stdin.take()?.write_all(b"!").await.ok()?;
     let mut output = Vec::new();
     child
@@ -71,25 +77,53 @@ async fn read_grant(child: &mut Child) -> Option<Grant> {
         .read_to_end(&mut output)
         .await
         .ok()?;
-    if output.len() > 65536 || !child.wait().await.ok()?.success() {
+    if output.len() > 65536 {
         return None;
+    }
+    let status = child.wait().await.ok()?;
+    if !status.success() {
+        return (status.code() == Some(6) && output.is_empty()).then_some(Reply::Unavailable);
     }
     let grant: Grant = serde_json::from_slice(&output).ok()?;
     ((1..=300).contains(&grant.expires_in)
         && grant.access_token.starts_with("grada_")
         && !grant.access_token.chars().any(char::is_whitespace))
-    .then_some(grant)
+    .then(|| Reply::Issued {
+        token: grant.access_token,
+        expires_at: confirmed + Duration::from_secs(grant.expires_in),
+    })
 }
 
-type Renewal = watch::Receiver<Option<(String, Instant)>>;
+type Renewal = watch::Receiver<Option<Reply>>;
 
-fn reusable(rx: &Renewal, force: bool, current: Option<&str>) -> bool {
-    // Check for closure first. If the sender already exited, the following
-    // borrow sees its final value, even if it finished during this call.
-    let active = rx.has_changed().is_ok();
-    match &*rx.borrow() {
-        Some((token, renew_at)) => Instant::now() < *renew_at && (!force || current != Some(token)),
-        None => active,
+#[derive(Default)]
+struct Cache {
+    grant: Option<(String, Instant)>,
+    pending: Option<Renewal>,
+}
+
+impl Cache {
+    // The shared receiver never marks a reply seen. Publish its result once,
+    // even if the caller that launched the exchange was cancelled.
+    fn settle(&mut self) {
+        let Some(rx) = self
+            .pending
+            .take_if(|rx| !matches!(rx.has_changed(), Ok(false)))
+        else {
+            return;
+        };
+        match &*rx.borrow() {
+            Some(Reply::Issued { token, expires_at }) => {
+                self.grant = Some((token.clone(), *expires_at))
+            }
+            Some(Reply::Unavailable) => (),
+            None => self.grant = None,
+        };
+    }
+
+    fn usable(&self, margin: u64) -> Option<String> {
+        let (token, expires_at) = self.grant.as_ref()?;
+        (Instant::now() + Duration::from_secs(margin) < *expires_at).then(|| token.clone())
     }
 }
 
@@ -97,7 +131,6 @@ fn reusable(rx: &Renewal, force: bool, current: Option<&str>) -> bool {
 // current waiters, even on a spawn error. The next request can then retry.
 fn renew(args: [String; 2], session: String) -> Result<Renewal, String> {
     let (send, receive) = watch::channel(None);
-    let started = Instant::now();
     // A cancelled caller may stop driving its runtime during rotation.
     std::thread::Builder::new()
         .spawn(move || {
@@ -112,11 +145,7 @@ fn renew(args: [String; 2], session: String) -> Result<Renewal, String> {
                     return;
                 };
                 exchange(&mut child, Duration::from_secs(65), move |grant| {
-                    if let Some(grant) = grant {
-                        let renew_at =
-                            started + Duration::from_secs(grant.expires_in.saturating_sub(30));
-                        let _ = send.send(Some((grant.access_token, renew_at)));
-                    }
+                    let _ = send.send(grant);
                 })
                 .await;
             });
@@ -130,22 +159,42 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
         format!("--profile={}", config.profile),
         format!("--base-url={}", config.base_url),
     ];
-    let cache = Arc::new(Mutex::new(None::<Renewal>));
+    let cache = Arc::new(Mutex::new(Cache::default()));
     TokenRefresher(Arc::new(move |force, current| {
         let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
         Box::pin(async move {
             let mut receive = {
                 let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
-                match cached.as_ref() {
-                    Some(rx) if reusable(rx, force, current.as_deref()) => rx.clone(),
-                    _ => cached.insert(renew(args, session)?).clone(),
+                cached.settle();
+                if force
+                    && cached
+                        .grant
+                        .as_ref()
+                        .is_some_and(|(token, _)| Some(token) == current.as_ref())
+                {
+                    cached.grant = None;
+                }
+                if let Some(token) = cached.usable(30) {
+                    return Ok(Some(token));
+                }
+                match &cached.pending {
+                    Some(rx) => rx.clone(),
+                    None => cached.pending.insert(renew(args, session)?).clone(),
                 }
             };
-            // Only clones mark the result seen. Every caller observes the
-            // same outcome, including a helper that finished before this await.
             receive.changed().await.map_err(|_| ERROR.to_owned())?;
-            let token = receive.borrow().as_ref().map(|(token, _)| token.clone());
-            Ok(token)
+            let reply = receive.borrow();
+            match &*reply {
+                Some(Reply::Issued { token, .. }) => Ok(Some(token.clone())),
+                Some(Reply::Unavailable) => {
+                    drop(reply);
+                    // A concurrent 401 or a subsequent refusal wins over fallback.
+                    let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
+                    cached.settle();
+                    cached.usable(5).map(Some).ok_or_else(|| ERROR.to_owned())
+                }
+                None => Err(ERROR.to_owned()),
+            }
         })
     }))
 }

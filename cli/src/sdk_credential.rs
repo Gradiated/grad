@@ -233,13 +233,20 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
                         err.code.as_str(),
                         "oauth_refresh_failed" | "oauth_lock_failed"
                     )
-                    && err.exit == crate::output::EXIT_ERROR => {}
+                    && matches!(
+                        err.exit,
+                        crate::output::EXIT_ERROR | crate::output::EXIT_UNAVAILABLE
+                    ) => {}
+            Err(err) if err.exit == crate::output::EXIT_UNAVAILABLE => return unavailable(),
             _ => return Err(()),
         }
         // A concurrent refresh can replace the bearer. Use the latest
         // saved one only while it belongs to the original login.
         token = saved_access(&path, &binding)?;
-        let remaining = deadline.checked_duration_since(Instant::now()).ok_or(())?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return unavailable();
+        }
         let response = match http
             .post(&endpoint)
             .timeout(remaining.min(grant_timeout))

@@ -175,6 +175,30 @@ it.skipIf(process.platform === "win32").each([
   }
 });
 
+it.skipIf(process.platform === "win32")("only falls back on a confirmed outage before expiry and rejection", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-renew-"));
+  const state = join(home, "exchange");
+  const url = "https://training.example";
+  try {
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", url);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    for (const failure of ["invalid", "denied", "rejected", "expired"]) {
+      const login = new CliLogin(url, "work", "fixture-session");
+      writeFileSync(state, failure === "expired" ? "last" : "early");
+      const original = await login.token();
+      if (failure !== "expired") await expect(login.token()).resolves.toBe(original);
+      writeFileSync(state, failure === "rejected" || failure === "expired" ? "outage" : failure);
+      await expect(login.token(failure === "rejected" ? original : undefined)).rejects.toMatchObject({ code: "login_unavailable" });
+      writeFileSync(state, "outage");
+      await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once on 401", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-login-"));
   const url = "https://training.example/TeamA//v1";

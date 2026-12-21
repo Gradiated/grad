@@ -24,10 +24,12 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   throw new Error("Grad CLI unavailable");
 };
 
+const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
+
 /** Only the CLI can rotate a login. Concurrent requests share one exchange. */
 export class CliLogin {
-  #grant?: { token: string; renewAt: number };
-  #pending: Promise<string> | undefined;
+  #grant: { token: string; expiresAt: number } | undefined;
+  #pending: Promise<string | undefined> | undefined;
 
   readonly #args: string[];
   readonly #session: string;
@@ -38,14 +40,17 @@ export class CliLogin {
   }
 
   async token(rejected?: string): Promise<string> {
-    if (this.#grant && this.#grant.token !== rejected && performance.now() < this.#grant.renewAt) {
-      return this.#grant.token;
-    }
-    return this.#pending ??= this.exchange().finally(() => { this.#pending = undefined; });
+    if (rejected && this.#grant?.token === rejected) this.#grant = undefined;
+    if (this.#grant && performance.now() + 30_000 < this.#grant.expiresAt) return this.#grant.token;
+
+    const fresh = await (this.#pending ??= this.exchange().finally(() => { this.#pending = undefined; }));
+    if (fresh) return fresh;
+    // A concurrent 401 may have invalidated the grant while the CLI was running.
+    if (this.#grant && performance.now() + 5_000 < this.#grant.expiresAt) return this.#grant.token;
+    throw loginError();
   }
 
-  private async exchange(): Promise<string> {
-    if (this.#grant) this.#grant.renewAt = 0;
+  private async exchange(): Promise<string | undefined> {
     try {
       const { execFile } = await import("node:child_process");
       const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
@@ -57,12 +62,12 @@ export class CliLogin {
       }
       env.GRAD_SDK_PENDING_SESSION = this.#session;
 
-      const start = performance.now();
-      const output = await new Promise<string>((resolve, reject) => {
-        let confirmed = false;
+      let confirmedAt: number | undefined;
+      const output = await new Promise<string | undefined>((resolve, reject) => {
         const child = execFile(cli, this.#args, { env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
           clearTimeout(timer);
-          if (error || !confirmed) reject(new Error("Grad login failed"));
+          if (confirmedAt !== undefined && error?.code === 6 && stdout === "+") resolve(undefined);
+          else if (error || confirmedAt === undefined) reject(new Error("Grad login failed"));
           else resolve(stdout.slice(1));
         });
 
@@ -77,7 +82,7 @@ export class CliLogin {
         const startupDeadline = performance.now() + LOGIN_PHASE_MS;
         const timer = setTimeout(stop, LOGIN_PHASE_MS);
         child.stdin?.on("error", () => {
-          if (!confirmed) stop();
+          if (confirmedAt === undefined) stop();
         });
         child.stdout?.once("data", (chunk: string | Buffer) => {
           // A busy event loop can dispatch stdout before an overdue timer.
@@ -86,19 +91,21 @@ export class CliLogin {
           // The CLI's 60-second timer is running. Give it a fresh window
           // to finish and persist rotation before confirming this launch.
           timer.refresh();
-          confirmed = true;
+          confirmedAt = performance.now();
           child.stdin?.end("!");
         });
         child.stdin?.write("?");
       });
+      if (output === undefined) return undefined; // Session rechecked by the CLI.
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
-      if (typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= 300) {
-        this.#grant = { token, renewAt: start + (ttl - 30) * 1000 };
+      if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= 300) {
+        this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
         return token;
       }
     } catch {
       // Subprocess diagnostics may contain credentials.
     }
-    throw new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
+    this.#grant = undefined;
+    throw loginError();
   }
 }
