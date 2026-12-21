@@ -109,7 +109,7 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize) -> Result<i64> {
         if loss["type"] != "infonce" {
             return Err(Problem::invalid("Encoder training requires InfoNCE."));
         }
-        range(loss, "temp", 0., 1., true)?;
+        range(loss, "temp", 1e-6, 1., false)?;
     } else {
         fields(body, &["data"])?;
     }

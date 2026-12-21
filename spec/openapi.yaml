@@ -4968,6 +4968,9 @@ components:
       properties:
         positive:
           type: string
+        baseline_positive:
+          type: string
+          description: The highest-ranked relevant document before training.
         baseline_rank:
           type: integer
         rank:
@@ -9726,8 +9729,7 @@ components:
       required:
         - tokens
         - trained_tokens
-        - token_accuracy
-      description: Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`,
+      description: Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`,
         `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and
         `kl_anchor`.
     ForwardResult:
@@ -10206,7 +10208,7 @@ components:
           enum: [infonce]
         temp:
           type: number
-          exclusiveMinimum: 0
+          minimum: 0.000001
           maximum: 1
       required: [type, temp]
       additionalProperties: false

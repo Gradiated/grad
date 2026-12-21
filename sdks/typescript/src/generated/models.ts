@@ -731,6 +731,8 @@ export interface DroLoss {
 
 export interface EmbeddingExample {
   positive: string;
+  /** The highest-ranked relevant document before training. */
+  baselinePositive?: string | undefined;
   baselineRank: number;
   rank: number;
   baselineResults: Array<string>;
@@ -2739,12 +2741,12 @@ export interface TrainerExportRequest {
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
 export type TrainerLoss = InfoNCELoss | CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
 
-/** Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
+/** Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
 export interface TrainerLossMetrics {
   tokens: number;
   /** Tokens the loss reads (nonzero weight or coefficient). */
   trainedTokens: number;
-  tokenAccuracy: number;
+  tokenAccuracy?: number | undefined;
   truncated?: number | undefined;
   /** RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0). */
   klSampleTrain?: number | undefined;

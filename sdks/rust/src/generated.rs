@@ -1010,6 +1010,9 @@ string_enum! {
 #[serde(default)]
 pub struct EmbeddingExample {
     pub positive: String,
+    /// The highest-ranked relevant document before training.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_positive: Option<String>,
     pub baseline_rank: i64,
     pub rank: i64,
     pub baseline_results: Vec<String>,
@@ -3774,14 +3777,15 @@ string_enum! {
     }
 }
 
-/// Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
+/// Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerLossMetrics {
     pub tokens: i64,
     /// Tokens the loss reads (nonzero weight or coefficient).
     pub trained_tokens: i64,
-    pub token_accuracy: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_accuracy: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<i64>,
     /// RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).

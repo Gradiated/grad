@@ -307,6 +307,22 @@ class InteractiveEncoderTests(TorchCase):
         self.assertEqual(session.run("forward", data).result, after)
         self.assertEqual(restored.bundle_manifest("final")["format"], "encoder_safetensors")
 
+    def test_duplicate_batch_and_multiple_positives(self):
+        import torch
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.embedding import EmbeddingTask
+
+        a = {"query": "q", "positive": "open settings"}
+        b = {"query": "q", "positive": "create new"}
+        task = EmbeddingTask(parse_train_spec("embedding", EMBEDDING), [a, a, b], [a, b], self.tmpdir())
+        self.assertEqual(task.prepare_batch([0, 1]), [0, 1, 2])
+        self.assertEqual(task.prepare_batch([1, 2]), [1, 2])
+        task.encode = lambda rows, grad: torch.ones(len(rows), 4)
+        metrics = task.final_report()
+        self.assertEqual(metrics["recall_at_1"], 0.5)
+        self.assertEqual(metrics["recall_at_5"], 1.)
+        self.assertEqual(task.report_examples()[0]["embedding"]["positive"], "create new")
+
     def test_collapsed_vectors_do_not_get_perfect_recall(self):
         import torch
         from grad_trainer.config import parse_train_spec

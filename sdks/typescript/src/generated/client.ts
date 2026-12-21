@@ -143,7 +143,7 @@ export const CODEC: CodecTable = {
   "DeployedModel": { o: [["productionVersionId", "production_version_id", 0]] },
   "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
   "DeploymentPlaygroundCredential": { o: [["expiresAt", "expires_at", 0]] },
-  "EmbeddingExample": { o: [["baselineRank", "baseline_rank", 0], ["baselineResults", "baseline_results", 0]] },
+  "EmbeddingExample": { o: [["baselinePositive", "baseline_positive", 0], ["baselineRank", "baseline_rank", 0], ["baselineResults", "baseline_results", 0]] },
   "Environment": { o: [["workspaceId", "workspace_id", 0], ["bundleSha256", "bundle_sha256", 0], ["bundleBytes", "bundle_bytes", 0], ["taskCount", "task_count", 0], ["tasksMeta", "tasks_meta", { a: "EnvironmentTaskMeta" }], ["defaultSpec", "default_spec", 0], ["requiresCompose", "requires_compose", 0], ["createdAt", "created_at", 0], ["bundleUrl", "bundle_url", 0]] },
   "EnvironmentTaskMeta": { o: [["instructionSummary", "instruction_summary", 0], ["timeoutS", "timeout_s", 0], ["memoryMb", "memory_mb", 0], ["requiresCompose", "requires_compose", 0]] },
   "EvalEnvConfig": { o: [["maxTurns", "max_turns", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0]] },

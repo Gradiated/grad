@@ -1559,11 +1559,13 @@ const (
 
 // EmbeddingExample is generated from the OpenAPI schema.
 type EmbeddingExample struct {
-	Positive        string   `json:"positive"`
-	BaselineRank    int      `json:"baseline_rank"`
-	Rank            int      `json:"rank"`
-	BaselineResults []string `json:"baseline_results"`
-	Results         []string `json:"results"`
+	Positive string `json:"positive"`
+	// BaselinePositive The highest-ranked relevant document before training.
+	BaselinePositive *string  `json:"baseline_positive,omitempty"`
+	BaselineRank     int      `json:"baseline_rank"`
+	Rank             int      `json:"rank"`
+	BaselineResults  []string `json:"baseline_results"`
+	Results          []string `json:"results"`
 }
 
 // Environment is generated from the OpenAPI schema.
@@ -5592,13 +5594,13 @@ type TrainerLoss struct {
 	Mode              *TrainerLossMode `json:"mode,omitempty"`
 }
 
-// TrainerLossMetrics Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
+// TrainerLossMetrics Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
 type TrainerLossMetrics struct {
 	Tokens int `json:"tokens"`
 	// TrainedTokens Tokens the loss reads (nonzero weight or coefficient).
-	TrainedTokens int     `json:"trained_tokens"`
-	TokenAccuracy float64 `json:"token_accuracy"`
-	Truncated     *int    `json:"truncated,omitempty"`
+	TrainedTokens int      `json:"trained_tokens"`
+	TokenAccuracy *float64 `json:"token_accuracy,omitempty"`
+	Truncated     *int     `json:"truncated,omitempty"`
 	// KLSampleTrain RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).
 	KLSampleTrain *float64 `json:"kl_sample_train,omitempty"`
 	// KLSampleTrainV2 RL losses: 0.5 * mean((sampling_logprob - logprob)^2).

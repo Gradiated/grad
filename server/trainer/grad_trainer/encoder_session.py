@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,13 @@ class EncoderSession:
             settings = json.loads((source / "grad_embedding.json").read_text())
         params = {k: settings[k] for k in ("pooling", "query_prefix", "doc_prefix", "matryoshka_dims", "temp") if k in settings}
         config = parse_train_spec("embedding", {
-            "model": spec["model"], "adapter": spec["adapter"], "max_seq_len": settings.get("max_seq_length", spec["max_seq_len"]),
+            "model": spec["model"], "adapter": spec["adapter"], "max_seq_len": min(settings.get("max_seq_length", spec["max_seq_len"]), spec["max_seq_len"]),
             "recipe_params": params, "seed": 0,
         })
         e = self.engine = EncoderEngine(config, workdir, base)
+        if source is not None:
+            e.tokenizer = tc.load_tokenizer(replace(e.resolved, path=source))
+            e.pad_id = int(e.tokenizer.pad_token_id)
         self.applied_seq = int(spec.get("applied_seq") or 0)
         e.step = 0
         if resume:

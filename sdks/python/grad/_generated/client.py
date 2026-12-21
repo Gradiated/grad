@@ -705,6 +705,7 @@ EmbeddingExample = TypedDict(
     "EmbeddingExample",
     {
         "positive": "str",
+        "baseline_positive": "NotRequired[str]",
         "baseline_rank": "int",
         "rank": "int",
         "baseline_results": "list[str]",
@@ -2642,7 +2643,7 @@ TrainerLossMetrics = TypedDict(
     {
         "tokens": "int",
         "trained_tokens": "int",
-        "token_accuracy": "float",
+        "token_accuracy": "NotRequired[float]",
         "truncated": "NotRequired[int]",
         "kl_sample_train": "NotRequired[float]",
         "kl_sample_train_v2": "NotRequired[float]",
@@ -3344,7 +3345,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "DeploymentIdentity": frozenset({"organization_id", "organization_name", "organization_slug", "role", "user_id", "workspace_id", "workspace_name"}),
     "DeploymentPlaygroundCredential": frozenset({"expires_at", "secret"}),
     "DroLoss": frozenset({"beta", "scale", "type"}),
-    "EmbeddingExample": frozenset({"baseline_rank", "baseline_results", "positive", "rank", "results"}),
+    "EmbeddingExample": frozenset({"baseline_positive", "baseline_rank", "baseline_results", "positive", "rank", "results"}),
     "Environment": frozenset({"bundle_bytes", "bundle_sha256", "bundle_url", "created_at", "default_spec", "format", "id", "name", "requires_compose", "task_count", "tasks_meta", "version", "workspace_id"}),
     "EnvironmentTaskMeta": frozenset({"cpus", "instruction_summary", "memory_mb", "name", "requires_compose", "timeout_s"}),
     "EvalBaselineRef": frozenset({"id", "model"}),

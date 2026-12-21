@@ -111,8 +111,8 @@ class EncoderEngine(TorchTask):
         params = spec.params
         loss = params.get("loss") if isinstance(params.get("loss"), dict) else {}
         self.temp = float(loss.get("temp", params.get("temp", 0.05)))
-        if self.temp <= 0:
-            raise RecipeConfigError("InfoNCE temp must be positive.")
+        if not math.isfinite(self.temp) or self.temp < 1e-6:
+            raise RecipeConfigError("InfoNCE temp must be positive and at least 0.000001.")
         self.pooling = pooling_name(params)
         self.query_prefix = str(params.get("query_prefix") or "")
         self.doc_prefix = str(params.get("doc_prefix") or "")
@@ -222,6 +222,8 @@ class EncoderEngine(TorchTask):
             loss = torch.stack(dim_losses).mean()
         else:
             loss = info_nce(q, d, positives, same, self.temp).mean()
+        if not torch.isfinite(loss):
+            raise RecipeDataError("Non-finite InfoNCE loss.")
         loss.backward()
         return {"loss": float(loss.detach())}
 
@@ -301,6 +303,8 @@ class EncoderEngine(TorchTask):
         return out
 
 class EmbeddingTask(EncoderEngine):
+    selection_version = 2
+
     def __init__(
         self,
         spec: TrainSpec,
@@ -334,11 +338,32 @@ class EmbeddingTask(EncoderEngine):
         else:
             self._effective_train_len = n
 
+        # At most two witnesses suffice to find a different tokenized document
+        # for any duplicate-only batch, even when most labels are identical.
+        self.witnesses: dict[tuple[int, ...], int] = {}
+        for i, pair in enumerate(self.train):
+            for doc in [pair["positive"], *pair["negatives"]]:
+                self.witnesses.setdefault(tuple(doc), i)
+                if len(self.witnesses) == 2:
+                    break
+            if len(self.witnesses) == 2:
+                break
+        if len(self.witnesses) < 2:
+            raise RecipeDataError("InfoNCE needs at least two distinct tokenized documents in the training set.")
+
         self._step = 0
         self._total_steps = max(1, math.ceil(self._effective_train_len / bs)) * spec.epochs
 
         self.examples: list[dict[str, Any]] = []
         self.baseline = self._retrieval(self.report, baseline=True) if self.report else None
+
+    def prepare_batch(self, indices: list[int]) -> list[int]:
+        target = self.train[indices[0]]["positive"]
+        for i in indices:
+            pair = self.train[i]
+            if pair["positive"] != target or any(doc != target for doc in pair["negatives"]):
+                return indices
+        return [*indices, next(i for doc, i in self.witnesses.items() if doc != tuple(target))]
 
     def num_train_items(self) -> int:
         return self._effective_train_len
@@ -395,6 +420,7 @@ class EmbeddingTask(EncoderEngine):
         self.model.eval()
         ranks = []
         ndcg = []
+        recall = dict.fromkeys(RECALL_KS, 0.0)
         try:
             with torch.no_grad():
                 docs = self.encode([documents[t] for t in corpus], grad=False)
@@ -404,28 +430,39 @@ class EmbeddingTask(EncoderEngine):
                 for start in range(0, len(texts), width):
                     chunk = texts[start:start + width]
                     q = self.encode([queries[t]["query"] for t in chunk], grad=False)
-                    order = (q @ docs.T).argsort(descending=True, stable=True).cpu()
-                    for text, row in zip(chunk, order):
-                        targets = {index[t] for t in relevant[text]}
-                        positions = [i for i, doc in enumerate(row.tolist(), 1) if doc in targets]
+                    order = (q @ docs.T).argsort(descending=True, stable=True)
+                    # Invert the permutation in tensor space. Only copy the
+                    # relevant ranks and three preview IDs per query to Python.
+                    inverse = torch.empty_like(order)
+                    inverse.scatter_(1, order, torch.arange(len(corpus), device=order.device).expand_as(order))
+                    offsets, targets = zip(*((i, index[t]) for i, text in enumerate(chunk) for t in relevant[text]))
+                    hits: list[list[tuple[int, int]]] = [[] for _ in chunk]
+                    for i, pos, doc in zip(offsets, inverse[list(offsets), list(targets)].tolist(), targets):
+                        hits[i].append((pos + 1, doc))
+                    for text, found, preview in zip(chunk, hits, order[:, :3].tolist()):
+                        found.sort()
+                        positions = [pos for pos, _ in found]
+                        for k in RECALL_KS:
+                            recall[k] += sum(pos <= k for pos in positions) / len(found)
                         rank = positions[0]
                         ranks.append(rank)
                         ndcg.append(sum(1 / math.log2(i + 1) for i in positions if i <= 10)
-                                    / sum(1 / math.log2(i + 2) for i in range(min(10, len(targets)))))
+                                    / sum(1 / math.log2(i + 2) for i in range(min(10, len(found)))))
                         if pairs is self.report and len(ranks) <= 500:
-                            results = [corpus[i][:512] for i in row[:3].tolist()]
+                            results = [corpus[i][:512] for i in preview]
+                            positive = corpus[found[0][1]][:512]
                             if baseline:
                                 self.examples.append({
                                     "id": str(len(ranks)), "record_id": queries[text]["record_id"],
                                     "messages": [{"role": "user", "content": text}],
-                                    "embedding": {"positive": sorted(relevant[text])[0][:512],
+                                    "embedding": {"positive": positive, "baseline_positive": positive,
                                                   "baseline_rank": rank, "baseline_results": results},
                                 })
                             else:
-                                self.examples[len(ranks)-1]["embedding"].update(rank=rank, results=results)
+                                self.examples[len(ranks)-1]["embedding"].update(rank=rank, results=results, positive=positive)
         finally:
             self.model.train(was_training)
-        metrics = {f"recall_at_{k}": sum(r <= k for r in ranks) / len(ranks) for k in RECALL_KS}
+        metrics = {f"recall_at_{k}": recall[k] / len(ranks) for k in RECALL_KS}
         return {**metrics, "ndcg_at_10": sum(ndcg) / len(ndcg),
                 "mrr": sum(1 / r for r in ranks) / len(ranks), "corpus_size": len(corpus)}
 
