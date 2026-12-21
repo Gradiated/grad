@@ -683,29 +683,23 @@ mod tests {
         drop(session);
         assert_ne!(backend_pid(&store.db().await.unwrap()).await, stalled);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
     #[test]
     fn only_a_marked_save_is_an_emergency_checkpoint() {
         for (metadata, reason) in [
-            (json!({"emergency": true}), "emergency"),
-            (json!({"reason": "emergency"}), "emergency"),
+            (serde_json::json!({"emergency": true}), "emergency"),
+            (serde_json::json!({"reason": "emergency"}), "emergency"),
             (
-                json!({"emergency": "true", "upload_seconds": 1.5}),
+                serde_json::json!({"emergency": "true", "upload_seconds": 1.5}),
                 "periodic",
             ),
             (
-                json!({"emergency": false, "reason": "periodic"}),
+                serde_json::json!({"emergency": false, "reason": "periodic"}),
                 "periodic",
             ),
-            (json!({}), "periodic"),
-            (json!(null), "periodic"),
+            (serde_json::json!({}), "periodic"),
+            (serde_json::json!(null), "periodic"),
         ] {
-            assert_eq!(super::checkpoint_reason(&metadata), reason, "{metadata}");
+            assert_eq!(checkpoint_reason(&metadata), reason, "{metadata}");
         }
     }
 }
