@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -135,10 +137,57 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 	return out.data.Write(p)
 }
 
+// A bare executable name on Windows can stop at ErrDot before reaching
+// the installed CLI. Search absolute PATH entries without a shell or PATHEXT.
+func windowsLoginCLI(path string) (string, error) {
+	cwd, err := os.Stat(".")
+	if err != nil {
+		return "", err
+	}
+	outsideCheckout := func(dir string) bool {
+		for {
+			info, err := os.Stat(dir)
+			if err != nil || os.SameFile(info, cwd) {
+				return false
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				return true
+			}
+			dir = parent
+		}
+	}
+	for _, dir := range filepath.SplitList(path) {
+		if !filepath.IsAbs(dir) {
+			continue
+		}
+		target, err := filepath.EvalSymlinks(filepath.Join(dir, "grad.exe"))
+		if err != nil || !filepath.IsAbs(target) || !strings.EqualFold(filepath.Ext(target), ".exe") {
+			continue
+		}
+		targetDir := filepath.Dir(target)
+		if !outsideCheckout(dir) || (targetDir != dir && !outsideCheckout(targetDir)) {
+			continue
+		}
+		if info, err := os.Stat(target); err == nil && info.Mode().IsRegular() {
+			return target, nil
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
 func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "grad", "__sdk-credential", "--profile="+profile, "--base-url="+baseURL, "--confirm")
+	cli := "grad"
+	if runtime.GOOS == "windows" {
+		var err error
+		cli, err = windowsLoginCLI(os.Getenv("PATH"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	cmd := exec.CommandContext(ctx, cli, "__sdk-credential", "--profile="+profile, "--base-url="+baseURL, "--confirm")
 	cmd.Env = []string{"GRAD_SDK_PENDING_SESSION=" + session}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")

@@ -21,6 +21,7 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
             if matches!(
                 auth,
                 "Bearer grada_rejected"
+                    | "Bearer grada_repeated"
                     | "Bearer grada_revoked"
                     | "Bearer grada_first"
                     | "Bearer grada_second"
@@ -93,6 +94,14 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     let rejected = Client::new();
     assert!(rejected.models().list().await.is_err());
     assert!(rejected.models().list().await.is_err());
+
+    // An issuer may return the same long-lived grant during forced renewal.
+    fs::write(&state, "repeat").unwrap();
+    let repeated = Client::new();
+    assert_eq!(repeated.models().list().await.unwrap_err().status(), 401);
+    fs::write(&state, "outage").unwrap();
+    let error = repeated.models().list().await.unwrap_err();
+    assert!(matches!(error, grad::Error::Config(_)));
 
     fs::write(&state, "double").unwrap();
     let twice = Client::new();
@@ -178,6 +187,7 @@ echo '{"access_token":"grada_retry","expires_in":300}'
             "Bearer grada_near",
             "Bearer grada_expiring",
             "Bearer grada_revoked",
+            "Bearer grada_repeated",
             "Bearer grada_first",
             "Bearer grada_second",
             "Bearer grada_rotated",

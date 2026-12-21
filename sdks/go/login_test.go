@@ -219,3 +219,38 @@ func TestEmptyDefaultHeaderAllowsLogin(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginRenewsWithoutReadingDiscarded401(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		if r.Header.Get("Authorization") == "Bearer grada_old" {
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"code":"final_rejection"}`)
+	}))
+	defer server.Close()
+	transport, err := generated.NewTransport(generated.Config{
+		BaseURL: server.URL,
+		Login: func(_ context.Context, rejected string) (string, error) {
+			if rejected == "" {
+				return "grada_old", nil
+			}
+			if rejected != "grada_old" {
+				t.Fatal("unexpected second renewal")
+			}
+			return "grada_new", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	err = transport.DoJSON(ctx, generated.RequestSpec{Method: "GET", Path: "/models"}, nil)
+	var problem *generated.GradError
+	if !errors.As(err, &problem) || problem.Code != "final_rejection" {
+		t.Fatalf("expected the replay's 401 body, got %v", err)
+	}
+}

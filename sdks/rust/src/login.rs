@@ -148,6 +148,7 @@ type Renewal = watch::Receiver<Option<Reply>>;
 #[derive(Default)]
 struct Cache {
     grant: Option<(String, Instant)>,
+    rejected: Option<String>,
     pending: Option<Renewal>,
 }
 
@@ -163,7 +164,9 @@ impl Cache {
         };
         match &*rx.borrow() {
             Some(Reply::Issued { token, expires_at }) => {
-                self.grant = Some((token.clone(), *expires_at))
+                // A shared exchange can reissue a grant after a concurrent 401.
+                self.grant =
+                    (self.rejected.as_ref() != Some(token)).then(|| (token.clone(), *expires_at));
             }
             Some(Reply::Unavailable) => (),
             None => self.grant = None,
@@ -216,15 +219,16 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
             if cached
                 .grant
                 .as_ref()
-                .is_some_and(|(token, _)| token == denied)
+                .is_none_or(|(token, _)| token == denied)
             {
                 cached.grant = None;
+                cached.rejected = Some(denied.to_owned());
             }
         }
     };
     TokenRefresher {
         reject: Some(Arc::new(reject)),
-        refresh: Arc::new(move |_, _| {
+        refresh: Arc::new(move |force, current| {
             let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
             Box::pin(async move {
                 let mut receive = {
@@ -239,18 +243,25 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                     }
                 };
                 receive.changed().await.map_err(|_| ERROR.to_owned())?;
+                // Recheck the shared result after waking. A concurrent rejection
+                // must win over both a reissued token and outage fallback.
+                let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
+                cached.settle();
                 let reply = receive.borrow();
-                match &*reply {
-                    Some(Reply::Issued { token, .. }) => Ok(Some(token.clone())),
-                    Some(Reply::Unavailable) => {
-                        drop(reply);
-                        // A concurrent 401 or a subsequent refusal wins over fallback.
-                        let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
-                        cached.settle();
-                        cached.usable(5).map(Some).ok_or_else(|| ERROR.to_owned())
+                let margin = match &*reply {
+                    Some(Reply::Issued { token, .. })
+                        if force && current.as_ref() == Some(token) =>
+                    {
+                        return Ok(None); // Preserve the original 401 without replaying it.
                     }
-                    None => Err(ERROR.to_owned()),
-                }
+                    Some(Reply::Issued { .. }) => 0,
+                    Some(Reply::Unavailable) => 5,
+                    None => return Err(ERROR.to_owned()),
+                };
+                cached
+                    .usable(margin)
+                    .map(Some)
+                    .ok_or_else(|| ERROR.to_owned())
             })
         }),
     }

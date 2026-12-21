@@ -768,15 +768,19 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			if loginDenied && t.rejectLogin != nil {
 				t.rejectLogin(key)
 			}
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			timer.Stop()
-			cancel(nil)
+			// A discarded 401 body may stall. Renew as soon as the headers arrive.
 			if loginDenied && rejected == "" {
+				timer.Stop()
+				cancel(nil)
+				resp.Body.Close()
 				rejected = key
 				try--
 				continue
 			}
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			timer.Stop()
+			cancel(nil)
 			// Presigned requests never use the SDK key, so a missing-key hint cannot help.
 			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, !authed || req.Header.Get("Authorization") != "")
 			delay, hinted := ParseRetryAfter(resp.Header, time.Now())
