@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextlib
+import copy
 import dataclasses
 import inspect
 import math
@@ -214,7 +215,7 @@ class _Runner:
 
     # -- environment calls (rollout thread)
 
-    def env_call(self, r: _Rollout, fn: Any, *args: Any) -> Any:
+    def env_call(self, r: _Rollout, fn: Any, *args: Any, setup: bool = False) -> Any:
         with r.lock:
             if r.abandoned:
                 raise _Abandoned
@@ -243,6 +244,11 @@ class _Runner:
         try:
             with _aio.track_calls(on_submit, on_clear, on_cancelled):
                 out = _aio.resolve(fn(*args))
+                if setup:
+                    # Even a late setup result belongs to this worker. Register it
+                    # before checking cancellation so finally can close it.
+                    with r.lock:
+                        r.handle, r.has_handle = out, True
         finally:
             with r.lock:
                 r.env_spent += time.monotonic() - (r.env_since or time.monotonic())
@@ -281,19 +287,24 @@ class _Runner:
 
     def rollout(self, r: _Rollout) -> None:
         env, traj = self.env, r.traj
+        # Snapshot inside the worker. A non-copyable fixture fails only this
+        # attempt, and setup cannot mutate the grader's copy or the retry seed.
         try:
-            handle = self.env_call(r, env.setup, r.task, traj.rollout_id)
+            task = copy.deepcopy(r.task)
+            traj.expected_output, traj.metadata = copy.deepcopy((task.expected_output, task.metadata))
+        except Exception as exc:
+            raise ValueError("Task data must be copyable. Open live resources in environment.setup().") from exc
+        try:
+            handle = self.env_call(r, env.setup, task, traj.rollout_id, setup=True)
         except (_Abandoned, _Stopped):
             raise
         except Exception:  # no model call happened yet, so one retry is unbiased
             self.check_stop(r)
-            handle = self.env_call(r, env.setup, r.task, traj.rollout_id)
-        with r.lock:
-            r.handle, r.has_handle = handle, True
+            handle = self.env_call(r, env.setup, copy.deepcopy(r.task), traj.rollout_id, setup=True)
         messages: list[dict[str, Any]] = []
         if env.system_prompt:
             messages.append({"role": "system", "content": env.system_prompt})
-        messages.extend(r.task.prompt_messages())
+        messages.extend(copy.deepcopy(r.task.prompt_messages()))
         with r.lock:
             traj.messages = [dict(m) for m in messages]
         segment: TokenSegment | None = None
@@ -688,12 +699,14 @@ def run_rollouts(
                 while todo and len(live) < max_concurrency and fatal is None:
                     k, t, task, s = todo.pop()
                     traj = Trajectory(
+                        # Keep diagnostics available when fixture copying fails.
+                        # Successful attempts replace both with isolated copies.
+                        expected_output=task.expected_output,
+                        metadata=dict(task.metadata),
                         task_id=task.id,
                         task_index=t,
                         rollout_id=f"ro_{uuid.uuid4().hex[:16]}",
-                        expected_output=task.expected_output,
                         sample_index=s,
-                        metadata=dict(task.metadata),
                         tools=runners[k].tools,
                         sampling={"temperature": temperature, "top_p": top_p, "max_tokens": max_tokens},
                     )

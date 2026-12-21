@@ -20,6 +20,7 @@
   <a href="https://gradiated.com/docs/training/"><b>Docs</b></a> ·
   <a href="#quickstart"><b>Quickstart</b></a> ·
   <a href="#recipes"><b>Recipes</b></a> ·
+  <a href="https://github.com/Gradiated/OpenFrontier"><b>Papers</b></a> ·
   <a href="#interactive-trainers-and-rl"><b>Trainers &amp; RL</b></a> ·
   <a href="#self-hosting"><b>Self-hosting</b></a>
 </p>
@@ -320,7 +321,7 @@ From a second terminal in the directory containing `demo.jsonl`, run
 
 ```bash
 export GRADIATED_PROFILE=local
-grad import ./demo.jsonl --dataset mini
+grad datasets import file ./demo.jsonl --dataset mini
 grad train --dataset mini --recipe sft --model test/tiny-qwen3 --name demo --wait
 grad ui
 grad artifacts export demo@latest --format peft_dir --output ./adapter
@@ -357,7 +358,7 @@ Read through the [self-hosting guide](https://gradiated.com/docs/training/self-h
 | TypeScript | `npm install @gradiated/grad` ([npm](https://www.npmjs.com/package/@gradiated/grad)) | [`sdks/typescript/README.md`](sdks/typescript/README.md) |
 | Go | `go get github.com/Gradiated/grad/sdks/go@latest` ([pkg.go.dev](https://pkg.go.dev/github.com/Gradiated/grad/sdks/go)) | [`sdks/go/README.md`](sdks/go/README.md) |
 | Rust | `cargo add grad-sdk` ([crates.io](https://crates.io/crates/grad-sdk)) | [`sdks/rust/README.md`](sdks/rust/README.md) |
-| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.5.2`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
+| CLI | `brew install gradiated/tap/grad`, `cargo install --locked grad-cli@0.7.1`, or [GitHub Releases](https://github.com/Gradiated/grad/releases) | [CLI reference](https://gradiated.com/docs/reference/cli/) |
 
 The CLI is designed to be agent friendly, all commands support `--json` for scripts and running `--help` on any command will explain how to use it. The docs are also built in at `grad docs list`.
 

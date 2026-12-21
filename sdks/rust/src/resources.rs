@@ -282,6 +282,21 @@ impl Keys<'_> {
         .await
     }
 
+    /// Create a key without scopes: an `admin` key on a self-hosted server,
+    /// or one with the caller's role on Gradiated Cloud (after `grad login`).
+    /// `expires_at` (RFC 3339) is for Cloud. The secret is only returned here.
+    pub async fn create_unscoped(
+        &self,
+        name: &str,
+        expires_at: Option<&str>,
+    ) -> Result<CreatedApiKey> {
+        let mut body = json!({ "name": name });
+        if let Some(at) = expires_at {
+            body["expires_at"] = json!(at);
+        }
+        get(self.c, Req::post("/v1/keys").json(body)).await
+    }
+
     pub async fn get(&self, id: &str) -> Result<ApiKey> {
         check_path_param("key id", id)?;
         get(self.c, Req::get(format!("/v1/keys/{}", seg(id)))).await
@@ -626,8 +641,8 @@ impl Datasets<'_> {
 
     /// Import a built-in benchmark (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`, `arc_easy`,
     /// `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`, `openbookqa`, `commonsense_qa`,
-    /// `math500`, `ifeval`) at a pinned revision; evals on the dataset without a rubric use its
-    /// answer check.
+    /// `math500`, `aime24`, `aime25`, `ifeval`) at a pinned revision. Evals without a rubric
+    /// use the benchmark's answer check.
     pub async fn from_benchmark(
         &self,
         name: &str,
@@ -2764,7 +2779,7 @@ fn is_sensitive_env_file(name: &str) -> bool {
 const MAX_ENV_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENV_UNPACK_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Parsed `.dockerignore` rule set supporting comments, `!` negation, `*`, `?`, and `**`.
+/// Parsed `.dockerignore` rule set supporting comments, `!` negation, `*`, `?`, `**` and bracket classes.
 #[derive(Debug, Clone, Default)]
 struct DockerIgnore {
     rules: Vec<DockerIgnoreRule>,
@@ -2773,21 +2788,31 @@ struct DockerIgnore {
 #[derive(Debug, Clone)]
 struct DockerIgnoreRule {
     negated: bool,
-    pattern: String,
+    pattern: regex_lite::Regex,
     dir_only: bool,
 }
 
 impl DockerIgnore {
-    fn from_file(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_text(&text),
-            Err(_) => Self::default(),
+    fn from_file(path: &Path) -> Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(Error::InvalidInput(
+                    "Expected a regular .dockerignore file".into(),
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            // A plain file named "environment" has no nested ignore file.
+            Err(_) if path.ancestors().skip(1).any(Path::is_file) => return Ok(Self::default()),
+            Err(e) => return Err(Error::io(path, e)),
         }
+        let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        Self::from_text(&String::from_utf8_lossy(&bytes))
     }
 
-    fn from_text(text: &str) -> Self {
+    fn from_text(text: &str) -> Result<Self> {
         let mut rules = Vec::new();
-        for raw_line in text.lines() {
+        for (index, raw_line) in text.lines().enumerate() {
             let mut line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -2806,13 +2831,19 @@ impl DockerIgnore {
             if cleaned.is_empty() || cleaned == "." {
                 continue;
             }
+            let pattern = compile_ignore_pattern(&cleaned).map_err(|_| {
+                Error::InvalidInput(format!(
+                    "Invalid .dockerignore pattern on line {}",
+                    index + 1
+                ))
+            })?;
             rules.push(DockerIgnoreRule {
                 negated,
-                pattern: cleaned,
+                pattern,
                 dir_only,
             });
         }
-        Self { rules }
+        Ok(Self { rules })
     }
 
     fn has_negations(&self) -> bool {
@@ -2829,7 +2860,7 @@ impl DockerIgnore {
             if rule.dir_only && !is_dir && !norm.contains('/') {
                 continue;
             }
-            if dockerignore_matches(&rule.pattern, norm) {
+            if rule.pattern.is_match(norm) {
                 ignored = !rule.negated;
             }
         }
@@ -2843,74 +2874,58 @@ fn normalize_ignore_pattern(raw: &str) -> String {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        parts.push(seg);
+        if seg == ".." && parts.last().is_some_and(|p| *p != "..") {
+            parts.pop();
+        } else {
+            parts.push(seg);
+        }
     }
     parts.join("/")
 }
 
-fn dockerignore_matches(pattern: &str, path: &str) -> bool {
-    let pat_segs: Vec<&str> = pattern.split('/').collect();
-    let path_segs: Vec<&str> = path.split('/').collect();
-    if match_segments(&pat_segs, &path_segs) {
-        return true;
-    }
-    // Also match directory prefixes: e.g. `build` ignores `build/out.js`.
-    for prefix_len in 1..path_segs.len() {
-        if match_segments(&pat_segs, &path_segs[..prefix_len]) {
-            return true;
-        }
-    }
-    false
-}
-
-fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    if pat.is_empty() {
-        return path.is_empty();
-    }
-    if pat[0] == "**" {
-        if pat.len() == 1 {
-            return true;
-        }
-        for i in 0..=path.len() {
-            if match_segments(&pat[1..], &path[i..]) {
-                return true;
+// Match grad.sandboxes.base._compile_dockerignore_pattern, including
+// directory prefixes, ** across path separators and negated character classes.
+fn compile_ignore_pattern(pattern: &str) -> Result<regex_lite::Regex, regex_lite::Error> {
+    let mut expr = String::from("^");
+    let mut chars = pattern.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '*' if chars.next_if_eq(&'*').is_some() => {
+                if chars.next_if_eq(&'/').is_some() {
+                    expr.push_str("(?:.+/)?");
+                } else {
+                    expr.push_str(".*");
+                }
             }
-        }
-        return false;
-    }
-    if path.is_empty() {
-        return false;
-    }
-    glob_segment_match(pat[0], path[0]) && match_segments(&pat[1..], &path[1..])
-}
-
-fn glob_segment_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_p: Option<usize> = None;
-    let mut star_t: usize = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            pi += 1;
-            star_t = ti;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
+            '*' => expr.push_str("[^/]*"),
+            '?' => expr.push_str("[^/]"),
+            '[' if chars.clone().any(|c| c == ']') => {
+                expr.push('[');
+                if chars.next_if_eq(&'!').is_some() {
+                    expr.push('^');
+                }
+                while let Some(c) = chars.next() {
+                    // In a Unix glob, an escaped ']' is a class member.
+                    if c == '\\' && cfg!(unix) {
+                        if let Some(escaped) = chars.next() {
+                            expr.push_str(&regex_lite::escape(&escaped.to_string()));
+                            continue;
+                        }
+                    }
+                    if c == '[' || c == '\\' {
+                        expr.push('\\');
+                    }
+                    expr.push(c);
+                    if c == ']' {
+                        break;
+                    }
+                }
+            }
+            literal => expr.push_str(&regex_lite::escape(&literal.to_string())),
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    expr.push_str("(?:/.*)?$");
+    regex_lite::Regex::new(&expr)
 }
 
 /// Safely pack a local environment directory (or read an existing `.tar.gz`) into a deterministic
@@ -2944,8 +2959,8 @@ pub fn pack_environment_dir(path: &Path) -> Result<Vec<u8>> {
     }
 
     let root = std::fs::canonicalize(path).map_err(|e| Error::io(path, e))?;
-    let root_ignore = DockerIgnore::from_file(&root.join(".dockerignore"));
-    let env_ignore = DockerIgnore::from_file(&root.join("environment/.dockerignore"));
+    let root_ignore = DockerIgnore::from_file(&root.join(".dockerignore"))?;
+    let env_ignore = DockerIgnore::from_file(&root.join("environment/.dockerignore"))?;
     let mut files = Vec::new();
     collect_env_files(&root, &root, &root_ignore, &env_ignore, &mut files)?;
     if files.is_empty() {
@@ -3168,6 +3183,38 @@ mod env_bundle_tests {
     use super::*;
 
     #[test]
+    fn ignore_classes_and_recursive_globs_match_python_archives() {
+        let rules =
+            DockerIgnore::from_text("*.txt\n!keep[12].txt\n**/run[!0-3].log\nout**.tmp\n").unwrap();
+        for (path, ignored) in [
+            ("keep1.txt", false),
+            ("keep2.txt", false),
+            ("keep3.txt", true),
+            ("run1.log", false),
+            ("sub/run4.log", true),
+            ("out/nested/file.tmp", true),
+        ] {
+            assert_eq!(rules.is_ignored(path, false), ignored, "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escaped_closing_bracket_is_a_literal_class_member() {
+        let rules = DockerIgnore::from_text(r"artifact[\]].txt").unwrap();
+        assert!(rules.is_ignored("artifact].txt", false));
+        assert!(!rules.is_ignored("artifact1.txt", false));
+    }
+
+    #[test]
+    fn invalid_dockerignore_negations_cannot_silently_drop_files() {
+        for rule in ["!keep[]1].txt", "!keep[z-a].txt"] {
+            let error = DockerIgnore::from_text(&format!("*.txt\n{rule}")).unwrap_err();
+            assert!(error.to_string().contains("line 2"));
+        }
+    }
+
+    #[test]
     fn pack_and_unpack_honor_dockerignore_preserve_exec_mode_and_reject_traversal() {
         let tmp = std::env::temp_dir().join(format!(
             "grad-sdk-bundle-test-{}-{}",
@@ -3178,6 +3225,17 @@ mod env_bundle_tests {
                 .as_nanos()
         ));
         let src = tmp.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        // A regular file named environment cannot contain a nested .dockerignore.
+        std::fs::write(src.join("environment"), "notes").unwrap();
+        pack_environment_dir(&src).unwrap();
+        assert!(
+            DockerIgnore::from_file(&src.join("environment/sub/.dockerignore"))
+                .unwrap()
+                .rules
+                .is_empty()
+        );
+        std::fs::remove_file(src.join("environment")).unwrap();
         std::fs::create_dir_all(src.join("environment/bin")).unwrap();
         std::fs::create_dir_all(src.join("environment/ignored_sub")).unwrap();
         std::fs::write(

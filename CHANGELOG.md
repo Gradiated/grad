@@ -8,6 +8,38 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - New `json_fenced` validator for GRPO rewards and eval rubrics: passes plain JSON or a single ```` ```json ```` block with nothing around it ([#282](https://github.com/Gradiated/grad/pull/282)).
+
+- Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- Agent evals now pin thinking settings. After upgrading, resume a 0.7 eval by ID with `--resume EVAL_ID`. Replaying a previous creation key can return a conflict ([migration notes](docs/ENVIRONMENTS.md#execution-lifecycle)).
+
+- **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
+
+## [0.7.1] - 2026-12-19
+
+- Restore grad-server's job outcome metrics ([#263](https://github.com/Gradiated/grad/pull/263))
+
+- grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
+
+## [0.7.0] - 2026-12-18
+
+- Cloud: call the product's internal API only with service tokens ([#260](https://github.com/Gradiated/grad/pull/260))
+- build Grad images for chart and dashboard changes ([#259](https://github.com/Gradiated/grad/pull/259))
+- Remove legacy import, render and run promotion commands ([#255](https://github.com/Gradiated/grad/pull/255))
+
+- **Breaking (Cloud mode):** grad-server no longer reads `CLOUD_SERVICE_TOKEN` or `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`. Every call to the product's internal API, eval-only versions included (`evals:versions`), uses a service token from `GRAD_CLOUD_TOKEN_URL`, which `BILLING_MODE=cloud` now requires. It also requires `GRAD_CLOUD_INTERNAL_AUDIENCE` or `GRAD_CLOUD_JWT_ISSUER`. The Helm chart drops `secrets.cloudServiceToken`, the `cloud-service-token` Secret key and `cloud.serviceTokenChannels`; remove them from values files, or the schema rejects the upgrade. The chart now requires `cloud.tokenUrl` with `api.billingMode=cloud` or `cloud.internalApiUrl`.
+- **Breaking:** Use `grad datasets import file`, `grad datasets imports`, `grad datasets render` and `grad checkpoints promote`. The old `grad import`, `grad imports`, `grad render` and `grad runs promote` commands have been removed.
+
+## [0.6.0] - 2026-12-18
+
+- After `grad login` to Gradiated Cloud, `grad keys create`, `list`, `get` and `revoke` work with no browser, so agents and CI can get an API key from the terminal. A key made this way is a console key with your role, and shows in the console. `grad keys create --expires-in 30d` sets an expiry on Cloud. A retried create never makes a second key, and an agent's MCP token cannot manage keys. SDKs: `keys.create` takes no scopes for such a key and an optional expiry (`expires_at` in Python, `expiresAt` in TypeScript, `Keys.CreateUnscoped` and `Keys.CreateExpiring` in Go).
+- **Behavior change:** `grad keys create` no longer takes `--scopes`. Keys from the CLI have full workspace access (an `admin` key on a self-hosted server) until scoped keys come back. `POST /v1/keys` still accepts `scopes` on a self-hosted server and makes an `admin` key without them.
+- Add `grad feedback` (and the `grad_feedback` agent tool) for humans and coding agents to submit anonymous `cli_feedback` events and file `Gradiated/grad` GitHub issues (`--issue`), disabled when CLI telemetry is off.
+- The Helm chart is now published to Docker Hub as `oci://registry-1.docker.io/gradiated/grad`, which anyone can pull without logging in. New versions no longer go to `oci://ghcr.io/gradiated/charts/grad`, so point installs and Argo CD apps that used it at Docker Hub.
+- Grad Cloud no longer accepts bare user JWTs, even with `GRAD_CLOUD_LEGACY_USER_JWTS=true`. If an older session returns 401, run `grad login` again or refresh the console. [#236](https://github.com/Gradiated/grad/pull/236)
+- Kubernetes worker tokens that passed review in the last 15 minutes keep working while Kubernetes can't review them, so a control-plane outage no longer expires running jobs' leases.
 - `grad --help` points coding agents to `grad docs agents`. The guide now covers how to find commands and docs and the order to work in.
 - Document local/server data flows, trace capture, and private self-hosted judge routing.
 - TypeScript SDK: dataset pushes measure `maxBatchBytes` in UTF-8 bytes instead of UTF-16 code units.

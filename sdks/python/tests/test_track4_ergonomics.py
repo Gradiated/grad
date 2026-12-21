@@ -270,7 +270,10 @@ class TrainerAndSamplingErgonomicsTests(unittest.TestCase):
                 return json_reply({"data": [{"id": "t1", "prompt": "2+2?"}], "next_cursor": None})
             if req.method == "POST" and req.path == "/v1/evals":
                 created_eval_bodies.append(req.json)
-                return json_reply({"id": "eval_1", "status": "running", "mode": "env", "models": req.json["models"]}, status=201)
+                return json_reply({
+                    "id": "eval_1", "status": "running", "mode": "env",
+                    "models": req.json["models"], "env": req.json["env"],
+                }, status=201)
             raise AssertionError(f"Unexpected {req.method} {req.path}")
 
         client, _, _ = make_client(handler=handler)
@@ -336,6 +339,8 @@ class TrainerAndSamplingErgonomicsTests(unittest.TestCase):
             ev = client.evals.create(env=one_turn_env, dataset="ds-1", models=[sampler, base_pol], baseline="base-model")
             self.assertEqual(ev.id, "eval_1")
             self.assertEqual(created_eval_bodies[-1]["models"], ["trn_s@0", "base-model"])
+            self.assertEqual(ev.raw["env"]["thinking"], "auto")
+            self.assertIs(ev.raw["env"]["preserve_thinking"], False)
             # Clean up snapshot owned by ev
             if ev._env_run is not None:
                 for snap in ev._env_run.owned:

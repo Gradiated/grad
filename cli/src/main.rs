@@ -32,10 +32,13 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
+        Command::Run { command } => run::run(ctx, std::path::Path::new(&command[0]), &command[1..]),
+        Command::Fork(a) => library::pull(ctx, library::Resource::Paper, a),
+        Command::Papers { action } => library::papers(ctx, action),
+        Command::Benchmarks {
+            action: cli::BenchmarksCmd::Pull(a),
+        } => library::pull(ctx, library::Resource::Benchmark, a),
         Command::Envs { action } => envs::envs(ctx, action).await,
-        Command::Import(a) => data::import(ctx, a).await,
-        Command::Imports { action } => data::imports(ctx, action).await,
-        Command::Render(a) => data::render(ctx, a).await,
         Command::Serve { bundle, port } => {
             direct::run(
                 ctx,
@@ -68,6 +71,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         } => local::native(ctx, port, device).await,
         Command::Proxy(a) => proxy::proxy(ctx, a).await,
         Command::Telemetry { action } => telemetry::run_command(ctx, action),
+        Command::Feedback(a) => feedback::feedback(ctx, a).await,
         Command::InternalTelemetrySend => {
             telemetry::run_detached_sender().await;
             Ok(())
@@ -227,8 +231,12 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     }
     let ctx = Ctx::new(global, Out::new(json));
     let started = std::time::Instant::now();
+    let feedback_eligibility = commands::feedback::prompt_eligibility(&cli.command);
     let telemetry_session =
         telemetry::TelemetrySession::start(&cli.command, &cli.global, json, plain || json_errors);
+    let notice_shown_this_run = telemetry_session
+        .as_ref()
+        .is_some_and(telemetry::TelemetrySession::shows_notice_only);
     let result = run_command(cli, &ctx).await;
     oauth::drain_in_flight_refreshes().await;
     let exit_code = match &result {
@@ -248,6 +256,15 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     if let Some(session) = telemetry_session {
         session.finish(started.elapsed(), &result);
     }
+    let non_interactive = ctx.global.is_non_interactive();
+    commands::feedback::maybe_solicit_feedback(
+        feedback_eligibility,
+        &result,
+        json_errors,
+        plain,
+        non_interactive,
+        notice_shown_this_run,
+    );
     exit_code
 }
 

@@ -1,7 +1,122 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
+//! Job outcomes are counted in this process as jobs finish, per replica.
 use crate::{Store, StoreError};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+};
+
+/// Every grad_job_failures_total `error_code`.
+pub const JOB_ERROR_CODES: [&str; 5] = [
+    "attempts_exhausted",
+    "preemptions_exhausted",
+    "invalid_artifact",
+    "source_unavailable",
+    "job_error",
+];
+
+/// (kind, terminal statuses, error codes) for every series a kind can reach,
+/// exported at 0 before its first job finishes. Only train and eval jobs are
+/// cancelled or preempted, only artifact imports carry an artifact's code,
+/// and trainers never count failed attempts.
+pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
+    (
+        "train",
+        &[
+            "completed",
+            "failed",
+            "cancelled",
+            "stopped_budget",
+            "stopped_balance",
+        ],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
+    ),
+    (
+        "eval",
+        &["completed", "failed", "cancelled"],
+        &["attempts_exhausted", "preemptions_exhausted", "job_error"],
+    ),
+    (
+        "import",
+        &["completed", "failed"],
+        &[
+            "attempts_exhausted",
+            "invalid_artifact",
+            "source_unavailable",
+            "job_error",
+        ],
+    ),
+    (
+        "sync",
+        &["completed", "failed"],
+        &["attempts_exhausted", "job_error"],
+    ),
+    (
+        "dataset",
+        &["completed", "failed"],
+        &["attempts_exhausted", "job_error"],
+    ),
+    ("trainer", &["completed", "failed"], &["job_error"]),
+];
+
+/// grad_job_duration_seconds buckets, from minutes of setup to two days.
+pub const JOB_DURATION_BUCKETS: &[f64] = &[
+    10., 30., 60., 300., 600., 1800., 3600., 7200., 14400., 28800., 86400., 172800.,
+];
+
+/// A Prometheus histogram: observations per bucket (not cumulative), with
+/// those above the last bound counted only in `count`.
+#[derive(Clone, Debug)]
+pub struct Histogram {
+    pub bounds: &'static [f64],
+    pub buckets: Vec<u64>,
+    pub sum: f64,
+    pub count: u64,
+}
+
+impl Histogram {
+    pub fn new(bounds: &'static [f64]) -> Self {
+        Self {
+            bounds,
+            buckets: vec![0; bounds.len()],
+            sum: 0.,
+            count: 0,
+        }
+    }
+
+    pub fn observe(&mut self, value: f64) {
+        if let Some(i) = self.bounds.iter().position(|bound| value <= *bound) {
+            self.buckets[i] += 1;
+        }
+        self.sum += value;
+        self.count += 1;
+    }
+}
+
+/// Labels: (kind, recipe_kind, status) and (kind, recipe_kind, error_code).
+#[derive(Clone, Debug, Default)]
+pub struct JobOutcomes {
+    pub durations: BTreeMap<(String, String, String), Histogram>,
+    pub failures: BTreeMap<(String, String, String), u64>,
+}
+
+static OUTCOMES: Mutex<JobOutcomes> = Mutex::new(JobOutcomes {
+    durations: BTreeMap::new(),
+    failures: BTreeMap::new(),
+});
+
+/// The jobs this process has finished since it started.
+pub fn job_outcomes() -> JobOutcomes {
+    OUTCOMES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn record(f: impl FnOnce(&mut JobOutcomes)) {
+    f(&mut OUTCOMES.lock().unwrap_or_else(PoisonError::into_inner));
+}
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
 pub const STATES: [&str; 7] = [

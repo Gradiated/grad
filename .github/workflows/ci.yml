@@ -739,6 +739,8 @@ jobs:
               --set api.authMode=cloud \
               --set api.billingMode=cloud \
               --set cloud.internalApiUrl=https://api.gradiated.com \
+              --set cloud.tokenUrl=https://api.gradiated.com/api/auth/oauth2/token \
+              --set cloud.jwtIssuer=https://api.gradiated.com \
               --set workers.train.enabled=false
             echo ---
             # Cloud with grad-server's token client: a projected service-account token as its assertion.
@@ -748,7 +750,7 @@ jobs:
               --set api.authMode=cloud \
               --set cloud.internalApiUrl=http://api-training-internal.gradiated.svc:3005 \
               --set cloud.tokenUrl=http://api-training-internal.gradiated.svc:3005/api/auth/oauth2/token \
-              --set cloud.serviceTokenChannels=prices
+              --set cloud.jwtIssuer=https://api.gradiated.com
           } > "$RUNNER_TEMP/rendered.yaml"
           # KEDA's and prometheus-operator's CRDs have no schema in the default catalog.
           for want in 'GRAD_WORKER_AUTH, value: "static"' 'GRAD_WORKER_AUTH, value: "kubernetes"' 'GRAD_WORKER_AUTH, value: "kubernetes,lease"' 'key: orchestrator-keys-json' 'kind: HorizontalPodAutoscaler' 'rollingUpdate: {maxSurge: 0, maxUnavailable: 1}' 'kind: PriorityClass' 'resources: [tokenreviews]' 'name: PGSSLROOTCERT' 'name: grad-grad-postgres-ca' 'audience: "https://api.gradiated.com/api/auth/oauth2/token"' 'expirationSeconds: 3600' '{name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}' '{name: GRAD_CLOUD_CLIENT_ID, value: "service:grad"}' 'mountPath: /var/run/secrets/gradiated/token-endpoint'; do
@@ -772,6 +774,11 @@ jobs:
 
       - name: Every package has the same version
         run: scripts/bump-version --check
+
+      - name: Check release planning and changelog rendering
+        run: |
+          scripts/test-release-plan
+          python3 scripts/test_release_notes.py
 
   secrets:
     name: Secret Scan

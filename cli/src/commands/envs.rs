@@ -139,6 +139,22 @@ async fn push(ctx: &Ctx, a: EnvPushArgs) -> CliResult {
 }
 
 async fn pull(ctx: &Ctx, a: EnvPullArgs) -> CliResult {
+    if a.reference.starts_with("grad/") || a.reference.starts_with("openfrontier/") {
+        return super::library::pull(
+            ctx,
+            super::library::Resource::Environment,
+            crate::cli::LibraryPull {
+                name: a.reference,
+                out: a.out,
+                library: a.library,
+            },
+        );
+    }
+    if a.library.source.is_some() {
+        return Err(CliError::usage(
+            "Use --source with a public openfrontier/NAME environment.",
+        ));
+    }
     let default_name = a
         .reference
         .split('@')
@@ -277,13 +293,20 @@ fn print_environment(out: &Out, e: &Environment) {
     out.kv(&fields);
 }
 
-fn python_bin() -> String {
+pub(super) fn python_bin() -> String {
     std::env::var("GRAD_PYTHON").unwrap_or_else(|_| "python3".into())
 }
 
-fn probe_python_sdk(python: &str) -> CliResult<()> {
+fn probe_python_sdk(python: &str, min_policy: u8) -> CliResult<()> {
+    let probe = if min_policy > 0 {
+        "import grad.cli, grad, sys
+version = getattr(getattr(grad, 'DockerProvider', None), 'compose_env_filter_version', None)
+sys.exit(0 if isinstance(version, int) and version >= int(sys.argv[1]) else 42)"
+    } else {
+        "import grad.cli"
+    };
     let check = Command::new(python)
-        .args(["-c", "import grad.cli"])
+        .args(["-c", probe, &min_policy.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -295,6 +318,11 @@ fn probe_python_sdk(python: &str) -> CliResult<()> {
             )
             .hint("Install the Python SDK (`pip install grad-sdk`) or set GRAD_PYTHON.")
         })?;
+    if min_policy > 0 && check.code() == Some(42) {
+        return Err(CliError::usage(format!(
+            "This task needs Compose environment policy v{min_policy} or newer. Set GRAD_PYTHON to an updated Grad SDK or rename the affected [environment.env] keys."
+        )));
+    }
     if !check.success() {
         return Err(CliError::new(
             EXIT_ERROR,
@@ -306,14 +334,9 @@ fn probe_python_sdk(python: &str) -> CliResult<()> {
     Ok(())
 }
 
-fn run_python_envs(
-    ctx: &Ctx,
-    args: &[String],
-    extra_env: &[(&str, String)],
-    failure_code: &str,
-) -> CliResult {
+fn run_python_envs(ctx: &Ctx, args: &[String], min_policy: u8, failure_code: &str) -> CliResult {
     let python = python_bin();
-    probe_python_sdk(&python)?;
+    probe_python_sdk(&python, min_policy)?;
 
     let mut cmd = Command::new(&python);
     cmd.args(["-m", "grad.cli", "envs"]).args(args);
@@ -322,9 +345,6 @@ fn run_python_envs(
         if let Some(key) = c.current_token() {
             cmd.env("GRADIATED_API_KEY", key);
         }
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
     }
 
     if ctx.out.json {
@@ -395,22 +415,28 @@ fn run_python_envs(
     Ok(())
 }
 
-fn filter_tasks(tasks: Vec<ParsedTask>, task_filter: Option<&str>) -> CliResult<Vec<ParsedTask>> {
-    let Some(name) = task_filter else {
-        return Ok(tasks);
+pub(super) fn named_task<'a>(tasks: &'a [ParsedTask], name: &str) -> CliResult<&'a ParsedTask> {
+    let mut matches = tasks.iter().filter(|task| task.name == name);
+    let Some(task) = matches.next() else {
+        let available: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
+        return Err(CliError::usage(format!(
+            "task '{name}' not found (available: {})",
+            available.join(", ")
+        )));
     };
-    let filtered: Vec<ParsedTask> = tasks.into_iter().filter(|t| t.name == name).collect();
-    if filtered.is_empty() {
-        return Err(CliError::usage(format!("task '{}' not found", name)));
+    if matches.next().is_some() {
+        return Err(CliError::usage(format!(
+            "Ambiguous Harbor task name: {name}. Pass the task directory directly."
+        )));
     }
-    Ok(filtered)
+    Ok(task)
 }
 
 async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     let run_exec = a.oracle || a.check_baseline;
 
     let local_path = Path::new(&a.path);
-    let (_tmp_download, root): (Option<TempEnvDir>, PathBuf) = if local_path.exists() {
+    let (download, root): (Option<TempEnvDir>, PathBuf) = if local_path.exists() {
         (None, local_path.to_path_buf())
     } else if a.path.contains('@') || a.path.starts_with("env_") {
         let tmp = download_registered_env(ctx, &a.path).await?;
@@ -420,9 +446,30 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         return Err(CliError::usage(format!("path '{}' does not exist", a.path)));
     };
 
-    // Always run pure-Rust structural validation first (zero Python needed).
-    let (all_tasks, warnings) = validate_directory_native(&root)?;
-    let tasks = filter_tasks(all_tasks, a.task.as_deref())?;
+    // Report paths as they appear after "envs pull", including a single
+    // wrapper directory that unwrapped_root skips for execution.
+    let display = |message: String| {
+        let Some(tmp) = &download else { return message };
+        let prefix = tmp.path.to_string_lossy();
+        let Some((before, rest)) = message.split_once(prefix.as_ref()) else {
+            return message;
+        };
+        let (path, after) = rest.split_at(rest.find(':').unwrap_or(rest.len()));
+        let path = path.replace(std::path::MAIN_SEPARATOR, "/");
+        format!("{before}{}{path}{after}", a.path)
+    };
+
+    let (all_tasks, warnings) = validate_directory_native(&root).map_err(|mut err| {
+        err.message = display(err.message);
+        err
+    })?;
+    let warnings: Vec<_> = warnings.into_iter().map(display).collect();
+    let selected = a
+        .task
+        .as_deref()
+        .map(|name| named_task(&all_tasks, name))
+        .transpose()?;
+    let tasks = selected.map(std::slice::from_ref).unwrap_or(&all_tasks);
 
     if !ctx.out.json {
         for w in &warnings {
@@ -430,28 +477,60 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
         }
     }
 
-    if !run_exec {
-        let summaries: Vec<StructuralTaskSummary> = tasks
-            .iter()
-            .map(|t| StructuralTaskSummary {
-                name: t.name.clone(),
-                path: t.path.display().to_string(),
-                mode: t.mode.clone(),
-                has_tests: t.has_tests,
-                has_solution: t.has_solution,
-            })
-            .collect();
-        if !ctx.out.json {
-            for t in &summaries {
+    let mut min_policy = 0;
+    let mut failures = Vec::new();
+    let mut summaries = Vec::new();
+    for task in tasks {
+        let error = match task.compose_env_policy() {
+            Ok(minimum) => {
+                min_policy = min_policy.max(minimum);
+                None
+            }
+            Err(err) => {
+                let message = format!(
+                    "{}: {}",
+                    display(task.path.join("task.toml").display().to_string()),
+                    err.message
+                );
+                failures.push(message.clone());
+                Some(message)
+            }
+        };
+        if !run_exec && !ctx.out.json {
+            if let Some(message) = &error {
+                ctx.out.line(format!("FAIL {message}"));
+            } else {
                 ctx.out.line(format!(
                     "OK   {} (mode={}, tests={}, solution={})",
-                    t.name,
-                    t.mode,
-                    if t.has_tests { "yes" } else { "no" },
-                    if t.has_solution { "yes" } else { "no" },
+                    task.name,
+                    task.mode,
+                    if task.has_tests { "yes" } else { "no" },
+                    if task.has_solution { "yes" } else { "no" },
                 ));
             }
         }
+        summaries.push(StructuralTaskSummary {
+            name: task.name.clone(),
+            path: display(task.path.display().to_string()),
+            mode: task.mode.clone(),
+            has_tests: task.has_tests,
+            has_solution: task.has_solution,
+            error,
+        });
+    }
+    if !failures.is_empty() {
+        let mut err = CliError::usage(if run_exec || ctx.out.json {
+            failures.join("\n")
+        } else {
+            format!(
+                "Compose settings failed verification in {} task(s).",
+                failures.len()
+            )
+        });
+        err.data = Some(json!({"tasks": summaries, "warnings": warnings}));
+        return Err(err);
+    }
+    if !run_exec {
         return ctx.out.done(&json!({
             "ok": true,
             "tasks": summaries,
@@ -460,21 +539,27 @@ async fn verify(ctx: &Ctx, a: EnvVerifyArgs) -> CliResult {
     }
 
     // Local Docker verification delegates to Python SDK `grad.cli envs verify` with single-envelope JSON & no misleading hints.
-    let mut args = vec!["verify".to_string(), root.to_string_lossy().into_owned()];
+    // Select once by CLI ID. Python can format typed TOML names differently.
+    let target = if let Some(task) = selected {
+        task.path.canonicalize()?
+    } else {
+        root
+    };
+    let path = target
+        .into_os_string()
+        .into_string()
+        .map_err(|_| CliError::usage("Use UTF-8 task paths"))?;
+    let mut args = vec!["verify".to_string(), path];
     if a.oracle {
         args.push("--oracle".into());
     }
     if a.check_baseline {
         args.push("--check-baseline".into());
     }
-    if let Some(task) = a.task {
-        args.push("--task".into());
-        args.push(task);
-    }
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(ctx, &args, &[], "oracle_failed")
+    run_python_envs(ctx, &args, min_policy, "oracle_failed")
 }
 
 async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
@@ -512,5 +597,5 @@ async fn import_harbor(ctx: &Ctx, a: EnvImportHarborArgs) -> CliResult {
     if ctx.out.json {
         args.push("--json".into());
     }
-    run_python_envs(ctx, &args, &[], "import_harbor_failed")
+    run_python_envs(ctx, &args, 0, "import_harbor_failed")
 }

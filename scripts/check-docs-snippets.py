@@ -223,7 +223,7 @@ ARTIFACTS = {
     "api-docs-cartridge": ("cartridge", "api-docs-qa-prompts"), "support-4b-distilled": ("distill", "support-prompts"),
     "sql-verifier": ("reward", "sql-preferences"), "support-sft": ("sft", "support-sft"),
 }
-DATASET_REFS = re.compile(r"""datasets\.get\(["']([a-z0-9._-]+)|\bdataset=["']([a-z0-9._-]+)|EvalSpec\(["']([a-z0-9._-]+)|--dataset[ =]([a-z0-9._-]+)|^\s*dataset: ([a-z0-9._-]+)|grad render ([a-z0-9._-]+)|/v1/datasets/([a-z0-9._-]+)/""", re.M)
+DATASET_REFS = re.compile(r"""datasets\.get\(["']([a-z0-9._-]+)|\bdataset=["']([a-z0-9._-]+)|EvalSpec\(["']([a-z0-9._-]+)|--dataset[ =]([a-z0-9._-]+)|^\s*dataset: ([a-z0-9._-]+)|grad datasets render ([a-z0-9._-]+)|/v1/datasets/([a-z0-9._-]+)/""", re.M)
 ARTIFACT_REFS = re.compile(r"\b([a-z0-9][a-z0-9-]*)@(?:latest|20\d\d-\d\d-\d\d-\d+)")
 DATED_REFS = re.compile(r"\b([a-z0-9][a-z0-9-]*)@(20\d\d-\d\d-\d\d-\d+)")
 RUN_IDS = re.compile(r"\brun_01[0-9A-Z]+\b")

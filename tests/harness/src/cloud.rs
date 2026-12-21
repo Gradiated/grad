@@ -3,6 +3,7 @@
 mod auth;
 mod billing;
 mod deploy;
+mod keys;
 
 use crate::{Result, API_KEY, CLOUD_WORKSPACE_ID};
 use auth::{Directory, Issuer};
@@ -47,8 +48,8 @@ struct App {
     issuer: Issuer,
     ledger: Mutex<billing::Ledger>,
     deployments: Mutex<deploy::Deployments>,
+    keys: Mutex<keys::Keys>,
     traces: Mutex<HashMap<String, Vec<Value>>>,
-    service_token: String,
     gateway_token: String,
     gateway_url: String,
     client: reqwest::Client,
@@ -78,7 +79,6 @@ pub async fn start(database_url: &str, inference_url: &str, scratch: &Path) -> R
         directory.close().await;
         return Err(error);
     }
-    let service_token = Uuid::new_v4().to_string();
     let gateway_token = Uuid::new_v4().to_string();
     let env = [
         ("AUTH_MODE", "cloud".into()),
@@ -106,7 +106,6 @@ pub async fn start(database_url: &str, inference_url: &str, scratch: &Path) -> R
         ("GRAD_CLOUD_GATEWAY_URL", format!("{url}/gateway/v1")),
         ("GRAD_CLOUD_GATEWAY_TOKEN", gateway_token.clone()),
         ("CLOUD_INTERNAL_API_URL", url.clone()),
-        ("CLOUD_SERVICE_TOKEN", service_token.clone()),
         ("GRAD_CLOUD_TRACES_ENABLED", "true".into()),
         ("GRAD_WORKSPACE_PURGE_DELAY_SECONDS", "0".into()),
     ]
@@ -116,10 +115,10 @@ pub async fn start(database_url: &str, inference_url: &str, scratch: &Path) -> R
     let app = App {
         directory: directory.clone(),
         issuer,
-        service_token,
         ledger: Mutex::default(),
         traces: Mutex::default(),
         deployments: Mutex::default(),
+        keys: Mutex::default(),
         gateway_token: gateway_token.clone(),
         gateway_url: format!("{}/chat/completions", inference_url.trim_end_matches('/')),
         client: reqwest::Client::new(),
@@ -169,7 +168,19 @@ async fn handle(
         _ if path.starts_with("/_control/") => app.control(path, workspace, &body).await,
         _ => {
             let claims = app.issuer.internal_claims(bearer);
-            if let Some(route) = path
+            let route = path
+                .strip_prefix("/api/internal/v1/training/workspaces/")
+                .map(|r| r.split('/').collect::<Vec<_>>());
+            if let Some(parts) = route.filter(|p| p.get(1) == Some(&"api-keys")) {
+                let request = keys::Request {
+                    method: &method,
+                    path: &parts,
+                    query: uri.query(),
+                    idempotency: headers.get("idempotency-key").and_then(|v| v.to_str().ok()),
+                    body: &body,
+                };
+                keys::handle(&app.keys, &app.directory, request, claims).await
+            } else if let Some(route) = path
                 .strip_prefix("/api/internal/v1/training/workspaces/")
                 .filter(|r| !r.contains("/integrations/"))
             {
@@ -178,7 +189,7 @@ async fn handle(
                     .lock()
                     .unwrap()
                     .handle(&method, route, claims, &body))
-            } else if bearer != app.service_token && !authorized(path, claims.as_ref()) {
+            } else if !authorized(path, claims.as_ref()) {
                 Ok(reply(401, json!({"detail":"invalid service token"})))
             } else if path == "/api/internal/v1/billing/prices" && method == Method::GET {
                 return billing::catalog(&headers);
@@ -205,6 +216,8 @@ fn authorized(path: &str, claims: Option<&Value>) -> bool {
         "/api/internal/v1/billing/prices" => "billing:prices",
         "/api/internal/v1/billing/check" => "billing:check",
         "/api/internal/v1/billing/usage-events" => "billing:usage",
+        "/api/internal/v1/training/eval-versions" => "evals:versions",
+        "/api/internal/v1/training/traces:pull" => "traces:pull",
         _ if path.contains("/integrations/") => "integrations:resolve",
         _ => return false,
     };
@@ -256,6 +269,10 @@ impl App {
                 self.directory.key(body).await?;
                 json!({})
             }
+            "/_control/keys-down" => {
+                self.keys.lock().unwrap().down = body["down"] == true;
+                json!({})
+            }
             "/_control/console-token" => {
                 let role = if body["role"] == "member" {
                     "member"
@@ -263,11 +280,16 @@ impl App {
                     "admin"
                 };
                 let user = self.directory.member(workspace, role).await?;
-                let token = self.issuer.access(
-                    "gradiated-console",
-                    "training",
-                    json!({"sub":user,"ws":workspace,"org":ORG_ID}),
-                )?;
+                let claims = json!({"sub":user,"ws":workspace,"org":ORG_ID});
+                // An MCP agent's token for the same member (`"mcp": true`).
+                let token = if body["mcp"] == true {
+                    let mut claims = claims;
+                    claims["act"] = json!({"sub":"service:mcp"});
+                    self.issuer.access("service:mcp", "training:mcp", claims)?
+                } else {
+                    self.issuer
+                        .access("gradiated-console", "training", claims)?
+                };
                 json!({"token":token})
             }
             "/_control/service-access-token" => {

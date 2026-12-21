@@ -439,7 +439,7 @@ fn handler(r: &Recorded) -> Reply {
         ),
         ("POST", "/v1/keys") => Reply::json(
             201,
-            json!({"key": {"id": "key_1", "name": r.json()["name"], "prefix": "grad_ab", "scopes": r.json()["scopes"], "created_at": "2026-11-27T00:00:00Z"}, "secret": "grad_abcdefghijklmnop"}),
+            json!({"key": {"id": "key_1", "name": r.json()["name"], "prefix": "grad_ab", "scopes": ["admin"], "created_at": "2026-11-27T00:00:00Z", "expires_at": r.json()["expires_at"]}, "secret": "grad_abcdefghijklmnop"}),
         ),
         ("GET", "/v1/keys") => Reply::json(
             200,
@@ -554,7 +554,7 @@ fn help_is_concise_and_every_command_has_help() {
     for cmd in [
         vec!["login"],
         vec!["train"],
-        vec!["import"],
+        vec!["datasets", "import", "file"],
         vec!["eval"],
         vec!["local", "up"],
         vec!["artifacts", "download"],
@@ -633,14 +633,7 @@ fn completion_scripts_for_every_shell() {
 #[test]
 fn every_show_one_command_answers_to_get() {
     let sb = Sandbox::new("get-alias");
-    for group in [
-        "runs",
-        "artifacts",
-        "eval",
-        "imports",
-        "sources",
-        "datasets",
-    ] {
+    for group in ["runs", "artifacts", "eval", "sources", "datasets"] {
         let r = run(sb.grad(None), &[group, "get", "--help"]);
         expect(&r, 0);
     }
@@ -948,10 +941,7 @@ fn api_errors_map_to_exit_codes_and_json_envelopes() {
     assert_eq!(me["data"]["workspace_id"], "ws_cli");
     assert_eq!(me["data"]["deployment_mode"], "cloud");
     assert!(me["data"].get("capabilities").is_none());
-    let r = run(
-        sb.grad(u),
-        &["keys", "create", "--name", "k", "--scopes", "admin"],
-    );
+    let r = run(sb.grad(u), &["keys", "create", "--name", "k"]);
     expect(&r, 3);
     let r = run(
         sb.grad(u),
@@ -1923,7 +1913,13 @@ fn runs_commands() {
     assert!(r.stdout.contains("ckpt_1"));
     let r = run(
         sb.grad(u),
-        &["runs", "promote", "ckpt_1", "--name", "support-router"],
+        &[
+            "checkpoints",
+            "promote",
+            "ckpt_1",
+            "--name",
+            "support-router",
+        ],
     );
     expect(&r, 0);
     assert!(r.stdout.contains("support-router@2026-11-26-1"));
@@ -2065,7 +2061,14 @@ fn reimporting_the_same_file_says_nothing_new_was_added() {
     std::fs::write(sb.path("t.jsonl"), "{}\n").unwrap();
     let r = run(
         sb.grad(Some(&srv.url)),
-        &["import", "./t.jsonl", "--dataset", "support-prod"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./t.jsonl",
+            "--dataset",
+            "support-prod",
+        ],
     );
     expect(&r, 0);
     assert!(
@@ -2232,7 +2235,9 @@ fn import_uploads_streams_and_waits() {
     let r = run(
         sb.grad(Some(&srv.url)),
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--dataset",
             "support-prod",
@@ -2257,7 +2262,9 @@ fn import_uploads_streams_and_waits() {
     let r = run(
         sb.grad(Some(&srv.url)),
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--format",
             "otel",
@@ -2277,15 +2284,16 @@ fn import_uploads_streams_and_waits() {
     assert!(imp["source"].get("format").is_none());
     let r = run(
         sb.grad(Some(&srv.url)),
-        &["import", "./missing.jsonl", "--dataset", "x"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./missing.jsonl",
+            "--dataset",
+            "x",
+        ],
     );
     expect(&r, 2);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "list"]);
-    expect(&r, 0);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "status", "imp_1"]);
-    expect(&r, 0);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "wait", "imp_1"]);
-    expect(&r, 0);
     let r = run(sb.grad(Some(&srv.url)), &["datasets", "imports", "list"]);
     expect(&r, 0);
     let r = run(
@@ -2362,6 +2370,7 @@ fn datasets_commands() {
     let r = run(
         sb.grad(u),
         &[
+            "datasets",
             "render",
             "support-sft",
             "--model",
@@ -2372,7 +2381,10 @@ fn datasets_commands() {
     );
     expect(&r, 0);
     assert!(r.stdout.contains("TRAIN │ hello"), "{}", r.stdout);
-    let r = run(sb.grad(u), &["render", "support-sft", "--thinking", "off"]);
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "support-sft", "--thinking", "off"],
+    );
     expect(&r, 0);
     assert_eq!(
         srv.last("POST", "/v1/datasets/support-sft/render")
@@ -2380,7 +2392,10 @@ fn datasets_commands() {
             .json()["thinking"],
         "off"
     );
-    let r = run(sb.grad(u), &["render", "support-sft", "--limit", "99"]);
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "support-sft", "--limit", "99"],
+    );
     expect(&r, 2);
     let r = run(
         sb.grad(u),
@@ -3294,7 +3309,10 @@ fn source_repair_replay_and_feedback_counts() {
         json!({"full": false, "replay": true})
     );
 
-    let r = run(sb.grad(url), &["imports", "get", "imp_feedback"]);
+    let r = run(
+        sb.grad(url),
+        &["datasets", "imports", "get", "imp_feedback"],
+    );
     expect(&r, 0);
     assert!(r.stdout.contains("0 new, 1 updated (version 3)"));
     assert!(r.stdout.contains("0 traces, 1 scores"));
@@ -3435,7 +3453,7 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
     expect(&r, 0);
     let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
     assert!(warning.contains("repeat the same command"), "{warning}");
-    let r = run(sb.grad(url), &["imports", "get", "imp_d"]);
+    let r = run(sb.grad(url), &["datasets", "imports", "get", "imp_d"]);
     expect(&r, 0);
     assert!(
         r.stdout.contains("3 records wait for their trace content"),
@@ -3659,14 +3677,52 @@ fn hf_import_with_an_integration_sends_its_name() {
 // ---------------------------------------------------------------- artifacts & serving
 
 #[test]
+fn artifacts_download_omits_unspecified_serving_settings() {
+    let bundle = mock::bundle_with(&[("adapter_config.json", b"{}")], None, |m| {
+        m.insert("base_model_ref".into(), "legacy/base".into());
+        m.insert("base_model_revision".into(), serde_json::Value::Null);
+    });
+    let srv = MockServer::start(move |_| {
+        Reply::bytes(
+            200,
+            vec![("x-artifact-sha256", mock::sha256_hex(&bundle))],
+            bundle.clone(),
+        )
+    });
+    let sb = Sandbox::new("download-legacy");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["artifacts", "download", "legacy", "--output", "adapter"],
+    );
+    expect(&r, 0);
+    assert!(r
+        .stdout
+        .contains("vllm serve legacy/base \\\n    --enable-lora"));
+    assert!(r
+        .stdout
+        .trim_end()
+        .ends_with("--lora-modules legacy=adapter"));
+    assert!(!r.stdout.contains("--default-chat-template-kwargs"));
+}
+
+#[test]
 fn artifacts_download_extracts_a_verified_peft_directory() {
-    let bundle = mock::bundle(&[
-        (
-            "adapter_config.json",
-            b"{\"peft_type\": \"LORA\", \"r\": 64}",
-        ),
-        ("adapter_model.safetensors", &[1u8; 4096]),
-    ]);
+    let bundle = mock::bundle_with(
+        &[
+            (
+                "adapter_config.json",
+                b"{\"peft_type\": \"LORA\", \"r\": 64}",
+            ),
+            ("adapter_model.safetensors", &[1u8; 4096]),
+        ],
+        None,
+        |m| {
+            m.insert("base_model".into(), "qwen/qwen3-8b".into());
+            m.insert("base_model_repo".into(), "Qwen/Qwen3-8B".into());
+            m.insert("base_model_revision".into(), "a".repeat(40).into());
+            m.insert("thinking".into(), "off".into());
+        },
+    );
     let sha = mock::sha256_hex(&bundle);
     let b2 = bundle.clone();
     let srv = MockServer::start(move |r| {
@@ -3719,12 +3775,18 @@ fn artifacts_download_extracts_a_verified_peft_directory() {
         expect(&exported, 0);
         assert!(exported.stdout.contains("export  adapter"));
     }
-    // vLLM refuses an adapter above --max-lora-rank (default 16): the hint carries its rank.
-    assert!(
-        r.stdout
-            .contains("--enable-lora --max-lora-rank 64 --lora-modules fast-diff-merge="),
-        "{}",
-        r.stdout
+    let (_, command) = r.stdout.split_once("\nServe it:\n").unwrap();
+    assert_eq!(
+        command.trim_end(),
+        format!(
+            r#"  vllm serve Qwen/Qwen3-8B \
+    --revision {} \
+    --enable-lora \
+    --max-lora-rank 64 \
+    --lora-modules fast-diff-merge=./fast-diff-merge \
+    --default-chat-template-kwargs '{{"enable_thinking":false}}'"#,
+            "a".repeat(40)
+        )
     );
     // Second time: refuses the non-empty directory (exit 2) unless --force.
     let r = run(
@@ -3864,38 +3926,39 @@ fn artifact_upload_import_delete_and_keys() {
 
     let r = run(
         sb.grad(u),
-        &[
-            "--json",
-            "keys",
-            "create",
-            "--name",
-            "ci-nightly",
-            "--scopes",
-            "datasets:write,runs:write,artifacts:read",
-        ],
+        &["--json", "keys", "create", "--name", "ci-nightly"],
     );
     expect(&r, 0);
     snapshot("keys_create", &normalize(&r.json(), &srv.url, &sb.dir));
     assert_eq!(
-        srv.last("POST", "/v1/keys").unwrap().json()["scopes"],
-        json!(["datasets:write", "runs:write", "artifacts:read"])
+        srv.last("POST", "/v1/keys").unwrap().json(),
+        json!({"name": "ci-nightly"}),
+        "no scopes: the server makes a full-access key"
     );
     let r = run(
         sb.grad(u),
-        &[
-            "keys",
-            "create",
-            "--name",
-            "x",
-            "--scopes",
-            "artifacts:read",
-        ],
+        &["keys", "create", "--name", "x", "--expires-in", "30d"],
     );
     expect(&r, 0);
-    assert!(
-        r.stdout.contains("grad_abcdefghijklmnop"),
-        "the secret is shown once"
+    assert_eq!(
+        r.stdout.trim(),
+        "grad_abcdefghijklmnop",
+        "stdout is only the secret, shown once"
     );
+    assert!(r.stderr.contains("shown only once"), "{}", r.stderr);
+    let at = srv.last("POST", "/v1/keys").unwrap().json()["expires_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(at.ends_with('Z') && at.len() == 20, "{at}");
+    for bad in ["30", "0d", "1w", "1.5d", "d"] {
+        let r = run(
+            sb.grad(u),
+            &["keys", "create", "--name", "x", "--expires-in", bad],
+        );
+        expect(&r, 2);
+        assert!(r.stderr.contains("--expires-in"), "{}", r.stderr);
+    }
     let r = run(sb.grad(u), &["keys", "list"]);
     expect(&r, 0);
     assert!(r.stdout.contains("key_1"));
@@ -4758,8 +4821,8 @@ fn ui_and_view_open_exactly_the_cloud_console_links_the_server_returns() {
     for (args, tail) in [
         (vec!["ui"], "home"),
         (vec!["runs", "view", "run_1"], "r/run_1"),
-        (vec!["run", "view", "support-sft"], "r/run_2"),
-        (vec!["run", "view", "grpo-math"], "t/trn_7"),
+        (vec!["runs", "view", "support-sft"], "r/run_2"),
+        (vec!["runs", "view", "grpo-math"], "t/trn_7"),
         (vec!["datasets", "view", "support-prod"], "d/support-prod"),
         (vec!["eval", "view", "sql"], "e/eval_1"),
         (vec!["evals", "view", "eval_1"], "e/eval_1"),
@@ -5307,12 +5370,15 @@ fn parity_requests_match_the_shared_fixture() {
             | "/v1/runs/counts"
                 if case["method"] == "GET" =>
             {
-                let (group, verb) = match path {
-                    "/v1/evals" => ("eval", "list"),
-                    "/v1/runs/counts" => ("runs", "counts"),
-                    p => (&p[4..], "list"),
-                };
-                let mut a: Vec<String> = vec![group.into(), verb.into()];
+                let mut a: Vec<String> = match path {
+                    "/v1/evals" => vec!["eval", "list"],
+                    "/v1/imports" => vec!["datasets", "imports", "list"],
+                    "/v1/runs/counts" => vec!["runs", "counts"],
+                    p => vec![&p[4..], "list"],
+                }
+                .into_iter()
+                .map(String::from)
+                .collect();
                 for (key, flag) in [
                     ("status", "--status"),
                     ("q", "--search"),
@@ -6883,8 +6949,11 @@ fn standardized_verbs_commands_and_aliases() {
         "good-view"
     );
 
-    // 5. imports get, artifacts get / get-import / wait-import, sources create / get / delete, trainers get, usage summary, config get
-    expect(&run(sb.grad(u), &["imports", "get", "imp_1"]), 0);
+    // 5. datasets imports get, artifacts get / get-import / wait-import, sources create / get / delete, trainers get, usage summary, config get
+    expect(
+        &run(sb.grad(u), &["datasets", "imports", "get", "imp_1"]),
+        0,
+    );
     expect(&run(sb.grad(u), &["artifacts", "get", "art_1"]), 0);
     expect(
         &run(
@@ -7434,13 +7503,20 @@ fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
     expect(&r, 5);
     assert!(r.stderr.contains("run_1"), "{}", r.stderr);
 
-    // 3. Presigned S3 403 XML during `grad import` does NOT show the bogus API-key scope hint
+    // 3. Presigned S3 403 XML during `grad datasets import file` does NOT show the bogus API-key scope hint
     //    and does NOT exit with EXIT_AUTH (3).
     let file = sb.path("sample.jsonl");
     std::fs::write(&file, "{\"messages\":[]}\n").unwrap();
     let r = run(
         sb.grad(u),
-        &["import", file.to_str().unwrap(), "--dataset", "s3-test"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            file.to_str().unwrap(),
+            "--dataset",
+            "s3-test",
+        ],
     );
     expect(&r, 1);
     assert!(
@@ -7449,7 +7525,7 @@ fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
         r.stderr
     );
     assert!(
-        !r.stderr.contains("grad keys create --scopes"),
+        !r.stderr.contains("grad keys create"),
         "must not emit API-key scope hint on S3 403: {}",
         r.stderr
     );
@@ -7591,8 +7667,11 @@ fn cli_polish_render_usage_help_models_integrations_and_hf_config_hint() {
         help.stdout
     );
 
-    // 2. `grad render --preserve-thinking` sends preserve_thinking=true and prefixes TRAIN on EVERY line.
-    let r = run(sb.grad(u), &["render", "demo", "--preserve-thinking"]);
+    // 2. `grad datasets render --preserve-thinking` sends preserve_thinking=true and prefixes TRAIN on EVERY line.
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "demo", "--preserve-thinking"],
+    );
     expect(&r, 0);
     assert!(r.stdout.contains("TRAIN │ line one"), "{}", r.stdout);
     assert!(r.stdout.contains("TRAIN │ line two"), "{}", r.stdout);

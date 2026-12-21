@@ -329,7 +329,7 @@ pub(crate) async fn prepare(
     body: Value,
     score: bool,
 ) -> Result<(Value, Value)> {
-    let request: Request =
+    let mut request: Request =
         serde_json::from_value(body).map_err(|e| Problem::invalid(e.to_string()))?;
     check_slug(&request.name)?;
     check_slug(&request.dataset)?;
@@ -366,8 +366,13 @@ pub(crate) async fn prepare(
     if request.baseline.is_some() && request.baseline_eval.is_some() {
         return Err(invalid("invalid_baseline", "Provide only one baseline."));
     }
-    if let Some(config) = &request.env {
+    if let Some(config) = &mut request.env {
         crate::trainers::reasoning_effort(config)?;
+        if !valid_thinking_fields(config) {
+            return Err(Problem::invalid(
+                "Expected thinking to be auto, on, or off and preserve_thinking to be a boolean.",
+            ));
+        }
         if text(config, "name").is_empty()
             || config["max_turns"]
                 .as_u64()
@@ -376,6 +381,10 @@ pub(crate) async fn prepare(
             return Err(Problem::invalid(
                 "An environment needs a name and 1 to 256 maximum turns.",
             ));
+        }
+        if let Some((mode, preserve)) = thinking_settings(config) {
+            config["thinking"] = json!(mode);
+            config["preserve_thinking"] = json!(preserve);
         }
         if request.models.iter().any(|id| {
             !id.bytes()
@@ -558,9 +567,7 @@ pub(crate) async fn prepare(
             || comparable(&other["rubric"]) != comparable(&json!(items))
             || other["samples"] != samples
             || other["temperature"].as_f64() != Some(temperature)
-            || ["fingerprint", "max_turns", "reasoning_effort"]
-                .iter()
-                .any(|key| other["env"][*key] != request.env.as_ref().unwrap_or(&Value::Null)[*key])
+            || !same_environment(&other["env"], request.env.as_ref().unwrap_or(&Value::Null))
         {
             return Err(mismatch());
         }
@@ -668,9 +675,100 @@ pub(crate) async fn prepare(
     Ok((response, config))
 }
 
+pub(super) fn valid_thinking_fields(value: &Value) -> bool {
+    value
+        .get("thinking")
+        .is_none_or(|mode| matches!(mode.as_str(), Some("auto" | "on" | "off")))
+        && value.get("preserve_thinking").is_none_or(Value::is_boolean)
+}
+
+// Old raw clients could store nulls. Only null or absent counterparts
+// take the default. An invalid value makes the entire protocol unverified.
+pub(super) fn thinking_settings(env: &Value) -> Option<(&str, bool)> {
+    let mode = &env["thinking"];
+    let preserve = &env["preserve_thinking"];
+    if mode.is_null() && preserve.is_null() {
+        return None;
+    }
+    let mode = match mode {
+        Value::Null => "auto",
+        Value::String(s) if matches!(s.as_str(), "auto" | "on" | "off") => s.as_str(),
+        _ => return None,
+    };
+    let preserve = match preserve {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        _ => return None,
+    };
+    Some((mode, preserve))
+}
+
+fn same_environment(a: &Value, b: &Value) -> bool {
+    // Legacy uploads can finish without confirmations, but malformed
+    // protocols cannot establish a baseline, even for an unpinned caller.
+    let unpinned = |env: &Value| env["thinking"].is_null() && env["preserve_thinking"].is_null();
+    ["fingerprint", "max_turns", "reasoning_effort"]
+        .iter()
+        .all(|key| a[*key] == b[*key])
+        && match (thinking_settings(a), thinking_settings(b)) {
+            (None, None) => unpinned(a) && unpinned(b),
+            (left, right) => left == right,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_environment_pins_use_the_missing_fields_default() {
+        let off = json!({"thinking":"off"});
+        let keep = json!({"preserve_thinking":true});
+        assert!(same_environment(
+            &off,
+            &json!({"thinking":"off","preserve_thinking":false})
+        ));
+        assert!(same_environment(
+            &keep,
+            &json!({"thinking":"auto","preserve_thinking":true})
+        ));
+        assert!(!same_environment(&off, &keep));
+        assert!(!same_environment(&off, &json!({})));
+    }
+
+    #[test]
+    fn legacy_environment_matches_only_unpinned_settings() {
+        let legacy = json!({"max_turns": 2});
+        let mut explicit = json!({"max_turns": 2, "thinking": "auto", "preserve_thinking": false});
+        assert!(same_environment(&legacy, &legacy));
+        assert!(!same_environment(&legacy, &explicit));
+        assert!(!same_environment(&explicit, &legacy));
+        for env in [
+            json!({"max_turns":2, "thinking":null}),
+            json!({"max_turns":2, "preserve_thinking":null}),
+            json!({"max_turns":2, "thinking":null, "preserve_thinking":null}),
+        ] {
+            assert!(same_environment(&env, &legacy));
+            assert!(!same_environment(&env, &explicit));
+            assert!(!same_environment(&explicit, &env));
+        }
+        for env in [
+            json!({"max_turns":2, "thinking":true, "preserve_thinking":"false"}),
+            json!({"max_turns":2, "thinking":"high", "preserve_thinking":false}),
+            json!({"max_turns":2, "thinking":"auto", "preserve_thinking":"false"}),
+        ] {
+            assert!(!same_environment(&env, &legacy));
+            assert!(!same_environment(&legacy, &env));
+            assert!(!same_environment(&env, &env));
+            assert!(!same_environment(&env, &explicit));
+            assert!(!same_environment(&explicit, &env));
+        }
+        explicit["thinking"] = json!("off");
+        assert!(!same_environment(&legacy, &explicit));
+        explicit["thinking"] = json!("auto");
+        explicit["preserve_thinking"] = json!(true);
+        assert!(!same_environment(&legacy, &explicit));
+    }
 
     #[test]
     fn record_score_uses_dataset_version_and_never_accepts_model_overrides() {

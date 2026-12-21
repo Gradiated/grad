@@ -184,7 +184,7 @@ We prefer [opening an issue](https://github.com/Gradiated/grad/issues) over a pu
 
 - Keep each PR focused on one change, with tests for what you added or fixed.
 - We generally use [Conventional Commits](https://www.conventionalcommits.org) (`fix(sdk-go): ...`, `feat(api): ...`, `docs: ...`). Common scopes are `api`, `trainer`, `ui`, `codegen`, `cli`, `helm`, `sdk-python`, `sdk-ts`, `sdk-go`, and `sdk-rust`.
-- If your change is something users will notice, add a short bullet under `## Unreleased` in [CHANGELOG.md](CHANGELOG.md).
+- Write a short, user-facing PR title. Describe the user impact in the PR body. The changelog editor uses the title and description. Reserve `## Unreleased` for extra context such as migration instructions.
 - Any new or updated GitHub Action in `.github/workflows/` needs to be pinned to a full commit SHA with a version comment (like `uses: actions/checkout@<sha> # v7.0.1`). Running `pinact run` with [pinact](https://github.com/suzuki-shunsuke/pinact) does this for you.
 
 If you're contributing from a fork, CI workflows wait for a maintainer to approve them before running, so don't worry if checks look paused at first. We'll kick them off as soon as we see the PR.
@@ -193,7 +193,26 @@ If you're contributing from a fork, CI workflows wait for a maintainer to approv
 
 *(Maintainers)*
 
-The published packages (server, trainer, Helm chart, all four SDKs, and the CLI) ship on the same version. To cut a release, say `0.4.0`:
+The published packages (server, trainer, Helm chart, all four SDKs, and the CLI) ship on the same version. [Draft release](https://github.com/Gradiated/grad/actions/workflows/draft-release.yml) prepares one release PR at 09:00 UTC daily when there are changes. Maintainers can also run it on `main` at any time.
+
+| Label at merge | Effect |
+| --- | --- |
+| None | Include in the next daily patch. |
+| `patch` | Prepare a patch immediately. |
+| `minor` | Prepare a minor immediately, even if a patch is pending. |
+| `skip-release` | Omit this PR from the notes and version calculation, even with other labels. Its code still ships. |
+
+Each push to `main` refreshes an open release PR. The bot rebuilds `automation/next-release` from `main`, so put corrections in the original PR title, its description or on `main` and rerun Draft release. Release Drafter runs in dry-run mode so the existing publisher can attach assets and create the GitHub Release. If the previous version is still publishing, drafting retries when Release completes, including daily and manual requests made while waiting. A version mismatch fails scheduled and manual runs so a stalled release is visible. Check the previous tag and publisher before retrying. An empty batch closes the pending bot PR.
+
+The editor uses the Internal AI Gateway to group related merged PRs and explain the impact on users. It runs with read-only repository access. The workflow verifies each included PR appears exactly once, builds the links itself, and inserts the result in `CHANGELOG.md` alongside any hand-written Unreleased notes. The release PR and GitHub Release use that same section. If editing fails, the release PR uses linked titles and shows a warning. Include exact migration steps in the source PR or in Unreleased.
+
+Under Settings → Actions → General, keep **Allow GitHub Actions to create and approve pull requests** enabled. The bot dispatches AI review on `main` directly, so the release does not wait for a maintainer to start PR workflows. Once `gradiated-review[bot]` approves the current head, the workflow regenerates the version changes from `main`, checks that only the changelog differs from that result and verifies the notes. It then squash-merges through the normal branch rules, tags the merged commit and dispatches Release. The bot starts the usual main image builds and CI after dispatching Release. Publication does not wait on a second full CI run or a human merge.
+
+If approval is blocked, fix the findings and rerun Draft release. If an approved release failed to merge, resolve outstanding threads and rerun the failed publish job directly. Draft release does not request a second approval on an unchanged head. If another change reached `main` during the merge, the tree comparison stops publication. Inspect intervening changes and correct the version or notes before tagging manually. If the merge succeeded but tagging failed, rerun the publish job. It verifies the recorded squash commit against the approved tree before resuming. If dispatch alone fails, run `gh workflow run release.yml --ref v0.4.0` with the actual tag. Never move a published tag.
+
+### Manual releases
+
+Keep major versions, prereleases and first-time crate publication manual. A prerelease on `main` deliberately pauses automatic drafts until you publish its stable version manually. This prevents a daily job from promoting an RC or bumping from an older stable release. Close any pending bot PR and coordinate the cut before merging more changes. For example, to cut `0.4.0` manually:
 
 1. Bump the version everywhere and roll `## Unreleased` into the new section in `CHANGELOG.md`:
 
@@ -201,7 +220,7 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
    scripts/bump-version 0.4.0
    ```
 
-   Clean up the changelog section if needed, open a PR (`chore: release v0.4.0`), and merge it into `main`.
+   Write the user-facing changes and migration steps in the new section, including links to the relevant PRs. Verify the section is nonempty with `scripts/bump-version --notes 0.4.0`, open a PR (`chore: release v0.4.0`), and merge it into `main`.
 
 2. For a crate's first release, publish it before tagging. Use a fresh Linux clone with LF line endings (`git clone -c core.autocrlf=false https://github.com/Gradiated/grad.git`) at the exact merged commit you will tag. Use the Rust toolchain pinned in `mise.toml`. Before copying any files, check that `git status --porcelain` is empty. Then copy the root `LICENSE` into the crate directory, as in the release workflow.
 
@@ -220,7 +239,7 @@ The published packages (server, trainer, Helm chart, all four SDKs, and the CLI)
    - `grad-sdk`, `grad-core`, `grad-runtime`, then `grad-cli` to crates.io (Trusted Publishing)
    - the Go module by tagging `sdks/go/v0.4.0`
    - `docker.io/gradiated/grad-server` and `docker.io/gradiated/grad-trainer` (`0.4.0` for CPU, `0.4.0-gpu` for CUDA), mirrored to `ghcr.io/gradiated/`, with SBOM and provenance attestations via [`.github/workflows/images.yml`](.github/workflows/images.yml) (pushes to `main` also publish `main` / `sha-<7>` and sync Docker Hub overviews from `deploy/dockerhub/`)
-   - the Helm chart to `oci://ghcr.io/gradiated/charts/grad`
+   - the Helm chart to `oci://registry-1.docker.io/gradiated/grad` (public, via [`.github/workflows/chart.yml`](.github/workflows/chart.yml); to publish an existing tag's chart again, run Helm chart on `main` with that `tag`)
    - the GitHub Release (with changelog notes, CLI archives, Python packages, Helm chart, and `sha256sums.txt`) and `Formula/grad.rb` in [Gradiated/homebrew-tap](https://github.com/Gradiated/homebrew-tap)
 
 A prerelease suffix (like `0.4.0-rc.1`) doesn't move the Docker `latest` tag and marks the GitHub Release as a prerelease. On npm, `0.x` prereleases still use the `latest` dist-tag; from `1.0` onward they go to `next`.

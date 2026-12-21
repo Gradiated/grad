@@ -431,6 +431,27 @@ pub(super) fn judge_cost(eval: &Value, tokens: &Value) -> Result<(u64, f64)> {
     Ok((count, cost))
 }
 
+// A legacy evaluation has no verified settings. Never promote it based on
+// a later batch, which cannot attest to the protocol of earlier samples.
+fn confirm_settings(eval: &Value, rows: &[Value]) -> Result<()> {
+    let settings = plan::thinking_settings(&eval["env"]);
+    let valid = rows.iter().all(|row| match settings {
+        Some((mode, preserve)) => {
+            row["thinking"].as_str() == Some(mode)
+                && row["preserve_thinking"].as_bool() == Some(preserve)
+        }
+        None => plan::valid_thinking_fields(row),
+    });
+
+    if !valid {
+        return Err(invalid(
+            "eval_settings_mismatch",
+            "Use valid thinking settings and confirm both fields on every output for a pinned evaluation.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn insert(
     store: &Store,
     ws: &str,
@@ -447,6 +468,9 @@ pub(super) async fn insert(
     let count = total / (array(&eval["models"]).len() as u64 * samples).max(1);
     if rows.len() > 256 {
         return Err(Problem::invalid("Too many outputs."));
+    }
+    if client {
+        confirm_settings(eval, &rows)?;
     }
     for row in &mut rows {
         if !array(&eval["models"]).contains(&row["model"])
@@ -537,4 +561,64 @@ pub(super) async fn insert(
     Ok(store
         .insert_eval_outputs(text(eval, "id"), guard, rows)
         .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_outputs_validate_only_supplied_settings() {
+        let eval = json!({"env":{}});
+        for env in [
+            json!({"thinking":null}),
+            json!({"preserve_thinking":null}),
+            json!({"thinking":null,"preserve_thinking":null}),
+            json!({"thinking":"high","preserve_thinking":false}),
+            json!({"thinking":"auto","preserve_thinking":1}),
+        ] {
+            assert!(confirm_settings(&json!({"env":env}), &[json!({})]).is_ok());
+        }
+        assert!(confirm_settings(
+            &eval,
+            &[
+                json!({}),
+                json!({"thinking":"on"}),
+                json!({"preserve_thinking":false})
+            ]
+        )
+        .is_ok());
+        for bad in [
+            json!({"thinking":"high"}),
+            json!({"preserve_thinking":"false"}),
+            json!({"thinking":null}),
+        ] {
+            assert!(confirm_settings(&eval, &[json!({}), bad]).is_err());
+        }
+    }
+
+    #[test]
+    fn partial_environment_pins_accept_only_the_completed_pair() {
+        for (env, mode, preserve) in [
+            (json!({"thinking":"off"}), "off", false),
+            (json!({"preserve_thinking":true}), "auto", true),
+            (
+                json!({"thinking":null,"preserve_thinking":false}),
+                "auto",
+                false,
+            ),
+            (
+                json!({"thinking":"on","preserve_thinking":null}),
+                "on",
+                false,
+            ),
+        ] {
+            let eval = json!({"env":env});
+            let row = json!({"thinking":mode,"preserve_thinking":preserve});
+            assert!(confirm_settings(&eval, &[row]).is_ok());
+            assert!(confirm_settings(&eval, &[env]).is_err());
+            let wrong = json!({"thinking":mode,"preserve_thinking":!preserve});
+            assert!(confirm_settings(&eval, &[wrong]).is_err());
+        }
+    }
 }

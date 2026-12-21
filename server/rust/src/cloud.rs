@@ -17,7 +17,6 @@ pub(crate) struct Cloud {
     db: Store,
     schema: String,
     keys: Arc<Jwks>,
-    legacy_users: bool,
     legacy_services: bool,
     verifier: Verifier,
     clients: Vec<String>,
@@ -84,7 +83,6 @@ impl Cloud {
         Ok(Self {
             schema,
             keys: keys.clone(),
-            legacy_users: flag("GRAD_CLOUD_LEGACY_USER_JWTS")?,
             legacy_services: flag("GRAD_CLOUD_LEGACY_SERVICE_JWTS")?,
             db: Store::connect_auth_lazy(
                 &get("GRAD_CLOUD_AUTH_DATABASE_URL")
@@ -118,6 +116,19 @@ impl Cloud {
                 _ => unauthorized(),
             })
     }
+    /// A member's own first-party login (grad or the console), not an MCP
+    /// agent's or any other delegated token.
+    fn is_direct(&self, p: &gradiated_auth::Principal) -> bool {
+        p.is_user()
+            && self.clients.contains(&p.client_id)
+            && p.act.is_none()
+            && p.has_scope("training")
+    }
+    /// Whether the request carries a direct login (see `is_direct`).
+    pub(crate) async fn is_login(&self, headers: &HeaderMap) -> Result<bool> {
+        let raw = token(headers)?;
+        Ok(raw.kind == TokenKind::Access && self.is_direct(&self.verify(raw.secret).await?))
+    }
     pub(crate) async fn authenticate(&self, headers: &HeaderMap) -> Result<Principal> {
         let raw = token(headers)?;
         let (row, limit) = match raw.kind {
@@ -126,9 +137,7 @@ impl Cloud {
                 let (Subject::User(user), Some(ws), Some(org)) = (&p.subject, p.ws, p.org) else {
                     return Err(unauthorized());
                 };
-                let direct = self.clients.contains(&p.client_id)
-                    && p.act.is_none()
-                    && p.has_scope("training");
+                let direct = self.is_direct(&p);
                 let mcp = p.client_id == "service:mcp"
                     && p.act.as_deref() == Some("service:mcp")
                     && p.scopes == ["training:mcp"];
@@ -144,19 +153,7 @@ impl Cloud {
             TokenKind::Unknown
                 if raw.secret.starts_with("eyJ") && raw.secret.matches('.').count() == 2 =>
             {
-                if !self.legacy_users {
-                    return Err(unauthorized());
-                }
-                let c = self.legacy(raw.secret).await?;
-                if !c.sub.starts_with("user:") || c.org.is_none() {
-                    return Err(unauthorized());
-                }
-                return Ok(Principal {
-                    actor: c.sub,
-                    workspace_name: None,
-                    workspace: c.ws,
-                    scopes: role_scopes(&c.role.ok_or_else(unauthorized)?, c.scopes, false)?,
-                });
+                return Err(unauthorized());
             }
             _ => {
                 let digest = Sha256::digest(raw.secret.as_bytes()).to_vec();
@@ -259,22 +256,72 @@ pub(crate) async fn service(
 }
 
 mod deployments;
+pub(crate) mod keys;
 mod legacy;
 mod transport;
 pub(crate) use deployments::routes;
-pub(crate) use transport::{channel, request};
+pub(crate) use transport::{channel, request, traces};
 pub(crate) fn is_session(headers: &HeaderMap) -> bool {
-    token(headers).is_ok_and(|t| {
-        t.kind == TokenKind::Access
-            || t.kind == TokenKind::Unknown
-                && t.secret.starts_with("eyJ")
-                && t.secret.matches('.').count() == 2
-    })
+    token(headers).is_ok_and(|t| t.kind == TokenKind::Access)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signed_bare_user_jwt_is_rejected_even_with_retired_flag() {
+        let cloud = Cloud::read(&|key| match key {
+            "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+            "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+            "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            "GRAD_CLOUD_LEGACY_USER_JWTS" => Some("true".into()),
+            _ => None,
+        })
+        .unwrap();
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+        use ring::{
+            rand::SystemRandom,
+            signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING},
+        };
+        use serde_json::json;
+
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+        let point = key.public_key().as_ref();
+        let jwks = json!({"keys": [{
+            "kid":"fixture", "alg":"ES256", "kty":"EC", "crv":"P-256", "use":"sig",
+            "x": B64.encode(&point[1..33]), "y": B64.encode(&point[33..])
+        }]});
+        cloud
+            .keys
+            .install(gradiated_auth::KeySet::parse(jwks.to_string().as_bytes()).unwrap());
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let header = json!({"alg":"ES256","kid":"fixture","typ":"JWT"});
+        let claims = json!({
+            "iss":"https://issuer.test", "aud":"training", "sub":"user:fixture",
+            "org":"org", "ws":"workspace", "role":"member", "iat":now, "exp":now+600
+        });
+        let signed = format!(
+            "{}.{}",
+            B64.encode(header.to_string()),
+            B64.encode(claims.to_string())
+        );
+        let signature = key.sign(&rng, signed.as_bytes()).unwrap();
+        let jwt = format!("{signed}.{}", B64.encode(signature.as_ref()));
+        // Prove the fixture passes the old signature, issuer and lifetime checks.
+        assert_eq!(cloud.legacy(&jwt).await.unwrap().sub, "user:fixture");
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, format!("Bearer {jwt}").parse().unwrap());
+        assert!(!is_session(&headers));
+        let Err(error) = cloud.authenticate(&headers).await else {
+            panic!("bare JWT accepted")
+        };
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+    }
+
     #[test]
     fn cloud_auth_pool_limits() {
         for size in [
@@ -302,6 +349,47 @@ mod tests {
                 assert!(config.is_ok());
             }
         }
+    }
+
+    #[test]
+    fn only_a_direct_login_is_a_login() {
+        let cloud = Cloud::read(&|key| match key {
+            "GRAD_CLOUD_JWT_ISSUER" => Some("https://issuer.test".into()),
+            "GRAD_CLOUD_JWKS_URL" => Some("https://issuer.test/keys".into()),
+            "GRAD_CLOUD_AUTH_DATABASE_URL" => Some("postgres://localhost/unused".into()),
+            _ => None,
+        })
+        .unwrap();
+        let login = |client: &str, act: Option<&str>, scopes: &[&str]| gradiated_auth::Principal {
+            subject: Subject::User(uuid::Uuid::nil()),
+            client_id: client.into(),
+            org: Some(uuid::Uuid::nil()),
+            ws: Some(uuid::Uuid::nil()),
+            scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+            act: act.map(str::to_owned),
+            jti: None,
+            iat: 0,
+            exp: 0,
+        };
+        assert!(cloud.is_direct(&login("grad-cli", None, &["training"])));
+        assert!(cloud.is_direct(&login(
+            "gradiated-console",
+            None,
+            &["training", "offline_access"]
+        )));
+        // An MCP agent's token, another client's, a delegated one, or one
+        // without the training scope cannot manage keys.
+        assert!(!cloud.is_direct(&login(
+            "service:mcp",
+            Some("service:mcp"),
+            &["training:mcp"]
+        )));
+        assert!(!cloud.is_direct(&login("third-party-app", None, &["training"])));
+        assert!(!cloud.is_direct(&login("grad-cli", Some("service:grad"), &["training"])));
+        assert!(!cloud.is_direct(&login("grad-cli", None, &["mcp"])));
+        let mut service = login("grad-cli", None, &["training"]);
+        service.subject = Subject::Service("service:grad".into());
+        assert!(!cloud.is_direct(&service));
     }
 
     #[test]

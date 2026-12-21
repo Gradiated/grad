@@ -91,6 +91,20 @@ impl Directory {
         Ok(())
     }
 
+    pub async fn role(&self, user: &str, workspace: &str) -> Result<Option<String>> {
+        let row = self
+            .db
+            .query_opt(
+                &format!(
+                    "SELECT role FROM {}.members WHERE user_id = $1::text::uuid AND workspace_id = $2::text::uuid",
+                    self.schema
+                ),
+                &[&user, &workspace],
+            )
+            .await?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
     pub async fn member(&self, workspace: &str, role: &str) -> Result<String> {
         let user = Uuid::new_v4().to_string();
         self.db.execute(&format!(
@@ -219,7 +233,12 @@ impl Issuer {
             "client_credentials" => {
                 if !matches!(
                     scope,
-                    "billing:check" | "billing:usage" | "billing:prices" | "integrations:resolve"
+                    "billing:check"
+                        | "billing:usage"
+                        | "billing:prices"
+                        | "integrations:resolve"
+                        | "evals:versions"
+                        | "traces:pull"
                 ) {
                     return error("invalid_scope");
                 }
@@ -245,7 +264,7 @@ impl Issuer {
                 if scope.trim().is_empty()
                     || !scope
                         .split_whitespace()
-                        .all(|s| matches!(s, "models:deploy" | "models:read"))
+                        .all(|s| matches!(s, "models:deploy" | "models:read" | "keys:manage"))
                 {
                     return error("invalid_scope");
                 }

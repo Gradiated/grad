@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Inspect only the bot's same-repository release PR. Forks can reuse the branch name.
+set -euo pipefail
+repo="repos/$GITHUB_REPOSITORY"
+branch=automation/next-release
+pr=$(gh api --method GET "$repo/pulls" -f state=open -f base=main \
+  -f head="${GITHUB_REPOSITORY%/*}:$branch" \
+  --jq '.[] | select(.head.repo.full_name == .base.repo.full_name and .user.login == "github-actions[bot]") | .number')
+if [[ -n "$pr" ]]; then
+  [[ "$pr" =~ ^[0-9]+$ ]]
+  echo "pr=$pr" >> "$GITHUB_OUTPUT"
+fi
+if [[ "$NOTES" == NO_CHANGES ]]; then
+  if [[ -n "$pr" ]]; then echo "close=true" >> "$GITHUB_OUTPUT"; fi
+  exit 0
+fi
+[[ -n "$NOTES" ]]
+# v8 reports matched labels only for included PRs. Treat a contract change as an error.
+jq -e 'type == "array" and all(.[]; type == "string")' <<<"$LABELS" >/dev/null || {
+  echo "::error::Release Drafter did not return a JSON array of labels"
+  exit 1
+}
+if [[ -n "$pr" || "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
+   jq -e 'any(.[]; . == "patch" or . == "minor")' <<<"$LABELS" >/dev/null; then
+  echo "prepare=true" >> "$GITHUB_OUTPUT"
+elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+  # A scheduled or manual run may have found main bumped but still publishing.
+  # Only resume requests made since the commit of the version just released.
+  since=$(git log -1 --format=%ct "refs/tags/$TAG")
+  for event in schedule workflow_dispatch; do
+    runs=$(gh api --paginate --method GET "$repo/actions/workflows/draft-release.yml/runs" \
+      -f branch=main -f event="$event" -f status=failure -f "created=>=$(date -u -d "@$since" +%FT%TZ)" \
+      -F per_page=100 --jq '.workflow_runs[].id')
+    while read -r run; do
+      [[ -n "$run" ]] || continue
+      deferred=$(gh api "$repo/actions/runs/$run/jobs" --jq \
+        'any(.jobs[].steps[]?; .name == "Defer draft for version mismatch" and .conclusion == "failure")')
+      if [[ "$deferred" == true ]]; then
+        echo "prepare=true" >> "$GITHUB_OUTPUT"
+        exit 0
+      fi
+    done <<< "$runs"
+  done
+fi

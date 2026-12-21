@@ -12,10 +12,11 @@ For a local installation, use the Grad release and run `grad local`. This starts
 
 For a container deployment, see the [Compose configuration](https://github.com/Gradiated/grad/blob/main/server/docker-compose.yml) and the [setup instructions](https://github.com/Gradiated/grad/blob/main/docs/SELF_HOSTING.md#container-deployments).
 
-**Kubernetes**: the Helm chart in [`server/helm/grad`](https://github.com/Gradiated/grad/tree/main/server/helm/grad) runs a migrations Job, two API replicas and GPU and CPU worker pools against your own Postgres and S3 bucket:
+**Kubernetes**: the Helm chart ([`gradiated/grad`](https://hub.docker.com/r/gradiated/grad), source in [`server/helm/grad`](https://github.com/Gradiated/grad/tree/main/server/helm/grad)) runs a migrations Job, two API replicas and GPU and CPU worker pools against your own Postgres and S3 bucket:
 
 ```bash
-helm upgrade --install grad server/helm/grad --namespace grad --set storage.s3Bucket=my-grad-artifacts
+helm upgrade --install grad oci://registry-1.docker.io/gradiated/grad --version <X.Y.Z> \
+  --namespace grad --set storage.s3Bucket=my-grad-artifacts
 ```
 
 ## Tags

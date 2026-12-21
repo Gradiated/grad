@@ -102,13 +102,16 @@ pub struct ApiKey {
     pub workspace_id: String,
     /// Key name.
     pub name: String,
-    /// The first 12 characters of the secret, to tell keys apart.
+    /// The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no prefix).
     pub prefix: String,
-    /// What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
+    /// What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Empty on Gradiated Cloud, where a key has its creator's role.
     pub scopes: Vec<ApiKeyScope>,
     pub created_at: String,
     /// When the key was revoked; null while it works.
     pub revoked_at: Option<String>,
+    /// Gradiated Cloud: when the key stops working; null if it does not expire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 string_enum! {
@@ -1062,11 +1065,26 @@ pub struct EvalEnvConfig {
     pub name: String,
     /// Maximum agent turns per rollout.
     pub max_turns: i64,
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<EvalEnvConfigThinking>,
+    /// Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+}
+
+string_enum! {
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+    EvalEnvConfigThinking {
+        Auto => "auto",
+        On => "on",
+        Off => "off",
+    }
 }
 
 /// Generated from the OpenAPI schema `EvalGateInput`.
@@ -1825,6 +1843,8 @@ string_enum! {
         Openbookqa => "openbookqa",
         CommonsenseQa => "commonsense_qa",
         Math500 => "math500",
+        Aime24 => "aime24",
+        Aime25 => "aime25",
         Ifeval => "ifeval",
     }
 }

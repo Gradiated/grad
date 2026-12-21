@@ -15,7 +15,7 @@ import threading
 import time
 import types
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest import mock
 
@@ -420,6 +420,8 @@ class DockerProviderUnitTests(unittest.TestCase):
 
             def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
                 cmds.append(list(cmd))
+                if cmd[1] == "compose" and "config" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b'{"services":{"db":{},"app":{}}}', b"")
                 if cmd[1] == "compose" and "up" in cmd:
                     return subprocess.CompletedProcess(cmd, 0, b"", b"")
                 if cmd[1] == "compose" and "ps" in cmd:
@@ -448,6 +450,147 @@ class DockerProviderUnitTests(unittest.TestCase):
             down_cmds = [c for c in cmds if c[1] == "compose" and "down" in c]
             self.assertTrue(any("-v" in c and "--remove-orphans" in c for c in down_cmds))
             self.assertEqual(removed, ["old_cid", "grad-sbx-stale"])
+
+    def test_compose_validates_and_limits_imported_services_before_launch(self) -> None:
+        spec = SandboxSpec(
+            compose_yaml="include: [worker.yaml]\nservices:\n  main:\n    image: alpine\n",
+            env={"WORKER": "sidecar"},
+        )
+        provider = DockerProvider(pids_limit=123)
+        rendered = {"services": {"main": {"image": "alpine"}, "sidecar": {"image": "alpine"}}}
+
+        def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            self.assertEqual(kwargs["env"]["WORKER"], "sidecar")
+            if "config" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(rendered).encode(), b"")
+            if "up" in cmd:
+                override = Path(next(path for path in cmd if path.endswith("grad-override.yaml"))).read_text()
+                self.assertIn('"sidecar":', override)
+                self.assertEqual(override.count("pids_limit: 123"), 2)
+            return subprocess.CompletedProcess(cmd, 0, b"container\n", b"")
+
+        with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run) as docker:
+            provider.create(spec).close()
+            self.assertEqual(docker.call_count, 4)
+            docker.reset_mock()
+            rendered["services"]["sidecar"]["network_mode"] = "host"
+            with self.assertRaises(SandboxError) as error:
+                provider.create(spec)
+            self.assertEqual(error.exception.code, "unsafe_compose_spec")
+            docker.assert_called_once()
+
+    def test_resolved_windows_bind_uses_portable_separators(self) -> None:
+        root = PureWindowsPath("C:/project")
+        source = root / "sub" / "data"
+        doc = {"services": {"app": {"volumes": [{"type": "bind", "source": str(source)}]}}}
+        result = subprocess.CompletedProcess([], 0, json.dumps(doc).encode(), b"")
+        manifest = mock.Mock()
+        manifest.parent.resolve.return_value = root
+        provider = DockerProvider()
+        with mock.patch("grad.sandboxes.docker.subprocess.run", return_value=result), mock.patch(
+            "grad.sandboxes.docker.Path"
+        ) as path:
+            path.return_value.resolve.return_value = source
+            project = provider._resolve_compose_project("test", manifest, {})
+        self.assertEqual(project["services"]["app"]["volumes"][0]["source"], "sub/data")
+
+    def test_compose_resolves_merged_services_before_starting(self) -> None:
+        spec = SandboxSpec(compose_yaml="""x-template: &template
+  extends: {file: worker.yaml, service: base}
+services:
+  main:
+    <<: *template
+    image: alpine
+""")
+        resolved = subprocess.CompletedProcess([], 0, b'{"services":{"main":{"network_mode":"host"}}}', b"")
+        with mock.patch("grad.sandboxes.docker.subprocess.run", return_value=resolved) as docker:
+            with self.assertRaises(SandboxError) as error:
+                DockerProvider().create(spec)
+        self.assertEqual(error.exception.code, "unsafe_compose_spec")
+        docker.assert_called_once()
+        self.assertIn("config", docker.call_args.args[0])
+
+    def test_tagged_volume_lists_still_check_literal_mounts(self) -> None:
+        template = "services:\n  main:\n    extends: {file: base.yaml, service: app}\n    volumes: "
+        for mounts in ("!reset []", "!override ['./data:/data']", "!override\n      - .:/project"):
+            self.assertEqual(validate_compose_yaml(template + mounts), ["main"])
+        for mounts in ("!override ['../outside:/data']", "!override\n      - /outside:/data"):
+            with self.assertRaises(SandboxError):
+                validate_compose_yaml(template + mounts)
+
+    def test_older_compose_still_validates_rendered_services(self) -> None:
+        spec = SandboxSpec(compose_yaml="services:\n  main:\n    image: alpine\n")
+        unsupported = subprocess.CompletedProcess([], 1, b"", b"unknown flag: --no-env-resolution")
+        rendered = subprocess.CompletedProcess([], 0, b'{"services":{"main":{"network_mode":"host"}}}', b"")
+        with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=[unsupported, rendered]) as docker:
+            with self.assertRaises(SandboxError) as error:
+                DockerProvider().create(spec)
+        self.assertEqual(error.exception.code, "unsafe_compose_spec")
+        first, retry = docker.call_args_list
+        self.assertEqual(first.args[0], retry.args[0] + ["--no-env-resolution"])
+
+    def test_compose_rejects_reserved_task_keys_before_invoking_docker(self) -> None:
+        protected = (
+            "PATH", "Home", "LD_PRELOAD", "DYLD_LIBRARY_PATH", "DOCKER_HOST", "DOCKER_CONFIG", "COMPOSE_FILE",
+            "ProgramData", "PROGRAMFILES", "HTTPS_PROXY", "http_proxy", "NO_PROXY", "SSL_CERT_DIR", "SSL_CERT_FILE",
+            "GODEBUG", "ſſh_auth_sock", "COMPOSE_COMPATIBILITY", "BUILDX_NO_DEFAULT_ATTESTATIONS",
+            "BUILDX_CPU_PROFILE", "GIT_TEMPLATE_DIR", "XDG_STATE_HOME", "BUILDKIT_FUTURE_CONTROL",
+            "SSH_FUTURE_CONTROL", "DOCKER_FUTURE_CONTROL",
+        )
+        for name in protected:
+            with self.subTest(key=name), mock.patch("grad.sandboxes.docker.subprocess.run") as docker:
+                spec = SandboxSpec(
+                    compose_yaml="services:\n  main:\n    image: alpine\n",
+                    env={name: "private-value"},
+                )
+                with self.assertRaises(SandboxError) as error:
+                    DockerProvider().create(spec)
+                self.assertEqual(error.exception.code, "invalid_spec")
+                self.assertIn(name, str(error.exception))
+                self.assertNotIn("private-value", str(error.exception))
+                docker.assert_not_called()
+
+    def test_compose_uses_startup_environment_for_lookup_and_cleanup(self) -> None:
+        self.assertGreaterEqual(DockerProvider.compose_env_filter_version, 3)
+        project = {
+            "CONTEXT": "./task", "DOCKER_IMAGE_TAG": "v2", "GIT_SHA": "abc", "COMPOSE_VERSION": "test",
+            "DOCKER_REGISTRY": "registry.test", "DOCKER_TAG": "latest", "GIT_REPO": "sample",
+            "GIT_REF": "main", "SSH_PORT": "2222", "app.mode": "sample", "app-mode": "sample",
+        }
+        spec = SandboxSpec(
+            compose_yaml="services:\n  main:\n    image: alpine\n    build: ${CONTEXT:?required}\n",
+            env=project,
+        )
+
+        def exercise(failure: str | None) -> None:
+            host = {"CONTEXT": "./host", "DOCKER_REGISTRY": "wrong", "RECIPE": "original", "DOCKER_HOST": "caller"}
+            with mock.patch.dict(os.environ, host):
+                calls: list[str] = []
+
+                def run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    self.assertEqual(kwargs["env"]["DOCKER_HOST"], "caller")
+                    for key, value in project.items():
+                        self.assertEqual(kwargs["env"][key], value)
+                    if "config" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, b'{"services":{"main":{}}}', b"")
+                    step = next(name for name in ("up", "ps", "down") if name in cmd)
+                    calls.append(step)
+                    self.assertEqual(kwargs["env"]["CONTEXT"], "./task")
+                    self.assertEqual(kwargs["env"]["RECIPE"], "original")
+                    os.environ["RECIPE"] = "changed"
+                    return subprocess.CompletedProcess(cmd, int(step == failure), b"container\n", b"")
+
+                with mock.patch("grad.sandboxes.docker.subprocess.run", side_effect=run):
+                    if failure:
+                        with self.assertRaises(SandboxError):
+                            DockerProvider().create(spec)
+                    else:
+                        DockerProvider().create(spec).close()
+                self.assertEqual(calls, ["up", "down"] if failure == "up" else ["up", "ps", "down"])
+
+        for failure in (None, "up", "ps"):
+            with self.subTest(failure=failure):
+                exercise(failure)
 
     def test_exec_timeout_and_closed_guard(self) -> None:
         sb = DockerSandbox(sandbox_id="sbx_t", container_id="cid_t", spec=SandboxSpec(image="alpine", network="full"))
@@ -508,6 +651,8 @@ class DockerProviderUnitTests(unittest.TestCase):
             teardown_cmds: list[list[str]] = []
 
             def _compose_side_effect(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                if "config" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, b'{"services":{"main":{}},"networks":{"custom":{}}}', b"")
                 if "up" in cmd:
                     # Capture generated override file before teardown deletes temp_dir
                     for idx, tok in enumerate(cmd):
@@ -535,6 +680,7 @@ class DockerProviderUnitTests(unittest.TestCase):
             with mock.patch(
                 "grad.sandboxes.docker.subprocess.run",
                 side_effect=[
+                    subprocess.CompletedProcess([], 0, b'{"services":{"main":{}}}', b""),
                     subprocess.CompletedProcess([], 0, b"", b""),
                     subprocess.CompletedProcess([], 0, b"", b""),
                     subprocess.CompletedProcess([], 0, b"", b""),
@@ -691,6 +837,29 @@ volumes:
 
 
 class Batch3SandboxUnitTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Unix glob escaping")
+    def test_verifier_archive_honors_escaped_closing_bracket(self) -> None:
+        from grad.sandboxes.base import pack_directory_tar_gz
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".dockerignore").write_text(r"artifact[\]].txt", encoding="utf-8")
+            (root / "artifact].txt").touch()
+            (root / "artifact1.txt").touch()
+            archive = pack_directory_tar_gz(root, max_bytes=16_384)
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tf:
+                self.assertIn("artifact1.txt", tf.getnames())
+                self.assertNotIn("artifact].txt", tf.getnames())
+
+    def test_non_posix_class_backslashes_are_literal(self) -> None:
+        from grad.sandboxes.base import DockerIgnore
+
+        with mock.patch("grad.sandboxes.base.os.name", "nt"):
+            rules = DockerIgnore.from_text(r"out[\d].txt")
+        self.assertTrue(rules.is_ignored("outd.txt"))
+        self.assertTrue(rules.is_ignored("out\\.txt"))
+        self.assertFalse(rules.is_ignored("out1.txt"))
+
     def test_dockerignore_and_compressed_64mib_cap(self) -> None:
         from grad.sandboxes.base import DockerIgnore, MAX_CONTEXT_BYTES, pack_directory_tar_gz
 

@@ -749,6 +749,44 @@ async fn worker(url: String) {
             assert!(final_run["artifact_id"].is_null());
         }
     }
+    // Each run's outcome, with the TypeScript server's names, labels and buckets.
+    let metrics = api
+        .client
+        .get(format!("{}/metrics", api.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let bounds = [
+        "10", "30", "60", "300", "600", "1800", "3600", "7200", "14400", "28800", "86400",
+        "172800", "+Inf",
+    ];
+    for status in ["cancelled", "completed", "stopped_budget", "failed"] {
+        let tags = format!(r#"kind="train",recipe_kind="sft",status="{status}""#);
+        let buckets: Vec<_> = metrics
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix(&format!("grad_job_duration_seconds_bucket{{{tags},le=\""))
+            })
+            .map(|l| l.split('"').next().unwrap())
+            .collect();
+        assert_eq!(buckets, bounds, "{status} buckets in {metrics}");
+        let count = format!("grad_job_duration_seconds_count{{{tags}}} 1");
+        assert!(
+            metrics.lines().any(|l| l == count),
+            "{count} missing from {metrics}"
+        );
+    }
+    let failures = metrics
+        .lines()
+        .filter(|l| l.starts_with("grad_job_failures_total{") && !l.ends_with(" 0"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failures,
+        [r#"grad_job_failures_total{kind="train",recipe_kind="sft",error_code="job_error"} 1"#]
+    );
     // Stop the server while a job is still leased. The worker must be able to
     // give it back immediately instead of waiting for lease expiry on restart.
     let run = api.post("/v1/runs", &request("drain"), 202).await;
@@ -809,4 +847,28 @@ async fn control(api: &Api) {
     assert_eq!(api.get("/v1/usage").await["data"], json!([]));
     data(api.request(Method::DELETE, &path), 200).await;
     data(limited("/v1/runs"), 401).await;
+
+    // No scopes (today's `grad keys create`) is an admin key; expiry is Cloud-only.
+    let admin = data(
+        api.request(Method::POST, "/v1/keys")
+            .json(&json!({"name":"full"})),
+        201,
+    )
+    .await;
+    assert_eq!(admin["key"]["scopes"], json!(["admin"]));
+    let full = admin["secret"].as_str().unwrap();
+    data(
+        api.client
+            .get(format!("{}/v1/keys", api.url))
+            .bearer_auth(full),
+        200,
+    )
+    .await;
+    for body in [
+        json!({"name":"empty","scopes":[]}),
+        json!({"name":"null","scopes":null}),
+        json!({"name":"expiring","expires_at":"2099-01-01T00:00:00Z"}),
+    ] {
+        data(api.request(Method::POST, "/v1/keys").json(&body), 422).await;
+    }
 }

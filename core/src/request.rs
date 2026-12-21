@@ -159,16 +159,27 @@ fn reject_nulls(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Every recipe a run may use.
+pub const RECIPE_KINDS: [&str; 9] = [
+    "sft",
+    "dpo",
+    "reward",
+    "embedding",
+    "grpo",
+    "cartridge",
+    "distill",
+    "router",
+    "decision",
+];
+
 impl Request {
     pub fn parse(raw: &Value) -> Result<Self> {
         let recipe = &raw["recipe"];
         let kind = recipe["kind"]
             .as_str()
             .ok_or_else(|| invalid("recipe.kind is required"))?;
-        match kind {
-            "sft" | "dpo" | "reward" | "embedding" | "grpo" | "cartridge" | "distill" => {}
-            "router" | "decision" => {}
-            _ => return Err(invalid(format!("Unknown recipe '{kind}'"))),
+        if !RECIPE_KINDS.contains(&kind) {
+            return Err(invalid(format!("Unknown recipe '{kind}'")));
         }
         for (field, _) in recipe.as_object().unwrap() {
             let allowed = match field.as_str() {

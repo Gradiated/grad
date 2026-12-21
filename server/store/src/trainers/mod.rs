@@ -12,7 +12,12 @@ mod worker;
 use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
 
-use crate::{blobs::hash, new_id, text, Store, StoreError};
+use crate::{
+    blobs::hash,
+    new_id,
+    outcomes::{self, Failure, Finished},
+    text, Store, StoreError,
+};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
@@ -29,7 +34,7 @@ async fn lock(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<Value> {
     Ok(row.try_get(0)?)
 }
 
-async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<()> {
+async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<Finished> {
     let (last_error, error) = if let Some(reason) = failed {
         // Only a saved state can be resumed. The trainer may already have
         // applied later operations when the worker lost its lease.
@@ -62,8 +67,10 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
             json!({"code":"trainer_closed", "message":"The trainer was closed."}),
         )
     };
-    tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2::text IS NULL THEN 'completed' ELSE 'failed' END,
-      last_error=$2, worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1",&[&id,&last_error]).await?;
+    let done = tx.query(&format!("UPDATE grad_jobs SET status=CASE WHEN $2::text IS NULL THEN 'completed' ELSE 'failed' END,
+      last_error=$2, worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1{}",
+      outcomes::returning()),&[&id,&last_error]).await?;
+    let done = Finished::read(&done, Failure::JobError)?;
     tx.execute(
         "UPDATE grad_trainers SET close_seq=next_seq,closed_at=now(),ready_ms=ready_ms+
         greatest(0,extract(epoch from now()-ready_at)*1000)::bigint,ready_at=NULL WHERE id=$1",
@@ -72,21 +79,27 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
     .await?;
     tx.execute("UPDATE grad_trainer_snapshots SET status='released',released_at=now() WHERE trainer_id=$1 AND status!='released'",&[&id]).await?;
     tx.execute("UPDATE grad_trainer_ops SET status='failed',finished_at=now(),error=$2 WHERE trainer_id=$1 AND status IN ('queued','running')",&[&id,&error]).await?;
-    Ok(())
+    Ok(done)
 }
 
 impl Store {
     pub async fn trainer(&self, ws: &str, id: &str) -> Result<Value> {
+        Ok(self.trainer_with_workspace(ws, id).await?.1)
+    }
+
+    /// Return the stored owner alongside the public trainer projection for internal reads.
+    pub async fn trainer_with_workspace(&self, ws: &str, id: &str) -> Result<(String, Value)> {
         let sql = format!(
             "{} AND j.workspace_id=$1 AND j.id=$2",
             include_str!("../trainer.sql")
         );
         let client = self.client().await?;
-        let mut trainer: Value = client
+        let row = client
             .query_opt(&sql, &[&ws, &id])
             .await?
-            .ok_or(StoreError::NotFound)?
-            .try_get(0)?;
+            .ok_or(StoreError::NotFound)?;
+        let mut trainer: Value = row.try_get(0)?;
+        let owner: String = row.try_get(1)?;
         let mut points = client
             .query(
                 "SELECT jsonb_build_object('step',step,'metrics',metrics,'timestamp',timestamp)
@@ -99,7 +112,7 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         points.reverse();
         trainer["logged_metrics"] = Value::Array(points);
-        Ok(trainer)
+        Ok((owner, trainer))
     }
 
     pub async fn trainer_checkpoint(&self, ws: &str, id: &str) -> Result<Value> {
@@ -174,6 +187,7 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         let t = lock(&tx, ws, id).await?;
+        let mut done = Finished::default();
         if !matches!(t["status"].as_str(), Some("completed" | "failed")) {
             tx.execute(
                 "UPDATE grad_trainers SET close_seq=next_seq WHERE id=$1",
@@ -186,10 +200,10 @@ impl Store {
                  WHERE trainer_id=$1 AND status='queued'",&[&id]).await?;
             }
             if t["status"]!="running" && tx.query_opt("SELECT 1 FROM grad_trainer_ops WHERE trainer_id=$1 AND status='queued' LIMIT 1",&[&id]).await?.is_none(){
-                finish(&tx,id,None).await?;
+                done = finish(&tx, id, None).await?;
             }
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         drop(client);
         self.trainer(ws, id).await
     }

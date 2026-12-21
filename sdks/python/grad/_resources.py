@@ -262,7 +262,9 @@ class Datasets(_Resource):
     ) -> Dataset:
         chunk_sizes: list[int] = []
         with tempfile.TemporaryFile() as raw_fh:
-            with gzip.GzipFile(fileobj=raw_fh, mode="wb") as gz_fh:
+            # The compressed bytes determine the upload ID. A retry must not
+            # incorporate the wall clock or a platform-specific temp filename.
+            with gzip.GzipFile(filename="", fileobj=raw_fh, mode="wb", mtime=0) as gz_fh:
                 for chunk in chain((first_chunk, second_chunk), rest_chunks):
                     chunk_sizes.append(len(chunk))
                     for rec in chunk:
@@ -427,7 +429,7 @@ class Datasets(_Resource):
         """Import a built-in benchmark (``"gsm8k"``, ``"mmlu"``, ``"mmlu_pro"``,
         ``"arc_challenge"``, ``"arc_easy"``, ``"hellaswag"``, ``"winogrande"``,
         ``"truthfulqa_mc1"``, ``"boolq"``, ``"openbookqa"``, ``"commonsense_qa"``,
-        ``"math500"``, ``"ifeval"``)
+        ``"math500"``, ``"aime24"``, ``"aime25"``, ``"ifeval"``)
         from Hugging Face at a pinned revision, with fixed prompts and its answer check: an eval
         on the dataset without ``rubric=`` scores with it. ``limit`` takes the first N problems;
         the dataset is named ``<benchmark>-<limit>`` (or ``<benchmark>``) unless ``name`` is given.
@@ -1607,9 +1609,19 @@ def _json(text: str) -> Any:
 class Keys(_Resource):
     """``client.keys``: scoped workspace API keys."""
 
-    def create(self, *, name: str, scopes: Sequence[str]) -> CreatedApiKey:
-        """Create a key; the returned ``secret`` is shown only once."""
-        return CreatedApiKey.from_api(self._wire.create_api_key({"name": h.check_slug(name, "key name"), "scopes": list(scopes)}), self._client)
+    def create(self, *, name: str, scopes: Sequence[str] | None = None, expires_at: str | None = None) -> CreatedApiKey:
+        """Create a key; the returned ``secret`` is shown only once.
+
+        Without ``scopes`` it is an ``admin`` key on a self-hosted server, or one
+        with your role on Gradiated Cloud (after ``grad login``). ``expires_at``
+        (RFC 3339) is Cloud-only.
+        """
+        body: dict[str, Any] = {"name": h.check_slug(name, "key name")}
+        if scopes is not None:
+            body["scopes"] = list(scopes)
+        if expires_at is not None:
+            body["expires_at"] = expires_at
+        return CreatedApiKey.from_api(self._wire.create_api_key(body), self._client)
 
     def get(self, key_id: str) -> ApiKey:
         """Get a workspace API key by id (metadata only)."""

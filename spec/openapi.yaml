@@ -1,7 +1,19 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.5.2
+  version: 0.7.1
+  description: |
+    On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
+    bearer header containing a grad_ API key or a grada_ OAuth access token for
+    the training audience. Direct user tokens require the training scope, no
+    act claim and a client_id listed in GRAD_CLOUD_USER_CLIENTS (defaults to
+    grad-cli and gradiated-console). Other direct clients receive HTTP 401.
+    MCP delegation requires service:mcp as both client_id and actor (act.sub)
+    with training:mcp as the only scope. Both paths check current membership
+    in the token's workspace and organization. MCP permissions are limited
+    even for admins. Bare training JWTs and gradr_ refresh tokens
+    receive HTTP 401. Run grad login again to replace an old user session.
+    Self-hosted API keys and internal service authentication are unchanged.
 components:
   schemas:
     IdempotencyKey:
@@ -375,12 +387,14 @@ components:
         prefix:
           type: string
           minLength: 1
-          description: The first 12 characters of the secret, to tell keys apart.
+          description: The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no
+            prefix).
         scopes:
           type: array
           items:
             $ref: "#/components/schemas/ApiKeyScope"
           description: What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
+            Empty on Gradiated Cloud, where a key has its creator's role.
         created_at:
           type: string
           format: date-time
@@ -390,6 +404,12 @@ components:
             - "null"
           format: date-time
           description: When the key was revoked; null while it works.
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: "Gradiated Cloud: when the key stops working; null if it does not expire."
       required:
         - id
         - workspace_id
@@ -433,11 +453,18 @@ components:
           items:
             $ref: "#/components/schemas/ApiKeyScope"
           minItems: 1
-          description: The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every
-            workspace scope.
+          description: "The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes
+            every workspace scope. Omit for an `admin` key. Gradiated Cloud refuses scopes for now: its keys have their
+            creator's role, like keys made in the console."
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+          description: "Gradiated Cloud only: when the key stops working (a future time). Omit for a key that works until
+            revoked. A self-hosted server answers `422 key_expiry_unsupported`."
       required:
         - name
-        - scopes
       additionalProperties: false
     Dataset:
       type: object
@@ -1070,6 +1097,16 @@ components:
           minimum: 1
           maximum: 256
           description: Maximum agent turns per rollout.
+        thinking:
+          type: string
+          enum:
+            - auto
+            - on
+            - off
+          description: Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+        preserve_thinking:
+          type: boolean
+          description: Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
         reasoning_effort:
           $ref: "#/components/schemas/ReasoningEffort"
         fingerprint:
@@ -1906,6 +1943,8 @@ components:
                 - openbookqa
                 - commonsense_qa
                 - math500
+                - aime24
+                - aime25
                 - ifeval
               description: A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the
                 dataset default to its answer check.
@@ -8449,6 +8488,16 @@ components:
     ClientEvalOutputInput:
       type: object
       properties:
+        thinking:
+          type: string
+          enum:
+            - auto
+            - on
+            - off
+          description: Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation.
+        preserve_thinking:
+          type: boolean
+          description: Whether previous thinking was retained. Required for pinned evaluations, even when false. Must match the evaluation.
         model:
           type: string
           minLength: 1
@@ -12167,7 +12216,9 @@ paths:
   /v1/keys:
     post:
       operationId: createApiKey
-      summary: Create a scoped workspace API key (trainer worker keys are platform config, not keys)
+      summary: Create a workspace API key (trainer worker keys are platform config, not keys)
+      description: "Self-hosted: needs the `admin` scope. Gradiated Cloud: needs a login (`grad login`), not an API key; the
+        key is the caller's, has their role, and appears in the console."
       tags:
         - Keys
       parameters:
@@ -17490,7 +17541,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed.
+          description: Validation failed. Missing or conflicting settings on a pinned evaluation return eval_settings_mismatch.
           content:
             application/problem+json:
               schema:

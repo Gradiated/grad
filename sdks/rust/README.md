@@ -38,6 +38,15 @@ async fn main() -> grad::Result<()> {
 }
 ```
 
+## Posting agent evaluation outputs
+
+Grad 0.8 checks the thinking settings used for each rollout. When calling
+`post_outputs`, set `thinking` and `preserve_thinking` on each output to the values
+actually used. Setting either field at creation pins both. Every output must
+then include both, even for `auto` and `false`. Missing or conflicting settings
+return `eval_settings_mismatch` (HTTP 422). Leave both unset at creation only
+for legacy workflows. Such evaluations cannot be paired with a pinned baseline.
+
 ## Following a run
 
 `client.runs().events(id, true)` returns a `RunEventStream` of typed `RunEvent` variants (`Phase`, `Metric`, `Checkpoint`, `Attempt`, `Warning`, `Log`, `Completed`) with transparent `Last-Event-ID` reconnects. Use `wait_with_events` to wait with a callback, or pass `follow = false` to read stored events.

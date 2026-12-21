@@ -80,6 +80,15 @@ await run.wait({
 });
 ```
 
+## Posting agent evaluation outputs
+
+Grad 0.8 checks the thinking settings used for each rollout. When calling
+`postOutputs`, set `thinking` and `preserve_thinking` on each output to the values
+actually used. Setting either field at creation pins both. Every output must
+then include both, even for `auto` and `false`. Missing or conflicting settings
+return `eval_settings_mismatch` (HTTP 422). Leave both unset at creation only
+for legacy workflows. Such evaluations cannot be paired with a pinned baseline.
+
 ## API overview
 
 | Area | Methods |

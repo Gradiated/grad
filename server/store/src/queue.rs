@@ -1,5 +1,11 @@
 //! External worker leases. A worker id alone is never sufficient to mutate a job.
-use crate::{events::event, new_id, objects::workspace_key, text, Claim, Store, StoreError};
+use crate::{
+    events::event,
+    new_id,
+    objects::workspace_key,
+    outcomes::{self, Failure, Finished},
+    text, Claim, Store, StoreError,
+};
 use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
 
@@ -74,9 +80,10 @@ impl Store {
     pub(crate) async fn recover_training_leases(
         &self,
         tx: &Transaction<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Finished, StoreError> {
         // A dead worker cannot hand its lease back. Use the same fenced transition
         // as a voluntary handoff so retries and terminal failures have a history.
+        let mut done = Finished::default();
         for row in tx
             .query(
                 "SELECT id FROM grad_jobs WHERE kind='train' AND status='running'
@@ -85,15 +92,17 @@ impl Store {
             )
             .await?
         {
-            interrupt(
-                tx,
-                self.policy.max_preemptions,
-                row.try_get(0)?,
-                Interruption::LeaseLost,
-            )
-            .await?;
+            done.add(
+                interrupt(
+                    tx,
+                    self.policy.max_preemptions,
+                    row.try_get(0)?,
+                    Interruption::LeaseLost,
+                )
+                .await?,
+            );
         }
-        Ok(())
+        Ok(done)
     }
 
     pub async fn claim_training(
@@ -106,7 +115,7 @@ impl Store {
         if !crate::internal::lock_claim(&tx, key).await? {
             return Ok(None);
         }
-        self.recover_training_leases(&tx).await?;
+        let mut done = self.recover_training_leases(&tx).await?;
         let pool = crate::limits::Pool::Train(&request.capabilities);
         let held = held_job(&tx, "train", worker, key).await?;
         let replay = held.is_some();
@@ -114,7 +123,7 @@ impl Store {
             Some(id) => id,
             None => {
                 let Some(id) = self.candidate(&tx, pool).await? else {
-                    tx.commit().await?;
+                    outcomes::commit(tx, done).await?;
                     return Ok(None);
                 };
                 id
@@ -132,14 +141,19 @@ impl Store {
         let base = &job["run"]["resolved_config"]["base_artifact"];
         if !base.is_null() {
             let Some(key) = row.try_get::<_, Option<String>>(2)? else {
-                tx.execute(
-                    "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                let failed = tx
+                    .query(
+                        &format!(
+                            "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                        worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
-                       last_error='The starting artifact is missing or changed.' WHERE id=$1",
-                    &[&id],
-                )
-                .await?;
-                tx.commit().await?;
+                       last_error='The starting artifact is missing or changed.' WHERE id=$1{}",
+                            outcomes::returning()
+                        ),
+                        &[&id],
+                    )
+                    .await?;
+                done.add(Finished::read(&failed, Failure::JobError)?);
+                outcomes::commit(tx, done).await?;
                 return Ok(None);
             };
             let ws = text(&job["run"], "workspace_id")?;
@@ -175,7 +189,7 @@ impl Store {
             &json!({"phase":"starting","gpu":request.gpu}),
         )
         .await?;
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         Ok(Some(job))
     }
 
@@ -413,29 +427,33 @@ impl Store {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
-        interrupt(
+        let done = interrupt(
             &tx,
             self.policy.max_preemptions,
             id,
             Interruption::Preparation,
         )
         .await?;
-        tx.commit().await?;
-        Ok(())
+        outcomes::commit(tx, done).await
     }
 
     pub async fn interrupt_training(&self, id: &str, request: &Value) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
-        if request["status"] == "cancelled" {
-            tx.execute(
-                "UPDATE grad_jobs SET status='cancelled',finished_at=now(),updated_at=now(),
-                worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1",
-                &[&id],
-            )
-            .await?;
+        let done = if request["status"] == "cancelled" {
+            let cancelled = tx
+                .query(
+                    &format!(
+                        "UPDATE grad_jobs SET status='cancelled',finished_at=now(),updated_at=now(),
+                worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1{}",
+                        outcomes::returning()
+                    ),
+                    &[&id],
+                )
+                .await?;
             crate::checkpoints::pin(&tx, id).await?;
+            Finished::read(&cancelled, Failure::JobError)?
         } else {
             let reason = match request["reason"].as_str() {
                 Some("compute_reclaimed") => Interruption::Reclaimed,
@@ -443,10 +461,9 @@ impl Store {
                 Some("worker_error") | None => Interruption::WorkerError,
                 _ => return Err(StoreError::InvalidRecord),
             };
-            interrupt(&tx, self.policy.max_preemptions, id, reason).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+            interrupt(&tx, self.policy.max_preemptions, id, reason).await?
+        };
+        outcomes::commit(tx, done).await
     }
 }
 
@@ -476,7 +493,7 @@ async fn interrupt(
     max_preemptions: i32,
     id: &str,
     reason: Interruption,
-) -> Result<(), StoreError> {
+) -> Result<Finished, StoreError> {
     let (reason, description) = match reason {
         Interruption::Reclaimed => ("compute_reclaimed", "Compute was reclaimed"),
         Interruption::WorkerError => ("worker_error", "The worker stopped unexpectedly"),
@@ -504,10 +521,16 @@ async fn interrupt(
     }
     let failed = failures >= max_attempts || reclaims >= max_preemptions;
     let message = format!("{description} at step {step}.");
-    tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
+    let done = tx.query(&format!("UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
         failed_attempts=$3, preemptions=$4, finished_at=CASE WHEN $2 THEN now() END, updated_at=now(),
-        last_error=$5,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1",
+        last_error=$5,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1{}", outcomes::returning()),
         &[&id,&failed,&failures,&reclaims,&message]).await?;
+    let cause = if failures >= max_attempts {
+        Failure::AttemptsExhausted
+    } else {
+        Failure::PreemptionsExhausted
+    };
+    let done = Finished::read(&done, cause)?;
     let mut payload = json!({"event":"interrupted","reason":reason,"step":step,"resume_step":resume,
         "max_attempts":max_attempts,"message":message});
     event(tx, id, attempt, "attempt", "interrupted", step, &payload).await?;
@@ -538,5 +561,5 @@ async fn interrupt(
         )
         .await?;
     }
-    Ok(())
+    Ok(done)
 }

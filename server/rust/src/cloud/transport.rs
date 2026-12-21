@@ -39,7 +39,7 @@ pub(super) fn internal(path: &str) -> Result<Url> {
 
 pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<String> {
     let endpoint = base(&setting("GRAD_CLOUD_TOKEN_URL")?).ok_or_else(Problem::unavailable)?;
-    let resource = match env::var("GRAD_CLOUD_INTERNAL_AUDIENCE") {
+    let resource = match setting("GRAD_CLOUD_INTERNAL_AUDIENCE") {
         Ok(resource) => resource,
         Err(_) => format!(
             "{}/internal",
@@ -110,6 +110,7 @@ pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<Stri
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ResponseKind {
     Deployment,
+    Keys,
     Usage,
     Service,
 }
@@ -122,10 +123,25 @@ pub(super) async fn send(
     timeout: u64,
     kind: ResponseKind,
 ) -> Result<(StatusCode, Value)> {
+    send_with(method, url, secret, body, timeout, kind, &[]).await
+}
+
+pub(super) async fn send_with(
+    method: Method,
+    url: Url,
+    secret: &str,
+    body: Option<&Value>,
+    timeout: u64,
+    kind: ResponseKind,
+    headers: &[(&str, &str)],
+) -> Result<(StatusCode, Value)> {
     let mut req = client()?
         .request(method, url)
         .bearer_auth(secret)
         .timeout(Duration::from_secs(timeout));
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
     if let Some(data) = body {
         req = req.json(data);
     }
@@ -144,14 +160,14 @@ pub(super) async fn send(
         ));
     }
     if !status.is_success() {
-        if kind == ResponseKind::Deployment {
+        if matches!(kind, ResponseKind::Deployment | ResponseKind::Keys) {
             let retry = res
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse().ok());
             let data = res.json().await.unwrap_or_default();
-            return Err(super::deployments::product_error(status, data).retry_after(retry));
+            return Err(super::deployments::product_error(status, data, kind).retry_after(retry));
         }
         return Err(Problem::new(
             if status.is_client_error() {
@@ -181,32 +197,18 @@ pub(crate) async fn channel(
 ) -> Result<Value> {
     let url = base(url).ok_or_else(Problem::unavailable)?;
     let timeout = if channel == "eval_versions" { 600 } else { 15 };
-    let oauth = env::var("GRAD_CLOUD_SERVICE_TOKEN_CHANNELS")
-        .unwrap_or_default()
-        .split(',')
-        .any(|s| s.trim() == channel);
     let kind = if channel == "billing_usage" {
         ResponseKind::Usage
     } else {
         ResponseKind::Service
     };
-    if !oauth {
-        return send(
-            method,
-            url,
-            &setting("CLOUD_SERVICE_TOKEN")?,
-            body,
-            timeout,
-            kind,
-        )
-        .await
-        .map(|(_, v)| v);
-    }
     let scope = match channel {
         "integrations" => "integrations:resolve",
         "prices" => "billing:prices",
         "billing_check" => "billing:check",
         "billing_usage" => "billing:usage",
+        "eval_versions" => "evals:versions",
+        "traces" => "traces:pull",
         _ => return Err(Problem::unavailable()),
     };
     let credential = authorize(scope, None).await?;
@@ -217,4 +219,9 @@ pub(crate) async fn channel(
 
 pub(crate) async fn request(method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
     channel("integrations", method, internal(path)?.as_str(), body).await
+}
+
+pub(crate) async fn traces(body: &Value) -> Result<Value> {
+    let url = internal("/api/internal/v1/training/traces:pull")?;
+    channel("traces", Method::POST, url.as_str(), Some(body)).await
 }

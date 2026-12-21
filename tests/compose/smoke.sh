@@ -96,7 +96,7 @@ step "CLI quickstart: import, plan, train, download, eval"
 for i in $(seq 0 23); do
   printf '{"session_id":"s%s","messages":[{"role":"user","content":"Reset my password %s"},{"role":"assistant","content":"Open Settings, then Security."}]}\n' "$i" "$i"
 done > support_traces.jsonl
-"$GRAD" import ./support_traces.jsonl --dataset support-prod | tee import.out
+"$GRAD" datasets import file ./support_traces.jsonl --dataset support-prod | tee import.out
 grep -q "24 imported" import.out || fail "import"
 TRAIN=(--dataset support-prod --name support-sft --recipe sft --model test/tiny-qwen3 --batch-size 8)
 "$GRAD" train "${TRAIN[@]}" --plan
@@ -127,7 +127,7 @@ PY
 grep -q "support-sft@" eval-results.out || fail "eval results"
 
 step "README quickstart: a router on examples/support_traces.jsonl (dev models)"
-"$GRAD" import "$ROOT/examples/support_traces.jsonl" --dataset support-traces | tee readme-import.out
+"$GRAD" datasets import file "$ROOT/examples/support_traces.jsonl" --dataset support-traces | tee readme-import.out
 grep -q "96 imported" readme-import.out || fail "README import"
 "$GRAD" train --dataset support-traces --name support-router --recipe router --model test/tiny-qwen3 \
   --set rubric=resolved --max-cost-usd 1 --wait | tee router.out

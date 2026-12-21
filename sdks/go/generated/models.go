@@ -11,13 +11,15 @@ type APIKey struct {
 	WorkspaceID string `json:"workspace_id"`
 	// Name Key name.
 	Name string `json:"name"`
-	// Prefix The first 12 characters of the secret, to tell keys apart.
+	// Prefix The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no prefix).
 	Prefix string `json:"prefix"`
-	// Scopes What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
+	// Scopes What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Empty on Gradiated Cloud, where a key has its creator's role.
 	Scopes    []APIKeyScope `json:"scopes"`
 	CreatedAt string        `json:"created_at"`
 	// RevokedAt When the key was revoked; null while it works.
 	RevokedAt *string `json:"revoked_at"`
+	// ExpiresAt Gradiated Cloud: when the key stops working; null if it does not expire.
+	ExpiresAt *string `json:"expires_at,omitempty"`
 }
 
 // APIKeyScope `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them.
@@ -455,19 +457,33 @@ type ClearTrainerSessionsResponse struct {
 
 // ClientEvalOutputInput is generated from the OpenAPI schema.
 type ClientEvalOutputInput struct {
-	Model          string                      `json:"model"`
-	TaskIndex      int                         `json:"task_index"`
-	TaskID         string                      `json:"task_id"`
-	SampleIndex    int                         `json:"sample_index"`
-	Record         map[string]any              `json:"record"`
-	Input          []map[string]any            `json:"input"`
-	Output         *string                     `json:"output"`
-	ExpectedOutput any                         `json:"expected_output,omitempty"`
-	Scores         map[string]float64          `json:"scores,omitempty"`
-	Error          *string                     `json:"error,omitempty"`
-	Trajectory     *EvalTrajectory             `json:"trajectory,omitempty"`
-	Usage          *ClientEvalOutputInputUsage `json:"usage,omitempty"`
+	// Thinking Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation.
+	Thinking *ClientEvalOutputInputThinking `json:"thinking,omitempty"`
+	// PreserveThinking Whether previous thinking was retained. Required for pinned evaluations, even when false. Must match the evaluation.
+	PreserveThinking *bool                       `json:"preserve_thinking,omitempty"`
+	Model            string                      `json:"model"`
+	TaskIndex        int                         `json:"task_index"`
+	TaskID           string                      `json:"task_id"`
+	SampleIndex      int                         `json:"sample_index"`
+	Record           map[string]any              `json:"record"`
+	Input            []map[string]any            `json:"input"`
+	Output           *string                     `json:"output"`
+	ExpectedOutput   any                         `json:"expected_output,omitempty"`
+	Scores           map[string]float64          `json:"scores,omitempty"`
+	Error            *string                     `json:"error,omitempty"`
+	Trajectory       *EvalTrajectory             `json:"trajectory,omitempty"`
+	Usage            *ClientEvalOutputInputUsage `json:"usage,omitempty"`
 }
+
+// ClientEvalOutputInputThinking Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation.
+type ClientEvalOutputInputThinking string
+
+// Values of ClientEvalOutputInputThinking.
+const (
+	ClientEvalOutputInputThinkingAuto ClientEvalOutputInputThinking = "auto"
+	ClientEvalOutputInputThinkingOn   ClientEvalOutputInputThinking = "on"
+	ClientEvalOutputInputThinkingOff  ClientEvalOutputInputThinking = "off"
+)
 
 // ClientEvalOutputInputUsage is generated from the OpenAPI schema.
 type ClientEvalOutputInputUsage struct {
@@ -515,8 +531,10 @@ type CountRunsParams struct {
 type CreateAPIKeyRequest struct {
 	// Name Key name.
 	Name string `json:"name"`
-	// Scopes The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope.
-	Scopes []APIKeyScope `json:"scopes"`
+	// Scopes The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Omit for an `admin` key. Gradiated Cloud refuses scopes for now: its keys have their creator's role, like keys made in the console.
+	Scopes []APIKeyScope `json:"scopes,omitzero"`
+	// ExpiresAt Gradiated Cloud only: when the key stops working (a future time). Omit for a key that works until revoked. A self-hosted server answers `422 key_expiry_unsupported`.
+	ExpiresAt *string `json:"expires_at,omitempty"`
 }
 
 // CreateArtifactImportRequest is generated from the OpenAPI schema.
@@ -1587,11 +1605,25 @@ type EvalEnvConfig struct {
 	// Name Display name of the client environment (`module:attr`).
 	Name string `json:"name"`
 	// MaxTurns Maximum agent turns per rollout.
-	MaxTurns        int              `json:"max_turns"`
-	ReasoningEffort *ReasoningEffort `json:"reasoning_effort,omitempty"`
+	MaxTurns int `json:"max_turns"`
+	// Thinking Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+	Thinking *EvalEnvConfigThinking `json:"thinking,omitempty"`
+	// PreserveThinking Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
+	PreserveThinking *bool            `json:"preserve_thinking,omitempty"`
+	ReasoningEffort  *ReasoningEffort `json:"reasoning_effort,omitempty"`
 	// Fingerprint Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
 	Fingerprint *string `json:"fingerprint,omitempty"`
 }
+
+// EvalEnvConfigThinking Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+type EvalEnvConfigThinking string
+
+// Values of EvalEnvConfigThinking.
+const (
+	EvalEnvConfigThinkingAuto EvalEnvConfigThinking = "auto"
+	EvalEnvConfigThinkingOn   EvalEnvConfigThinking = "on"
+	EvalEnvConfigThinkingOff  EvalEnvConfigThinking = "off"
+)
 
 // EvalGateInput is generated from the OpenAPI schema.
 type EvalGateInput struct {
@@ -2348,6 +2380,8 @@ const (
 	ImportSourceBenchmarkOpenbookqa    ImportSourceBenchmark = "openbookqa"
 	ImportSourceBenchmarkCommonsenseQa ImportSourceBenchmark = "commonsense_qa"
 	ImportSourceBenchmarkMath500       ImportSourceBenchmark = "math500"
+	ImportSourceBenchmarkAime24        ImportSourceBenchmark = "aime24"
+	ImportSourceBenchmarkAime25        ImportSourceBenchmark = "aime25"
 	ImportSourceBenchmarkIfeval        ImportSourceBenchmark = "ifeval"
 )
 

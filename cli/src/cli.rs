@@ -19,11 +19,14 @@ pub fn help_styles() -> clap::builder::Styles {
 pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Data & integrations",
-        &["datasets", "integrations", "sources"],
+        &["datasets", "integrations", "sources", "benchmarks"],
     ),
     (
         "Training",
         &[
+            "run",
+            "fork",
+            "papers",
             "train",
             "serve",
             "runs",
@@ -46,6 +49,7 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "ui",
             "docs",
             "doctor",
+            "feedback",
             "telemetry",
             "completion",
         ],
@@ -61,9 +65,6 @@ const HIDDEN_ROOT_COMMANDS: &[&str] = &[
     "envs",
     "proxy",
     "tools",
-    "import",
-    "imports",
-    "render",
     "__telemetry-send",
 ];
 
@@ -183,12 +184,19 @@ pub fn render_root_help(cmd: &clap::Command, paint: crate::tui::inline::Paint) -
         paint.cyan("grad <command> --help"),
         paint.dim(" for details and examples.")
     );
-    let _ = write!(
+    let _ = writeln!(
         out,
         "{}{}{}",
         paint.dim("Coding agents: read "),
         paint.cyan("grad docs agents"),
         paint.dim(" first.")
+    );
+    let _ = write!(
+        out,
+        "{}{}{}",
+        paint.dim("Hit a bug or friction? We aim to fix issues promptly — run "),
+        paint.cyan("grad feedback --issue"),
+        paint.dim(" (omit --issue if sensitive).")
     );
     out
 }
@@ -360,38 +368,39 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: DatasetsCmd,
     },
 
-    /// Build, push, pull, and verify Harbor & sandbox environments
+    /// Run a trusted Python file using uv or an existing Python environment
+    #[command(after_help = "Examples:
+  grad run train.py --check
+  grad run benchmarks/gsm8k/benchmark.py --latest
+
+Arguments after FILE go to the script. The script controls what --plan and --check do.
+Use grad runs to manage existing training runs.")]
+    Run {
+        #[arg(value_name = "FILE", required = true, num_args = 1.., trailing_var_arg = true)]
+        /// Python file followed by any script arguments
+        command: Vec<String>,
+    },
+    /// Copy an editable Python project from OpenFrontier (e.g. openfrontier/dr-grpo)
+    Fork(LibraryPull),
+
+    /// List or fork editable training examples from OpenFrontier
+    Papers {
+        #[command(subcommand)]
+        action: PapersCmd,
+    },
+
+    /// Pull editable Python benchmarks
+    Benchmarks {
+        #[command(subcommand)]
+        action: BenchmarksCmd,
+    },
+
+    /// Pull public Python environments or manage registered Harbor bundles
     #[command(hide = true, aliases = ["env", "environment", "environments"])]
     Envs {
         #[command(subcommand)]
         action: EnvsCmd,
     },
-
-    /// Upload traces into a dataset
-    #[command(
-        hide = true,
-        after_help = "\
-Examples:
-  grad import ./support_traces.jsonl --dataset support-prod
-  grad import ./traces.parquet --format otel --dataset support-prod --json
-
---format takes a file format (auto, jsonl, json, parquet) or a parser
-(grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
-braintrust, langsmith). The file is streamed, never loaded into memory.
-Imports run on a trainer worker; the command waits for it unless --no-wait."
-    )]
-    Import(ImportArgs),
-
-    /// List, inspect, and wait on dataset import jobs
-    #[command(hide = true)]
-    Imports {
-        #[command(subcommand)]
-        action: ImportsCmd,
-    },
-
-    /// Preview chat-template rendering and loss masks
-    #[command(hide = true)]
-    Render(RenderArgs),
 
     /// Plan or start a training run
     #[command(after_help = "\
@@ -416,9 +425,7 @@ Examples:
     },
 
     /// Manage training runs and interactive trainers
-    #[command(
-        alias = "run",
-        after_help = "\
+    #[command(after_help = "\
 Examples:
   grad runs list
   grad runs list --kind interactive
@@ -431,8 +438,7 @@ Examples:
 Create interactive trainers and send ops from an SDK (client.trainers.create(...));
 see docs/TRAINER_API.md. An idle trainer pauses ($0/hr: state saved, no GPU held)
 and resumes on its next op; `grad runs stop` / `cancel` closes it and keeps its
-final state as a checkpoint."
-    )]
+final state as a checkpoint.")]
     Runs {
         #[command(subcommand)]
         action: RunsCmd,
@@ -681,6 +687,32 @@ Set GRAD_TELEMETRY_DEBUG=1 to print each event payload to stderr.")]
         action: TelemetryCmd,
     },
 
+    /// Share feedback or file a GitHub issue (humans & agents)
+    #[command(after_help = "\
+We read every submission and aim to fix reported issues promptly.
+Pass `--issue` to file a public GitHub issue on Gradiated/grad — this is
+recommended unless your feedback contains sensitive or private details.
+
+Examples:
+  grad feedback                                                    # interactive prompt
+  grad feedback --category bug --command train --title \"Auto LR fallback unclear\" \\
+    --message \"Auto LR fell back without explaining why\" \\
+    --expected \"Show the chosen LR and fallback reason\" \\
+    --repro \"grad train --dataset demo --lr auto --dry-run\" \\
+    --issue
+  grad feedback --category friction --command deploy --message \"...\" --json
+  echo \"Detailed bug report\" | grad feedback --category bug --message - --issue
+
+In non-interactive mode, `--category` and a message are required. Include
+`--command`, `--expected`, and `--repro` when reporting bugs or friction so we
+can reproduce and fix them quickly.
+
+Sends a `cli_feedback` event to Gradiated (no login, no IP, no person profile)
+and redacts known API keys or tokens before sending. Disabled when CLI
+telemetry is off (`grad telemetry disable`, DO_NOT_TRACK=1, or
+GRAD_TELEMETRY_DISABLED=1).")]
+    Feedback(FeedbackArgs),
+
     /// Internal detached worker that delivers one anonymous telemetry event
     #[command(name = "__telemetry-send", hide = true)]
     InternalTelemetrySend,
@@ -694,6 +726,99 @@ pub enum TelemetryCmd {
     Enable,
     /// Disable anonymous CLI telemetry
     Disable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FeedbackCategory {
+    /// Rough edges, confusing UX, or workflow friction
+    Friction,
+    /// Broken behavior, crashes, or unexpected errors
+    Bug,
+    /// Missing capability or enhancement idea
+    Feature,
+    /// Missing, stale, or unclear documentation
+    Docs,
+    /// Something that worked well
+    Praise,
+    /// General feedback
+    Other,
+}
+
+impl FeedbackCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FeedbackCategory::Friction => "friction",
+            FeedbackCategory::Bug => "bug",
+            FeedbackCategory::Feature => "feature",
+            FeedbackCategory::Docs => "docs",
+            FeedbackCategory::Praise => "praise",
+            FeedbackCategory::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum FeedbackActor {
+    /// Submitted by a person
+    Human,
+    /// Submitted by a coding agent or automated assistant
+    Agent,
+}
+
+#[derive(Args, Debug, Clone, Default)]
+pub struct FeedbackArgs {
+    /// Feedback message (pass `-` to read from stdin; omit in a terminal for interactive prompts)
+    #[arg(value_name = "MESSAGE")]
+    pub message_pos: Option<String>,
+
+    /// Feedback message (pass `-` to read from stdin)
+    #[arg(
+        short = 'm',
+        long = "message",
+        value_name = "TEXT",
+        conflicts_with = "message_pos"
+    )]
+    pub message: Option<String>,
+
+    /// Feedback category
+    #[arg(short = 'c', long, value_enum)]
+    pub category: Option<FeedbackCategory>,
+
+    /// Short title (used in feedback and as the GitHub issue title)
+    #[arg(short = 't', long, value_name = "TEXT")]
+    pub title: Option<String>,
+
+    /// What you expected to happen (helps us fix bugs and friction promptly)
+    #[arg(long, value_name = "TEXT")]
+    pub expected: Option<String>,
+
+    /// Minimal command or steps to reproduce (without secrets or private data)
+    #[arg(long, value_name = "TEXT")]
+    pub repro: Option<String>,
+
+    /// Optional experience rating from 1 (poor) to 5 (great)
+    #[arg(short = 'r', long, value_parser = clap::value_parser!(u8).range(1..=5))]
+    pub rating: Option<u8>,
+
+    /// Related `grad` command (for example, `train` or `datasets import hf`)
+    #[arg(long, value_name = "CMD")]
+    pub command: Option<String>,
+
+    /// Who is submitting feedback (auto-detected if omitted)
+    #[arg(long, value_enum)]
+    pub actor: Option<FeedbackActor>,
+
+    /// Coding agent name (for example, `claude-code`, `codex`, `cursor`; auto-detected when possible)
+    #[arg(long, value_name = "NAME")]
+    pub agent: Option<String>,
+
+    /// Also file a public GitHub issue on Gradiated/grad via `gh` (recommended unless feedback is sensitive)
+    #[arg(long)]
+    pub issue: bool,
+
+    /// Preview the payload and issue body without sending feedback or creating an issue
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -832,6 +957,8 @@ pub enum ModelsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum DatasetsCmd {
+    /// Copy an OpenFrontier training dataset from Git without uploading it
+    Pull(LibraryPull),
     /// List datasets (newest first)
     #[command(alias = "ls")]
     List {
@@ -1066,8 +1193,14 @@ A Parquet export of several files is written as a directory of part-NNNNN.parque
 pub enum DatasetImportCmd {
     /// Upload and import a local trace file (JSONL, JSON or Parquet)
     #[command(after_help = "\
-Example:
-  grad datasets import file ./support_traces.jsonl --dataset support-prod")]
+Examples:
+  grad datasets import file ./support_traces.jsonl --dataset support-prod
+  grad datasets import file ./traces.parquet --format otel --dataset support-prod --json
+
+--format takes a file format (auto, jsonl, json, parquet) or a parser
+(grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
+braintrust, langsmith). The CLI streams the file without loading it all
+into memory. A trainer worker runs the import. The CLI waits unless you pass --no-wait.")]
     File(ImportArgs),
     /// Import a Hugging Face dataset (pulled by the trainer worker)
     #[command(after_help = "\
@@ -1115,10 +1248,10 @@ expected_output, tools, query, positive, negatives, scores, label, id, group_id,
     },
     /// Import a built-in benchmark at a pinned revision (evals on it default to its answer check)
     #[command(after_help = "\
-Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval. Example:
+Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, aime24, aime25, ifeval. Example:
   grad datasets import benchmark gsm8k --limit 200")]
     Benchmark {
-        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval)
+        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, aime24, aime25, ifeval)
         benchmark: String,
         /// Import the first N problems (the same ones every time)
         #[arg(long)]
@@ -1472,7 +1605,7 @@ Examples:
 Examples:
   grad runs view support-sft
   grad runs view latest                 # the newest run or interactive trainer
-  grad run view trn_7c2e4a91b03d5f6e8a1c2b3d
+  grad runs view trn_7c2e4a91b03d5f6e8a1c2b3d
   grad runs view run_01J9X --no-open    # print the URL
 
 `latest` is the newest that `grad runs list` shows; a run named `latest` opens by its id.
@@ -1609,19 +1742,6 @@ interactive trainers emit updated snapshots. The watch ends with a result or err
         #[command(subcommand)]
         action: RunSnapshotsCmd,
     },
-    /// Promote a checkpoint into a new immutable artifact (canonical: `grad checkpoints promote`)
-    #[command(
-        hide = true,
-        after_help = "Example (pick a checkpoint id from `grad runs checkpoints RUN`):
-  grad checkpoints promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
-    )]
-    Promote {
-        /// Checkpoint id
-        checkpoint: String,
-        /// Artifact name (default: the run name)
-        #[arg(long)]
-        name: Option<String>,
-    },
 }
 
 #[derive(Args, Debug)]
@@ -1698,6 +1818,10 @@ self-hosted server it opens grad's own web UI, signed in with this profile's key
         metadata: Option<String>,
     },
     /// Promote a checkpoint into a new immutable artifact
+    #[command(
+        after_help = "Pick a checkpoint id from `grad runs checkpoints RUN`, then run:
+  grad checkpoints promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
+    )]
     Promote {
         /// Checkpoint id
         checkpoint: String,
@@ -2370,22 +2494,24 @@ pub enum KeysCmd {
         /// Key id
         id: String,
     },
-    /// Create a scoped key (the secret is shown once)
+    /// Create a key (the secret is shown once)
     #[command(after_help = "\
 Examples:
-  grad keys create --name ci-nightly --scopes datasets:write,runs:write,artifacts:read
-  grad keys create --name inference-cd --scopes artifacts:read
+  grad keys create --name ci-nightly
+  grad keys create --name eval-agent --expires-in 30d --json
 
-Scopes: admin, datasets:read, datasets:write, runs:read, runs:write,
-artifacts:read, artifacts:write, integrations:read, integrations:write,
-sources:read, sources:write")]
+The key has full workspace access: on a self-hosted server it is an admin key;
+on Gradiated Cloud it has your role, like a key made in the console, and works
+after `grad login` with no browser. The secret is printed once (`data.secret`
+with --json) and never saved. Revoke it with `grad keys revoke ID`.")]
     Create {
         /// Key name
         #[arg(long)]
         name: String,
-        /// Comma-separated scopes
-        #[arg(long, value_delimiter = ',', required = true)]
-        scopes: Vec<String>,
+        /// Expire the key after this long, like 12h, 30d or 90d (Gradiated
+        /// Cloud). Without it the key works until revoked.
+        #[arg(long, value_name = "DURATION")]
+        expires_in: Option<String>,
     },
     /// Revoke a key
     #[command(aliases = ["delete", "rm"])]
@@ -2674,6 +2800,38 @@ pub struct PageArgs {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum PapersCmd {
+    /// List available examples
+    List(LibrarySource),
+    /// Copy an example, its environment and benchmark definitions into an editable directory
+    Fork(LibraryPull),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BenchmarksCmd {
+    /// Copy a Python benchmark (e.g. openfrontier/math500)
+    Pull(LibraryPull),
+}
+
+#[derive(Args, Debug)]
+pub struct LibrarySource {
+    /// Read HEAD of a local OpenFrontier Git checkout instead of the public default branch
+    #[arg(long, value_name = "DIR")]
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryPull {
+    /// Public library name, e.g. dr-grpo
+    pub name: String,
+    /// New directory for this checkout
+    #[arg(short, long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub library: LibrarySource,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum EnvsCmd {
     /// Scaffold a Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`)
     Init(EnvInitArgs),
@@ -2809,7 +2967,9 @@ pub struct EnvPushArgs {
 
 #[derive(Args, Debug)]
 pub struct EnvPullArgs {
-    /// Registered environment ref (`env_...`, `name@version`, or `name@latest`)
+    #[command(flatten)]
+    pub library: LibrarySource,
+    /// Public grad/NAME or registered environment ref (`env_...`, `name@version`, or `name@latest`)
     #[arg(value_name = "REF")]
     pub reference: String,
     /// Destination directory to unpack the environment bundle into (default: `./<name>`)
@@ -2904,6 +3064,19 @@ pub struct EnvImportHarborArgs {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn removed_commands_are_unknown_even_with_help() {
+        for command in ["import", "imports", "render", "runs promote"] {
+            let args = format!("grad {command} --help");
+            let err = Cli::try_parse_from(args.split_whitespace()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{command}"
+            );
+        }
+    }
 
     fn walk(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
         for arg in cmd.get_arguments() {

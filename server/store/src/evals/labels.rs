@@ -1,20 +1,22 @@
 use super::{Result, Store, StoreError, Transaction};
+use crate::outcomes::{self, Failure, Finished};
 use serde_json::Value;
 
 /// Job completion and publication of scored labels are one transaction. A
 /// worker cannot claim a run against a partially written set of answers.
-pub(super) async fn settle(tx: &Transaction<'_>, id: &str) -> Result<()> {
+pub(super) async fn settle(tx: &Transaction<'_>, id: &str) -> Result<Finished> {
     crate::checkpoints::record_eval(tx, id).await?;
-    tx.execute(
-        "UPDATE grad_jobs run SET waiting_on=NULL, updated_at=now(),
+    let runs = tx.query(
+        &format!("UPDATE grad_jobs run SET waiting_on=NULL, updated_at=now(),
             status=CASE WHEN e.status='completed' THEN run.status ELSE 'cancelled' END,
             finished_at=CASE WHEN e.status<>'completed' THEN now() END,
             last_error=CASE WHEN e.status<>'completed' THEN
               'Cancelled because labeling eval '||e.id||' ended '||e.status||coalesce(': '||e.last_error,'') END
          FROM grad_jobs e WHERE e.id=$1 AND e.kind='eval' AND run.waiting_on=e.id
-           AND run.workspace_id=e.workspace_id AND run.status='queued' AND run.kind='train'",
+           AND run.workspace_id=e.workspace_id AND run.status='queued' AND run.kind='train'
+         RETURNING {}", outcomes::columns("run")),
         &[&id]).await?;
-    Ok(())
+    Finished::read(&runs, Failure::JobError)
 }
 
 impl Store {

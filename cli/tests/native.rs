@@ -109,14 +109,14 @@ fn doctor_explains_how_to_create_a_missing_local_profile() {
 fn json_usage_keeps_required_flags() {
     let home = tempfile::tempdir().unwrap();
     let result = grad(&home)
-        .args(["keys", "create", "--name", "qa-key", "--json"])
+        .args(["keys", "create", "--json"])
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
     let payload: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
     let message = payload["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("--scopes") && !message.contains("Usage:"),
+        message.contains("--name") && !message.contains("Usage:"),
         "{message}"
     );
 }

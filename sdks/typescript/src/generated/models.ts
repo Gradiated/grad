@@ -21,13 +21,15 @@ export interface ApiKey {
   workspaceId: string;
   /** Key name. */
   name: string;
-  /** The first 12 characters of the secret, to tell keys apart. */
+  /** The first 12 characters of the secret, to tell keys apart (`grad_` on Gradiated Cloud, which keeps no prefix). */
   prefix: string;
-  /** What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. */
+  /** What the key may do; a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Empty on Gradiated Cloud, where a key has its creator's role. */
   scopes: Array<ApiKeyScope>;
   createdAt: string;
   /** When the key was revoked; null while it works. */
   revokedAt: string | null;
+  /** Gradiated Cloud: when the key stops working; null if it does not expire. */
+  expiresAt?: string | null | undefined;
 }
 
 /** `x:write` implies `x:read`; `admin` implies every workspace scope. `artifacts:pin`, `deployments:write`, `feedback:write` and `env:serve` are Gradiated Cloud or compatibility scopes: grad-server accepts them on a key but none of its public endpoints checks them. */
@@ -250,6 +252,10 @@ export interface ClearTrainerSessionsResponse {
 }
 
 export interface ClientEvalOutputInput {
+  /** Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation. */
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Whether previous thinking was retained. Required for pinned evaluations, even when false. Must match the evaluation. */
+  preserveThinking?: boolean | undefined;
   model: string;
   taskIndex: number;
   taskId: string;
@@ -289,8 +295,10 @@ export interface CompletedEvent {
 export interface CreateApiKeyRequest {
   /** Key name. */
   name: string;
-  /** The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope. */
-  scopes: Array<ApiKeyScope>;
+  /** The scopes the key gets (at least one); a `:write` scope includes its `:read`, and `admin` includes every workspace scope. Omit for an `admin` key. Gradiated Cloud refuses scopes for now: its keys have their creator's role, like keys made in the console. */
+  scopes?: Array<ApiKeyScope> | undefined;
+  /** Gradiated Cloud only: when the key stops working (a future time). Omit for a key that works until revoked. A self-hosted server answers `422 key_expiry_unsupported`. */
+  expiresAt?: string | null | undefined;
 }
 
 export interface CreateArtifactImportRequest {
@@ -761,6 +769,10 @@ export interface EvalEnvConfig {
   name: string;
   /** Maximum agent turns per rollout. */
   maxTurns: number;
+  /** Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline. */
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields. */
+  preserveThinking?: boolean | undefined;
   reasoningEffort?: ReasoningEffort | undefined;
   /** Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval. */
   fingerprint?: string | undefined;
@@ -1217,7 +1229,7 @@ export type ImportSource = {
 } | {
   kind: "benchmark";
   /** A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the dataset default to its answer check. */
-  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge" | "arc_easy" | "hellaswag" | "winogrande" | "truthfulqa_mc1" | "boolq" | "openbookqa" | "commonsense_qa" | "math500" | "ifeval";
+  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge" | "arc_easy" | "hellaswag" | "winogrande" | "truthfulqa_mc1" | "boolq" | "openbookqa" | "commonsense_qa" | "math500" | "aime24" | "aime25" | "ifeval";
   /** Import the first N problems (the same ones every time). */
   limit?: number | undefined;
 };

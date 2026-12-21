@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Run only from a clean checkout of main in the Draft release workflow.
+set -euo pipefail
+
+branch=automation/next-release
+pr=${PR:-}
+if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+  if ! git diff --quiet HEAD origin/main -- sdks/python/grad/_version.py; then
+    echo "::notice::A new release is on main. Its publisher completion will check for pending changes."
+    exit 0
+  fi
+  echo "::notice::main advanced during editing. Recompute the batch on the new main."
+  gh workflow run draft-release.yml --ref main
+  exit 0
+fi
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ -n "$NOTES" && "$NOTES" != NO_CHANGES ]]
+title="chore: release v$VERSION"
+scripts/bump-version "$VERSION"
+python3 - <<'PY'
+import os
+from pathlib import Path
+
+path = Path("CHANGELOG.md")
+lines = path.read_text().splitlines(keepends=True)
+header = f"## [{os.environ['VERSION']}] - "
+index = next((i for i, line in enumerate(lines) if line.startswith(header)), None)
+if index is None:
+    raise SystemExit(f"Missing {header}in CHANGELOG.md. Check the ## Unreleased heading.")
+lines.insert(index + 1, "\n" + os.environ["NOTES"].strip() + "\n")
+path.write_text("".join(lines))
+PY
+scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+git config user.name 'github-actions[bot]'
+git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+# Keep the reviewed date and wording when a daily retry has identical inputs.
+batch=$(printf '%s\0' "$(git rev-parse HEAD)" "$VERSION" "$RAW_NOTES" | sha256sum | cut -d' ' -f1)
+digest="$batch:${CONTEXT_HASH:-fallback}"
+previous=''
+if [[ -n "$pr" ]] && git rev-parse --verify --quiet "origin/$branch" >/dev/null; then
+  previous=$(git log -1 --format='%(trailers:key=Draft-Input,valueonly)' "origin/$branch")
+fi
+# A gateway outage must not replace good prose with raw titles for the same batch.
+if [[ "$EDITED" != true && "$previous" == "$batch:"* && "$previous" != "$digest" ]]; then
+  echo "::notice::Keeping the previously edited notes for this batch."
+  EDITED=true
+  digest=$previous
+fi
+if [[ "$previous" == "$digest" ]]; then
+  git show "origin/$branch:CHANGELOG.md" > CHANGELOG.md
+  scripts/bump-version --notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+else
+  git commit -am "$title" -m "Draft-Input: $digest"
+  git push --force-with-lease origin "HEAD:refs/heads/$branch"
+fi
+if [[ "${EDITED:-true}" != true ]]; then
+  printf '\n> The changelog editor was unavailable. Review the linked titles before publishing.\n' >> "$RUNNER_TEMP/notes.md"
+fi
+if [[ -z "$pr" ]]; then
+  url=$(gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/notes.md")
+  pr=${url##*/}
+else
+  gh pr edit "$pr" --title "$title" --body-file "$RUNNER_TEMP/notes.md"
+fi
+# GITHUB_TOKEN-generated PR events can require approval. Dispatch the review directly.
+[[ "$pr" =~ ^[0-9]+$ ]]
+gh workflow run ai-review-gate.yml --ref main -f pr="$pr"

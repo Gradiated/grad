@@ -7,7 +7,7 @@ use grad_sdk::{
     DownloadOptions, WaitOptions,
 };
 
-use super::{page, Ctx};
+use super::{deploy::shell_quote, page, Ctx};
 use crate::cli::{ArtifactsCmd, ImportWaitArgs};
 use crate::output::{bytes, thousands, when, CliError, CliResult, Out};
 
@@ -164,28 +164,37 @@ pub async fn artifacts(ctx: &Ctx, action: ArtifactsCmd) -> CliResult {
                     res.files.len(),
                     if res.files.len() == 1 { "" } else { "s" }
                 ));
-                let fmt = res
-                    .manifest
-                    .get("format")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let field = |key: &str| {
+                    res.manifest
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .filter(|v| !v.is_empty())
+                };
+                let fmt = field("format").unwrap_or("");
                 let peft = fmt == "peft_lora"
                     || (fmt.is_empty() && res.files.contains_key("adapter_config.json"));
                 if peft {
-                    let base = res
-                        .manifest
-                        .get("base_model_ref")
-                        .or_else(|| res.manifest.get("base_model"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("<base-model>");
+                    let base = field("base_model_repo")
+                        .or_else(|| field("base_model_ref"))
+                        .or_else(|| field("base_model"))
+                        .map(shell_quote)
+                        .unwrap_or_else(|| "<base-model>".into());
                     let name = reference.split('@').next().unwrap_or("adapter");
-                    out.line(format!(
-                        "  Serve it: vllm serve {} --enable-lora --max-lora-rank {} --lora-modules {}={}",
-                        base,
-                        vllm_max_lora_rank(dir),
-                        name,
-                        dir.display()
+                    let mut lines = vec![format!("vllm serve {base}")];
+                    if let Some(rev) = field("base_model_revision") {
+                        lines.push(format!("--revision {}", shell_quote(rev)));
+                    }
+                    lines.push("--enable-lora".into());
+                    lines.push(format!("--max-lora-rank {}", vllm_max_lora_rank(dir)));
+                    lines.push(format!(
+                        "--lora-modules {}={}",
+                        shell_quote(name),
+                        shell_quote(&dir.to_string_lossy())
                     ));
+                    lines.extend(vllm_chat_defaults(&res.manifest));
+
+                    out.line("\nServe it:");
+                    out.line(format!("  {}", lines.join(" \\\n    ")));
                 }
             }
             if let Some(a) = &res.archive {
@@ -309,6 +318,30 @@ async fn finish_import(
     out.done(&a)
 }
 
+fn vllm_chat_defaults(manifest: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let mut kwargs = serde_json::json!({});
+    if manifest.get("thinking").and_then(|v| v.as_str()) == Some("off") {
+        kwargs["enable_thinking"] = false.into();
+    }
+    if manifest.get("preserve_thinking").and_then(|v| v.as_bool()) == Some(true) {
+        kwargs["preserve_thinking"] = true.into();
+    }
+    if let Some(effort) = manifest
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        kwargs["reasoning_effort"] = effort.into();
+    }
+    if kwargs == serde_json::json!({}) {
+        return None;
+    }
+    Some(format!(
+        "--default-chat-template-kwargs {}",
+        shell_quote(&kwargs.to_string())
+    ))
+}
+
 /// The `--max-lora-rank` vLLM needs for the adapter in `dir`: its largest rank
 /// (`r`, or a `rank_pattern` override) rounded up to a value vLLM accepts.
 /// vLLM's default (16) refuses grad's default rank-32 adapters.
@@ -329,7 +362,25 @@ fn vllm_max_lora_rank(dir: &std::path::Path) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::vllm_max_lora_rank;
+    use super::{vllm_chat_defaults, vllm_max_lora_rank};
+
+    #[test]
+    fn chat_defaults_only_include_explicit_overrides() {
+        for thinking in ["auto", "on"] {
+            let manifest = serde_json::json!({
+                "thinking": thinking, "preserve_thinking": false, "reasoning_effort": null
+            });
+            assert_eq!(vllm_chat_defaults(manifest.as_object().unwrap()), None);
+        }
+
+        let manifest = serde_json::json!({
+            "thinking": "on", "preserve_thinking": true, "reasoning_effort": "low"
+        });
+        assert_eq!(
+            vllm_chat_defaults(manifest.as_object().unwrap()).unwrap(),
+            r#"--default-chat-template-kwargs '{"preserve_thinking":true,"reasoning_effort":"low"}'"#
+        );
+    }
 
     #[test]
     fn max_lora_rank_is_the_adapters_rank_rounded_up_to_one_vllm_accepts() {

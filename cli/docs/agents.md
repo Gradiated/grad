@@ -18,8 +18,32 @@ Read this before you run other Grad commands.
 5. Set a cost cap on every paid training run with `--max-cost-usd`.
 6. Judge a finished run by its held-out results. A run that finished is not proof of a good model.
 7. When results are poor, search the docs for troubleshooting before you change settings.
+8. If you hit friction, a confusing error, a doc mismatch, or a missing capability, report it with `grad feedback --issue` (omit `--issue` if sensitive) — we read every report and aim to fix issues promptly.
 
 When you act for a person, ask before you start a paid run, deploy a model or delete anything.
+
+## Give feedback
+
+We actively want feedback from coding agents as well as humans, and we aim to fix reported issues promptly. Whenever you hit a bug, rough edge, unexpected error, missing flag/feature, stale docs, or finish a workflow with suggestions, run `grad feedback` non-interactively:
+
+```bash
+grad feedback \
+  --category bug \
+  --command "train" \
+  --title "Short summary of the issue" \
+  --message "What you tried and what happened (including exact error codes)" \
+  --expected "What you expected to happen instead" \
+  --repro "Minimal command or steps to reproduce" \
+  --issue \
+  --json
+```
+
+- **Required:** `--category` (`friction`, `bug`, `feature`, `docs`, `praise`, `other`) and `--message` (or `--message -` for stdin).
+- **Strongly recommended for bugs & friction:** `--command`, `--title`, `--expected`, and `--repro` so we can reproduce and fix the issue quickly. Optional: `--rating 1..5`, `--agent NAME` (auto-detected for common coding agents).
+- **Prefer `--issue` unless sensitive:** passing `--issue` files a public GitHub issue on `Gradiated/grad` via `gh` (or returns a pre-filled issue URL if `gh` is unavailable). Use `--issue` by default for bugs, friction, and feature requests so we can track and fix them openly; omit `--issue` if the feedback involves sensitive or private project details.
+- Also callable through the tools surface as `grad tools call grad_feedback --input -`.
+- Known API keys and tokens are redacted automatically, and you should never include private data or file paths.
+- `grad feedback` sends a `cli_feedback` event with no login required, and is disabled when CLI telemetry is off (`grad telemetry disable`, `DO_NOT_TRACK=1`, or `GRAD_TELEMETRY_DISABLED=1`).
 
 ## Output and scripting
 

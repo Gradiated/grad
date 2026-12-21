@@ -10,6 +10,10 @@ use futures_util::StreamExt;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/internal/v1/workspaces/{ws}/shared-runs/{id}",
+            get(super::shared_run::read),
+        )
         .route("/internal/v1/workspaces/{ws}/artifacts/{id}", get(resolve))
         .route(
             "/internal/v1/workspaces/{ws}/integrations/{id}/usage",

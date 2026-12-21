@@ -158,15 +158,16 @@ spec:
             - {name: {{ $name }}, value: {{ . | quote }}}
             {{- end }}
             {{- end }}
+            {{- if or (eq .Values.api.billingMode "cloud") .Values.cloud.internalApiUrl }}
+            {{- $_ := required "cloud.tokenUrl is required with api.billingMode=cloud or cloud.internalApiUrl" .Values.cloud.tokenUrl }}
+            {{- end }}
             {{- with .Values.cloud.tokenUrl }}
             - {name: GRAD_CLOUD_TOKEN_URL, value: {{ . | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ID, value: {{ required "cloud.clientId is required with cloud.tokenUrl" $.Values.cloud.clientId | quote }}}
             - {name: GRAD_CLOUD_CLIENT_ASSERTION_FILE, value: /var/run/secrets/gradiated/token-endpoint/token}
             {{- end }}
-            {{- range $name, $value := dict "GRAD_CLOUD_SERVICE_TOKEN_CHANNELS" .Values.cloud.serviceTokenChannels "GRAD_CLOUD_USER_CLIENTS" .Values.cloud.userClients }}
-            {{- with $value }}
-            - {name: {{ $name }}, value: {{ . | quote }}}
-            {{- end }}
+            {{- with .Values.cloud.userClients }}
+            - {name: GRAD_CLOUD_USER_CLIENTS, value: {{ . | quote }}}
             {{- end }}
             {{- include "grad.secretEnv" (list . "GRAD_CLOUD_AUTH_DATABASE_URL" "cloud-auth-database-url" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "DATABASE_URL" "database-url" false) | nindent 12 }}
@@ -204,7 +205,6 @@ spec:
             {{- include "grad.secretEnv" (list . "GRAD_ORCHESTRATOR_KEYS_JSON" "orchestrator-keys-json" false) | nindent 12 }}
             {{- end }}
             {{- include "grad.secretEnv" (list . "GRAD_SECRETS_KEY" "secrets-key" true) | nindent 12 }}
-            {{- include "grad.secretEnv" (list . "CLOUD_SERVICE_TOKEN" "cloud-service-token" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "AWS_ACCESS_KEY_ID" "aws-access-key-id" true) | nindent 12 }}
             {{- include "grad.secretEnv" (list . "AWS_SECRET_ACCESS_KEY" "aws-secret-access-key" true) | nindent 12 }}
             {{- range $k, $v := .Values.api.env }}

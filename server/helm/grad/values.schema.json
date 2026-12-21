@@ -35,9 +35,6 @@
         "judgeApiKey": {
           "type": "string"
         },
-        "cloudServiceToken": {
-          "type": "string"
-        },
         "cloudAuthDatabaseUrl": {
           "type": "string"
         },
@@ -414,9 +411,6 @@
           "type": "string"
         },
         "tokenEndpointAudience": {
-          "type": "string"
-        },
-        "serviceTokenChannels": {
           "type": "string"
         },
         "userClients": {

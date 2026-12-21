@@ -41,7 +41,7 @@ Use [typed decision models](../docs/MODEL_CONTRACTS.md#use-a-trained-decision-mo
 | Operation | Python | TypeScript | Go | Rust | CLI |
 | --- | --- | --- | --- | --- | --- |
 | Push dataset | `client.datasets.push(...)` | `grad.datasets.push(...)` | `client.Datasets.Push(...)` | `client.datasets().push(...)` | `grad datasets push` |
-| Import traces | `dataset.import_file(...)` | `dataset.importFile(...)` | `dataset.ImportFile(...)` | `client.datasets().push_file(...)` | `grad import` |
+| Import traces | `dataset.import_file(...)` | `dataset.importFile(...)` | `dataset.ImportFile(...)` | `client.datasets().push_file(...)` | `grad datasets import file` |
 | Import HF / benchmark | `datasets.from_hf` / `from_benchmark` | `datasets.fromHf` / `fromBenchmark` | `Datasets.FromHF` / `FromBenchmark` | `datasets().from_hf` / `from_benchmark` | `grad datasets import hf\|benchmark` |
 | Score & filter dataset | `dataset.score` / `dataset.filter` | `dataset.score` / `dataset.filter` | `Datasets.Score` / `Filter` | `datasets().score` / `filter` | `grad datasets score\|filter` |
 | Plan & create run | `runs.plan` / `runs.create` | `runs.plan` / `runs.create` | `Runs.Plan` / `Runs.Create` | `runs().plan` / `runs().create` | `grad runs plan` / `grad train` |

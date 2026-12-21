@@ -34,8 +34,8 @@ impl Store {
         // A crashed GPU may be the last worker in its pool. Recover even
         // when there is no peer to poll for the next job.
         let tx = client.transaction().await?;
-        self.recover_training_leases(&tx).await?;
-        tx.commit().await?;
+        let done = self.recover_training_leases(&tx).await?;
+        crate::outcomes::commit(tx, done).await?;
         client
             .execute(
                 "DELETE FROM grad_job_events WHERE seq IN (

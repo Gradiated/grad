@@ -107,6 +107,8 @@ export const BENCHMARK_LABELS: Record<string, string> = {
   openbookqa: "OpenBookQA",
   commonsense_qa: "CommonsenseQA",
   math500: "MATH-500",
+  aime24: "AIME 2024",
+  aime25: "AIME 2025",
   ifeval: "IFEval",
 };
 
