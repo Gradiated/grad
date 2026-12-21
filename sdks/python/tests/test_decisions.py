@@ -156,6 +156,35 @@ class DecideTests(unittest.TestCase):
                 self.assertEqual(login.token(), "grada_renewed")
                 helper.assert_called_once()
 
+    def test_versions_stops_waiting_for_a_slow_body(self) -> None:
+        release = threading.Event()
+        closed = threading.Event()
+
+        class SlowBody(httpx.SyncByteStream):
+            def __iter__(self) -> Any:
+                yield b'{"data":'
+                release.wait(5)
+                yield b'[]}'
+
+            def close(self) -> None:
+                closed.set()
+
+        class SlowVersions(Cloud):
+            def __call__(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/versions"):
+                    return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=SlowBody())
+                return super().__call__(request)
+
+        with client(SlowVersions()) as sdk:
+            started = time.monotonic()
+            try:
+                with self.assertRaises(DeadlineExceeded):
+                    sdk.model("support-triage").versions(timeout=0.2)
+                self.assertLess(time.monotonic() - started, 2.0)
+            finally:
+                release.set()
+            self.assertTrue(closed.wait(2))
+
     def test_versions_does_not_retry_beyond_deadline(self) -> None:
         cloud = mock.Mock(return_value=httpx.Response(503, headers={"Retry-After": "5"}))
         with client(cloud) as sdk:

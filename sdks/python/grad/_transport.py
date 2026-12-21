@@ -145,6 +145,19 @@ def idle_keepalive(base_url: str) -> float:
     return CLOUD_KEEPALIVE if host == CLOUD_HOST else SELF_HOSTED_KEEPALIVE
 
 
+def _response_body(resp: httpx.Response, deadline: float | None) -> bytes:
+    if deadline is None:
+        return resp.read()
+    # The caller can stop waiting before a blocked read returns. Stop the
+    # worker too, even when a server keeps trickling successful reads.
+    body = bytearray()
+    for chunk in resp.iter_bytes():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
+        body.extend(chunk)
+    return bytes(body)
+
+
 class Transport:
     """The policy layer over one pooled ``httpx.Client``."""
 
@@ -321,7 +334,7 @@ class Transport:
                 rejected = token
                 continue
             try:
-                data = resp.read()
+                data = _response_body(resp, deadline)
             except httpx.TransportError:
                 data = b""
             finally:
@@ -337,9 +350,9 @@ class Transport:
                 continue
             raise self._api_error(method, url, resp, data)
 
-    def _read(self, method: str, url: str, resp: httpx.Response) -> bytes:
+    def _read(self, method: str, url: str, resp: httpx.Response, deadline: float | None = None) -> bytes:
         try:
-            return resp.read()
+            return _response_body(resp, deadline)
         except httpx.TransportError as exc:
             raise self.connection_error(method, url, exc) from exc
         finally:
@@ -372,7 +385,7 @@ class Transport:
             auth=auth,
         )
         resp = self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, deadline=deadline, body=body, auth=auth)
-        data = self._read(method, url, resp)
+        data = self._read(method, url, resp, deadline)
         if not data.strip() or resp.status_code in (204, 205):
             return None
         if auth and not _is_json(resp.headers):

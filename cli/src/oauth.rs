@@ -1693,6 +1693,31 @@ fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime
 
 type InferenceCache = Option<(Instant, String)>;
 
+async fn refresh_lock(path: &Path, deadline: Option<Instant>) -> CliResult<config::ConfigLock> {
+    let target = path.to_owned();
+    let acquire = move || ConfigFile::lock(&target);
+    if let Some(deadline) = deadline {
+        // Leave time for an entire rotation. A late lock cannot start one.
+        let limit = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(TOKEN_TIMEOUT);
+        return Ok(crate::sdk_credential::wait_for_io(limit, acquire)
+            .await
+            .map_err(|_| {
+                CliError::general(
+                    "oauth_refresh_failed",
+                    "Timed out waiting for the OAuth config lock.",
+                )
+            })??);
+    }
+    Ok(tokio::task::spawn_blocking(acquire).await.map_err(|e| {
+        CliError::general(
+            "oauth_lock_failed",
+            format!("could not acquire OAuth config lock: {e}"),
+        )
+    })??)
+}
+
 async fn ensure_fresh_token_for(
     global: &crate::cli::Global,
     binding: Option<&LoginSessionBinding>,
@@ -1798,15 +1823,8 @@ async fn ensure_fresh_token_for(
     }
 
     // Serialize refreshes across processes sharing this config.json via a sibling OS flock.
-    let lock_target = path.clone();
-    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
-        .await
-        .map_err(|e| {
-            CliError::general(
-                "oauth_lock_failed",
-                format!("could not acquire OAuth config lock: {}", e),
-            )
-        })??;
+    let refresh_deadline = binding.and_then(|b| b.refresh_deadline);
+    let _lock = refresh_lock(&path, refresh_deadline).await?;
 
     // Re-read config.json under the lock: another process may already have refreshed, rotated,
     // or re-bound this profile to another server, user, or workspace.
@@ -1884,8 +1902,7 @@ async fn ensure_fresh_token_for(
     let requested = Instant::now();
     // Check under the profile lock. A different process may have used most
     // of the SDK helper's budget while we waited to rotate this session.
-    if binding
-        .and_then(|b| b.refresh_deadline)
+    if refresh_deadline
         .is_some_and(|deadline| deadline.saturating_duration_since(requested) < TOKEN_TIMEOUT)
     {
         return Err(CliError::general(
@@ -2157,6 +2174,21 @@ pub fn expiry_summary(profile: &Profile, now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn sdk_lock_wait_reserves_the_rotation_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        let held = ConfigFile::lock(&path).unwrap();
+        let deadline = Instant::now() + TOKEN_TIMEOUT + Duration::from_millis(50);
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), refresh_lock(&path, Some(deadline))).await;
+        drop(held);
+        assert_eq!(result.unwrap().unwrap_err().code, "oauth_refresh_failed");
+        let deadline = Instant::now() + TOKEN_TIMEOUT + Duration::from_secs(2);
+        assert!(refresh_lock(&path, Some(deadline)).await.is_ok());
+    }
 
     fn meta(auth: bool, device: bool, scopes: Option<&[&str]>) -> OAuthMetadata {
         OAuthMetadata {

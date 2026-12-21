@@ -539,6 +539,16 @@ class DeployedModel:
     def versions(self, *, timeout: float | None = None) -> list[ModelVersion]:
         """The model's versions, newest first."""
         deadline = self._deadline(timeout)
+        # Like a contract load, this can span several requests and body
+        # reads. HTTPX only bounds each individual network operation.
+        pending = executor().submit(self._load_versions, deadline)
+        try:
+            return pending.result(timeout=max(0.0, deadline - time.monotonic()))
+        except FutureTimeout:
+            pending.cancel()
+            raise DeadlineExceeded(f"Timed out loading {self.ref}'s versions.", code="timeout") from None
+
+    def _load_versions(self, deadline: float) -> list[ModelVersion]:
         identity = cloud_identity(self._client, deadline, self._get)
         data = self._get(f"{self._task_path(identity)}/versions", deadline)
         return [ModelVersion.from_api(v) for v in data.get("data") or [] if isinstance(v, Mapping)]

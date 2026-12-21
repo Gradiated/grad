@@ -66,24 +66,31 @@ fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, ()
     Ok(deadline)
 }
 
-// A forked sibling can hold the pipe open after the SDK exits. A native
-// thread lets this one-shot command exit on timeout without Tokio waiting
-// for a blocking stdin read during runtime shutdown.
-async fn confirm_launch(
-    input: impl Read + Send + 'static,
-    output: impl Write + Send + 'static,
+// A sibling can hold stdin open or another process can hold the profile
+// lock. Tokio waits for spawn_blocking tasks at shutdown, so use a native
+// thread for these waits in the one-shot helper. Never run rotation here.
+pub(crate) async fn wait_for_io<T: Send + 'static>(
     limit: Duration,
-) -> Result<Instant, ()> {
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ()> {
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            let _ = send.send(handshake(input, output));
+            let _ = send.send(operation());
         })
         .map_err(|_| ())?;
     tokio::time::timeout(limit, receive)
         .await
         .map_err(|_| ())?
-        .map_err(|_| ())?
+        .map_err(|_| ())
+}
+
+async fn confirm_launch(
+    input: impl Read + Send + 'static,
+    output: impl Write + Send + 'static,
+    limit: Duration,
+) -> Result<Instant, ()> {
+    wait_for_io(limit, move || handshake(input, output)).await?
 }
 
 pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
