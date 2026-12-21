@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Only a confirmed, empty EXIT_UNAVAILABLE response permits fallback.
+// A local launch failure or a confirmed, empty EXIT_UNAVAILABLE preserves the cache.
 var errTemporaryLogin = errors.New("temporary CLI login outage")
 
 func loginError() error {
@@ -26,26 +26,25 @@ func loginError() error {
 // rotated refresh token. Concurrent callers share the bounded exchange.
 func cliLogin(baseURL, profile, session string) (func(context.Context, string) (string, error), func(string)) {
 	type exchange struct {
-		done  chan struct{}
-		token string
-		err   error
+		done chan struct{}
+		err  error
 	}
 	var mu sync.Mutex
 	var pending *exchange
-	var token string
+	var token, denied string
 	var expiresAt time.Time
 	reject := func(rejected string) {
 		mu.Lock()
 		defer mu.Unlock()
 		if token == rejected {
-			token = ""
+			token, denied = "", rejected
 		}
 	}
 	login := func(ctx context.Context, rejected string) (string, error) {
 		mu.Lock()
 		// A renewal may have repopulated the cache since the 401.
 		if rejected != "" && token == rejected {
-			token = ""
+			token, denied = "", rejected
 		}
 		if token != "" && time.Now().Add(30*time.Second).Before(expiresAt) {
 			cached := token
@@ -60,26 +59,37 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 				fresh, expiry, err := exchangeLogin(baseURL, profile, session)
 				mu.Lock()
 				defer mu.Unlock()
-				if err != errTemporaryLogin {
-					token, expiresAt = fresh, expiry
+				if err == nil && fresh == denied {
+					fresh, err = "", loginError()
 				}
-				flight.token, flight.err = fresh, err
+				if err == errTemporaryLogin {
+					flight.err = loginError()
+				} else {
+					token, expiresAt = fresh, expiry
+					flight.err = err
+				}
 				pending = nil
 				close(flight.done)
 			}()
+		}
+		// Requests can use the current grant while one worker renews it.
+		if token != "" && time.Now().Add(5*time.Second).Before(expiresAt) {
+			cached := token
+			mu.Unlock()
+			return cached, nil
 		}
 		mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return "", &GradError{Code: "aborted", Message: "Grad login wait was cancelled", Cause: ctx.Err()}
 		case <-flight.done:
-			if flight.err != errTemporaryLogin {
-				return flight.token, flight.err
+			if flight.err != nil {
+				return "", flight.err
 			}
 			// Recheck after waking. Another caller may have received a 401.
 			mu.Lock()
 			defer mu.Unlock()
-			if token != "" && time.Now().Add(5*time.Second).Before(expiresAt) {
+			if token != "" && time.Now().Before(expiresAt) {
 				return token, nil
 			}
 			return "", loginError()
@@ -212,12 +222,18 @@ func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 		return nil, err
 	}
 	err = cmd.Run()
+	if cmd.Process == nil {
+		return nil, err
+	}
 	return out, err
 }
 
 func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) {
 	out, err := runLogin(baseURL, profile, session)
-	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out != nil && out.complete && !out.confirmedAt.IsZero() && out.data.Len() == 0 {
+	if out == nil {
+		return "", time.Time{}, errTemporaryLogin
+	}
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out.complete && !out.confirmedAt.IsZero() && out.data.Len() == 0 {
 		return "", time.Time{}, errTemporaryLogin
 	}
 	var grant struct {

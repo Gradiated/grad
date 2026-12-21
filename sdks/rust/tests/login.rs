@@ -59,6 +59,8 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     cli.models().list().await.unwrap();
     assert_eq!(seen.lock().unwrap().pop().as_deref(), Some(""));
     assert!(!home.join("exchange").exists());
+    let state = home.join("exchange");
+    fs::write(&state, "guard").unwrap();
     let client = Client::new();
     for _ in 0..3 {
         client.models().list().await.unwrap();
@@ -72,7 +74,6 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     let err = Client::new().models().list().await.unwrap_err();
     assert!(err.to_string().contains("grad login"));
 
-    let state = home.join("exchange");
     for (initial, failure) in [
         ("early", "invalid"),
         ("early", "denied"),
@@ -81,14 +82,52 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         fs::write(&state, initial).unwrap();
         let login = Client::new();
         login.models().list().await.unwrap();
+        fs::write(&state, failure).unwrap();
         if initial == "early" {
             login.models().list().await.unwrap();
+            // The grant is usable only until the background refusal arrives.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while login.models().list().await.is_ok() {
+                    assert_eq!(
+                        seen.lock().unwrap().pop().as_deref(),
+                        Some("Bearer grada_near")
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            assert!(login.models().list().await.is_err());
         }
-        fs::write(&state, failure).unwrap();
-        assert!(login.models().list().await.is_err());
         fs::write(&state, "outage").unwrap();
         assert!(login.models().list().await.is_err());
     }
+
+    fs::write(&state, "early").unwrap();
+    let proactive = Client::new();
+    proactive.models().list().await.unwrap();
+    fs::write(&state, "pause").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        proactive.models().list().await.unwrap();
+        while !home.join("exchange.started").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        proactive.models().list().await.unwrap();
+        fs::write(home.join("exchange.continue"), "").unwrap();
+        while seen.lock().unwrap().last().unwrap() != "Bearer grada_rotated" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            proactive.models().list().await.unwrap();
+            let mut observed = seen.lock().unwrap();
+            if observed.last().unwrap() == "Bearer grada_near" {
+                observed.pop();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(home.join("exchange.started")).unwrap();
+    fs::remove_file(home.join("exchange.continue")).unwrap();
 
     fs::write(&state, "reject-early").unwrap();
     let rejected = Client::new();
@@ -186,6 +225,10 @@ echo '{"access_token":"grada_retry","expires_in":300}'
             "Bearer grada_near",
             "Bearer grada_near",
             "Bearer grada_expiring",
+            "Bearer grada_near",
+            "Bearer grada_near",
+            "Bearer grada_near",
+            "Bearer grada_rotated",
             "Bearer grada_revoked",
             "Bearer grada_repeated",
             "Bearer grada_first",

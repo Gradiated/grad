@@ -32,16 +32,23 @@ ENV_PROFILE = "GRADIATED_PROFILE"
 DEFAULT_PROFILE = "default"
 
 
+def _cli_config_path(env: Mapping[str, str]) -> Path | None:
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "gradiated" / "config.json"
+    home = env.get("HOME", env.get("USERPROFILE"))
+    return Path(home) / ".config" / "gradiated" / "config.json" if home else None
+
+
 def default_config_path(env: Mapping[str, str] | None = None) -> Path:
     """Location of the grad config file for this environment."""
     env = os.environ if env is None else env
-    xdg = env.get("XDG_CONFIG_HOME")
-    if xdg and Path(xdg).is_absolute():
-        base = xdg
-    else:
-        home = env.get("HOME") or env.get("USERPROFILE")
-        base = str(Path(home) / ".config") if home else str(Path.home() / ".config")
-    return Path(base) / "gradiated" / "config.json"
+    # Keep Python's broader home lookup for profiles with saved API keys.
+    path = _cli_config_path(env)
+    if path is not None:
+        return path
+    home = env.get("USERPROFILE")
+    return (Path(home) if home else Path.home()) / ".config" / "gradiated" / "config.json"
 
 
 def normalize_base_url(raw: str) -> str:
@@ -236,7 +243,7 @@ def resolve_config(
     # The CLI inherits the process environment, even when the SDK was given
     # a custom mapping. Only select a session the helper can actually read.
     session = None
-    if same_owner and resolved_key is None and path == default_config_path(os.environ):
+    if same_owner and resolved_key is None and path == _cli_config_path(os.environ):
         session = _opt_str(entry, "oauth_session_id")
     if not resolved_key:
         if not session and require_key and resolved_key is None and not is_loopback(normalized):

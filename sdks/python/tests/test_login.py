@@ -132,6 +132,24 @@ class HelperTests(unittest.TestCase):
             custom = resolve_config(env={"XDG_CONFIG_HOME": other}, require_key=False)
             self.assertIsNone(custom.login_session)
 
+    def test_passwd_home_is_only_a_fallback_for_saved_keys(self):
+        with (
+            tempfile.TemporaryDirectory() as home,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": "relative"}, clear=True),
+            patch.object(Path, "home", return_value=Path(home)),
+        ):
+            path = Path(home) / ".config/gradiated/config.json"
+            path.parent.mkdir(parents=True)
+            profile = {"oauth_session_id": "fixture-session"}
+            path.write_text(json.dumps({"profiles": {"default": profile}}))
+            self.assertIsNone(resolve_config(require_key=False).login_session)
+            with self.assertRaises(grad.GradConfigError):
+                resolve_config()
+            path.chmod(0o600)
+            profile["api_key"] = "grad_saved"
+            path.write_text(json.dumps({"profiles": {"default": profile}}))
+            self.assertEqual(resolve_config().api_key, "grad_saved")
+
     def test_session_hint_does_not_override_other_credentials(self):
         with (
             tempfile.TemporaryDirectory() as home,

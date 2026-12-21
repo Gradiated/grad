@@ -64,6 +64,7 @@ const loginError = () => new GradUsageError("Grad login unavailable. Retry the r
 export class CliLogin {
   #grant: { token: string; expiresAt: number } | undefined;
   #pending: Promise<string | undefined> | undefined;
+  #rejected: string | undefined;
 
   readonly #args: string[];
   readonly #session: string;
@@ -74,21 +75,27 @@ export class CliLogin {
   }
 
   reject(token: string): void {
-    if (this.#grant?.token === token) this.#grant = undefined;
+    if (this.#grant?.token === token) {
+      this.#grant = undefined;
+      this.#rejected = token;
+    }
   }
 
   async token(rejected?: string): Promise<string> {
     if (rejected) this.reject(rejected);
     if (this.#grant && performance.now() + 30_000 < this.#grant.expiresAt) return this.#grant.token;
 
-    const fresh = await (this.#pending ??= this.exchange().finally(() => { this.#pending = undefined; }));
-    if (fresh) return fresh;
-    // A concurrent 401 may have invalidated the grant while the CLI was running.
+    this.#pending ??= this.exchange().finally(() => { this.#pending = undefined; });
+    // Let the shared exchange finish without spending the request's deadline.
     if (this.#grant && performance.now() + 5_000 < this.#grant.expiresAt) return this.#grant.token;
+
+    const fresh = await this.#pending;
+    if (fresh && this.#grant?.token === fresh && performance.now() < this.#grant.expiresAt) return fresh;
     throw loginError();
   }
 
   private async exchange(): Promise<string | undefined> {
+    let launched = false;
     try {
       const { execFile } = await import("node:child_process");
       const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
@@ -109,6 +116,7 @@ export class CliLogin {
           else resolve(stdout.slice(1));
         });
 
+        launched = child.pid !== undefined;
         const stop = () => {
           clearTimeout(timer);
           child.kill("SIGKILL");
@@ -134,16 +142,20 @@ export class CliLogin {
         });
         child.stdin?.write("?");
       });
-      if (output === undefined) return undefined; // Session rechecked by the CLI.
+      if (output === undefined) return undefined; // Keep any still-usable grant.
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
       if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= 300) {
+        if (token === this.#rejected) return undefined;
         this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
         return token;
       }
     } catch {
+      // A lookup or spawn failure says nothing about the saved session.
+      if (!launched) return undefined;
       // Subprocess diagnostics may contain credentials.
     }
+    // Background renewals may have no waiter. Record refusal without an unhandled rejection.
     this.#grant = undefined;
-    throw loginError();
+    return undefined;
   }
 }

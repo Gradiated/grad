@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestRenewalFallback(t *testing.T) {
@@ -32,13 +33,45 @@ func TestRenewalFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		reject(original)
-		// Another renewal finishes while the transport drains the 401.
 		set("early")
-		if other, err := login(ctx, ""); err != nil || other != original {
-			t.Fatal("expected the same grant to be reissued")
+		if _, err := login(ctx, ""); err == nil {
+			t.Fatal("reissued rejected grant was cached")
 		}
 		if _, err := login(ctx, original); err == nil {
 			t.Fatal("replay reused the rejected grant during an outage")
+		}
+	})
+	t.Run("proactive renewal", func(t *testing.T) {
+		login, reject := cliLogin(os.Getenv("TEST_GRAD_URL"), "work", "fixture-session")
+		set("early")
+		original, err := login(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		set("pause")
+		short, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		if got, err := login(short, ""); err != nil || got != original {
+			t.Fatal("proactive renewal blocked a short request")
+		}
+		for {
+			if _, err := os.Stat(filepath.Join(home, "exchange.started")); err == nil {
+				break
+			}
+			if short.Err() != nil {
+				t.Fatal("proactive renewal never started")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got, err := login(short, ""); err != nil || got != original {
+			t.Fatal("another caller blocked on the paused renewal")
+		}
+		reject(original)
+		if err := os.WriteFile(filepath.Join(home, "exchange.continue"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := login(ctx, original); err != nil || got != "grada_rotated" {
+			t.Fatal("replay did not use the renewed grant")
 		}
 	})
 	for _, failure := range []string{"denied", "invalid", "rejected", "expired", "inherited"} {
@@ -53,18 +86,24 @@ func TestRenewalFallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if failure != "expired" {
-				if got, err := login(ctx, ""); err != nil || got != original {
-					t.Fatal("valid grant lost during outage")
-				}
-			}
 			if failure == "rejected" {
 				reject(original)
 			} else if failure != "expired" {
 				set(failure)
+				if got, err := login(ctx, ""); err != nil || got != original {
+					t.Fatal("missing usable grant during renewal")
+				}
 			}
-			if _, err := login(ctx, ""); err == nil {
-				t.Fatal("unexpected fallback")
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				got, err := login(ctx, "")
+				if err != nil {
+					break
+				}
+				if failure == "expired" || failure == "rejected" || got != original || time.Now().After(deadline) {
+					t.Fatal("unexpected fallback")
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
 			set("outage")
 			if _, err := login(ctx, ""); err == nil {

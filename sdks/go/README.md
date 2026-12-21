@@ -166,7 +166,7 @@ Run `grad login` once and keep `grad` on your PATH. `grad.NewClient()` uses your
 
 On Windows, install `grad.exe` in an absolute PATH directory outside the working directory and its subdirectories. Links must also resolve to an `.exe` file outside that tree.
 
-When a request starts with 30 seconds or less left on a grant, the SDK tries to renew it. If the CLI confirms a temporary outage, the SDK can use the current grant until five seconds before expiry. A rejected grant or a changed login prevents fallback.
+When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.
 
 A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.
 

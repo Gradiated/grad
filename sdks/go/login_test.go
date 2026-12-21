@@ -57,6 +57,10 @@ func TestCLILogin(t *testing.T) {
 	t.Setenv("GRADIATED_API_KEY", "ignored")
 	t.Setenv("GRAD_API_KEY", "ignored")
 	t.Setenv("GRAD_SDK_SESSION", "other")
+	state := filepath.Join(home, "exchange")
+	if err := os.WriteFile(state, []byte("guard"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	c := grad.NewClient(grad.WithEnv(func(key string) string {
 		switch key {
 		case "XDG_CONFIG_HOME":
@@ -77,7 +81,6 @@ func TestCLILogin(t *testing.T) {
 	if _, err := grad.NewClient().Models.List(context.Background()); !errors.As(err, &loginErr) || loginErr.Code != "login_unavailable" || !strings.Contains(err.Error(), "grad login") {
 		t.Fatal("a failed login exchange should point to grad login")
 	}
-	state := filepath.Join(home, "exchange")
 	if err := os.WriteFile(state, []byte("double"), 0600); err != nil {
 		t.Fatal(err)
 	}

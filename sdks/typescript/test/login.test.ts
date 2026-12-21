@@ -321,7 +321,39 @@ it.skipIf(process.platform === "win32").each([
   }
 });
 
-it.skipIf(process.platform === "win32")("only falls back on a confirmed outage before expiry and rejection", async () => {
+it.skipIf(process.platform === "win32")("serves short requests while one proactive CLI renewal is paused", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-proactive-"));
+  const state = join(home, "exchange");
+  const baseURL = "https://training.example";
+  try {
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", baseURL);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    writeFileSync(state, "early");
+    const login = new CliLogin(baseURL, "work", "fixture-session");
+    const original = await login.token();
+    writeFileSync(state, "pause");
+    const fetch = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer " + original);
+      return Response.json({ data: [] });
+    });
+    const transport = new Transport({ baseURL, login, fetch, timeoutMs: 500, maxRetries: 0 });
+    const spec = { method: "GET", path: "/v1/models" };
+    await transport.json(spec);
+    await vi.waitFor(() => expect(existsSync(state + ".started")).toBe(true));
+    await transport.json(spec);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    login.reject(original);
+    writeFileSync(state + ".continue", "");
+    await expect(login.token(original)).resolves.toBe("grada_rotated");
+  } finally {
+    writeFileSync(state + ".continue", "");
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform === "win32")("stops reusing the cached grant on refusal, rejection or expiry", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-renew-"));
   const state = join(home, "exchange");
   const url = "https://training.example";
@@ -333,9 +365,16 @@ it.skipIf(process.platform === "win32")("only falls back on a confirmed outage b
       const login = new CliLogin(url, "work", "fixture-session");
       writeFileSync(state, failure === "expired" ? "last" : "early");
       const original = await login.token();
-      if (failure !== "expired") await expect(login.token()).resolves.toBe(original);
       writeFileSync(state, failure === "rejected" || failure === "expired" ? "outage" : failure);
-      await expect(login.token(failure === "rejected" ? original : undefined)).rejects.toMatchObject({ code: "login_unavailable" });
+      if (failure === "invalid" || failure === "denied") {
+        await expect(login.token()).resolves.toBe(original);
+        // Once the background refusal arrives, the previous grant is gone.
+        await vi.waitFor(async () => {
+          await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
+        });
+      } else {
+        await expect(login.token(failure === "rejected" ? original : undefined)).rejects.toMatchObject({ code: "login_unavailable" });
+      }
       writeFileSync(state, "outage");
       await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
     }
@@ -388,6 +427,7 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
       seen.push(auth);
       return Response.json({ data: [] }, { status: auth === "Bearer grada_rejected" ? 401 : 200 });
     }) as typeof globalThis.fetch;
+    writeFileSync(join(home, "exchange"), "guard");
     const client = new Grad({ fetch, maxRetries: 0 });
     expect((await client.config()).apiKeySource).toBe("login");
     const other = new Grad({ fetch, baseURL: url.toLowerCase() });

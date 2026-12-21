@@ -179,9 +179,8 @@ impl Cache {
     }
 }
 
-// The worker owns the only sender. Closing it without a grant fails all
-// current waiters, even on a spawn error. The next request can then retry.
-fn renew(args: [String; 2], session: String) -> Result<Renewal, String> {
+// The worker owns the only sender. A closed channel wakes every waiter.
+fn renew(args: [String; 2], session: String) -> Option<Renewal> {
     let (send, receive) = watch::channel(None);
     // A cancelled caller may stop driving its runtime during rotation.
     std::thread::Builder::new()
@@ -194,6 +193,7 @@ fn renew(args: [String; 2], session: String) -> Result<Renewal, String> {
             };
             runtime.block_on(async move {
                 let Some(mut child) = start(args, session) else {
+                    let _ = send.send(Some(Reply::Unavailable));
                     return;
                 };
                 exchange(&mut child, Duration::from_secs(65), move |grant| {
@@ -202,8 +202,8 @@ fn renew(args: [String; 2], session: String) -> Result<Renewal, String> {
                 .await;
             });
         })
-        .map_err(|_| ERROR.to_owned())?;
-    Ok(receive)
+        .ok()?;
+    Some(receive)
 }
 
 pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefresher {
@@ -237,10 +237,14 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                     if let Some(token) = cached.usable(30) {
                         return Ok(Some(token));
                     }
-                    match &cached.pending {
-                        Some(rx) => rx.clone(),
-                        None => cached.pending.insert(renew(args, session)?).clone(),
+                    if cached.pending.is_none() {
+                        cached.pending = renew(args, session);
                     }
+                    // Let the worker rotate in the background while this grant is usable.
+                    if let Some(token) = cached.usable(5) {
+                        return Ok(Some(token));
+                    }
+                    cached.pending.clone().ok_or_else(|| ERROR.to_owned())?
                 };
                 receive.changed().await.map_err(|_| ERROR.to_owned())?;
                 // Recheck the shared result after waking. A concurrent rejection
