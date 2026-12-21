@@ -78,8 +78,8 @@ from ._models import (
     TERMINAL_IMPORT_STATUSES,
     TERMINAL_RUN_STATUSES,
 )
-from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl, GeneratedApiClient, RunCounts
-from ._transport import SSEDecoder, iter_sse, quote_path_param
+from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl, RunCounts
+from ._transport import PollExpired, SSEDecoder, iter_sse, quote_path_param
 from .recipes import _thinking
 from .records import Trajectory
 from .sources import UNSET, integration_name, provider_body
@@ -982,41 +982,46 @@ class Imports(_Resource):
 
         Status and readiness polls share one timeout. On expiry, :class:`grad.WaitTimeoutError`
         carries the last known job in ``resource``, or ``None`` if no status arrived.
+        A nonpositive timeout expires without a request. Use ``imports.get()`` to check once.
         A failed import raises :class:`grad.ImportFailedError`.
         """
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
-        transport = self._client._transport.without_retries()
-        wire = GeneratedApiClient(transport)
         job: ImportJob | None = None
-
-        def request_timeout() -> float:
-            remaining = deadline - transport.clock.monotonic()
-            if remaining <= 0:
-                status = job.status if job is not None else "unknown"
-                budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
-                if status == "completed":
-                    message = f"Import {import_id} completed but dataset readiness was not confirmed after {budget:g}s."
-                else:
-                    message = f"Import {import_id} is still {status} after {budget:g}s (is a trainer worker running?)."
-                raise WaitTimeoutError(message, resource=job)
-            return min(transport.timeout, remaining)
-
-        while True:
+        while not self._expired(deadline):
+            retry_after = 0.0
             try:
-                job = ImportJob.from_api(wire.get_import(import_id, timeout=request_timeout()), self._client)
-                if job.status == "failed":
-                    raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
-                if job.status in TERMINAL_IMPORT_STATUSES:
-                    if job.dataset_version is None:
+                with self._client._transport.poll_deadline(deadline):
+                    job = self.get(import_id)
+                    if self._expired(deadline):
+                        break
+                    if job.status == "failed":
+                        raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
+                    if job.status in TERMINAL_IMPORT_STATUSES and (job.dataset_version is None or self._ready(job)):
+                        if self._expired(deadline):
+                            break
                         return job
-                    data = wire.get_dataset(h.dataset_name(job.dataset), timeout=request_timeout())
-                    ds = Dataset.from_api(data, self._client)
-                    if ds.ready_version is None or ds.ready_version >= int(job.dataset_version):
-                        return job
-            except TRANSIENT:
+            except PollExpired:
+                break
+            except APIConnectionError:
                 pass  # Keep the last successful status for WaitTimeoutError.
-            self._sleep(backoff.next(), deadline)
+            except GradAPIError as exc:
+                if not isinstance(exc, (ServerError, RateLimitError)) and exc.status != 408:
+                    raise
+                retry_after = exc.retry_after or 0.0
+            self._sleep(max(backoff.next(), retry_after), deadline)
+
+        status = job.status if job is not None else "unknown"
+        budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+        if status == "completed":
+            message = f"Import {import_id} completed but dataset readiness was not confirmed after {budget:g}s."
+        else:
+            message = f"Import {import_id} is still {status} after {budget:g}s (is a trainer worker running?)."
+        raise WaitTimeoutError(message, resource=job)
+
+    def _ready(self, job: ImportJob) -> bool:
+        ds = self._client.datasets.get(job.dataset)
+        return ds.ready_version is None or ds.ready_version >= int(job.dataset_version or 0)
 
 
 # Plan warnings that runs.create already issued as Python warnings, by run id.

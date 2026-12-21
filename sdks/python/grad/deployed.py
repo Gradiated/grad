@@ -103,12 +103,15 @@ class Slots:
                 self._limit = limit
                 self._cond.notify_all()
 
-    def acquire(self) -> float:
+    def acquire(self, *, deadline: float | None = None) -> float:
         """Take a slot; returns the seconds spent waiting for one."""
         started = time.monotonic()
         with self._cond:
             while self._used >= self._limit:
-                self._cond.wait()
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
+                    raise TimeoutError("timed out waiting for a request slot")
+                self._cond.wait(left)
             self._used += 1
         return time.monotonic() - started
 
@@ -137,10 +140,15 @@ class Slots:
 
 
 def timed_request(
-    http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots
+    http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots,
+    attempt_timeout: float | None = None,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
     the deadline moved later by the time spent waiting for a slot.
+
+    With an explicit ``attempt_timeout``, run a single transport attempt with that
+    per-phase timeout. The deadline includes slot acquisition and there is no
+    background drain or implicit retry. The defaults below are for inference.
 
     httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
     trickling body could outlast them: the request runs on its own thread, the caller stops
@@ -160,7 +168,11 @@ def timed_request(
     caller still waits: inference requests are idempotent, and httpx retries no POST itself.
     The server may have read the request before dropping the connection, so this can, rarely,
     run it twice."""
-    deadline += slots.acquire()
+    if attempt_timeout is None:
+        deadline += slots.acquire()
+    else:
+        # A polling caller owns retries and counts queue time against its wait.
+        slots.acquire(deadline=deadline)
     outcome: dict[str, Any] = {}
     lock = threading.Lock()
     state: dict[str, Any] = {
@@ -170,7 +182,7 @@ def timed_request(
     if deadline - time.monotonic() <= 0:
         slots.release()
         raise TimeoutError("timed out")
-    limit = deadline + DRAIN_GRACE
+    limit = deadline + DRAIN_GRACE if attempt_timeout is None else deadline
 
     def kill() -> None:
         """Stop the request: shut its connection's socket down, which unblocks any read or write."""
@@ -198,7 +210,8 @@ def timed_request(
             if left <= 0 or state["killed"]:
                 raise TimeoutError("timed out")
             request = http.build_request(
-                method, url, headers=headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
+                method, url, headers=headers, content=content, timeout=httpx.Timeout(left if attempt_timeout is None else attempt_timeout),
+                extensions={"trace": trace},
             )
             with lock:
                 state["extensions"] = request.extensions
@@ -206,7 +219,7 @@ def timed_request(
                 return http.send(request, stream=True)
             except STALE_CONNECTION_ERRORS:
                 reused = used["traced"] and not used["connected"]
-                if attempt or not reused or state["abandoned"] or time.monotonic() >= deadline:
+                if attempt_timeout is not None or attempt or not reused or state["abandoned"] or time.monotonic() >= deadline:
                     raise
         raise AssertionError("unreachable")
 
@@ -255,7 +268,7 @@ def timed_request(
         # The caller gives up now; the request drains if a place is free, else it stops.
         with lock:
             state["abandoned"] = True
-            drain = not state["done"] and slots.try_drain()
+            drain = attempt_timeout is None and not state["done"] and slots.try_drain()
             state["drain"] = drain
             if drain:
                 state["timer"] = timer = threading.Timer(max(0.0, limit - time.monotonic()), kill)
