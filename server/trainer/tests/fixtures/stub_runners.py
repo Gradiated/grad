@@ -125,7 +125,8 @@ class StubRunner:
                 write_lora(ckpt)
                 metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
                 if self.late_writer:
-                    # The real loop's shape. Without it, reason is left out: the worker's fallback.
+                    # Like the real loop, the deferred checkpoint carries its reason. The
+                    # immediate path leaves it out to exercise the worker's fallback.
                     pending = (step, 0.5, ckpt, {**metadata, "reason": "periodic"})
                 else:
                     callbacks.on_checkpoint(step, 0.5, ckpt, metadata)
