@@ -163,7 +163,7 @@ impl Store {
         chunks: &[Value],
     ) -> Result<usize> {
         let chunks: Vec<_> = chunks.iter().map(Value::to_string).collect();
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = worker::leased(&tx, id, body).await?;
         tx.query_opt("SELECT 1 FROM grad_trainer_ops WHERE trainer_id=$1 AND id=$2 AND attempt=$3 AND type='sample' AND status='running'",

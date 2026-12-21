@@ -175,7 +175,7 @@ impl Store {
         .await
         .map_err(|_| StoreError::InvalidRecord)??;
         let (format, tasks, compose) = inspect(name, format, &defaults, &files)?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         tx.query_one(
             "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
@@ -197,7 +197,7 @@ impl Store {
     }
     pub async fn environment(&self, ws: &str, reference: &str) -> Result<Option<(Value, String)>> {
         let (name, version) = reference.rsplit_once('@').unwrap_or((reference, "latest"));
-        self.client().await?.query_opt(&format!("{ENV} AND workspace_id=$1 AND (id=$2 OR (name=$3 AND ($4='latest' OR version=$4)))
+        self.db().await?.query_opt(&format!("{ENV} AND workspace_id=$1 AND (id=$2 OR (name=$3 AND ($4='latest' OR version=$4)))
             ORDER BY (id=$2) DESC,created_at DESC,id DESC LIMIT 1"),&[&ws,&reference,&name,&version]).await?
             .map(|row|Ok((row.try_get(0)?,row.try_get(1)?))).transpose()
     }
@@ -205,6 +205,6 @@ impl Store {
         self.page(ws, q, ENV, Filter::Name(name)).await
     }
     pub async fn delete_environment(&self, ws: &str, id: &str) -> Result<bool> {
-        Ok(self.client().await?.execute("UPDATE grad_environments SET deleted_at=now() WHERE workspace_id=$1 AND id=$2 AND deleted_at IS NULL",&[&ws,&id]).await?==1)
+        Ok(self.db().await?.execute("UPDATE grad_environments SET deleted_at=now() WHERE workspace_id=$1 AND id=$2 AND deleted_at IS NULL",&[&ws,&id]).await?==1)
     }
 }

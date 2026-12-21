@@ -17,6 +17,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - The Cloud API can read an allowlisted live view of a workspace run or interactive trainer over the private listener with the `runs:share` scope ([#274](https://github.com/Gradiated/grad/pull/274)).
 
+- grad-server exports `grad_db_query_duration_seconds` and `grad_db_query_errors_total` again, so the database error alert and the dashboard's Postgres query panel work. Queries whose caller stopped waiting are counted on the new `grad_db_queries_cancelled_total` ([#268](https://github.com/Gradiated/grad/pull/268)).
+
+- `/metrics/queue` reports `sampled_at` as when its data was taken, not when its refresh finished. `grad_queue_limit_rejections_total` is served even while PostgreSQL is down ([#268](https://github.com/Gradiated/grad/pull/268)).
+
 - Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - Agent evals now pin thinking settings. After upgrading, resume a 0.7 eval by ID with `--resume EVAL_ID`. Replaying a previous creation key can return a conflict ([migration notes](docs/ENVIRONMENTS.md#execution-lifecycle)).
@@ -24,6 +28,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
+
+- grad-server exports `grad_http_errors_total` again, so the dashboard's error-by-code panels work.
+
+- A draining grad-server replica's readiness check answers `503 shutting_down` again, instead of `store_unavailable`.
+
+- grad-server exports `grad_token_reviews_total`, `grad_token_review_duration_seconds` and `grad_token_reviews_in_flight` again, so the TokenReview saturation alert and the dashboard's TokenReview panels work.
 
 ## [0.7.1] - 2026-12-19
 

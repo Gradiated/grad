@@ -34,7 +34,7 @@ impl Store {
             return Ok(None);
         }
         let (worker, key, seconds) = (request.worker, request.key, request.seconds);
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if !crate::internal::lock_claim(&tx, key).await? {
             return Ok(None);
@@ -100,7 +100,7 @@ impl Store {
     }
 
     pub async fn trainer_lease(&self, id: &str, request: &Value) -> Result<String> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         tx.commit().await?;
@@ -108,7 +108,7 @@ impl Store {
     }
 
     pub async fn trainer_heartbeat(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         let seconds = request
@@ -126,7 +126,7 @@ impl Store {
     }
 
     pub async fn trainer_ready(&self, id: &str, request: &Value) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         let info = json!({"tokenizer_repo":request["tokenizer_repo"],"tokenizer_revision":request["tokenizer_revision"],
@@ -146,7 +146,7 @@ impl Store {
     }
 
     pub async fn trainer_complete(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -169,7 +169,7 @@ impl Store {
     }
 
     pub async fn park_trainer(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -210,7 +210,7 @@ const WORK: &str = "json_build_object('id',id,'seq',seq,'type',type,'snapshot_se
 
 impl Store {
     pub async fn next_trainer_op(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -246,7 +246,7 @@ impl Store {
     }
 
     pub async fn trainer_samples(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         ops::expire(&tx, id).await?;
@@ -274,7 +274,7 @@ impl Store {
     }
 
     pub async fn trainer_media(&self, ws: &str, ids: &[String]) -> Result<Value> {
-        let row=self.client().await?.query_one("SELECT coalesce(jsonb_object_agg(id,jsonb_build_object('storage_key',storage_key,'kind',kind)),'{}'::jsonb) FROM grad_media WHERE workspace_id=$1 AND id=ANY($2)",&[&ws,&ids]).await?;
+        let row=self.db().await?.query_one("SELECT coalesce(jsonb_object_agg(id,jsonb_build_object('storage_key',storage_key,'kind',kind)),'{}'::jsonb) FROM grad_media WHERE workspace_id=$1 AND id=ANY($2)",&[&ws,&ids]).await?;
         let items: Value = row.try_get(0)?;
         if ids.iter().any(|key| items.get(key).is_none()) {
             return Err(StoreError::NotFound);
@@ -290,7 +290,7 @@ impl Store {
     ) -> Result<Value> {
         let kind = if checkpoint { "checkpoint" } else { "release" };
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT jsonb_build_object('storage_key',storage_key,'key',id,

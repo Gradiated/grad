@@ -1,7 +1,7 @@
 //! Queue admission and fair claims. Use the same two-key advisory lock classes
 //! as the previous API so rolling upgrades serialize writers across versions.
-use crate::{Store, StoreError};
-use deadpool_postgres::tokio_postgres::{types::ToSql, Transaction};
+use crate::{db::Transaction, Store, StoreError};
+use deadpool_postgres::tokio_postgres::types::ToSql;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,

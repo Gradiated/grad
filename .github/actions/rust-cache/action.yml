@@ -1,0 +1,74 @@
+name: Rust build cache
+description: Restores, or with save prunes the workspace crates and saves, the crates, cargo-installed tools and compiled dependencies of one job.
+
+inputs:
+  name:
+    description: The job's cache name
+    required: true
+  save:
+    description: Save instead of restore
+    default: "false"
+
+outputs:
+  hit:
+    description: Whether the exact key was restored
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+      run: |
+        prefix="cargo-$ImageOS-$RUNNER_ARCH-$NAME-$(rustc -V | cut -d' ' -f2)-"
+        deps=$(grep -h '^checksum = ' Cargo.lock spec/provider-sdk-tests/rust/Cargo.lock | shasum -a 256 | cut -c1-16)
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+        echo "key=$prefix$deps-$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+    - id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/bin/cargo-llvm-cov
+          ~/.cargo/.crates.toml
+          ~/.cargo/.crates2.json
+          target/
+          spec/provider-sdk-tests/rust/target/
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ github.ref != 'refs/heads/main' && steps.key.outputs.prefix || '' }}
+
+    - if: inputs.save == 'true'
+      shell: bash
+      run: |
+        # Without -p, cargo clean deletes the whole target directory, so stop if the list fails or is empty.
+        clean() {
+          [ -d "$2" ] || return 0
+          local packages
+          packages=$(cargo metadata --manifest-path "$1" --no-deps --format-version 1 |
+            jq -r '[.packages[] | .name, (.dependencies[] | select(.path) | .name)] | unique[] | "-p", .')
+          [ -n "$packages" ]
+          cargo clean --manifest-path "$1" --target-dir "$2" "${@:3}" $packages
+        }
+        rm -rf target/llvm-cov-target/*.prof* target/*/incremental target/*/*/incremental spec/provider-sdk-tests/rust/target/*/incremental
+        clean Cargo.toml target
+        clean Cargo.toml target --release
+        clean Cargo.toml target/llvm-cov-target
+        clean spec/provider-sdk-tests/rust/Cargo.toml spec/provider-sdk-tests/rust/target
+
+    - if: inputs.save == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/bin/cargo-llvm-cov
+          ~/.cargo/.crates.toml
+          ~/.cargo/.crates2.json
+          target/
+          spec/provider-sdk-tests/rust/target/
+        key: ${{ steps.key.outputs.key }}

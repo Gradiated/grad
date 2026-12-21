@@ -294,7 +294,12 @@ fn router(
 
 async fn ready(State(state): State<AppState>) -> error::Result<Json<Value>> {
     if state.draining.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(Problem::unavailable());
+        return Err(Problem::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "shutting_down",
+            "Shutting down",
+            "This replica is draining; retry on another one.",
+        ));
     }
     state
         .store

@@ -1,4 +1,5 @@
 //! External worker leases. A worker id alone is never sufficient to mutate a job.
+use crate::db::Transaction;
 use crate::{
     events::event,
     new_id,
@@ -6,7 +7,6 @@ use crate::{
     outcomes::{self, Failure, Finished},
     text, Claim, Store, StoreError,
 };
-use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
 
 pub fn job_blob(ws: &str, id: &str, attempt: i32, sha256: &str) -> String {
@@ -71,7 +71,7 @@ impl Store {
         key: &str,
         kinds: &[String],
     ) -> Result<Option<String>, StoreError> {
-        let row = self.client().await?.query_opt("SELECT kind FROM grad_jobs WHERE worker_id=$1 AND worker_key=$2
+        let row = self.db().await?.query_opt("SELECT kind FROM grad_jobs WHERE worker_id=$1 AND worker_key=$2
             AND kind=ANY($3) AND status='running' AND lease_expires_at>now() ORDER BY created_at,id LIMIT 1",
             &[&worker,&key,&kinds]).await?;
         Ok(row.map(|r| r.try_get(0)).transpose()?)
@@ -110,7 +110,7 @@ impl Store {
         request: &crate::WorkerClaim<'_>,
     ) -> Result<Option<Value>, StoreError> {
         let (worker, key, seconds) = (request.worker, request.key, request.seconds);
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if !crate::internal::lock_claim(&tx, key).await? {
             return Ok(None);
@@ -196,7 +196,7 @@ impl Store {
     pub async fn training_lease(&self, id: &str, request: &Value) -> Result<Claim, StoreError> {
         let worker = text(request, "worker_id")?;
         let attempt = integer(request, "attempt")?;
-        let row=self.client().await?.query_opt(&format!("SELECT j.workspace_id,r.resolved_config,r.max_cost_usd,r.price_per_million_tokens
+        let row=self.db().await?.query_opt(&format!("SELECT j.workspace_id,r.resolved_config,r.max_cost_usd,r.price_per_million_tokens
             FROM grad_jobs j JOIN grad_runs r USING(id) WHERE {LEASE} AND {ACTIVE}"),&[&id,&worker,&text(request,"worker_key")?,&attempt]).await?.ok_or(StoreError::Conflict)?;
         Ok(Claim {
             id: id.into(),
@@ -216,7 +216,7 @@ impl Store {
         attempt: i32,
         key: &str,
     ) -> Result<(String, String, i32, Option<String>), StoreError> {
-        let row=self.client().await?.query_opt("SELECT j.workspace_id,coalesce(r.dataset_id,e.dataset_id),coalesce(r.dataset_version,e.dataset_version),r.resolved_config->>'label_eval_id'
+        let row=self.db().await?.query_opt("SELECT j.workspace_id,coalesce(r.dataset_id,e.dataset_id),coalesce(r.dataset_version,e.dataset_version),r.resolved_config->>'label_eval_id'
             FROM grad_jobs j LEFT JOIN grad_runs r USING(id) LEFT JOIN grad_evals e ON e.id=j.id
             WHERE j.id=$1 AND j.attempt=$2 AND j.worker_key=$3 AND j.status='running' AND j.lease_expires_at>now()",
             &[&id,&attempt,&key]).await?.ok_or(StoreError::Conflict)?;
@@ -242,7 +242,7 @@ impl Store {
             RETURNING jsonb_build_object('status',status,'should_stop',status='cancelled',
                 'stop_reason',CASE WHEN status='cancelled' THEN 'cancelled' END,'lease_expires_at',lease_expires_at)");
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 &sql,
@@ -261,7 +261,7 @@ impl Store {
     /// The only write permitted from a cancelled attempt is its final usage report.
     /// The row lock serializes it with cancellation, expiry, resume and duplicate delivery.
     pub async fn acknowledge_cancel(&self, id: &str, request: &Value) -> Result<Value, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws: String = tx
             .query_opt(
@@ -309,7 +309,7 @@ impl Store {
     }
 
     pub async fn training_event(&self, id: &str, req: &Value) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, req).await?;
         let step = if req["step"].is_null() {
@@ -351,7 +351,7 @@ impl Store {
         id: &str,
         budget: Option<f64>,
     ) -> Result<Value, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let row=tx.query_opt("SELECT j.status,r.max_cost_usd,(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000,
             r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
@@ -391,7 +391,7 @@ impl Store {
             .unwrap_or(30)
             .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
@@ -424,7 +424,7 @@ impl Store {
         id: &str,
         request: &Value,
     ) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
         let done = interrupt(
@@ -438,7 +438,7 @@ impl Store {
     }
 
     pub async fn interrupt_training(&self, id: &str, request: &Value) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
         let done = if request["status"] == "cancelled" {
@@ -470,7 +470,7 @@ impl Store {
 impl Store {
     /// Avoid provisioning the local ML environment just to browse the dashboard.
     pub async fn needs_worker(&self) -> Result<bool, StoreError> {
-        Ok(self.client().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
+        Ok(self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
             AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
             AND (kind<>'dataset' OR (payload->>'op'='fold' AND (payload->>'retry_at' IS NULL
               OR (payload->>'retry_at')::timestamptz<=now()) AND (status='queued' OR attempt<max_attempts))))",&[]).await?.get(0))

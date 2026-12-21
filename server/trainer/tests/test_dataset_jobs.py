@@ -20,7 +20,7 @@ from grad_trainer import dataset_jobs, dataset_sql, segments
 from tests.test_segments import _as_records, _random_records
 
 
-class FoldTest(unittest.TestCase):
+class _FoldHarness(unittest.TestCase):
     """Drives run_fold the way grad-server does: each fold's files become the next fold's inputs."""
 
     def setUp(self) -> None:
@@ -102,6 +102,8 @@ class FoldTest(unittest.TestCase):
             con.close()
         return _as_records(rows)
 
+
+class FoldTest(_FoldHarness):
     def test_minor_then_major_folds_equal_the_reference_merge(self) -> None:
         rng = random.Random(3)
         records = _random_records(rng, 2400, 500)
@@ -557,7 +559,7 @@ class PartitionTest(unittest.TestCase):
             self.assertLess(grew, 400, f"peak grew {grew} MB partitioning 160 MB of wide rows")
 
 
-class FilterExportTest(FoldTest):
+class FilterExportTest(_FoldHarness):
     """Filter and export jobs over a folded version (a base and a delta)."""
 
     def _version(self) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -762,7 +764,7 @@ class RemoteReadTest(FilterExportTest):
         handler = type("Files", (_RangeFiles,), {"root": self.store, "sent": 0})
         self.files = handler
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.http = f"http://127.0.0.1:{self.server.server_address[1]}"
         con = duckdb.connect()
         try:

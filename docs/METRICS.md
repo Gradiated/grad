@@ -1,12 +1,16 @@
 # grad-server metrics
 
-The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshots are cached for up to five seconds. Use `max` to aggregate shared gauges across replicas. Job outcomes are counted by the replica that finished the job: use `sum` for them. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
+The Rust server exposes Prometheus text at `/metrics`. A queue and worker snapshot is reused for five seconds after its refresh finishes, so its data can be older by the length of the refresh. A refresh that fails, or keeps running past its caller's wait (for `/metrics`, 80% of the timeout Prometheus sends in `X-Prometheus-Scrape-Timeout-Seconds`, at most 8 seconds; for `/metrics/queue`, 2 seconds, under KEDA's 3-second default), leaves `/metrics` and `/metrics/queue` serving the previous snapshot if it is under two minutes old. Its age gauges count on from when it was taken, as if no job had moved. Without one, `/metrics` leaves the snapshot out and still serves what the process counted, `grad_db_query_errors_total` among them, and `/metrics/queue` answers 503. Use `max` to aggregate shared gauges across replicas. Job outcomes are counted by the replica that finished the job, and Postgres queries by the replica that sent them: use `sum` for both. Workspace labels are opt-in. See [monitoring](SELF_HOSTING.md#monitoring) for configuration.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `grad_http_request_duration_seconds_count` | counter | `method`, `route`, `status_class` | Completed requests. |
 | `grad_http_request_duration_seconds_sum` | counter | `method`, `route`, `status_class` | Cumulative time serving requests. |
 | `grad_build_info` | gauge | `version` | Always 1; the server version. |
+| `grad_http_errors_total` | counter | `code` | problem+json error responses by error code (queue_limit, lease_lost, auth_unavailable, ...). |
+| `grad_db_query_duration_seconds` | histogram |  | Postgres query duration. |
+| `grad_db_query_errors_total` | counter |  | Postgres queries that failed. |
+| `grad_db_queries_cancelled_total` | counter |  | Postgres queries whose caller stopped waiting before they finished, left out of `grad_db_query_duration_seconds`. |
 | `grad_http_requests_in_flight` | gauge |  | HTTP requests being served. |
 | `grad_http_requests_total` | counter | `method`, `route`, `status_class` | HTTP requests by route template, method and status class (`501`, a capability this server lacks by design, is its own class). |
 | `grad_job_duration_seconds` | histogram | `kind`, `recipe_kind`, `status` | Time from creating a job to its terminal status, by kind, recipe and status. |
@@ -21,6 +25,9 @@ The Rust server exposes Prometheus text at `/metrics`. Queue and worker snapshot
 | `grad_source_sync_lag_seconds` | gauge | `provider` | Longest time an active scheduled source has gone without a successful sync, by provider. |
 | `grad_sources` | gauge | `provider` | Sources by provider. |
 | `grad_sources_paused` | gauge | `provider` | Sources paused after repeated failed syncs, by provider. |
+| `grad_token_review_duration_seconds` | histogram |  | Kubernetes TokenReview call duration. |
+| `grad_token_reviews_in_flight` | gauge |  | Kubernetes TokenReviews in flight on this replica. |
+| `grad_token_reviews_total` | counter | `result` | Kubernetes TokenReviews, by result (authenticated, rejected, error, saturated: refused because 8 were in flight). |
 | `grad_usage_flush_lag_seconds` | gauge |  | Longest time a running attempt has gone without writing usage. |
 | `grad_worker_gpu_memory_used_bytes` | gauge | `kind` | Sum of the GPU memory leased workers last reported. |
 | `grad_worker_gpu_utilization_ratio` | gauge | `kind` | Mean GPU utilisation (0-1) leased workers last reported. |

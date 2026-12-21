@@ -1,7 +1,7 @@
 //! Checkpoints are mutable until expiry. Promotions create independent,
 //! immutable releases. Both operations serialize on the checkpoint row.
+use crate::db::Transaction;
 use crate::{artifacts::RELEASE, workspace_key, Store, StoreError};
-use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::Value;
 
 /// Keep the latest three plus the best score and any explicitly pinned states.
@@ -27,7 +27,7 @@ impl Store {
         id: &str,
         patch: Option<&Value>,
     ) -> Result<Value, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if let Some(patch) = patch {
             let ttl = patch["ttl_s"].as_i64();
@@ -66,7 +66,7 @@ impl Store {
         id: &str,
         name: Option<&str>,
     ) -> Result<Value, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let row=tx.query_opt("SELECT a.storage_key, a.sha256, a.size_bytes, a.format, a.run_id,
             r.name, r.resolved_config->>'model', r.recipe_kind, a.manifest || jsonb_build_object(
@@ -131,7 +131,7 @@ pub(crate) struct Release<'a> {
 impl Release<'_> {
     pub async fn insert(
         self,
-        tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
+        tx: &crate::db::Transaction<'_>,
         ws: &str,
     ) -> Result<Value, StoreError> {
         let name = self.name;
@@ -165,7 +165,7 @@ impl Release<'_> {
 /// Must run in the same transaction that marks the evaluation terminal.
 /// Unlinked evaluations (the usual case) leave training jobs untouched.
 pub(crate) async fn record_eval(
-    tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
+    tx: &crate::db::Transaction<'_>,
     id: &str,
 ) -> Result<(), StoreError> {
     let Some(row) = tx
@@ -188,7 +188,7 @@ pub(crate) async fn record_eval(
 }
 
 async fn append_eval(
-    tx: &deadpool_postgres::tokio_postgres::Transaction<'_>,
+    tx: &crate::db::Transaction<'_>,
     run: &str,
     result: &Value,
 ) -> Result<(), StoreError> {
@@ -223,7 +223,7 @@ impl Store {
         run: &str,
         result: &Value,
     ) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         append_eval(&tx, run, result).await?;
         tx.commit().await?;
