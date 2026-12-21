@@ -19,12 +19,13 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - A draining grad-server replica's readiness check answers `503 shutting_down` again, instead of `store_unavailable`.
 
+- grad-server exports `grad_token_reviews_total`, `grad_token_review_duration_seconds` and `grad_token_reviews_in_flight` again, so the TokenReview saturation alert and the dashboard's TokenReview panels work.
+
 ## [0.7.1] - 2026-12-19
 
 - Restore grad-server's job outcome metrics ([#263](https://github.com/Gradiated/grad/pull/263))
 
 - grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
-- grad-server exports `grad_token_reviews_total`, `grad_token_review_duration_seconds` and `grad_token_reviews_in_flight` again, so the TokenReview saturation alert and the dashboard's TokenReview panels work.
 
 ## [0.7.0] - 2026-12-18
 
