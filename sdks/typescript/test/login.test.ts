@@ -134,7 +134,7 @@ it.skipIf(process.platform === "win32").each([
 
 it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once on 401", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-login-"));
-  const url = "https://training.example";
+  const url = "https://training.example/TeamA";
   const seen: (string | null)[] = [];
   try {
     for (const name of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) {
@@ -142,6 +142,7 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
     }
     vi.stubEnv("XDG_CONFIG_HOME", home);
     vi.stubEnv("TEST_GRAD_URL", url);
+    vi.stubEnv("GRADIATED_BASE_URL", url.replace("https:", "HtTpS:"));
     vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
     mkdirSync(join(home, "gradiated"));
     writeFileSync(join(home, "gradiated/config.json"), JSON.stringify({
@@ -154,6 +155,8 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
     }) as typeof globalThis.fetch;
     const client = new Grad({ fetch, maxRetries: 0 });
     expect((await client.config()).apiKeySource).toBe("login");
+    const other = new Grad({ fetch, baseURL: url.toLowerCase() });
+    expect((await other.config()).apiKeySource).toBe("none");
     for (let i = 0; i < 3; i++) await client.models.list();
     await new Grad({ fetch, apiKey: "grad_key" }).models.list();
     await expect(new Grad({ fetch }).models.list()).rejects.toMatchObject({

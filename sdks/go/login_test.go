@@ -54,8 +54,11 @@ func TestCLILogin(t *testing.T) {
 	t.Setenv("GRAD_API_KEY", "ignored")
 	t.Setenv("GRAD_SDK_SESSION", "other")
 	c := grad.NewClient(grad.WithEnv(func(key string) string {
-		if key == "XDG_CONFIG_HOME" {
+		switch key {
+		case "XDG_CONFIG_HOME":
 			return home
+		case "GRADIATED_BASE_URL":
+			return strings.Replace(server.URL, "http:", "HtTp:", 1)
 		}
 		return ""
 	}))

@@ -2105,7 +2105,9 @@ fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
 fn check_sdk_rotation(rejection: fn() -> Reply) {
     let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
         ("POST", "/oauth/token") => {
-            assert_eq!(form_map(r)["refresh_token"], "rt_initial");
+            let form = form_map(r);
+            assert_eq!(form["refresh_token"], "rt_initial");
+            assert_eq!(form["resource"], "HTTPS://training.example/TeamA");
             Reply::json(
                 200,
                 json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
@@ -2125,7 +2127,7 @@ fn check_sdk_rotation(rejection: fn() -> Reply) {
     sb.write_config(&json!({"profiles":{"work":{
         "base_url":srv.url.replace("http:", "HtTp:"), "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
-        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+        "oauth_resource":"HTTPS://training.example/TeamA","oauth_session_id":"session-a"
     }}}));
     let issue = |session: &str, url: &str| sdk_grant(&sb, session, url);
     for out in [

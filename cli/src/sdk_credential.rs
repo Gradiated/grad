@@ -141,8 +141,8 @@ pub async fn issue(ctx: &Ctx, confirm: bool) -> Result<(), ()> {
     let (mut token, mut binding) = ctx.login_session().map_err(|_| ())?.ok_or(())?;
     // The SDK already removed the API suffix. Allow scheme casing to vary,
     // but never strip a second /v1 or change the requested path here.
-    let (scheme, address) = requested.split_once("://").ok_or(())?;
-    let (owner_scheme, owner_address) = binding.base_url.split_once("://").ok_or(())?;
+    let (scheme, address) = requested.split_once(':').ok_or(())?;
+    let (owner_scheme, owner_address) = binding.base_url.split_once(':').ok_or(())?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)
         || ctx.global.profile.is_none()

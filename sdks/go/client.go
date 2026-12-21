@@ -182,6 +182,9 @@ func MissingKeyMessage(baseURL string) string {
 
 func normalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if scheme, rest, ok := strings.Cut(u, ":"); ok {
+		u = strings.ToLower(scheme) + ":" + rest
+	}
 	if strings.HasSuffix(u, "/v1") {
 		fmt.Fprintf(os.Stderr, "grad: base URL %q ends in /v1; the SDK adds /v1 itself, so it was dropped.\n", u)
 		u = strings.TrimSuffix(u, "/v1")

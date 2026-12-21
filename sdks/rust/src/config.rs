@@ -500,7 +500,7 @@ pub fn normalize_base_url(url: &str) -> String {
     let mut normalized = u.strip_suffix("/v1").unwrap_or(u).to_string();
     // SDK URL parsers can lowercase the scheme. Preserve the exact server
     // and path when matching a credential to its owner.
-    if let Some(end) = normalized.find("://") {
+    if let Some(end) = normalized.find(':') {
         normalized[..end].make_ascii_lowercase();
     }
     normalized
@@ -741,6 +741,10 @@ mod tests {
         assert_eq!(
             normalize_base_url("HtTpS://Example.com/TeamA/v1/"),
             "https://Example.com/TeamA"
+        );
+        assert_eq!(
+            normalize_base_url("HTTP:/localhost/TeamA/Ref://B"),
+            "http:/localhost/TeamA/Ref://B"
         );
     }
 

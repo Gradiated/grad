@@ -1890,14 +1890,13 @@ async fn ensure_fresh_token_for(
     let client_id = non_empty(profile.oauth_client_id.as_deref())
         .unwrap_or(DEFAULT_CLIENT_ID)
         .to_string();
-    let resource = non_empty(profile.oauth_resource.as_deref())
-        .map(config::normalize_base_url)
-        .unwrap_or_else(|| effective_base_url.clone());
+    // The issuer can match the original resource identifier byte for byte.
+    let resource = non_empty(profile.oauth_resource.as_deref()).unwrap_or(&effective_base_url);
 
     let resource = if inference.is_some() {
         format!("{resource}/inference")
     } else {
-        resource
+        resource.to_owned()
     };
     let requested = Instant::now();
     // Check under the profile lock. A different process may have used most

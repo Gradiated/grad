@@ -105,7 +105,7 @@ const warned = new Set<string>();
 
 /** Strips trailing slashes and a trailing `/v1` (the SDK adds it), warning once per URL. */
 export const normalizeBaseURL = (baseURL: string, warn = true): string => {
-  const trimmed = baseURL.trim().replace(/\/+$/, "");
+  const trimmed = baseURL.trim().replace(/^https?:/i, scheme => scheme.toLowerCase()).replace(/\/+$/, "");
   if (!trimmed.endsWith("/v1")) return trimmed;
   if (warn && !warned.has(trimmed)) {
     warned.add(trimmed);
