@@ -48,6 +48,40 @@ it("rejects a Windows PATH junction inside the checkout even when it points outs
   }
 });
 
+it("checks Windows share aliases by identity even when checkout canonicalization is denied", async () => {
+  const cwd = win32.normalize("//server/research/checkout");
+  const alias = win32.normalize("//server/other/alias");
+  const nested = win32.join(alias, "tools");
+  const external = win32.normalize("C:/installed/bin");
+  let denyCheckoutName = false;
+  let denyAliasMetadata = false;
+  try {
+    vi.spyOn(process, "cwd").mockReturnValue(cwd);
+    vi.doMock("node:path", () => win32);
+    vi.doMock("node:fs", () => ({
+      realpathSync: {
+        native: (path: string) => {
+          if (path === cwd && denyCheckoutName) throw new Error("Cannot normalize checkout");
+          return path;
+        },
+      },
+      statSync: (path: string) => {
+        if (path === alias && denyAliasMetadata) throw Object.assign(new Error(), { code: "EACCES" });
+        return { dev: 1n, ino: path === cwd || path === alias ? 1n : 2n, isFile: () => path.endsWith(".exe") };
+      },
+    }));
+    await expect(windowsCli({ PATH: nested })).rejects.toThrow("unavailable");
+    denyAliasMetadata = true;
+    await expect(windowsCli({ PATH: nested })).rejects.toThrow("unavailable");
+    denyCheckoutName = true;
+    await expect(windowsCli({ PATH: external })).resolves.toBe(win32.join(external, "grad.exe"));
+  } finally {
+    vi.doUnmock("node:fs");
+    vi.doUnmock("node:path");
+    vi.restoreAllMocks();
+  }
+});
+
 it("finds a Windows helper without reading unrelated parent metadata", async () => {
   const root = mkdtempSync(join(tmpdir(), "grad-restricted-"));
   const cwd = join(root, "checkout");
@@ -64,7 +98,7 @@ it("finds a Windows helper without reading unrelated parent metadata", async () 
       return {
         ...fs,
         statSync: (path: string, options?: { bigint: true }) => {
-          if (path === denied) throw new Error("Access denied");
+          if (path === denied) throw Object.assign(new Error(), { code: "ERR_ACCESS_DENIED" });
           return fs.statSync(path, options);
         },
       };

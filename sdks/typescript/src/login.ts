@@ -7,23 +7,30 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   const { realpathSync, statSync } = await import("node:fs");
   const { dirname, isAbsolute, join, parse, relative, resolve, sep } = await import("node:path");
   const cwd = process.cwd();
-  const roots = new Set([cwd, realpathSync.native(cwd)]);
   const identity = statSync(cwd, { bigint: true });
 
-  const inWorkingDirectory = (dir: string): boolean => {
-    for (const root of roots) {
-      const suffix = relative(root, dir);
-      if (isAbsolute(suffix) || suffix === ".." || suffix.startsWith(".." + sep)) continue;
-
-      // Windows allows case-sensitive siblings. Only stat the possible checkout root.
-      let ancestor = dir;
-      if (suffix) {
-        for (const _ of suffix.split(sep)) ancestor = dirname(ancestor);
+  // Separate shares can expose the same directory under unrelated names.
+  const outsideCheckout = (dir: string, canonical: boolean): boolean => {
+    let ancestor = dir;
+    for (;;) {
+      try {
+        const current = statSync(ancestor, { bigint: true });
+        if (current.dev === identity.dev && current.ino === identity.ino) return false;
+      } catch (error) {
+        // Restricted processes may read an installation but not its parents.
+        // Only disjoint canonical paths on the same root can settle that case.
+        if (!canonical || ancestor === dir) return false;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ERR_ACCESS_DENIED" && code !== "EACCES" && code !== "EPERM") return false;
+        const root = realpathSync.native(cwd);
+        if (parse(root).root !== parse(dir).root) return false;
+        const suffix = relative(root, dir);
+        return suffix === ".." || suffix.startsWith(".." + sep);
       }
-      const current = statSync(ancestor, { bigint: true });
-      if (current.dev === identity.dev && current.ino === identity.ino) return true;
+      const parent = dirname(ancestor);
+      if (parent === ancestor) return true;
+      ancestor = parent;
     }
-    return false;
   };
 
   // Node worker threads can inherit a case-sensitive copy of the Windows environment.
@@ -33,15 +40,15 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
     const directory = entry.replace(/^"|"$/g, "");
     if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
     try {
-      // A junction inside the checkout can redirect to an otherwise external helper.
       const original = resolve(directory);
-      if (inWorkingDirectory(original)) continue;
       const dir = realpathSync.native(original);
-      if (dir !== original && inWorkingDirectory(dir)) continue;
       const target = realpathSync.native(join(dir, "grad.exe"));
       if (!/\.exe$/i.test(target)) continue;
+      // Check both sides of directory junctions and executable links.
+      if (original !== dir && !outsideCheckout(original, false)) continue;
+      if (!outsideCheckout(dir, true)) continue;
       const targetDir = dirname(target);
-      if (targetDir !== dir && inWorkingDirectory(targetDir)) continue;
+      if (targetDir !== dir && !outsideCheckout(targetDir, true)) continue;
       // Launch the checked path even if the PATH entry or link is redirected later.
       if (statSync(target).isFile()) return target;
     } catch {
