@@ -1136,6 +1136,13 @@ pub async fn refresh_tokens(
             .hint("Check network connectivity or run `grad login`.")
         })?;
     let status = resp.status();
+    if sdk_login && crate::sdk_credential::temporary_status(status) {
+        return Err(CliError::new(
+            crate::output::EXIT_UNAVAILABLE,
+            "oauth_refresh_failed",
+            "OAuth issuer temporarily unavailable.",
+        ));
+    }
     let text = match resp.text().await {
         Ok(text) => text,
         Err(err)
@@ -1149,13 +1156,6 @@ pub async fn refresh_tokens(
         }
         Err(_) => String::new(),
     };
-    if sdk_login && crate::sdk_credential::temporary_status(status) {
-        return Err(CliError::new(
-            crate::output::EXIT_UNAVAILABLE,
-            "oauth_refresh_failed",
-            "OAuth issuer temporarily unavailable.",
-        ));
-    }
     if status.is_success() {
         let tokens: TokenResponse = serde_json::from_str(&text).map_err(|e| {
             CliError::general(

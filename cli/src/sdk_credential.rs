@@ -23,7 +23,7 @@ pub(crate) fn temporary_status(status: reqwest::StatusCode) -> bool {
 // Request and body errors also include malformed HTTP. Only allow cached
 // grants for known transport interruptions, never for a protocol error.
 pub(crate) fn interrupted(err: &reqwest::Error) -> bool {
-    if err.is_timeout() || err.is_connect() {
+    if err.is_timeout() {
         return true;
     }
     let mut cause = err.source();
@@ -35,18 +35,29 @@ pub(crate) fn interrupted(err: &reqwest::Error) -> bool {
             return true;
         }
         if let Some(io) = error.downcast_ref::<std::io::Error>() {
-            return matches!(
+            // reqwest also marks TLS handshake errors as connection errors.
+            // tokio-rustls wraps certificate and protocol failures in InvalidData.
+            if io.kind() == ErrorKind::InvalidData {
+                return false;
+            }
+            if matches!(
                 io.kind(),
                 ErrorKind::UnexpectedEof
                     | ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted
                     | ErrorKind::BrokenPipe
                     | ErrorKind::TimedOut
-            );
+            ) {
+                return true;
+            }
+            // io::Error::source skips the wrapped error itself. reqwest
+            // can nest the TLS error inside another io::Error.
+            cause = io.get_ref().map(|inner| inner as &dyn Error);
+            continue;
         }
         cause = error.source();
     }
-    false
+    err.is_connect()
 }
 
 // Only an explicit token rejection warrants rotating the CLI login. A proxy
@@ -298,6 +309,30 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tls_validation_failures_are_not_outages() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut header = [0; 5];
+            peer.read_exact(&mut header).unwrap();
+            let len = u16::from_be_bytes([header[3], header[4]]);
+            peer.read_exact(&mut vec![0; usize::from(len)]).unwrap();
+            // TLS alert, fatal unknown_ca.
+            peer.write_all(&[21, 3, 3, 0, 2, 2, 48]).unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let err = client
+            .get(format!("https://{addr}"))
+            .send()
+            .await
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(err.is_connect());
+        assert!(!interrupted(&err));
+    }
 
     #[test]
     fn only_a_confirmed_handshake_can_authorize_refresh() {

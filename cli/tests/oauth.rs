@@ -2063,6 +2063,15 @@ fn sdk_credential_distinguishes_forced_refresh_outages_from_refusals() {
                 if replace {
                     std::fs::write(&path, b"{}").unwrap();
                 }
+                if status == 503 && !replace {
+                    // The headers are sufficient. Waiting on a stalled body can
+                    // consume the entire remaining lifetime of a cached grant.
+                    return Reply::Stream {
+                        status,
+                        headers: vec![],
+                        chunks: vec![(Duration::from_secs(5), b"busy".to_vec())],
+                    };
+                }
                 let body = match status {
                     400 => json!({"error":"invalid_grant"}),
                     200 => json!({}),
@@ -2076,7 +2085,14 @@ fn sdk_credential_distinguishes_forced_refresh_outages_from_refusals() {
             "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
             "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_session_id":"session-a"
         }}}));
+        let start = Instant::now();
         let out = sdk_grant(&sb, "session-a", &srv.url);
+        if status == 503 && !replace {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "waited for the outage body"
+            );
+        }
         assert_eq!(
             out.status.code(),
             Some(exit),

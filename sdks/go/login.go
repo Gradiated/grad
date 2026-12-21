@@ -39,8 +39,12 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 			token = ""
 		}
 	}
-	login := func(ctx context.Context, _ string) (string, error) {
+	login := func(ctx context.Context, rejected string) (string, error) {
 		mu.Lock()
+		// A renewal may have repopulated the cache since the 401.
+		if rejected != "" && token == rejected {
+			token = ""
+		}
 		if token != "" && time.Now().Add(30*time.Second).Before(expiresAt) {
 			cached := token
 			mu.Unlock()
