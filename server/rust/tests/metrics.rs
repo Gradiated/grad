@@ -232,8 +232,10 @@ fn could_match_grad(quoted: &str) -> bool {
 /// The `grad_` series a PromQL query reads: every `grad_` name outside `#`
 /// comments, so a quoted `{"grad_x"}` and `__name__="grad_x"` count. Label
 /// matchers' values don't, nor a negative `__name__` matcher's, nor grad's API
-/// keys (`grad_` and 48 hex digits) and endpoint tokens (`grad_ep_` and 64). A
-/// `__name__` regex can't be checked, so it's an error.
+/// keys (`grad_` and 48 hex digits) and endpoint tokens (`grad_ep_` and 64).
+/// It's an error when a name can't be checked: a `__name__` regex that might
+/// match a `grad_` name, an escape in a quoted name, or a Grafana variable
+/// anywhere but a range or offset.
 fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let promql = without_comments(promql);
     let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
@@ -283,7 +285,7 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
                 return Err("match a grad_ series by its exact __name__, not by regex")
             }
             (true, "=") if value.contains('\\') => return Err(escaped),
-            (true, "=") if quoted(value).is_some_and(|n| template(&n)) => return Err(templated),
+            (true, "=") if template(&inside(value)) => return Err(templated),
             (true, "=") => names.extend(quoted(value)),
             _ => {}
         }
@@ -299,7 +301,7 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
             if name.as_str().contains('\\') {
                 return Err(escaped);
             }
-            if quoted(name.as_str()).is_some_and(|n| template(&n)) {
+            if template(&inside(name.as_str())) {
                 return Err(templated);
             }
             names.extend(quoted(name.as_str()));
@@ -309,14 +311,19 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     // Label names in grouping clauses, and Grafana variables, aren't series.
     let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
     let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
-    if Regex::new(r"\bgrad_[A-Za-z0-9_:]*(\$|\[\[)")
+    // A variable in a range (`[$__rate_interval]`) or an offset is fine.
+    // Anywhere else it could be or build a series name, which can't be checked.
+    let code = Regex::new(r"\[\[([A-Za-z0-9_:]+)\]\]")
         .unwrap()
-        .is_match(&code)
-    {
+        .replace_all(&code, "$$$1");
+    let code = Regex::new(r"\[[^\[\]]*\]")
+        .unwrap()
+        .replace_all(&code, "[]");
+    let offset = r"\boffset\s+-?\$\{?[A-Za-z0-9_:]+\}?";
+    let code = Regex::new(offset).unwrap().replace_all(&code, "offset");
+    if code.contains('$') {
         return Err(templated);
     }
-    let variable = r"\$\{?[A-Za-z0-9_:]+\}?|\[\[[A-Za-z0-9_:]+\]\]";
-    let code = Regex::new(variable).unwrap().replace_all(&code, "");
     let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
     let metric = Regex::new(r"\bgrad_[A-Za-z0-9_:]+").unwrap();
     names.extend(metric.find_iter(&code).map(|m| m.as_str().to_owned()));
@@ -562,7 +569,8 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert_eq!(read(by_name), ["grad_jobs"]);
     let labels = r#"grad_jobs{job="grad_api", path=~"/v1/grad_jobs/.*", "app"!="grad_x"}"#;
     assert_eq!(read(labels), ["grad_jobs"]);
-    let grouping = r#"sum by (grad_pool) (grad_jobs{grad_ws="$grad_ws"}) / on(grad_pool) group_left(grad_x) ${grad_y}"#;
+    let grouping =
+        r#"sum by (grad_pool) (grad_jobs{grad_ws="$grad_ws"}) / on(grad_pool) group_left(grad_x)"#;
     assert_eq!(read(grouping), ["grad_jobs"]);
     let key = r#"label_replace(grad_jobs, "key", "grad_0123456789abcdef0123456789abcdef0123456789abcdef", "", "")"#;
     assert_eq!(read(key), ["grad_jobs"]);
@@ -579,6 +587,9 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
         "sum(grad_${kind})",
         "rate(grad_$kind[5m])",
         "sum(grad_[[kind]])",
+        "sum(${prefix}_jobs_open)",
+        r#"{"${ns}_jobs_open"}"#,
+        "sum([[metric]])",
     ] {
         assert!(series(templated).is_err(), "{templated}");
     }
@@ -594,6 +605,8 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
         read(r#"sum({"grad_queue{legacy}"})"#),
         ["grad_queue{legacy}"]
     );
+    let ranges = "rate(grad_a[$__rate_interval]) + rate(grad_b[[[interval]]] offset $shift)";
+    assert_eq!(read(ranges), ["grad_a", "grad_b"]);
     let json = r#"label_replace(grad_jobs, "j", '{"state":"grad_ready"}', "", "")"#;
     assert_eq!(read(json), ["grad_jobs"]);
     let later = r#"{kind="train", "grad_jobs_openn"} or {"grad_a", job="x", "grad_b"}"#;
