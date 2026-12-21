@@ -204,11 +204,6 @@ macro_rules! statements {
             pub async fn simple_query(&self, query: &str) -> Result<Vec<SimpleQueryMessage>, Error> {
                 timed(Kind::Query, Some(self.flag()), self.driver().simple_query(query)).await
             }
-
-            /// Transaction control and `SET LOCAL`.
-            pub(crate) async fn control(&self, statements: &str) -> Result<(), Error> {
-                timed(Kind::Control, Some(self.flag()), self.driver().batch_execute(statements)).await
-            }
         }
     )+};
 }
@@ -261,6 +256,16 @@ impl<'a> Transaction<'a> {
         timed(Kind::Control, Some(abandoned), self.tx.transaction())
             .await
             .map(|tx| Transaction { tx, abandoned })
+    }
+
+    /// Transaction control and `SET LOCAL`.
+    pub(crate) async fn control(&self, statements: &str) -> Result<(), Error> {
+        timed(
+            Kind::Control,
+            Some(self.flag()),
+            self.driver().batch_execute(statements),
+        )
+        .await
     }
 
     pub async fn commit(self) -> Result<(), Error> {

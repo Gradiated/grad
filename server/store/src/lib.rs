@@ -179,7 +179,9 @@ impl Store {
     }
 
     /// A session outside the query metrics, for migrations, which detach it
-    /// from the pool. Everything else uses [`Store::db`].
+    /// from the pool, and the Cloud auth lookup, whose database isn't grad's:
+    /// the TypeScript server counted neither. Everything else uses
+    /// [`Store::db`].
     pub async fn client(&self) -> Result<Client, StoreError> {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
     }
@@ -208,14 +210,14 @@ impl Store {
     where
         T: tokio_postgres::types::ToSql + Sync + Send + 'static,
     {
-        let client = self.db().await?;
+        let client = self.client().await?;
         tokio::spawn(async move {
             let mut reusable = false;
             let lookup = async {
                 // Install both limits in the BEGIN round trip. If the socket
                 // disappears before ROLLBACK, PostgreSQL releases idle locks.
                 client
-                    .control(
+                    .batch_execute(
                         "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '3s';
                      SET LOCAL statement_timeout = '2500ms'",
                     )
@@ -225,24 +227,24 @@ impl Store {
                     .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync));
                 let result = client.query_opt(&sql, &args).await;
                 // Preserve query errors even if cleanup also fails.
-                let cleanup = client.control("ROLLBACK").await;
+                let cleanup = client.batch_execute("ROLLBACK").await;
                 reusable = cleanup.is_ok();
                 let row = result?;
                 cleanup?;
                 Ok::<_, tokio_postgres::Error>(row)
             };
-            let result = db::watchdog(deadline, lookup).await;
+            let result = tokio::time::timeout(deadline, lookup).await;
             if !reusable {
-                client.discard();
+                drop(Client::take(client));
             }
             match result {
-                Some(Ok(row)) => Ok(row),
-                Some(Err(err)) => {
+                Ok(Ok(row)) => Ok(row),
+                Ok(Err(err)) => {
                     let code = err.code().map_or("transport", |code| code.code());
                     eprintln!("Cloud auth lookup failed ({code})");
                     Err(StoreError::Unavailable)
                 }
-                None => {
+                Err(_) => {
                     eprintln!("Cloud auth lookup deadline exceeded");
                     Err(StoreError::Unavailable)
                 }

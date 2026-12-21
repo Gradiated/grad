@@ -143,6 +143,9 @@ const FRESH: Duration = Duration::from_secs(5);
 /// How long a scrape waits for the queue snapshot at most: Prometheus gives
 /// up at 10 s by default, and the slowest prod scrape took 3.1 s.
 const SNAPSHOT_BUDGET: Duration = Duration::from_secs(8);
+/// How long `/metrics/queue` waits for it: KEDA's metrics-api scaler gives up
+/// after 3 s by default.
+const QUEUE_BUDGET: Duration = Duration::from_secs(2);
 /// While a refresh fails or runs past the budget, the last snapshot is served
 /// if it is younger than this.
 const STALE_LIMIT: Duration = Duration::from_secs(120);
@@ -396,7 +399,7 @@ async fn queue(
     Query(filter): Query<Filter>,
 ) -> Result<Json<Value>, StatusCode> {
     let snapshot = state
-        .current(SNAPSHOT_BUDGET)
+        .current(QUEUE_BUDGET)
         .await
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(depth(

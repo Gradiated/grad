@@ -241,6 +241,22 @@ async fn exercise(url: String) {
         start.elapsed()
     );
     assert_eq!(jobs(&stale), 0.);
+    // So does KEDA, which gives up at 3 s.
+    let start = std::time::Instant::now();
+    let depth: serde_json::Value = http
+        .get(format!("http://{addr}/metrics/queue?kinds=train"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(depth["open"], 0);
     lock.commit().await.unwrap();
     let done = scrape_until(&http, &metrics, |text| jobs(text) == 1.).await;
     assert_eq!(value(&done, "grad_db_query_errors_total"), 3.);
