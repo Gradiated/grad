@@ -104,9 +104,13 @@ it("does not start a fresh login budget for a 401 replay", async () => {
   }
 });
 
-it.skipIf(process.platform === "win32")("rejects late readiness even before the startup timer callback runs", async () => {
+it.skipIf(process.platform === "win32").each([
+  { phase: "setup", late: false },
+  { phase: "waiting for readiness", late: true },
+])("measures CLI startup from timer activation with slow $phase", async ({ late }) => {
   const home = mkdtempSync(join(tmpdir(), "grad-late-"));
   const url = "https://training.example";
+  const timers = vi.spyOn(globalThis, "setTimeout");
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
   try {
     vi.stubEnv("XDG_CONFIG_HOME", home);
@@ -114,11 +118,15 @@ it.skipIf(process.platform === "win32")("rejects late readiness even before the 
     vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
 
     const request = new CliLogin(url, "work", "fixture-session").token();
-    clock.mockReturnValue(65_001);
-    await expect(request).rejects.toMatchObject({ code: "login_unavailable" });
-    expect(existsSync(join(home, "exchange"))).toBe(false);
+    // Advance the monotonic clock during lazy setup or after the real timer
+    // is armed, without running its callback before the helper responds.
+    clock.mockImplementation(() => !late || timers.mock.calls.some(([, ms]) => ms === 65_000) ? 65_001 : 0);
+    if (late) await expect(request).rejects.toMatchObject({ code: "login_unavailable" });
+    else await expect(request).resolves.toBe("grada_short");
+    expect(existsSync(join(home, "exchange"))).toBe(!late);
   } finally {
     clock.mockRestore();
+    timers.mockRestore();
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   }

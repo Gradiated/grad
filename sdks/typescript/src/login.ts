@@ -46,7 +46,6 @@ export class CliLogin {
 
   private async exchange(): Promise<string> {
     if (this.#grant) this.#grant.renewAt = 0;
-    const start = performance.now();
     try {
       const { execFile } = await import("node:child_process");
       const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
@@ -58,6 +57,7 @@ export class CliLogin {
       }
       env.GRAD_SDK_PENDING_SESSION = this.#session;
 
+      const start = performance.now();
       const output = await new Promise<string>((resolve, reject) => {
         let confirmed = false;
         const child = execFile(cli, this.#args, { env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
@@ -73,13 +73,15 @@ export class CliLogin {
           child.stderr?.destroy();
           reject(new Error("Grad login unavailable"));
         };
+
+        const startupDeadline = performance.now() + LOGIN_PHASE_MS;
         const timer = setTimeout(stop, LOGIN_PHASE_MS);
         child.stdin?.on("error", () => {
           if (!confirmed) stop();
         });
         child.stdout?.once("data", (chunk: string | Buffer) => {
           // A busy event loop can dispatch stdout before an overdue timer.
-          if (child.killed || performance.now() - start >= LOGIN_PHASE_MS || chunk.toString() !== "+") return stop();
+          if (child.killed || performance.now() >= startupDeadline || chunk.toString() !== "+") return stop();
 
           // The CLI's 60-second timer is running. Give it a fresh window
           // to finish and persist rotation before confirming this launch.
