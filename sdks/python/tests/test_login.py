@@ -1,5 +1,6 @@
 """Exercise the same CLI credential protocol as the Go, Node and Rust clients."""
 
+import errno
 import json
 import os
 import subprocess
@@ -54,7 +55,7 @@ class HelperTests(unittest.TestCase):
     def test_training_login_does_not_require_a_background_thread(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         grant = """'{"access_token":"grada_fixture","expires_in":60}'"""
-        confirm = "import sys; assert sys.stdin.buffer.read(1) == b'1'; "
+        confirm = "import sys; assert sys.stdin.buffer.read(21).startswith(b'2'); "
         login._args = ["-c", confirm + f"print({grant} + ' ' * 60000)"]
         popen = subprocess.Popen
         with patch("grad._login._windows_cli", return_value=sys.executable), patch(
@@ -81,6 +82,24 @@ class HelperTests(unittest.TestCase):
             with self.assertRaisesRegex(grad.GradConfigError, "grad --version.*upgrade the Grad CLI"):
                 login.token()
             exchange.assert_called_once()
+
+    def test_windows_closed_pipe_preserves_usage_error_and_monotonic_deadline(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with (
+            patch("grad._login.sys.platform", "win32"),
+            patch("grad._login._windows_cli", return_value=sys.executable),
+            patch("grad._login._confirmation_clock_ms", return_value=12345),
+            patch("grad._login.time.time_ns", side_effect=AssertionError("wall clock read")),
+            patch("grad._login.subprocess.Popen") as popen,
+            patch("grad._login._read_output", return_value=b"") as read,
+        ):
+            child = popen.return_value
+            child.stdin.write.side_effect = OSError(errno.EINVAL, "pipe closed")
+            child.returncode = 2
+            with self.assertRaisesRegex(grad.GradConfigError, "grad --version"):
+                login.token()
+            child.stdin.write.assert_called_once_with(f"2{12345 + 65000:020d}".encode("ascii"))
+            read.assert_called_once()
 
     def test_failed_exchange_does_not_suggest_upgrading(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -492,7 +511,7 @@ class HelperTests(unittest.TestCase):
                     raise TimeoutError
             name = "late" if late else "current"
             grant = json.dumps({"access_token": "grada_" + name, "expires_in": 120})
-            script = f"import sys; sys.stdin.buffer.read(1) == b'1' and print({grant!r})"
+            script = f"import sys; sys.stdin.buffer.read(21).startswith(b'2') and print({grant!r})"
             child = popen([sys.executable, "-c", script], **kwargs)
             children.append(child)
             return child
@@ -685,7 +704,7 @@ with login._lock, pending.helper_lock:
             def start(argv, **kwargs):
                 child = popen(
                     [sys.executable, "-c", "from pathlib import Path; import sys; "
-                     "assert sys.stdin.buffer.read(1) == b'1'; Path(sys.argv[1]).touch()", str(marker)],
+                     "assert sys.stdin.buffer.read(21).startswith(b'2'); Path(sys.argv[1]).touch()", str(marker)],
                     **kwargs,
                 )
                 children.append(child)

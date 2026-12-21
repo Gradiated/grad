@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::{
     io::{IsTerminal, Read},
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[derive(Deserialize, serde::Serialize)]
@@ -42,6 +42,25 @@ async fn invalid_token(response: reqwest::Response) -> bool {
         .is_ok_and(|body| body["error"] == "invalid_token" || body["code"] == "invalid_token")
 }
 
+// Use the same host clock as Python's _confirmation_clock_ms. Neither
+// Instant's epoch nor a wall-clock timestamp is suitable across processes.
+#[cfg(unix)]
+fn confirmation_clock_ms() -> u64 {
+    use rustix::time::{clock_gettime, ClockId};
+    let ts = clock_gettime(ClockId::Monotonic);
+    ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+}
+
+#[cfg(windows)]
+fn confirmation_clock_ms() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetTickCount64() -> u64;
+    }
+    // SAFETY: this takes no arguments and returns a system-wide millisecond count.
+    unsafe { GetTickCount64() }
+}
+
 // A forked sibling can hold the pipe open after the SDK exits. A native
 // thread lets this one-shot command exit on timeout without Tokio waiting
 // for a blocking stdin read during runtime shutdown.
@@ -49,36 +68,47 @@ async fn confirm_launch(
     mut input: impl Read + Send + 'static,
     limit: Duration,
 ) -> Result<Instant, ()> {
+    let legacy_deadline = Instant::now() + Duration::from_secs(60);
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .spawn(move || {
-            // Start byte followed by the SDK's absolute stop time in Unix
-            // milliseconds. Use a fixed width so no EOF is needed.
-            let mut start = [0; 21];
-            if input.read_exact(&mut start).is_ok() && start[0] == b'1' {
-                let _ = send.send(start);
+            // Version 1 was just a start byte. Version 2 requires the full
+            // deadline and cannot fall back to v1 on a truncated write.
+            let mut version = [0];
+            if input.read_exact(&mut version).is_err() {
+                return;
+            }
+            match version[0] {
+                b'1' => {
+                    let _ = send.send(None);
+                }
+                b'2' => {
+                    let mut stop = [0; 20];
+                    if input.read_exact(&mut stop).is_ok() {
+                        let _ = send.send(Some(stop));
+                    }
+                }
+                _ => {}
             }
         })
         .map_err(|_| ())?;
-    let start = tokio::time::timeout(limit, receive)
+    let Some(stop) = tokio::time::timeout(limit, receive)
         .await
         .map_err(|_| ())?
-        .map_err(|_| ())?;
-    let stop_ms = std::str::from_utf8(&start[1..])
+        .map_err(|_| ())?
+    else {
+        return Ok(legacy_deadline);
+    };
+    let stop_ms = std::str::from_utf8(&stop)
         .map_err(|_| ())?
         .parse::<u64>()
         .map_err(|_| ())?;
     // Both processes run on the same host. Convert once, keeping the five
     // seconds for the profile save even when the pipe was read late.
     let now = Instant::now();
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ())?;
-    let budget = Duration::from_millis(stop_ms)
-        .checked_sub(elapsed)
-        .and_then(|left| left.checked_sub(Duration::from_secs(5)))
-        .ok_or(())?;
-    Ok(now + budget.min(Duration::from_secs(60)))
+    let left_ms = stop_ms.checked_sub(confirmation_clock_ms()).ok_or(())?;
+    let budget_ms = left_ms.checked_sub(5000).ok_or(())?;
+    Ok(now + Duration::from_millis(budget_ms.min(60_000)))
 }
 
 pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
@@ -166,6 +196,22 @@ pub async fn issue(ctx: &Ctx) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepts_legacy_confirmation_without_eof_and_bounds_the_new_budget() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"1").unwrap();
+        let limit = Duration::from_secs(2);
+        assert!(confirm_launch(reader, limit).await.is_ok());
+        drop(writer);
+
+        let stop = confirmation_clock_ms() + 15_000;
+        let input = std::io::Cursor::new(format!("2{stop:020}"));
+        let deadline = confirm_launch(input, limit).await.unwrap();
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(left > Duration::ZERO && left <= Duration::from_secs(10));
+    }
 
     #[tokio::test]
     async fn inherited_writer_cannot_keep_confirmation_open() {

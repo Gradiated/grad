@@ -1874,11 +1874,13 @@ fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
             .output()
             .unwrap()
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    for start in ["", "0", "1", &format!("1{now:020}")] {
+    for start in [
+        "",
+        "0",
+        "2",
+        "200000000000000000000",
+        "2invalid-deadline!!!!",
+    ] {
         let out = issue(start);
         assert!(!out.status.success());
         assert!(out.stdout.is_empty());
@@ -1887,12 +1889,21 @@ fn sdk_credential_waits_for_python_to_confirm_launch_before_refresh() {
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 0);
     // Less than a token request remains. A late reader cannot start a
     // rotation with a fresh budget, even with a valid confirmation.
-    let _ = issue(&format!("1{:020}", now + 15_000));
+    #[cfg(unix)]
+    let now = {
+        use rustix::time::{clock_gettime, ClockId};
+        let ts = clock_gettime(ClockId::Monotonic);
+        ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
+    };
+    #[cfg(unix)]
+    let _ = issue(&format!("2{:020}", now + 15_000));
     assert_eq!(srv.count("POST", "/oauth/token"), 0);
     let exchanges = srv.count("POST", "/api/auth/grad/sdk-token");
-    assert!(issue(&format!("1{:020}", now + 65_000)).status.success());
+    assert!(issue("1").status.success());
     assert_eq!(srv.count("POST", "/oauth/token"), 1);
     assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), exchanges + 1);
+    #[cfg(unix)]
+    assert!(issue(&format!("2{:020}", now + 65_000)).status.success());
 }
 
 #[test]

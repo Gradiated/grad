@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from concurrent.futures import Future
+import errno
 import json
 import os
 import subprocess
@@ -15,11 +16,25 @@ from weakref import WeakSet
 from ._errors import GradConfigError
 
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
-_USAGE_ERROR = "Grad CLI did not recognize the login command. Check grad --version and upgrade the Grad CLI on PATH."
+_USAGE_ERROR = (
+    "Grad CLI rejected the login arguments. Check the profile, server URL and grad --version. "
+    "If the CLI is out of date, upgrade the Grad CLI on PATH."
+)
 if os.name == "nt":
     _USAGE_ERROR += " The SDK ignores the current directory and relative PATH entries on Windows."
 _HELPER_TIMEOUT = 65
 _T = TypeVar("_T")
+
+
+def _confirmation_clock_ms() -> int:
+    # Both processes must use the same OS clock, including its epoch.
+    if sys.platform == "win32":
+        import ctypes
+
+        ticks = ctypes.WinDLL("kernel32").GetTickCount64
+        ticks.restype = ctypes.c_uint64
+        return int(ticks())
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000
 
 
 def _locked(lock: threading.RLock, action: Callable[[], _T], timeout: float = -1) -> _T:
@@ -356,25 +371,28 @@ class CliLogin:
             )
             # Popen may have stalled while a replacement took over. The CLI
             # cannot start an exchange until it receives our confirmation.
-            def authorize() -> tuple[float, bytes]:
-                # The CLI converts our stop time to its own monotonic clock.
-                # Sample wall time first so preemption cannot extend its budget.
-                stop_ms = time.time_ns() // 1_000_000 + _HELPER_TIMEOUT * 1000
+            # Sample first so a delayed handoff can only shorten the CLI budget.
+            stop_ms = _confirmation_clock_ms() + _HELPER_TIMEOUT * 1000
+            confirmation = f"2{stop_ms:020d}".encode("ascii")
+
+            def authorize() -> float:
                 now = time.monotonic()
                 if self._pending is not pending or now >= pending.until:
                     raise TimeoutError("timed out")
                 pending.helper_owner = threading.current_thread()
-                return now + _HELPER_TIMEOUT, f"1{stop_ms:020d}".encode("ascii")
+                return now + _HELPER_TIMEOUT
 
-            until, confirmation = _locked(self._lock, authorize)
+            until = _locked(self._lock, authorize)
             assert child.stdin is not None
             # An interrupt inside the unbuffered write can arrive after the
             # bytes reached the CLI. Only then can a save need draining.
             try:
                 confirming = True
                 child.stdin.write(confirmation)
-            except BrokenPipeError:
-                # An older CLI can exit before the write. Read its exit code.
+            except OSError as exc:
+                # Windows can report EINVAL when a child closes the pipe.
+                if not isinstance(exc, BrokenPipeError) and not (sys.platform == "win32" and exc.errno == errno.EINVAL):
+                    raise
                 confirming = False
             _close_input(child)
             output = _read_output(child, until)
