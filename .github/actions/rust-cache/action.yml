@@ -45,9 +45,14 @@ runs:
     - if: inputs.save == 'true'
       shell: bash
       run: |
+        # Without -p, cargo clean deletes the whole target directory, so stop if the list fails or is empty.
         clean() {
-          [ ! -d "$2" ] || cargo clean --manifest-path "$1" --target-dir "$2" "${@:3}" $(cargo metadata --manifest-path "$1" --no-deps --format-version 1 |
+          [ -d "$2" ] || return 0
+          local packages
+          packages=$(cargo metadata --manifest-path "$1" --no-deps --format-version 1 |
             jq -r '[.packages[] | .name, (.dependencies[] | select(.path) | .name)] | unique[] | "-p", .')
+          [ -n "$packages" ]
+          cargo clean --manifest-path "$1" --target-dir "$2" "${@:3}" $packages
         }
         rm -rf target/llvm-cov-target/*.prof* target/*/incremental target/*/*/incremental spec/provider-sdk-tests/rust/target/*/incremental
         clean Cargo.toml target

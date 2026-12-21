@@ -117,6 +117,7 @@ jobs:
 
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        continue-on-error: true
         uses: ./.github/actions/rust-cache
         with:
           name: server-api
@@ -198,6 +199,7 @@ jobs:
 
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        continue-on-error: true
         uses: ./.github/actions/rust-cache
         with:
           name: server-bins
@@ -360,6 +362,7 @@ jobs:
 
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        continue-on-error: true
         uses: ./.github/actions/rust-cache
         with:
           name: native-macos
@@ -488,6 +491,7 @@ jobs:
 
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        continue-on-error: true
         uses: ./.github/actions/rust-cache
         with:
           name: rust
@@ -573,6 +577,7 @@ jobs:
 
       - name: Save the Rust build cache
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.hit != 'true'
+        continue-on-error: true
         uses: ./.github/actions/rust-cache
         with:
           name: cli
