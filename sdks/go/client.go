@@ -211,7 +211,7 @@ func DefaultConfigPath(getenv func(string) string) string {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	if dir := getenv("XDG_CONFIG_HOME"); dir != "" {
+	if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
 		return filepath.Join(dir, "gradiated", "config.json")
 	}
 	home := getenv("HOME")

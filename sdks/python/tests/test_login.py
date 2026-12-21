@@ -205,6 +205,9 @@ class HelperTests(unittest.TestCase):
             patch("grad._login_cli._read_output", return_value=b""),
         ):
             popen.return_value.returncode = 6
+            login._save(("grada_short", 25), time.monotonic() - 2)
+            self.assertEqual(login.token(), "grada_short")
+            popen.assert_called_once()
             login._save(("grada_old", 300), time.monotonic() - 280)
             self.assertEqual(login.token(), "grada_old")
             login._save(("grada_old", 300), time.monotonic() - 298)
@@ -1232,6 +1235,9 @@ with login._lock, pending.helper_lock:
                 json.dumps({"default_profile": "work", "profiles": {"work": profile}})
             )
             transport = httpx.MockTransport(send)
+            # Start inside the five-second guard so both inference calls must
+            # wait for renewal and exercise the 401 replay deterministically.
+            (Path(home) / "exchange").write_text("guard")
             # A stale helper variable in the shell must not override the
             # selected profile. The fixture checks the session passed to it.
             env = {"GRAD_SDK_SESSION": "other", "GRADIATED_API_KEY": "ignored", "GRAD_API_KEY": "ignored"}

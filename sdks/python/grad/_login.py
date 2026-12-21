@@ -124,8 +124,7 @@ class CliLogin:
         _locked(self._lock, invalidate)
 
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
-        # Only the owner runs the CLI. Overlapping callers share even a failure
-        # or a short-lived grant which won't be reused by the next request.
+        # Only the owner runs the CLI. Overlapping callers share its result.
         owner: _Renewal | None = None
 
         def select() -> str | _Renewal:
@@ -228,8 +227,8 @@ class CliLogin:
 
     def _save(self, grant: tuple[str, int], started: float) -> None:
         token, ttl = grant
-        # Short grants are only for callers already waiting on this exchange.
-        self._grant = token, started + (ttl if ttl > _RENEW_EARLY else 0)
+        # _cached applies the renewal margin. Fallback uses the real expiry.
+        self._grant = token, started + ttl
 
     def _mark_transient(self, pending: _Renewal) -> None:
         # A late helper cannot change the outcome of an abandoned renewal.

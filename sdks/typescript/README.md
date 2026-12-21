@@ -238,7 +238,7 @@ A CLI login gives the SDK read and write access to datasets, runs and artifacts.
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login.
 
-In Node.js, the attempt timeout includes waiting for CLI login, following same-origin redirects and retrying once after a rejected login grant. If login times out before the request is sent, the SDK can retry within `maxRetries` and reuse the pending renewal. Once transmission starts, a timeout on a POST without an idempotency key ends the request.
+A zero or negative `timeoutMs` fails immediately without starting login or sending a request. In Node.js, the attempt timeout includes waiting for CLI login, following same-origin redirects and retrying once after a rejected login grant. If login times out before the request is sent, the SDK can retry within `maxRetries` and reuse the pending renewal. Once transmission starts, a timeout on a POST without an idempotency key ends the request.
 
 Requests default to a 60 s per-attempt timeout (downloads and SSE streams use an idle timeout) and retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After`. A keyed `POST` reuses one `Idempotency-Key` across retries (or `{ idempotencyKey }` on creates). Redirects leaving the API origin are refused.
 

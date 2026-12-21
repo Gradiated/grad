@@ -16,6 +16,7 @@ test "$(cat)" = '!'
 state="$XDG_CONFIG_HOME/exchange"
 case "$(cat "$state" 2>/dev/null || true)" in
   "") token=short; ttl=10 ;;
+  guard) token=short; ttl=5 ;;
   short) token=rejected; ttl=300 ;;
   rejected) token=current; ttl=300 ;;
   early) token=near; ttl=25 ;;

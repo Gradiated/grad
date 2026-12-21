@@ -429,6 +429,10 @@ func TestConfigResolution(t *testing.T) {
 		t.Fatalf("default path %s", p)
 	}
 
+	if p := grad.DefaultConfigPath(func(k string) string { return map[string]string{"XDG_CONFIG_HOME": "cfg", "HOME": dir}[k] }); p != filepath.Join(dir, ".config", "gradiated", "config.json") {
+		t.Fatalf("relative XDG_CONFIG_HOME should be ignored, got %s", p)
+	}
+
 	bad := grad.NewClient(grad.WithBaseURL("ftp://nope"), env(nil))
 	var gerr *grad.GradError
 	if _, err := bad.Models.List(ctx); !errors.As(err, &gerr) || gerr.Code != "invalid_base_url" {

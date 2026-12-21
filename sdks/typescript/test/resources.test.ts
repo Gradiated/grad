@@ -182,6 +182,8 @@ describe("configuration", () => {
     writeFileSync(path.join(home, ".config", "gradiated", "config.json"), JSON.stringify({ profiles: { default: { base_url: "http://home" } } }));
     process.env.HOME = home;
     expect(await new Grad().config()).toEqual({ baseURL: "http://home", apiKeySource: "none" });
+    process.env.XDG_CONFIG_HOME = path.relative(process.cwd(), xdg);
+    expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
   it("rejects malformed config files and base URLs loudly", async () => {
