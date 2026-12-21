@@ -367,10 +367,11 @@ func NewClient(opts ...Option) *Client {
 		apiKey = ""
 	}
 	var login func(context.Context, string) (string, error)
+	var rejectLogin func(string)
 	session, _ := fileProf.Session.(string)
 	session = strings.TrimSpace(session)
 	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && path == DefaultConfigPath(os.Getenv) {
-		login = cliLogin(baseURL, fileProf.Name, session)
+		login, rejectLogin = cliLogin(baseURL, fileProf.Name, session)
 	}
 	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
 		msg := MissingKeyMessage(baseURL)
@@ -388,15 +389,16 @@ func NewClient(opts ...Option) *Client {
 
 	if c.configErr == nil {
 		tcfg := generated.Config{
-			BaseURL:    baseURL,
-			APIKey:     apiKey,
-			Login:      login,
-			HTTPClient: c.httpClient,
-			Timeout:    s.timeout,
-			MaxRetries: s.maxRetries,
-			UserAgent:  s.userAgent,
-			Sleep:      s.sleep,
-			Rand:       s.rand,
+			BaseURL:     baseURL,
+			APIKey:      apiKey,
+			Login:       login,
+			RejectLogin: rejectLogin,
+			HTTPClient:  c.httpClient,
+			Timeout:     s.timeout,
+			MaxRetries:  s.maxRetries,
+			UserAgent:   s.userAgent,
+			Sleep:       s.sleep,
+			Rand:        s.rand,
 		}
 		t, err := generated.NewResolvedTransport(tcfg)
 		if err != nil {

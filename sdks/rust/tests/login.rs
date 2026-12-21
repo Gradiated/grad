@@ -18,7 +18,13 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
         let auth = r.header("authorization").unwrap_or_default();
         record.lock().unwrap().push(auth.to_owned());
         Reply::json(
-            if matches!(auth, "Bearer grada_rejected" | "Bearer grada_revoked") {
+            if matches!(
+                auth,
+                "Bearer grada_rejected"
+                    | "Bearer grada_revoked"
+                    | "Bearer grada_first"
+                    | "Bearer grada_second"
+            ) {
                 401
             } else {
                 200
@@ -87,6 +93,12 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     let rejected = Client::new();
     assert!(rejected.models().list().await.is_err());
     assert!(rejected.models().list().await.is_err());
+
+    fs::write(&state, "double").unwrap();
+    let twice = Client::new();
+    assert!(twice.models().list().await.is_err());
+    let error = twice.models().list().await.unwrap_err();
+    assert!(error.to_string().contains("grad login"));
 
     fs::write(home.join("exchange"), "pause").unwrap();
     let renewing = Client::new();
@@ -166,6 +178,8 @@ echo '{"access_token":"grada_retry","expires_in":300}'
             "Bearer grada_near",
             "Bearer grada_expiring",
             "Bearer grada_revoked",
+            "Bearer grada_first",
+            "Bearer grada_second",
             "Bearer grada_rotated",
             "Bearer grada_retry"
         ]

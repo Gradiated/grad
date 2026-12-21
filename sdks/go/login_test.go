@@ -28,7 +28,7 @@ func TestCLILogin(t *testing.T) {
 		}
 		seen = append(seen, auth)
 		w.Header().Set("Content-Type", "application/json")
-		if auth == "Bearer grada_rejected" {
+		if auth == "Bearer grada_rejected" || auth == "Bearer grada_first" || auth == "Bearer grada_second" {
 			w.WriteHeader(401)
 		}
 		fmt.Fprint(w, `{"data":[]}`)
@@ -78,6 +78,17 @@ func TestCLILogin(t *testing.T) {
 		t.Fatal("a failed login exchange should point to grad login")
 	}
 	state := filepath.Join(home, "exchange")
+	if err := os.WriteFile(state, []byte("double"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	twice := grad.NewClient()
+	if _, err := twice.Models.List(context.Background()); err == nil {
+		t.Fatal("expected second 401")
+	}
+	if _, err := twice.Models.List(context.Background()); !errors.As(err, &loginErr) || loginErr.Code != "login_unavailable" {
+		t.Fatal("must not fall back to the rejected replay grant")
+	}
+
 	if err := os.WriteFile(state, []byte("pause"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +151,7 @@ func TestCLILogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	server.Close()
-	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key", "Bearer grada_rotated", "Bearer grad_saved"}) {
+	if !reflect.DeepEqual(seen, []string{"Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current", "Bearer grada_current", "Bearer grad_key", "Bearer grada_first", "Bearer grada_second", "Bearer grada_rotated", "Bearer grad_saved"}) {
 		t.Fatal("unexpected SDK credential sequence")
 	}
 }

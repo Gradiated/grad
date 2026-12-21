@@ -131,16 +131,18 @@ it("replays a 401 without waiting for an open response clone to close", async ()
 
 it("does not start a fresh login budget for a 401 replay", async () => {
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const reject = vi.fn();
   try {
     const token = vi.fn(async () => "grada_first");
     const fetch = vi.fn(async () => {
       clock.mockReturnValue(5001);
       return new Response(null, { status: 401 });
     });
-    const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch });
+    const transport = new Transport({ baseURL: "https://training.example", login: { token, reject }, fetch });
     await expect(transport.json({ method: "GET", path: "/v1/models" }, { timeoutMs: 5000, maxRetries: 0 }))
       .rejects.toMatchObject({ code: "timeout" });
     expect(token).toHaveBeenCalledTimes(1);
+    expect(reject).toHaveBeenCalledWith("grada_first");
     expect(fetch).toHaveBeenCalledTimes(1);
   } finally {
     clock.mockRestore();
@@ -193,6 +195,27 @@ it.skipIf(process.platform === "win32")("only falls back on a confirmed outage b
       writeFileSync(state, "outage");
       await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
     }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform === "win32")("evicts a rejected replay grant before a later outage", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-reject-"));
+  const baseURL = "https://training.example";
+  try {
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", baseURL);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    writeFileSync(join(home, "exchange"), "double");
+    const login = new CliLogin(baseURL, "work", "fixture-session");
+    const fetch = vi.fn(async () => new Response(null, { status: 401 }));
+    const transport = new Transport({ baseURL, login, fetch });
+    const spec = { method: "GET", path: "/v1/models" };
+    await expect(transport.json(spec)).rejects.toMatchObject({ status: 401 });
+    await expect(transport.json(spec)).rejects.toMatchObject({ code: "login_unavailable" });
+    expect(fetch).toHaveBeenCalledTimes(2);
   } finally {
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });

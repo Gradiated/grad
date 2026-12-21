@@ -22,7 +22,7 @@ func loginError() error {
 
 // A request may stop waiting, but the CLI must be allowed to persist a
 // rotated refresh token. Concurrent callers share the bounded exchange.
-func cliLogin(baseURL, profile, session string) func(context.Context, string) (string, error) {
+func cliLogin(baseURL, profile, session string) (func(context.Context, string) (string, error), func(string)) {
 	type exchange struct {
 		done  chan struct{}
 		token string
@@ -32,11 +32,15 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 	var pending *exchange
 	var token string
 	var expiresAt time.Time
-	return func(ctx context.Context, rejected string) (string, error) {
+	reject := func(rejected string) {
 		mu.Lock()
+		defer mu.Unlock()
 		if token == rejected {
 			token = ""
 		}
+	}
+	login := func(ctx context.Context, _ string) (string, error) {
+		mu.Lock()
 		if token != "" && time.Now().Add(30*time.Second).Before(expiresAt) {
 			cached := token
 			mu.Unlock()
@@ -75,6 +79,7 @@ func cliLogin(baseURL, profile, session string) func(context.Context, string) (s
 			return "", loginError()
 		}
 	}
+	return login, reject
 }
 
 const loginPhaseTimeout = 65 * time.Second
@@ -87,6 +92,15 @@ type loginOutput struct {
 	cancel      context.CancelFunc
 	data        bytes.Buffer
 	confirmedAt time.Time
+	complete    bool
+}
+
+// os/exec can return the helper's exit status even if WaitDelay cut off
+// stdout. Only a clean EOF proves that the helper sent an empty reply.
+func (out *loginOutput) ReadFrom(src io.Reader) (int64, error) {
+	n, err := io.Copy(struct{ io.Writer }{out}, src)
+	out.complete = err == nil
+	return n, err
 }
 
 func (out *loginOutput) Write(p []byte) (int, error) {
@@ -150,7 +164,7 @@ func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 
 func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) {
 	out, err := runLogin(baseURL, profile, session)
-	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out != nil && !out.confirmedAt.IsZero() && out.data.Len() == 0 {
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out != nil && out.complete && !out.confirmedAt.IsZero() && out.data.Len() == 0 {
 		return "", time.Time{}, errTemporaryLogin
 	}
 	var grant struct {

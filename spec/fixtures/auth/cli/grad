@@ -21,7 +21,10 @@ case "$(cat "$state" 2>/dev/null || true)" in
   early) token=near; ttl=25 ;;
   last) token=expiring; ttl=5 ;;
   reject-early) token=revoked; ttl=25 ;;
-  near|expiring|outage|revoked) exit 6 ;;
+  double) token=first; ttl=300 ;;
+  first) token=second; ttl=25 ;;
+  inherited) sleep 3 & exit 6 ;;
+  near|expiring|outage|revoked|second) exit 6 ;;
   invalid) printf 'unexpected'; exit 6 ;;
   pause)
     # Simulate rotation after the old refresh token has been consumed.

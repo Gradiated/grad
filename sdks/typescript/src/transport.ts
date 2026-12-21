@@ -467,7 +467,7 @@ export interface TransportOptions {
   /** A resolved root can end in a meaningful slash after /v1 was removed. */
   baseURLResolved?: boolean;
   /** Resolve a short-lived bearer. On 401 replace only the rejected grant. */
-  login?: { token(rejected?: string): Promise<string> } | undefined;
+  login?: { token(rejected?: string): Promise<string>; reject?(token: string): void } | undefined;
   /** A key, or a resolver (called once per request) for lazily loaded credentials. */
   apiKey?: string | (() => Promise<string | undefined>) | undefined;
   timeoutMs?: number | undefined;
@@ -720,15 +720,16 @@ export class Transport implements TransportLike {
       };
 
       let response: Response;
+      let sentGrant: string | undefined;
       let fetching = false;
       try {
         if (remaining <= 0) throw TIMEOUT;
         if (Number.isFinite(remaining)) timer = setTimeout(() => controller.abort(TIMEOUT), remaining);
 
         if (login) {
-          const token = await this.waitForLogin(login.token(rejected), controller.signal);
+          sentGrant = await this.waitForLogin(login.token(rejected), controller.signal);
           if (controller.signal.aborted || performance.now() >= deadline) throw TIMEOUT;
-          headers.set("Authorization", "Bearer " + token);
+          headers.set("Authorization", "Bearer " + sentGrant);
         }
 
         fetching = true;
@@ -782,12 +783,15 @@ export class Transport implements TransportLike {
         );
       }
 
-      if (response.status === 401 && login && !rejected && !(body instanceof ReadableStream)) {
-        done();
-        void response.body?.cancel().catch(() => undefined);
-        rejected = headers.get("Authorization")!.slice(7);
-        attempt -= 1;
-        continue;
+      if (response.status === 401 && login && sentGrant !== undefined) {
+        login.reject?.(sentGrant);
+        if (!rejected && !(body instanceof ReadableStream)) {
+          done();
+          void response.body?.cancel().catch(() => undefined);
+          rejected = sentGrant;
+          attempt -= 1;
+          continue;
+        }
       }
 
       if (!response.ok) {

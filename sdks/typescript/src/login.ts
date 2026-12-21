@@ -39,8 +39,12 @@ export class CliLogin {
     this.#session = session;
   }
 
+  reject(token: string): void {
+    if (this.#grant?.token === token) this.#grant = undefined;
+  }
+
   async token(rejected?: string): Promise<string> {
-    if (rejected && this.#grant?.token === rejected) this.#grant = undefined;
+    if (rejected) this.reject(rejected);
     if (this.#grant && performance.now() + 30_000 < this.#grant.expiresAt) return this.#grant.token;
 
     const fresh = await (this.#pending ??= this.exchange().finally(() => { this.#pending = undefined; }));

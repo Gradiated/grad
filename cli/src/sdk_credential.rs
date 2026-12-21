@@ -16,9 +16,13 @@ struct Credential {
     expires_in: u64,
 }
 
+pub(crate) fn temporary_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
 // Request and body errors also include malformed HTTP. Only allow cached
 // grants for known transport interruptions, never for a protocol error.
-fn interrupted(err: &reqwest::Error) -> bool {
+pub(crate) fn interrupted(err: &reqwest::Error) -> bool {
     if err.is_timeout() || err.is_connect() {
         return true;
     }
@@ -258,10 +262,7 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
             Err(err) if interrupted(&err) => return unavailable(),
             Err(_) => return Err(()),
         };
-        if matches!(
-            response.status().as_u16(),
-            408 | 429 | 500 | 502 | 503 | 504
-        ) {
+        if temporary_status(response.status()) {
             return unavailable();
         }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && !force {

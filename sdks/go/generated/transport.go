@@ -339,6 +339,8 @@ type Config struct {
 	APIKey string
 	// Login returns a short-lived credential, replacing rejected grants on 401.
 	Login func(context.Context, string) (string, error)
+	// RejectLogin evicts a rejected grant even when there is no replay.
+	RejectLogin func(string)
 	// HTTPClient is cloned; its CheckRedirect is replaced so redirects are handled by the transport.
 	HTTPClient *http.Client
 	// Timeout bounds each attempt until the response headers (and, for JSON, the body). Default 60 s.
@@ -358,17 +360,18 @@ type Config struct {
 // Transport sends requests with retries, backoff, Retry-After, timeouts and same-origin-only redirects.
 // Operations that accept an Idempotency-Key send one (reused by every retry) and retry like GETs.
 type Transport struct {
-	baseURL    string
-	origin     string
-	apiKey     string
-	login      func(context.Context, string) (string, error)
-	httpClient *http.Client
-	timeout    time.Duration
-	maxRetries int
-	userAgent  string
-	header     http.Header
-	sleep      func(ctx context.Context, d time.Duration) error
-	rand       func() float64
+	baseURL     string
+	origin      string
+	apiKey      string
+	login       func(context.Context, string) (string, error)
+	rejectLogin func(string)
+	httpClient  *http.Client
+	timeout     time.Duration
+	maxRetries  int
+	userAgent   string
+	header      http.Header
+	sleep       func(ctx context.Context, d time.Duration) error
+	rand        func() float64
 }
 
 // NewTransport validates the base URL and builds a transport.
@@ -392,17 +395,18 @@ func NewResolvedTransport(cfg Config) (*Transport, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client.Timeout = 0
 	t := &Transport{
-		baseURL:    cfg.BaseURL,
-		origin:     parsed.Scheme + "://" + parsed.Host,
-		apiKey:     cfg.APIKey,
-		login:      cfg.Login,
-		httpClient: &client,
-		timeout:    cfg.Timeout,
-		maxRetries: DefaultMaxRetries,
-		userAgent:  cfg.UserAgent,
-		header:     cfg.Header.Clone(),
-		sleep:      cfg.Sleep,
-		rand:       cfg.Rand,
+		baseURL:     cfg.BaseURL,
+		origin:      parsed.Scheme + "://" + parsed.Host,
+		apiKey:      cfg.APIKey,
+		login:       cfg.Login,
+		rejectLogin: cfg.RejectLogin,
+		httpClient:  &client,
+		timeout:     cfg.Timeout,
+		maxRetries:  DefaultMaxRetries,
+		userAgent:   cfg.UserAgent,
+		header:      cfg.Header.Clone(),
+		sleep:       cfg.Sleep,
+		rand:        cfg.Rand,
 	}
 	// Defaults are added one value at a time. An empty slice sends nothing,
 	// unlike a per-request override that explicitly clears a header.
@@ -760,11 +764,15 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			loginDenied := resp.StatusCode == http.StatusUnauthorized && useLogin && req.Header.Get("Authorization") == "Bearer "+key
+			if loginDenied && t.rejectLogin != nil {
+				t.rejectLogin(key)
+			}
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
 			timer.Stop()
 			cancel(nil)
-			if resp.StatusCode == http.StatusUnauthorized && useLogin && rejected == "" && req.Header.Get("Authorization") == "Bearer "+key {
+			if loginDenied && rejected == "" {
 				rejected = key
 				try--
 				continue

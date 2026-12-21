@@ -160,43 +160,51 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
         format!("--base-url={}", config.base_url),
     ];
     let cache = Arc::new(Mutex::new(Cache::default()));
-    TokenRefresher(Arc::new(move |force, current| {
-        let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
-        Box::pin(async move {
-            let mut receive = {
-                let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
-                cached.settle();
-                if force
-                    && cached
-                        .grant
-                        .as_ref()
-                        .is_some_and(|(token, _)| Some(token) == current.as_ref())
-                {
-                    cached.grant = None;
-                }
-                if let Some(token) = cached.usable(30) {
-                    return Ok(Some(token));
-                }
-                match &cached.pending {
-                    Some(rx) => rx.clone(),
-                    None => cached.pending.insert(renew(args, session)?).clone(),
-                }
-            };
-            receive.changed().await.map_err(|_| ERROR.to_owned())?;
-            let reply = receive.borrow();
-            match &*reply {
-                Some(Reply::Issued { token, .. }) => Ok(Some(token.clone())),
-                Some(Reply::Unavailable) => {
-                    drop(reply);
-                    // A concurrent 401 or a subsequent refusal wins over fallback.
+    let grants = Arc::clone(&cache);
+    let reject = move |denied: &str| {
+        if let Ok(mut cached) = grants.lock() {
+            cached.settle();
+            if cached
+                .grant
+                .as_ref()
+                .is_some_and(|(token, _)| token == denied)
+            {
+                cached.grant = None;
+            }
+        }
+    };
+    TokenRefresher {
+        reject: Some(Arc::new(reject)),
+        refresh: Arc::new(move |_, _| {
+            let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
+            Box::pin(async move {
+                let mut receive = {
                     let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
                     cached.settle();
-                    cached.usable(5).map(Some).ok_or_else(|| ERROR.to_owned())
+                    if let Some(token) = cached.usable(30) {
+                        return Ok(Some(token));
+                    }
+                    match &cached.pending {
+                        Some(rx) => rx.clone(),
+                        None => cached.pending.insert(renew(args, session)?).clone(),
+                    }
+                };
+                receive.changed().await.map_err(|_| ERROR.to_owned())?;
+                let reply = receive.borrow();
+                match &*reply {
+                    Some(Reply::Issued { token, .. }) => Ok(Some(token.clone())),
+                    Some(Reply::Unavailable) => {
+                        drop(reply);
+                        // A concurrent 401 or a subsequent refusal wins over fallback.
+                        let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
+                        cached.settle();
+                        cached.usable(5).map(Some).ok_or_else(|| ERROR.to_owned())
+                    }
+                    None => Err(ERROR.to_owned()),
                 }
-                None => Err(ERROR.to_owned()),
-            }
-        })
-    }))
+            })
+        }),
+    }
 }
 
 #[cfg(all(test, unix))]

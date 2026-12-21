@@ -2047,6 +2047,47 @@ fn sdk_credential_distinguishes_outages_from_refusals() {
 }
 
 #[test]
+fn sdk_credential_distinguishes_forced_refresh_outages_from_refusals() {
+    for (status, replace, exit) in [
+        (503, false, 6),
+        (429, false, 6),
+        (400, false, 1),
+        (200, false, 1),
+        (503, true, 1),
+    ] {
+        let sb = Sandbox::new("sdk-forced-refresh");
+        let path = sb.config_path();
+        let srv = MockServer::start(move |r: &Recorded| match r.path() {
+            "/api/auth/grad/sdk-token" => Reply::json(401, json!({"error":"invalid_token"})),
+            "/oauth/token" => {
+                if replace {
+                    std::fs::write(&path, b"{}").unwrap();
+                }
+                let body = match status {
+                    400 => json!({"error":"invalid_grant"}),
+                    200 => json!({}),
+                    _ => json!({"error":"temporarily_unavailable"}),
+                };
+                Reply::json(status, body)
+            }
+            _ => Reply::json(404, json!({})),
+        });
+        sb.write_config(&json!({"profiles":{"work":{
+            "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
+            "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_session_id":"session-a"
+        }}}));
+        let out = sdk_grant(&sb, "session-a", &srv.url);
+        assert_eq!(
+            out.status.code(),
+            Some(exit),
+            "status {status}, replaced {replace}"
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    }
+}
+
+#[test]
 fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
     let srv = MockServer::start(move |r: &Recorded| match r.path() {
         "/oauth/token" => Reply::json(503, json!({"error":"temporarily_unavailable"})),

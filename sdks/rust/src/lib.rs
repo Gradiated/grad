@@ -158,11 +158,12 @@ impl ClientBuilder {
         F: Fn(bool, Option<String>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
     {
-        self.token_refresher = Some(transport::TokenRefresher(Arc::new(
-            move |force, current| {
+        self.token_refresher = Some(transport::TokenRefresher {
+            refresh: Arc::new(move |force, current| {
                 Box::pin(refresher(force, current)) as Pin<Box<dyn Future<Output = _> + Send>>
-            },
-        )));
+            }),
+            reject: None,
+        });
         self
     }
 

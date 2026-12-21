@@ -1108,6 +1108,7 @@ pub async fn refresh_tokens(
     refresh_token: &str,
     client_id: &str,
     resource: &str,
+    sdk_login: bool,
 ) -> CliResult<TokenResponse> {
     let http = build_http(TOKEN_TIMEOUT);
     let resp = http
@@ -1122,14 +1123,39 @@ pub async fn refresh_tokens(
         .send()
         .await
         .map_err(|e| {
-            CliError::general(
+            let exit = if sdk_login && crate::sdk_credential::interrupted(&e) {
+                crate::output::EXIT_UNAVAILABLE
+            } else {
+                crate::output::EXIT_ERROR
+            };
+            CliError::new(
+                exit,
                 "oauth_refresh_failed",
                 format!("could not refresh OAuth token: {}", e),
             )
             .hint("Check network connectivity or run `grad login`.")
         })?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(err)
+            if sdk_login && status.is_success() && crate::sdk_credential::interrupted(&err) =>
+        {
+            return Err(CliError::new(
+                crate::output::EXIT_UNAVAILABLE,
+                "oauth_refresh_failed",
+                "OAuth refresh response interrupted.",
+            ));
+        }
+        Err(_) => String::new(),
+    };
+    if sdk_login && crate::sdk_credential::temporary_status(status) {
+        return Err(CliError::new(
+            crate::output::EXIT_UNAVAILABLE,
+            "oauth_refresh_failed",
+            "OAuth issuer temporarily unavailable.",
+        ));
+    }
     if status.is_success() {
         let tokens: TokenResponse = serde_json::from_str(&text).map_err(|e| {
             CliError::general(
@@ -1968,7 +1994,14 @@ async fn ensure_fresh_token_for(
             "Too little time left to refresh the login safely.",
         ));
     }
-    let refreshed = refresh_tokens(&token_endpoint, &refresh_token, &client_id, &resource).await?;
+    let refreshed = refresh_tokens(
+        &token_endpoint,
+        &refresh_token,
+        &client_id,
+        &resource,
+        refresh_deadline.is_some(),
+    )
+    .await?;
     let refresh_now = SystemTime::now();
     let new_access_token = refreshed.access_token.clone();
     let new_expires_at = compute_expires_at(refreshed.expires_in);

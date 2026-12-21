@@ -152,7 +152,12 @@ pub(crate) type TokenRefreshFn = dyn Fn(bool, Option<String>) -> TokenRefreshFut
 /// Async callback used by the CLI to refresh an expiring OAuth login token
 /// before requests or after a 401. Arguments are `(force, current_token)`.
 #[derive(Clone)]
-pub(crate) struct TokenRefresher(pub(crate) Arc<TokenRefreshFn>);
+pub(crate) struct TokenRefresher {
+    pub refresh: Arc<TokenRefreshFn>,
+    pub reject: Option<Arc<TokenRejectFn>>,
+}
+
+type TokenRejectFn = dyn Fn(&str) + Send + Sync;
 
 impl std::fmt::Debug for TokenRefresher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -395,18 +400,17 @@ impl Transport {
         req: &Req,
         url: &Url,
         method: &Method,
+        sent_token: Option<&str>,
     ) -> Result<reqwest::RequestBuilder> {
         let mut rb = self.http.request(method.clone(), url.clone());
-        if req.auth {
-            if let Some(key) = self.current_token() {
-                let mut v = HeaderValue::from_str(&format!("Bearer {}", key)).map_err(|_| {
-                    Error::Config(
-                        "API key contains characters that are not valid in an HTTP header".into(),
-                    )
-                })?;
-                v.set_sensitive(true);
-                rb = rb.header(AUTHORIZATION, v);
-            }
+        if let Some(key) = sent_token {
+            let mut v = HeaderValue::from_str(&format!("Bearer {}", key)).map_err(|_| {
+                Error::Config(
+                    "API key contains characters that are not valid in an HTTP header".into(),
+                )
+            })?;
+            v.set_sensitive(true);
+            rb = rb.header(AUTHORIZATION, v);
         }
         if let Some(accept) = req.accept {
             rb = rb.header(ACCEPT, accept);
@@ -609,7 +613,7 @@ impl Transport {
                     skip_proactive_refresh = false;
                 } else if let Some(refresher) = &self.token_refresher {
                     let current = self.current_token();
-                    match (refresher.0)(false, current).await {
+                    match (refresher.refresh)(false, current).await {
                         Ok(Some(fresh)) => self.set_live_token(fresh),
                         Err(msg) if self.api_key.is_none() => return Err(Error::Config(msg)),
                         _ => (),
@@ -621,13 +625,25 @@ impl Transport {
             } else {
                 None
             };
-            let rb = self.build(req, &url, &method).await?;
+            let rb = self
+                .build(req, &url, &method, sent_token.as_deref())
+                .await?;
             let outcome = rb.send().await;
             let wait = match outcome {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
                         return Ok(resp);
+                    }
+                    if status == StatusCode::UNAUTHORIZED {
+                        if let (Some(reject), Some(token)) = (
+                            self.token_refresher
+                                .as_ref()
+                                .and_then(|r| r.reject.as_ref()),
+                            sent_token.as_deref(),
+                        ) {
+                            reject(token);
+                        }
                     }
                     if status == StatusCode::UNAUTHORIZED
                         && req.auth
@@ -636,7 +652,7 @@ impl Transport {
                     {
                         if let Some(refresher) = &self.token_refresher {
                             refreshed_after_401 = true;
-                            match (refresher.0)(true, sent_token.clone()).await {
+                            match (refresher.refresh)(true, sent_token.clone()).await {
                                 Ok(Some(fresh))
                                     if Some(fresh.as_str()) != sent_token.as_deref() =>
                                 {

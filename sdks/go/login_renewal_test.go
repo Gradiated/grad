@@ -24,9 +24,9 @@ func TestRenewalFallback(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	for _, failure := range []string{"denied", "invalid", "rejected", "expired"} {
+	for _, failure := range []string{"denied", "invalid", "rejected", "expired", "inherited"} {
 		t.Run(failure, func(t *testing.T) {
-			login := cliLogin(os.Getenv("TEST_GRAD_URL"), "work", "fixture-session")
+			login, reject := cliLogin(os.Getenv("TEST_GRAD_URL"), "work", "fixture-session")
 			if failure == "expired" {
 				set("last")
 			} else {
@@ -41,13 +41,12 @@ func TestRenewalFallback(t *testing.T) {
 					t.Fatal("valid grant lost during outage")
 				}
 			}
-			rejected := ""
 			if failure == "rejected" {
-				rejected = original
+				reject(original)
 			} else if failure != "expired" {
 				set(failure)
 			}
-			if _, err := login(ctx, rejected); err == nil {
+			if _, err := login(ctx, ""); err == nil {
 				t.Fatal("unexpected fallback")
 			}
 			set("outage")
