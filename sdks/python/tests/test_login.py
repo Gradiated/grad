@@ -373,16 +373,57 @@ class HelperTests(unittest.TestCase):
             self.assertIsNone(stale.result(timeout=0))
         self.assertIsNone(login._pending)
 
+    def test_stalled_spawn_can_be_retried_and_late_result_is_discarded(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        started, release = threading.Event(), threading.Event()
+        popen = subprocess.Popen
+        children = []
+
+        def launch(argv, **kwargs):
+            late = not started.is_set()
+            if late:
+                started.set()
+                if not release.wait(5):
+                    raise TimeoutError
+            name = "late" if late else "current"
+            grant = json.dumps({"access_token": "grada_" + name, "expires_in": 120})
+            child = popen([sys.executable, "-c", f"print({grant!r})"], **kwargs)
+            children.append(child)
+            return child
+
+        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
+            "grad._login.subprocess.Popen", side_effect=launch
+        ) as exchange, ThreadPoolExecutor(1) as pool:
+            owner = pool.submit(login.token)
+            try:
+                self.assertTrue(started.wait(1))
+                pending = login._pending
+                pending.until = pending.retire_at = time.monotonic() - 1
+                self.assertEqual(login.token(deadline=time.monotonic() + 2), "grada_current")
+            finally:
+                release.set()
+            with self.assertRaises(grad.GradConfigError):
+                owner.result(2)
+            self.assertEqual(login.token(), "grada_current")
+            self.assertEqual(exchange.call_count, 2)
+            self.assertEqual(len(children), 2)
+            for child in children:
+                self.assertEqual(child.returncode, 0)
+                self.assertTrue(child.stdout.closed)
+
     def test_expired_waiter_cannot_retire_a_running_helper(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         started, release = threading.Event(), threading.Event()
 
-        def slow_start(_pending):
+        def slow_read(child, until):
             started.set()
             release.wait(3)
-            return "grada_new", 60
+            child.returncode = 0
+            return b'{"access_token":"grada_new","expires_in":60}'
 
-        with patch.object(login, "_exchange", side_effect=slow_start) as exchange, ThreadPoolExecutor(1) as pool:
+        with patch("grad._login._windows_cli", return_value=sys.executable), patch(
+            "grad._login.subprocess.Popen"
+        ) as exchange, patch("grad._login._read_output", side_effect=slow_read), ThreadPoolExecutor(1) as pool:
             owner = pool.submit(login.token)
             try:
                 self.assertTrue(started.wait(1))

@@ -43,7 +43,7 @@ class _Renewal(Future[str | None]):
         # an abandoned handoff. A live exchange still has exclusive ownership.
         self.retire_at = self.until + _HELPER_TIMEOUT + 5
         self.helper_lock = threading.Lock()
-        self.worker: threading.Thread | None = None
+        self.helper_owner: threading.Thread | None = None
         self.dispatched = False
 
 
@@ -185,7 +185,7 @@ class CliLogin:
                 if now < pending.until:
                     return pending
                 if pending.helper_lock.locked() and (
-                    now < pending.retire_at or (pending.worker is not None and pending.worker.is_alive())
+                    now < pending.retire_at or (pending.helper_owner is not None and pending.helper_owner.is_alive())
                 ):
                     return pending
             pending.set_result(self._grant[0] if self._grant else None)
@@ -303,7 +303,6 @@ class CliLogin:
                 with self._lock:
                     if self._pending is not pending:
                         return
-                    pending.worker = threading.current_thread()
                 grant = self._exchange(pending)
                 with self._lock:
                     if self._pending is pending:
@@ -320,7 +319,7 @@ class CliLogin:
         if time.monotonic() >= pending.until:
             raise TimeoutError("timed out")
         child = None
-        until = pending.retire_at - 1
+        until = float("inf")
         try:
             child = subprocess.Popen(
                 [executable, *self._args],
@@ -331,7 +330,13 @@ class CliLogin:
                 start_new_session=os.name == "posix",
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
-            until = min(time.monotonic() + _HELPER_TIMEOUT, until)
+            # PATH lookup or Popen itself can stall before a helper exists.
+            # Only protect a running process past the startup limit. Drain
+            # even a late launch so the CLI can finish a profile-locked save.
+            # _refresh checks ownership again before caching any result.
+            until = time.monotonic() + _HELPER_TIMEOUT
+            with self._lock:
+                pending.helper_owner = threading.current_thread()
             output = _read_output(child, until)
             if child.returncode:
                 raise ValueError
