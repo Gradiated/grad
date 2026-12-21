@@ -246,30 +246,50 @@ fn could_match_grad(quoted: &str) -> bool {
 fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     let promql = without_comments(promql);
     let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
+    let strings = Regex::new(literal).unwrap();
+    // Patterns run on a copy with each string's contents blanked, so they match
+    // only outside strings; the text comes from the same span of the original.
+    let mask = |text: &str| {
+        let mut masked = text.to_owned();
+        for string in strings.find_iter(text) {
+            let inside = string.start() + 1..string.end() - 1;
+            masked.replace_range(inside.clone(), &" ".repeat(inside.len()));
+        }
+        masked
+    };
     // A label name is an identifier or, in Prometheus 3, any string literal.
     let label = format!(r"[A-Za-z_][A-Za-z0-9_]*|{literal}");
     let matcher = Regex::new(&format!(r"({label})\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
+    // A string literal without its delimiters.
+    let inside = |quoted: &str| quoted[1..quoted.len() - 1].to_owned();
     // Prometheus 3 reads a quoted name whole (`{"grad_x.y"}`, `__name__="grad_x.y"`);
     // one with a `$` is a template, not a name.
     let quoted = |value: &str| {
-        let value = &value[1..value.len() - 1];
-        (value.starts_with("grad_") && !value.contains('$')).then(|| value.to_owned())
+        let value = inside(value);
+        (value.starts_with("grad_") && !value.contains('$')).then_some(value)
     };
     // An escape could spell any name, so a quoted name may not use one.
     let escaped = "write a quoted series name without escapes";
     let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
-    for found in matcher.captures_iter(&promql) {
+    for found in matcher.captures_iter(&mask(&promql)) {
+        let text = |i| &promql[found.get(i).unwrap().range()];
+        let (label, op, value) = (text(1), &found[2], text(3));
         // An escape could spell `__name__`, so a quoted label name can't use one.
-        if found[1].contains('\\') {
+        if label.contains('\\') {
             return Err("write a quoted label name without escapes");
         }
-        let name = found[1].trim_matches(['"', '\'', '`']) == "__name__";
-        match (name, &found[2]) {
-            (true, "=~") if could_match_grad(&found[3]) => {
+        let quoted_label = label.starts_with(['"', '\'', '`']);
+        let name = if quoted_label {
+            inside(label)
+        } else {
+            label.to_owned()
+        } == "__name__";
+        match (name, op) {
+            (true, "=~") if could_match_grad(value) => {
                 return Err("match a grad_ series by its exact __name__, not by regex")
             }
-            (true, "=") if found[3].contains('\\') => return Err(escaped),
-            (true, "=") => names.extend(quoted(&found[3])),
+            (true, "=") if value.contains('\\') => return Err(escaped),
+            (true, "=") => names.extend(quoted(value)),
             _ => {}
         }
         let all = found.get(0).unwrap();
@@ -279,15 +299,7 @@ fn series(promql: &str) -> Result<Vec<String>, &'static str> {
     code.push_str(&promql[last..]);
     // With the matchers gone, a quoted string left in a selector's braces is
     // its name, wherever it sits.
-    // Braces inside a string aren't a selector's, so find selectors with each
-    // string's contents blanked out.
-    let strings = Regex::new(literal).unwrap();
-    let mut masked = code.clone();
-    for string in strings.find_iter(&code) {
-        let inside = string.start() + 1..string.end() - 1;
-        masked.replace_range(inside.clone(), &" ".repeat(inside.len()));
-    }
-    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&masked) {
+    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&mask(&code)) {
         for name in strings.find_iter(&code[selector.range()]) {
             if name.as_str().contains('\\') {
                 return Err(escaped);
@@ -557,6 +569,12 @@ fn every_grad_name_is_a_read_but_label_values_and_credentials() {
     assert!(series(r#"{__name__="\x67rad_x"}"#).is_err());
     assert!(series(r#"{"\x67rad_y"}"#).is_err());
     assert!(series(r#"{"__n\x61me__"=~"grad_.*"}"#).is_err());
+    let inner = r#"{"grad_jobs_open'team'='ops'"}"#;
+    assert_eq!(read(inner), ["grad_jobs_open'team'='ops'"]);
+    assert_eq!(
+        read(r#"grad_jobs_open{"'__name__'"="grad_queue"}"#),
+        ["grad_jobs_open"]
+    );
     let quoted = r#"grad_jobs{'service.name'="grad_api", `__name__`!="grad_old"}"#;
     assert_eq!(read(quoted), ["grad_jobs"]);
     assert_eq!(
