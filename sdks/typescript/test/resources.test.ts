@@ -22,6 +22,7 @@ import {
   Trajectory,
   ValidationError,
 } from "../src/index.js";
+import { defaultConfigPath } from "../src/config.js";
 import { BASE, FakeServer, json, makeGrad, problemFixture, repoRoot, wire } from "./helpers.js";
 
 const scratch = () => mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "grad-ts-"));
@@ -180,15 +181,12 @@ describe("configuration", () => {
     process.env.HOME = home;
     expect(await new Grad().config()).toEqual({ baseURL: "http://home", apiKeySource: "none" });
 
-    // Windows cannot express a relative path across drives.
-    const cwd = process.cwd();
-    try {
-      if (path.isAbsolute(path.relative(cwd, xdg))) process.chdir(path.dirname(xdg));
-      process.env.XDG_CONFIG_HOME = path.relative(process.cwd(), xdg) || ".";
-      expect((await new Grad().config()).baseURL).toBe("http://home");
-    } finally {
-      if (process.cwd() !== cwd) process.chdir(cwd);
-    }
+    // Use the real fixture when reachable. Across Windows drives, "." is
+    // still relative and the selected config path must be the same.
+    const relative = path.relative(process.cwd(), xdg);
+    process.env.XDG_CONFIG_HOME = path.isAbsolute(relative) ? "." : relative || ".";
+    expect(path.normalize((await defaultConfigPath())!)).toBe(path.join(home, ".config", "gradiated", "config.json"));
+    expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
   it("rejects malformed config files and base URLs loudly", async () => {
