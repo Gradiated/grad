@@ -42,6 +42,8 @@ class HelperTests(unittest.TestCase):
             try:
                 os.chdir(root)
                 self.assertEqual(Path(_windows_cli(f".;{root};{binary.parent}")), binary)
+                self.assertEqual(Path(_windows_cli(f'  "{binary.parent}"  ')), binary)
+                self.assertEqual(Path(_windows_cli(f".; {binary.parent} ")), binary)
                 with self.assertRaises(FileNotFoundError):
                     _windows_cli(f".;{root}")
                 if os.name == "nt":
@@ -489,19 +491,72 @@ class HelperTests(unittest.TestCase):
 
     def test_slow_launch_cannot_start_an_exchange_after_startup_deadline(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
+        now = time.monotonic()
+
+        def slow_launch(*args, **kwargs):
+            nonlocal now
+            now += 120
+            return popen.return_value
+
         with (
             patch("grad._login_cli._windows_cli", return_value=sys.executable),
-            patch("grad._login_cli.subprocess.Popen") as popen,
+            patch("grad._login_cli.subprocess.Popen", side_effect=slow_launch) as popen,
             patch("grad._login_cli._read_output") as read,
-            patch("grad._login_cli.time") as clock,
+            patch("time.monotonic", side_effect=lambda: now),
         ):
-            clock.monotonic.side_effect = [time.monotonic(), time.monotonic() + 120]
             with self.assertRaises(grad.GradConfigError):
                 login.token()
+            popen.assert_called_once()
             popen.return_value.stdin.write.assert_not_called()
             popen.return_value.stdin.close.assert_called_once()
             read.assert_not_called()
             self.assertIsNone(login._pending)
+
+    def test_late_confirmation_keeps_followers_waiting_for_the_same_grant(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        reading, release = threading.Event(), threading.Event()
+        monotonic = time.monotonic
+        offset = 0
+
+        def ready(child, until):
+            nonlocal offset
+            offset = 60
+
+        def read(child, until):
+            nonlocal offset
+            offset = 75  # Past the startup limit, within the confirmed exchange.
+            reading.set()
+            release.wait(3)
+            child.returncode = 0
+            return b'{"access_token":"grada_new","expires_in":180}'
+
+        with (
+            patch("time.monotonic", side_effect=lambda: monotonic() + offset),
+            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli.subprocess.Popen") as popen,
+            patch("grad._login_cli._wait_for_ready", side_effect=ready),
+            patch("grad._login_cli._read_output", side_effect=read),
+            ThreadPoolExecutor(1) as pool,
+        ):
+            owner = pool.submit(login.token)
+            try:
+                self.assertTrue(reading.wait(1))
+                with self.assertRaises(TimeoutError):
+                    login.token(deadline=time.monotonic() + 0.02)
+                pending = login._pending
+                wait = pending.result
+
+                def finish(timeout):
+                    self.assertGreater(timeout, 0)
+                    release.set()
+                    return wait(timeout=timeout)
+
+                with patch.object(pending, "result", side_effect=finish):
+                    self.assertEqual(login.token(), "grada_new")
+            finally:
+                release.set()
+            self.assertEqual(owner.result(1), "grada_new")
+            popen.assert_called_once()
 
     def test_late_ready_reply_cannot_authorize_an_expired_launch(self):
         login = CliLogin("https://training.example", "work", "fixture-session")

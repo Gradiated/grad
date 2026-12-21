@@ -154,8 +154,8 @@ class CliLogin:
             if self._pending is pending:
                 self._in_flight()
 
-        until = pending.until if deadline is None else min(pending.until, deadline)
         while True:
+            until = pending.until if deadline is None else min(pending.until, deadline)
             wait = min(0.25, max(0.0, until - time.monotonic()))
             try:
                 token = pending.result(timeout=wait)
@@ -225,10 +225,15 @@ class CliLogin:
             self._finish(pending)
 
     def _exchange(self, pending: _Renewal) -> tuple[str, int]:
-        def authorize() -> None:
-            if self._pending is not pending or time.monotonic() >= pending.until:
+        def authorize() -> float:
+            now = time.monotonic()
+            if self._pending is not pending or now >= pending.until:
                 raise TimeoutError("timed out")
+            # A slow launch must not consume the confirmed exchange's budget.
+            until = now + _login_cli.HELPER_TIMEOUT
+            pending.until = max(pending.until, until)
             pending.helper_owner = threading.current_thread()
+            return until
 
         return _login_cli.exchange(
             self._args, self._session, pending.until,

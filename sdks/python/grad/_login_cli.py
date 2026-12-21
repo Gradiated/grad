@@ -25,7 +25,7 @@ class UsageError(Exception):
 def _windows_cli(path: str) -> str:
     # Windows searches the working directory before PATH for bare executables.
     for entry in path.split(";"):
-        directory = entry.strip('"')
+        directory = entry.strip().strip('"')
         if not Path(directory).is_absolute():
             continue
         candidate = os.path.join(directory, "grad.exe")
@@ -152,7 +152,7 @@ def _close_helper(child: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def exchange(args: list[str], session: str, startup_deadline: float, authorize: Callable[[], None]) -> tuple[str, int]:
+def exchange(args: list[str], session: str, startup_deadline: float, authorize: Callable[[], float]) -> tuple[str, int]:
     """Probe first, then let the coordinator confirm this is still the active launch."""
     executable = _windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad"
     if time.monotonic() >= startup_deadline:
@@ -174,8 +174,7 @@ def exchange(args: list[str], session: str, startup_deadline: float, authorize: 
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         _wait_for_ready(child, startup_deadline)
-        authorize()
-        until = time.monotonic() + HELPER_TIMEOUT
+        until = authorize()
         assert child.stdin is not None
         # An interrupt inside the unbuffered write can arrive after the
         # bytes reached the CLI. Only then can a save need draining.
