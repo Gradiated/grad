@@ -2276,7 +2276,20 @@ fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
     });
 }
 
+#[test]
+fn sdk_credential_refreshes_on_explicit_expiry_without_saved_expires_at() {
+    // The exchange signals expiry even when the issuer omitted expires_in.
+    check_sdk_rotation_with_expiry(None, || {
+        Reply::json(401, json!({"error":"invalid_token"}))
+            .with_header("WWW-Authenticate", r#"Bearer error="invalid_token""#)
+    });
+}
+
 fn check_sdk_rotation(rejection: fn() -> Reply) {
+    check_sdk_rotation_with_expiry(Some("2099-01-01T00:00:00Z"), rejection);
+}
+
+fn check_sdk_rotation_with_expiry(expires_at: Option<&str>, rejection: fn() -> Reply) {
     let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
         ("POST", "/oauth/token") => {
             let form = form_map(r);
@@ -2298,11 +2311,15 @@ fn check_sdk_rotation(rejection: fn() -> Reply) {
         _ => Reply::json(404, json!({})),
     });
     let sb = Sandbox::new("sdk");
-    sb.write_config(&json!({"profiles":{"work":{
-        "base_url":srv.url.replace("http:", "HtTp:"), "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
+    let mut profile = json!({
+        "base_url":srv.url.replace("http:", "HtTp:"), "access_token":"grada_old","refresh_token":"rt_initial",
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
         "oauth_resource":"HTTPS://training.example/TeamA","oauth_session_id":"session-a"
-    }}}));
+    });
+    if let Some(expiry) = expires_at {
+        profile["expires_at"] = json!(expiry);
+    }
+    sb.write_config(&json!({"profiles":{"work":profile}}));
     let issue = |session: &str, url: &str| sdk_grant(&sb, session, url);
     for out in [
         issue("session-b", &srv.url),
