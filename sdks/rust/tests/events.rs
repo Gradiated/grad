@@ -134,6 +134,27 @@ async fn follows_typed_events_and_reconnects_without_repeats() {
     assert_eq!(run.phase, Some(RunPhase::Queued));
 }
 
+#[test]
+fn stopping_does_not_lock_a_resumed_snapshot_in_a_terminal_state() {
+    let mut run = Run {
+        status: RunStatus::Running,
+        ..Run::default()
+    };
+    for (phase, expected) in [
+        (RunPhase::Stopping, RunStatus::Running),
+        (RunPhase::Queued, RunStatus::Queued),
+        (RunPhase::Starting, RunStatus::Running),
+    ] {
+        RunEvent::Phase(PhaseEvent {
+            phase: phase.clone(),
+            ..PhaseEvent::default()
+        })
+        .apply(&mut run);
+        assert_eq!(run.phase, Some(phase));
+        assert_eq!(run.status, expected);
+    }
+}
+
 #[tokio::test]
 async fn stale_completion_snapshot_falls_back_to_polling() {
     let mut done = page()["data"].as_array().unwrap().last().unwrap().clone();

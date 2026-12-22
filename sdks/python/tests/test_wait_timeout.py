@@ -42,6 +42,30 @@ class ResourceWaitTests(unittest.TestCase):
                 self.assertEqual(sender.paths(), [path])
                 self.assertEqual(clock.sleeps, [0.5, 0.5])
 
+    def test_readiness_respects_retry_after_beyond_transport_limit(self) -> None:
+        path = "GET /v1/datasets/logs"
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        for status in (429, 503):
+            with self.subTest(status=status):
+                busy = problem(status, "busy", **{"retry-after": "120"})
+                client, sender, clock = make_client({path: [busy, ready]})
+                with client:
+                    self.assertEqual(client.datasets.wait_ready("logs", timeout=125).ready_version, 2)
+                self.assertEqual(clock.sleeps, [120])
+                self.assertEqual(sender.paths(), [path, path])
+
+    def test_final_artifact_retry_after_cannot_outlive_wait(self) -> None:
+        job = "GET /v1/artifact-imports/imp_1"
+        artifact = "GET /v1/artifacts/art_1"
+        client, sender, clock = make_client({
+            job: {**COMPLETED, "name": "artifact", "artifact_id": "art_1"},
+            artifact: problem(503, "busy", **{"retry-after": "120"}),
+        })
+        with client, self.assertRaises(WaitTimeoutError):
+            client.artifacts.wait_import("imp_1", timeout=3)
+        self.assertEqual(clock.sleeps, [3])
+        self.assertEqual(sender.paths(), [job, artifact])
+
     def test_initial_readiness_check_retries_login_within_budget(self) -> None:
         path = "GET /v1/datasets/logs"
         client, sender, clock = make_client({path: {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}})

@@ -200,8 +200,11 @@ impl RunEvent {
             RunEvent::Phase(p) => {
                 run.phase = Some(p.phase.clone());
                 run.phase_since = Some(p.meta.timestamp.clone());
-                if !run.status.is_terminal() {
-                    run.status = p.run_status();
+                // Only a completion snapshot can finalize the run. A stopping
+                // phase can be followed by a requeue in the same history.
+                let status = p.run_status();
+                if !run.status.is_terminal() && !status.is_terminal() {
+                    run.status = status;
                 }
             }
             RunEvent::Attempt(a) if a.event == AttemptKind::Interrupted => {

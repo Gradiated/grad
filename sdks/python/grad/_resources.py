@@ -131,8 +131,11 @@ class _Resource:
             try:
                 with self._client._transport.poll_deadline(deadline):
                     return fetch()
-            except TRANSIENT:
-                self._sleep(backoff.next(), deadline)
+            except TRANSIENT as exc:
+                delay = backoff.next()
+                if isinstance(exc, GradAPIError):
+                    delay = max(delay, exc.retry_after or 0.0)
+                self._sleep(delay, deadline)
         raise PollExpired
 
     def _page(self, cls: Any, fetch: Callable[[str | None], Mapping[str, Any]], cursor: str | None = None, *, trail: CursorTrail | None = None) -> Page[Any]:
