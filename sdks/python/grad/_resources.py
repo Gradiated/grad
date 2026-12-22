@@ -139,7 +139,7 @@ class _Resource:
     def _poll_read(self, fetch: Callable[[], _T], deadline: float, backoff: h.Backoff) -> _T:
         while not self._expired(deadline):
             try:
-                with self._client._transport.poll_deadline(deadline, status=True):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     return fetch()
             except TRANSIENT as exc:
                 delay = backoff.next()
@@ -1021,7 +1021,7 @@ class Imports(_Resource):
         while not self._expired(deadline):
             retry_after = 0.0
             try:
-                with self._client._transport.poll_deadline(deadline, status=True):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     job = self.get(import_id)
                     if job.status == "failed":
                         raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
@@ -1287,7 +1287,7 @@ class Runs(_Resource):
         backoff = h.Backoff()
         while True:
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
             except PollExpired:
                 return
@@ -1418,7 +1418,7 @@ class Runs(_Resource):
         def read_status(until: float, *, retry: bool) -> Run | None:
             nonlocal next_status_at
             try:
-                with self._client._transport.poll_deadline(until, retry=retry, status=True):
+                with self._client._transport.poll_deadline(until, retry=retry, live_poll=True):
                     return self.get(run_id)
             except InvalidResponseError as exc:
                 # An optional snapshot must not interrupt a working event stream.
@@ -2060,7 +2060,7 @@ class Evals(_Resource):
         ev: Eval | None = None
         while True:
             try:
-                with self._client._transport.poll_deadline(deadline, status=True):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     ev = self.get(eval_id)
             except PollExpired:
                 break

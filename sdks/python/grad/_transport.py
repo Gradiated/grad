@@ -190,9 +190,9 @@ class Transport:
         )
 
     @contextmanager
-    def poll_deadline(self, deadline: float | None, *, retry: bool = True, status: bool = False) -> Iterator[None]:
+    def poll_deadline(self, deadline: float | None, *, retry: bool = True, live_poll: bool = False) -> Iterator[None]:
         """Scope a wait to this caller, including retries through the generated client."""
-        token = self._poll_deadline.set((deadline, retry, status))
+        token = self._poll_deadline.set((deadline, retry, live_poll))
         try:
             yield
         finally:
@@ -366,7 +366,7 @@ class Transport:
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
         scope = self._poll_deadline.get() if fileobj is None else None
-        deadline, retry, status_poll = scope or (None, True, False)
+        deadline, retry, live_poll = scope or (None, True, False)
         if deadline == float("inf"):
             deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
@@ -403,10 +403,10 @@ class Transport:
                         method, url, headers, body, timeout, deadline, login, token, replayable and rejected is None, streaming,
                     )
             except (httpx.TransportError, httpx.DecodingError) as exc:
-                # Give a status wait one more poll after a corrupt read even with
+                # Retry the first corrupt live status or event poll even with
                 # zero transport retries. Never restart this budget in the wait loop.
-                recover_status = status_poll and method == "GET" and attempt == 0 and isinstance(exc, httpx.DecodingError)
-                if retry and replayable and (recover_status or self._retry_failure(method, exc, attempt, keyed=keyed)):
+                recover_poll = live_poll and method == "GET" and attempt == 0 and isinstance(exc, httpx.DecodingError)
+                if retry and replayable and (recover_poll or self._retry_failure(method, exc, attempt, keyed=keyed)):
                     self._retry_sleep(self._backoff(attempt, None), deadline)
                     attempt += 1
                     continue

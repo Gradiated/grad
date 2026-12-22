@@ -310,6 +310,17 @@ class WaitEventsTests(unittest.TestCase):
         self.assertIsInstance(error.exception.__cause__, httpx.DecodingError)
         self.assertEqual(sender.paths(), [status, history, history])
 
+    def test_live_json_fallback_retries_one_corrupt_page_without_transport_retries(self) -> None:
+        history = f"GET /v1/runs/{RID}/events"
+        corrupt = Reply(body=b"broken", headers={"content-encoding": "gzip"})
+        client, sender, _ = make_client({history: [json_reply(PAGE), corrupt, json_reply(PAGE)]}, max_retries=0)
+        seen: list[grad.RunEvent] = []
+        with client:
+            run = client.runs.wait(RID, timeout=30, on_event=seen.append, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual([event.seq for event in seen], [event["seq"] for event in EVENTS])
+        self.assertEqual(sender.paths(), [history] * 3)
+
     def test_corrupt_history_surfaces_when_proxy_strips_sse(self) -> None:
         history = f"GET /v1/runs/{RID}/events"
         corrupt = Reply(body=b"broken", headers={"content-encoding": "gzip"})
