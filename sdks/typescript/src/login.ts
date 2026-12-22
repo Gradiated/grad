@@ -1,10 +1,28 @@
+import type { ChildProcess } from "node:child_process";
 import { GradUsageError } from "./errors.js";
 
 const LOGIN_PHASE_MS = 65_000;
 const MAX_GRANT_SECONDS = 300;
 
+// Node workers can inherit a case-sensitive copy of the Windows environment.
+const searchPath = (env: NodeJS.ProcessEnv) =>
+  env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
+
+const unref = (child: ChildProcess) => {
+  child.unref();
+  for (const pipe of child.stdio) {
+    if (pipe && "unref" in pipe && typeof pipe.unref === "function") pipe.unref();
+  }
+};
+
+const stopChild = (child: ChildProcess) => {
+  child.kill("SIGKILL");
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+};
+
 // Never let Windows search the working directory for a bare executable.
-export const windowsCli = async (env: NodeJS.ProcessEnv, deadline = Infinity): Promise<string> => {
+export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   const { realpath, stat } = await import("node:fs/promises");
   const { dirname, isAbsolute, join, parse, relative, resolve, sep } = await import("node:path");
   const cwd = process.cwd();
@@ -14,7 +32,6 @@ export const windowsCli = async (env: NodeJS.ProcessEnv, deadline = Infinity): P
   const outsideCheckout = async (dir: string, canonical: boolean): Promise<boolean> => {
     let ancestor = dir;
     for (;;) {
-      if (performance.now() >= deadline) return false;
       try {
         const current = await stat(ancestor, { bigint: true });
         if (current.dev === identity.dev && current.ino === identity.ino) return false;
@@ -35,17 +52,14 @@ export const windowsCli = async (env: NodeJS.ProcessEnv, deadline = Infinity): P
     }
   };
 
-  // Node worker threads can inherit a case-sensitive copy of the Windows environment.
-  const path = env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
+  const path = searchPath(env);
 
   for (const entry of path.split(";")) {
-    if (performance.now() >= deadline) break;
     const directory = entry.replace(/^"|"$/g, "");
     if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
     try {
       const original = resolve(directory);
       const dir = await realpath(original);
-      if (performance.now() >= deadline) break;
       const target = await realpath(join(dir, "grad.exe"));
       if (!/\.exe$/i.test(target)) continue;
       // Check both sides of directory junctions and executable links.
@@ -80,10 +94,18 @@ export class CliLogin {
     this.#session = session;
   }
 
+  private pruneRejections(now: number): void {
+    for (const [grant, until] of this.#rejected) {
+      if (until <= now) this.#rejected.delete(grant);
+    }
+  }
+
   reject(token: string): void {
     if (this.#grant?.token === token) this.#grant = undefined;
     // A delayed 401 must not undo the rejection of a newer grant.
-    this.#rejected.set(token, performance.now() + MAX_GRANT_SECONDS * 1000);
+    const now = performance.now();
+    this.pruneRejections(now);
+    this.#rejected.set(token, now + MAX_GRANT_SECONDS * 1000);
   }
 
   async token(rejected?: string, signal?: AbortSignal): Promise<string> {
@@ -118,26 +140,37 @@ export class CliLogin {
     }
   }
 
-  private armTimer(stop: () => void, delay = LOGIN_PHASE_MS): void {
+  private armTimer(stop: () => void): void {
     clearTimeout(this.#timer);
-    this.#timer = setTimeout(stop, delay);
+    this.#timer = setTimeout(stop, LOGIN_PHASE_MS);
     if (!this.#waiters.size) this.#timer.unref();
   }
 
+  private async discoverWindowsCli(): Promise<string> {
+    const { execFile } = await import("node:child_process");
+    const { fileURLToPath } = await import("node:url");
+    const script = fileURLToPath(new URL("./windows-lookup.js", import.meta.url));
+    const env = { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot };
+
+    return new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, [script], { env, windowsHide: true }, (error, path) => {
+        if (error || !path || performance.now() >= deadline) reject(loginError());
+        else resolve(path);
+      });
+      const deadline = performance.now() + LOGIN_PHASE_MS;
+      this.armTimer(() => {
+        stopChild(child);
+        reject(loginError());
+      });
+      unref(child);
+    });
+  }
+
   private async exchange(): Promise<string | undefined> {
-    let launched = false;
+    let confirmedAt: number | undefined;
     try {
       const { execFile } = await import("node:child_process");
-      let cli = "grad";
-      let discoveryDeadline: number | undefined;
-      if (process.platform === "win32") {
-        // Network paths may stall. A late lookup can never authorize a launch.
-        discoveryDeadline = performance.now() + LOGIN_PHASE_MS;
-        cli = await Promise.race([
-          windowsCli(process.env, discoveryDeadline),
-          new Promise<never>((_, reject) => this.armTimer(() => reject(loginError()))),
-        ]);
-      }
+      const cli = process.platform === "win32" ? await this.discoverWindowsCli() : "grad";
       const env = { ...process.env };
       for (const key of Object.keys(env)) {
         if (["GRADIATED_API_KEY", "GRAD_API_KEY", "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION"].includes(key.toUpperCase())) {
@@ -146,8 +179,6 @@ export class CliLogin {
       }
       env.GRAD_SDK_PENDING_SESSION = this.#session;
 
-      if (discoveryDeadline !== undefined && performance.now() >= discoveryDeadline) return undefined;
-      let confirmedAt: number | undefined;
       const output = await new Promise<string | undefined>((resolve, reject) => {
         const child = execFile(cli, this.#args, { env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
           if (confirmedAt !== undefined && error?.code === 6 && stdout === "+") resolve(undefined);
@@ -155,21 +186,14 @@ export class CliLogin {
           else resolve(stdout.slice(1));
         });
 
-        launched = child.pid !== undefined;
         const stop = () => {
-          child.kill("SIGKILL");
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          reject(new Error("Grad login unavailable"));
+          stopChild(child);
+          reject(loginError());
         };
 
-        const now = performance.now();
-        const startupDeadline = discoveryDeadline ?? now + LOGIN_PHASE_MS;
-        this.armTimer(stop, Math.ceil(startupDeadline - now));
-        child.unref();
-        for (const pipe of child.stdio) {
-          if (pipe && "unref" in pipe && typeof pipe.unref === "function") pipe.unref();
-        }
+        const startupDeadline = performance.now() + LOGIN_PHASE_MS;
+        this.armTimer(stop);
+        unref(child);
         child.stdin?.on("error", () => {
           if (confirmedAt === undefined) stop();
         });
@@ -189,16 +213,14 @@ export class CliLogin {
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
       if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= MAX_GRANT_SECONDS) {
         const now = performance.now();
-        for (const [grant, until] of this.#rejected) {
-          if (until <= now) this.#rejected.delete(grant);
-        }
-        if (this.#rejected.has(token)) return undefined;
+        this.pruneRejections(now);
+        if (this.#rejected.has(token) || confirmedAt + ttl * 1000 <= now) return undefined;
         this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
         return token;
       }
     } catch {
-      // A lookup or spawn failure says nothing about the saved session.
-      if (!launched) return undefined;
+      // Before confirmation the helper has not checked the saved session.
+      if (confirmedAt === undefined) return undefined;
       // Subprocess diagnostics may contain credentials.
     }
     // Background renewals may have no waiter. Record refusal without an unhandled rejection.

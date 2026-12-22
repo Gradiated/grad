@@ -223,6 +223,62 @@ class HelperTests(unittest.TestCase):
                 login.token()
             self.assertIsNone(helper.call_args.args[0].result(timeout=0))
 
+    def test_unusable_renewal_preserves_only_an_eligible_previous_grant(self):
+        for rejected in (False, True):
+            for age in (280, 296):
+                with self.subTest(rejected=rejected, age=age):
+                    login = CliLogin("https://training.example", "work", "fixture-session")
+                    login._save(("grada_old", 300), time.monotonic() - age)
+                    if rejected:
+                        login.reject("grada_bad")
+
+                    def renew(pending):
+                        pending.started -= 2
+                        return "grada_bad", 60 if rejected else 1
+
+                    with patch.object(login, "_exchange", side_effect=renew):
+                        if age == 280:
+                            self.assertEqual(login.token(), "grada_old")
+                        else:
+                            with self.assertRaises(grad.GradConfigError):
+                                login.token()
+
+    def test_interrupted_unusable_save_can_be_published_immediately(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login.reject("grada_bad")
+        with patch.object(login, "_exchange", return_value=("grada_bad", 60)), patch.object(
+            login, "_finish", side_effect=KeyboardInterrupt
+        ), self.assertRaises(KeyboardInterrupt):
+            login.token()
+        pending = login._pending
+        self.assertIsNone(login._in_flight())
+        self.assertIsNone(pending.result(timeout=0))
+
+    def test_published_grant_does_not_need_a_second_lock_acquisition(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch.object(login, "_exchange", return_value=("grada_new", 60)) as exchange:
+            self.assertEqual(login.token(), "grada_new")
+        with patch("grad._login._locked", side_effect=TimeoutError):
+            self.assertEqual(login._wait(exchange.call_args.args[0], time.monotonic() + 0.01), "grada_new")
+
+    def test_waiter_joins_one_replacement_under_its_original_deadline(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with patch.object(login, "_exchange", return_value=("grada_first", 60)) as exchange:
+            login.token()
+            first = exchange.call_args.args[0]
+            login.reject("grada_first")
+            replacement = login._pending = _Renewal()
+
+            def complete(timeout):
+                self.assertLessEqual(timeout, 0.1)
+                login._save(("grada_second", 60), time.monotonic())
+                login._finish(replacement)
+                return "grada_second"
+
+            with patch.object(replacement, "result", side_effect=complete):
+                self.assertEqual(login._wait(first, time.monotonic() + 0.1), "grada_second")
+            exchange.assert_called_once()
+
     def test_delayed_waiter_rechecks_success_after_rejection_or_expiry(self):
         for rejected in (True, False):
             login = CliLogin("https://training.example", "work", "fixture-session")
@@ -550,11 +606,12 @@ class HelperTests(unittest.TestCase):
                     with patch.object(condition, "wait", side_effect=entered):
                         follower = pool.submit(login.token, deadline=deadline)
                         self.assertTrue(waiting.wait(2))
-                    login._save(("grada_fixture", 60), time.monotonic())
-                    # Interrupt after marking the result complete, before waking waiters.
-                    with patch.object(condition, "notify_all", side_effect=KeyboardInterrupt):
-                        with self.assertRaises(KeyboardInterrupt):
-                            pending.set_result("grada_fixture")
+                    with login._lock:
+                        login._save(("grada_fixture", 60), time.monotonic())
+                        # Interrupt after marking the result complete, before waking waiters.
+                        with patch.object(condition, "notify_all", side_effect=KeyboardInterrupt):
+                            with self.assertRaises(KeyboardInterrupt):
+                                pending.set_result("grada_fixture")
                     self.assertEqual(follower.result(timeout=2), "grada_fixture")
                 finally:
                     # Even a regression must let the test executor shut down.

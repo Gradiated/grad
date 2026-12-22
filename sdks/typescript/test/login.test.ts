@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
@@ -48,49 +49,96 @@ it("rejects a Windows PATH junction inside the checkout even when it points outs
   }
 });
 
-it("bounds a stalled Windows lookup and ignores its result after the startup deadline", async () => {
+it("kills a stalled Windows lookup without launching a late helper", async () => {
   const platform = process.platform;
-  const spawn = vi.fn();
-  let release!: () => void;
-  const stalled = new Promise<void>((resolve) => { release = resolve; });
-  const realpath = vi.fn(async (path: string) => {
-    await stalled;
-    return path;
-  });
+  const { execFile } = await import("node:child_process");
+  const lookup = execFile(process.execPath, ["-e", "setInterval(() => {}, 1000)"]);
+  const exited = new Promise<void>((resolve) => lookup.once("close", () => resolve()));
+  const spawn = vi.fn().mockReturnValue(lookup);
   vi.useFakeTimers();
   try {
     Object.defineProperty(process, "platform", { value: "win32" });
-    vi.stubEnv("PATH", "C:\\installed");
-    vi.doMock("node:path", () => win32);
     vi.doMock("node:child_process", () => ({ execFile: spawn }));
-    vi.doMock("node:fs/promises", () => ({
-      realpath,
-      stat: async () => ({ dev: 1n, ino: 1n }),
-    }));
     const baseURL = "https://training.example";
     const login = new CliLogin(baseURL, "work", "fixture-session");
     const transport = new Transport({ baseURL, login, maxRetries: 0, timeoutMs: 2000 });
     const request = transport.json({ method: "GET", path: "/v1/models" });
     const timedOut = expect(request).rejects.toMatchObject({ code: "timeout" });
-    await vi.waitFor(() => expect(realpath).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    expect(spawn.mock.calls[0]?.[0]).toBe(process.execPath);
+    expect(spawn.mock.calls[0]?.[2].env).not.toHaveProperty("GRAD_SDK_PENDING_SESSION");
     await vi.advanceTimersByTimeAsync(2000);
     await timedOut;
 
     const shared = expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
     await vi.advanceTimersByTimeAsync(65_000);
     await shared;
-    release();
+    expect(lookup.killed).toBe(true);
+    await exited;
+    spawn.mock.calls[0]?.[3](null, "C:/installed/grad.exe");
     await vi.advanceTimersByTimeAsync(1);
-    expect(realpath).toHaveBeenCalledTimes(1);
-    expect(spawn).not.toHaveBeenCalled();
+    expect(spawn).toHaveBeenCalledTimes(1);
   } finally {
-    release();
+    if (!lookup.killed) lookup.kill();
     Object.defineProperty(process, "platform", { value: platform });
     vi.doUnmock("node:child_process");
-    vi.doUnmock("node:fs/promises");
-    vi.doUnmock("node:path");
-    vi.unstubAllEnvs();
     vi.useRealTimers();
+  }
+});
+
+const fakeChild = () => ({
+  unref: vi.fn(), kill: vi.fn(), stdio: [], stdin: new PassThrough(), stdout: new PassThrough(),
+});
+
+it("gives the Windows helper its own startup window after a slow lookup", async () => {
+  const platform = process.platform;
+  const lookup = fakeChild();
+  const helper = fakeChild();
+  const spawn = vi.fn().mockReturnValueOnce(lookup).mockReturnValueOnce(helper);
+  vi.useFakeTimers();
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    const login = new CliLogin("https://training.example", "work", "fixture-session");
+    const request = login.token();
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(64_900);
+    spawn.mock.calls[0]?.[3](null, "C:/installed/grad.exe");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(helper.kill).not.toHaveBeenCalled();
+    helper.stdout.write("+");
+    spawn.mock.calls[1]?.[3](null, '+{"access_token":"grada_test","expires_in":300}');
+    await expect(request).resolves.toBe("grada_test");
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+    vi.doUnmock("node:child_process");
+    vi.useRealTimers();
+  }
+});
+
+it("keeps a usable grant when the next helper exits before confirmation", async () => {
+  const first = fakeChild();
+  const second = fakeChild();
+  const spawn = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second).mockImplementation(() => { throw new Error("offline"); });
+  const platform = process.platform;
+  try {
+    Object.defineProperty(process, "platform", { value: "linux" });
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    const login = new CliLogin("https://training.example", "work", "fixture-session");
+    const request = login.token();
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    first.stdout.write("+");
+    spawn.mock.calls[0]?.[3](null, '+{"access_token":"grada_test","expires_in":25}');
+    await expect(request).resolves.toBe("grada_test");
+    await expect(login.token()).resolves.toBe("grada_test");
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+    spawn.mock.calls[1]?.[3](new Error("startup failed"), "");
+    await new Promise((resolve) => setImmediate(resolve));
+    await expect(login.token()).resolves.toBe("grada_test");
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+    vi.doUnmock("node:child_process");
   }
 });
 

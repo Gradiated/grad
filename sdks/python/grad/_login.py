@@ -94,7 +94,7 @@ class CliLogin:
         pending = self._pending
         if pending is None:
             return None
-        if self._grant is None and not pending.done():
+        if self._grant is None and not pending.transient_failure and not pending.done():
             owner = pending.helper_owner
             if time.monotonic() < pending.until or (owner and owner.is_alive() and pending.helper_lock.locked()):
                 return pending
@@ -106,8 +106,13 @@ class CliLogin:
             return grant
         return None
 
+    def _prune_rejections(self) -> None:
+        now = time.monotonic()
+        self._rejected = {key: until for key, until in self._rejected.items() if now < until}
+
     def _invalidate(self, token: str, pending: _Renewal | None) -> None:
         # A delayed 401 must not undo the rejection of a newer grant.
+        self._prune_rejections()
         self._rejected[token] = time.monotonic() + _login_cli.MAX_GRANT_SECONDS
         if self._grant and self._grant[0] == token:
             self._grant = None
@@ -167,24 +172,45 @@ class CliLogin:
         # Recheck after dispatch in case another request received a 401.
         if deadline is not None and pending.previous is not None:
             current = self._current(deadline)
-            if current is not None:
+            if isinstance(current, str):
                 return current
         return self._wait(pending, deadline)
 
-    def _current(self, deadline: float | None, issued: str | None = None) -> str | None:
+    def _current(self, deadline: float | None, issued: str | None = None) -> str | _Renewal | None:
         # A waiter can wake after a 401, expiry, or another renewal. Only
         # consult the login's current grant, never a retired future's copy.
-        def current() -> str | None:
+        # Publication wakes followers while the publisher still owns the lock.
+        # The immutable tuple can be read directly if it is still current.
+        grant = self._grant
+        if grant and grant[0] == issued and self._usable(grant, 0) and self._grant is grant:
+            return grant[0]
+
+        def current() -> str | _Renewal | None:
             pending = self._in_flight()
             grant = pending.previous if pending is not None else self._grant
             margin = 0 if grant and grant[0] == issued else _EXPIRY_GUARD
             usable = self._usable(grant, margin)
-            return usable[0] if usable else None
+            return usable[0] if usable else pending
 
         timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
         return _locked(self._lock, current, timeout)
 
     def _wait(self, pending: _Renewal, deadline: float | None) -> str:
+        # A faster caller may have already rejected this result and started a
+        # replacement. Join it once without launching work or resetting the deadline.
+        for _ in range(2):
+            token = self._result(pending, deadline)
+            if token is None and not pending.transient_failure:
+                break
+            current = self._current(deadline, token)
+            if isinstance(current, str):
+                return current
+            if current is None or current is pending:
+                break
+            pending = current
+        raise GradConfigError(pending.error)
+
+    def _result(self, pending: _Renewal, deadline: float | None) -> str | None:
         # Ctrl-C can interrupt Future.set_result after it marks the result
         # complete but before it wakes waiters. Recheck even without a deadline.
         def recover() -> None:
@@ -197,8 +223,7 @@ class CliLogin:
             until = pending.until if deadline is None else min(pending.until, deadline)
             wait = min(0.25, max(0.0, until - time.monotonic()))
             try:
-                token = pending.result(timeout=wait)
-                break
+                return pending.result(timeout=wait)
             except TimeoutError:
                 now = time.monotonic()
                 if deadline is not None and now >= deadline:
@@ -216,17 +241,14 @@ class CliLogin:
                         raise TimeoutError("timed out") from None
                 if now >= pending.until and not pending.done():
                     raise GradConfigError(ERROR) from None
-        if token is not None or pending.transient_failure:
-            token = self._current(deadline, token)
-        if token is None:
-            raise GradConfigError(pending.error)
-        return token
 
     def _save(self, grant: tuple[str, int], started: float) -> None:
         token, ttl = grant
-        now = time.monotonic()
-        self._rejected = {key: until for key, until in self._rejected.items() if now < until}
+        self._prune_rejections()
         self._grant = self._usable((token, started + ttl), 0)
+        if self._grant is None and self._pending is not None:
+            # An unusable response is not a refusal of the previous grant.
+            self._pending.transient_failure = True
 
     def _mark_transient(self, pending: _Renewal) -> None:
         # A late helper cannot change the outcome of an abandoned renewal.
