@@ -100,7 +100,7 @@ fn range(v: &Value, key: &str, min: f64, max: f64, strict_min: bool) -> Result<(
     Ok(())
 }
 
-fn encoder_tokens(kind: &str, body: &Value, max: usize, model: &Value) -> Result<i64> {
+fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Result<i64> {
     let backward = kind == "forward_backward";
     if backward {
         fields(body, &["data", "loss"])?;
@@ -117,19 +117,21 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, model: &Value) -> Result
         .as_array()
         .filter(|a| (1..=512).contains(&a.len()))
         .ok_or_else(|| Problem::invalid("Expected 1 to 512 encoder inputs."))?;
-    // These BGE tokenizers ignore case and whitespace. The worker also
-    // checks the actual token IDs after prefixing and truncation.
-    let uncased = matches!(
-        model.as_str(),
-        Some("baai/bge-small-en-v1.5" | "baai/bge-base-en-v1.5")
-    );
+    // A saved prefix can join the first word ("sea" + "food" vs " food").
+    // Only fold plain text for fresh uncased BGE models. The worker checks
+    // actual token IDs after prefixing, normalization and truncation.
+    let plain_bge = trainer["from_artifact"].is_null()
+        && matches!(
+            trainer["model"].as_str(),
+            Some("baai/bge-small-en-v1.5" | "baai/bge-base-en-v1.5")
+        );
     let document_key = |v: &Value| {
         let s = v.as_str().unwrap_or_default();
-        if uncased {
-            s.split_whitespace()
+        if plain_bge && s.bytes().all(|b| b == b' ' || b.is_ascii_alphanumeric()) {
+            s.split_ascii_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
-                .to_lowercase()
+                .to_ascii_lowercase()
         } else {
             s.to_owned()
         }
@@ -177,7 +179,7 @@ fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
     let max = t["max_seq_len"].as_u64().ok_or_else(Problem::internal)? as usize;
     if t["adapter"]["kind"] == "encoder_full" {
         match kind {
-            "forward" | "forward_backward" => return encoder_tokens(kind, body, max, &t["model"]),
+            "forward" | "forward_backward" => return encoder_tokens(kind, body, max, t),
             "optim_step" | "save_state" | "export" => (),
             _ => {
                 return Err(Problem::invalid(

@@ -10106,6 +10106,11 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Datum"
+            description: Encoder training requires a query and a positive. Document-only rows are for forward.
+            not:
+              required: [document]
+            dependentRequired:
+              query: [positive]
           maxItems: 4096
         loss:
           $ref: "#/components/schemas/TrainerLoss"

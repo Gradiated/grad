@@ -186,3 +186,16 @@ fn encoder_documents_and_queries_are_distinct_and_duplicates_fail_before_admissi
     batch["data"][1]["negatives"] = json!(["scratch repair kit"]);
     assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2560);
 }
+
+#[test]
+fn encoder_admission_preserves_possible_prefix_boundaries_and_control_characters() {
+    let mut t = json!({"model":"baai/bge-small-en-v1.5","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let mut batch = json!({"data":[{"query":"a","positive":"sea\u{b}food"},{"query":"b","positive":"sea food"}],"loss":{"type":"infonce","temp":0.05}});
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
+    t["from_artifact"] = json!("artifact-with-prefix");
+    batch["data"][0]["positive"] = json!("food");
+    batch["data"][1]["positive"] = json!(" food");
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
+    batch["data"][1]["positive"] = json!("food");
+    assert!(prepare("forward_backward", &t, &mut batch).is_err());
+}
