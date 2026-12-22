@@ -135,6 +135,35 @@ async fn follows_typed_events_and_reconnects_without_repeats() {
 }
 
 #[tokio::test]
+async fn stale_completion_snapshot_falls_back_to_polling() {
+    let mut done = page()["data"].as_array().unwrap().last().unwrap().clone();
+    let run = done["run"].clone();
+    done["run"]["status"] = json!("running");
+    let srv = MockServer::start(move |req| {
+        if req.path().ends_with("/events") {
+            stream(format!("event: completed\ndata: {done}\n\n"))
+        } else {
+            Reply::json(200, run.clone())
+        }
+    });
+    let mut received = false;
+    let run = client(&srv.url)
+        .runs()
+        .wait_with_events(
+            "run_1",
+            &WaitOptions::default().timeout(Duration::from_secs(3)),
+            |ev| {
+                received = matches!(ev, RunEvent::Completed(_));
+            },
+        )
+        .await
+        .unwrap();
+    assert!(received);
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(srv.count("GET", "/v1/runs/run_1"), 1);
+}
+
+#[tokio::test]
 async fn event_timeout_keeps_the_last_phase_without_an_extra_request() {
     for (phase, expected) in [("queued", "queued"), ("stopping", "cancelled")] {
         let srv = MockServer::start(move |_| {

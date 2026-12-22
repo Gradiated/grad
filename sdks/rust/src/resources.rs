@@ -1855,21 +1855,32 @@ impl Runs<'_> {
                     on_event(&ev);
                     match ev {
                         RunEvent::Phase(phase) => status = phase.run_status().as_str().to_owned(),
-                        RunEvent::Completed(done) => return finish_run(done.run),
+                        RunEvent::Completed(done) if done.run.status.is_terminal() => {
+                            return finish_run(done.run)
+                        }
+                        RunEvent::Completed(done) => {
+                            status = done.run.status.as_str().to_owned();
+                            break;
+                        }
                         _ => (),
                     }
                 }
                 Some(Err(e)) => return Err(e),
-                None => return finish_run(poll.read("run", id, &status, self.get(id)).await?),
+                None => break,
             }
         }
+        drop(stream);
+        self.poll_run(id, poll, status).await
     }
 
     /// Poll until terminal. `completed` returns the run; `failed`, `cancelled`
     /// `stopped_budget` and `stopped_balance` return [`Error::RunFailed`] carrying the run.
     pub async fn wait(&self, id: &str, opts: &WaitOptions) -> Result<Run> {
-        let mut poll = Poller::new(opts);
-        let mut status = String::from("unknown");
+        self.poll_run(id, Poller::new(opts), String::from("unknown"))
+            .await
+    }
+
+    async fn poll_run(&self, id: &str, mut poll: Poller, mut status: String) -> Result<Run> {
         loop {
             match poll.read("run", id, &status, self.get(id)).await {
                 Ok(run) if run.status.is_terminal() => return finish_run(run),

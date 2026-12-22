@@ -10,7 +10,7 @@ from typing import TypeVar
 from weakref import WeakSet
 
 from . import _login_cli
-from ._errors import GradConfigError
+from ._errors import GradConfigError, LoginUnavailable
 
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
 _T = TypeVar("_T")
@@ -40,10 +40,6 @@ def _locked(lock: threading.RLock, action: Callable[[], _T], timeout: float = -1
             pass  # An RLock cannot release another thread's acquisition.
         raise
     raise TimeoutError("timed out")
-
-
-class LoginUnavailable(GradConfigError):
-    """The CLI could not renew a grant due to a temporary outage."""
 
 
 class _Renewal(Future[str | None]):
@@ -171,7 +167,7 @@ class CliLogin:
                         try:
                             threading.Thread(target=self._refresh, args=(owner, True), daemon=True).start()
                         except RuntimeError:
-                            self._mark_transient(owner)
+                            self._mark_transient(owner, retryable=True)
                         else:
                             owner.dispatched = True
         finally:

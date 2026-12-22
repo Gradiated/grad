@@ -46,6 +46,7 @@ from ._errors import (
     GradAPIError,
     GradError,
     InvalidResponseError,
+    LoginUnavailable,
     NotAvailableInV0Error,
     NotFoundError,
     PermissionDeniedError,
@@ -54,7 +55,7 @@ from ._errors import (
 )
 from ._models import APIObject, Artifact, AttrDict, Checkpoint, Page, _attrdict
 from ._resources import DEFAULT_WAIT_TIMEOUT, SSE_READ_TIMEOUT, _Resource
-from ._transport import SSEDecoder, iter_sse
+from ._transport import PollExpired, SSEDecoder, iter_sse
 from .media import Audio, Image, MediaItem, coerce_media_item, extract_prompt_media
 from .records import PreferencePair, Record, TokenSegment, Trajectory, Triplet
 from .specs import AdamWSpec, AdapterSpec, LossSpec, losses
@@ -883,17 +884,21 @@ class SampleStream:
                         raise WaitTimeoutError(f"Sample stream for op {op_id} timed out.", resource=self._trainer)
                     read_timeout = min(read_timeout, max(1.0, rem))
                 try:
-                    resp = client.wire.stream_trainer_op_stream(
-                        self._trainer.id,
-                        op_id,
-                        last_event_id=last_event_id,
-                        timeout=read_timeout,
-                    )
-                except (APIConnectionError, GradAPIError) as exc:
-                    if not connected or not _transient(exc) or failures >= 10:
+                    with client._transport.poll_deadline(deadline):
+                        resp = client.wire.stream_trainer_op_stream(
+                            self._trainer.id,
+                            op_id,
+                            last_event_id=last_event_id,
+                            timeout=read_timeout,
+                        )
+                except PollExpired as exc:
+                    raise WaitTimeoutError(f"Sample stream for op {op_id} timed out.", resource=self._trainer) from exc
+                except (APIConnectionError, GradAPIError, LoginUnavailable) as exc:
+                    if (not connected and not isinstance(exc, LoginUnavailable)) or not _transient(exc) or failures >= 10:
                         raise
                     failures += 1
-                    clock.sleep(min(2.0, 0.25 * failures))
+                    delay = min(2.0, 0.25 * failures)
+                    clock.sleep(delay if deadline is None else min(delay, max(0.0, deadline - clock.monotonic())))
                     continue
                 self._resp = resp
                 connected = True
@@ -1492,7 +1497,7 @@ def _definite(exc: BaseException) -> bool:
 
 def _transient(exc: BaseException) -> bool:
     """A poll error that may pass (connection, timeout, 408, 429 or 5xx)."""
-    if isinstance(exc, APIConnectionError):
+    if isinstance(exc, (APIConnectionError, LoginUnavailable)):
         return True
     if isinstance(exc, GradAPIError):
         if exc.code == "inference_unavailable":

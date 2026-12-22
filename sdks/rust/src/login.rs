@@ -187,9 +187,20 @@ fn start(args: [String; 2], session: String, deadline: Instant) -> io::Result<Ch
     )
 }
 
-async fn probe(child: &mut Child) -> Option<()> {
-    child.stdin.as_mut()?.write_all(b"?").await.ok()?;
-    (child.stdout.as_mut()?.read_u8().await.ok()? == b'+').then_some(())
+async fn probe(child: &mut Child) -> Result<(), Reply> {
+    let stdin = child.stdin.as_mut().ok_or(Reply::Unavailable)?;
+    let stdout = child.stdout.as_mut().ok_or(Reply::Unavailable)?;
+    // A previous CLI can close stdin before the probe arrives. Only a
+    // usage error on exit establishes that it doesn't support the handshake.
+    let _ = stdin.write_all(b"?").await;
+    match stdout.read_u8().await {
+        Ok(b'+') => Ok(()),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => match child.wait().await {
+            Ok(status) if status.code() == Some(2) => Err(Reply::NotConfigured),
+            _ => Err(Reply::Unavailable),
+        },
+        _ => Err(Reply::Unavailable),
+    }
 }
 
 enum Reply {
@@ -207,10 +218,10 @@ async fn exchange(
     // The CLI has started its 60-second timer when it replies. Start a fresh
     // SDK timeout before authorizing rotation, regardless of launch latency.
     let grant = match timeout_at(deadline.into(), probe(child)).await {
-        Ok(Some(())) if Instant::now() < deadline => timeout(exchange_limit, read_grant(child))
+        Ok(Ok(())) if Instant::now() < deadline => timeout(exchange_limit, read_grant(child))
             .await
             .unwrap_or(Some(Reply::Unavailable)),
-        Ok(None) => Some(Reply::NotConfigured),
+        Ok(Err(reason)) => Some(reason),
         // The helper cannot check or rotate the session before confirmation.
         _ => Some(Reply::Unavailable),
     };
@@ -663,6 +674,40 @@ async fn delayed_waiter_joins_replacement_after_concurrent_401() {
     }
     replacement.send(issued("new")).unwrap();
     assert_eq!(waiting.await.unwrap().as_deref(), Some("new"));
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn only_a_usage_error_makes_a_failed_probe_permanent() {
+    for (script, retry) in [
+        ("exit 2", false),
+        ("exit 1", true),
+        ("exit 0", true),
+        ("printf x", true),
+    ] {
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        exchange(
+            &mut child,
+            Instant::now() + Duration::from_secs(2),
+            PHASE_TIMEOUT,
+            |reply| {
+                assert!(
+                    matches!(
+                        (reply, retry),
+                        (Some(Reply::Unavailable), true) | (Some(Reply::NotConfigured), false)
+                    ),
+                    "{script}"
+                );
+            },
+        )
+        .await;
+    }
 }
 
 #[cfg(all(test, unix))]

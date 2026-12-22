@@ -1066,6 +1066,28 @@ class EvalTests(unittest.TestCase):
             client.evals.wait(eid, timeout=5, rubric=self.rubric())
         self.assertEqual(sender.paths().count(scores), 2)
 
+    def test_score_submission_gets_normal_http_timeout_after_slow_scoring(self) -> None:
+        from grad.deployed import timed_request
+
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        outputs = fixture("python-eval-outputs-page.json")["data"][:1]
+        client, sender, clock = make_client({
+            status: [awaiting, awaiting, fixture("python-eval-completed.json")],
+            f"{status}/outputs": [{"data": outputs}, {"data": []}],
+            f"POST /v1/evals/{eid}/scores": {"accepted": 1},
+        }, timeout=15)
+
+        def score(_trajectory: Any) -> float:
+            clock.sleep(599)
+            return 1.0
+
+        with client, mock.patch("grad.deployed.timed_request", wraps=timed_request) as request:
+            self.assertEqual(client.evals.wait(eid, timeout=600, rubric=Rubric([Scorer("short", fn=score)])).status, "completed")
+        self.assertEqual([call.kwargs["attempt_timeout"] for call in request.call_args_list if call.args[1] == "POST"], [15])
+        self.assertEqual(sender.paths().count(f"POST /v1/evals/{eid}/scores"), 1)
+
     def test_eval_wait_bounds_login_renewal_while_scoring_locally(self) -> None:
         awaiting = fixture("python-eval-awaiting.json")
         eid = awaiting["id"]

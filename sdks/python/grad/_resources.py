@@ -15,7 +15,7 @@ import sys
 import tempfile
 import typing
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -32,6 +32,7 @@ from ._errors import (
     GradAPIError,
     ImportFailedError,
     InvalidResponseError,
+    LoginUnavailable,
     NotFoundError,
     RateLimitError,
     RunFailedError,
@@ -79,7 +80,6 @@ from ._models import (
     TERMINAL_RUN_STATUSES,
 )
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl, RunCounts
-from ._login import LoginUnavailable
 from ._transport import PollExpired, PollWriteResponseError, SSEDecoder, iter_sse, quote_path_param
 from .recipes import _thinking
 from .records import Trajectory
@@ -93,7 +93,7 @@ _T = typing.TypeVar("_T")
 
 TRANSIENT = (APIConnectionError, ServerError, RateLimitError, LoginUnavailable)
 SSE_READ_TIMEOUT = 45.0
-#: Dropped or refused event streams in a row before ``events(follow=True)`` gives up (the same in all four SDKs).
+#: Dropped or refused event streams in a row before ``events(follow=True)`` gives up.
 #: A temporary CLI renewal failure also uses this budget before the stream opens.
 #: Other initial connection failures surface after the usual request retries.
 MAX_EVENT_RECONNECTS = 20
@@ -1176,11 +1176,15 @@ class Runs(_Resource):
             return self._follow_events(run_id, self._deadline(timeout))
         return self._event_pages(run_id)
 
-    def _event_pages(self, run_id: str) -> Iterator[RunEvent]:
+    def _event_pages(self, run_id: str, deadline: float | None = None) -> Generator[RunEvent, None, None]:
         trail = CursorTrail(f"GET /v1/runs/{run_id}/events")
         cursor: str | None = None
         while True:
-            page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            with self._client._transport.poll_deadline(deadline):
+                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            if deadline is not None and not isinstance(page, dict):
+                # A proxy can return an SSE body even for a JSON replay.
+                return
             data = page.get("data") or []
             for raw in data:
                 event = run_event_from_api(raw, self._client)
@@ -1191,9 +1195,8 @@ class Runs(_Resource):
                 return
             cursor = nxt
 
-    def _follow_events(self, run_id: str, deadline: float | None) -> Iterator[RunEvent]:
+    def _follow_events(self, run_id: str, deadline: float | None, last_seq: int | None = None) -> Generator[RunEvent, None, None]:
         """Live events until ``completed`` (or the deadline); reconnects resume after the last seq."""
-        last_seq: int | None = None
         failures = 0
         connected = False
         retry_ms = 1000
@@ -1375,6 +1378,43 @@ class Runs(_Resource):
                 if on_status is not None:
                     on_status(current)
 
+        def terminal() -> bool:
+            return run is not None and run.status in TERMINAL_RUN_STATUSES
+
+        def wait_events() -> Iterator[RunEvent]:
+            # Switch from SSE to finite history as soon as a GET reports a
+            # terminal run. A budget/balance stop can resume during replay.
+            last_seq: int | None = None
+            while True:
+                replay = terminal()
+                if replay:
+                    # Even a server that ignores Accept and keeps streaming
+                    # must not hold a known result for the full wait budget.
+                    end = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
+                    events = self._event_pages(run_id, end)
+                else:
+                    events = self._follow_events(run_id, deadline, last_seq)
+                try:
+                    for event in events:
+                        # The synthetic completion shares the last persisted seq.
+                        if isinstance(event, CompletedEvent):
+                            yield event
+                            return
+                        if last_seq is not None and event.seq <= last_seq:
+                            continue
+                        last_seq = event.seq
+                        yield event
+                        if terminal() != replay:
+                            break
+                    else:
+                        return
+                except TRANSIENT:
+                    if not terminal():
+                        raise
+                    return
+                finally:
+                    events.close()
+
         reporter = _progress.create(progress)
         if reporter is not None:
             reporter.shown.update(_WARNED.pop(run_id, ()))
@@ -1389,7 +1429,7 @@ class Runs(_Resource):
                             reporter.start(start)
                     except TRANSIENT:
                         pass
-                for event in self._follow_events(run_id, deadline):
+                for event in wait_events():
                     if reporter is not None:
                         reporter.event(event)
                     if on_event is not None:
@@ -1399,7 +1439,11 @@ class Runs(_Resource):
                     if isinstance(event, CompletedEvent) and event.run is not None:
                         if event.run.status in TERMINAL_RUN_STATUSES:
                             run = event.run
-                    elif isinstance(event, PhaseEvent) and on_status is not None:
+                    elif (
+                        isinstance(event, PhaseEvent)
+                        and on_status is not None
+                        and (run is None or run.status not in {"completed", "failed", "cancelled"})
+                    ):
                         try:
                             with self._client._transport.poll_deadline(deadline):
                                 current = self.get(run_id)
@@ -1937,7 +1981,11 @@ class Evals(_Resource):
         return posted
 
     def wait(self, eval_id: str, *, timeout: float | None = None, rubric: Any = None, raise_on_failure: bool = True, poll_interval: float = 0.5) -> Eval:
-        """Block until the eval completes, scoring local Python scorers when it awaits them."""
+        """Block until the eval completes, scoring local Python scorers when it awaits them.
+
+        The wait deadline bounds polling and login. A local scorer can finish
+        its work, and a score submission started in time gets its HTTP timeout.
+        """
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
         ev: Eval | None = None

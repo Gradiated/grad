@@ -328,6 +328,11 @@ class Transport:
         remaining = deadline - self.clock.monotonic()
         if remaining <= 0:
             raise PollExpired
+        # Score submissions are the only poll writes. Once admitted, give
+        # the batch its normal HTTP timeout. Login and retries still use
+        # the original wait deadline, including after a 401.
+        if method == "POST":
+            remaining = max(remaining, timeout)
         try:
             response, _ = timed_request(
                 self.http, method, url, headers=headers, content=body, stream_success=streaming,
