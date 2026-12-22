@@ -295,8 +295,13 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
 }
 
 #[test]
-fn inkling_messages_preserve_empty_replies_and_out_of_order_tags() {
-    for content in ["", "Use </think> to close and <think> to open."] {
+fn inkling_messages_preserve_empty_replies_and_literal_tags_without_history() {
+    for content in [
+        "",
+        "Use </think> to close and <think> to open.",
+        "Use <think> to open and </think> to close.",
+        "<think>literal</think>answer",
+    ] {
         let user = json!({"role":"user","content":"Hi"});
         let make = |messages: Value| {
             turn_with_template(

@@ -82,7 +82,7 @@ fn endpoint_effort(protocol: Protocol, body: &Value) -> Result<Option<&str>> {
     }
 }
 
-// Messages drops empty thinking blocks and Chat clients may omit them.
+// Clients may omit empty thinking blocks when replaying an answer.
 // A bare closing tag is literal. Leave paired inline reasoning and explicit
 // reasoning fields alone, including in caller-authored few-shot examples.
 pub(super) fn normalize_inkling_literal(message: &mut Value) {
@@ -260,9 +260,11 @@ impl Turn {
         }
         let message = self.answers.first().ok_or_else(Problem::internal)?;
         let mut content = Vec::new();
+        // The explicit empty block distinguishes literal Inkling tag pairs
+        // from client-authored inline reasoning, even without session history.
         if let Some(reasoning) = message["reasoning_content"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| self.inkling || !s.is_empty())
         {
             content.push(json!({"type":"thinking","thinking":reasoning,"signature":""}));
         }
