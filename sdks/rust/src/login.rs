@@ -2,6 +2,7 @@ use crate::{config::ResolvedConfig, transport::TokenRefresher, Error};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
+    io::{self, ErrorKind},
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
@@ -82,9 +83,9 @@ fn start_from_path<T>(
     path: &std::ffi::OsStr,
     cwd: &Path,
     mut spawn: impl FnMut(&Path) -> std::io::Result<T>,
-) -> Option<T> {
+) -> io::Result<T> {
     const ERROR_BAD_EXE_FORMAT: i32 = 193;
-    let checkout = directory_id(cwd).ok()?;
+    let checkout = directory_id(cwd)?;
     let outside_checkout = |dir: &Path, resolved: &Path| {
         for parent in dir.ancestors() {
             match directory_id(parent) {
@@ -152,13 +153,13 @@ fn start_from_path<T>(
             {
                 continue
             }
-            result => return result.ok(),
+            result => return result,
         }
     }
-    None
+    Err(ErrorKind::NotFound.into())
 }
 
-fn start(args: [String; 2], session: String, deadline: Instant) -> Option<Child> {
+fn start(args: [String; 2], session: String, deadline: Instant) -> io::Result<Child> {
     let spawn = |cli: &Path| {
         if Instant::now() >= deadline {
             return Err(std::io::ErrorKind::TimedOut.into());
@@ -180,8 +181,8 @@ fn start(args: [String; 2], session: String, deadline: Instant) -> Option<Child>
     };
     start_from_path(
         cfg!(windows),
-        &std::env::var_os("PATH")?,
-        &std::env::current_dir().ok()?,
+        &std::env::var_os("PATH").ok_or(ErrorKind::NotFound)?,
+        &std::env::current_dir()?,
         spawn,
     )
 }
@@ -330,7 +331,7 @@ static LOGIN_WORKERS: Semaphore = Semaphore::const_new(16);
 fn renew(
     workers: &'static Semaphore,
     limit: Duration,
-    launch: impl FnOnce(Instant) -> Option<Child> + Send + 'static,
+    launch: impl FnOnce(Instant) -> io::Result<Child> + Send + 'static,
 ) -> Option<Renewal> {
     let permit = workers.try_acquire().ok()?;
     let deadline = Instant::now() + limit;
@@ -355,29 +356,34 @@ fn renew(
 }
 
 async fn supervise(
-    mut startup: tokio::task::JoinHandle<Option<Child>>,
+    mut startup: tokio::task::JoinHandle<io::Result<Child>>,
     deadline: Instant,
     send: watch::Sender<Option<Reply>>,
 ) {
     match timeout_at(deadline.into(), &mut startup).await {
-        Ok(Ok(Some(mut child))) => {
+        Ok(Ok(Ok(mut child))) => {
             exchange(&mut child, deadline, PHASE_TIMEOUT, move |grant| {
                 let _ = send.send(grant);
             })
             .await;
         }
         outcome => {
-            let failure = if matches!(outcome, Ok(Ok(None))) && Instant::now() < deadline {
-                Reply::NotConfigured
-            } else {
-                Reply::Unavailable
+            let failure = match &outcome {
+                Ok(Ok(Err(err))) if Instant::now() < deadline => match err.kind() {
+                    ErrorKind::WouldBlock
+                    | ErrorKind::Interrupted
+                    | ErrorKind::TimedOut
+                    | ErrorKind::OutOfMemory => Reply::Unavailable,
+                    _ => Reply::NotConfigured,
+                },
+                _ => Reply::Unavailable,
             };
             let _ = send.send(Some(failure));
             drop(send);
             // The caller can retry now. Keep ownership of any late helper
             // until it has been stopped and reaped, without confirming it.
             if outcome.is_err() {
-                if let Ok(Some(mut child)) = startup.await {
+                if let Ok(Ok(mut child)) = startup.await {
                     let _ = child.start_kill();
                     let _ = child.wait().await;
                 }
@@ -532,13 +538,33 @@ async fn dropped_worker_preserves_a_usable_grant_but_explicit_refusal_clears_it(
 
 #[cfg(test)]
 #[tokio::test]
+async fn startup_retries_process_pressure_but_not_a_missing_cli() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("checkout");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(root.path().join("grad"), b"").unwrap();
+    for kind in [ErrorKind::WouldBlock, ErrorKind::NotFound] {
+        let result = start_from_path(false, root.path().as_os_str(), &cwd, |_| Err(kind.into()));
+        let startup = tokio::task::spawn_blocking(move || result);
+        let (send, pending) = watch::channel(None);
+        supervise(startup, Instant::now() + PHASE_TIMEOUT, send).await;
+        assert!(matches!(
+            (kind, &*pending.borrow()),
+            (ErrorKind::WouldBlock, Some(Reply::Unavailable))
+                | (ErrorKind::NotFound, Some(Reply::NotConfigured))
+        ));
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn stalled_discovery_releases_shared_renewal() {
     let (release, stalled) = std::sync::mpsc::channel();
     let (started, entered) = tokio::sync::oneshot::channel();
     let startup = tokio::task::spawn_blocking(move || {
         let _ = started.send(());
         let _ = stalled.recv();
-        None
+        Err(ErrorKind::NotFound.into())
     });
     let (send, pending) = watch::channel(None);
     let cache = Mutex::new(Cache {
@@ -569,7 +595,7 @@ async fn timed_out_worker_keeps_its_slot_until_cleanup() {
     let (release, stalled) = std::sync::mpsc::channel();
     let mut pending = renew(&WORKERS, Duration::ZERO, move |_| {
         let _ = stalled.recv();
-        None
+        Err(ErrorKind::NotFound.into())
     })
     .unwrap();
     timeout(Duration::from_secs(5), async {
@@ -589,14 +615,14 @@ async fn late_helper_is_reaped_without_confirmation() {
     let (release, stalled) = std::sync::mpsc::channel();
     let (pid, child_id) = tokio::sync::oneshot::channel();
     let startup = tokio::task::spawn_blocking(move || {
-        stalled.recv().ok()?;
+        stalled.recv().unwrap();
         let child = Command::new("sleep")
             .arg("30")
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         pid.send(child.id().unwrap()).unwrap();
-        Some(child)
+        Ok(child)
     });
     let (send, mut pending) = watch::channel(None);
     timeout(Duration::from_secs(5), async {
@@ -761,7 +787,7 @@ fn unix_cli_skips_checkout_and_relative_paths() {
     symlink(nested.join("grad"), alias.join("grad")).unwrap();
     let path = join_paths([Path::new(""), Path::new("."), &cwd, &nested, &alias, &bin]).unwrap();
     assert_eq!(
-        start_from_path(false, &path, &cwd, |p| Ok(p.to_owned())),
+        start_from_path(false, &path, &cwd, |p| Ok(p.to_owned())).ok(),
         Some(bin.join("grad").canonicalize().unwrap())
     );
 }
@@ -781,7 +807,7 @@ fn unix_cli_accepts_search_only_ancestors() {
     fs::set_permissions(&install, fs::Permissions::from_mode(0o111)).unwrap();
     let chosen = start_from_path(false, bin.as_os_str(), &cwd, |p| Ok(p.to_owned()));
     fs::set_permissions(&install, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(chosen, Some(bin.join("grad").canonicalize().unwrap()));
+    assert_eq!(chosen.ok(), Some(bin.join("grad").canonicalize().unwrap()));
 }
 
 #[test]
@@ -834,11 +860,11 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
         entries.push(link_helper("wrapper.BAT"));
         let native = link_helper("grad-native.bin");
         assert_eq!(
-            start_from_path(true, native.as_os_str(), &cwd, select),
+            start_from_path(true, native.as_os_str(), &cwd, select).ok(),
             Some(native.join("grad.exe"))
         );
     }
-    assert!(start_from_path(true, &join_paths(&entries).unwrap(), &cwd, select).is_none());
+    assert!(start_from_path(true, &join_paths(&entries).unwrap(), &cwd, select).is_err());
     #[cfg(windows)]
     assert_eq!(
         start_from_path(
@@ -846,12 +872,13 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
             cwd.join("..").join("installed tools").as_os_str(),
             &cwd,
             select
-        ),
+        )
+        .ok(),
         Some(bin.join("grad.exe").canonicalize().unwrap())
     );
     entries.push(bin.clone());
     assert_eq!(
-        start_from_path(true, &join_paths(&entries).unwrap(), &cwd, select),
+        start_from_path(true, &join_paths(&entries).unwrap(), &cwd, select).ok(),
         Some(bin.join("grad.exe").canonicalize().unwrap())
     );
 }
@@ -880,6 +907,6 @@ fn windows_cli_only_retries_bad_executable_format() {
                 Ok(candidate.to_owned())
             }
         });
-        assert_eq!(launched, expected);
+        assert_eq!(launched.ok(), expected);
     }
 }

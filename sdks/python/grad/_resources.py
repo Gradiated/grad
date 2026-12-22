@@ -89,6 +89,8 @@ from .rubrics import model_ref
 if TYPE_CHECKING:
     from .client import Grad
 
+_T = typing.TypeVar("_T")
+
 TRANSIENT = (APIConnectionError, ServerError, RateLimitError, LoginUnavailable)
 SSE_READ_TIMEOUT = 45.0
 #: Dropped or refused event streams in a row before ``events(follow=True)`` gives up (the same in all four SDKs).
@@ -123,6 +125,15 @@ class _Resource:
         if deadline is not None:
             seconds = max(0.0, min(seconds, deadline - self._clock.monotonic()))
         self._clock.sleep(seconds)
+
+    def _poll_read(self, fetch: Callable[[], _T], deadline: float, backoff: h.Backoff) -> _T:
+        while not self._expired(deadline):
+            try:
+                with self._client._transport.poll_deadline(deadline):
+                    return fetch()
+            except TRANSIENT:
+                self._sleep(backoff.next(), deadline)
+        raise PollExpired
 
     def _page(self, cls: Any, fetch: Callable[[str | None], Mapping[str, Any]], cursor: str | None = None, *, trail: CursorTrail | None = None) -> Page[Any]:
         trail = trail or CursorTrail(f"list of {cls.__name__} objects")
@@ -539,21 +550,25 @@ class Datasets(_Resource):
 
         A new version is pending until the server's fold job merges it: seconds for a small
         dataset, a few minutes for a large or constantly syncing one."""
-        ds = dataset if isinstance(dataset, Dataset) else self.get(h.dataset_name(dataset))
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
-        while ds.ready_version is not None and ds.ready_version < ds.version:
-            if self._expired(deadline):
-                raise WaitTimeoutError(
-                    f"Dataset '{ds.name}' version {ds.version} is still being folded after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is a CPU worker of the import pool running?).",
-                    resource=ds,
-                )
-            self._sleep(backoff.next(), deadline)
-            try:
-                ds = self.get(ds.name)
-            except TRANSIENT:
-                continue
-        return ds
+        ds = dataset if isinstance(dataset, Dataset) else None
+        name = ds.name if ds is not None else h.dataset_name(dataset)
+        try:
+            if ds is None:
+                ds = self._poll_read(lambda: self.get(name), deadline, backoff)
+            while ds.ready_version is not None and ds.ready_version < ds.version:
+                self._sleep(backoff.next(), deadline)
+                ds = self._poll_read(lambda: self.get(name), deadline, backoff)
+            return ds
+        except PollExpired:
+            budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+            if ds is None:
+                raise WaitTimeoutError(f"Dataset '{name}' readiness is unknown after {budget:g}s.", resource=None) from None
+            raise WaitTimeoutError(
+                f"Dataset '{ds.name}' version {ds.version} is still being folded after {budget:g}s (is a CPU worker of the import pool running?).",
+                resource=ds,
+            ) from None
 
     def download(
         self,
@@ -585,20 +600,19 @@ class Datasets(_Resource):
         exp = self._wire.create_dataset_export(ds, body)
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
+        export_id = exp["id"]
         while exp["status"] in ("queued", "running"):
-            if self._expired(deadline):
-                raise WaitTimeoutError(f"Export {exp['id']} of '{ds}' is still {exp['status']} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s.", resource=exp)
             self._sleep(backoff.next(), deadline)
             try:
-                exp = self._wire.get_dataset_export(ds, exp["id"])
-            except TRANSIENT:
-                continue
+                exp = self._poll_read(lambda: self._wire.get_dataset_export(ds, export_id), deadline, backoff)
+            except PollExpired:
+                budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+                raise WaitTimeoutError(f"Export {export_id} of '{ds}' is still {exp['status']} after {budget:g}s.", resource=exp) from None
         if exp["status"] != "completed":
             raise GradError(f"Export {exp['id']} of '{ds}' {exp['status']}: {exp.get('error') or 'no detail'}")
         target = Path(path)
         files = list(exp.get("files") or [])
         fetch_timeout = max(self._client._transport.timeout, 300.0)
-        export_id = exp["id"]
 
         def url_of(i: int) -> str:
             # The URLs last an hour: after the first file, each one is fetched fresh.
@@ -1545,24 +1559,26 @@ class Artifacts(_Resource):
         """
         deadline = self._deadline(timeout)
         backoff = h.Backoff()
-        job = self.get_import(import_id)
-        while job.status not in TERMINAL_IMPORT_STATUSES:
-            if self._expired(deadline):
-                raise WaitTimeoutError(
-                    f"Artifact import {job.id} is still {job.status} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is an import worker running?).",
-                    resource=job,
-                )
-            self._sleep(backoff.next(), deadline)
-            try:
-                job = self.get_import(job.id)
-            except TRANSIENT:
-                continue
-        if job.status == "failed" or not job.artifact_id:
-            code = job.error_code or "artifact_import_failed"
-            exc = ArtifactImportFailedError(f"Artifact import {job.id} ('{job.name}') failed: {job.error}", resource=job, error=job.error, code=code)
-            exc.status = 422 if code == "invalid_artifact" else None
-            raise exc
-        return self.get(job.artifact_id)
+        job: ArtifactImport | None = None
+        try:
+            job = self._poll_read(lambda: self.get_import(import_id), deadline, backoff)
+            while job.status not in TERMINAL_IMPORT_STATUSES:
+                self._sleep(backoff.next(), deadline)
+                job = self._poll_read(lambda: self.get_import(import_id), deadline, backoff)
+            if job.status == "failed" or not job.artifact_id:
+                code = job.error_code or "artifact_import_failed"
+                exc = ArtifactImportFailedError(f"Artifact import {job.id} ('{job.name}') failed: {job.error}", resource=job, error=job.error, code=code)
+                exc.status = 422 if code == "invalid_artifact" else None
+                raise exc
+            artifact_id = job.artifact_id
+            return self._poll_read(lambda: self.get(artifact_id), deadline, backoff)
+        except PollExpired:
+            budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+            status = job.status if job else "unknown"
+            raise WaitTimeoutError(
+                f"Timed out waiting for artifact import {import_id} after {budget:g}s (last status: {status}).",
+                resource=job,
+            ) from None
 
     def download_url(self, ref: Any, *, timeout: float | None = None) -> ArtifactDownloadUrl:
         """A presigned URL of the artifact's bundle, valid 15 minutes: ``{url, expires_at, sha256, size_bytes, filename}``.

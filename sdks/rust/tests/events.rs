@@ -136,18 +136,26 @@ async fn follows_typed_events_and_reconnects_without_repeats() {
 
 #[tokio::test]
 async fn event_timeout_keeps_the_last_phase_without_an_extra_request() {
-    let srv = MockServer::start(move |_| stream(blocks()[..2].concat()));
-    let err = client(&srv.url)
-        .runs()
-        .wait_with_events(
-            "run_1",
-            &WaitOptions::default().timeout(Duration::from_millis(500)),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::WaitTimeout { status, .. } if status == "queued"));
-    assert_eq!(srv.count("GET", "/v1/runs/run_1"), 0);
+    for (phase, expected) in [("queued", "queued"), ("stopping", "cancelled")] {
+        let srv = MockServer::start(move |_| {
+            stream(
+                blocks()[..2]
+                    .concat()
+                    .replace(r#""queued""#, &format!(r#""{phase}""#)),
+            )
+        });
+        let err = client(&srv.url)
+            .runs()
+            .wait_with_events(
+                "run_1",
+                &WaitOptions::default().timeout(Duration::from_millis(500)),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::WaitTimeout { status, .. } if status == expected));
+        assert_eq!(srv.count("GET", "/v1/runs/run_1"), 0);
+    }
 }
 
 #[tokio::test]

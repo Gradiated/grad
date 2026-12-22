@@ -62,10 +62,10 @@ pub struct PhaseEvent {
 
 impl PhaseEvent {
     pub(crate) fn run_status(&self) -> RunStatus {
-        if matches!(self.phase, RunPhase::Queued | RunPhase::WaitingForCompute) {
-            RunStatus::Queued
-        } else {
-            RunStatus::Running
+        match self.phase {
+            RunPhase::Queued | RunPhase::WaitingForCompute => RunStatus::Queued,
+            RunPhase::Stopping => RunStatus::Cancelled,
+            _ => RunStatus::Running,
         }
     }
 }

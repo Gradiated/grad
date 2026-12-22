@@ -105,6 +105,9 @@ class CliLogin:
             owner = pending.helper_owner
             if time.monotonic() < pending.until or (owner and owner.is_alive() and pending.helper_lock.locked()):
                 return pending
+            if owner is None:
+                # The startup deadline elapsed before the CLI was authorized.
+                pending.retryable = True
         self._publish(pending)
         return None
 

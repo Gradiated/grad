@@ -22,7 +22,7 @@ import httpx
 import grad
 from grad._config import resolve_config
 from grad import _login_cli
-from grad._login import CliLogin, _Renewal
+from grad._login import CliLogin, LoginUnavailable, _Renewal
 from grad._login_cli import _read_output, _windows_cli
 
 
@@ -836,7 +836,7 @@ class HelperTests(unittest.TestCase):
                 if saved:
                     self.assertEqual(follower.result(1), "grada_new")
                 else:
-                    with self.assertRaises(grad.GradConfigError):
+                    with self.assertRaises(LoginUnavailable):
                         follower.result(1)
                 self.assertIsNone(login._pending)
                 with patch.object(login, "_exchange", return_value=("grada_next", 60)):
@@ -1164,7 +1164,7 @@ class HelperTests(unittest.TestCase):
                 self.assertEqual(login.token(deadline=time.monotonic() + 2), "grada_current")
             finally:
                 release.set()
-            with self.assertRaises(grad.GradConfigError):
+            with self.assertRaises(LoginUnavailable):
                 owner.result(2)
             self.assertEqual(login.token(), "grada_current")
             self.assertEqual(exchange.call_count, 2)

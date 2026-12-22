@@ -20,6 +20,58 @@ RUNNING = {"id": "imp_1", "dataset": "logs", "status": "running"}
 COMPLETED = {**RUNNING, "status": "completed", "dataset_version": 2}
 
 
+class ResourceWaitTests(unittest.TestCase):
+    def test_outage_during_status_poll_never_renews_after_backoff_expires(self) -> None:
+        for path, response, wait in [
+            ("GET /v1/datasets/logs", {"id": "ds", "name": "logs", "version": 2, "ready_version": 1},
+             lambda c: c.datasets.wait_ready("logs", timeout=1)),
+            ("POST /v1/datasets/logs/exports", {"id": "export", "status": "queued"},
+             lambda c: c.datasets.download("logs", "unused", timeout=1, poll_interval=0.5)),
+            ("GET /v1/artifact-imports/imp_1", {**RUNNING, "name": "artifact"},
+             lambda c: c.artifacts.wait_import("imp_1", timeout=1)),
+        ]:
+            client, sender, clock = make_client({path: response})
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            with self.subTest(path=path), client, patch.object(
+                client._transport, "_login_for", side_effect=[None, login]
+            ), patch.object(login, "_exchange", side_effect=ConnectionError) as exchange:
+                with self.assertRaises(WaitTimeoutError) as ctx:
+                    wait(client)
+                self.assertIsNotNone(ctx.exception.resource)
+                self.assertEqual(exchange.call_count, 1)
+                self.assertEqual(sender.paths(), [path])
+                self.assertEqual(clock.sleeps, [0.5, 0.5])
+
+    def test_initial_readiness_check_retries_login_within_budget(self) -> None:
+        path = "GET /v1/datasets/logs"
+        client, sender, clock = make_client({path: {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}})
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with client, patch.object(client._transport, "_login_for", return_value=login), patch.object(
+            login, "_exchange", side_effect=[ConnectionError, ("grada_new", 300)]
+        ):
+            self.assertEqual(client.datasets.wait_ready("logs", timeout=1).ready_version, 2)
+        self.assertEqual(sender.paths(), [path])
+        self.assertEqual(clock.sleeps, [0.5])
+
+    def test_expired_budget_skips_initial_status_and_final_artifact_read(self) -> None:
+        path = "GET /v1/artifact-imports/imp_1"
+
+        def complete(_request):
+            clock.now += 1
+            return {**COMPLETED, "name": "artifact", "artifact_id": "art_1"}
+
+        client, sender, clock = make_client({path: complete})
+        with client:
+            with self.assertRaises(WaitTimeoutError):
+                client.datasets.wait_ready("logs", timeout=0)
+            with self.assertRaises(WaitTimeoutError):
+                client.artifacts.wait_import("imp_1", timeout=0)
+            with self.assertRaises(WaitTimeoutError) as ctx:
+                client.artifacts.wait_import("imp_1", timeout=1)
+        self.assertEqual(ctx.exception.resource.status, "completed")
+        self.assertEqual(sender.paths(), [path])
+
+
 class ImportWaitTests(unittest.TestCase):
     def test_import_wait_retries_only_temporary_login_failures(self) -> None:
         for failure, retry in [(ConnectionError, True), (TimeoutError, True), (FileNotFoundError, False), (ValueError, False)]:
