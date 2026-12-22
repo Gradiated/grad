@@ -3263,9 +3263,23 @@ async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
         &[&source, &sha, &(bytes.len() as i64)]).await.unwrap();
     drop(client);
 
+    let size = bytes.len() as u64;
+    let legacy = format!("legacy/{sha}.grad.tar.gz");
+    for (key, len) in [
+        (&legacy, size),
+        (&dest, size),
+        (&source, 5 * 1024 * 1024 * 1024 + 1),
+    ] {
+        assert_eq!(
+            s.pin_serving_release("w", "export", key, &digest, len)
+                .await
+                .unwrap(),
+            *key
+        );
+    }
     // A failed copy must leave the export downloadable at its original key.
     assert!(s
-        .pin_serving_release("w", "export", &source, &digest)
+        .pin_serving_release("w", "export", &source, &digest, size)
         .await
         .is_err());
     assert_eq!(
@@ -3274,27 +3288,44 @@ async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
     );
     objects.put(&source, bytes.to_vec()).await.unwrap();
     assert!(s
-        .pin_serving_release("other", "export", &source, &digest)
+        .pin_serving_release("other", "export", &source, &digest, size)
         .await
         .is_err());
     assert!(s
-        .pin_serving_release("w", "export", &source, &[0; 32])
+        .pin_serving_release("w", "export", &source, &[0; 32], size)
         .await
         .is_err());
     assert!(s
-        .pin_serving_release("w", "other", &source, &digest)
+        .pin_serving_release("w", "other", &source, &digest, size)
         .await
         .is_err());
     assert!(objects.head(&dest).await.is_err());
 
-    let pin = || s.pin_serving_release("w", "export", &source, &digest);
+    let pin = || s.pin_serving_release("w", "export", &source, &digest, size);
     let (a, b) = tokio::join!(pin(), pin());
     assert_eq!(a.unwrap(), dest);
     assert_eq!(b.unwrap(), dest);
-    objects.delete(&source).await.unwrap();
-    assert_eq!(s.artifact_key("w", "export").await.unwrap().unwrap(), dest);
+    assert_eq!(
+        s.artifact_key("w", "export").await.unwrap().unwrap(),
+        source
+    );
     assert_eq!(pin().await.unwrap(), dest);
+    // Simulate a sweep long after the worker lease and orphan grace period.
+    let foreign = format!("artifacts/other/{sha}");
+    objects.put(&foreign, bytes.to_vec()).await.unwrap();
+    for key in [&source, &dest, &foreign] {
+        std::fs::File::open(db.blobs.path().join(key))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert_eq!(objects.get(&source).await.unwrap(), bytes);
     assert_eq!(objects.get(&dest).await.unwrap(), bytes);
+    assert!(matches!(
+        objects.head(&foreign).await,
+        Err(StoreError::NotFound)
+    ));
     db.cleanup().await;
 }
 

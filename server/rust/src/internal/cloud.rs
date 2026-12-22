@@ -68,7 +68,8 @@ async fn resolve(
     Path((ws, id)): Path<(String, String)>,
 ) -> Result<impl IntoResponse> {
     identifier(&ws)?;
-    crate::cloud::service(&s, &headers, &ws, &["artifacts:read", "artifacts:pin"]).await?;
+    let scope =
+        crate::cloud::service(&s, &headers, &ws, &["artifacts:pin", "artifacts:read"]).await?;
     let missing = || Problem::missing("Artifact", "artifact_not_found", &id);
     let artifact = s.store.artifact(&ws, &id).await?.ok_or_else(missing)?;
     if artifact["format"] == "reference" {
@@ -107,10 +108,13 @@ async fn resolve(
     if artifact["sha256"] != hex::encode(sha) {
         return Err(mismatch());
     }
-    let key = s
-        .store
-        .pin_serving_release(&ws, release_id, &key, &sha)
-        .await?;
+    let key = if scope == "artifacts:pin" {
+        s.store
+            .pin_serving_release(&ws, release_id, &key, &sha, bytes)
+            .await?
+    } else {
+        key
+    };
     let url = match objects.signed_get_for(&key, 900).await? {
         Some(url) => url,
         None => crate::uploads::get_url(&s, &key).await?,

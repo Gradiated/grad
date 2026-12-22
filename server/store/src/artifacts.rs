@@ -68,52 +68,49 @@ impl Store {
             .transpose()
     }
 
-    /// Serving can read releases under artifacts/ only. Pin a verified trainer
-    /// export on first publish, including exports created before this change.
+    /// Materialize a verified trainer export under the serving role's prefix.
+    /// The release still owns its job key for existing downloads and worker leases.
     pub async fn pin_serving_release(
         &self,
         workspace: &str,
         id: &str,
         source: &str,
         digest: &[u8; 32],
+        bytes: u64,
     ) -> Result<String, StoreError> {
+        // Cloud rejects larger bundles before accessing storage. Preserve the
+        // original download URL for those and for non-job releases.
+        const MAX_SERVING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        if bytes > MAX_SERVING_BYTES || !source.starts_with("ws/") {
+            return Ok(source.to_owned());
+        }
         let ws = crate::workspace_key(workspace);
         let sha = hex::encode(digest);
-        let dest = format!("artifacts/{ws}/{sha}");
-        if source == dest {
-            return Ok(dest);
-        }
-        if !source.starts_with(&format!("ws/{ws}/jobs/")) {
+        if !source.starts_with(&format!("ws/{ws}/")) {
             return Err(StoreError::InvalidRecord);
         }
-
-        let mut client = self.db().await?;
-        let tx = client.transaction().await?;
-        let row = tx
+        if !source.starts_with(&format!("ws/{ws}/jobs/")) {
+            return Ok(source.to_owned());
+        }
+        self.db()
+            .await?
             .query_opt(
-                "SELECT storage_key FROM grad_artifacts WHERE workspace_id=$1 AND id=$2
-             AND kind='release' AND sha256=$3 FOR UPDATE",
-                &[&workspace, &id, &sha],
+                "SELECT 1 FROM grad_artifacts WHERE workspace_id=$1 AND id=$2
+             AND kind='release' AND sha256=$3 AND storage_key=$4 AND size_bytes=$5",
+                &[&workspace, &id, &sha, &source, &(bytes as i64)],
             )
             .await?
             .ok_or(StoreError::NotFound)?;
-        let current: &str = row.try_get(0)?;
-        if current == dest {
-            // A concurrent publication already pinned this release.
-            return Ok(dest);
-        }
-        if current != source {
-            return Err(StoreError::Conflict);
-        }
 
-        crate::maintenance::protect_blob(&tx, &dest).await?;
-        self.objects()?.copy(source, &dest).await?;
-        tx.execute(
-            "UPDATE grad_artifacts SET storage_key=$3 WHERE workspace_id=$1 AND id=$2",
-            &[&workspace, &id, &dest],
-        )
-        .await?;
-        tx.commit().await?;
+        // Concurrent publishers copy the same immutable bytes. No checkout or
+        // row lock spans storage I/O. referenced.sql keeps both keys live.
+        let dest = format!("artifacts/{ws}/{sha}");
+        let objects = self.objects()?;
+        match objects.head(&dest).await {
+            Ok(size) if size == bytes => (),
+            Ok(_) | Err(StoreError::NotFound) => objects.copy(source, &dest).await?,
+            Err(e) => return Err(e),
+        }
         Ok(dest)
     }
 
