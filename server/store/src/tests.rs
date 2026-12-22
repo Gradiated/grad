@@ -2125,10 +2125,12 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        s.metrics_snapshot(false).await.unwrap().kinds["train"].queued_gpu_gb,
-        140.
-    );
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    let eligible = &snapshot.kinds["train"];
+    assert_eq!(eligible.queued_gpu_gb, 140.);
+    assert_eq!(eligible.jobs["queued"], 1);
+    assert_eq!(eligible.open, 1);
+    assert_eq!(eligible.over_limit, 0);
     client
         .execute(
             "UPDATE grad_jobs SET failed_attempts=0 WHERE id=$1",
@@ -2200,10 +2202,12 @@ async fn queue_admission_and_fair_claims_across_replicas() {
          VALUES ('expired','a','trainer','running',1,3,'{}',120,now()-interval '1 second',now(),now()),
                 ('ready','a','trainer','queued',0,3,'{}',16,NULL,now(),now())"
     ).await.unwrap();
-    assert_eq!(
-        s.metrics_snapshot(false).await.unwrap().kinds["trainer"].queued_gpu_gb,
-        16.
-    );
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    let eligible = &snapshot.kinds["trainer"];
+    assert_eq!(eligible.queued_gpu_gb, 16.);
+    assert_eq!(eligible.jobs["queued"], 1);
+    assert_eq!(eligible.open, 1);
+    assert_eq!(eligible.over_limit, 0);
     db.cleanup().await;
 }
 

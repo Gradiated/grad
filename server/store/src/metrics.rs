@@ -442,10 +442,6 @@ impl Store {
                      AND (j.payload->>'eval_retry_at')::timestamptz>now() THEN 'rate_limited'
                    WHEN j.status='queued' AND p.phase='waiting_for_compute' THEN 'waiting_for_compute' ELSE j.status END AS state,
               j.id, j.created_at, j.min_gpu_memory_gb,
-              -- Match recover_training_leases and interrupt(LeaseLost). Expired trainers fail.
-              j.waiting_on IS NULL AND (j.status='queued' OR
-                (j.kind='train' AND j.status='running' AND j.lease_expires_at<=now()
-                 AND j.failed_attempts+1<j.max_attempts AND j.preemptions<$3)) AS gpu_candidate,
               j.workspace_id, CASE WHEN j.kind='eval' AND j.status='queued'
                   THEN greatest(j.updated_at,(j.payload->>'eval_retry_at')::timestamptz)
                   ELSE j.updated_at END AS updated_at,
@@ -453,7 +449,12 @@ impl Store {
             FROM grad_jobs j LEFT JOIN LATERAL (
                 SELECT e.payload->>'phase' AS phase FROM grad_job_events e WHERE e.job_id=j.id AND e.type='phase' ORDER BY e.seq DESC LIMIT 1
             ) p ON j.status='queued'
-            WHERE j.status IN ('queued','running','awaiting_outputs','awaiting_scores') OR j.worker_id IS NOT NULL
+            WHERE (j.status IN ('queued','running','awaiting_outputs','awaiting_scores') OR j.worker_id IS NOT NULL)
+              -- Match remote lease recovery before counting queued jobs or sizing GPUs.
+              -- Local claims can fail an expired run sooner based on its attempt number.
+              AND NOT (j.status='running' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at<=now()
+                AND (j.kind='trainer' OR (j.kind='train' AND
+                  (j.failed_attempts+1>=j.max_attempts OR j.preemptions>=$3))))
         ), grouped AS (
             SELECT pool,kind,state,workspace_id,count(*) AS n,
               count(*) FILTER(WHERE state IN ('queued','waiting_for_compute') OR leased) AS open,
@@ -467,7 +468,7 @@ impl Store {
         ), ranked AS (
             SELECT pool, workspace_id, min_gpu_memory_gb,
               row_number() OVER (PARTITION BY pool,workspace_id ORDER BY created_at,id COLLATE \"C\") AS position
-            FROM jobs WHERE pool IN ('train','trainer') AND gpu_candidate
+            FROM jobs WHERE pool IN ('train','trainer') AND state IN ('queued','waiting_for_compute')
         ), gpu AS (
             SELECT pool, workspace_id, max(min_gpu_memory_gb) AS gpu_gb
             FROM ranked JOIN demand USING(pool,workspace_id)
