@@ -28,6 +28,9 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "fork",
             "papers",
             "train",
+            "infer",
+            "capabilities",
+            "target",
             "serve",
             "runs",
             "projects",
@@ -355,6 +358,22 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: ConfigCmd,
     },
 
+    /// Generate one answer from a catalog model (prompt argument or piped stdin)
+    Infer(InferArgs),
+    /// Show or change the default inference target without logging out
+    Target {
+        /// Persist this target for future inference
+        #[arg(value_enum)]
+        target: Option<InferenceTarget>,
+    },
+    /// Inspect supported inference models and limits
+    Capabilities {
+        /// Limit results to this model ID
+        #[arg(long)]
+        model: Option<String>,
+        #[command(flatten)]
+        target: TargetArgs,
+    },
     /// List and inspect trainable base models
     #[command(aliases = ["model", "base-models"])]
     Models {
@@ -947,11 +966,85 @@ pub enum ConfigCmd {
     Path,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum InferenceTarget {
+    Local,
+    Cloud,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct TargetArgs {
+    /// Use the local runtime for this request
+    #[arg(long, conflicts_with = "cloud")]
+    pub local: bool,
+    /// Use Gradiated Cloud for this request
+    #[arg(long)]
+    pub cloud: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DownloadArgs {
+    /// Only use installed dependencies and weights
+    #[arg(long)]
+    pub offline: bool,
+    /// Limit uncached model downloads in decimal GB
+    #[arg(long)]
+    pub max_download_gb: Option<f64>,
+}
+
+#[derive(Args, Debug)]
+pub struct InferArgs {
+    /// Model ID, for example qwen/qwen3.5-0.8b
+    pub model: String,
+    /// One user message (reads stdin if omitted)
+    pub prompt: Option<String>,
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub download: DownloadArgs,
+    /// Maximum number of generated tokens
+    #[arg(long,default_value_t=128,value_parser=clap::value_parser!(u32).range(1..=32768))]
+    pub max_tokens: u32,
+    /// Sampling temperature from 0 (greedy) to 2
+    #[arg(long, default_value_t = 0.0)]
+    pub temperature: f64,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum ModelsCmd {
-    /// List the server's model catalog
+    /// Download a supported base model for local use
+    Pull {
+        /// Catalog model ID
+        model: String,
+        #[command(flatten)]
+        download: DownloadArgs,
+    },
+    /// Find supported inference models by name
+    Search {
+        /// Case-insensitive substring
+        query: String,
+    },
+    /// Estimate which local models fit the selected device
+    Recommend {},
+    /// Remove Grad-managed files for one model (preview without --yes)
+    Remove {
+        /// Catalog model ID
+        model: String,
+        /// Apply the removal instead of previewing
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove obsolete Grad-managed revisions (preview without --yes)
+    Prune {
+        /// Apply the removal instead of previewing
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List the server catalog, or supported inference models with --local or --cloud
     #[command(alias = "ls")]
     List {
+        #[command(flatten)]
+        target: TargetArgs,
         /// Only models that support this recipe
         #[arg(long, value_name = "RECIPE")]
         recipe: Option<String>,
@@ -959,7 +1052,9 @@ pub enum ModelsCmd {
     /// Get one catalog model
     #[command(aliases = ["show", "inspect"])]
     Get {
-        /// Model id (e.g. qwen/qwen3-8b)
+        #[command(flatten)]
+        target: TargetArgs,
+        /// Model id (e.g. qwen/qwen3.5-0.8b)
         model: String,
     },
 }

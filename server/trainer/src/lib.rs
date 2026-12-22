@@ -56,7 +56,7 @@ pub fn python(cache: &Path) -> io::Result<Command> {
     let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
         Command::new(python)
     } else {
-        let mut uv = Command::new(uv::resolve(cache)?);
+        let mut uv = Command::new(uv::resolve(cache, false)?);
         uv.args([
             "run",
             "--no-project",
@@ -162,6 +162,15 @@ fn device_selector<'a>(requested: Option<&'a str>, inherited: Option<&'a str>) -
 
 /// Start Python isolated from the working directory. Credentials and data travel on stdin.
 pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Result<Command> {
+    command_with_offline(cache, device, runtime, false)
+}
+
+pub fn command_with_offline(
+    cache: &Path,
+    device: Option<&str>,
+    runtime: Runtime,
+    offline: bool,
+) -> io::Result<Command> {
     let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
     let mut device = device_selector(device, inherited.as_deref());
     let backend = Backend::parse(device)?;
@@ -188,7 +197,7 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
         } else {
             "3.13"
         };
-        let mut uv = Command::new(uv::resolve(cache)?);
+        let mut uv = Command::new(uv::resolve(cache, offline)?);
         uv.args(["run", "--no-project", "--no-config", "--python", python]);
         // Preview can ask Metal directly. A worker probe still needs to
         // exercise PyTorch and its optimizer before advertising GPU support.
@@ -211,6 +220,11 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
         .env("GRAD_TRAINER_DEVICE", device)
         .args(["-I", "-B", "-c", ENTRY_POINT])
         .arg(trainer);
+    if offline {
+        cmd.env("UV_OFFLINE", "1")
+            .env("HF_HUB_OFFLINE", "1")
+            .env("GRAD_OFFLINE", "1");
+    }
     if metal_preview {
         cmd.arg("--metal-preview");
     }

@@ -223,8 +223,15 @@ async fn login_api_key(
     file.profiles.insert(name.clone(), profile);
     if name == DEFAULT_PROFILE {
         file.default_profile = None;
+        if base_url == DEFAULT_BASE_URL {
+            file.extra.insert("inference_target".into(), "cloud".into());
+        }
     }
     file.save(&path)?;
+    if name == DEFAULT_PROFILE && base_url == DEFAULT_BASE_URL {
+        ctx.out
+            .line("Inference target: cloud (use grad target local to switch back)");
+    }
     tighten_config_dir(&path);
     let out = &ctx.out;
     out.line(format!(
@@ -374,8 +381,15 @@ async fn login_oauth(
     file.profiles.insert(name.clone(), profile);
     if name == DEFAULT_PROFILE {
         file.default_profile = None;
+        if base_url == DEFAULT_BASE_URL {
+            file.extra.insert("inference_target".into(), "cloud".into());
+        }
     }
     file.save(&path)?;
+    if name == DEFAULT_PROFILE && base_url == DEFAULT_BASE_URL {
+        ctx.out
+            .line("Inference target: cloud (use grad target local to switch back)");
+    }
     tighten_config_dir(&path);
 
     let out = &ctx.out;
@@ -497,6 +511,9 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
         _ => false,
     };
     if removed {
+        if name == DEFAULT_PROFILE {
+            file.extra.insert("inference_target".into(), "local".into());
+        }
         let empty = file
             .profiles
             .get(&name)

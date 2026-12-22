@@ -57,6 +57,27 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     )
 });
 
+/// Text generation bases currently shared by the direct runtime and hosted pools.
+pub fn inference_models() -> Vec<Value> {
+    CATALOG
+        .0
+        .iter()
+        .filter(|model| {
+            matches!(
+                model["id"].as_str(),
+                Some(
+                    "qwen/qwen3.5-0.8b"
+                        | "qwen/qwen3.5-2b"
+                        | "qwen/qwen3.5-4b"
+                        | "qwen/qwen3.5-9b"
+                        | "qwen/qwen3.8-27b"
+                )
+            )
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn models(include_dev: bool) -> Vec<Value> {
     Catalog::configured(include_dev, None)
         .expect("built-in catalog")

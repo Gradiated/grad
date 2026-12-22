@@ -312,6 +312,19 @@ We've implemented popular training methods for you using the Trainer API:
 
 See more in the [paper library](https://gradiated.com/papers).
 
+## Run a text model
+
+```sh
+grad models list --local
+grad models recommend
+grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local
+echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --json
+```
+
+A fresh install runs locally. The first call prepares the existing Python runtime and downloads verified weights. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+
+`grad target` shows where inference runs. Signing in to Cloud with `grad login` selects Cloud, and an API key alone selects Cloud when no choice is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Training keeps its existing profile behavior.
+
 ## Train locally
 
 Install the Grad release. The Rust CLI includes the training planner and Python trainer sources. Grad reuses uv when available. On Linux and macOS (x86-64 or arm64), it downloads a checksum-verified copy if needed, then caches Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.

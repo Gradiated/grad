@@ -56,3 +56,15 @@ grad feedback \
 - In a paginated call, pass `next_cursor` back as `cursor` with the same filters. Stop when it is null or absent. Use `tail_cursor` to poll for new metrics or events.
 - Use stable IDs in automation. For a write that supports `idempotency_key`, persist a key per intended operation and reuse it with the same input after a timeout.
 - Use `grad docs auth` for a headless credential and `grad whoami --json` to check the selected server and workspace before writing.
+
+## One-shot inference
+
+Check `grad target --json` before sending a prompt. Fresh installs default to local. Cloud login or a configured Cloud API key can select paid inference. Use `--local` or `--cloud` to choose for one request. `grad target local` persists a local choice without logging out.
+
+Use `grad capabilities --local --json` for supported text models and `grad models recommend --json` for estimated memory fit. The first local request prepares the Python runtime and downloads missing weights. Set `--max-download-gb` to bound uncached model bytes. Use `--local --offline` to require an installed runtime and cached model.
+
+```sh
+printf '%s' 'What is two plus two?' | grad infer qwen/qwen3.5-0.8b --local --json
+```
+
+Read the answer from `data.text` on stdout. Download progress is JSON Lines on stderr in machine mode. A completed transfer can still be followed by a failed inference. Check the command exit status and final envelope. Avoid retrying a Cloud request when its usage is unknown.

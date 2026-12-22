@@ -1121,15 +1121,25 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             target_mode_override: Some("none"),
             ..Default::default()
         },
+        Command::Infer(_) | Command::Target { .. } | Command::Capabilities { .. } => CommandMeta {
+            skip_telemetry: true,
+            ..Default::default()
+        },
         Command::Models { action } => CommandMeta {
             command: match action {
                 ModelsCmd::List { .. } => "models list",
                 ModelsCmd::Get { .. } => "models get",
+                _ => {
+                    return CommandMeta {
+                        skip_telemetry: true,
+                        ..Default::default()
+                    }
+                }
             },
             command_group: "train",
             recipe: match action {
-                ModelsCmd::List { recipe } => normalize_recipe(recipe.as_deref()),
-                ModelsCmd::Get { .. } => None,
+                ModelsCmd::List { recipe, .. } => normalize_recipe(recipe.as_deref()),
+                _ => None,
             },
             ..Default::default()
         },
