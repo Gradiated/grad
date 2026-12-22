@@ -235,6 +235,15 @@ class HelperTests(unittest.TestCase):
             hardlink = Path(home) / "hardlink.json"
             os.link(path, hardlink)
             self.assertIsNone(resolve_config(config_path=hardlink, require_key=False).login_session)
+            variant = path.with_suffix(".JSON")
+            if variant.exists():
+                self.assertEqual(resolve_config(config_path=variant).login_session, "fixture-session")
+            else:
+                os.link(path, variant)
+                self.assertIsNone(resolve_config(config_path=variant, require_key=False).login_session)
+                # Simulate both spellings resolving to a single directory entry on macOS.
+                with patch.object(Path, "iterdir", return_value=iter([path])):
+                    self.assertEqual(resolve_config(config_path=variant).login_session, "fixture-session")
 
     def test_passwd_home_is_only_a_fallback_for_saved_keys(self):
         with (

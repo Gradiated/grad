@@ -44,9 +44,21 @@ def _is_cli_config(path: Path) -> bool:
     cli_path = _cli_config_path(os.environ)
     if cli_path is None:
         return False
+    if str(path) == str(cli_path):
+        return True
     try:
-        # A hard link stops following the CLI file after an atomic save.
-        return path == cli_path or path.resolve(strict=True) == cli_path.resolve(strict=True)
+        # Atomic saves replace one directory entry, leaving other hard links stale.
+        target = path.resolve(strict=True)
+        cli = cli_path.resolve(strict=True)
+        if not target.parent.samefile(cli.parent):
+            return False
+        if target.name == cli.name:
+            return True
+        name = cli.name.casefold()
+        if target.name.casefold() != name or not target.samefile(cli):
+            return False
+        # A case-insensitive alias has just one spelling in the directory.
+        return sum(entry.name.casefold() == name for entry in cli.parent.iterdir()) == 1
     except (OSError, RuntimeError):
         return False
 

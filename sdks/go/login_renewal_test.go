@@ -331,6 +331,26 @@ func TestLoginConfigAlias(t *testing.T) {
 	if !isCLIConfig(alias) || isCLIConfig(copy) || isCLIConfig(hardlink) {
 		t.Fatal("only aliases of the CLI file should qualify for login")
 	}
+
+	dirLink := filepath.Join(t.TempDir(), "config-dir")
+	if err := os.Symlink(home, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dirLink)
+	t.Setenv("PWD", dirLink)
+	if !isCLIConfig("gradiated/config.json") {
+		t.Error("relative config from symlinked working directory rejected")
+	}
+	variant := filepath.Join(home, "gradiated", "config.JSON")
+	if _, err := os.Stat(variant); err == nil {
+		if !isCLIConfig(variant) {
+			t.Error("case alias on a case-insensitive filesystem rejected")
+		}
+	} else if err := os.Link(path, variant); err != nil {
+		t.Fatal(err)
+	} else if isCLIConfig(variant) {
+		t.Error("separate hard link differing only by case accepted")
+	}
 }
 
 func TestLoginLocalFailuresAfterConfirmation(t *testing.T) {

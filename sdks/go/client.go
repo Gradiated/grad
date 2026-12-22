@@ -253,20 +253,50 @@ func isCLIConfig(path string) bool {
 	if path == cli {
 		return true
 	}
-	// A hard link stops following the CLI file after an atomic save.
-	canonical := func(name string) (string, error) {
-		resolved, err := filepath.EvalSymlinks(name)
-		if err != nil {
-			return "", err
-		}
-		return filepath.Abs(resolved)
-	}
-	file, err := canonical(path)
+	// Compare directory entries, not just file IDs. An atomic save replaces
+	// the CLI entry without updating any other hard links.
+	file, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return false
 	}
-	other, err := canonical(cli)
-	return err == nil && file == other
+	other, err := filepath.EvalSymlinks(cli)
+	if err != nil {
+		return false
+	}
+	// Stat resolves relative paths against the actual cwd even with a symlinked PWD.
+	dir := filepath.Dir(file)
+	if !sameConfigObject(dir, filepath.Dir(other)) {
+		return false
+	}
+	name, want := filepath.Base(file), filepath.Base(other)
+	if name == want {
+		return true
+	}
+	if !strings.EqualFold(name, want) || !sameConfigObject(file, other) {
+		return false
+	}
+	// A case-insensitive lookup has one spelling in the directory. Separate
+	// hard links differing only in case have two.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	matches := 0
+	for _, entry := range entries {
+		if strings.EqualFold(name, entry.Name()) {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
+func sameConfigObject(a, b string) bool {
+	left, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(b)
+	return err == nil && os.SameFile(left, right)
 }
 
 func readProfile(path, profile string, explicitFile, explicitProfile bool) (configProfile, error) {
