@@ -2,13 +2,24 @@ mod transfers;
 mod upload;
 pub use upload::SignedUpload;
 
-use crate::{Store, StoreError};
+use crate::{
+    metrics::{LIST_OLDER, PUT, STORAGE_OPS},
+    Store, StoreError,
+};
+use futures_util::{stream::BoxStream, Stream, StreamExt};
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder},
     path::Path,
-    ObjectStore,
+    ObjectMeta, ObjectStore,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Instant,
+};
 
 #[derive(Clone)]
 pub enum Objects {
@@ -23,6 +34,8 @@ pub struct S3Clients {
     internal: Arc<AmazonS3>,
     public: Arc<AmazonS3>,
     http: reqwest::Client,
+    /// object_store's per-request timeout, unless disabled.
+    timeout: Option<std::time::Duration>,
 }
 impl S3Clients {
     fn new(builder: AmazonS3Builder, public_endpoint: Option<String>) -> Result<Self, StoreError> {
@@ -30,6 +43,13 @@ impl S3Clients {
             .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
             .unwrap_or_else(|| "us-east-1".to_owned());
         let http = build_http_client(&builder)?;
+        // object_store's default client options carry a 30 s timeout, so
+        // there's a value here unless it was disabled.
+        let timeout = builder
+            .get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(
+                object_store::ClientConfigKey::Timeout,
+            ))
+            .and_then(|value| humantime::parse_duration(&value).ok());
         let internal = Arc::new(
             builder
                 .clone()
@@ -51,6 +71,7 @@ impl S3Clients {
             internal,
             public,
             http,
+            timeout,
         })
     }
 }
@@ -99,8 +120,8 @@ impl Store {
                         .with_allow_http(endpoint.starts_with("http://"))
                         .with_endpoint(endpoint);
                 }
-                let clients = S3Clients::new(builder, std::env::var("S3_PUBLIC_ENDPOINT").ok())?;
-                self.objects = Some(Objects::S3(Arc::new(clients)));
+                let public = std::env::var("S3_PUBLIC_ENDPOINT").ok();
+                self.objects = Some(Objects::s3(builder, public)?);
             }
         }
         Ok(self)
@@ -112,11 +133,310 @@ fn err(e: object_store::Error) -> StoreError {
         _ => StoreError::Storage,
     }
 }
+
+/// A missing object is an answer, not a storage failure, where a key can be
+/// missing. A put or a listing gets a 404 only from a missing bucket, so
+/// those count, as in the TypeScript server. Nothing here asks the store to
+/// refuse an existing key, so "already exists" never arises.
+fn unexpected(op: &str, e: &StoreError) -> bool {
+    !matches!(e, StoreError::NotFound) || op == PUT || op == LIST_OLDER
+}
+
+/// Why an observed call failed. A local file the call reads (`Local`) is not
+/// the store, so only `Store` failures count.
+enum Failure {
+    Store(StoreError),
+    Local(StoreError),
+    /// A missing bucket answers 404 like a missing key. Callers still see
+    /// NotFound, with nothing about the bucket, but it counts.
+    NoBucket,
+    /// The store couldn't be opened (a storage directory), so no request
+    /// was made: it counts, without a duration sample.
+    Unopened(StoreError),
+    /// Failed on a local file after the call had already reached the store:
+    /// timed, but not counted as the store's failure.
+    Reached(StoreError),
+}
+
+impl From<StoreError> for Failure {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl Failure {
+    fn local(e: std::io::Error) -> Self {
+        Self::Local(e.into())
+    }
+    fn into_error(self) -> StoreError {
+        match self {
+            Self::Store(e) | Self::Local(e) | Self::Unopened(e) | Self::Reached(e) => e,
+            Self::NoBucket => StoreError::NotFound,
+        }
+    }
+}
+
+/// S3 names a missing bucket in the 404's body, which object_store keeps.
+/// A HEAD has no body, so its missing bucket looks like a missing key.
+fn no_bucket(e: &object_store::Error) -> bool {
+    matches!(e, object_store::Error::NotFound { source, .. }
+        if source.to_string().contains("<Code>NoSuchBucket</Code>"))
+}
+
+/// The store's error in an observed call.
+fn failure(e: object_store::Error) -> Failure {
+    if no_bucket(&e) {
+        Failure::NoBucket
+    } else {
+        Failure::Store(err(e))
+    }
+}
+
+/// One object storage call. Once it finishes, it's observed on
+/// grad_storage_operation_duration_seconds and, if the store failed it,
+/// counted on grad_storage_operation_errors_total. A call dropped before it
+/// finishes (its caller timed out, disconnected or lost a lease) has no
+/// outcome: it counts on grad_storage_operations_cancelled_total instead,
+/// with no duration, as Postgres queries do.
+struct Call {
+    op: &'static str,
+    start: Instant,
+    finished: bool,
+    failed: bool,
+    /// Failed on a local file, not the store: not observed.
+    local: bool,
+}
+
+impl Call {
+    fn start(op: &'static str) -> Self {
+        Self {
+            op,
+            start: Instant::now(),
+            finished: false,
+            failed: false,
+            local: false,
+        }
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        if !self.finished {
+            crate::metrics::cancel_storage(self.op);
+        } else if !self.local {
+            let seconds = self.start.elapsed().as_secs_f64();
+            crate::metrics::observe_storage(self.op, seconds, self.failed);
+        }
+    }
+}
+
+async fn observe<T>(
+    op: &'static str,
+    call: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, StoreError> {
+    let mut timer = Call::start(op);
+    let result = call.await;
+    timer.finished = true;
+    match &result {
+        Ok(_) => (),
+        Err(Failure::Store(e)) => timer.failed = unexpected(op, e),
+        Err(Failure::NoBucket) => timer.failed = true,
+        Err(Failure::Local(_)) => timer.local = true,
+        Err(Failure::Unopened(_)) => {
+            timer.local = true;
+            crate::metrics::count_storage_error(op);
+        }
+        Err(Failure::Reached(_)) => (),
+    }
+    result.map_err(Failure::into_error)
+}
+
+/// Every object under some prefixes.
+pub(crate) type Listing = BoxStream<'static, Result<ObjectMeta, StoreError>>;
+
+/// One prefix's listing. On S3, each page it waits for, its empty last one
+/// too, is one call: one request. A storage directory makes no requests, so
+/// its whole walk of the prefix is one call, timed by the time spent waiting
+/// on it (the sweep's pauses between ticks aren't). A listing dropped before
+/// it ends is cancelled.
+struct Pages {
+    op: &'static str,
+    entries: BoxStream<'static, object_store::Result<ObjectMeta>>,
+    page: Option<Call>,
+    /// For a directory: the walk's wait so far, and when the current wait began.
+    walk: Option<(std::time::Duration, Option<Instant>)>,
+    ended: bool,
+}
+
+fn pages(
+    lists: Vec<BoxStream<'static, object_store::Result<ObjectMeta>>>,
+    op: &'static str,
+    walk: bool,
+) -> Listing {
+    let pages = lists.into_iter().map(move |entries| Pages {
+        op,
+        entries,
+        page: None,
+        walk: walk.then_some((std::time::Duration::ZERO, None)),
+        ended: false,
+    });
+    futures_util::stream::iter(pages).flatten().boxed()
+}
+
+impl Stream for Pages {
+    type Item = Result<ObjectMeta, StoreError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = this
+            .entries
+            .poll_next_unpin(cx)
+            .map(|entry| entry.map(|e| e.map_err(failure)));
+        let failed = match &poll {
+            Poll::Ready(Some(Err(Failure::NoBucket))) => true,
+            Poll::Ready(Some(Err(Failure::Store(e)))) => unexpected(this.op, e),
+            _ => false,
+        };
+        let ends = failed || matches!(poll, Poll::Ready(None));
+        if let Some((waited, since)) = &mut this.walk {
+            match &poll {
+                Poll::Pending => {
+                    since.get_or_insert_with(Instant::now);
+                }
+                Poll::Ready(_) => {
+                    if let Some(since) = since.take() {
+                        *waited += since.elapsed();
+                    }
+                    if ends && !this.ended {
+                        this.ended = true;
+                        let seconds = waited.as_secs_f64();
+                        crate::metrics::observe_storage(this.op, seconds, failed);
+                    }
+                }
+            }
+        } else {
+            match &poll {
+                Poll::Pending => {
+                    this.page.get_or_insert_with(|| Call::start(this.op));
+                }
+                // An entry already fetched with its page is no call of its own.
+                Poll::Ready(_) => match this.page.take() {
+                    Some(mut call) => (call.finished, call.failed) = (true, failed),
+                    // Failed without a request to time: count it, with no duration.
+                    None if failed => crate::metrics::count_storage_error(this.op),
+                    None => (),
+                },
+            }
+            this.ended |= ends;
+        }
+        poll.map(|entry| entry.map(|e| e.map_err(Failure::into_error)))
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // A page's own call counts itself cancelled when dropped.
+        if self.walk.is_some() && !self.ended {
+            crate::metrics::cancel_storage(self.op);
+        }
+    }
+}
+
+/// An object's bytes after getStream opened it. A read error counts as a
+/// failed getStream, unless the reader had stayed away longer than the store
+/// client's request timeout just before it: then the client cut the request
+/// short for the reader, and it counts as cancelled, as does a stream dropped
+/// before its end. A deleted object is an answer, a missing bucket isn't.
+struct Body {
+    op: &'static str,
+    bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
+    /// The store client's request timeout, if it has one.
+    timeout: Option<std::time::Duration>,
+    /// When the reader last got bytes, or the object opened.
+    handed: Instant,
+    /// The reader's current read has begun.
+    reading: bool,
+    /// The reader stayed away longer than `timeout` before its current read.
+    stalled: bool,
+    /// The stream failed or ended.
+    settled: bool,
+}
+
+impl Body {
+    fn new(
+        op: &'static str,
+        bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
+        timeout: Option<std::time::Duration>,
+    ) -> Self {
+        Self {
+            op,
+            bytes,
+            timeout,
+            handed: Instant::now(),
+            reading: false,
+            stalled: false,
+            settled: false,
+        }
+    }
+}
+
+impl Stream for Body {
+    type Item = object_store::Result<bytes::Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if !this.reading {
+            this.reading = true;
+            let away = this.handed.elapsed();
+            this.stalled = this.timeout.is_some_and(|timeout| away > timeout);
+        }
+        let poll = this.bytes.poll_next_unpin(cx);
+        match &poll {
+            Poll::Ready(Some(Ok(_))) => (this.handed, this.reading) = (Instant::now(), false),
+            Poll::Ready(Some(Err(e))) if !this.settled => {
+                this.settled = true;
+                let deleted = matches!(e, object_store::Error::NotFound { .. }) && !no_bucket(e);
+                if this.stalled && !deleted {
+                    crate::metrics::cancel_storage(this.op);
+                } else if !deleted {
+                    crate::metrics::count_storage_error(this.op);
+                }
+            }
+            Poll::Ready(None) => this.settled = true,
+            _ => (),
+        }
+        poll
+    }
+}
+
+impl Drop for Body {
+    fn drop(&mut self) {
+        if !self.settled {
+            crate::metrics::cancel_storage(self.op);
+        }
+    }
+}
+
 impl Objects {
     pub fn local(root: PathBuf) -> Self {
         Self::Local(root)
     }
-    pub(crate) fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
+    /// An S3 bucket; `public_endpoint` signs the links clients follow.
+    pub fn s3(
+        builder: AmazonS3Builder,
+        public_endpoint: Option<String>,
+    ) -> Result<Self, StoreError> {
+        Ok(Self::S3(Arc::new(S3Clients::new(
+            builder,
+            public_endpoint,
+        )?)))
+    }
+    /// The store, for an observed call.
+    fn open(&self) -> Result<Arc<dyn ObjectStore>, Failure> {
+        self.client().map_err(Failure::Unopened)
+    }
+    /// Only this module calls the bucket, so every call is observed.
+    fn client(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
         match self {
             Self::S3(s) => Ok(s.internal.clone()),
             Self::Local(dir) => {
@@ -132,6 +452,28 @@ impl Objects {
             return Err(StoreError::InvalidRecord);
         }
         Path::parse(key).map_err(|_| StoreError::InvalidRecord)
+    }
+    /// The grad_storage_operation_* ops this backend can call: a directory
+    /// has no presigners.
+    pub fn ops(&self) -> impl Iterator<Item = &'static str> {
+        let s3 = matches!(self, Self::S3(_));
+        STORAGE_OPS
+            .into_iter()
+            .filter(move |op| s3 || !op.starts_with("presign"))
+    }
+    pub(crate) fn list(&self, prefixes: &[&str]) -> Result<Listing, StoreError> {
+        // A storage directory that can't be opened fails the listing it serves.
+        let client = self
+            .client()
+            .inspect_err(|_| crate::metrics::count_storage_error(LIST_OLDER))?;
+        let lists = prefixes
+            .iter()
+            .map(|prefix| client.list(Some(&Path::from(*prefix))));
+        Ok(pages(
+            lists.collect(),
+            LIST_OLDER,
+            matches!(self, Self::Local(_)),
+        ))
     }
     /// The upload checksum covers bytes, not whether DuckDB can read them.
     /// Never hold a PostgreSQL connection while downloading or decoding.
@@ -273,10 +615,9 @@ impl Objects {
         rows: i64,
     ) -> Result<(), StoreError> {
         use parquet::file::metadata::ParquetMetaDataReader;
-        let client = self.client()?;
         let path = Self::path(key)?;
         let start = size.saturating_sub(64 * 1024);
-        let tail = client.get_range(&path, start..size).await.map_err(err)?;
+        let tail = self.get_range(&path, start..size).await?;
         if tail.len() < 12 || !tail.ends_with(b"PAR1") {
             return Err(StoreError::InvalidRecord);
         }
@@ -289,7 +630,7 @@ impl Objects {
         let header = if start == 0 {
             tail.slice(..4)
         } else {
-            client.get_range(&path, 0..4).await.map_err(err)?
+            self.get_range(&path, 0..4).await?
         };
         if header.as_ref() != b"PAR1" {
             return Err(StoreError::InvalidRecord);
@@ -297,10 +638,7 @@ impl Objects {
         let footer = if len <= end as u64 {
             tail.slice(end - len as usize..end)
         } else {
-            client
-                .get_range(&path, size - 8 - len..size - 8)
-                .await
-                .map_err(err)?
+            self.get_range(&path, size - 8 - len..size - 8).await?
         };
         let metadata = ParquetMetaDataReader::decode_metadata(&footer)
             .map_err(|_| StoreError::InvalidRecord)?;
@@ -315,33 +653,53 @@ impl Objects {
         Ok(())
     }
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
-        Ok(self
-            .client()?
-            .get(&Self::path(key)?)
-            .await
-            .map_err(err)?
-            .bytes()
-            .await
-            .map_err(err)?
-            .to_vec())
+        let path = Self::path(key)?;
+        observe("get", async {
+            let object = self.open()?.get(&path).await.map_err(failure)?;
+            Ok(object.bytes().await.map_err(failure)?.to_vec())
+        })
+        .await
     }
     pub async fn put(&self, key: &str, data: Vec<u8>) -> Result<(), StoreError> {
-        self.client()?
-            .put(&Self::path(key)?, data.into())
-            .await
-            .map_err(err)?;
-        Ok(())
+        let path = Self::path(key)?;
+        observe(PUT, async {
+            self.open()?
+                .put(&path, data.into())
+                .await
+                .map_err(failure)?;
+            Ok(())
+        })
+        .await
     }
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        self.client()?.delete(&Self::path(key)?).await.map_err(err)
+        let path = Self::path(key)?;
+        observe("delete", async {
+            self.open()?.delete(&path).await.map_err(failure)
+        })
+        .await
     }
     pub async fn head(&self, key: &str) -> Result<u64, StoreError> {
-        Ok(self
-            .client()?
-            .head(&Self::path(key)?)
-            .await
-            .map_err(err)?
-            .size)
+        Ok(self.head_meta(key).await?.size)
+    }
+    pub(crate) async fn head_meta(&self, key: &str) -> Result<ObjectMeta, StoreError> {
+        let path = Self::path(key)?;
+        observe("head", async {
+            self.open()?.head(&path).await.map_err(failure)
+        })
+        .await
+    }
+}
+
+impl Objects {
+    async fn get_range(
+        &self,
+        path: &Path,
+        range: std::ops::Range<u64>,
+    ) -> Result<bytes::Bytes, StoreError> {
+        observe("getRange", async {
+            self.open()?.get_range(path, range).await.map_err(failure)
+        })
+        .await
     }
 }
 
@@ -369,12 +727,23 @@ impl Objects {
         impl futures_util::Stream<Item = Result<bytes::Bytes, object_store::Error>> + Send + 'static,
         StoreError,
     > {
-        Ok(self
-            .client()?
-            .get(&Self::path(key)?)
-            .await
-            .map_err(err)?
-            .into_stream())
+        let path = Self::path(key)?;
+        // Timed until the object opens, as in the TypeScript server. Body
+        // counts how the read after it ends.
+        let bytes = observe("getStream", async {
+            Ok(self
+                .open()?
+                .get(&path)
+                .await
+                .map_err(failure)?
+                .into_stream())
+        })
+        .await?;
+        let timeout = match self {
+            Self::S3(clients) => clients.timeout,
+            Self::Local(_) => None,
+        };
+        Ok(Body::new("getStream", bytes, timeout))
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
         if matches!(self, Self::S3(_)) {
@@ -385,7 +754,8 @@ impl Objects {
             let (size, sha256) = hash_file(file).await?;
             return self.put_file_verified(key, file, size, &sha256).await;
         }
-        self.put_file_multipart(key, file).await
+        let path = Self::path(key)?;
+        observe(PUT, self.put_file_multipart(path, file)).await
     }
 
     pub async fn put_file_verified(
@@ -398,58 +768,78 @@ impl Objects {
         // S3 only stores a FULL_OBJECT SHA-256 checksum on single-part PutObject
         // (up to 5 GiB). Multipart uploads via BufWriter omit SHA-256 or store
         // COMPOSITE, which Cloud's HeadObject checksum verification rejects.
+        let path = Self::path(key)?;
         if let Self::S3(clients) = self {
             if size > S3_SINGLE_PUT_MAX_BYTES {
                 return Err(StoreError::InvalidRecord);
             }
-            return self
-                .put_file_s3_single(clients, key, file, size, sha256)
-                .await;
+            let digest = upload::digest(sha256)?;
+            let upload = self.put_file_s3_single(clients, path, file, size, digest);
+            return observe(PUT, upload).await;
         }
-        self.put_file_multipart(key, file).await
+        observe(PUT, self.put_file_multipart(path, file)).await
     }
 
-    async fn put_file_multipart(
-        &self,
-        key: &str,
-        file: &std::path::Path,
-    ) -> Result<(), StoreError> {
+    async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
-        let mut reader = tokio::fs::File::open(file).await?;
-        let mut writer = object_store::buffered::BufWriter::new(self.client()?, Self::path(key)?);
+        let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
+        let mut writer = object_store::buffered::BufWriter::new(self.open()?, path);
         let mut buf = vec![0; 1024 * 1024];
+        // The writer buffers this much before it starts the upload in the
+        // store (object_store's BufWriter::new).
+        let mut written = 0;
         loop {
-            let count = reader.read(&mut buf).await?;
+            let count = reader.read(&mut buf).await.map_err(|e| {
+                match written >= object_store::buffered::DEFAULT_BUFFER_SIZE {
+                    true => Failure::Reached(e.into()),
+                    false => Failure::local(e),
+                }
+            })?;
             if count == 0 {
                 break;
             }
+            written += count;
             writer
                 .put(bytes::Bytes::copy_from_slice(&buf[..count]))
                 .await
-                .map_err(err)?;
+                .map_err(failure)?;
         }
-        tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
+        // Shutting the writer down completes the upload in the store.
+        tokio::io::AsyncWriteExt::shutdown(&mut writer)
+            .await
+            .map_err(|_| StoreError::Storage)?;
         Ok(())
     }
 
     async fn put_file_s3_single(
         &self,
         clients: &S3Clients,
-        key: &str,
+        path: Path,
         file: &std::path::Path,
         size: u64,
-        sha256: &str,
-    ) -> Result<(), StoreError> {
+        digest: [u8; 32],
+    ) -> Result<(), Failure> {
         use std::time::Duration;
 
-        let upload = self
-            .signed_put(key, sha256, size, false)
-            .await?
-            .ok_or(StoreError::Storage)?;
+        let key = path.as_ref();
+        let upload = clients.sign_put(&path, digest, size, false).await?;
         // Bound each attempt so a stalled connection cannot hang renew_while indefinitely.
         let attempt_timeout = Duration::from_secs(120 + size / (1024 * 1024));
         const MAX_ATTEMPTS: u32 = 6;
 
+        // Whether any attempt failed on the store. If one did, the upload
+        // counts as the store's failure however its last attempt ended.
+        let mut store_failed = false;
+        // Whether a request went out, so a local failure is still timed.
+        let mut reached = false;
+        let blame = |local: bool, store_failed: bool, reached: bool| match (
+            local && !store_failed,
+            reached,
+        ) {
+            (false, _) => StoreError::Storage.into(),
+            (true, true) => Failure::Reached(StoreError::Storage),
+            (true, false) => Failure::Local(StoreError::Storage),
+        };
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 {
                 let backoff_ms = 200u64
@@ -457,8 +847,14 @@ impl Objects {
                     .min(5_000);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            let handle = tokio::fs::File::open(file).await?;
-            let stream = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
+            let handle = tokio::fs::File::open(file)
+                .await
+                .map_err(|_| blame(true, store_failed, reached))?;
+            let body = Source::new(tokio_util::io::ReaderStream::with_capacity(
+                handle,
+                64 * 1024,
+            ));
+            let source = body.state();
             let mut req = clients
                 .http
                 .put(&upload.url)
@@ -468,9 +864,11 @@ impl Objects {
             }
             let send = tokio::time::timeout(
                 attempt_timeout,
-                req.body(reqwest::Body::wrap_stream(stream)).send(),
+                req.body(reqwest::Body::wrap_stream(body)).send(),
             )
             .await;
+            reached = true;
+            let last = attempt + 1 == MAX_ATTEMPTS;
             match send {
                 Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
                 Ok(Ok(resp)) => {
@@ -482,39 +880,78 @@ impl Objects {
                         eprintln!(
                             "S3 PUT {key} returned 501 Not Implemented; falling back to multipart upload."
                         );
-                        return self.put_file_multipart(key, file).await;
+                        let fallback = self.put_file_multipart(path, file).await;
+                        return fallback.map_err(|failure| match failure {
+                            Failure::Local(e) | Failure::Reached(e) if store_failed => {
+                                Failure::Store(e)
+                            }
+                            Failure::Local(e) => Failure::Reached(e),
+                            failure => failure,
+                        });
                     }
+                    // The store refused the bytes it got. If the file no longer
+                    // matches what was signed, it changed under the upload.
+                    if status == reqwest::StatusCode::BAD_REQUEST
+                        && BODY_MISMATCH.iter().any(|code| body.contains(code))
+                        && changed(file, size, &digest).await
+                    {
+                        let path = file.display();
+                        eprintln!("S3 PUT {key}: {path} changed after it was hashed ({status})");
+                        return Err(blame(true, store_failed, reached));
+                    }
+                    store_failed = true;
                     let retryable = status.is_server_error()
                         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
                         || status == reqwest::StatusCode::REQUEST_TIMEOUT
                         || (status == reqwest::StatusCode::BAD_REQUEST
                             && (body.contains("RequestTimeout") || body.contains("SlowDown")));
-                    if retryable && attempt + 1 < MAX_ATTEMPTS {
+                    if retryable && !last {
                         continue;
                     }
                     eprintln!("S3 PUT {key} failed ({status}): {body}");
-                    return Err(StoreError::Storage);
+                    return Err(StoreError::Storage.into());
                 }
                 Ok(Err(error)) => {
-                    if attempt + 1 < MAX_ATTEMPTS {
+                    // Retried either way. The file failed if a read did, or
+                    // if it ended short of or ran past its signed size.
+                    let cause = noted(&source).local_failure(size);
+                    store_failed |= cause.is_none();
+                    if !last {
                         continue;
                     }
-                    eprintln!("S3 PUT {key} failed: {error}");
-                    return Err(StoreError::Storage);
+                    // The error's URL is the presigned PUT, signature and all.
+                    let error = error.without_url();
+                    if let Some(cause) = &cause {
+                        let path = file.display();
+                        eprintln!("S3 PUT {key}: reading {path} failed: {cause} ({error})");
+                    } else {
+                        eprintln!("S3 PUT {key} failed: {error}");
+                    }
+                    return Err(blame(cause.is_some(), store_failed, reached));
                 }
                 Err(_) => {
-                    if attempt + 1 < MAX_ATTEMPTS {
+                    // An attempt that spent most of its time waiting on its
+                    // file timed out because of the file.
+                    let local = noted(&source).waited() > attempt_timeout / 2;
+                    store_failed |= !local;
+                    if !last {
                         continue;
                     }
+                    let path = file.display();
+                    let waited = if local {
+                        format!(", mostly reading {path}")
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
-                        "S3 PUT {key} timed out after {}s",
+                        "S3 PUT {key} timed out after {}s{waited}",
                         attempt_timeout.as_secs()
                     );
-                    return Err(StoreError::Storage);
+                    return Err(blame(local, store_failed, reached));
                 }
             }
         }
-        Err(StoreError::Storage)
+        Err(StoreError::Storage.into())
     }
     pub async fn signed_get(&self, key: &str) -> Result<Option<String>, StoreError> {
         self.signed_get_for(key, 3600).await
@@ -525,27 +962,131 @@ impl Objects {
         seconds: u64,
     ) -> Result<Option<String>, StoreError> {
         let Self::S3(s) = self else { return Ok(None) };
-        Self::sign(&s.internal, key, seconds).await
+        self.sign(&s.internal, key, seconds).await
     }
     pub async fn public_get(&self, key: &str, seconds: u64) -> Result<Option<String>, StoreError> {
         let Self::S3(s) = self else { return Ok(None) };
-        Self::sign(&s.public, key, seconds).await
+        self.sign(&s.public, key, seconds).await
     }
     async fn sign(
+        &self,
         client: &AmazonS3,
         key: &str,
         seconds: u64,
     ) -> Result<Option<String>, StoreError> {
         use object_store::signer::Signer;
-        let url = client
-            .signed_url(
-                http::Method::GET,
-                &Self::path(key)?,
-                std::time::Duration::from_secs(seconds),
-            )
-            .await
-            .map_err(err)?;
-        Ok(Some(url.to_string()))
+        let path = Self::path(key)?;
+        let ttl = std::time::Duration::from_secs(seconds);
+        observe("presignDownload", async {
+            let url = client
+                .signed_url(http::Method::GET, &path, ttl)
+                .await
+                .map_err(err)?;
+            Ok(Some(url.to_string()))
+        })
+        .await
+    }
+}
+
+/// S3 errors for a body that doesn't match what was signed: its checksum or
+/// its length.
+const BODY_MISMATCH: [&str; 4] = [
+    "BadDigest",
+    "XAmzContentSHA256Mismatch",
+    "XAmzContentChecksumMismatch",
+    "IncompleteBody",
+];
+
+/// Whether a file no longer has the size and SHA-256 it was signed with.
+async fn changed(file: &std::path::Path, size: u64, digest: &[u8; 32]) -> bool {
+    match hash_file(file).await {
+        Ok((now, sha256)) => now != size || sha256 != hex::encode(digest),
+        Err(_) => true,
+    }
+}
+
+/// An upload's source file as a request body. reqwest reports the file's own
+/// failures like the network's, so the file notes what it saw.
+struct Source<S> {
+    bytes: S,
+    state: Arc<std::sync::Mutex<SourceState>>,
+}
+
+#[derive(Default)]
+struct SourceState {
+    sent: u64,
+    ended: bool,
+    error: Option<String>,
+    /// Time spent waiting on the file's reads.
+    waited: std::time::Duration,
+    /// When the read in progress began.
+    reading: Option<Instant>,
+}
+
+impl<S> Source<S> {
+    fn new(bytes: S) -> Self {
+        Self {
+            bytes,
+            state: Arc::default(),
+        }
+    }
+}
+
+impl SourceState {
+    /// Why the file, not the store, failed the attempt, if it did.
+    fn local_failure(&self, size: u64) -> Option<String> {
+        match &self.error {
+            Some(error) => Some(error.clone()),
+            None if self.sent > size || self.ended && self.sent < size => {
+                Some(format!("{} of its {size} signed bytes", self.sent))
+            }
+            None => None,
+        }
+    }
+    /// Time spent waiting on the file, counting a read still in progress.
+    fn waited(&self) -> std::time::Duration {
+        let reading = self.reading.map(|since| since.elapsed());
+        self.waited + reading.unwrap_or_default()
+    }
+}
+
+impl<S> Source<S> {
+    fn state(&self) -> Arc<std::sync::Mutex<SourceState>> {
+        self.state.clone()
+    }
+}
+
+/// A lock on a file's state that a panicked holder can't poison.
+fn noted(state: &std::sync::Mutex<SourceState>) -> std::sync::MutexGuard<'_, SourceState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl<S: Stream<Item = std::io::Result<bytes::Bytes>> + Unpin> Stream for Source<S> {
+    type Item = std::io::Result<bytes::Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = this.bytes.poll_next_unpin(cx);
+        let mut state = noted(&this.state);
+        match &poll {
+            Poll::Pending => {
+                state.reading.get_or_insert_with(Instant::now);
+            }
+            Poll::Ready(read) => {
+                if let Some(since) = state.reading.take() {
+                    state.waited += since.elapsed();
+                }
+                match read {
+                    Some(Ok(bytes)) => state.sent += bytes.len() as u64,
+                    Some(Err(error)) => state.error = Some(error.to_string()),
+                    None => state.ended = true,
+                }
+            }
+        }
+        drop(state);
+        poll
     }
 }
 
@@ -584,16 +1125,485 @@ async fn hash_file(path: &std::path::Path) -> Result<(u64, String), StoreError> 
 
 impl Objects {
     pub async fn copy(&self, from: &str, to: &str) -> Result<(), StoreError> {
-        self.client()?
-            .copy(&Self::path(from)?, &Self::path(to)?)
-            .await
-            .map_err(err)
+        let (from, to) = (Self::path(from)?, Self::path(to)?);
+        observe("copy", async {
+            self.open()?.copy(&from, &to).await.map_err(failure)
+        })
+        .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Reach a loopback fake store directly, whatever HTTP_PROXY says: a
+    /// configured proxy stops reqwest reading it, and this one is bypassed.
+    fn direct(builder: AmazonS3Builder) -> AmazonS3Builder {
+        builder
+            .with_proxy_url("http://127.0.0.1:9")
+            .with_proxy_excludes("127.0.0.1,localhost,::1")
+    }
+
+    #[tokio::test]
+    async fn store_failures_and_timed_out_calls_count() {
+        use std::time::Duration;
+        let count = |op: &str| {
+            let ops = crate::metrics::storage_ops();
+            let calls = ops.durations.get(op).map_or(0, |h| h.count);
+            (calls, ops.errors.get(op).copied().unwrap_or(0))
+        };
+        // Ops no real call uses, so parallel tests can't move them.
+        let _ = observe("test-ok", async { Ok(()) }).await;
+        let _ = observe::<()>("test-missing", async { Err(StoreError::NotFound.into()) }).await;
+        let gone = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let _ = observe::<()>("test-local", async { Err(Failure::local(gone)) }).await;
+        let _ = observe::<()>("test-store", async { Err(StoreError::Storage.into()) }).await;
+        let unopened = Failure::Unopened(StoreError::Storage);
+        let _ = observe::<()>("test-unopened", async { Err(unopened) }).await;
+        let reached = Failure::Reached(StoreError::Storage);
+        let _ = observe::<()>("test-reached", async { Err(reached) }).await;
+        // A missing bucket counts, though its caller sees only NotFound.
+        let gone = |body: &str| object_store::Error::NotFound {
+            path: "ws/a".into(),
+            source: format!("404 Not Found: {body}").into(),
+        };
+        assert!(no_bucket(&gone("<Error><Code>NoSuchBucket</Code></Error>")));
+        assert!(!no_bucket(&gone("<Error><Code>NoSuchKey</Code></Error>")));
+        let missing = observe::<()>("test-no-bucket", async { Err(Failure::NoBucket) });
+        assert!(matches!(missing.await, Err(StoreError::NotFound)));
+        assert_eq!(count("test-no-bucket"), (1, 1));
+        // A put or a listing gets a 404 only from a missing bucket.
+        let missing = StoreError::NotFound;
+        assert!(unexpected(PUT, &missing) && unexpected(LIST_OLDER, &missing));
+        assert!(!unexpected("head", &missing) && !unexpected("copy", &missing));
+        // Through the call paths too. Other tests use these ops, so only a rise is certain.
+        let errors = |op| crate::metrics::storage_ops().errors.get(op).copied();
+        let (put, list) = (errors(PUT), errors(LIST_OLDER));
+        let _ = observe::<()>(PUT, async { Err(StoreError::NotFound.into()) }).await;
+        let gone = object_store::Error::NotFound {
+            path: "ws".into(),
+            source: "404".into(),
+        };
+        let listing = pages(
+            vec![futures_util::stream::iter([Err(gone)]).boxed()],
+            LIST_OLDER,
+            false,
+        );
+        assert_eq!(listing.collect::<Vec<_>>().await.len(), 1);
+        assert!(errors(PUT) > put && errors(LIST_OLDER) > list);
+        // A caller that gives up for its own reasons says nothing about the store.
+        let cancelled = observe::<()>("test-cancelled", std::future::pending());
+        assert!(tokio::time::timeout(Duration::from_millis(10), cancelled)
+            .await
+            .is_err());
+        assert_eq!(count("test-ok"), (1, 0));
+        assert_eq!(count("test-missing"), (1, 0));
+        assert_eq!(count("test-local"), (0, 0));
+        assert_eq!(count("test-store"), (1, 1));
+        // A store that couldn't be opened made no request to time.
+        assert_eq!(count("test-unopened"), (0, 1));
+        // A local failure after reaching the store is timed, not counted.
+        assert_eq!(count("test-reached"), (1, 0));
+        // A call its caller gave up on has no outcome: cancelled, not timed.
+        assert_eq!(count("test-cancelled"), (0, 0));
+        let cancelled = crate::metrics::storage_ops().cancelled;
+        assert_eq!(cancelled.get("test-cancelled"), Some(&1));
+        assert_eq!(cancelled.get("test-ok"), None);
+
+        // A source file that is gone is not a storage failure.
+        let dir = tempfile::tempdir().unwrap();
+        let objects = Objects::local(dir.path().into());
+        let missing = dir.path().join("missing");
+        let path = Objects::path("ws/a/b").unwrap();
+        let upload = objects.put_file_multipart(path, &missing).await;
+        assert!(matches!(upload, Err(Failure::Local(_))));
+
+        // Each prefix's listing is its own call, even an empty one.
+        let empty = || {
+            futures_util::stream::once(tokio::task::yield_now())
+                .filter_map(|()| async { None })
+                .boxed()
+        };
+        let listing = pages(vec![empty(), empty(), empty()], "test-list", false);
+        assert_eq!(listing.collect::<Vec<_>>().await.len(), 0);
+        assert_eq!(count("test-list"), (3, 0));
+        // An error with no wait before it counts, with no duration.
+        let broken = futures_util::stream::iter([Err(object_store::Error::NotImplemented)]);
+        let listing = pages(vec![broken.boxed()], "test-list-error", false);
+        assert_eq!(listing.collect::<Vec<_>>().await.len(), 1);
+        assert_eq!(count("test-list-error"), (0, 1));
+        // A directory's walk of a prefix is one call, however its entries
+        // arrived, and one dropped before its end is cancelled.
+        let entries = || {
+            let meta = |key: &str| ObjectMeta {
+                location: Path::from(key),
+                last_modified: Default::default(),
+                size: 1,
+                e_tag: None,
+                version: None,
+            };
+            futures_util::stream::iter([Ok(meta("ws/a")), Ok(meta("ws/b"))]).boxed()
+        };
+        let walks = pages(vec![entries(), empty(), entries()], "test-walk", true);
+        assert_eq!(walks.collect::<Vec<_>>().await.len(), 4);
+        assert_eq!(count("test-walk"), (3, 0));
+        let mut walk = pages(vec![entries()], "test-walk-dropped", true);
+        assert!(walk.next().await.is_some());
+        drop(walk);
+        assert_eq!(count("test-walk-dropped"), (0, 0));
+        let cancelled = crate::metrics::storage_ops().cancelled;
+        assert_eq!(cancelled.get("test-walk-dropped"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn a_read_after_open_counts_how_it_ends() {
+        use std::time::Duration;
+        let outcome = |op: &str| {
+            let ops = crate::metrics::storage_ops();
+            let n =
+                |m: &std::collections::BTreeMap<&'static str, u64>| m.get(op).copied().unwrap_or(0);
+            (n(&ops.errors), n(&ops.cancelled))
+        };
+        let thirty = Some(Duration::from_secs(30));
+        let failing = || {
+            let chunks = [
+                Ok(bytes::Bytes::from_static(b"x")),
+                Err(object_store::Error::NotImplemented),
+            ];
+            futures_util::stream::iter(chunks).boxed()
+        };
+        // A store error while the reader keeps reading counts.
+        let read = Body::new("test-read-error", failing(), thirty);
+        assert_eq!(read.collect::<Vec<_>>().await.len(), 2);
+        assert_eq!(outcome("test-read-error"), (1, 0));
+        // After the reader stayed away past the request timeout, the client
+        // cut the request short for it: cancelled.
+        let mut slow = Body::new("test-read-stalled", failing(), thirty);
+        assert!(slow.next().await.unwrap().is_ok());
+        slow.handed -= Duration::from_secs(31);
+        assert!(slow.next().await.unwrap().is_err());
+        assert_eq!(outcome("test-read-stalled"), (0, 1));
+        // A storage directory has no request timeout, so a pause can't cause one.
+        let mut local = Body::new("test-read-local", failing(), None);
+        assert!(local.next().await.unwrap().is_ok());
+        local.handed -= Duration::from_secs(31);
+        assert!(local.next().await.unwrap().is_err());
+        assert_eq!(outcome("test-read-local"), (1, 0));
+        // An object deleted mid-read is an answer.
+        let gone = object_store::Error::NotFound {
+            path: "ws/a/b".into(),
+            source: "deleted".into(),
+        };
+        let deleted = Body::new(
+            "test-read-deleted",
+            futures_util::stream::iter([Err(gone)]).boxed(),
+            thirty,
+        );
+        assert_eq!(deleted.collect::<Vec<_>>().await.len(), 1);
+        assert_eq!(outcome("test-read-deleted"), (0, 0));
+        // A stream read to its end counts nothing; one dropped before it is cancelled.
+        let whole = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"x"))]).boxed();
+        assert_eq!(
+            Body::new("test-read-whole", whole, thirty)
+                .collect::<Vec<_>>()
+                .await
+                .len(),
+            1
+        );
+        assert_eq!(outcome("test-read-whole"), (0, 0));
+        let mut part = Body::new("test-read-dropped", failing(), thirty);
+        assert!(part.next().await.unwrap().is_ok());
+        drop(part);
+        assert_eq!(outcome("test-read-dropped"), (0, 1));
+        // object_store's default request timeout reaches the S3 reader.
+        let builder = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_region("us-east-1")
+            .with_bucket_name("grad");
+        let Objects::S3(clients) = Objects::s3(builder, None).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(clients.timeout, thirty);
+    }
+
+    /// A fake S3 that answers each PUT with the next of `replies`, after
+    /// running `before` on the request number, and hangs once they run out.
+    async fn fake_store(
+        replies: Vec<&'static str>,
+        before: impl Fn(usize) + Send + 'static,
+    ) -> Objects {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            for n in 0.. {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = socket.read(&mut [0; 64 * 1024]).await;
+                before(n);
+                if let Some(reply) = replies.get(n) {
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+                open.push(socket);
+            }
+        });
+        let builder = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_region("us-east-1")
+            .with_bucket_name("grad")
+            .with_allow_http(true)
+            .with_endpoint(format!("http://{addr}"));
+        Objects::s3(direct(builder), None).unwrap()
+    }
+
+    async fn upload(
+        objects: &Objects,
+        file: &std::path::Path,
+        signed: &[u8],
+    ) -> Result<(), Failure> {
+        use sha2::{Digest, Sha256};
+        let Objects::S3(clients) = objects else {
+            unreachable!()
+        };
+        let digest = upload::digest(&hex::encode(Sha256::digest(signed))).unwrap();
+        let path = Objects::path("artifacts/ws/a").unwrap();
+        let size = signed.len() as u64;
+        let put = objects.put_file_s3_single(clients, path, file, size, digest);
+        tokio::time::timeout(std::time::Duration::from_secs(30), put)
+            .await
+            .expect("the upload hung")
+    }
+
+    const UNAVAILABLE: &str =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn an_upload_keeps_the_store_s_failure_when_its_file_fails_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("part");
+        std::fs::write(&file, b"bytes").unwrap();
+        // The store fails the first attempt, then the file is gone for the retry.
+        let gone = file.clone();
+        let objects = fake_store(vec![UNAVAILABLE], move |n| {
+            if n == 0 {
+                let _ = std::fs::remove_file(&gone);
+            }
+        })
+        .await;
+        let result = upload(&objects, &file, b"bytes").await;
+        assert!(
+            matches!(result, Err(Failure::Store(_))),
+            "{}",
+            kind(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_whose_file_changed_is_the_file_s_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("part");
+        let digest = "HTTP/1.1 400 Bad Request\r\nContent-Length: 29\r\nConnection: close\r\n\r\n<Error><Code>BadDigest</Code>";
+        // Rewritten after it was hashed: S3 refuses the checksum.
+        std::fs::write(&file, b"other").unwrap();
+        let objects = fake_store(vec![digest], |_| ()).await;
+        let result = upload(&objects, &file, b"bytes").await;
+        assert!(
+            matches!(result, Err(Failure::Reached(_))),
+            "{}",
+            kind(&result)
+        );
+        // The same refusal for an unchanged file is the store's.
+        std::fs::write(&file, b"bytes").unwrap();
+        let objects = fake_store(vec![digest], |_| ()).await;
+        let result = upload(&objects, &file, b"bytes").await;
+        assert!(
+            matches!(result, Err(Failure::Store(_))),
+            "{}",
+            kind(&result)
+        );
+        // Truncated after it was hashed: the body ends short of its signed size.
+        std::fs::write(&file, b"byt").unwrap();
+        let objects = fake_store(vec![], |_| ()).await;
+        let result = upload(&objects, &file, b"bytes").await;
+        assert!(
+            matches!(result, Err(Failure::Reached(_))),
+            "{}",
+            kind(&result)
+        );
+    }
+
+    #[test]
+    fn a_source_tells_the_file_s_failures_from_the_store_s() {
+        use std::time::Duration;
+        let state = |sent, ended, error: Option<&str>| SourceState {
+            sent,
+            ended,
+            error: error.map(str::to_owned),
+            ..SourceState::default()
+        };
+        assert!(state(5, true, None).local_failure(5).is_none());
+        // Cut off mid-send by the network: the file hadn't ended.
+        assert!(state(2, false, None).local_failure(5).is_none());
+        assert!(state(2, true, None).local_failure(5).is_some());
+        assert!(state(7, false, None).local_failure(5).is_some());
+        assert!(state(2, false, Some("EIO")).local_failure(5).is_some());
+        // A read still in progress counts toward the wait on the file.
+        let mut waiting = SourceState {
+            waited: Duration::from_secs(10),
+            ..SourceState::default()
+        };
+        assert_eq!(waiting.waited(), Duration::from_secs(10));
+        waiting.reading = Some(Instant::now() - Duration::from_secs(5));
+        assert!(waiting.waited() >= Duration::from_secs(15));
+    }
+
+    fn kind(result: &Result<(), Failure>) -> &'static str {
+        match result {
+            Ok(()) => "ok",
+            Err(Failure::Store(_)) => "store",
+            Err(Failure::Local(_)) => "local",
+            Err(Failure::NoBucket) => "no bucket",
+            Err(Failure::Unopened(_)) => "unopened",
+            Err(Failure::Reached(_)) => "reached",
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upload_dropped_after_a_failed_attempt_is_not_counted() {
+        use sha2::{Digest, Sha256};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (retried, retry) = tokio::sync::oneshot::channel();
+        // How far the fake store got, for the failure messages.
+        let stage = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reached = stage.clone();
+        tokio::spawn(async move {
+            // The first attempt gets a 503, and the retry is left hanging.
+            let (mut first, _) = listener.accept().await.unwrap();
+            reached.store(1, Ordering::Relaxed);
+            let _ = first.read(&mut [0; 64 * 1024]).await;
+            let unavailable = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            first.write_all(unavailable.as_bytes()).await.unwrap();
+            reached.store(2, Ordering::Relaxed);
+            let (_retry, _) = listener.accept().await.unwrap();
+            let _ = retried.send(());
+            std::future::pending::<()>().await;
+        });
+        let at = || match stage.load(Ordering::Relaxed) {
+            0 => "before the first request",
+            1 => "the first request",
+            _ => "its 503, awaiting the retry",
+        };
+        let builder = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_region("us-east-1")
+            .with_bucket_name("grad")
+            .with_allow_http(true)
+            .with_endpoint(format!("http://{addr}"));
+        let builder = direct(builder);
+        let objects = Objects::s3(builder, None).unwrap();
+        let Objects::S3(clients) = &objects else {
+            unreachable!()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"bytes").unwrap();
+        let digest = upload::digest(&hex::encode(Sha256::digest(b"bytes"))).unwrap();
+        // Dropped mid-retry, as a lost lease drops it: the caller gave up.
+        let path = Objects::path("artifacts/ws/a").unwrap();
+        let upload = observe(
+            "test-dropped-upload",
+            objects.put_file_s3_single(clients, path, file.path(), 5, digest),
+        );
+        // Cancelled only once the 503 was retried. The timeout only fails the test.
+        let dropped = async {
+            tokio::select! {
+                result = upload => panic!("the upload ended at {}: {result:?}", at()),
+                accepted = retry => {
+                    accepted.unwrap_or_else(|_| panic!("the fake store stopped at {}", at()));
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), dropped)
+            .await
+            .unwrap_or_else(|_| panic!("timed out at {}", at()));
+        let ops = crate::metrics::storage_ops();
+        assert_eq!(ops.cancelled.get("test-dropped-upload"), Some(&1));
+        assert!(!ops.durations.contains_key("test-dropped-upload"));
+        assert_eq!(ops.errors.get("test-dropped-upload"), None);
+    }
+
+    /// A directory opens but can't be read, like a file that fails mid-upload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_whose_file_fails_to_read_is_the_file_s_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = attempts.clone();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((connection, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::Relaxed);
+                open.push(connection);
+            }
+        });
+        let builder = AmazonS3Builder::new()
+            .with_access_key_id("fixture")
+            .with_secret_access_key("fixture")
+            .with_region("us-east-1")
+            .with_bucket_name("grad")
+            .with_allow_http(true)
+            .with_endpoint(format!("http://{addr}"));
+        let builder = direct(builder);
+        let objects = Objects::s3(builder, None).unwrap();
+        let Objects::S3(clients) = &objects else {
+            unreachable!()
+        };
+        let unreadable = tempfile::tempdir().unwrap();
+        let path = Objects::path("artifacts/ws/a").unwrap();
+        let upload = objects.put_file_s3_single(clients, path, unreadable.path(), 5, [0; 32]);
+        // Retried like any failed attempt, then ended as the file's failure,
+        // after it had reached the store: timed, not counted.
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), upload)
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(Failure::Reached(_))));
+        // A read error is retried, as before this was counted. The last
+        // connection can still be waiting to be accepted.
+        let all = async {
+            while attempts.load(Ordering::Relaxed) < 6 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let arrived = tokio::time::timeout(std::time::Duration::from_secs(5), all).await;
+        let seen = attempts.load(Ordering::Relaxed);
+        assert!(arrived.is_ok(), "saw {seen} of 6 attempts");
+        // Long enough for a seventh, wrongly made attempt to be accepted too.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(attempts.load(Ordering::Relaxed), 6);
+    }
+
+    #[tokio::test]
+    async fn a_storage_directory_that_cannot_open_fails_every_op() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let objects = Objects::local(file.path().into());
+        assert_eq!(objects.ops().count(), 8);
+        // Other tests call these ops too, so only a rise is certain.
+        let errors = |op| crate::metrics::storage_ops().errors.get(op).copied();
+        let (list, range) = (errors("listOlder"), errors("getRange"));
+        assert!(objects.list(&["ws"]).is_err());
+        assert!(objects.check_import_part("ws/a/b", 100, 1).await.is_err());
+        assert!(errors("listOlder") > list && errors("getRange") > range);
+    }
     #[tokio::test]
     async fn presigned_links_use_the_callers_endpoint() {
         let b = AmazonS3Builder::new()
@@ -605,6 +1615,7 @@ mod tests {
             .with_endpoint("http://internal.test:8333");
         let clients = S3Clients::new(b, Some("http://127.0.0.1:18786".into())).unwrap();
         let objects = Objects::S3(Arc::new(clients));
+        assert_eq!(objects.ops().collect::<Vec<_>>(), STORAGE_OPS);
         let key = "ws/team/data.parquet";
         let worker = objects.signed_get(key).await.unwrap().unwrap();
         let user = objects.public_get(key, 900).await.unwrap().unwrap();
@@ -724,6 +1735,7 @@ mod tests {
             .with_bucket_name("grad")
             .with_allow_http(true)
             .with_endpoint(format!("http://{addr}"));
+        let builder = direct(builder);
         let objects = Objects::S3(Arc::new(S3Clients::new(builder, None).unwrap()));
         objects
             .put_file("artifacts/ws_1/deadbeef", file.path())

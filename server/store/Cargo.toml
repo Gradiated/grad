@@ -17,6 +17,7 @@ deadpool-postgres = { version = "0.14.2", features = ["with-serde_json-1"] }
 flate2 = "1"
 futures-util = "0.3"
 hex = "0.4"
+humantime = "2"
 http = "1"
 md-5 = "0.10"
 object_store = { version = "0.12.4", features = ["aws"] }

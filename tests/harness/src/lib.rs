@@ -11,6 +11,7 @@ use axum::Router;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Parser;
 use containers::Services;
+pub use containers::{bucket, Bucket, TestBucket};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

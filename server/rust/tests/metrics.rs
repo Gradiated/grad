@@ -33,14 +33,6 @@ const NOT_EXPORTED: &[(&str, &str)] = &[
         "grad_run_phase_duration_seconds_sum",
         "gradiated-internal#208",
     ),
-    (
-        "grad_storage_operation_duration_seconds_bucket",
-        "gradiated-internal#191",
-    ),
-    (
-        "grad_storage_operation_errors_total",
-        "gradiated-internal#191",
-    ),
     ("grad_auth_cache_lookups_total", NOT_RESTORED),
     ("grad_billed_cost_usd_total", NOT_RESTORED),
     ("grad_billing_checks_total", NOT_RESTORED),
