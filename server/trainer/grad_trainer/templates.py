@@ -1299,8 +1299,12 @@ def _parse_inkling(body: str) -> tuple[dict[str, Any], bool]:
     reasoning = ""
     answer = ""
     remaining = body
+    prefix = "<|message_model|>"
+    name, marker, _ = body.removeprefix(prefix).partition("<|content_")
+    if not body.startswith(prefix) or not marker or "<|" in name:
+        return _message(body), False
     for channel in ("thinking", "text"):
-        header = f"<|message_model|><|content_{channel}|>"
+        header = f"{prefix}{name}<|content_{channel}|>"
         if not remaining.startswith(header):
             continue
         # A token limit or user stop can end the final channel before its delimiter.
@@ -1311,7 +1315,12 @@ def _parse_inkling(body: str) -> tuple[dict[str, Any], bool]:
             answer = value
     if remaining or not body:
         return _message(body), False
-    return _message(answer, reasoning), True
+    message = _message(answer, reasoning)
+    if name:
+        message["name"] = name
+    if not reasoning and "</think>" in answer:
+        message["reasoning_content"] = ""
+    return message, True
 
 
 def parse_assistant(
