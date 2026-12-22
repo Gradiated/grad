@@ -91,7 +91,8 @@ pub(super) fn normalize_inkling_literal(message: &mut Value) {
         && message["reasoning"].is_null()
         && message["content"]
             .as_str()
-            .is_some_and(|s| s.contains("</think>") && !s.trim_start().starts_with("<think>"))
+            .and_then(|s| s.split_once("</think>"))
+            .is_some_and(|(before, _)| !before.contains("<think>"))
     {
         message["reasoning_content"] = json!("");
     }

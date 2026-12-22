@@ -387,8 +387,13 @@ fn inkling_preserves_inline_thinking_and_normalizes_literal_replays() {
         let make = |msg: Value| {
             turn_with_template(protocol, json!({"messages":[user,msg,user]}), "inkling2@1").unwrap()
         };
-        let inline = json!({"role":"assistant","content":"<think>plan</think>answer"});
-        assert_eq!(make(inline.clone()).messages[1], inline);
+        for content in [
+            "<think>plan</think>answer",
+            "Assistant:\n<think>plan</think>answer",
+        ] {
+            let inline = json!({"role":"assistant","content":content});
+            assert_eq!(make(inline.clone()).messages[1], inline);
+        }
         let literal = json!({"role":"assistant","content":"use </think> tags"});
         let row = |msg: Value| json!({"messages":[user,msg],"tools":null,"finish_reason":"done","segments":[{"tokens":[42]}]});
         let mut t = make(literal.clone());
