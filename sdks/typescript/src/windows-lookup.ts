@@ -57,7 +57,3 @@ export const resolveWindowsCli = async (
   }
   throw new Error("Grad CLI unavailable");
 };
-
-// Only SDK code goes into the program. PATH is passed separately in the environment.
-export const windowsLookupProgram = () =>
-  `process.stdout.write(await (${resolveWindowsCli})(process.env.PATH, await import("node:fs/promises"), await import("node:path")));`;

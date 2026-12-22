@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
 import { PassThrough } from "node:stream";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
 import { CliLogin } from "../src/login.js";
-import { resolveWindowsCli, searchPath, windowsLookupProgram } from "../src/windows-lookup.js";
+import { resolveWindowsCli, searchPath } from "../src/windows-lookup.js";
+import { windowsLookupProgram } from "../src/windows-program.js";
 import { Transport } from "../src/transport.js";
 
 const windowsCli = async (env: NodeJS.ProcessEnv) =>
@@ -95,17 +96,37 @@ const fakeChild = () => ({
   unref: vi.fn(), kill: vi.fn(), stdio: [], stdin: new PassThrough(), stdout: new PassThrough(),
 });
 
-it("runs the self-contained Windows lookup with only Node built-ins", () => {
-  const root = mkdtempSync(join(tmpdir(), "grad-isolated-"));
-  const cwd = join(root, "checkout");
-  const bin = join(root, "installed");
+it("keeps the packaged lookup independent of application transpiler helpers", async () => {
+  const ts = await import("typescript");
+  const root = mkdtempSync(join(tmpdir(), "grad-transpile-"));
+  const dist = join(root, "dist");
   try {
+    mkdirSync(dist);
+    writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module" }));
+    copyFileSync(new URL("../embed-windows-program.mjs", import.meta.url), join(root, "embed-windows-program.mjs"));
+    for (const name of ["windows-lookup", "windows-program"]) {
+      const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8");
+      writeFileSync(join(dist, name + ".js"), ts.transpileModule(source, {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+      }).outputText);
+    }
+    execFileSync(process.execPath, ["embed-windows-program.mjs"], { cwd: root });
+    const packaged = readFileSync(join(dist, "windows-program.js"), "utf8");
+    // A loader may lower async functions to calls to a module-scoped __awaiter.
+    const transformed = ts.transpileModule(packaged, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2016 },
+    }).outputText;
+    const program = execFileSync(process.execPath, ["--input-type=module", "-"], {
+      cwd: root, input: transformed + "\nprocess.stdout.write(windowsLookupProgram);",
+    });
+    const cwd = join(root, "checkout");
+    const bin = join(root, "installed");
     mkdirSync(cwd);
     mkdirSync(bin);
     writeFileSync(join(cwd, "grad.exe"), "");
     writeFileSync(join(bin, "grad.exe"), "");
     const selected = execFileSync(process.execPath, ["--input-type=module", "-"], {
-      input: windowsLookupProgram(), cwd, encoding: "utf8", timeout: 5000,
+      input: program, cwd, encoding: "utf8", timeout: 5000,
       env: { PATH: [cwd, bin].join(";"), SystemRoot: process.env.SystemRoot },
     });
     expect(selected).toBe(realpathSync.native(join(bin, "grad.exe")));
@@ -130,7 +151,7 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
     expect(spawn.mock.calls[0]?.[1]).toEqual(["--input-type=module", "-"]);
     expect(readFile).not.toHaveBeenCalled();
-    expect(lookup.stdin.read().toString()).toBe(windowsLookupProgram());
+    expect(lookup.stdin.read().toString()).toBe(windowsLookupProgram);
     await vi.advanceTimersByTimeAsync(64_900);
     spawn.mock.calls[0]?.[3](null, "C:/installed/grad.exe");
     await vi.advanceTimersByTimeAsync(200);

@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { GradUsageError } from "./errors.js";
-import { searchPath, windowsLookupProgram } from "./windows-lookup.js";
+import { searchPath } from "./windows-lookup.js";
+import { windowsLookupProgram } from "./windows-program.js";
 
 const LOGIN_PHASE_MS = 65_000;
 const MAX_GRANT_SECONDS = 300;
@@ -105,7 +106,7 @@ export class CliLogin {
       this.armTimer(stop);
       unref(child);
       child.stdin?.on("error", stop);
-      child.stdin?.end(windowsLookupProgram());
+      child.stdin?.end(windowsLookupProgram);
     });
   }
 
