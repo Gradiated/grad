@@ -843,7 +843,7 @@ export class ApiClient {
   }
 
   /**
-   * Start a trainer: a LoRA on one GPU that you drive op by op
+   * Start an interactive language model or embedding trainer
    *
    * `POST /v1/trainers`
    */

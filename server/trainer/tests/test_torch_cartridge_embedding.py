@@ -121,7 +121,7 @@ class EmbeddingTests(TorchCase):
         session = EncoderSession(spec, self.tmpdir(), base, None)
         engine = session.engine
         self.assertEqual((engine.pooling, engine.max_len, engine.query_prefix), ("mean", 32, "rotate "))
-        inputs = [engine._tok("rotate key"), engine._tok("open settings key")]
+        inputs = [engine.tokenize("rotate key"), engine.tokenize("open settings key")]
         engine.model.eval()
         expected = engine.encode(inputs, grad=False).tolist()
         result = session.run("forward", {"data": [{"query": "key"}, {"document": "key"}]})
@@ -267,7 +267,7 @@ class EmbeddingTests(TorchCase):
         import torch
         import torch.nn.functional as F
 
-        from grad_trainer.recipes.embedding import info_nce
+        from grad_trainer.encoder_engine import info_nce
 
         q = F.normalize(torch.tensor([[1.0, 0.0], [0.0, 1.0]]), dim=-1)
         d = F.normalize(torch.tensor([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0]]), dim=-1)

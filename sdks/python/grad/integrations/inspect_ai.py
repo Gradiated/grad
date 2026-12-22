@@ -351,7 +351,10 @@ class GradInspectModel(_ModelAPIBase):  # type: ignore[misc]
                 from ..client import Grad
 
                 grad_client = client if client is not None else Grad()
-                self._trainer = grad_client.trainers.get(model_name)
+                handle = grad_client.trainers.get(model_name)
+                if not isinstance(handle, Trainer):
+                    raise ValueError("Inspect requires a language model trainer.")
+                self._trainer = handle
             else:
                 raise ValueError(
                     "GradInspectModel requires snapshot=, trainer=, policy=, base_url=, "

@@ -417,6 +417,7 @@ CreateTrainerRequest = TypedDict(
     "CreateTrainerRequest",
     {
         "model": "NotRequired[str]",
+        "task": "NotRequired[TrainerTask]",
         "mode": "NotRequired[TrainerMode]",
         "from_artifact": "NotRequired[str]",
         "from_checkpoint": "NotRequired[str]",
@@ -2412,6 +2413,7 @@ Trainer = TypedDict(
         "model": "str",
         "modalities": "list[Modality]",
         "mode": "TrainerMode",
+        "task": "NotRequired[TrainerTask]",
         "adapter": "dict[str, Any]",
         "status": "TrainerStatus",
         "step": "int",
@@ -2895,6 +2897,8 @@ TrainerSessionsResponse = TypedDict(
 
 TrainerStatus: TypeAlias = "Literal['queued', 'loading', 'ready', 'parked', 'closed', 'failed']"
 
+TrainerTask: TypeAlias = "Literal['language', 'embedding']"
+
 TrainerUploadRequest = TypedDict(
     "TrainerUploadRequest",
     {
@@ -3323,7 +3327,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateIntegrationRequest": frozenset({"credentials", "host", "name", "provider"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
     "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "reasoning_effort", "snapshot_seq", "thinking", "ttl_s"}),
-    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s", "total_steps"}),
+    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "snapshot_ttl_s", "task", "total_steps"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
@@ -3470,7 +3474,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Tensor": frozenset({"b64", "dtype"}),
     "TopLogprob": frozenset({"logprob", "token_id"}),
     "TrainableModel": frozenset({"adapters", "calibrated_lrs", "default_for", "default_pooling", "family", "hf_repo", "id", "max_context_tokens", "min_gpu_memory_gb", "modalities", "price_per_million_tokens_usd", "recipes", "template_revision"}),
-    "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "logged_metrics", "max_cost_usd", "max_seq_len", "max_snapshots", "modalities", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "template_revision", "tokenizer", "total_steps", "usage", "utilization"}),
+    "Trainer": frozenset({"adapter", "calibrated_lrs", "checkpoint_ttl_s", "closed_at", "closing", "console_url", "created_at", "error", "from_artifact", "from_checkpoint", "id", "idle_timeout_s", "last_checkpoint", "logged_metrics", "max_cost_usd", "max_seq_len", "max_snapshots", "modalities", "mode", "model", "name", "next_seq", "pending_ops", "price_per_million_tokens", "queue_message", "reserved_cost_usd", "sample_queue", "snapshot_ttl_s", "status", "step", "stop_token_ids", "task", "template_revision", "tokenizer", "total_steps", "usage", "utilization"}),
     "TrainerAdapter": frozenset({"alpha", "kind", "rank", "train_multimodal_projector"}),
     "TrainerCheckpointRequest": frozenset({"attempt", "metadata", "name", "reason", "seq", "step", "ttl_s", "upload_id", "worker_id"}),
     "TrainerCheckpointResponse": frozenset({"checkpoint_id", "expires_at", "metadata", "step"}),
@@ -3562,6 +3566,7 @@ SCHEMA_ENUMS: dict[str, tuple[Any, ...]] = {
     "TrainerOpStatus": ("queued", "running", "done", "failed",),
     "TrainerOpType": ("forward_backward", "forward", "optim_step", "sample", "save_state", "export", "render", "snapshot",),
     "TrainerStatus": ("queued", "loading", "ready", "parked", "closed", "failed",),
+    "TrainerTask": ("language", "embedding",),
     "UsageGroupBy": ("day", "week", "month", "model", "recipe", "kind",),
     "UsageKind": ("training", "trainer", "eval", "scoring", "labeling", "teacher",),
 }
@@ -3777,7 +3782,7 @@ class GeneratedApiClient:
         return cast("Run", self._t.request("POST", "/v1/runs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def create_trainer(self, body: CreateTrainerRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Trainer:
-        """Start a trainer: a LoRA on one GPU that you drive op by op."""
+        """Start an interactive language model or embedding trainer."""
         return cast("Trainer", self._t.request("POST", "/v1/trainers", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def create_trainer_endpoint_token(self, id: str, body: CreateTrainerEndpointTokenRequest | Mapping[str, Any] | None = None, *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerEndpointTokenResponse:

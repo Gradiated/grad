@@ -6281,6 +6281,8 @@ components:
               minLength: 1
             mode:
               $ref: "#/components/schemas/TrainerMode"
+            task:
+              $ref: "#/components/schemas/TrainerTask"
             adapter:
               type: object
               properties:
@@ -6288,16 +6290,19 @@ components:
                   type: string
                   enum:
                     - lora
+                    - encoder_full
                 rank:
                   type: integer
+                  minimum: 1
                 alpha:
                   type: integer
+                  minimum: 1
                 train_multimodal_projector:
                   type: boolean
+                pooling:
+                  type: string
               required:
                 - kind
-                - rank
-                - alpha
             idle_timeout_s:
               type: integer
               minimum: 1
@@ -6434,13 +6439,17 @@ components:
         - base
         - deltas
       description: A dataset version as Parquet segments for a worker to read and merge (docs/DATASET_STORAGE.md).
+    TrainerTask:
+      type: string
+      enum: [language, embedding]
+      description: The model operations available in this session, determined by the base model.
     TrainerMode:
       type: string
       enum:
         - train
         - sample
       default: train
-      description: "`train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no
+      description: "`train` (default): training and supported inference operations; `sample`: inference-only sampling session (no
         optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM)."
     ClaimJobRequest:
       type: object
@@ -7373,6 +7382,8 @@ components:
           description: Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
         mode:
           $ref: "#/components/schemas/TrainerMode"
+        task:
+          $ref: "#/components/schemas/TrainerTask"
         adapter:
           type: object
           properties:
@@ -7389,6 +7400,8 @@ components:
               minimum: 1
             train_multimodal_projector:
               type: boolean
+            pooling:
+              type: string
           required:
             - kind
         status:
@@ -9370,7 +9383,8 @@ components:
       description: "Content-addressed image (<= 5 MiB: PNG, JPEG, WebP) or WAV audio (<= 10 MiB) upload. Also accepts raw
         binary bodies with Content-Type image/png, image/jpeg, image/webp, or audio/wav."
     CreateTrainerRequest:
-      description: On a saved start, omit adapter to inherit its settings or pass kind encoder_full to require an encoder.
+      description: Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter.
+        The preview adapter kind encoder_full also selects embedding.
       type: object
       properties:
         model:
@@ -9378,6 +9392,9 @@ components:
           minLength: 1
           maxLength: 160
           description: A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
+        task:
+          $ref: "#/components/schemas/TrainerTask"
+          description: Require this task before creating or replaying a session.
         mode:
           $ref: "#/components/schemas/TrainerMode"
         from_artifact:
@@ -9467,9 +9484,8 @@ components:
           description: Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping
             vision/audio encoder backbones frozen (multimodal models only; default false).
       additionalProperties: false
-      description: The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger
-        layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's
-        settings.
+      description: Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full.
+        A trainer from an artifact or checkpoint inherits those settings.
     LogTrainerMetricsRequest:
       type: object
       properties:
@@ -19348,7 +19364,7 @@ paths:
   /v1/trainers:
     post:
       operationId: createTrainer
-      summary: "Start a trainer: a LoRA on one GPU that you drive op by op"
+      summary: "Start an interactive language model or embedding trainer"
       tags: &a10
         - Trainers
       parameters:

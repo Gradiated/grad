@@ -426,6 +426,8 @@ async fn encoder_placement(api: &Api) {
             202,
         )
         .await;
+    assert_eq!(encoder["task"], "embedding");
+    assert_eq!(lora["task"], "language");
     let path = "/trainer-jobs/claim";
     let old = json!({"worker_id":"old","kinds":["trainer"],"device":"gpu","gpu":{"name":"Fixture","memory_gb":16}});
     // An earlier encoder must neither fail on the old worker nor block a LoRA claim.
@@ -443,6 +445,7 @@ async fn encoder_placement(api: &Api) {
     let mut new = json!({"kinds":["trainer"],"device":"cpu","capabilities":["local_cpu_fallback","encoder_trainer_v1"]});
     let claim = api.worker(path, new.clone(), 200).await;
     assert_eq!(claim["job"]["id"], encoder["id"]);
+    assert_eq!(claim["job"]["trainer"]["task"], "embedding");
     new["capabilities"] = json!([]);
     assert!(api.worker(path, new, 200).await["job"].is_null());
 }

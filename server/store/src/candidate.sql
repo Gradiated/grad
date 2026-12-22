@@ -7,7 +7,7 @@ WITH active AS (
 SELECT j.id
 FROM grad_jobs j LEFT JOIN active a USING (workspace_id)
 LEFT JOIN grad_trainers t ON j.kind='trainer' AND t.id=j.id
-WHERE ($8::bool OR t.adapter->>'kind' IS DISTINCT FROM 'encoder_full')
+WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
   AND j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
   AND (j.status='queued' OR (
       j.status='running' AND j.lease_expires_at<=now() AND j.kind<>'trainer'
@@ -39,7 +39,7 @@ WHERE ($8::bool OR t.adapter->>'kind' IS DISTINCT FROM 'encoder_full')
   -- Only known CPU-sized jobs can bypass a compatible but busy local GPU.
   AND NOT EXISTS (
       SELECT FROM jsonb_to_recordset($7::jsonb) AS gpu(worker text, memory float8, recipes text[], models text[], encoder_trainer bool)
-      WHERE (gpu.encoder_trainer OR t.adapter->>'kind' IS DISTINCT FROM 'encoder_full')
+      WHERE (gpu.encoder_trainer OR t.task IS DISTINCT FROM 'embedding')
         AND (j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=gpu.memory)
         AND (j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb>4 OR NOT EXISTS (
             SELECT FROM grad_jobs busy WHERE busy.worker_id=gpu.worker

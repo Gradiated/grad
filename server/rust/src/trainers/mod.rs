@@ -10,7 +10,7 @@ use axum::{
     routing::{delete, get, post},
     Extension, Json, Router,
 };
-use grad_store::StoreError;
+use grad_store::{trainers::TrainerTask, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -174,6 +174,7 @@ async fn create(
             "model",
             "from_artifact",
             "from_checkpoint",
+            "task",
             "mode",
             "adapter",
             "max_cost_usd",
@@ -185,15 +186,17 @@ async fn create(
             "total_steps",
         ],
     )?;
-    // On a saved start, encoder_full asserts the session kind without
-    // overriding any saved settings. Reject mismatches before billing or replay.
-    let expect_encoder = body["adapter"] == json!({"kind": "encoder_full"});
+    // The task is a precondition. Do not mix it into the normalized request
+    // hash: an existing language client must be able to replay a saved start.
+    let expected_task = body.as_object_mut().and_then(|b| b.remove("task"));
+    let saved = body.get("model").is_none();
+    let legacy_encoder = body["adapter"] == json!({"kind": "encoder_full"});
     if ["model", "from_artifact", "from_checkpoint"]
         .iter()
         .filter(|k| body.get(**k).is_some())
         .count()
         != 1
-        || (body.get("model").is_none() && body.get("adapter").is_some() && !expect_encoder)
+        || (saved && body.get("adapter").is_some() && !legacy_encoder)
     {
         return Err(Problem::invalid(
             "Choose one model, artifact or checkpoint. Saved adapters keep their settings.",
@@ -278,11 +281,6 @@ async fn create(
         }
         body["from_artifact"] = checkpoint["from_artifact_id"].clone();
     }
-    if expect_encoder && body["adapter"]["kind"] != "encoder_full" {
-        return Err(Problem::invalid(
-            "Expected an encoder artifact or checkpoint.",
-        ));
-    }
     let entry = state
         .models
         .iter()
@@ -301,8 +299,36 @@ async fn create(
                 "Select a compatible model from /v1/base-models.",
             )
         })?;
+    let task = match entry["family"].as_str() {
+        Some("encoder") => TrainerTask::Embedding,
+        Some("llm") => TrainerTask::Language,
+        _ => return Err(Problem::invalid("Unsupported trainer model family.")),
+    };
+    // Existing language clients omit task. The preview encoder client
+    // asserted its task with an adapter, including on saved starts.
+    let expected = match expected_task.as_ref().and_then(Value::as_str) {
+        Some("embedding") => TrainerTask::Embedding,
+        Some("language") if !legacy_encoder => TrainerTask::Language,
+        None if expected_task.is_none() && legacy_encoder => TrainerTask::Embedding,
+        None if expected_task.is_none() => TrainerTask::Language,
+        _ => {
+            return Err(Problem::invalid(
+                "Invalid trainer task or conflicting adapter.",
+            ))
+        }
+    };
+    if expected != task {
+        return Err(Problem::invalid(format!(
+            "Requested task {}, but this model requires task {}.",
+            expected.as_str(),
+            task.as_str()
+        )));
+    }
+    if task == TrainerTask::Embedding && !saved && body["adapter"].is_null() {
+        body["adapter"] = json!({"kind": "encoder_full"});
+    }
     let adapter = &body["adapter"];
-    if entry["family"] == "encoder" {
+    if task == TrainerTask::Embedding {
         if mode != "train" || adapter["kind"] != "encoder_full" {
             return Err(Problem::invalid(
                 "Use train mode with adapter kind encoder_full for an encoder model.",
@@ -384,7 +410,7 @@ async fn create(
         .await?;
     let trainer = state
         .store
-        .create_trainer(ws, &body, idempotency(&headers)?)
+        .create_trainer(ws, &body, task, idempotency(&headers)?)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(enrich(&state, trainer))))
 }

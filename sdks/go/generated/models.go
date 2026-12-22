@@ -649,11 +649,13 @@ const (
 	CreateTrainerEndpointTokenRequestThinkingOff  CreateTrainerEndpointTokenRequestThinking = "off"
 )
 
-// CreateTrainerRequest On a saved start, omit adapter to inherit its settings or pass kind encoder_full to require an encoder.
+// CreateTrainerRequest Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding.
 type CreateTrainerRequest struct {
 	// Model A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
-	Model *string      `json:"model,omitempty"`
-	Mode  *TrainerMode `json:"mode,omitempty"`
+	Model *string `json:"model,omitempty"`
+	// Task Require this task before creating or replaying a session.
+	Task *TrainerTask `json:"task,omitempty"`
+	Mode *TrainerMode `json:"mode,omitempty"`
 	// FromArtifact Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer.
 	FromArtifact *string `json:"from_artifact,omitempty"`
 	// FromCheckpoint Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step.
@@ -5473,6 +5475,7 @@ type Trainer struct {
 	// Modalities Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
 	Modalities []Modality         `json:"modalities"`
 	Mode       TrainerMode        `json:"mode"`
+	Task       *TrainerTask       `json:"task,omitempty"`
 	Adapter    TrainerAdapterType `json:"adapter"`
 	Status     TrainerStatus      `json:"status"`
 	// Step Optimizer steps taken.
@@ -5523,7 +5526,7 @@ type Trainer struct {
 	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
-// TrainerAdapter The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings.
+// TrainerAdapter Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings.
 type TrainerAdapter struct {
 	Kind  *TrainerAdapterKind `json:"kind,omitempty"`
 	Rank  *int                `json:"rank,omitempty"`
@@ -5547,6 +5550,7 @@ type TrainerAdapterType struct {
 	Rank                     *int                   `json:"rank,omitempty"`
 	Alpha                    *int                   `json:"alpha,omitempty"`
 	TrainMultimodalProjector *bool                  `json:"train_multimodal_projector,omitempty"`
+	Pooling                  *string                `json:"pooling,omitempty"`
 }
 
 // TrainerAdapterTypeKind is an enumeration of allowed values.
@@ -5668,7 +5672,7 @@ type TrainerMetricPoint struct {
 	Timestamp string             `json:"timestamp"`
 }
 
-// TrainerMode `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
+// TrainerMode `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
 type TrainerMode string
 
 // Values of TrainerMode.
@@ -5951,6 +5955,15 @@ const (
 	TrainerStatusParked  TrainerStatus = "parked"
 	TrainerStatusClosed  TrainerStatus = "closed"
 	TrainerStatusFailed  TrainerStatus = "failed"
+)
+
+// TrainerTask The model operations available in this session, determined by the base model.
+type TrainerTask string
+
+// Values of TrainerTask.
+const (
+	TrainerTaskLanguage  TrainerTask = "language"
+	TrainerTaskEmbedding TrainerTask = "embedding"
 )
 
 // TrainerTokenizer is generated from the OpenAPI schema.

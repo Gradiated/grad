@@ -1,12 +1,12 @@
 use super::*;
 
 fn trainer() -> Value {
-    json!({"mode":"train","max_seq_len":16,"calibrated_lrs":{"sft":0.001}})
+    json!({"mode":"train","task":"language","max_seq_len":16,"calibrated_lrs":{"sft":0.001}})
 }
 
 #[test]
 fn encoder_auto_lr_uses_embedding_calibration() {
-    let t = json!({"model":"baai/bge-small-en-v1.5","adapter":{"kind":"encoder_full"},
+    let t = json!({"model":"baai/bge-small-en-v1.5","task":"embedding","adapter":{"kind":"encoder_full"},
         "max_seq_len":512,"calibrated_lrs":{"embedding":0.00004}});
     let mut opt = json!({"lr":"auto"});
     assert_eq!(prepare("optim_step", &t, &mut opt).unwrap(), 0);
@@ -164,7 +164,7 @@ fn optimizer_and_state_constraints() {
 
 #[test]
 fn encoder_batches_are_typed_and_charge_all_inputs() {
-    let t = json!({"mode":"train","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let t = json!({"mode":"train","task":"embedding","adapter":{"kind":"encoder_full"},"max_seq_len":512});
     let mut pair =
         json!({"data":[{"query":"q","positive":"a"}],"loss":{"type":"infonce","temp":0.05}});
     assert!(prepare("forward_backward", &t, &mut pair).is_err());
@@ -184,7 +184,7 @@ fn encoder_batches_are_typed_and_charge_all_inputs() {
 
 #[test]
 fn encoder_documents_and_queries_are_distinct_and_duplicates_fail_before_admission() {
-    let t = json!({"model":"baai/bge-small-en-v1.5","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let t = json!({"model":"baai/bge-small-en-v1.5","task":"embedding","adapter":{"kind":"encoder_full"},"max_seq_len":512});
     let mut both = json!({"data":[{"query":"q"},{"document":"d"}]});
     assert_eq!(prepare("forward", &t, &mut both).unwrap(), 1024);
     for row in [
@@ -208,7 +208,7 @@ fn encoder_documents_and_queries_are_distinct_and_duplicates_fail_before_admissi
 
 #[test]
 fn encoder_admission_preserves_possible_prefix_boundaries_and_control_characters() {
-    let mut t = json!({"model":"baai/bge-small-en-v1.5","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let mut t = json!({"model":"baai/bge-small-en-v1.5","task":"embedding","adapter":{"kind":"encoder_full"},"max_seq_len":512});
     let mut batch = json!({"data":[{"query":"a","positive":"sea\u{b}food"},{"query":"b","positive":"sea food"}],"loss":{"type":"infonce","temp":0.05}});
     assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
     batch["data"][0]["positive"] = json!("[CLS]");

@@ -264,11 +264,12 @@ async fn export(
         manifest = json!({})
     }
     manifest["schema"] = "grad.artifact/1".into();
-    let format = if t["adapter"]["kind"] == "encoder_full" {
-        manifest["recipe_kind"] = "embedding".into();
-        "encoder_safetensors"
-    } else {
-        "peft_lora"
+    let format = match TrainerTask::from_trainer(t)? {
+        TrainerTask::Embedding => {
+            manifest["recipe_kind"] = "embedding".into();
+            "encoder_safetensors"
+        }
+        TrainerTask::Language => "peft_lora",
     };
     manifest["format"] = format.into();
     manifest["trainer_id"] = id.into();

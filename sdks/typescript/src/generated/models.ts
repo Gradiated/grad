@@ -379,10 +379,12 @@ export interface CreateTrainerEndpointTokenRequest {
   reasoningEffort?: ReasoningEffort | undefined;
 }
 
-/** On a saved start, omit adapter to inherit its settings or pass kind encoder_full to require an encoder. */
+/** Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding. */
 export interface CreateTrainerRequest {
   /** A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
+  /** Require this task before creating or replaying a session. */
+  task?: TrainerTask | undefined;
   mode?: TrainerMode | undefined;
   /** Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer. */
   fromArtifact?: string | undefined;
@@ -2648,11 +2650,13 @@ export interface Trainer {
   /** Input modalities accepted by this trainer's base model (`text`, `image`, `audio`). */
   modalities: Array<Modality>;
   mode: TrainerMode;
+  task?: TrainerTask | undefined;
   adapter: {
     kind: "lora" | "encoder_full";
     rank?: number | undefined;
     alpha?: number | undefined;
     trainMultimodalProjector?: boolean | undefined;
+    pooling?: string | undefined;
   };
   status: TrainerStatus;
   /** Optimizer steps taken. */
@@ -2713,7 +2717,7 @@ export interface Trainer {
   consoleUrl?: string | null | undefined;
 }
 
-/** The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings. */
+/** Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings. */
 export interface TrainerAdapter {
   kind?: "lora" | "encoder_full" | undefined;
   rank?: number | undefined;
@@ -2788,7 +2792,7 @@ export interface TrainerMetricPoint {
   timestamp: string;
 }
 
-/** `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */
+/** `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */
 export type TrainerMode = "train" | "sample";
 
 export const TrainerModeValues = ["train", "sample"] as const;
@@ -2905,6 +2909,11 @@ export interface TrainerSessionsResponse {
 export type TrainerStatus = "queued" | "loading" | "ready" | "parked" | "closed" | "failed";
 
 export const TrainerStatusValues = ["queued", "loading", "ready", "parked", "closed", "failed"] as const;
+
+/** The model operations available in this session, determined by the base model. */
+export type TrainerTask = "language" | "embedding";
+
+export const TrainerTaskValues = ["language", "embedding"] as const;
 
 export interface TrainerUsage {
   tokens: number;

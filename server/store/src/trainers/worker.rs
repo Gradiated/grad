@@ -86,7 +86,7 @@ impl Store {
         // A downgraded worker retrying a held lease bypasses candidate selection.
         // Roll back the renewal so the lease can expire normally.
         if !request.capabilities.encoder_trainer
-            && job["trainer"]["adapter"]["kind"] == "encoder_full"
+            && TrainerTask::from_trainer(&job["trainer"])? == TrainerTask::Embedding
         {
             return Ok(None);
         }

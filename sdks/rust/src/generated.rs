@@ -3702,6 +3702,8 @@ pub struct Trainer {
     /// Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
     pub modalities: Vec<Modality>,
     pub mode: TrainerMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TrainerTask>,
     pub adapter: TrainerAdapter,
     pub status: TrainerStatus,
     /// Optimizer steps taken.
@@ -3767,6 +3769,8 @@ pub struct TrainerAdapter {
     pub alpha: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub train_multimodal_projector: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pooling: Option<String>,
 }
 
 string_enum! {
@@ -3843,7 +3847,7 @@ pub struct TrainerMetricPoint {
 }
 
 string_enum! {
-    /// `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
+    /// `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
     TrainerMode {
         Train => "train",
         Sample => "sample",
@@ -4056,6 +4060,14 @@ string_enum! {
         Parked => "parked",
         Closed => "closed",
         Failed => "failed",
+    }
+}
+
+string_enum! {
+    /// The model operations available in this session, determined by the base model.
+    TrainerTask {
+        Language => "language",
+        Embedding => "embedding",
     }
 }
 
