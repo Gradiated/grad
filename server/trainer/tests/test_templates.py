@@ -654,6 +654,19 @@ class InklingTemplateTests(unittest.TestCase):
                 edited = [*messages[:-2], dict(visible, **change), messages[-1]]
                 self.assertTrue(render_continuation(tok, prefix, edited, template_revision=revision)[1])
 
+        # A previously supplied display name survives delivery. Omitting it is an edit.
+        for prior in (dict(msg), {"role": "system", "name": name, "content": "Hi"}):
+            context = [prior, {"role": "user", "content": "Next"}]
+            delivered, parsed = parse_sample(raw, revision, None, context)
+            self.assertTrue(parsed)
+            self.assertEqual(delivered["name"], name)
+            prompt = render_chat(context, template_revision=revision, add_generation_prompt=True).text
+            prefix = tok(prompt + raw)["input_ids"]
+            continuation = [*context, delivered, {"role": "user", "content": "Again"}]
+            self.assertFalse(render_continuation(tok, prefix, continuation, template_revision=revision)[1])
+            del delivered["name"]
+            self.assertTrue(render_continuation(tok, prefix, continuation, template_revision=revision)[1])
+
     def test_only_a_native_token_can_resume_an_inkling_sample(self):
         from unittest.mock import Mock
         from grad_trainer.templates import decode_inkling_sample, parse_assistant

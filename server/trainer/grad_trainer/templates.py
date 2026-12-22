@@ -1398,6 +1398,12 @@ def inkling_prompt_assistants(text: str) -> list[dict[str, Any]]:
     return turns
 
 
+def _inkling_name_visible(name: str, messages: Sequence[dict[str, Any]]) -> bool:
+    return bool(_INKLING_SHORT_NAME.fullmatch(name)) or any(
+        m.get("role") in ("assistant", "system") and m.get("name") == name for m in messages
+    )
+
+
 def parse_sample(
     raw: str, template_revision: str, tools: Sequence[dict[str, Any]] | None,
     messages: Sequence[dict[str, Any]],
@@ -1405,9 +1411,7 @@ def parse_sample(
     """Filter generated metadata at delivery, keeping the template codec lossless."""
     message, parsed = parse_assistant(raw, template_revision, tools)
     if template_revision == "inkling2@1" and parsed and (name := message.get("name")):
-        if not _INKLING_SHORT_NAME.fullmatch(name) and not any(
-            m.get("role") in ("assistant", "system") and m.get("name") == name for m in messages
-        ):
+        if not _inkling_name_visible(name, messages):
             # Metadata filtering cannot change the actual last token. The
             # continuation renderer independently checks for an exact prefix.
             del message["name"]
@@ -1543,13 +1547,18 @@ def _chatml_continuation_suffix(
     return rendered[rend_turns[k - 1][2] :]
 
 
-def _inkling_continuation_suffix(history: str, chat: RenderedChat) -> str | None:
+def _inkling_continuation_suffix(
+    history: str, chat: RenderedChat, messages: Sequence[dict[str, Any]],
+) -> str | None:
     """Compare complete turns, accounting only for names filtered at delivery."""
     header = "<|message_model|>"
     stop, = end_of_turn_texts(chat.template_revision)
     pos = 0
+    assistant_indices = iter(i for i, m in enumerate(messages) if m.get("role") == "assistant")
     for i, segment in enumerate(chat.segments):
         expected = segment.text
+        if expected.startswith(header):
+            turn = next(assistant_indices)
         if not history.startswith(expected, pos):
             if not expected.startswith(header + "<|content_") or not history.startswith(header, pos):
                 return None
@@ -1559,7 +1568,7 @@ def _inkling_continuation_suffix(history: str, chat: RenderedChat) -> str | None
             actual = history[pos:end + len(stop)]
             message, ok = parse_assistant(actual, chat.template_revision)
             name = message.get("name")
-            if not ok or not name or _INKLING_SHORT_NAME.fullmatch(name):
+            if not ok or not name or _inkling_name_visible(name, messages[:turn]):
                 return None
             # Keep the original token IDs, including the private header.
             # Both channels must match byte for byte after removing that name.
@@ -1624,7 +1633,7 @@ def render_continuation_with_media(
         delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
         return [*map(int, prefix), *map(int, delta)], False, chat.media
     if template_revision == "inkling2@1":
-        suffix = _inkling_continuation_suffix(history, chat)
+        suffix = _inkling_continuation_suffix(history, chat, messages)
         if suffix is not None:
             delta = tokenizer(suffix, add_special_tokens=False)["input_ids"]
             return [*map(int, prefix), *map(int, delta)], False, chat.media
