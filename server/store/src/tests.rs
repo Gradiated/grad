@@ -2035,12 +2035,20 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         .await
         .unwrap()
         .unwrap();
-    let config = plan("first");
+    let mut config = plan("first");
+    config["min_gpu_memory_gb"] = json!(120);
     let run = s
         .create_run("a", &ds, &config, None, Some("stable"))
         .await
         .unwrap();
-    s.create_run("a", &ds, &config, None, None).await.unwrap();
+    let mut second = config.clone();
+    second["min_gpu_memory_gb"] = json!(140);
+    s.create_run("a", &ds, &second, None, None).await.unwrap();
+    // Only the first run fits the workspace cap, even before a claim.
+    assert_eq!(
+        s.metrics_snapshot(false).await.unwrap().kinds["train"].queued_gpu_gb,
+        120.
+    );
     let payload = json!({"dataset":"examples","source":{"kind":"hf","repo":"example/data"}});
     let creates = tokio::join!(
         s.queue_import("a", &payload, Some("one")),
@@ -2083,6 +2091,10 @@ async fn queue_admission_and_fair_claims_across_replicas() {
     let claimed: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0]["id"], run["id"]);
+    assert_eq!(
+        s.metrics_snapshot(false).await.unwrap().kinds["train"].queued_gpu_gb,
+        0.
+    );
     let mut holder = replica.client().await.unwrap();
     let tx = holder.transaction().await.unwrap();
     tx.query_one(
@@ -2104,7 +2116,31 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         )
         .await
         .unwrap();
+    // Lease loss exhausts the last attempt. Skip this row before ranking.
+    let client = s.client().await.unwrap();
+    client
+        .execute(
+            "UPDATE grad_jobs SET failed_attempts=max_attempts-1 WHERE id=$1",
+            &[&run["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
     let snapshot = s.metrics_snapshot(false).await.unwrap();
+    let eligible = &snapshot.kinds["train"];
+    assert_eq!(eligible.queued_gpu_gb, 140.);
+    assert_eq!(eligible.jobs["queued"], 1);
+    assert_eq!(eligible.open, 1);
+    assert_eq!(eligible.over_limit, 0);
+    client
+        .execute(
+            "UPDATE grad_jobs SET failed_attempts=0 WHERE id=$1",
+            &[&run["id"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+    drop(client);
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    assert_eq!(snapshot.kinds["train"].queued_gpu_gb, 120.);
     assert_eq!(snapshot.kinds["train"].open, 1);
     assert_eq!(snapshot.kinds["train"].over_limit, 1);
     let retry = replica.claim_training(&claim).await.unwrap().unwrap();
@@ -2160,6 +2196,18 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         s.run("a", id).await.unwrap().unwrap()["status"],
         "cancelled"
     );
+    // An expired interactive trainer is terminal even with attempts remaining.
+    s.client().await.unwrap().batch_execute(
+        "INSERT INTO grad_jobs (id,workspace_id,kind,status,attempt,max_attempts,payload,min_gpu_memory_gb,lease_expires_at,created_at,updated_at)
+         VALUES ('expired','a','trainer','running',1,3,'{}',120,now()-interval '1 second',now(),now()),
+                ('ready','a','trainer','queued',0,3,'{}',16,NULL,now(),now())"
+    ).await.unwrap();
+    let snapshot = s.metrics_snapshot(false).await.unwrap();
+    let eligible = &snapshot.kinds["trainer"];
+    assert_eq!(eligible.queued_gpu_gb, 16.);
+    assert_eq!(eligible.jobs["queued"], 1);
+    assert_eq!(eligible.open, 1);
+    assert_eq!(eligible.over_limit, 0);
     db.cleanup().await;
 }
 

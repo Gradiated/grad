@@ -456,12 +456,19 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
         .as_secs_f64();
     let age = |seconds: Option<f64>| seconds.map_or(0., |s| (s + late).max(0.));
     let mut out = process_metrics(requests);
-    let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
+    let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge\n# TYPE grad_queued_gpu_memory_gb gauge");
     // Written with no samples too, so tests/metrics.rs sees every family the
     // alerts and dashboard read. The source families below are too.
     let _ = writeln!(out, "# TYPE grad_worker_phase gauge");
     for (name, k) in &sample.data.kinds {
         let _ = writeln!(out, "grad_jobs_open{{kind=\"{name}\"}} {}", k.open);
+        if matches!(name.as_str(), "train" | "trainer") {
+            let _ = writeln!(
+                out,
+                "grad_queued_gpu_memory_gb{{kind=\"{name}\"}} {}",
+                k.queued_gpu_gb
+            );
+        }
         for status in STATES {
             let _ = writeln!(
                 out,
@@ -1328,6 +1335,7 @@ mod tests {
                     "train".into(),
                     grad_store::metrics::Kind {
                         tokens_per_second: 18.,
+                        queued_gpu_gb: 120.,
                         gpu_memory_used_bytes: 12345.,
                         gpu_utilization: 0.4,
                         worker_phases: [("training".into(), 1)].into(),
@@ -1373,6 +1381,7 @@ mod tests {
             );
         }
         assert!(text.contains(r#"workspace="a\"b\nc""#));
+        assert!(text.contains(r#"grad_queued_gpu_memory_gb{kind="train"} 120"#));
         assert!(text.contains(r#"grad_worker_phase{kind="train",phase="training"} 1"#));
         assert!(text.contains(r#"grad_worker_tokens_per_second{kind="train"} 18"#));
         assert!(text.contains(r#"grad_worker_gpu_memory_used_bytes{kind="train"} 12345"#));

@@ -23,6 +23,7 @@ The Rust server exposes Prometheus text at `/metrics`. A queue and worker snapsh
 | `grad_jobs` | gauge | `kind`, `status` | Open jobs by kind (including dataset and sync) and status (queued, blocked, waiting_for_compute, running, awaiting_outputs, awaiting_scores). |
 | `grad_jobs_open` | gauge | `kind` | Claimable queued plus leased jobs by kind. KEDA counts import, sync and dataset work for import workers. |
 | `grad_jobs_over_workspace_limit` | gauge | `kind` | Queued jobs that wait because their workspace is at its running cap (GRAD_MAX_RUNNING_PER_WORKSPACE_*), by kind; not counted in grad_jobs_open. |
+| `grad_queued_gpu_memory_gb` | gauge | `kind` | Largest known minimum GPU memory in GB among train or trainer jobs that fit within each workspace’s available slots, oldest first. Includes retryable expired training leases. Zero means no job in those slots has a known positive requirement. This pool estimate assumes workers support all queued recipes and models. A specialized worker may skip an earlier job and claim a larger one. |
 | `grad_queue_limit_rejections_total` | counter | `kind` | Creates refused with 429 queue_limit (GRAD_MAX_QUEUED_PER_WORKSPACE), by the kind of job refused. |
 | `grad_source_consecutive_failures` | gauge | `provider` | The most consecutive failed syncs of any source, by provider. |
 | `grad_source_sync_lag_seconds` | gauge | `provider` | Longest time an active scheduled source has gone without a successful sync, by provider. |
