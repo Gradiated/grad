@@ -225,8 +225,8 @@ fn selectors<'a>(expr: &'a Expr, found: &mut Vec<&'a VectorSelector>) {
 /// variable fails to parse. A selector names its series by its metric or by
 /// `__name__="…"`, quoted Prometheus 3 names included. It's an error when that
 /// can't be checked: a selector that names none, a `__name__` regex other than
-/// a plain name, a variable in a name, or a series recorded from a grad metric
-/// (`job:grad_x:rate5m`), which depends on rules this check can't see.
+/// a plain name, a variable in a name, or a recorded series (`job:x:rate5m`),
+/// which depends on rules this check can't see.
 fn series(promql: &str) -> Result<Vec<String>, String> {
     // Only whole variables in a duration's place, a range or an offset, so one
     // anywhere else (`$interval_metric`, `grad_x$__interval`) stays a variable.
@@ -290,11 +290,10 @@ fn series(promql: &str) -> Result<Vec<String>, String> {
             }
         }
     }
-    if names
-        .iter()
-        .any(|name| name.contains(':') && name.contains("grad_"))
-    {
-        return Err("read grad-server's series, not one recorded from them".into());
+    // A recorded series' name (`job:x:rate5m`) says nothing reliable about
+    // which series its rule reads, so the read can't be checked.
+    if names.iter().any(|name| name.contains(':')) {
+        return Err("read grad-server's series, not a recorded one".into());
     }
     names.retain(|name| name.starts_with("grad_"));
     Ok(names)
@@ -611,6 +610,7 @@ fn unchecked_reads_fail() {
         r#"{__name__="[$interval]"}"#,
         r#"{__name__="grad_x[$__interval]"}"#,
         "sum(level_grad_x:rate5m)",
+        "sum(namespace:jobs_open:sum)",
         r#"{__name__=~"instance_grad_requests:rate5m"}"#,
     ] {
         assert!(series(promql).is_err(), "{promql}");
