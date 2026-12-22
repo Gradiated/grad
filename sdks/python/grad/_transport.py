@@ -172,7 +172,7 @@ class Transport:
         from .deployed import Slots
 
         self._poll_slots = Slots()
-        self._poll_deadline: ContextVar[tuple[float | None, bool] | None] = ContextVar("poll_deadline", default=None)
+        self._poll_deadline: ContextVar[tuple[float | None, bool, bool] | None] = ContextVar("poll_deadline", default=None)
         self.config = config
         self._login = CliLogin(config.base_url, config.profile, config.login_session) if config.login_session else None
         self.base_url = config.base_url
@@ -190,9 +190,9 @@ class Transport:
         )
 
     @contextmanager
-    def poll_deadline(self, deadline: float | None, *, retry: bool = True) -> Iterator[None]:
+    def poll_deadline(self, deadline: float | None, *, retry: bool = True, status: bool = False) -> Iterator[None]:
         """Scope a wait to this caller, including retries through the generated client."""
-        token = self._poll_deadline.set((deadline, retry))
+        token = self._poll_deadline.set((deadline, retry, status))
         try:
             yield
         finally:
@@ -366,7 +366,7 @@ class Transport:
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
         scope = self._poll_deadline.get() if fileobj is None else None
-        deadline, retry = scope or (None, True)
+        deadline, retry, status_poll = scope or (None, True, False)
         if deadline == float("inf"):
             deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
@@ -403,16 +403,15 @@ class Transport:
                         method, url, headers, body, timeout, deadline, login, token, replayable and rejected is None, streaming,
                     )
             except (httpx.TransportError, httpx.DecodingError) as exc:
-                if retry and replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
+                # Give a status wait one more poll after a corrupt read even with
+                # zero transport retries. Never restart this budget in the wait loop.
+                recover_status = status_poll and method == "GET" and attempt == 0 and isinstance(exc, httpx.DecodingError)
+                if retry and replayable and (recover_status or self._retry_failure(method, exc, attempt, keyed=keyed)):
                     self._retry_sleep(self._backoff(attempt, None), deadline)
                     attempt += 1
                     continue
                 if isinstance(exc, httpx.DecodingError):
                     message = f"Could not decode the response to {method} {url}."
-                    if scope is not None and method == "GET":
-                        # Status polls can recover on the next read even if
-                        # this attempt deliberately skipped transport retries.
-                        raise APIConnectionError(message, method=method, url=url, cause=exc) from exc
                     raise InvalidResponseError(message, method=method, url=url, status=None, request_id=None) from exc
                 raise self.connection_error(method, url, exc) from exc
             if resp.is_success:
@@ -425,7 +424,7 @@ class Transport:
                         rejected = token
                         continue
                 data = resp.read()
-            except httpx.TransportError:
+            except (httpx.TransportError, httpx.DecodingError):
                 data = b""
             finally:
                 resp.close()

@@ -13,7 +13,7 @@ import httpx
 from _fakes import FakeClock, Reply, make_client, problem, timed_out
 
 from grad._login import CliLogin
-from grad import AuthenticationError, Grad, GradConfigError, ImportFailedError, WaitTimeoutError
+from grad import AuthenticationError, Grad, GradConfigError, ImportFailedError, InvalidResponseError, NotFoundError, WaitTimeoutError
 
 STATUS = "GET /v1/imports/imp_1"
 RUNNING = {"id": "imp_1", "dataset": "logs", "status": "running"}
@@ -62,6 +62,23 @@ class ResourceWaitTests(unittest.TestCase):
             with self.subTest(retries=retries), client:
                 self.assertEqual(client.datasets.wait_ready("logs", timeout=10).ready_version, 2)
             self.assertEqual(sender.paths(), [path, path])
+
+    def test_persistent_corrupt_status_has_a_bounded_retry_budget(self) -> None:
+        path = "GET /v1/datasets/logs"
+        for retries in (0, 1, 2):
+            client, sender, _ = make_client({path: Reply(body=b"broken", headers={"content-encoding": "gzip"})}, max_retries=retries)
+            with self.subTest(retries=retries), client, self.assertRaises(InvalidResponseError) as error:
+                client.datasets.wait_ready("logs", timeout=30)
+            self.assertIsInstance(error.exception.__cause__, httpx.DecodingError)
+            self.assertEqual(sender.paths(), [path] * (1 + max(1, retries)))
+
+    def test_corrupt_error_body_preserves_status(self) -> None:
+        path = "GET /v1/datasets/logs"
+        for timeout in (30, float("inf")):
+            client, sender, _ = make_client({path: Reply(status=404, body=b"broken", headers={"content-encoding": "gzip"})})
+            with self.subTest(timeout=timeout), client, self.assertRaises(NotFoundError):
+                client.datasets.wait_ready("logs", timeout=timeout)
+            self.assertEqual(sender.paths(), [path])
 
     def test_infinite_poll_delay_requires_a_finite_deadline(self) -> None:
         client, _, clock = make_client({STATUS: RUNNING})

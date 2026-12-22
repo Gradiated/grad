@@ -139,7 +139,7 @@ class _Resource:
     def _poll_read(self, fetch: Callable[[], _T], deadline: float, backoff: h.Backoff) -> _T:
         while not self._expired(deadline):
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, status=True):
                     return fetch()
             except TRANSIENT as exc:
                 delay = backoff.next()
@@ -1021,7 +1021,7 @@ class Imports(_Resource):
         while not self._expired(deadline):
             retry_after = 0.0
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, status=True):
                     job = self.get(import_id)
                     if job.status == "failed":
                         raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
@@ -1200,14 +1200,8 @@ class Runs(_Resource):
             page_deadline = deadline
             if deadline is not None:
                 page_deadline = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
-            try:
-                with self._client._transport.poll_deadline(page_deadline):
-                    page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
-            except APIConnectionError as exc:
-                # A terminal snapshot cannot replace a corrupt page of requested events.
-                if not isinstance(exc.cause, httpx.DecodingError):
-                    raise
-                raise InvalidResponseError(str(exc), method=exc.method, url=exc.url, status=None, request_id=None) from exc.cause
+            with self._client._transport.poll_deadline(page_deadline):
+                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
             if deadline is not None and not isinstance(page, dict):
                 # A proxy can return an SSE body even for a JSON replay.
                 return
@@ -1424,8 +1418,13 @@ class Runs(_Resource):
         def read_status(until: float, *, retry: bool) -> Run | None:
             nonlocal next_status_at
             try:
-                with self._client._transport.poll_deadline(until, retry=retry):
+                with self._client._transport.poll_deadline(until, retry=retry, status=True):
                     return self.get(run_id)
+            except InvalidResponseError as exc:
+                # An optional snapshot must not interrupt a working event stream.
+                if not retry and isinstance(exc.__cause__, httpx.DecodingError):
+                    return None
+                raise
             except TRANSIENT as exc:
                 if isinstance(exc, GradAPIError):
                     next_status_at = self._clock.monotonic() + (exc.retry_after or 0.0)
@@ -2061,7 +2060,7 @@ class Evals(_Resource):
         ev: Eval | None = None
         while True:
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, status=True):
                     ev = self.get(eval_id)
             except PollExpired:
                 break

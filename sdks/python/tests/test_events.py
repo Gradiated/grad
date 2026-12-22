@@ -310,6 +310,14 @@ class WaitEventsTests(unittest.TestCase):
         self.assertIsInstance(error.exception.__cause__, httpx.DecodingError)
         self.assertEqual(sender.paths(), [status, history, history])
 
+    def test_corrupt_history_surfaces_when_proxy_strips_sse(self) -> None:
+        history = f"GET /v1/runs/{RID}/events"
+        corrupt = Reply(body=b"broken", headers={"content-encoding": "gzip"})
+        client, sender, _ = make_client({history: [json_reply(PAGE), corrupt, corrupt]}, max_retries=1)
+        with client, self.assertRaisesRegex(grad.InvalidResponseError, "Could not decode"):
+            client.runs.wait(RID, timeout=30, on_event=lambda _: None, progress=False)
+        self.assertEqual(sender.paths(), [history] * 3)
+
     def test_terminal_status_survives_unavailable_event_history(self) -> None:
         status = f"GET /v1/runs/{RID}"
         client, _, _ = make_client({status: FINAL_RUN, f"{status}/events": refused()}, max_retries=0)
