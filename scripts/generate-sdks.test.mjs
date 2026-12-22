@@ -122,6 +122,36 @@ test("CLI login redirects are limited to public training reads", async () => {
   }
 });
 
+test("unrelated dotted paths generate for every SDK without changing login redirects", async () => {
+  const spec = await parseSpecFile(fixturePath);
+  const before = publicIR(buildIR(spec)).loginRedirects;
+  spec.paths["/v1/catalog/feed.json"] = {
+    get: { operationId: "getCatalogFeed", tags: ["Catalog"], responses: { "200": { description: "OK" } } },
+  };
+  const python = await generateFromSpec(spec, { targets: ["py"] });
+  const all = await generateFromSpec(spec, { rustModels: "all" });
+  const client = "sdks/python/grad/_generated/client.py";
+  assert.ok(python.files[client].includes("def get_catalog_feed("));
+  assert.equal(python.files[client], all.files[client]);
+  assert.deepEqual(publicIR(all.ir).loginRedirects, before);
+});
+
+test("login redirect literals are escaped even when they shadow a training read", () => {
+  const read = { tags: ["Runs"], method: "GET", internal: false };
+  const allow = redirectMatcher(loginRedirectRules([
+    { ...read, path: "/v1/runs/{id}" },
+    { ...read, path: "/v1/runs/plan.json", method: "POST" },
+    { ...read, path: "/v1/runs/{id}.private", internal: true },
+    { ...read, path: "/v1/reports/{id}/metrics.v1+raw" },
+  ]));
+  assert.ok(!allow("v1/runs/plan.json"));
+  assert.ok(allow("v1/runs/planXjson"));
+  assert.ok(!allow("v1/runs/x.private"));
+  assert.ok(allow("v1/runs/x-private"));
+  assert.ok(allow("v1/reports/r1/metrics.v1+raw"));
+  assert.ok(!allow("v1/reports/r1/metricsXv11raw"));
+});
+
 test("internal routes still reserve paths, with a more specific public read taking precedence", () => {
   const operation = { tags: ["Runs"], method: "GET", internal: false };
   const allow = redirectMatcher(loginRedirectRules([

@@ -29,13 +29,12 @@ export const loginRedirectRules = (operations) => {
   }
 
   const routes = [...paths].map(([path, allow]) => {
-    const parts = path.slice(1).split("/").map(segment => {
-      if (/^\{[^{}]+\}$/.test(segment)) return null;
-      if (!/^[A-Za-z0-9_-]+$/.test(segment)) throw new Error("Unsupported login redirect path: " + path);
-      return segment;
-    });
-    // At the first differing segment, a literal precedes a parameter.
-    const priority = parts.map(part => part === null ? "1" : "0").join("");
+    const parts = path.slice(1).split("/").map(segment => segment.split(TEMPLATE_PARAM_RE));
+    // A literal precedes a mixed segment like {id}.json, then a bare parameter.
+    const priority = parts.map(part => {
+      if (part.length === 1) return "0";
+      return part.length === 3 && !part[0] && !part[2] ? "2" : "1";
+    }).join("");
     return { path, parts, priority, allow };
   });
   routes.sort((a, b) => compareStrings(a.priority, b.priority) || compareStrings(a.path, b.path));
@@ -43,12 +42,14 @@ export const loginRedirectRules = (operations) => {
   // Keep a denial only if a broader read could otherwise accept it. Combine
   // adjacent rules of the same kind so each SDK needs just a few regexes.
   const overlaps = (a, b) => a.length === b.length
-    && a.every((part, i) => part === null || b[i] === null || part === b[i]);
+    && a.every((part, i) => part.length > 1 || b[i].length > 1 || part[0] === b[i][0]);
+  const segmentPattern = part => part.map((text, i) =>
+    i % 2 ? "[A-Za-z0-9._~-]+" : text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
   const groups = [];
   for (const [index, { parts, allow }] of routes.entries()) {
     if (!allow && !routes.some((other, i) => i > index && other.allow && overlaps(parts, other.parts))) continue;
     if (groups.at(-1)?.allow !== allow) groups.push({ allow, patterns: [] });
-    groups.at(-1).patterns.push(parts.map(part => part ?? "[A-Za-z0-9._~-]+").join("/"));
+    groups.at(-1).patterns.push(parts.map(segmentPattern).join("/"));
   }
   return groups.map(({ allow, patterns }) => ({ allow, pattern: "^(" + patterns.join("|") + ")$" }));
 };
