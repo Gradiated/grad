@@ -3305,7 +3305,7 @@ const (
 	NpoLossTypeNpo NpoLossType = "npo"
 )
 
-// OptimStepObjective Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).
+// OptimStepObjective Training objective used to resolve `lr: "auto"` (omit for encoders to use the embedding rate, defaults to `sft` for language models).
 type OptimStepObjective string
 
 // Values of OptimStepObjective.

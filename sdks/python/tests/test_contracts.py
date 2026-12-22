@@ -23,6 +23,14 @@ class FingerprintFixtureTests(unittest.TestCase):
 
     def test_derived_contracts_match_the_fixture(self) -> None:
         cases = json.loads((FIXTURES / "fingerprints.json").read_text())["cases"]
+        case = next(c for c in cases if c["kind"] == "embedding")
+        adapter = dict(case["structure"], format="encoder_safetensors")
+        version = {"id": "v", "name": "v1", "base_model_id": adapter.pop("base_model"), "adapter": adapter}
+        for source in (version, {"contract": {"kind": "embedding", "embedding": case["structure"]}}):
+            encoder = contract_from_version(model="e", org="acme", version=source)
+            self.assertEqual((encoder.kind, encoder.input), ("embedding", "text"))
+            self.assertEqual(encoder.to_json()["embedding"], case["structure"])
+            self.assertEqual(encoder.fingerprint, case["fingerprint"])
         decision = contract_from_version(
             model="t",
             org="acme",

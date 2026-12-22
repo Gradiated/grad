@@ -3,7 +3,7 @@
 It publishes the artifact as a version of a served model (the console's Deploy), optionally waits
 while serving loads and tests the version, and promotes it to production. Publishing is idempotent:
 the same artifact returns its version and tests it again. Routers (``router_bundle``), decision
-models (``decision_bundle``) and LoRA chat models deploy the same way.
+models (``decision_bundle``), embedding models and LoRA chat models deploy the same way.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 from ._errors import GradAPIError, GradError, NotFoundError
 from ._models import Artifact, Run
+from .contracts import KINDS
 
 if TYPE_CHECKING:
     from .client import Grad
@@ -173,7 +174,6 @@ def deploy(
         clock.sleep(poll_interval)
 
     state = "available" if outcome == "passed" else "pending"
-    kinds = {"decision_bundle": "decision", "router_bundle": "router"}
     if promote:
         while True:
             try:
@@ -199,7 +199,7 @@ def deploy(
         status=state,
         created=created,
         artifact=artifact.id,
-        kind=kinds.get(str(artifact.format), "chat"),
+        kind=KINDS.get(str(artifact.format), "chat"),
         org=org,
         info=published,
     )

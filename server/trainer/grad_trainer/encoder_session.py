@@ -73,7 +73,8 @@ class EncoderSession:
             pairs = e._pairs(request["data"])
             if not pairs or len(pairs) != len(request["data"]):
                 raise RecipeDataError("Expected query and positive strings.")
-            loss = e.backward(pairs, temp=request["loss"]["temp"])["loss"]
+            with tc.accumulate_gradients(e.params):
+                loss = e.backward(pairs, temp=request["loss"]["temp"])["loss"]
             tokens = sum(len(p["query"]) + len(p["positive"]) + sum(map(len, p["negatives"])) for p in pairs)
             return Outcome({"loss": loss, "loss_sum": loss * len(pairs), "weight_sum": len(pairs),
                             "metrics": {"tokens": tokens, "trained_tokens": tokens}}, tokens)

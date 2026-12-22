@@ -407,8 +407,9 @@ class optim:
         """AdamW with ``betas=(0.9, 0.95)``, ``weight_decay=0.0``, ``grad_clip=1.0`` and ``eps=1e-8`` by default.
 
         ``grad_clip`` clips the global gradient norm. On trainers, ``lr="auto"`` resolves from
-        the base model's calibrated learning rate for ``objective`` (``"sft"``, ``"rl"``,
-        ``"dpo"`` or ``"distill"``, default ``"sft"``), failing with ``422 uncalibrated_model`` if uncalibrated.
+        the base model's calibrated learning rate for ``objective``, failing with ``422 uncalibrated_model``
+        if uncalibrated. Omit the objective for encoders to use the embedding rate. Language models
+        default to ``"sft"`` and also accept ``"rl"``, ``"dpo"`` or ``"distill"``.
         """
         if param_groups is not None or weight_anchor is not None:
             raise NotAvailableInV0Error(

@@ -698,6 +698,29 @@ fn shared_contract_fixtures() {
             case["fingerprint"].as_str().unwrap()
         );
     }
+    let encoder = fps["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "embedding")
+        .unwrap();
+    let mut adapter = encoder["structure"].clone();
+    let base = adapter
+        .as_object_mut()
+        .unwrap()
+        .remove("base_model")
+        .unwrap();
+    adapter["format"] = json!("encoder_safetensors");
+    for version in [
+        json!({"base_model_id": base, "adapter": adapter}),
+        json!({"contract": {"kind": "embedding", "embedding": encoder["structure"]}}),
+    ] {
+        let c = grad::contracts::contract_from_version("e", "acme", &version, None).unwrap();
+        assert_eq!(c.kind, "embedding");
+        assert_eq!(c.input, "text");
+        assert_eq!(c.to_json()["embedding"], encoder["structure"]);
+        assert_eq!(c.fingerprint, encoder["fingerprint"]);
+    }
     let schemas: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("schemas.json")).unwrap()).unwrap();
     for case in schemas["cases"].as_array().unwrap() {

@@ -87,6 +87,7 @@ type Contract struct {
 	Candidates []string
 	Fallback   string
 	BaseModel  string
+	Embedding  map[string]any
 	// Artifact is the grad artifact the version serves (name@version), when known.
 	Artifact string
 	// ServedAs is the gateway model id of this version: org/model/version.
@@ -118,6 +119,8 @@ func (c *Contract) JSON() map[string]any {
 		out["decision"] = map[string]any{"questions": qs}
 	case "router":
 		out["router"] = map[string]any{"candidates": c.Candidates, "fallback": nullable(c.Fallback)}
+	case "embedding":
+		out["embedding"] = c.Embedding
 	default:
 		out["chat"] = map[string]any{"base_model": nullable(c.BaseModel)}
 	}
@@ -419,7 +422,7 @@ func asStrings(v any) []string {
 	return out
 }
 
-var contractKinds = map[string]string{"decision_bundle": "decision", "router_bundle": "router"}
+var contractKinds = map[string]string{"decision_bundle": "decision", "router_bundle": "router", "encoder_safetensors": "embedding"}
 
 // contractFromVersion is a version's contract: its contract field when the server sends one,
 // else derived from its adapter (and definitions: the artifact manifest's question wording).
@@ -477,6 +480,19 @@ func contractFromVersion(model, org string, version *omap, definitions *omap) (*
 			return nil, fmt.Errorf("grad: %s's version %s lists no router candidates", model, name)
 		}
 		c.Fingerprint = Fingerprint(routerStructure(c.Candidates, c.Fallback))
+	case "embedding":
+		fields := adapter
+		c.BaseModel = asString(version.get("base_model_id"))
+		if fromServer {
+			fields = asOmap(sent.get("embedding"))
+			c.BaseModel = asString(fields.get("base_model"))
+		}
+		c.Embedding = map[string]any{
+			"base_model": c.BaseModel, "dimensions": fields.get("dimensions"),
+			"max_seq_length": fields.get("max_seq_length"), "normalize": fields.get("normalize"),
+			"pooling": fields.get("pooling"),
+		}
+		c.Fingerprint = Fingerprint(c.Embedding)
 	default:
 		c.BaseModel = asString(version.get("base_model_id"))
 		if fromServer {
@@ -487,6 +503,8 @@ func contractFromVersion(model, org string, version *omap, definitions *omap) (*
 	c.Input = "messages"
 	if c.Kind == "decision" {
 		c.Input = "state"
+	} else if c.Kind == "embedding" {
+		c.Input = "text"
 	}
 	c.ServedAs = org + "/" + model + "/" + name
 	return c, nil

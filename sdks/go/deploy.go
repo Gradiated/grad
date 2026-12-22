@@ -203,7 +203,7 @@ func (c *Client) Deploy(ctx context.Context, ref string, opts *DeployOptions) (*
 			return nil, err
 		}
 	}
-	kind := map[string]string{"decision_bundle": "decision", "router_bundle": "router"}[artifact.Format]
+	kind := contractKinds[artifact.Format]
 	if kind == "" {
 		kind = "chat"
 	}

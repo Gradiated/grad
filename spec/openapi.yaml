@@ -10641,7 +10641,7 @@ components:
         - sft
         - rl
         - dpo
-      description: 'Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).'
+      description: 'Training objective used to resolve `lr: "auto"` (omit for encoders to use the embedding rate, defaults to `sft` for language models).'
     SampleRequest:
       type: object
       properties:

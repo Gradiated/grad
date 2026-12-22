@@ -298,6 +298,29 @@ class EmbeddingTests(TorchCase):
 
 
 class InteractiveEncoderTests(TorchCase):
+    def test_partial_backward_preserves_only_prior_gradients(self):
+        import torch
+        from grad_trainer.encoder_session import EncoderSession
+
+        spec = dict(model=BERT_ID, adapter={"kind": "encoder_full"}, max_seq_len=64)
+        session = EncoderSession(spec, self.tmpdir(), None, None)
+        batch = {"data": TRIPLETS[:4], "loss": {"temp": 0.05}}
+        params = list(session.engine.params.values())
+
+        def fail_after_write(param):
+            self.assertIsNotNone(param.grad)
+            raise RuntimeError("interrupted backward")
+
+        for pending in (False, True):
+            if pending:
+                session.run("forward_backward", batch)
+            before = [None if p.grad is None else p.grad.clone() for p in params]
+            with params[0].register_post_accumulate_grad_hook(fail_after_write):
+                with self.assertRaisesRegex(RuntimeError, "interrupted backward"):
+                    session.run("forward_backward", batch)
+            for p, expected in zip(params, before):
+                torch.testing.assert_close(p.grad, expected)
+
     def test_resume_with_pending_gradients_and_export(self):
         from grad_trainer.encoder_session import EncoderSession
         from grad_trainer.runner_types import ResumeState

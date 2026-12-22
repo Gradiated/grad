@@ -4,6 +4,15 @@ fn trainer() -> Value {
     json!({"mode":"train","max_seq_len":16,"calibrated_lrs":{"sft":0.001}})
 }
 
+#[test]
+fn encoder_auto_lr_uses_embedding_calibration() {
+    let t = json!({"model":"baai/bge-small-en-v1.5","adapter":{"kind":"encoder_full"},
+        "max_seq_len":512,"calibrated_lrs":{"embedding":0.00004}});
+    let mut opt = json!({"lr":"auto"});
+    assert_eq!(prepare("optim_step", &t, &mut opt).unwrap(), 0);
+    assert_eq!(opt["lr"], 0.00004);
+}
+
 fn tokens(n: usize) -> Value {
     json!({"dtype":"int32","b64":STANDARD.encode(vec![0u8;4*n])})
 }

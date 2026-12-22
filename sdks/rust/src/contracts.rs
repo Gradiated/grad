@@ -92,6 +92,7 @@ pub struct Contract {
     pub candidates: Vec<String>,
     pub fallback: Option<String>,
     pub base_model: Option<String>,
+    pub embedding: Option<Value>,
     /// The grad artifact the version serves (`name@version`), when known.
     pub artifact: Option<String>,
     /// The gateway model id of this version: `org/model/version`.
@@ -121,6 +122,7 @@ impl Contract {
             "router" => {
                 out["router"] = json!({"candidates": self.candidates, "fallback": self.fallback})
             }
+            "embedding" => out["embedding"] = json!(self.embedding),
             _ => out["chat"] = json!({"base_model": self.base_model}),
         }
         out
@@ -287,6 +289,7 @@ pub fn contract_from_version(
         None => match adapter.get("format").and_then(Value::as_str) {
             Some("decision_bundle") => "decision".into(),
             Some("router_bundle") => "router".into(),
+            Some("encoder_safetensors") => "embedding".into(),
             _ => "chat".into(),
         },
     };
@@ -304,6 +307,8 @@ pub fn contract_from_version(
         fingerprint: String::new(),
         input: if kind == "decision" {
             "state"
+        } else if kind == "embedding" {
+            "text"
         } else {
             "messages"
         }
@@ -312,6 +317,7 @@ pub fn contract_from_version(
         candidates: vec![],
         fallback: None,
         base_model: None,
+        embedding: None,
         artifact,
         served_as: format!("{}/{}/{}", org, model, name),
     };
@@ -361,6 +367,22 @@ pub fn contract_from_version(
                 &contract.candidates,
                 contract.fallback.as_deref(),
             ));
+        }
+        "embedding" => {
+            let (fields, base) = match sent {
+                Some(c) => (&c["embedding"], text(&c["embedding"], "base_model")),
+                None => (&adapter, text(version, "base_model_id")),
+            };
+            let shape = json!({
+                "base_model": base,
+                "dimensions": fields["dimensions"],
+                "max_seq_length": fields["max_seq_length"],
+                "normalize": fields["normalize"],
+                "pooling": fields["pooling"],
+            });
+            contract.base_model = Some(base);
+            contract.fingerprint = fingerprint(&shape);
+            contract.embedding = Some(shape);
         }
         _ => {
             let base = match sent {

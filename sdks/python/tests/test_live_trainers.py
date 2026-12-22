@@ -45,8 +45,8 @@ class TrainerLiveTests(_LiveCase):
             self.assertTrue(math.isfinite(t.forward_backward(data, losses.InfoNCE()).result().loss))
             saved = t.save_state().result()
         with client.trainers.resume_encoder(saved, max_cost_usd=1) as t:
-            self.assertEqual(t.optim_step(optim.AdamW(lr=0.001)).result().step, 1)
-            skipped = t.optim_step(optim.AdamW(lr=0.001)).result()
+            self.assertEqual(t.optim_step(optim.AdamW()).result().step, 1)
+            skipped = t.optim_step(optim.AdamW()).result()
             self.assertTrue(skipped.skipped)
             self.assertEqual(skipped.step, 1)
             after = t.embed(texts).result().embeddings

@@ -188,7 +188,8 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Resu
 
 fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
     let max = t["max_seq_len"].as_u64().ok_or_else(Problem::internal)? as usize;
-    if t["adapter"]["kind"] == "encoder_full" {
+    let encoder = t["adapter"]["kind"] == "encoder_full";
+    if encoder {
         match kind {
             "forward" | "forward_backward" => return encoder_tokens(kind, body, max, t),
             "optim_step" | "save_state" | "export" => (),
@@ -411,7 +412,8 @@ fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
                 json!({"beta1":0.9,"beta2":0.95,"eps":1e-8,"weight_decay":0.,"grad_clip_norm":1.}),
             );
             if body["lr"] == "auto" {
-                let objective = body["objective"].as_str().unwrap_or("sft");
+                let default_objective = if encoder { "embedding" } else { "sft" };
+                let objective = body["objective"].as_str().unwrap_or(default_objective);
                 body["lr"] = t["calibrated_lrs"][objective]
                     .as_f64()
                     .ok_or_else(|| {

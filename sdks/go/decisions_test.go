@@ -471,6 +471,33 @@ func TestDecisionMetadataErrors(t *testing.T) {
 	}
 }
 
+func checkEmbeddingContract(t *testing.T, shape json.RawMessage, fingerprint string) {
+	t.Helper()
+	var adapter map[string]any
+	if err := json.Unmarshal(shape, &adapter); err != nil {
+		t.Fatal(err)
+	}
+	base := adapter["base_model"]
+	delete(adapter, "base_model")
+	adapter["format"] = "encoder_safetensors"
+	for _, version := range []map[string]any{
+		{"base_model_id": base, "adapter": adapter},
+		{"contract": map[string]any{"kind": "embedding", "embedding": shape}},
+	} {
+		routes := decisionRoutes(nil)
+		routes["GET "+triageTask+"/versions/"+triageVersion] = jsonValue(200, version)
+		client, _ := newFake(t, routes).client()
+		model, _ := client.Model("support-triage")
+		c, err := model.Contract(context.Background(), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Kind != "embedding" || c.Input != "text" || c.Fingerprint != fingerprint || grad.Fingerprint(c.JSON()["embedding"]) != fingerprint {
+			t.Fatalf("encoder contract %+v", c)
+		}
+	}
+}
+
 func TestContractFixtures(t *testing.T) {
 	root := filepath.Join("..", "..", "tests", "fixtures", "contracts")
 	var fingerprints struct {
@@ -483,6 +510,9 @@ func TestContractFixtures(t *testing.T) {
 	}
 	readJSON(t, filepath.Join(root, "fingerprints.json"), &fingerprints)
 	for _, c := range fingerprints.Cases {
+		if c.Kind == "embedding" {
+			checkEmbeddingContract(t, c.Structure, c.Fingerprint)
+		}
 		var structure any
 		_ = json.Unmarshal(c.Structure, &structure)
 		if got := grad.CanonicalJSON(structure); got != c.Canonical {

@@ -1,3 +1,4 @@
+import { KINDS } from "./contracts.js";
 import type { Core } from "./core.js";
 import { APIError, GradError, NotFoundError, type RawResponse } from "./transport.js";
 
@@ -67,8 +68,6 @@ export interface DeployOptions {
 
 type ArtifactLike = { id: string; name: string; format?: string | null | undefined };
 type RunLike = { id: string; status: string; artifact_id?: string | null | undefined; artifactId?: string | null | undefined };
-
-const KINDS: Record<string, string> = { decision_bundle: "decision", router_bundle: "router" };
 
 /** `grad deploy` as an SDK call: publish (idempotent), wait for the serving check, promote. Gradiated Cloud only. */
 export const deploy = async (core: Core, ref: string | ArtifactLike | RunLike, options: DeployOptions = {}): Promise<Deployment> => {

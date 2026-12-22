@@ -1495,7 +1495,7 @@ export interface NpoLoss {
   beta?: number | undefined;
 }
 
-/** Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`). */
+/** Training objective used to resolve `lr: "auto"` (omit for encoders to use the embedding rate, defaults to `sft` for language models). */
 export type OptimStepObjective = "sft" | "rl" | "dpo";
 
 export const OptimStepObjectiveValues = ["sft", "rl", "dpo"] as const;

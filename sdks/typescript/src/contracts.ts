@@ -1,7 +1,7 @@
 import { GradError } from "./transport.js";
 
 /** The shape of a deployed model. */
-export type ModelKind = "decision" | "router" | "chat" | (string & {});
+export type ModelKind = "decision" | "router" | "embedding" | "chat" | (string & {});
 
 /** A trained decision question: type, options in trained order, and the trained wording (`defined` false when it couldn't be read). */
 export interface ContractQuestion {
@@ -22,7 +22,8 @@ export interface Contract {
   version: string;
   versionId: string;
   fingerprint: string;
-  input: "state" | "messages";
+  input: "state" | "messages" | "text";
+  embedding?: Record<string, unknown>;
   /** decision: the trained questions, in trained order. */
   questions: ContractQuestion[];
   /** router: the candidates, in trained order. */
@@ -59,7 +60,7 @@ export class ContractMismatch extends DeployedModelError {
   }
 }
 
-const KINDS: Record<string, ModelKind> = { decision_bundle: "decision", router_bundle: "router" };
+export const KINDS: Record<string, ModelKind> = { decision_bundle: "decision", router_bundle: "router", encoder_safetensors: "embedding" };
 
 /** Sorted keys (by code point), no whitespace; strings escaped as JSON.stringify does. */
 export const canonicalJson = (value: unknown): string => {
@@ -88,9 +89,10 @@ export const fingerprint = async (structure: unknown): Promise<string> => {
 };
 
 /** What a shape's fingerprint covers: its structure, never its wording. */
-export const structure = (kind: ModelKind, parts: { questions?: { name: string; type: string; options: readonly string[] }[]; candidates?: readonly string[]; fallback?: string | null; baseModel?: string | null }): unknown => {
+export const structure = (kind: ModelKind, parts: { questions?: { name: string; type: string; options: readonly string[] }[]; candidates?: readonly string[]; fallback?: string | null; baseModel?: string | null; embedding?: Record<string, unknown> | undefined }): unknown => {
   if (kind === "decision") return Object.fromEntries((parts.questions ?? []).map((q) => [q.name, { type: q.type, options: [...q.options] }]));
   if (kind === "router") return { candidates: [...(parts.candidates ?? [])].sort(compareCodePoints), fallback: parts.fallback ?? null };
+  if (kind === "embedding") return parts.embedding;
   return { base_model: parts.baseModel ?? null };
 };
 
@@ -135,6 +137,7 @@ export const contractFromVersion = async (model: string, org: string, version: R
   let candidates: string[] = [];
   let fallback: string | null = null;
   let baseModel: string | null = null;
+  let embedding: Record<string, unknown> | undefined;
   if (kind === "decision") {
     const raw = fromServer ? record(record(sent.decision).questions) : record(adapter.questions);
     if (Object.keys(raw).length === 0) throw new GradError(`${model}'s version ${name} lists no trained questions.`, { code: "invalid_contract" });
@@ -145,16 +148,22 @@ export const contractFromVersion = async (model: string, org: string, version: R
     candidates = block.candidates.map(String);
     fallback = typeof block.fallback === "string" && block.fallback !== "" ? block.fallback : null;
   } else {
-    const base = fromServer ? record(sent.chat).base_model : version.base_model_id;
+    const block = fromServer ? record(sent[kind]) : adapter;
+    const base = fromServer ? block.base_model : version.base_model_id;
     baseModel = typeof base === "string" && base !== "" ? base : null;
+    if (kind === "embedding") {
+      const { dimensions, max_seq_length, normalize, pooling } = block;
+      embedding = { base_model: baseModel, dimensions, max_seq_length, normalize, pooling };
+    }
   }
   return {
     kind,
     model,
     version: fromServer && typeof sent.version === "string" ? sent.version : name,
     versionId: fromServer && typeof sent.version_id === "string" ? sent.version_id : String(version.id ?? ""),
-    fingerprint: await fingerprint(structure(kind, { questions, candidates, fallback, baseModel })),
-    input: kind === "decision" ? "state" : "messages",
+    fingerprint: await fingerprint(structure(kind, { questions, candidates, fallback, baseModel, embedding })),
+    input: kind === "decision" ? "state" : kind === "embedding" ? "text" : "messages",
+    ...(embedding ? { embedding } : {}),
     questions,
     candidates,
     fallback,
@@ -174,6 +183,7 @@ export const contractJson = (c: Contract): Record<string, unknown> => {
       ),
     };
   } else if (c.kind === "router") out.router = { candidates: c.candidates, fallback: c.fallback };
+  else if (c.kind === "embedding") out.embedding = c.embedding;
   else out.chat = { base_model: c.baseModel };
   return out;
 };

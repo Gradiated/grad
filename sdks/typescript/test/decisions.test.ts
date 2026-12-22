@@ -295,6 +295,15 @@ describe("contracts", () => {
       expect(canonicalJson(c.structure)).toBe(c.canonical);
       expect(await fingerprint(c.structure)).toBe(c.fingerprint);
     }
+    const fixture = cases.find((c: { kind: string }) => c.kind === "embedding");
+    const { base_model, ...fields } = fixture.structure;
+    for (const version of [
+      { base_model_id: base_model, adapter: { format: "encoder_safetensors", ...fields } },
+      { contract: { kind: "embedding", embedding: fixture.structure } },
+    ]) {
+      const encoder = await contractFromVersion("e", "acme", version);
+      expect(contractJson(encoder)).toMatchObject({ kind: "embedding", input: "text", embedding: fixture.structure, fingerprint: fixture.fingerprint });
+    }
     const router = await contractFromVersion("r", "acme", { id: "v", name: "v1", adapter: { format: "router_bundle", candidates: ["openai/gpt-5.5", "anthropic/claude-sonnet-5-5", "openai/gpt-5-mini"], fallback_model: "openai/gpt-5.5" } });
     expect(router.fingerprint).toBe(cases[2].fingerprint);
     const chat = await contractFromVersion("c", "acme", { id: "v", name: "v1", base_model_id: "qwen/qwen3-8b", adapter: { format: "peft_lora" } });
