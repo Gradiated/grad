@@ -4,8 +4,10 @@
  * that stop at the response headers for streams, SSE parsing, request ids,
  * and the camelCase <-> wire key codec. Browser-safe: no Node imports. */
 
+import { allowsLoginRedirect } from "./generated/login-redirects.js";
+
 /** The problem's `used_by` (the same shape as the generated `IntegrationUsage`; this runtime
- * imports nothing generated, so it builds against any spec). */
+ * does not depend on specific generated models). */
 export interface ProblemUsedBy {
   count: number;
   sources: Array<{ id: string; dataset: string }>;
@@ -58,6 +60,13 @@ export class GradError extends Error {
     this.status = init.status;
     this.code = init.code;
     this.requestId = init.requestId;
+  }
+}
+
+/** Local credential mismatch, distinct from an HTTP error with the same code. */
+export class WorkspaceKeyError extends GradError {
+  constructor() {
+    super("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
   }
 }
 
@@ -390,7 +399,7 @@ export interface ResponseInfo {
 export interface RequestOptions {
   /** Cancels the request (and any retry wait). */
   signal?: AbortSignal | undefined;
-  /** Per-attempt timeout until the response headers arrive (and, for JSON, the body). */
+  /** Per-attempt timeout including CLI login, redirects and response headers (plus JSON bodies). */
   timeoutMs?: number | undefined;
   /** Overrides the client's retry budget for this call. */
   maxRetries?: number | undefined;
@@ -418,6 +427,8 @@ export interface SSEOptions extends StreamOptions {
 }
 
 export interface RequestSpec {
+  /** Workspace operations can start with a shared endpoint such as /v1/whoami. */
+  requiresWorkspaceKey?: boolean;
   method: string;
   path: string;
   query?: Array<[string, unknown]> | undefined;
@@ -464,6 +475,10 @@ export type Sleep = (ms: number, signal?: AbortSignal) => Promise<void>;
 
 export interface TransportOptions {
   baseURL: string;
+  /** A resolved root can end in a meaningful slash after /v1 was removed. */
+  baseURLResolved?: boolean;
+  /** Resolve a short-lived bearer. On 401 replace only the rejected grant. */
+  login?: { token(rejected?: string, signal?: AbortSignal): Promise<string>; reject?(token: string): void } | undefined;
   /** A key, or a resolver (called once per request) for lazily loaded credentials. */
   apiKey?: string | (() => Promise<string | undefined>) | undefined;
   timeoutMs?: number | undefined;
@@ -565,6 +580,7 @@ const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
 export class Transport implements TransportLike {
   readonly baseURL: string;
   private readonly origin: string;
+  readonly #login: TransportOptions["login"];
   readonly #apiKey: TransportOptions["apiKey"];
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
@@ -588,9 +604,10 @@ export class Transport implements TransportLike {
         code: "invalid_base_url",
       });
     }
-    this.baseURL = options.baseURL.replace(/\/+$/, "");
+    this.baseURL = options.baseURLResolved ? options.baseURL : options.baseURL.replace(/\/+$/, "");
     this.origin = parsed.origin;
     this.#apiKey = options.apiKey;
+    this.#login = options.login;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = Math.max(0, options.maxRetries ?? DEFAULT_MAX_RETRIES);
     const fetchImpl = options.fetch ?? globalThis.fetch;
@@ -604,6 +621,10 @@ export class Transport implements TransportLike {
     this.userAgent = options.userAgent ?? defaultUserAgent();
     this.sleep = options.sleep ?? defaultSleep;
     this.random = options.random ?? Math.random;
+  }
+
+  usesCliLogin(): boolean {
+    return this.#login !== undefined && !new Headers(this.#defaultHeaders).has("Authorization");
   }
 
   toJSON(): { baseURL: string; apiKey: string | undefined } {
@@ -680,21 +701,46 @@ export class Transport implements TransportLike {
     const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
     const userSignal = options?.signal;
     const { headers, authed } = await this.headersFor(spec, options);
+    const login = headers.has("Authorization") ? undefined : this.#login;
+    const loginRoot = login ? new URL(this.baseURL + "/").pathname : "";
+    let rejected: string | undefined;
     const keyed = headers.has("Idempotency-Key");
     const idempotent = IDEMPOTENT.has(method) || keyed;
     const body: BodyInit | undefined = spec.json === undefined ? (spec.body as BodyInit | undefined) : JSON.stringify(spec.json);
     let url = this.buildURL(spec);
     let redirects = 0;
+    let lastAttempt = -1;
+    let lastFetchAttempt = -1;
+    let deadline = Infinity;
+    const timeoutError = (cause?: unknown) =>
+      new APITimeoutError(`${method} ${redactURL(url)} timed out after ${timeoutMs} ms.`, { code: "timeout", cause });
 
     for (let attempt = 0; ; attempt += 1) {
       if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
+      if (login) {
+        const destination = new URL(url);
+        if (destination.origin !== this.origin) {
+          throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
+        }
+        // Re-evaluate the resolved URL before every grant lookup, including redirects.
+        const path = destination.pathname.startsWith(loginRoot) ? destination.pathname.slice(loginRoot.length) : "";
+        if (spec.requiresWorkspaceKey || !path || path.startsWith("api/") || path.startsWith("v1/systemone")
+          || (redirects > 0 && !allowsLoginRedirect(path))) {
+          throw new WorkspaceKeyError();
+        }
+      }
+      if (timeoutMs <= 0) throw timeoutError();
+
+      // A 401 replay or redirect continues the same attempt, including its login budget.
+      if (attempt !== lastAttempt) {
+        lastAttempt = attempt;
+        deadline = performance.now() + timeoutMs;
+      }
+      const remaining = Math.ceil(deadline - performance.now());
       const controller = new AbortController();
       const onUserAbort = () => controller.abort(userSignal?.reason);
       userSignal?.addEventListener("abort", onUserAbort, { once: true });
-      // An infinite timeout (uploads: they take as long as their bytes take) arms no timer.
-      let timer: ReturnType<typeof setTimeout> | undefined = Number.isFinite(timeoutMs)
-        ? setTimeout(() => controller.abort(TIMEOUT), timeoutMs)
-        : undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
       const done = () => {
         if (timer !== undefined) clearTimeout(timer);
         timer = undefined;
@@ -702,7 +748,20 @@ export class Transport implements TransportLike {
       };
 
       let response: Response;
+      let sentGrant: string | undefined;
+      let fetching = false;
       try {
+        if (remaining <= 0) throw TIMEOUT;
+        if (Number.isFinite(remaining)) timer = setTimeout(() => controller.abort(TIMEOUT), remaining);
+
+        if (login) {
+          sentGrant = await this.waitForLogin(login.token(rejected, controller.signal), controller.signal);
+          if (controller.signal.aborted || performance.now() >= deadline) throw TIMEOUT;
+          headers.set("Authorization", "Bearer " + sentGrant);
+        }
+
+        fetching = true;
+        lastFetchAttempt = attempt;
         response = await this.fetchImpl(url, {
           method,
           headers,
@@ -713,24 +772,31 @@ export class Transport implements TransportLike {
       } catch (error) {
         done();
         if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
-        const timedOut = controller.signal.reason === TIMEOUT;
-        const neverSent = errorCodes(error).some((code) => NEVER_SENT_CODES.has(code));
+        const timedOut = error === TIMEOUT || controller.signal.reason === TIMEOUT;
+        // Login failures keep their original error. Only timeouts share the fetch retry policy.
+        if (!fetching && !timedOut) throw error;
+
+        // Renewal after a 401 is still part of the attempt that sent the request.
+        const neverSent = timedOut
+          ? lastFetchAttempt !== attempt
+          : errorCodes(error).some((code) => NEVER_SENT_CODES.has(code));
         const wrapped = timedOut
-          ? new APITimeoutError(`${method} ${redactURL(url)} timed out after ${timeoutMs} ms.`, { code: "timeout", cause: error })
+          ? timeoutError(fetching ? error : undefined)
           : new APIConnectionError(
               `${method} ${redactURL(url)} failed: could not reach ${this.origin} (${describeCause(error)}). Is the server running? Check GRADIATED_BASE_URL or \`baseURL\`.`,
               { code: "connection_error", cause: error },
             );
-        if (attempt < maxRetries && (idempotent || (neverSent && !timedOut))) {
+        if (attempt < maxRetries && (idempotent || neverSent)) {
           await this.wait(this.backoffMs(attempt), userSignal, method, url);
           continue;
         }
         throw wrapped;
       }
 
+      // A cloned stream can keep cancellation pending until its other reader closes.
       if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400 && response.status !== 304)) {
         done();
-        await response.body?.cancel().catch(() => undefined);
+        void response.body?.cancel().catch(() => undefined);
         const location = response.headers.get("location");
         const target = location ? new URL(location, url) : undefined;
         if (target && target.origin === this.origin && (method === "GET" || method === "HEAD") && redirects < MAX_REDIRECTS) {
@@ -745,6 +811,17 @@ export class Transport implements TransportLike {
         );
       }
 
+      if (response.status === 401 && login && sentGrant !== undefined) {
+        login.reject?.(sentGrant);
+        if (!rejected && !(body instanceof ReadableStream)) {
+          done();
+          void response.body?.cancel().catch(() => undefined);
+          rejected = sentGrant;
+          attempt -= 1;
+          continue;
+        }
+      }
+
       if (!response.ok) {
         let text = "";
         try {
@@ -753,7 +830,7 @@ export class Transport implements TransportLike {
           // Body unreadable; the status alone still classifies the error.
         }
         done();
-        const error = makeAPIError(response.status, response.headers, text, { method, url: redactURL(url), apiKeyConfigured: authed });
+        const error = makeAPIError(response.status, response.headers, text, { method, url: redactURL(url), apiKeyConfigured: authed || !!login });
         // 409 + Retry-After on a keyed request: the first attempt is still running server-side.
         const inProgress = response.status === 409 && keyed && error.retryAfterMs !== undefined;
         // 429 queue_limit is the workspace's queued-jobs cap, not rate limiting: never retried.
@@ -781,6 +858,21 @@ export class Transport implements TransportLike {
         url,
       });
       return { response, url, done, signal: controller.signal, abort: (reason) => controller.abort(reason) };
+    }
+  }
+
+  // Only cancel this caller's wait. Other requests may share the CLI exchange.
+  private async waitForLogin(grant: Promise<string>, signal: AbortSignal): Promise<string> {
+    let onAbort: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([aborted, grant]);
+    } finally {
+      signal.removeEventListener("abort", onAbort!);
     }
   }
 

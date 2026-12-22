@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{ApiErrorBody, Error, Result};
@@ -31,6 +31,24 @@ use crate::util;
 
 const MAX_REDIRECTS: usize = 5;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+fn allows_login_redirect(path: &str) -> bool {
+    static RULES: LazyLock<Vec<(bool, regex_lite::Regex)>> = LazyLock::new(|| {
+        crate::generated::LOGIN_REDIRECTS
+            .iter()
+            .map(|&(allow, pattern)| {
+                (
+                    allow,
+                    regex_lite::Regex::new(pattern).expect("generated redirect pattern"),
+                )
+            })
+            .collect()
+    });
+    RULES
+        .iter()
+        .find(|(_, pattern)| pattern.is_match(path))
+        .is_some_and(|(allow, _)| *allow)
+}
 
 /// Request body.
 pub(crate) enum Body {
@@ -144,15 +162,19 @@ impl Req {
     }
 }
 
-pub(crate) type TokenRefreshFuture =
-    Pin<Box<dyn Future<Output = std::result::Result<Option<String>, String>> + Send>>;
+pub(crate) type TokenRefreshFuture = Pin<Box<dyn Future<Output = Result<Option<String>>> + Send>>;
 
 pub(crate) type TokenRefreshFn = dyn Fn(bool, Option<String>) -> TokenRefreshFuture + Send + Sync;
 
 /// Async callback used by the CLI to refresh an expiring OAuth login token
 /// before requests or after a 401. Arguments are `(force, current_token)`.
 #[derive(Clone)]
-pub(crate) struct TokenRefresher(pub(crate) Arc<TokenRefreshFn>);
+pub(crate) struct TokenRefresher {
+    pub refresh: Arc<TokenRefreshFn>,
+    pub reject_sdk_grant: Option<Arc<TokenRejectFn>>,
+}
+
+type TokenRejectFn = dyn Fn(&str) + Send + Sync;
 
 impl std::fmt::Debug for TokenRefresher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -325,6 +347,38 @@ impl Transport {
         }
     }
 
+    pub(crate) fn require_workspace_key(&self) -> Result<()> {
+        if self
+            .token_refresher
+            .as_ref()
+            .is_some_and(|r| r.reject_sdk_grant.is_some())
+        {
+            return Err(Error::Config(
+                "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_grant_destination(&self, req: &Req, url: &Url, redirected: bool) -> Result<()> {
+        if !req.auth || req.absolute || self.token_refresher.is_none() {
+            return Ok(());
+        }
+        // The root includes the separator used to construct the request URL.
+        let Some(root) = self.base.as_ref() else {
+            return self.require_workspace_key();
+        };
+        let route = url.path().strip_prefix(root.path());
+        if route.is_none_or(|path| {
+            path.starts_with("api/")
+                || path.starts_with("v1/systemone")
+                || (redirected && !allows_login_redirect(path))
+        }) {
+            self.require_workspace_key()?;
+        }
+        Ok(())
+    }
+
     pub fn url_for(&self, req: &Req) -> Result<Url> {
         if let Some(msg) = &self.deferred {
             return Err(Error::Config(msg.clone()));
@@ -332,6 +386,7 @@ impl Transport {
         if req.auth
             && !req.absolute
             && self.current_token().is_none()
+            && self.token_refresher.is_none()
             && !self.no_auth
             && !crate::config::is_loopback(&self.base_url)
         {
@@ -367,6 +422,7 @@ impl Transport {
                 pairs.append_pair(k, v);
             }
         }
+        self.check_grant_destination(req, &url, false)?;
         Ok(url)
     }
 
@@ -394,18 +450,17 @@ impl Transport {
         req: &Req,
         url: &Url,
         method: &Method,
+        sent_token: Option<&str>,
     ) -> Result<reqwest::RequestBuilder> {
         let mut rb = self.http.request(method.clone(), url.clone());
-        if req.auth {
-            if let Some(key) = self.current_token() {
-                let mut v = HeaderValue::from_str(&format!("Bearer {}", key)).map_err(|_| {
-                    Error::Config(
-                        "API key contains characters that are not valid in an HTTP header".into(),
-                    )
-                })?;
-                v.set_sensitive(true);
-                rb = rb.header(AUTHORIZATION, v);
-            }
+        if let Some(key) = sent_token {
+            let mut v = HeaderValue::from_str(&format!("Bearer {}", key)).map_err(|_| {
+                Error::Config(
+                    "API key contains characters that are not valid in an HTTP header".into(),
+                )
+            })?;
+            v.set_sensitive(true);
+            rb = rb.header(AUTHORIZATION, v);
         }
         if let Some(accept) = req.accept {
             rb = rb.header(ACCEPT, accept);
@@ -593,6 +648,25 @@ impl Transport {
         Error::from_status(body)
     }
 
+    // A concurrent request can update the live CLI token between selection
+    // and dispatch. Always send the bearer chosen for this attempt.
+    async fn request_token(&self, replay: Option<String>) -> Result<Option<String>> {
+        if replay.is_some() {
+            return Ok(replay);
+        }
+        if let Some(refresher) = &self.token_refresher {
+            match (refresher.refresh)(false, self.current_token()).await {
+                Ok(Some(fresh)) => {
+                    self.set_live_token(fresh.clone());
+                    return Ok(Some(fresh));
+                }
+                Err(error) if self.api_key.is_none() => return Err(error),
+                _ => (),
+            }
+        }
+        Ok(self.current_token())
+    }
+
     /// Send with retries and the redirect policy; returns a 2xx response.
     pub async fn send(&self, req: &Req) -> Result<reqwest::Response> {
         let mut url = self.url_for(req)?;
@@ -601,30 +675,32 @@ impl Transport {
         let mut redirects = 0usize;
         let mut resent_lost = false;
         let mut refreshed_after_401 = false;
-        let mut skip_proactive_refresh = false;
+        let mut replay_token = None;
         loop {
-            if req.auth && !req.absolute {
-                if skip_proactive_refresh {
-                    skip_proactive_refresh = false;
-                } else if let Some(refresher) = &self.token_refresher {
-                    let current = self.current_token();
-                    if let Ok(Some(fresh)) = (refresher.0)(false, current).await {
-                        self.set_live_token(fresh);
-                    }
-                }
-            }
             let sent_token = if req.auth && !req.absolute {
-                self.current_token()
+                self.request_token(replay_token.take()).await?
             } else {
                 None
             };
-            let rb = self.build(req, &url, &method).await?;
+            let rb = self
+                .build(req, &url, &method, sent_token.as_deref())
+                .await?;
             let outcome = rb.send().await;
             let wait = match outcome {
                 Ok(resp) => {
                     let status = resp.status();
                     if status.is_success() {
                         return Ok(resp);
+                    }
+                    if status == StatusCode::UNAUTHORIZED {
+                        if let (Some(reject), Some(token)) = (
+                            self.token_refresher
+                                .as_ref()
+                                .and_then(|r| r.reject_sdk_grant.as_ref()),
+                            sent_token.as_deref(),
+                        ) {
+                            reject(token);
+                        }
                     }
                     if status == StatusCode::UNAUTHORIZED
                         && req.auth
@@ -633,12 +709,16 @@ impl Transport {
                     {
                         if let Some(refresher) = &self.token_refresher {
                             refreshed_after_401 = true;
-                            if let Ok(Some(fresh)) = (refresher.0)(true, sent_token.clone()).await {
-                                if Some(fresh.as_str()) != sent_token.as_deref() {
-                                    self.set_live_token(fresh);
-                                    skip_proactive_refresh = true;
+                            match (refresher.refresh)(true, sent_token.clone()).await {
+                                Ok(Some(fresh))
+                                    if Some(fresh.as_str()) != sent_token.as_deref() =>
+                                {
+                                    self.set_live_token(fresh.clone());
+                                    replay_token = Some(fresh);
                                     continue;
                                 }
+                                Err(error) if self.api_key.is_none() => return Err(error),
+                                _ => (),
                             }
                         }
                     }
@@ -667,6 +747,7 @@ impl Transport {
                         if redirects > MAX_REDIRECTS {
                             return Err(refuse("too many redirects"));
                         }
+                        self.check_grant_destination(req, &target, true)?;
                         url = target;
                         continue;
                     }
@@ -948,6 +1029,97 @@ fn is_cloud_bare_404(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn training_grants_are_never_sent_to_workspace_or_inference_routes() {
+        let mut client = crate::Client::builder()
+            .base_url("https://training.example")
+            .api_key("")
+            .build()
+            .unwrap();
+        client.transport.token_refresher = Some(TokenRefresher {
+            refresh: Arc::new(|_, _| panic!("must not renew")),
+            reject_sdk_grant: Some(Arc::new(|_| panic!("must not evict"))),
+        });
+        for path in ["/api/v1/credentials/current", "/v1/systemone"] {
+            let err = client
+                .t()
+                .url_for(&Req::new(Method::POST, path))
+                .unwrap_err();
+            assert!(err.to_string().contains("GRADIATED_API_KEY"));
+        }
+        assert!(client
+            .t()
+            .url_for(&Req::new(Method::GET, "/v1/runs"))
+            .is_ok());
+    }
+
+    #[test]
+    fn login_redirects_match_training_reads_under_the_normalized_root() {
+        let mut client = crate::Client::builder()
+            .base_url("https://training.example/team/.")
+            .api_key("")
+            .build()
+            .unwrap();
+        client.transport.token_refresher = Some(TokenRefresher {
+            refresh: Arc::new(|_, _| panic!("must not renew")),
+            reject_sdk_grant: Some(Arc::new(|_| panic!("must not evict"))),
+        });
+        let req = Req::get("/v1/base-models");
+        let url = client.t().url_for(&req).unwrap();
+        assert_eq!(url.path(), "/team/v1/base-models");
+        for (path, allowed) in [
+            ("/team/v1/runs", true),
+            ("/team/v1/runs/run-1/metrics", true),
+            ("/team/v1/keys", false),
+            ("/team/v1/deployments/identity", false),
+            ("/team/v1/runs/plan", false),
+            ("/team/v1/evals/plan", false),
+            ("/team/v1/trainers/t1/ops/wait", false),
+            ("/team/v1/artifacts/model@latest", true),
+            ("/team/v1/artifacts/model%40latest", true),
+            ("/team/v1/artifacts/a%2Fb%40latest", false),
+            ("/team/v1/runs/plan-1", true),
+            ("/team/v1/trainers/t1/ops/wait-1", true),
+            ("/team/v1/runs/x/unlisted", false),
+            ("/team/v1/runs/a%2Fb", false),
+            ("/team-other/v1/runs", false),
+        ] {
+            let target = url.join(path).unwrap();
+            assert_eq!(
+                client
+                    .t()
+                    .check_grant_destination(&req, &target, true)
+                    .is_ok(),
+                allowed,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_keeps_its_bearer_when_another_request_publishes_an_older_grant() {
+        let client = crate::Client::builder()
+            .base_url("https://training.example")
+            .cli_login_token("grada_old")
+            .cli_login_token_refresher(|_, _| async { Ok(Some("grada_old".into())) })
+            .build()
+            .unwrap();
+        let transport = client.t();
+        let replay = "grada_new".to_owned();
+        transport.set_live_token(replay.clone());
+        // A delayed proactive refresh finishes before the replay is built.
+        transport.request_token(None).await.unwrap();
+        assert_eq!(transport.current_token().as_deref(), Some("grada_old"));
+        assert_eq!(
+            transport
+                .request_token(Some(replay))
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("grada_new")
+        );
+    }
 
     #[test]
     fn a_bare_404_from_cloud_means_cloud_training_is_unavailable() {

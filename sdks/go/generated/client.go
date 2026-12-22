@@ -5,8 +5,19 @@ package generated
 import (
 	"context"
 	"net/url"
+	"regexp"
 	"strconv"
 )
+
+var loginRedirects = []loginRedirectRule{
+	{true, regexp.MustCompile("^(v1/artifact-imports|v1/artifacts|v1/base-models|v1/datasets|v1/environments|v1/evals|v1/imports|v1/projects|v1/runs|v1/trainers|v1/usage|v1/whoami)$")},
+	{false, regexp.MustCompile("^(v1/evals/plan)$")},
+	{true, regexp.MustCompile("^(v1/runs/counts)$")},
+	{false, regexp.MustCompile("^(v1/runs/plan)$")},
+	{true, regexp.MustCompile("^(v1/usage/summary|v1/artifact-imports/[A-Za-z0-9._~-]+|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?|v1/checkpoints/[A-Za-z0-9._~-]+|v1/datasets/[A-Za-z0-9._~-]+|v1/environments/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?|v1/evals/[A-Za-z0-9._~-]+|v1/imports/[A-Za-z0-9._~-]+|v1/media/[A-Za-z0-9._~-]+|v1/runs/[A-Za-z0-9._~-]+|v1/trainers/[A-Za-z0-9._~-]+|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?/download|v1/artifacts/[A-Za-z0-9._~-]+((@|%40)[A-Za-z0-9._~-]+)?/download-url|v1/datasets/[A-Za-z0-9._~-]+/records|v1/datasets/[A-Za-z0-9._~-]+/versions|v1/evals/[A-Za-z0-9._~-]+/failures|v1/evals/[A-Za-z0-9._~-]+/outputs|v1/evals/[A-Za-z0-9._~-]+/results|v1/runs/[A-Za-z0-9._~-]+/checkpoints|v1/runs/[A-Za-z0-9._~-]+/events|v1/runs/[A-Za-z0-9._~-]+/examples|v1/runs/[A-Za-z0-9._~-]+/metrics|v1/trainers/[A-Za-z0-9._~-]+/ops|v1/trainers/[A-Za-z0-9._~-]+/sessions|v1/trainers/[A-Za-z0-9._~-]+/snapshots)$")},
+	{false, regexp.MustCompile("^(v1/trainers/[A-Za-z0-9._~-]+/ops/wait)$")},
+	{true, regexp.MustCompile("^(v1/datasets/[A-Za-z0-9._~-]+/exports/[A-Za-z0-9._~-]+|v1/trainers/[A-Za-z0-9._~-]+/ops/[A-Za-z0-9._~-]+|v1/trainers/[A-Za-z0-9._~-]+/ops/[A-Za-z0-9._~-]+/stream|v1/trainers/[A-Za-z0-9._~-]+/sessions/[A-Za-z0-9._~-]+/trajectories)$")},
+}
 
 // ListAPIKeysLimitMax is the largest limit accepted by ListAPIKeys (the server clamps larger values).
 const ListAPIKeysLimitMax = 200

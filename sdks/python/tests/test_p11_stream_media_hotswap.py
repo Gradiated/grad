@@ -276,6 +276,7 @@ class StreamAndMediaRegressionTests(unittest.TestCase):
         op_id = "op_valkey1"
         last_event_ids: list[str | None] = []
         stream_calls = {"n": 0}
+        outages = iter([True, False, True, False])
         final_op = {
             "id": op_id,
             "seq": 1,
@@ -310,6 +311,8 @@ class StreamAndMediaRegressionTests(unittest.TestCase):
             if req.method == "POST" and req.path == f"/v1/trainers/{TID}/sample":
                 return json_reply({"id": op_id, "seq": req.json["seq"], "type": "sample", "status": "queued"}, status=202)
             if req.method == "GET" and req.path == f"/v1/trainers/{TID}/ops/{op_id}/stream":
+                if next(outages):
+                    raise grad.LoginUnavailable("temporary outage")
                 last_event_ids.append(req.headers.get("last-event-id"))
                 stream_calls["n"] += 1
                 if stream_calls["n"] == 1:

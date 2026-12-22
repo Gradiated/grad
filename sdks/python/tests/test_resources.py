@@ -559,6 +559,22 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(sender.sent), 2)
         self.assertEqual(client.runs.create({"name": "support"}, name="b", recipe={"kind": "sft"}).id, RUN_ID)
 
+    def test_poll_waits_bound_cli_renewal(self) -> None:
+        client, _, _ = make_client({})
+        login = mock.Mock()
+        login.token.side_effect = TimeoutError
+        with mock.patch.object(client._transport, "_login_for", return_value=login):
+            for wait in (
+                lambda: client.runs.wait(RUN_ID, timeout=1, progress=False),
+                lambda: client.runs.wait(RUN_ID, timeout=1, progress=False, on_event=lambda _: None),
+                lambda: client.evals.wait("eval_1", timeout=1),
+            ):
+                with self.assertRaises(grad.WaitTimeoutError):
+                    wait()
+                self.assertIn("deadline", login.token.call_args.kwargs)
+                self.assertIsNone(client._transport._poll_deadline.get())
+                login.reset_mock()
+
     def test_wait_polls_with_backoff_and_tolerates_transient_errors(self) -> None:
         running = with_status(RUN_Q, "running")
         client, sender, clock = make_client({f"GET /v1/runs/{RUN_ID}": [json_reply(RUN_Q), json_reply(running), problem(502, "bad"), refused(), json_reply(running), json_reply(RUN_C)]}, max_retries=0)
@@ -1021,6 +1037,84 @@ class EvalTests(unittest.TestCase):
         self.assertTrue(results)
         self.assertIn("EvalFailures", repr(failures))
         self.assertLessEqual(max(clock.sleeps), 5)
+
+    def test_truncated_score_response_rechecks_eval_before_another_submission(self) -> None:
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        scores = f"POST /v1/evals/{eid}/scores"
+        client, sender, _ = make_client({
+            status: [awaiting, awaiting, fixture("python-eval-completed.json")],
+            f"{status}/outputs": fixture("python-eval-outputs-page.json"),
+            scores: [Reply(chunks=[b'{"accepted":'], error=ConnectionResetError()), problem(409, "eval_not_awaiting_scores")],
+        })
+        with client:
+            self.assertEqual(client.evals.wait(eid, timeout=5, rubric=self.rubric()).status, "completed")
+        self.assertEqual(sender.paths(), [status, status, f"{status}/outputs", scores, status])
+
+    def test_score_poll_retries_before_headers_and_preserves_a_truncated_conflict(self) -> None:
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        scores = f"POST /v1/evals/{eid}/scores"
+        client, sender, _ = make_client({
+            status: awaiting,
+            f"{status}/outputs": fixture("python-eval-outputs-page.json"),
+            scores: [refused(), Reply(status=409, error=ConnectionResetError())],
+        })
+        with client, self.assertRaises(grad.ConflictError):
+            client.evals.wait(eid, timeout=5, rubric=self.rubric())
+        self.assertEqual(sender.paths().count(scores), 2)
+
+    def test_score_submission_gets_normal_http_timeout_after_slow_scoring(self) -> None:
+        from grad.deployed import timed_request
+
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        outputs = fixture("python-eval-outputs-page.json")["data"][:1]
+        client, sender, clock = make_client({
+            status: [awaiting, awaiting, fixture("python-eval-completed.json")],
+            f"{status}/outputs": [{"data": outputs}, {"data": []}],
+            f"POST /v1/evals/{eid}/scores": {"accepted": 1},
+        }, timeout=15)
+
+        def score(_trajectory: Any) -> float:
+            clock.sleep(599)
+            return 1.0
+
+        with client, mock.patch("grad.deployed.timed_request", wraps=timed_request) as request:
+            self.assertEqual(client.evals.wait(eid, timeout=600, rubric=Rubric([Scorer("short", fn=score)])).status, "completed")
+        self.assertEqual([call.kwargs["attempt_timeout"] for call in request.call_args_list if call.args[1] == "POST"], [15])
+        self.assertEqual(sender.paths().count(f"POST /v1/evals/{eid}/scores"), 1)
+
+    def test_eval_wait_bounds_login_renewal_while_scoring_locally(self) -> None:
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        outputs = f"{status}/outputs"
+        scores = f"POST /v1/evals/{eid}/scores"
+        for rejected in [outputs, scores]:
+            with self.subTest(rejected=rejected):
+                client, sender, _ = make_client({
+                    status: awaiting,
+                    outputs: problem(401, "unauthorized") if rejected == outputs else fixture("python-eval-outputs-page.json"),
+                    scores: problem(401, "unauthorized"),
+                })
+                login = mock.Mock()
+
+                def token(previous: str | None, *, deadline: float | None = None) -> str:
+                    self.assertIsNotNone(deadline)
+                    if previous is not None:
+                        raise TimeoutError
+                    return "grant"
+
+                login.token.side_effect = token
+                with client, mock.patch.object(client._transport, "_login_for", return_value=login), self.assertRaises(grad.WaitTimeoutError) as ctx:
+                    client.evals.wait(eid, timeout=1, rubric=self.rubric())
+                self.assertEqual(ctx.exception.resource.status, "awaiting_scores")
+                self.assertEqual(sender.paths()[-1], rejected)
+                login.reject.assert_called_once_with("grant")
 
     def test_awaiting_scores_without_rubric_is_a_clear_error(self) -> None:
         awaiting = fixture("python-eval-awaiting.json")

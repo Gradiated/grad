@@ -7,9 +7,7 @@
   it is used for whatever the arguments and the environment leave unset.
 * The default base URL is Gradiated Cloud, ``https://api.gradiated.com``.
 
-The only credential the SDK sends is an API key. A profile's OAuth session (the ``grad``
-CLI's ``access_token`` / ``refresh_token``) is never read: such a profile counts as having
-no key.
+With no key, use the matching CLI session through the Grad credential helper.
 """
 
 from __future__ import annotations
@@ -34,16 +32,50 @@ ENV_PROFILE = "GRADIATED_PROFILE"
 DEFAULT_PROFILE = "default"
 
 
+def _cli_config_path(env: Mapping[str, str]) -> Path | None:
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "gradiated" / "config.json"
+    home = env.get("HOME", env.get("USERPROFILE"))
+    return Path(home) / ".config" / "gradiated" / "config.json" if home else None
+
+
+def _is_cli_config(path: Path) -> bool:
+    cli_path = _cli_config_path(os.environ)
+    if cli_path is None:
+        return False
+    if str(path) == str(cli_path):
+        return True
+    try:
+        # Atomic saves replace one directory entry, leaving other hard links stale.
+        target = path.resolve(strict=True)
+        cli = cli_path.resolve(strict=True)
+        # A refresh can replace the same directory entry between two stats.
+        if str(target) == str(cli):
+            return True
+        # A file-level mount can override one entry in a shared directory.
+        if not target.parent.samefile(cli.parent) or not target.samefile(cli):
+            return False
+        if target.name == cli.name:
+            return True
+        name = cli.name.casefold()
+        if target.name.casefold() != name:
+            return False
+        # A case-insensitive alias has just one spelling in the directory.
+        return sum(entry.name.casefold() == name for entry in cli.parent.iterdir()) == 1
+    except (OSError, RuntimeError):
+        return False
+
+
 def default_config_path(env: Mapping[str, str] | None = None) -> Path:
     """Location of the grad config file for this environment."""
     env = os.environ if env is None else env
-    xdg = env.get("XDG_CONFIG_HOME")
-    if xdg and Path(xdg).is_absolute():
-        base = xdg
-    else:
-        home = env.get("HOME") or env.get("USERPROFILE")
-        base = str(Path(home) / ".config") if home else str(Path.home() / ".config")
-    return Path(base) / "gradiated" / "config.json"
+    # Keep Python's broader home lookup for profiles with saved API keys.
+    path = _cli_config_path(env)
+    if path is not None:
+        return path
+    home = env.get("USERPROFILE")
+    return (Path(home) if home else Path.home()) / ".config" / "gradiated" / "config.json"
 
 
 def normalize_base_url(raw: str) -> str:
@@ -83,6 +115,7 @@ class ResolvedConfig:
     api_key: str | None
     profile: str
     sources: dict[str, str] = field(default_factory=dict)
+    login_session: str | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         key = "None" if self.api_key is None else f"'{_mask(self.api_key)}'"
@@ -148,7 +181,7 @@ def _load_profile(path: Path, profile: str | None, *, required: bool) -> tuple[s
 def missing_key_message(base_url: str) -> str:
     """The error every SDK and the CLI give when no API key is configured for a remote server."""
     return (
-        f"No API key for {base_url}: pass api_key=, set {ENV_API_KEY}, "
+        f"No API key for {base_url}: run grad login, pass api_key=, set {ENV_API_KEY}, "
         f"or export {ENV_PROFILE}=local to use a `grad local up` stack."
     )
 
@@ -181,8 +214,7 @@ def resolve_config(
     4. the ``default`` profile of the grad config file;
     5. ``https://api.gradiated.com``.
 
-    The credential is an API key; a profile's OAuth tokens are ignored, so a profile that
-    holds only those has no key. A key saved in a profile is only sent to that profile's
+    API keys take precedence over a CLI login. A key saved in a profile is only sent to that profile's
     own base URL. A selected profile that does not exist is an error. ``api_key=""``
     explicitly disables authentication (for auth-less servers). When no key is found and
     the server is not on loopback, this raises :class:`GradConfigError` before any
@@ -235,8 +267,13 @@ def resolve_config(
         resolved_key = resolved_key.strip()
         if any(ch.isspace() for ch in resolved_key):
             raise GradConfigError("The API key contains whitespace; check GRADIATED_API_KEY.")
+    # The CLI inherits the process environment, even when the SDK was given
+    # a custom mapping. Only select a session the helper can actually read.
+    session = None
+    if same_owner and resolved_key is None and _is_cli_config(path):
+        session = _opt_str(entry, "oauth_session_id")
     if not resolved_key:
-        if require_key and resolved_key is None and not is_loopback(normalized):
+        if not session and require_key and resolved_key is None and not is_loopback(normalized):
             note = ""
             if file_key and not same_owner:
                 note = f" (the key saved in profile '{name}' belongs to {owner}, so it was not sent)"
@@ -248,4 +285,4 @@ def resolve_config(
             f"The API key is a `grad login` token ({resolved_key[:6]}…), not an API key: create a key "
             "(`grad keys create`, or in the console) and pass it as api_key= or GRADIATED_API_KEY."
         )
-    return ResolvedConfig(base_url=normalized, api_key=resolved_key, profile=name, sources=sources)
+    return ResolvedConfig(base_url=normalized, api_key=resolved_key, profile=name, sources=sources, login_session=session)

@@ -1841,3 +1841,585 @@ fn deploy_refresher_does_not_adopt_relogged_in_workspace_token_on_same_server() 
         "must never send workspace B's bearer token during workspace A's deploy: {seen:?}"
     );
 }
+
+#[test]
+fn sdk_credential_waits_for_confirmation_before_refresh() {
+    let srv = MockServer::start(move |r: &Recorded| match r.path() {
+        "/oauth/token" => Reply::json(
+            200,
+            json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
+        ),
+        "/api/auth/grad/sdk-token" => Reply::json(
+            200,
+            json!({"access_token":"grada_training","expires_in":40}),
+        ),
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk-launch");
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let issue = |confirm: bool, start: &str| {
+        let mut command = sb.grad();
+        command
+            .env_remove("GRAD_SDK_SESSION")
+            .env_remove("GRAD_SDK_PENDING_SESSION")
+            .args([
+                "__sdk-credential",
+                "--profile=work",
+                &format!("--base-url={}", srv.url),
+            ]);
+        if confirm {
+            command
+                .arg("--confirm")
+                .env("GRAD_SDK_PENDING_SESSION", "session-a");
+        } else {
+            command.env("GRAD_SDK_SESSION", "session-a");
+        }
+        command.write_stdin(start).output().unwrap()
+    };
+    // A pending session alone cannot authorize an exchange. In particular
+    // neither a single byte nor any timestamp can stand in for the reply.
+    for start in [
+        "",
+        "0",
+        "1",
+        "100000000000000000000",
+        "200000000000000000000",
+    ] {
+        for confirm in [false, true] {
+            let out = issue(confirm, start);
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+        }
+    }
+    assert!(!issue(false, "?!").status.success());
+    for start in ["?", "?x"] {
+        let abandoned = issue(true, start);
+        assert!(!abandoned.status.success());
+        assert_eq!(abandoned.stdout, b"+");
+    }
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 0);
+    let confirmed = issue(true, "?!");
+    assert!(confirmed.status.success());
+    assert!(confirmed.stdout.starts_with(b"+{"));
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+}
+
+fn sdk_grant(sb: &Sandbox, session: &str, url: &str) -> std::process::Output {
+    let mut out = sb
+        .grad()
+        .env_remove("GRAD_SDK_SESSION")
+        .env("GRAD_SDK_PENDING_SESSION", session)
+        .args([
+            "__sdk-credential",
+            "--profile=work",
+            &format!("--base-url={url}"),
+            "--confirm",
+        ])
+        .write_stdin("?!")
+        .output()
+        .unwrap();
+    assert_eq!(out.stdout.first(), Some(&b'+'));
+    out.stdout.remove(0);
+    out
+}
+
+#[test]
+fn sdk_credential_uses_the_default_owner_even_with_an_environment_override() {
+    // Reject the refresh locally so no grant request reaches the default server.
+    let srv = MockServer::start(|_: &Recorded| Reply::json(400, json!({"error":"invalid_grant"})));
+    let sb = Sandbox::new("sdk-default-owner");
+    sb.write_config(&json!({"profiles":{"work":{
+        "access_token":"grada_old", "refresh_token":"rt_initial",
+        "expires_at":"2000-01-01T00:00:00Z", "oauth_session_id":"session-a",
+        "token_endpoint":format!("{}/oauth/token", srv.url)
+    }}}));
+    let issue = |url: &str| {
+        let out = sb
+            .grad()
+            .env_remove("GRAD_SDK_SESSION")
+            .env("GRAD_SDK_PENDING_SESSION", "session-a")
+            .env("GRADIATED_BASE_URL", &srv.url)
+            .env("HTTPS_PROXY", &srv.url)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .args([
+                "__sdk-credential",
+                "--profile=work",
+                &format!("--base-url={url}"),
+                "--confirm",
+            ])
+            .write_stdin("?!")
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(out.stdout, b"+");
+    };
+    issue(&srv.url);
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    issue(grad_sdk::config::DEFAULT_BASE_URL);
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+}
+
+#[test]
+fn sdk_credential_matches_the_once_normalized_profile_path() {
+    let srv = MockServer::start(|r: &Recorded| match r.path() {
+        "/TeamA//api/auth/grad/sdk-token" | "/TeamA/v1/api/auth/grad/sdk-token" => Reply::json(
+            200,
+            json!({"access_token":"grada_training","expires_in":40}),
+        ),
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk-profile-path");
+    let prefix = format!("{}/TeamA", srv.url);
+    for suffix in ["/", "/v1"] {
+        let owner = format!("{prefix}{suffix}");
+        sb.write_config(&json!({"profiles":{"work":{
+            "base_url":format!("{owner}/v1"), "access_token":"grada_old",
+            "oauth_session_id":"session-a"
+        }}}));
+        assert!(!sdk_grant(&sb, "session-a", &prefix).status.success());
+        assert!(sdk_grant(&sb, "session-a", &owner).status.success());
+        assert_eq!(
+            srv.count("POST", &format!("/TeamA{suffix}/api/auth/grad/sdk-token")),
+            1
+        );
+    }
+    assert_eq!(srv.count("POST", "/TeamA/api/auth/grad/sdk-token"), 0);
+}
+
+#[test]
+fn sdk_credential_distinguishes_config_io_from_missing_or_invalid_profiles() {
+    let sb = Sandbox::new("sdk-profile-io");
+    let path = sb.config_path();
+    let issue = || {
+        let out = sdk_grant(&sb, "session-a", "https://training.example");
+        assert!(out.stdout.is_empty());
+        out.status.code()
+    };
+    assert_eq!(issue(), Some(1));
+    std::fs::create_dir_all(&path).unwrap();
+    assert_eq!(issue(), Some(6));
+    std::fs::remove_dir(&path).unwrap();
+    for corrupt in [b"{", b"\xff"] {
+        std::fs::write(&path, corrupt).unwrap();
+        assert_eq!(issue(), Some(1));
+    }
+}
+
+#[test]
+fn sdk_credential_distinguishes_outages_from_refusals() {
+    #[track_caller]
+    fn check(reply: impl Fn() -> Reply + Send + Sync + 'static, replace: bool, exit: i32) {
+        let sb = Sandbox::new("sdk-endpoint");
+        let path = sb.config_path();
+        let srv = MockServer::start(move |_: &Recorded| {
+            if replace {
+                let mut config: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                config["profiles"]["work"]["oauth_session_id"] = json!("session-b");
+                std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+            }
+            reply()
+        });
+        sb.write_config(&json!({"profiles":{"work":{
+            "base_url":srv.url, "access_token":"grada_old", "oauth_session_id":"session-a"
+        }}}));
+        let out = sdk_grant(&sb, "session-a", &srv.url);
+        assert_eq!(out.status.code(), Some(exit));
+        assert!(out.stdout.is_empty());
+        assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+    }
+
+    check(|| Reply::json(503, json!({})), false, 6);
+    check(|| Reply::json(429, json!({})), false, 6);
+    check(|| Reply::json(403, json!({})), false, 1);
+    check(|| Reply::json(503, json!({})), true, 1);
+    check(|| Reply::Drop, false, 6);
+    check(|| Reply::Drop, true, 1);
+    check(
+        || Reply::Truncated {
+            status: 200,
+            headers: vec![],
+            body: b"{".to_vec(),
+            declared: 10,
+        },
+        false,
+        6,
+    );
+    // A malformed status line or invalid chunk size is a protocol failure.
+    check(|| Reply::json(1000, json!({})), false, 1);
+    check(
+        || Reply::Stream {
+            status: 200,
+            headers: vec![("transfer-encoding".into(), "chunked".into())],
+            chunks: vec![(Duration::ZERO, b"X\r\n".to_vec())],
+        },
+        false,
+        1,
+    );
+    check(|| Reply::bytes(200, vec![], b"{".to_vec()), false, 1);
+}
+
+#[test]
+fn sdk_credential_distinguishes_forced_refresh_outages_from_refusals() {
+    for (status, replace, exit) in [
+        (503, false, 6),
+        (429, false, 6),
+        (400, false, 1),
+        (200, false, 1),
+        (503, true, 1),
+    ] {
+        let sb = Sandbox::new("sdk-forced-refresh");
+        let path = sb.config_path();
+        let srv = MockServer::start(move |r: &Recorded| match r.path() {
+            "/api/auth/grad/sdk-token" => Reply::json(401, json!({"error":"invalid_token"})),
+            "/oauth/token" => {
+                if replace {
+                    std::fs::write(&path, b"{}").unwrap();
+                }
+                if status == 503 && !replace {
+                    // The headers are sufficient. Waiting on a stalled body can
+                    // consume the entire remaining lifetime of a cached grant.
+                    return Reply::Stream {
+                        status,
+                        headers: vec![],
+                        chunks: vec![(Duration::from_secs(5), b"busy".to_vec())],
+                    };
+                }
+                let body = match status {
+                    400 => json!({"error":"invalid_grant"}),
+                    200 => json!({}),
+                    _ => json!({"error":"temporarily_unavailable"}),
+                };
+                Reply::json(status, body)
+            }
+            _ => Reply::json(404, json!({})),
+        });
+        sb.write_config(&json!({"profiles":{"work":{
+            "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
+            "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_session_id":"session-a"
+        }}}));
+        let start = Instant::now();
+        let out = sdk_grant(&sb, "session-a", &srv.url);
+        if status == 503 && !replace {
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "waited for the outage body"
+            );
+        }
+        assert_eq!(
+            out.status.code(),
+            Some(exit),
+            "status {status}, replaced {replace}"
+        );
+        assert!(out.stdout.is_empty());
+        assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    }
+}
+
+#[test]
+fn sdk_credential_can_exchange_existing_access_during_refresh_outage() {
+    let srv = MockServer::start(move |r: &Recorded| match r.path() {
+        "/oauth/token" => Reply::json(503, json!({"error":"temporarily_unavailable"})),
+        "/api/auth/grad/sdk-token" if r.header("authorization") == Some("Bearer grada_old") => {
+            Reply::json(
+                200,
+                json!({"access_token":"grada_training","expires_in":40}),
+            )
+        }
+        _ => Reply::json(401, json!({})),
+    });
+    let sb = Sandbox::new("sdk-outage");
+    // The local expiry forces a proactive attempt. The server still accepts the bearer.
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let out = sdk_grant(&sb, "session-a", &srv.url);
+    assert!(out.status.success());
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["access_token"],
+        "grada_training"
+    );
+    assert_eq!(
+        sb.read_config()["profiles"]["work"]["refresh_token"],
+        "rt_initial"
+    );
+}
+
+#[test]
+fn sdk_credential_rechecks_session_after_refresh_and_exchange() {
+    for replace_at in ["/oauth/token", "/api/auth/grad/sdk-token"] {
+        check_sdk_session(replace_at, "session-b", "a", false);
+        check_sdk_session(replace_at, "session-a", "b", false);
+        check_sdk_session(replace_at, "session-a", "a", true);
+    }
+}
+
+fn check_sdk_session(
+    replace_at: &'static str,
+    session: &'static str,
+    workspace: &str,
+    allowed: bool,
+) {
+    let access = |ws: &str, generation: u32| {
+        let claims = json!({"sub":"fixture", "ws":ws, "iat":generation});
+        format!(
+            "grada_header.{}.sig",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        )
+    };
+    let rotated = access(workspace, 2);
+    let sb = Sandbox::new("sdk-replaced");
+    let path = sb.config_path();
+    let during_exchange = replace_at == "/api/auth/grad/sdk-token";
+    let expected = if during_exchange {
+        access("a", 1)
+    } else {
+        rotated.clone()
+    };
+    let srv = MockServer::start(move |r: &Recorded| {
+        if r.path() == replace_at {
+            let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            config["profiles"]["work"]["oauth_session_id"] = json!(session);
+            config["profiles"]["work"]["access_token"] = json!(rotated);
+            std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        }
+        match r.path() {
+            "/oauth/token" => Reply::json(503, json!({"error":"temporarily_unavailable"})),
+            "/api/auth/grad/sdk-token"
+                if r.header("authorization") == Some(format!("Bearer {expected}").as_str()) =>
+            {
+                Reply::json(
+                    200,
+                    json!({"access_token":"grada_training","expires_in":40}),
+                )
+            }
+            _ => Reply::json(403, json!({})),
+        }
+    });
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":access("a", 1),"refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_session_id":"session-a"
+    }}}));
+    let out = sdk_grant(&sb, "session-a", &srv.url);
+    assert_eq!(out.status.success(), allowed);
+    assert_eq!(out.stdout.is_empty(), !allowed);
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    assert_eq!(
+        srv.count("POST", "/api/auth/grad/sdk-token"),
+        usize::from(during_exchange || allowed)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sdk_credential_saves_rotated_login_after_interrupt() {
+    use rustix::process::{kill_process, Pid, Signal};
+
+    // Interrupt only this helper, after the issuer has accepted the old
+    // refresh token but before the replacement can be saved.
+    let (send, receive) = std::sync::mpsc::channel();
+    let receive = Mutex::new(receive);
+    let srv = MockServer::start(move |r: &Recorded| match r.path() {
+        "/oauth/token" => {
+            let pid = receive
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            kill_process(pid, Signal::INT).unwrap();
+            kill_process(pid, Signal::TERM).unwrap();
+            Reply::json(
+                200,
+                json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
+            )
+        }
+        "/api/auth/grad/sdk-token" => Reply::json(
+            200,
+            json!({"access_token":"grada_training","expires_in":40}),
+        ),
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk-interrupt");
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2000-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let mut child = sb
+        .std_grad()
+        .env_remove("GRAD_SDK_SESSION")
+        .env("GRAD_SDK_PENDING_SESSION", "session-a")
+        .args([
+            "__sdk-credential",
+            "--profile=work",
+            &format!("--base-url={}", srv.url),
+            "--confirm",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"?!").unwrap();
+    send.send(Pid::from_child(&child)).unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert_eq!(
+        sb.read_config()["profiles"]["work"]["refresh_token"],
+        "rt_next"
+    );
+}
+
+#[test]
+fn sdk_credential_rotates_login_but_only_returns_the_training_grant() {
+    check_sdk_rotation(|| Reply::json(401, json!({"error":"invalid_token"})));
+    check_sdk_rotation(|| Reply::problem(401, "invalid_token", "expired"));
+    check_sdk_rotation(|| {
+        Reply::bytes(401, vec![], vec![]).with_header(
+            "WWW-Authenticate",
+            r#"Basic realm="edge, proxy", Bearer error="invalid_token""#,
+        )
+    });
+    check_sdk_rotation(|| {
+        Reply::bytes(401, vec![], vec![]).with_header(
+            "WWW-Authenticate",
+            r#"Bearer realm="grad, cloud", error="invalid_token""#,
+        )
+    });
+}
+
+#[test]
+fn sdk_credential_refreshes_on_explicit_expiry_without_saved_expires_at() {
+    // The exchange signals expiry even when the issuer omitted expires_in.
+    check_sdk_rotation_with_expiry(None, "HTTPS://training.example/TeamA", || {
+        Reply::json(401, json!({"error":"invalid_token"}))
+            .with_header("WWW-Authenticate", r#"Bearer error="invalid_token""#)
+    });
+}
+
+fn check_sdk_rotation(rejection: fn() -> Reply) {
+    check_sdk_rotation_with_expiry(
+        Some("2099-01-01T00:00:00Z"),
+        "HTTPS://training.example/TeamA/v1/",
+        rejection,
+    );
+}
+
+fn check_sdk_rotation_with_expiry(
+    expires_at: Option<&str>,
+    resource: &'static str,
+    rejection: fn() -> Reply,
+) {
+    let srv = MockServer::start(move |r: &Recorded| match (r.method.as_str(), r.path()) {
+        ("POST", "/oauth/token") => {
+            let form = form_map(r);
+            assert_eq!(form["refresh_token"], "rt_initial");
+            assert_eq!(form["resource"], resource);
+            Reply::json(
+                200,
+                json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
+            )
+        }
+        ("POST", "/api/auth/grad/sdk-token") => match r.header("authorization") {
+            Some("Bearer grada_old") => rejection(),
+            Some("Bearer grada_rotated") => Reply::json(
+                200,
+                json!({"access_token":"grada_training","expires_in":290,"extra":"private"}),
+            ),
+            _ => Reply::json(403, json!({})),
+        },
+        _ => Reply::json(404, json!({})),
+    });
+    let sb = Sandbox::new("sdk");
+    let mut profile = json!({
+        "base_url":srv.url.replace("http:", "HtTp:"), "access_token":"grada_old","refresh_token":"rt_initial",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":resource,"oauth_session_id":"session-a"
+    });
+    if let Some(expiry) = expires_at {
+        profile["expires_at"] = json!(expiry);
+    }
+    sb.write_config(&json!({"profiles":{"work":profile}}));
+    let issue = |session: &str, url: &str| sdk_grant(&sb, session, url);
+    for out in [
+        issue("session-b", &srv.url),
+        issue("session-a", "https://other.invalid"),
+        issue("session-a", &format!("{}/other", srv.url)),
+        issue("session-a", &format!("{}/v1", srv.url)),
+    ] {
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+    }
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 0);
+    let out = issue("session-a", &srv.url);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!({"access_token":"grada_training","expires_in":290})
+    );
+    let requests = srv.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].path(), "/api/auth/grad/sdk-token");
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer grada_old")
+    );
+    assert_eq!(requests[1].path(), "/oauth/token");
+    assert_eq!(requests[2].path(), "/api/auth/grad/sdk-token");
+    assert_eq!(
+        requests[2].header("authorization"),
+        Some("Bearer grada_rotated")
+    );
+    let saved = sb.read_config();
+    assert_eq!(saved["profiles"]["work"]["refresh_token"], "rt_next");
+    assert_eq!(saved["profiles"]["work"]["access_token"], "grada_rotated");
+    assert!(issue("session-a", &srv.url.replace("http:", "HTTP:"))
+        .status
+        .success());
+    assert_eq!(srv.count("POST", "/oauth/token"), 1);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 3);
+}
+
+#[test]
+fn unrelated_unauthorized_does_not_rotate_login() {
+    check_no_sdk_rotation(|| Reply::json(401, json!({})));
+    check_no_sdk_rotation(|| Reply::bytes(401, vec![], b"proxy auth required".to_vec()));
+    check_no_sdk_rotation(|| {
+        Reply::bytes(401, vec![], vec![]).with_header(
+            "WWW-Authenticate",
+            r#"Basic realm="edge, Bearer error=invalid_token, proxy", Bearer"#,
+        )
+    });
+    check_no_sdk_rotation(|| {
+        Reply::json(401, json!({"error":"invalid_request"})).with_header(
+            "WWW-Authenticate",
+            r#"Bearer error_description="invalid_token""#,
+        )
+    });
+}
+
+fn check_no_sdk_rotation(rejection: fn() -> Reply) {
+    let srv = MockServer::start(move |_: &Recorded| rejection());
+    let sb = Sandbox::new("sdk-rejected");
+    sb.write_config(&json!({"profiles":{"work":{
+        "base_url":srv.url, "access_token":"grada_old","refresh_token":"rt_initial","expires_at":"2099-01-01T00:00:00Z",
+        "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
+        "oauth_resource":srv.url,"oauth_session_id":"session-a"
+    }}}));
+    let out = sdk_grant(&sb, "session-a", &srv.url);
+    assert!(!out.status.success());
+    assert_eq!(srv.count("POST", "/oauth/token"), 0);
+    assert_eq!(srv.count("POST", "/api/auth/grad/sdk-token"), 1);
+}

@@ -11,7 +11,7 @@
 //!
 //! A key read from a profile is only ever sent to that profile's own base URL,
 //! so overriding the URL never leaks a saved key to another server. Every SDK
-//! and the CLI share this precedence. Without a key for a non-loopback server,
+//! and the CLI share this precedence. Without a key or matching CLI login for a non-loopback server,
 //! requests fail before anything is sent ([`missing_key_message`]); an
 //! explicitly empty key talks to a server without authentication.
 
@@ -37,8 +37,8 @@ pub const ENV_PROFILE: &str = "GRADIATED_PROFILE";
 /// Name of the profile used when none is selected.
 pub const DEFAULT_PROFILE: &str = "default";
 
-/// One saved profile. The SDK reads only `base_url` and `api_key`; the OAuth
-/// fields are the `grad` CLI's login, which only the CLI sends.
+/// One saved profile. The SDK can use a session identifier to request a training grant.
+/// Only the CLI sends the original OAuth tokens.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +153,10 @@ impl ConfigFile {
                     ))
                 })
             }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(Error::Config(format!(
+                "config file {} is not valid UTF-8; fix it or run `grad login` again",
+                path.display()
+            ))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConfigFile::default()),
             Err(e) => Err(Error::io(path, e)),
         }
@@ -497,7 +501,13 @@ fn non_empty(v: Option<String>) -> Option<String> {
 /// A trailing `/v1` is dropped: the client adds it to every path.
 pub fn normalize_base_url(url: &str) -> String {
     let u = url.trim().trim_end_matches('/');
-    u.strip_suffix("/v1").unwrap_or(u).to_string()
+    let mut normalized = u.strip_suffix("/v1").unwrap_or(u).to_string();
+    // SDK URL parsers can lowercase the scheme. Preserve the exact server
+    // and path when matching a credential to its owner.
+    if let Some(end) = normalized.find(':') {
+        normalized[..end].make_ascii_lowercase();
+    }
+    normalized
 }
 
 /// The error every SDK and the CLI give when no API key is configured for a remote server.
@@ -518,7 +528,7 @@ pub fn refuse_login_tokens(api_key: Option<&str>) -> Result<()> {
 
 pub fn missing_key_message(base_url: &str) -> String {
     format!(
-        "No API key for {}: pass an API key, set {}, or export {}=local to use a `grad local up` stack.",
+        "No API key for {}: run grad login, pass an API key, set {}, or export {}=local to use a `grad local up` stack.",
         base_url, ENV_API_KEY, ENV_PROFILE
     )
 }
@@ -539,8 +549,17 @@ pub fn is_loopback(base_url: &str) -> bool {
 
 /// Validate a base URL: absolute `http`/`https` with a host.
 pub fn validate_base_url(url: &str) -> Result<reqwest::Url> {
-    let trimmed = url.trim();
-    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+    parse_base_url(url.trim(), url.trim())
+}
+
+// Parse the same separator used by requests (including after dot segments),
+// but quote the user's base URL in errors and suggestions.
+pub(crate) fn request_base_url(url: &str) -> Result<reqwest::Url> {
+    parse_base_url(&format!("{url}/"), url)
+}
+
+fn parse_base_url(input: &str, trimmed: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(input).map_err(|e| {
         let hint = if !trimmed.contains("://") {
             format!(" (did you mean http://{}?)", trimmed)
         } else {
@@ -570,6 +589,19 @@ pub fn validate_base_url(url: &str) -> Result<reqwest::Url> {
 
 /// Resolve the configuration from arguments, environment and config file.
 pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
+    Ok(resolve_with_login(inputs)?.0)
+}
+
+fn is_cli_config(path: &Path) -> bool {
+    let Some(cli) = ConfigFile::default_path() else {
+        return false;
+    };
+    path == cli || matches!((path.canonicalize(), cli.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+pub(crate) fn resolve_with_login(
+    inputs: &ConfigInputs,
+) -> Result<(ResolvedConfig, Option<String>)> {
     let env = |name: &str| -> Option<String> {
         if inputs.ignore_env {
             None
@@ -664,15 +696,35 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
         (None, Source::Unset)
     };
 
-    Ok(ResolvedConfig {
-        base_url,
-        base_url_source,
-        api_key,
-        api_key_source,
-        profile: profile_name,
-        config_path,
-        note,
-    })
+    // Only the CLI's own config can designate a login. Never borrow a
+    // session across servers or override an explicitly anonymous client.
+    let login = if api_key_source == Source::Unset
+        && config_path.as_deref().is_some_and(is_cli_config)
+        && normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL)) == base_url
+    {
+        profile.and_then(|p| {
+            p.extra
+                .get("oauth_session_id")?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    Ok((
+        ResolvedConfig {
+            base_url,
+            base_url_source,
+            api_key,
+            api_key_source,
+            profile: profile_name,
+            config_path,
+            note,
+        },
+        login,
+    ))
 }
 
 #[cfg(test)]
@@ -707,6 +759,14 @@ mod tests {
         assert!(validate_base_url("https://api.gradiated.com").is_ok());
         assert_eq!(normalize_base_url("http://a:1/b/ "), "http://a:1/b");
         assert_eq!(normalize_base_url("http://a:1/v1/"), "http://a:1");
+        assert_eq!(
+            normalize_base_url("HtTpS://Example.com/TeamA/v1/"),
+            "https://Example.com/TeamA"
+        );
+        assert_eq!(
+            normalize_base_url("HTTP:/localhost/TeamA/Ref://B"),
+            "http:/localhost/TeamA/Ref://B"
+        );
     }
 
     #[test]
@@ -717,7 +777,7 @@ mod tests {
         assert!(!is_loopback("https://api.gradiated.com"));
         assert_eq!(
             missing_key_message("https://x"),
-            "No API key for https://x: pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+            "No API key for https://x: run grad login, pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
         );
     }
 

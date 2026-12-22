@@ -11,7 +11,7 @@ import _fakes  # noqa: F401  (puts the SDK on sys.path)
 import httpx
 
 from grad import Grad, RouterError, RouterInfo, RouterSelection
-from grad.deployed import Usage
+from grad.deployed import Slots, Usage
 
 MESSAGES = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "I was charged twice."}]
 WS = "0193a1b2-0000-7000-8000-000000000001"
@@ -150,9 +150,15 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(paths.count("/v1/systemone"), 2)
         self.assertEqual(json.loads(seen[-1].content)["questions"]["model"]["criteria"], ["openai/gpt-5-mini", "openai/gpt-5.5"])
 
-    def test_info_reads_the_production_version(self) -> None:
+    def test_info_reads_the_production_version_while_inference_is_saturated(self) -> None:
         grad, _ = client(cloud)
-        info = grad.router("acme/support-router", fallback="openai/gpt-5.5").info()
+        router = grad.router("acme/support-router", fallback="openai/gpt-5.5")
+        router._slots = Slots(1)
+        router._slots.acquire()
+        try:
+            info = router.info(timeout=1)
+        finally:
+            router._slots.release()
         self.assertEqual(
             info,
             RouterInfo(

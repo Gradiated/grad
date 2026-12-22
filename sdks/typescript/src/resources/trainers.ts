@@ -23,7 +23,7 @@ import type { Core } from "../core.js";
 import { GradUsageError, WaitTimeoutError } from "../errors.js";
 import { extractMedia } from "../media.js";
 import { Paginator } from "../pagination.js";
-import { isTransient } from "../polling.js";
+import { canReconnect, isTransient } from "../polling.js";
 import { type losses, type optim } from "../recipes.js";
 import { Artifact, artifactRef, type ArtifactRef } from "./artifacts.js";
 import { Checkpoint } from "./runs.js";
@@ -519,7 +519,8 @@ const MAX_SAMPLE_STREAM_RECONNECTS = 10;
 /** A definite refusal: the server answered 4xx (not 408/429), so the op was not created and its seq is free. */
 const isDefinite = (error: unknown): boolean =>
   (error instanceof APIError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) ||
-  error instanceof GradUsageError;
+  // Login renewal can fail on a retry after the first POST landed.
+  (error instanceof GradUsageError && error.code !== "login_unavailable");
 
 /**
  * A LoRA on one GPU worker that you drive op by op. Every op method returns an OpFuture at
@@ -761,7 +762,7 @@ export class Trainer {
           }
         } catch (error) {
           if (error instanceof TrainerOpError) throw error;
-          if (signal?.aborted || !connected || !isTransient(error)) throw error;
+          if (signal?.aborted || !canReconnect(error, connected)) throw error;
           lastError = error;
         }
         failures += 1;

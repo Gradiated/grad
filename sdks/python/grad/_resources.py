@@ -13,9 +13,10 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import typing
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -32,6 +33,7 @@ from ._errors import (
     GradAPIError,
     ImportFailedError,
     InvalidResponseError,
+    LoginUnavailable,
     NotFoundError,
     RateLimitError,
     RunFailedError,
@@ -79,7 +81,7 @@ from ._models import (
     TERMINAL_RUN_STATUSES,
 )
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl, RunCounts
-from ._transport import PollExpired, SSEDecoder, iter_sse, quote_path_param
+from ._transport import PollExpired, PollWriteResponseError, SSEDecoder, iter_sse, quote_path_param
 from .recipes import _thinking
 from .records import Trajectory
 from .sources import UNSET, integration_name, provider_body
@@ -88,11 +90,15 @@ from .rubrics import model_ref
 if TYPE_CHECKING:
     from .client import Grad
 
-TRANSIENT = (APIConnectionError, ServerError, RateLimitError)
+_T = typing.TypeVar("_T")
+
+TRANSIENT = (APIConnectionError, ServerError, RateLimitError, LoginUnavailable)
 SSE_READ_TIMEOUT = 45.0
-#: Dropped or refused event streams in a row before ``events(follow=True)`` gives up (the same in all four SDKs).
-#: It applies once the stream has been open: a first connection that fails (after the client's usual
-#: request retries) raises at once.
+# Leave headroom for platforms that convert a relative sleep to an absolute deadline.
+_MAX_SLEEP = threading.TIMEOUT_MAX / 2
+#: Dropped or refused event streams in a row before ``events(follow=True)`` gives up.
+#: A temporary CLI renewal failure also uses this budget before the stream opens.
+#: Other initial connection failures surface after the usual request retries.
 MAX_EVENT_RECONNECTS = 20
 #: Page size of ``runs.events()`` JSON pages.
 EVENTS_PAGE_LIMIT = 100
@@ -121,7 +127,26 @@ class _Resource:
     def _sleep(self, seconds: float, deadline: float | None) -> None:
         if deadline is not None:
             seconds = max(0.0, min(seconds, deadline - self._clock.monotonic()))
+        if not math.isfinite(seconds):
+            raise ValueError("Polling delay must be finite")
+        if seconds > _MAX_SLEEP:
+            wake_at = self._clock.monotonic() + seconds
+            while seconds > _MAX_SLEEP:
+                self._clock.sleep(_MAX_SLEEP)
+                seconds = max(0.0, wake_at - self._clock.monotonic())
         self._clock.sleep(seconds)
+
+    def _poll_read(self, fetch: Callable[[], _T], deadline: float, backoff: h.Backoff) -> _T:
+        while not self._expired(deadline):
+            try:
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
+                    return fetch()
+            except TRANSIENT as exc:
+                delay = backoff.next()
+                if isinstance(exc, GradAPIError):
+                    delay = max(delay, exc.retry_after or 0.0)
+                self._sleep(delay, deadline)
+        raise PollExpired
 
     def _page(self, cls: Any, fetch: Callable[[str | None], Mapping[str, Any]], cursor: str | None = None, *, trail: CursorTrail | None = None) -> Page[Any]:
         trail = trail or CursorTrail(f"list of {cls.__name__} objects")
@@ -538,21 +563,25 @@ class Datasets(_Resource):
 
         A new version is pending until the server's fold job merges it: seconds for a small
         dataset, a few minutes for a large or constantly syncing one."""
-        ds = dataset if isinstance(dataset, Dataset) else self.get(h.dataset_name(dataset))
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
-        while ds.ready_version is not None and ds.ready_version < ds.version:
-            if self._expired(deadline):
-                raise WaitTimeoutError(
-                    f"Dataset '{ds.name}' version {ds.version} is still being folded after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is a CPU worker of the import pool running?).",
-                    resource=ds,
-                )
-            self._sleep(backoff.next(), deadline)
-            try:
-                ds = self.get(ds.name)
-            except TRANSIENT:
-                continue
-        return ds
+        ds = dataset if isinstance(dataset, Dataset) else None
+        name = ds.name if ds is not None else h.dataset_name(dataset)
+        try:
+            if ds is None:
+                ds = self._poll_read(lambda: self.get(name), deadline, backoff)
+            while ds.ready_version is not None and ds.ready_version < ds.version:
+                self._sleep(backoff.next(), deadline)
+                ds = self._poll_read(lambda: self.get(name), deadline, backoff)
+            return ds
+        except PollExpired:
+            budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+            if ds is None:
+                raise WaitTimeoutError(f"Dataset '{name}' readiness is unknown after {budget:g}s.", resource=None) from None
+            raise WaitTimeoutError(
+                f"Dataset '{ds.name}' version {ds.version} is still being folded after {budget:g}s (is a CPU worker of the import pool running?).",
+                resource=ds,
+            ) from None
 
     def download(
         self,
@@ -584,20 +613,19 @@ class Datasets(_Resource):
         exp = self._wire.create_dataset_export(ds, body)
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
+        export_id = exp["id"]
         while exp["status"] in ("queued", "running"):
-            if self._expired(deadline):
-                raise WaitTimeoutError(f"Export {exp['id']} of '{ds}' is still {exp['status']} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s.", resource=exp)
             self._sleep(backoff.next(), deadline)
             try:
-                exp = self._wire.get_dataset_export(ds, exp["id"])
-            except TRANSIENT:
-                continue
+                exp = self._poll_read(lambda: self._wire.get_dataset_export(ds, export_id), deadline, backoff)
+            except PollExpired:
+                budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+                raise WaitTimeoutError(f"Export {export_id} of '{ds}' is still {exp['status']} after {budget:g}s.", resource=exp) from None
         if exp["status"] != "completed":
             raise GradError(f"Export {exp['id']} of '{ds}' {exp['status']}: {exp.get('error') or 'no detail'}")
         target = Path(path)
         files = list(exp.get("files") or [])
         fetch_timeout = max(self._client._transport.timeout, 300.0)
-        export_id = exp["id"]
 
         def url_of(i: int) -> str:
             # The URLs last an hour: after the first file, each one is fetched fresh.
@@ -993,7 +1021,7 @@ class Imports(_Resource):
         while not self._expired(deadline):
             retry_after = 0.0
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     job = self.get(import_id)
                     if job.status == "failed":
                         raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
@@ -1006,7 +1034,7 @@ class Imports(_Resource):
                             return job
             except PollExpired:
                 break
-            except APIConnectionError:
+            except (APIConnectionError, LoginUnavailable):
                 pass  # Keep the last successful status for WaitTimeoutError.
             except GradAPIError as exc:
                 if not isinstance(exc, (ServerError, RateLimitError)) and exc.status != 408:
@@ -1161,34 +1189,58 @@ class Runs(_Resource):
             return self._follow_events(run_id, self._deadline(timeout))
         return self._event_pages(run_id)
 
-    def _event_pages(self, run_id: str) -> Iterator[RunEvent]:
+    def _event_pages(
+        self, run_id: str, deadline: float | None = None, on_resume: Callable[[], bool] | None = None,
+    ) -> Generator[RunEvent, None, None]:
         trail = CursorTrail(f"GET /v1/runs/{run_id}/events")
         cursor: str | None = None
         while True:
-            page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            # A stalled page must not hold a known result for the full wait.
+            # Callbacks and earlier pages only count against the overall deadline.
+            page_deadline = deadline
+            if deadline is not None:
+                page_deadline = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
+            with self._client._transport.poll_deadline(page_deadline):
+                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            if deadline is not None and not isinstance(page, dict):
+                # A proxy can return an SSE body even for a JSON replay.
+                return
             data = page.get("data") or []
             for raw in data:
                 event = run_event_from_api(raw, self._client)
                 if event is not None:
                     yield event
-            nxt = trail.follow(page.get("next_cursor"), data)
+            if on_resume is not None and page.get("status") in ("queued", "running"):
+                if not on_resume():
+                    return
+                # The run finished again during the refresh. Drain the remaining
+                # history, including events appended after the old last page.
+                # A second stop can itself be resumed on a later page.
+                after = page.get("next_cursor") or page.get("tail_cursor")
+                if not page.get("next_cursor") and after == cursor:
+                    return
+                nxt: str | None = trail.follow(after, data, allow_empty=True)
+            else:
+                nxt = trail.follow(page.get("next_cursor"), data)
             if nxt is None:
                 return
             cursor = nxt
 
-    def _follow_events(self, run_id: str, deadline: float | None) -> Iterator[RunEvent]:
+    def _follow_events(self, run_id: str, deadline: float | None, last_seq: int | None = None) -> Generator[RunEvent, None, None]:
         """Live events until ``completed`` (or the deadline); reconnects resume after the last seq."""
-        last_seq: int | None = None
         failures = 0
         connected = False
         retry_ms = 1000
         path = f"/v1/runs/{quote_path_param(run_id, 'id')}/events"
         while True:
             try:
-                resp = self._wire.list_run_events_stream(run_id, last_event_id=None if last_seq is None else str(last_seq), timeout=SSE_READ_TIMEOUT)
+                with self._client._transport.poll_deadline(deadline):
+                    resp = self._wire.list_run_events_stream(run_id, last_event_id=None if last_seq is None else str(last_seq), timeout=SSE_READ_TIMEOUT)
+            except PollExpired:
+                return
             except TRANSIENT as exc:
                 failures += 1
-                if not connected or failures > MAX_EVENT_RECONNECTS:
+                if (not connected and not isinstance(exc, LoginUnavailable)) or failures > MAX_EVENT_RECONNECTS:
                     raise exc
                 if self._expired(deadline):
                     return
@@ -1235,7 +1287,10 @@ class Runs(_Resource):
         backoff = h.Backoff()
         while True:
             try:
-                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
+                    page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            except PollExpired:
+                return
             except TRANSIENT:
                 page = None
             if page is not None:
@@ -1338,13 +1393,96 @@ class Runs(_Resource):
         run: Run | None = None
         last: tuple[str, str | None] | None = None
 
+        def timed_out() -> WaitTimeoutError:
+            return WaitTimeoutError(
+                f"Run {run_id} is still {run.status if run else 'unknown'} after {timeout if timeout is not None else DEFAULT_WAIT_TIMEOUT:g}s; it keeps running "
+                "server-side. Call wait() again, or cancel() it.",
+                resource=run,
+            )
+
         def status_changed(current: Run) -> None:
-            nonlocal last
+            nonlocal last, run
+            run = current
             key = (current.status, current.phase)
             if key != last:
                 last = key
                 if on_status is not None:
                     on_status(current)
+
+        def terminal() -> bool:
+            return run is not None and run.status in TERMINAL_RUN_STATUSES and run.phase != "stopping"
+
+        # A rate limit on the status endpoint must not delay event delivery.
+        next_status_at = self._clock.monotonic()
+
+        def read_status(until: float, *, retry: bool) -> Run | None:
+            nonlocal next_status_at
+            try:
+                with self._client._transport.poll_deadline(until, retry=retry, live_poll=True):
+                    return self.get(run_id)
+            except InvalidResponseError as exc:
+                # An optional snapshot must not interrupt a working event stream.
+                if not retry and isinstance(exc.__cause__, httpx.DecodingError):
+                    return None
+                raise
+            except TRANSIENT as exc:
+                if isinstance(exc, GradAPIError):
+                    next_status_at = self._clock.monotonic() + (exc.retry_after or 0.0)
+                return None
+
+        def refresh_status() -> None:
+            # Reserve time for live events even if the optional status read stalls.
+            now = self._clock.monotonic()
+            if now < next_status_at:
+                return
+            refresh_by = now + min(self._client._transport.timeout, (deadline - now) / 2)
+            try:
+                current = read_status(refresh_by, retry=False)
+            except PollExpired:
+                return
+            if current is not None:
+                status_changed(current)
+
+        def refresh_resumed() -> bool:
+            nonlocal run
+            if run is not None and run.status == "completed":
+                return True
+            run = None
+            refresh_status()
+            return terminal()
+
+        def wait_events() -> Iterator[RunEvent]:
+            # Switch from SSE to finite history as soon as a GET reports a
+            # terminal run. Any outcome except completion can resume during replay.
+            last_seq: int | None = None
+            while True:
+                replay = terminal()
+                if replay:
+                    events = self._event_pages(run_id, deadline, refresh_resumed)
+                else:
+                    events = self._follow_events(run_id, deadline, last_seq)
+                try:
+                    for event in events:
+                        # The synthetic completion shares the last persisted seq.
+                        if isinstance(event, CompletedEvent):
+                            yield event
+                            return
+                        if last_seq is not None and event.seq <= last_seq:
+                            continue
+                        last_seq = event.seq
+                        yield event
+                        if terminal() != replay:
+                            break
+                    else:
+                        if replay and not terminal():
+                            continue
+                        return
+                except TRANSIENT:
+                    if not terminal():
+                        raise
+                    return
+                finally:
+                    events.close()
 
         reporter = _progress.create(progress)
         if reporter is not None:
@@ -1352,14 +1490,10 @@ class Runs(_Resource):
         if on_event is not None or on_metric is not None or reporter is not None:
             try:
                 if reporter is not None or on_status is not None:
-                    try:
-                        start = self.get(run_id)
-                        status_changed(start)
-                        if reporter is not None:
-                            reporter.start(start)
-                    except TRANSIENT:
-                        pass
-                for event in self._follow_events(run_id, deadline):
+                    refresh_status()
+                    if reporter is not None and run is not None:
+                        reporter.start(run)
+                for event in wait_events():
                     if reporter is not None:
                         reporter.event(event)
                     if on_event is not None:
@@ -1367,34 +1501,38 @@ class Runs(_Resource):
                     if on_metric is not None and isinstance(event, MetricEvent):
                         on_metric(event.metric)
                     if isinstance(event, CompletedEvent) and event.run is not None:
-                        run = event.run
-                    elif isinstance(event, PhaseEvent) and on_status is not None:
-                        try:
-                            status_changed(self.get(run_id))
-                        except TRANSIENT:
-                            pass
+                        if event.run.status in TERMINAL_RUN_STATUSES:
+                            run = event.run
+                    elif (
+                        isinstance(event, PhaseEvent)
+                        and on_status is not None
+                        and (run is None or run.phase == "stopping" or run.status not in {"completed", "failed", "cancelled"})
+                    ):
+                        refresh_status()
+            except PollExpired as exc:
+                if not terminal():
+                    raise timed_out() from exc
             finally:
                 if reporter is not None:
                     reporter.close()
-            if run is None or run.status not in TERMINAL_RUN_STATUSES:
-                run = None
         backoff = h.Backoff(poll_interval)
-        while run is None or run.status not in TERMINAL_RUN_STATUSES:
-            try:
-                run = self.get(run_id)
-            except TRANSIENT:
-                pass
-            if run is not None:
-                status_changed(run)
-            if run is not None and run.status in TERMINAL_RUN_STATUSES:
-                break
+        delay = 0.0
+        while run is None or not terminal():
+            delay = max(delay, next_status_at - self._clock.monotonic())
+            if delay > 0:
+                self._sleep(delay, deadline)
             if self._expired(deadline):
-                raise WaitTimeoutError(
-                    f"Run {run_id} is still {run.status if run else 'unknown'} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s; it keeps running "
-                    "server-side. Call wait() again, or cancel() it.",
-                    resource=run,
-                )
-            self._sleep(backoff.next(), deadline)
+                raise timed_out()
+            try:
+                current = read_status(deadline, retry=True)
+            except PollExpired as exc:
+                raise timed_out() from exc
+            if current is not None:
+                run = current
+                status_changed(current)
+                if terminal():
+                    break
+            delay = backoff.next()
         status_changed(run)
         return run
 
@@ -1529,24 +1667,32 @@ class Artifacts(_Resource):
         """
         deadline = self._deadline(timeout)
         backoff = h.Backoff()
-        job = self.get_import(import_id)
-        while job.status not in TERMINAL_IMPORT_STATUSES:
-            if self._expired(deadline):
+        job: ArtifactImport | None = None
+        try:
+            job = self._poll_read(lambda: self.get_import(import_id), deadline, backoff)
+            while job.status not in TERMINAL_IMPORT_STATUSES:
+                self._sleep(backoff.next(), deadline)
+                job = self._poll_read(lambda: self.get_import(import_id), deadline, backoff)
+            if job.status == "failed" or not job.artifact_id:
+                code = job.error_code or "artifact_import_failed"
+                exc = ArtifactImportFailedError(f"Artifact import {job.id} ('{job.name}') failed: {job.error}", resource=job, error=job.error, code=code)
+                exc.status = 422 if code == "invalid_artifact" else None
+                raise exc
+            artifact_id = job.artifact_id
+            return self._poll_read(lambda: self.get(artifact_id), deadline, backoff)
+        except PollExpired:
+            budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+            if job is not None and job.status == "completed" and job.artifact_id:
                 raise WaitTimeoutError(
-                    f"Artifact import {job.id} is still {job.status} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is an import worker running?).",
+                    f"Artifact import {import_id} completed, but fetching artifact {job.artifact_id} "
+                    f"exceeded the {budget:g}s wait budget. Call client.artifacts.get() to retrieve it.",
                     resource=job,
-                )
-            self._sleep(backoff.next(), deadline)
-            try:
-                job = self.get_import(job.id)
-            except TRANSIENT:
-                continue
-        if job.status == "failed" or not job.artifact_id:
-            code = job.error_code or "artifact_import_failed"
-            exc = ArtifactImportFailedError(f"Artifact import {job.id} ('{job.name}') failed: {job.error}", resource=job, error=job.error, code=code)
-            exc.status = 422 if code == "invalid_artifact" else None
-            raise exc
-        return self.get(job.artifact_id)
+                ) from None
+            status = job.status if job else "unknown"
+            raise WaitTimeoutError(
+                f"Timed out waiting for artifact import {import_id} after {budget:g}s (last status: {status}).",
+                resource=job,
+            ) from None
 
     def download_url(self, ref: Any, *, timeout: float | None = None) -> ArtifactDownloadUrl:
         """A presigned URL of the artifact's bundle, valid 15 minutes: ``{url, expires_at, sha256, size_bytes, filename}``.
@@ -1863,7 +2009,12 @@ class Evals(_Resource):
 
     def score_pending(self, eval_id: str, rubric: Any) -> int:
         """Run local scorers on every output still missing their score and post them."""
-        ev = self.get(eval_id)
+        return self._score_pending(eval_id, rubric, None)
+
+    def _score_pending(self, eval_id: str, rubric: Any, deadline: float | None) -> int:
+        transport = self._client._transport
+        with transport.poll_deadline(deadline):
+            ev = self.get(eval_id)
         if ev.status != "awaiting_scores" or not ev.local_scorers:
             return 0
         scorers = h.local_scorers_for(rubric, ev.local_scorers, eval_id)
@@ -1871,7 +2022,8 @@ class Evals(_Resource):
         for name, scorer in scorers.items():
             previous: set[str] = set()
             while True:
-                outputs = self._wire.list_eval_outputs(eval_id, missing_scorer=name, limit=LIST_EVAL_OUTPUTS_LIMIT_MAX).get("data") or []
+                with transport.poll_deadline(deadline):
+                    outputs = self._wire.list_eval_outputs(eval_id, missing_scorer=name, limit=LIST_EVAL_OUTPUTS_LIMIT_MAX).get("data") or []
                 if not outputs:
                     break
                 ids = {o["id"] for o in outputs}
@@ -1890,32 +2042,47 @@ class Evals(_Resource):
                 for raw in outputs:
                     out = EvalOutput.from_api(raw, self._client)
                     batch.append({"output_id": out.id, "scorer": name, "score": scorer.score(out.trajectory(), where=f"output {out.id} ({out.model})")})
-                self.post_scores(eval_id, batch)
+                with transport.poll_deadline(deadline):
+                    self.post_scores(eval_id, batch)
                 posted += len(batch)
         return posted
 
     def wait(self, eval_id: str, *, timeout: float | None = None, rubric: Any = None, raise_on_failure: bool = True, poll_interval: float = 0.5) -> Eval:
-        """Block until the eval completes, scoring local Python scorers when it awaits them."""
+        """Block until the eval completes, scoring local Python scorers when it awaits them.
+
+        The wait deadline bounds polling and login. A local scorer can finish
+        its work, and a score submission started in time gets its HTTP timeout.
+        """
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
+        ev: Eval | None = None
         while True:
             try:
-                ev: Eval | None = self.get(eval_id)
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
+                    ev = self.get(eval_id)
+            except PollExpired:
+                break
             except TRANSIENT:
                 ev = None
             if ev is not None:
                 if ev.status == "awaiting_scores":
-                    if self.score_pending(eval_id, rubric):
-                        backoff.reset(poll_interval)
-                        continue
+                    try:
+                        if self._score_pending(eval_id, rubric, deadline):
+                            backoff.reset(poll_interval)
+                            continue
+                    except PollExpired:
+                        break
+                    except (LoginUnavailable, PollWriteResponseError):
+                        pass  # Check which scores are still missing on the next poll.
                 elif ev.status in TERMINAL_EVAL_STATUSES:
                     if ev.status == "failed" and raise_on_failure:
                         raise EvalFailedError(f"Eval {ev.id} ({ev.name}) failed: {ev.error or 'no error reported'}", resource=ev, error=ev.error)
                     ev._local_rubric = rubric
                     return ev
             if self._expired(deadline):
-                raise WaitTimeoutError(f"Eval {eval_id} is still {ev.status if ev else 'unknown'} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s.", resource=ev)
+                break
             self._sleep(backoff.next(), deadline)
+        raise WaitTimeoutError(f"Eval {eval_id} is still {ev.status if ev else 'unknown'} after {timeout if timeout is not None else DEFAULT_WAIT_TIMEOUT:g}s.", resource=ev)
 
 
 def _eval_kwargs(values: Mapping[str, Any]) -> dict[str, Any]:

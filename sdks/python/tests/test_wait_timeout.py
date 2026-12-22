@@ -5,20 +5,193 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 
 from _fakes import FakeClock, Reply, make_client, problem, timed_out
 
-from grad import AuthenticationError, Grad, ImportFailedError, WaitTimeoutError
+from grad._login import CliLogin
+from grad import AuthenticationError, Grad, GradConfigError, ImportFailedError, InvalidResponseError, NotFoundError, WaitTimeoutError
 
 STATUS = "GET /v1/imports/imp_1"
 RUNNING = {"id": "imp_1", "dataset": "logs", "status": "running"}
 COMPLETED = {**RUNNING, "status": "completed", "dataset_version": 2}
 
 
+class ResourceWaitTests(unittest.TestCase):
+    def test_outage_during_status_poll_never_renews_after_backoff_expires(self) -> None:
+        for path, response, wait in [
+            ("GET /v1/datasets/logs", {"id": "ds", "name": "logs", "version": 2, "ready_version": 1},
+             lambda c: c.datasets.wait_ready("logs", timeout=1)),
+            ("POST /v1/datasets/logs/exports", {"id": "export", "status": "queued"},
+             lambda c: c.datasets.download("logs", "unused", timeout=1, poll_interval=0.5)),
+            ("GET /v1/artifact-imports/imp_1", {**RUNNING, "name": "artifact"},
+             lambda c: c.artifacts.wait_import("imp_1", timeout=1)),
+        ]:
+            client, sender, clock = make_client({path: response})
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            with self.subTest(path=path), client, patch.object(
+                client._transport, "_login_for", side_effect=[None, login]
+            ), patch.object(login, "_exchange", side_effect=ConnectionError) as exchange:
+                with self.assertRaises(WaitTimeoutError) as ctx:
+                    wait(client)
+                self.assertIsNotNone(ctx.exception.resource)
+                self.assertEqual(exchange.call_count, 1)
+                self.assertEqual(sender.paths(), [path])
+                self.assertEqual(clock.sleeps, [0.5, 0.5])
+
+    def test_readiness_respects_retry_after_beyond_transport_limit(self) -> None:
+        path = "GET /v1/datasets/logs"
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        for status in (429, 503):
+            with self.subTest(status=status):
+                busy = problem(status, "busy", **{"retry-after": "120"})
+                client, sender, clock = make_client({path: [busy, ready]})
+                with client:
+                    self.assertEqual(client.datasets.wait_ready("logs", timeout=125).ready_version, 2)
+                self.assertEqual(clock.sleeps, [120])
+                self.assertEqual(sender.paths(), [path, path])
+
+    def test_corrupt_poll_response_is_retried(self) -> None:
+        path = "GET /v1/datasets/logs"
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        for retries in (0, 1):
+            client, sender, _ = make_client({path: [httpx.DecodingError("bad gzip"), ready]}, max_retries=retries)
+            with self.subTest(retries=retries), client:
+                self.assertEqual(client.datasets.wait_ready("logs", timeout=10).ready_version, 2)
+            self.assertEqual(sender.paths(), [path, path])
+
+    def test_persistent_corrupt_status_has_a_bounded_retry_budget(self) -> None:
+        path = "GET /v1/datasets/logs"
+        for retries in (0, 1, 2):
+            client, sender, _ = make_client({path: Reply(body=b"broken", headers={"content-encoding": "gzip"})}, max_retries=retries)
+            with self.subTest(retries=retries), client, self.assertRaises(InvalidResponseError) as error:
+                client.datasets.wait_ready("logs", timeout=30)
+            self.assertIsInstance(error.exception.__cause__, httpx.DecodingError)
+            self.assertEqual(sender.paths(), [path] * (1 + max(1, retries)))
+
+    def test_corrupt_error_body_preserves_status(self) -> None:
+        path = "GET /v1/datasets/logs"
+        for timeout in (30, float("inf")):
+            client, sender, _ = make_client({path: Reply(status=404, body=b"broken", headers={"content-encoding": "gzip"})})
+            with self.subTest(timeout=timeout), client, self.assertRaises(NotFoundError):
+                client.datasets.wait_ready("logs", timeout=timeout)
+            self.assertEqual(sender.paths(), [path])
+
+    def test_infinite_poll_delay_requires_a_finite_deadline(self) -> None:
+        client, _, clock = make_client({STATUS: RUNNING})
+        with client, patch.object(clock, "sleep", side_effect=AssertionError("unbounded sleep")), self.assertRaises(ValueError):
+            client.imports.wait("imp_1", timeout=float("inf"), poll_interval=float("inf"))
+
+        client, _, clock = make_client({STATUS: RUNNING})
+        with client, self.assertRaises(WaitTimeoutError):
+            client.imports.wait("imp_1", timeout=3, poll_interval=float("inf"))
+        self.assertEqual(clock.sleeps, [3])
+
+    def test_unbounded_wait_splits_large_retry_after_without_polling_early(self) -> None:
+        path = "GET /v1/datasets/logs"
+        delay = int(threading.TIMEOUT_MAX) + 123
+        busy = problem(503, "busy", **{"retry-after": str(delay)})
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        client, sender, clock = make_client({path: [busy, ready]})
+        with client:
+            self.assertEqual(client.datasets.wait_ready("logs", timeout=float("inf")).ready_version, 2)
+        self.assertLess(max(clock.sleeps), threading.TIMEOUT_MAX)
+        self.assertEqual(sum(clock.sleeps), delay)
+        self.assertEqual(sender.paths(), [path, path])
+
+    def test_final_artifact_retry_after_cannot_outlive_wait(self) -> None:
+        job = "GET /v1/artifact-imports/imp_1"
+        artifact = "GET /v1/artifacts/art_1"
+        client, sender, clock = make_client({
+            job: {**COMPLETED, "name": "artifact", "artifact_id": "art_1"},
+            artifact: problem(503, "busy", **{"retry-after": "120"}),
+        })
+        with client, self.assertRaises(WaitTimeoutError):
+            client.artifacts.wait_import("imp_1", timeout=3)
+        self.assertEqual(clock.sleeps, [3])
+        self.assertEqual(sender.paths(), [job, artifact])
+
+    def test_initial_readiness_check_retries_login_within_budget(self) -> None:
+        path = "GET /v1/datasets/logs"
+        client, sender, clock = make_client({path: {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}})
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with client, patch.object(client._transport, "_login_for", return_value=login), patch.object(
+            login, "_exchange", side_effect=[ConnectionError, ("grada_new", 300)]
+        ):
+            self.assertEqual(client.datasets.wait_ready("logs", timeout=1).ready_version, 2)
+        self.assertEqual(sender.paths(), [path])
+        self.assertEqual(clock.sleeps, [0.5])
+
+    def test_expired_budget_skips_initial_status_and_final_artifact_read(self) -> None:
+        path = "GET /v1/artifact-imports/imp_1"
+
+        def complete(_request):
+            clock.now += 1
+            return {**COMPLETED, "name": "artifact", "artifact_id": "art_1"}
+
+        client, sender, clock = make_client({path: complete})
+        with client:
+            with self.assertRaises(WaitTimeoutError):
+                client.datasets.wait_ready("logs", timeout=0)
+            with self.assertRaises(WaitTimeoutError):
+                client.artifacts.wait_import("imp_1", timeout=0)
+            with self.assertRaises(WaitTimeoutError) as ctx:
+                client.artifacts.wait_import("imp_1", timeout=1)
+        self.assertEqual(ctx.exception.resource.status, "completed")
+        self.assertIn("fetching artifact art_1", str(ctx.exception))
+        self.assertEqual(sender.paths(), [path])
+
+
 class ImportWaitTests(unittest.TestCase):
+    def test_import_wait_retries_only_temporary_login_failures(self) -> None:
+        for failure, retry in [(ConnectionError, True), (TimeoutError, True), (FileNotFoundError, False), (ValueError, False)]:
+            client, sender, clock = make_client({STATUS: {**RUNNING, "status": "completed"}})
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            with self.subTest(failure=failure), client, patch.object(client._transport, "_login_for", return_value=login), patch.object(
+                login, "_exchange", side_effect=[failure, ("grada_new", 300)]
+            ) as exchange:
+                if retry:
+                    self.assertEqual(client.imports.wait("imp_1", timeout=5).status, "completed")
+                    self.assertEqual(sender.paths(), [STATUS])
+                    self.assertEqual(exchange.call_count, 2)
+                    self.assertEqual(len(clock.sleeps), 1)
+                else:
+                    with self.assertRaises(GradConfigError):
+                        client.imports.wait("imp_1", timeout=5)
+                    self.assertEqual(exchange.call_count, 1)
+                    self.assertEqual(clock.sleeps, [])
+
+    def test_persistent_login_outage_exhausts_only_the_wait_budget(self) -> None:
+        client, sender, clock = make_client({STATUS: RUNNING})
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with client, patch.object(client._transport, "_login_for", return_value=login), patch.object(login, "_exchange", side_effect=ConnectionError):
+            with self.assertRaises(WaitTimeoutError):
+                client.imports.wait("imp_1", timeout=1)
+        self.assertEqual(sender.paths(), [])
+        self.assertAlmostEqual(sum(clock.sleeps), 1)
+
+    def test_login_wait_uses_the_poll_budget_before_sending(self) -> None:
+        client, sender, _ = make_client({STATUS: RUNNING})
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        release = threading.Event()
+
+        def renew(_pending):
+            release.wait(3)
+            return "grada_new", 300
+
+        with client, patch.object(client._transport, "_login_for", return_value=login), patch.object(login, "_exchange", side_effect=renew):
+            try:
+                with self.assertRaises(WaitTimeoutError):
+                    client.imports.wait("imp_1", timeout=0.1)
+                self.assertEqual(sender.paths(), [])
+                pending = login._pending
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=2), "grada_new")
+
     def test_expired_wait_never_starts_another_poll(self) -> None:
         for timeout, polls in [(-1, 0), (0, 0), (0.25, 1)]:
             with self.subTest(timeout=timeout):
@@ -139,6 +312,47 @@ class ImportWaitTests(unittest.TestCase):
         client, _, clock = make_client({STATUS: COMPLETED, "GET /v1/datasets/logs": finish})
         with client:
             self.assertEqual(client.imports.wait("imp_1", timeout=1).status, "completed")
+
+    def test_login_poll_replays_without_reading_rejected_body(self) -> None:
+        class Unreadable(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("a stalled 401 body must not delay replay")
+
+        login = CliLogin("https://api.test", "work", "fixture")
+        login._save(("grada_old", 300), time.monotonic())
+        seen = []
+        rejected = httpx.Response(401, stream=Unreadable())
+
+        def send(request):
+            seen.append(request.headers["authorization"])
+            if len(seen) == 1:
+                return rejected
+            return httpx.Response(200, json={**RUNNING, "status": "completed"})
+
+        with Grad(api_key="", base_url="https://api.test", _env={}, _http_transport=httpx.MockTransport(send)) as client:
+            client._transport._login = login
+            with patch.object(login, "_exchange", return_value=("grada_new", 300)):
+                self.assertEqual(client.imports.wait("imp_1", timeout=2).status, "completed")
+        self.assertTrue(rejected.is_closed)
+        self.assertEqual(seen, ["Bearer grada_old", "Bearer grada_new"])
+
+    def test_final_poll_401_evicts_grant_before_body_read(self) -> None:
+        login = CliLogin("https://api.test", "work", "fixture")
+        login._save(("grada_old", 300), time.monotonic())
+
+        class FinalBody(httpx.SyncByteStream):
+            def __iter__(self):
+                if login._grant is not None:
+                    raise AssertionError("401 headers must invalidate the replacement immediately")
+                yield b"{}"
+
+        replies = iter([httpx.Response(401), httpx.Response(401, stream=FinalBody())])
+        with Grad(api_key="", base_url="https://api.test", _env={}, _http_transport=httpx.MockTransport(lambda req: next(replies))) as client:
+            client._transport._login = login
+            with patch.object(login, "_exchange", return_value=("grada_new", 300)) as exchange:
+                with self.assertRaises(AuthenticationError):
+                    client.imports.wait("imp_1", timeout=2)
+                exchange.assert_called_once()
 
     def test_error_headers_survive_a_truncated_body(self) -> None:
         client, _, _ = make_client({STATUS: Reply(status=401, error=timed_out())})

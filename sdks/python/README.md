@@ -47,7 +47,7 @@ directory printed by the CLI. The resumed run writes to a new directory.
 
 ## Managed runs
 
-Use your Cloud credentials or start the local server for the managed API.
+Sign in once with `grad login` for Cloud. For a local server, run the following commands instead.
 
 ```bash
 grad local up -d
@@ -242,9 +242,29 @@ Configuration resolves in the same order across all SDKs and the CLI:
 4. `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json`
 5. `https://api.gradiated.com`
 
-The credential is an API key: `api_key=`, `GRADIATED_API_KEY`, or a profile's `api_key`. The SDK has no token logic: it never reads, refreshes or sends the OAuth session `grad login` saves for the CLI, so a profile that holds only that session counts as having no key. A key saved in a profile is only sent to that profile's own base URL. A missing key for a non-loopback server raises `GradConfigError` before sending any request (pass `api_key=""` for an unauthenticated dev server). Optional client settings: `timeout=` (default 60 s per attempt) and `max_retries=` (default 2).
+Run `grad login` once and keep `grad` on your PATH. `Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
+
+A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.
+
+Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login. Pass `api_key=""` for an unauthenticated server.
+
+The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). The SDK renews grants in the background during their last 30 seconds. Requests can keep using the current grant until five seconds before expiry. Without a usable grant, ordinary requests wait for CLI login. Deployed models, version discovery and router selection require a workspace API key. Set `GRADIATED_API_KEY` before creating the client. A training login alone cannot authorize inference. Use the matching Grad CLI for login. Python confirms each launch before the CLI can refresh your login. If process creation stalls for 70 seconds, another request can retry. The original caller can remain blocked in the operating system, but its late helper cannot refresh the login.
+
+The Grad CLI shipped in v0.8.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
+
+Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file.
+
+A confirmed helper has 65 seconds to finish. Other callers can wait up to 70 seconds for startup. Once the CLI confirms, they can wait up to 65 seconds for the exchange plus five seconds for the SDK to finish cleanup and share the result. When an ordinary request runs the CLI inline, Ctrl-C or Python `SystemExit` gives it the rest of its timeout to save the login. Allow for this delay when setting a service shutdown timeout. A third Ctrl-C, another interrupt during exit, or a `SystemExit` during that save forces a stop. If that interrupts a save you may need to run `grad login` again.
+
+If a local I/O operation fails or the CLI reports a temporary outage during renewal, the SDK can reuse an existing grant until five seconds before expiry. A 401 or an explicit CLI refusal stops reuse immediately.
+
+If the client has only a training login, `router.select()` raises `RouterError` with code `api_key_required` even when you provide a fallback. Set `GRADIATED_API_KEY` before creating the client.
+
+When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
 
 `client.imports.wait(id, timeout=seconds)` shares one deadline across status requests, dataset readiness checks, retries and polling delays. A zero or negative timeout now raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check. On timeout, `error.resource` holds the last known import job, or `None` if no status arrived.
+
+Run, eval, dataset and artifact import waits also check the deadline before starting a status request. A completed artifact import still needs a final artifact read within the same budget. If that times out, check the last import status on `error.resource` and fetch the artifact separately with `client.artifacts.get(artifact_id)`.
 
 ## Errors
 

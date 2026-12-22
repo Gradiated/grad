@@ -142,12 +142,16 @@ struct DeviceAuthorizationResponse {
     interval: Option<u64>,
 }
 
-fn build_http(timeout: Duration) -> reqwest::Client {
+pub(crate) fn http_builder(timeout: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(timeout)
         .user_agent(concat!("grad-cli/", env!("CARGO_PKG_VERSION")))
+}
+
+fn build_http(timeout: Duration) -> reqwest::Client {
+    http_builder(timeout)
         .build()
         .expect("reqwest client with rustls builds")
 }
@@ -859,6 +863,39 @@ pub async fn run_pkce_flow(
     })
 }
 
+// A resource matching the profile was normalized at login. Stripping a
+// second /v1 or slash could change the identifier authorized by the issuer.
+fn refresh_resource<'a>(server: &'a str, saved: Option<&'a str>) -> &'a str {
+    let Some(resource) = non_empty(saved) else {
+        return server;
+    };
+    if matches_resource(server, resource) {
+        return resource;
+    }
+    // A legacy profile can contain the API URL instead of the login resource.
+    // Normalize only if the result identifies this profile's server.
+    let trimmed = resource.trim_end_matches('/');
+    if matches_resource(server, trimmed) {
+        return trimmed;
+    }
+    if let Some(root) = trimmed.strip_suffix("/v1") {
+        if matches_resource(server, root) || matches_resource(server, &trimmed[..root.len() + 1]) {
+            return root;
+        }
+    }
+    resource
+}
+
+fn inference_resource(server: &str, saved: Option<&str>) -> String {
+    let resource = refresh_resource(server, saved);
+    // Device login appends /inference to the once-normalized server. A
+    // legacy API URL may have lost the separator that //v1 left behind.
+    if server.ends_with('/') && matches_resource(&server[..server.len() - 1], resource) {
+        return format!("{resource}//inference");
+    }
+    format!("{resource}/inference")
+}
+
 /// Flow B: RFC 8628 Device Authorization Grant.
 pub async fn run_device_flow(
     metadata: &OAuthMetadata,
@@ -881,7 +918,7 @@ pub async fn run_device_flow(
     let resource = config::normalize_base_url(base_url);
     let http = build_http(TOKEN_TIMEOUT);
 
-    let inference = format!("{resource}/inference");
+    let inference = inference_resource(&resource, None);
     let mut fields = vec![
         ("client_id", client_id.as_str()),
         ("scope", scope),
@@ -1093,6 +1130,7 @@ pub async fn refresh_tokens(
     refresh_token: &str,
     client_id: &str,
     resource: &str,
+    sdk_login: bool,
 ) -> CliResult<TokenResponse> {
     let http = build_http(TOKEN_TIMEOUT);
     let resp = http
@@ -1107,14 +1145,39 @@ pub async fn refresh_tokens(
         .send()
         .await
         .map_err(|e| {
-            CliError::general(
+            let exit = if sdk_login && crate::sdk_credential::interrupted(&e) {
+                crate::output::EXIT_UNAVAILABLE
+            } else {
+                crate::output::EXIT_ERROR
+            };
+            CliError::new(
+                exit,
                 "oauth_refresh_failed",
                 format!("could not refresh OAuth token: {}", e),
             )
             .hint("Check network connectivity or run `grad login`.")
         })?;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    if sdk_login && crate::sdk_credential::temporary_status(status) {
+        return Err(CliError::new(
+            crate::output::EXIT_UNAVAILABLE,
+            "oauth_refresh_failed",
+            "OAuth issuer temporarily unavailable.",
+        ));
+    }
+    let text = match resp.text().await {
+        Ok(text) => text,
+        Err(err)
+            if sdk_login && status.is_success() && crate::sdk_credential::interrupted(&err) =>
+        {
+            return Err(CliError::new(
+                crate::output::EXIT_UNAVAILABLE,
+                "oauth_refresh_failed",
+                "OAuth refresh response interrupted.",
+            ));
+        }
+        Err(_) => String::new(),
+    };
     if status.is_success() {
         let tokens: TokenResponse = serde_json::from_str(&text).map_err(|e| {
             CliError::general(
@@ -1220,12 +1283,29 @@ fn token_payload(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+// Both the resolved server and the issuer's audience may have a lowercase
+// HTTP scheme. Match the rest of the saved identifier byte for byte.
+fn matches_resource(candidate: &str, resource: &str) -> bool {
+    if candidate == resource {
+        return true;
+    }
+    match (candidate.split_once(':'), resource.split_once(':')) {
+        (Some((scheme @ ("http" | "https"), actual)), Some((saved, expected))) => {
+            scheme.eq_ignore_ascii_case(saved) && actual == expected
+        }
+        _ => false,
+    }
+}
+
 fn is_inference_token(token: &str, resource: &str) -> bool {
     token_payload(token).is_some_and(|claims| {
-        (claims["aud"].as_str() == Some(resource)
-            || claims["aud"]
-                .as_array()
-                .is_some_and(|a| a.len() == 1 && a[0].as_str() == Some(resource)))
+        let audience = match &claims["aud"] {
+            serde_json::Value::Array(items) if items.len() == 1 => &items[0],
+            value => value,
+        };
+        audience
+            .as_str()
+            .is_some_and(|aud| matches_resource(aud, resource))
             && claims["scope"]
                 .as_str()
                 .is_some_and(|scope| scope.split_whitespace().any(|s| s == "inference"))
@@ -1311,7 +1391,8 @@ pub struct LoginSessionBinding {
     pub base_url: String,
     pub session_id: Option<String>,
     pub request_inference: bool,
-    profile_name: String,
+    pub(crate) refresh_deadline: Option<Instant>,
+    pub(crate) profile_name: String,
     pub identity: Option<TokenIdentity>,
     /// Fallback positive binding for legacy opaque-token profiles that have neither
     /// `oauth_session_id` nor JWT identity claims.
@@ -1319,6 +1400,41 @@ pub struct LoginSessionBinding {
     proactive_refresh_at: std::sync::Mutex<Option<SystemTime>>,
     disabled: std::sync::atomic::AtomicBool,
     refresh_gate: tokio::sync::Mutex<()>,
+}
+
+fn profile_owner(profile: &Profile) -> String {
+    config::normalize_base_url(non_empty(profile.base_url.as_deref()).unwrap_or(DEFAULT_BASE_URL))
+}
+
+/// Read the bearer and owner from one snapshot. The caller checks the owner
+/// against the target already selected by the CLI or SDK.
+pub(crate) fn saved_login(
+    path: &Path,
+    name: &str,
+) -> CliResult<Option<(String, LoginSessionBinding)>> {
+    let file = ConfigFile::load(path)?;
+    let Some(profile) = file.profiles.get(name) else {
+        return Ok(None);
+    };
+    if non_empty(profile.api_key.as_deref()).is_some() {
+        return Ok(None);
+    }
+    let Some(token) = profile
+        .access_token
+        .as_ref()
+        .filter(|t| !t.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let binding =
+        LoginSessionBinding::from_profile(profile_owner(profile), name.to_owned(), profile, token);
+    Ok(Some((token.clone(), binding)))
+}
+
+pub(crate) fn has_api_key(global: &crate::cli::Global) -> bool {
+    global.api_key.is_some()
+        || env_non_empty(config::ENV_API_KEY).is_some()
+        || env_non_empty(config::ENV_API_KEY_ALT).is_some()
 }
 
 impl LoginSessionBinding {
@@ -1337,6 +1453,7 @@ impl LoginSessionBinding {
         Self {
             base_url,
             profile_name,
+            refresh_deadline: None,
             request_inference: profile_session_id(profile).is_some_and(|id| {
                 profile
                     .extra
@@ -1541,7 +1658,7 @@ pub async fn refresh_login_token(
     match handle.await {
         Ok(res) => res,
         Err(e) => Err(CliError::general(
-            "oauth_refresh_failed",
+            "oauth_refresh_task_failed",
             format!("OAuth refresh task panicked: {}", e),
         )),
     }
@@ -1691,6 +1808,32 @@ fn inference_cache_seconds(token: &str, expires_in: Option<u64>, now: SystemTime
 
 type InferenceCache = Option<(Instant, String)>;
 
+async fn refresh_lock(path: &Path, deadline: Option<Instant>) -> CliResult<config::ConfigLock> {
+    let target = path.to_owned();
+    let acquire = move || ConfigFile::lock(&target);
+    if let Some(deadline) = deadline {
+        // Leave time for an entire rotation. A late lock cannot start one.
+        let limit = deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(TOKEN_TIMEOUT);
+        return Ok(crate::sdk_credential::wait_for_io(limit, acquire)
+            .await
+            .map_err(|_| {
+                CliError::new(
+                    crate::output::EXIT_UNAVAILABLE,
+                    "oauth_lock_failed",
+                    "Could not acquire the OAuth config lock within the refresh budget.",
+                )
+            })??);
+    }
+    Ok(tokio::task::spawn_blocking(acquire).await.map_err(|e| {
+        CliError::general(
+            "oauth_lock_failed",
+            format!("could not acquire OAuth config lock: {e}"),
+        )
+    })??)
+}
+
 async fn ensure_fresh_token_for(
     global: &crate::cli::Global,
     binding: Option<&LoginSessionBinding>,
@@ -1698,12 +1841,7 @@ async fn ensure_fresh_token_for(
     sent_token: Option<&str>,
     inference: Option<&mut InferenceCache>,
 ) -> CliResult<(RefreshOutcome, Option<String>)> {
-    if global.api_key.is_some() {
-        return Ok((RefreshOutcome::NotApplicable, None));
-    }
-    if env_non_empty(config::ENV_API_KEY).is_some()
-        || env_non_empty(config::ENV_API_KEY_ALT).is_some()
-    {
+    if has_api_key(global) {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
 
@@ -1756,8 +1894,7 @@ async fn ensure_fresh_token_for(
                 .unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
         )
     });
-    let owner_url = config::normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-    if owner_url != effective_base_url {
+    if profile_owner(&profile) != effective_base_url {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
     if let Some(b) = binding {
@@ -1796,15 +1933,8 @@ async fn ensure_fresh_token_for(
     }
 
     // Serialize refreshes across processes sharing this config.json via a sibling OS flock.
-    let lock_target = path.clone();
-    let _lock = tokio::task::spawn_blocking(move || ConfigFile::lock(&lock_target))
-        .await
-        .map_err(|e| {
-            CliError::general(
-                "oauth_lock_failed",
-                format!("could not acquire OAuth config lock: {}", e),
-            )
-        })??;
+    let refresh_deadline = binding.and_then(|b| b.refresh_deadline);
+    let _lock = refresh_lock(&path, refresh_deadline).await?;
 
     // Re-read config.json under the lock: another process may already have refreshed, rotated,
     // or re-bound this profile to another server, user, or workspace.
@@ -1815,10 +1945,7 @@ async fn ensure_fresh_token_for(
     if non_empty(profile.api_key.as_deref()).is_some() {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
-    let locked_profile_url = non_empty(profile.base_url.as_deref()).map(str::to_string);
-    let locked_owner_url =
-        config::normalize_base_url(locked_profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-    if locked_owner_url != effective_base_url {
+    if profile_owner(&profile) != effective_base_url {
         return Ok((RefreshOutcome::NotApplicable, None));
     }
     if let Some(b) = binding {
@@ -1870,17 +1997,33 @@ async fn ensure_fresh_token_for(
     let client_id = non_empty(profile.oauth_client_id.as_deref())
         .unwrap_or(DEFAULT_CLIENT_ID)
         .to_string();
-    let resource = non_empty(profile.oauth_resource.as_deref())
-        .map(config::normalize_base_url)
-        .unwrap_or_else(|| effective_base_url.clone());
-
+    // The issuer can match the original resource identifier byte for byte.
+    let saved_resource = profile.oauth_resource.as_deref();
     let resource = if inference.is_some() {
-        format!("{resource}/inference")
+        inference_resource(&effective_base_url, saved_resource)
     } else {
-        resource
+        refresh_resource(&effective_base_url, saved_resource).to_owned()
     };
     let requested = Instant::now();
-    let refreshed = refresh_tokens(&token_endpoint, &refresh_token, &client_id, &resource).await?;
+    // Check under the profile lock. A different process may have used most
+    // of the SDK helper's budget while we waited to rotate this session.
+    if refresh_deadline
+        .is_some_and(|deadline| deadline.saturating_duration_since(requested) < TOKEN_TIMEOUT)
+    {
+        return Err(CliError::new(
+            crate::output::EXIT_UNAVAILABLE,
+            "oauth_refresh_failed",
+            "Too little time left to refresh the login safely.",
+        ));
+    }
+    let refreshed = refresh_tokens(
+        &token_endpoint,
+        &refresh_token,
+        &client_id,
+        &resource,
+        refresh_deadline.is_some(),
+    )
+    .await?;
     let refresh_now = SystemTime::now();
     let new_access_token = refreshed.access_token.clone();
     let new_expires_at = compute_expires_at(refreshed.expires_in);
@@ -1890,12 +2033,9 @@ async fn ensure_fresh_token_for(
     // before checking identity so a spent single-use refresh token is never discarded on disk.
     file = ConfigFile::load(&path)?;
     let still_same_session = file.profiles.get(&profile_name).is_some_and(|existing| {
-        let existing_url = config::normalize_base_url(
-            non_empty(existing.base_url.as_deref()).unwrap_or(DEFAULT_BASE_URL),
-        );
         non_empty(existing.api_key.as_deref()).is_none()
             && existing.has_oauth()
-            && existing_url == effective_base_url
+            && profile_owner(existing) == effective_base_url
             && binding.is_none_or(|b| b.matches_profile(existing))
     });
     if !still_same_session {
@@ -2145,6 +2285,23 @@ pub fn expiry_summary(profile: &Profile, now: SystemTime) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn sdk_lock_wait_reserves_the_rotation_budget() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        let held = ConfigFile::lock(&path).unwrap();
+        let deadline = Instant::now() + TOKEN_TIMEOUT + Duration::from_millis(50);
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), refresh_lock(&path, Some(deadline))).await;
+        drop(held);
+        let error = result.unwrap().unwrap_err();
+        assert_eq!(error.code, "oauth_lock_failed");
+        assert_eq!(error.exit, crate::output::EXIT_UNAVAILABLE);
+        let deadline = Instant::now() + TOKEN_TIMEOUT + Duration::from_secs(2);
+        assert!(refresh_lock(&path, Some(deadline)).await.is_ok());
+    }
+
     fn meta(auth: bool, device: bool, scopes: Option<&[&str]>) -> OAuthMetadata {
         OAuthMetadata {
             issuer: Some("https://api.gradiated.com".into()),
@@ -2183,6 +2340,80 @@ mod tests {
         assert!(parse_rfc3339("2026-11-30T25:00:00Z").is_none());
     }
 
+    #[test]
+    fn refresh_normalizes_legacy_profiles_only_once() {
+        let server = "https://training.example/TeamA";
+        let saved = Some(" HTTPS://training.example/TeamA/v1/ ");
+        assert_eq!(
+            refresh_resource(server, saved),
+            "HTTPS://training.example/TeamA"
+        );
+        assert_eq!(
+            inference_resource(server, saved),
+            "HTTPS://training.example/TeamA/inference"
+        );
+        let granted = config::normalize_base_url("https://training.example/TeamA/v1/v1");
+        assert_eq!(refresh_resource(&granted, Some(&granted)), granted);
+        assert_eq!(refresh_resource(server, Some("  ")), server);
+    }
+
+    #[test]
+    fn refresh_preserves_independent_issuer_resources() {
+        let server = "https://training.example/TeamA";
+        for saved in [
+            "https://issuer.example/TeamA/",
+            "https://issuer.example/TeamA/v1",
+            "https://issuer.example/TeamA/v1/",
+            "https://training.example/Other/v1",
+        ] {
+            assert_eq!(refresh_resource(server, Some(saved)), saved);
+            assert_eq!(
+                inference_resource(server, Some(saved)),
+                format!("{saved}/inference")
+            );
+        }
+    }
+
+    #[test]
+    fn inference_keeps_the_device_grant_separator() {
+        let server = "https://training.example/TeamA";
+        let saved = "HTTPS://training.example/TeamA/";
+        assert_eq!(
+            refresh_resource(server, Some(saved)),
+            "HTTPS://training.example/TeamA"
+        );
+        assert_eq!(
+            inference_resource(server, Some(saved)),
+            "HTTPS://training.example/TeamA/inference"
+        );
+        let granted = config::normalize_base_url("https://training.example/TeamA//v1");
+        assert_eq!(
+            inference_resource(&granted, None),
+            "https://training.example/TeamA//inference"
+        );
+        assert_eq!(
+            inference_resource(&granted, Some(saved)),
+            "HTTPS://training.example/TeamA//inference"
+        );
+        assert_eq!(
+            refresh_resource(&granted, Some("HTTPS://training.example/TeamA/v1/")),
+            "HTTPS://training.example/TeamA"
+        );
+        assert_eq!(
+            inference_resource(&granted, Some("HTTPS://training.example/TeamA/v1/")),
+            "HTTPS://training.example/TeamA//inference"
+        );
+        for independent in [
+            "https://issuer.example/TeamA/",
+            "https://training.example/teama/",
+        ] {
+            assert_eq!(
+                inference_resource(&granted, Some(independent)),
+                format!("{independent}/inference")
+            );
+        }
+    }
+
     #[tokio::test]
     async fn inference_rotates_only_the_refresh_token() {
         // Isolate the profile environment from parallel CLI tests.
@@ -2206,7 +2437,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let profile = Profile {
-            base_url: Some(base.clone()),
+            base_url: Some(format!("{base}//v1")),
+            oauth_resource: Some(format!("{}/", base.replace("http:", "HtTp:"))),
             token_endpoint: Some(format!("{base}/token")),
             access_token: Some("training".into()),
             refresh_token: Some("rotation0".into()),
@@ -2227,7 +2459,7 @@ mod tests {
         let login = std::sync::Arc::new(InferenceSession::new(
             Default::default(),
             LoginSessionBinding::from_profile(
-                base.clone(),
+                config::normalize_base_url(profile.base_url.as_deref().unwrap()),
                 DEFAULT_PROFILE.into(),
                 &profile,
                 "training",
@@ -2254,12 +2486,14 @@ mod tests {
                 stream.read_exact(&mut body).await.unwrap();
                 let form: std::collections::HashMap<_, _> =
                     url::form_urlencoded::parse(&body).collect();
+                // The device flow appended /inference to the original grant,
+                // including the slash left after stripping /v1.
                 let resource = if n == 4 {
-                    base.clone()
+                    format!("{base}/")
                 } else {
-                    format!("{base}/inference")
+                    format!("{base}//inference")
                 };
-                assert_eq!(form["resource"], resource);
+                assert_eq!(form["resource"], resource.replace("http:", "HtTp:"));
                 assert_eq!(form["refresh_token"], format!("rotation{n}"));
                 let payload = json!({"aud": resource, "scope": if n == 1 || n == 4 {"training"} else {"inference"}});
                 let token = format!(
@@ -2346,6 +2580,18 @@ mod tests {
                 )
             )
         };
+        let saved = "HTTPS://training.example/TeamA/inference";
+        let canonical = "https://training.example/TeamA/inference";
+        assert!(is_inference_token(&jwt(json!(saved)), saved));
+        assert!(is_inference_token(&jwt(json!([canonical])), saved));
+        for other in [
+            "https://training.example/teama/inference",
+            "https://other.example/TeamA/inference",
+            "http://training.example/TeamA/inference",
+            "https://training.example/TeamA/inference/",
+        ] {
+            assert!(!is_inference_token(&jwt(json!(other)), saved));
+        }
         let single = jwt(json!(["chat"]));
         assert!(is_inference_token(&single, "chat"));
         assert!(!is_inference_token(

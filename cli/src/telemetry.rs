@@ -1725,7 +1725,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             target_mode_override: None,
             ..Default::default()
         },
-        Command::InternalTelemetrySend => CommandMeta {
+        Command::InternalSdkCredential { .. } | Command::InternalTelemetrySend => CommandMeta {
             command: "other",
             command_group: "telemetry",
             skip_telemetry: true,

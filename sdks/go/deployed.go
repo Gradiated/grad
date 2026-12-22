@@ -394,7 +394,7 @@ func (m *DeployedModel) get(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return err
 	}
-	opts := []generated.RequestOption{}
+	opts := []generated.RequestOption{generated.RequireWorkspaceKey()}
 	if deadline, ok := ctx.Deadline(); ok {
 		opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
 	}

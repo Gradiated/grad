@@ -124,6 +124,9 @@ impl Cloud {
             && p.act.is_none()
             && p.has_scope("training")
     }
+    fn is_sdk(p: &gradiated_auth::Principal) -> bool {
+        p.is_user() && p.client_id == "grad-sdk" && p.act.is_none() && p.scopes == ["training:sdk"]
+    }
     /// Whether the request carries a direct login (see `is_direct`).
     pub(crate) async fn is_login(&self, headers: &HeaderMap) -> Result<bool> {
         let raw = token(headers)?;
@@ -141,13 +144,23 @@ impl Cloud {
                 let mcp = p.client_id == "service:mcp"
                     && p.act.as_deref() == Some("service:mcp")
                     && p.scopes == ["training:mcp"];
-                if !direct && !mcp {
+                let sdk = Self::is_sdk(&p);
+                if !direct && !mcp && !sdk {
                     return Err(unauthorized());
                 }
                 let row=self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,NULL::text[],'user:'||user_id::text,workspace_name FROM {}.grad_lookup_member_v1($1::text::uuid,$2::text::uuid)
                     WHERE organization_id=$3::text::uuid AND user_id=$1::text::uuid AND workspace_id=$2::text::uuid LIMIT 1",self.schema),
                     [user.to_string(),ws.to_string(),org.to_string()]).await?;
-                (row, mcp)
+                (
+                    row,
+                    if sdk {
+                        Limit::Sdk
+                    } else if mcp {
+                        Limit::Mcp
+                    } else {
+                        Limit::None
+                    },
+                )
             }
             TokenKind::Refresh => return Err(unauthorized()),
             TokenKind::Unknown
@@ -158,7 +171,7 @@ impl Cloud {
             _ => {
                 let digest = Sha256::digest(raw.secret.as_bytes()).to_vec();
                 (self.db.auth_query_opt(format!("SELECT workspace_id::text,role,status,scopes,actor,NULL::text FROM {}.grad_lookup_key_v1($1::bytea)
-                    WHERE expires_at IS NULL OR expires_at>statement_timestamp() LIMIT 1",self.schema),[digest]).await?,false)
+                    WHERE expires_at IS NULL OR expires_at>statement_timestamp() LIMIT 1",self.schema),[digest]).await?,Limit::None)
             }
         };
         let row = row.ok_or_else(unauthorized)?;
@@ -179,7 +192,13 @@ impl Cloud {
         })
     }
 }
-fn role_scopes(role: &str, requested: Option<Vec<String>>, mcp: bool) -> Result<Vec<String>> {
+enum Limit {
+    None,
+    Mcp,
+    Sdk,
+}
+
+fn role_scopes(role: &str, requested: Option<Vec<String>>, limit: Limit) -> Result<Vec<String>> {
     let member = [
         "datasets:read",
         "datasets:write",
@@ -192,8 +211,13 @@ fn role_scopes(role: &str, requested: Option<Vec<String>>, mcp: bool) -> Result<
     if !matches!(role, "admin" | "member") {
         return Err(unauthorized());
     }
-    if mcp {
-        return Ok(member[..5].iter().map(|s| s.to_string()).collect());
+    let allowed = match limit {
+        Limit::Mcp => Some(&member[..5]),
+        Limit::Sdk => Some(&member[..6]),
+        Limit::None => None,
+    };
+    if let Some(scopes) = allowed {
+        return Ok(scopes.iter().map(|s| s.to_string()).collect());
     }
     if let Some(mut scopes) = requested.filter(|s| !s.is_empty()) {
         scopes.retain(|s| role == "admin" || member.contains(&s.as_str()));
@@ -384,6 +408,32 @@ mod tests {
             exp: 0,
         };
         assert!(cloud.is_direct(&login("grad-cli", None, &["training"])));
+        let sdk = login("grad-sdk", None, &["training:sdk"]);
+        assert!(Cloud::is_sdk(&sdk));
+        assert!(!cloud.is_direct(&sdk));
+        assert!(!Cloud::is_sdk(&login("grad-cli", None, &["training:sdk"])));
+        assert!(!Cloud::is_sdk(&login(
+            "grad-sdk",
+            Some("service:mcp"),
+            &["training:sdk"]
+        )));
+        assert!(!Cloud::is_sdk(&login(
+            "grad-sdk",
+            None,
+            &["training:sdk", "training"]
+        )));
+        let allowed = role_scopes("admin", None, Limit::Sdk).unwrap();
+        assert_eq!(
+            allowed,
+            [
+                "datasets:read",
+                "datasets:write",
+                "runs:read",
+                "runs:write",
+                "artifacts:read",
+                "artifacts:write"
+            ]
+        );
         assert!(cloud.is_direct(&login(
             "gradiated-console",
             None,
@@ -428,21 +478,21 @@ mod tests {
     }
     #[test]
     fn member_scopes_cannot_elevate() {
-        assert_eq!(role_scopes("admin", None, false).unwrap(), ["admin"]);
-        assert!(role_scopes("other", None, false).is_err());
+        assert_eq!(role_scopes("admin", None, Limit::None).unwrap(), ["admin"]);
+        assert!(role_scopes("other", None, Limit::None).is_err());
         assert_eq!(
             role_scopes(
                 "member",
                 Some(vec!["runs:read".into(), "admin".into()]),
-                false
+                Limit::None
             )
             .unwrap(),
             ["runs:read"]
         );
-        assert!(!role_scopes("admin", None, true)
+        assert!(!role_scopes("admin", None, Limit::Mcp)
             .unwrap()
             .contains(&"artifacts:write".to_string()));
-        assert!(role_scopes("member", Some(vec![]), false)
+        assert!(role_scopes("member", Some(vec![]), Limit::None)
             .unwrap()
             .contains(&"sources:read".to_string()));
     }

@@ -38,6 +38,7 @@ from .deployed import (
     Usage,
     log,
     positive,
+    require_inference_key,
     run_async,
     run_many,
     system_one_latency,
@@ -191,7 +192,9 @@ class DecisionModel(DeployedModel, Generic[T]):
         instance of your schema) is returned instead, with ``fallback=True`` and a logged warning,
         only when the deployed model can't answer (``ModelNotFound``, ``RateLimited``,
         ``Unavailable``, or ``InvalidInput`` from the server); ``ContractMismatch`` and invalid
-        arguments always raise, since a fallback would hide a bug.
+        arguments always raise, since a fallback would hide a bug. Inference requires a workspace API key.
+        With only a CLI login this raises :class:`grad.DeployedModelError` with code
+        ``api_key_required``, even with a default.
         """
         state = _state(x)
         asked = self._asked(only)
@@ -227,6 +230,7 @@ class DecisionModel(DeployedModel, Generic[T]):
         (``DeadlineExceeded``, or ``default`` when given)."""
         seconds = positive(timeout if timeout is not None else self.timeout, "timeout")
         asked = self._asked(only)
+        require_inference_key(self._client)
         try:
             return await run_async(self.decide, x, only=only, default=default, timeout=seconds, _within=seconds)
         except asyncio.TimeoutError:

@@ -135,7 +135,8 @@ func defaultHTTPClient(baseURL string) *http.Client {
 // WithHTTPClient uses a custom *http.Client (its redirect policy is replaced by the SDK's same-origin policy).
 func WithHTTPClient(c *http.Client) Option { return func(s *settings) { s.httpClient = c } }
 
-// WithTimeout bounds each request attempt until its response headers (and the body for JSON calls). Default 60 s.
+// WithTimeout bounds each HTTP attempt until its response headers (and the body for JSON calls). Default 60 s.
+// Use a context deadline to also bound the wait for a shared CLI login renewal.
 func WithTimeout(d time.Duration) Option { return func(s *settings) { s.timeout = d } }
 
 // WithMaxRetries sets the retry budget for transient failures (default 2).
@@ -166,20 +167,24 @@ type configFile struct {
 	Profiles       map[string]configProfile `json:"profiles"`
 }
 
-// configProfile is the part of a config profile the SDK reads: an API key and its server.
-// OAuth tokens that `grad login` saves are for the CLI only; the SDK ignores them.
+// configProfile reads the server, API key and CLI session ID. OAuth tokens stay with the CLI.
 type configProfile struct {
+	Name    string `json:"-"`
+	Session any    `json:"oauth_session_id"`
 	BaseURL string `json:"base_url"`
 	APIKey  string `json:"api_key"`
 }
 
 // MissingKeyMessage is the error the SDK gives when no API key is configured for a remote server.
 func MissingKeyMessage(baseURL string) string {
-	return "No API key for " + baseURL + ": use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+	return "No API key for " + baseURL + ": run grad login, use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
 }
 
 func normalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if scheme, rest, ok := strings.Cut(u, ":"); ok {
+		u = strings.ToLower(scheme) + ":" + rest
+	}
 	if strings.HasSuffix(u, "/v1") {
 		fmt.Fprintf(os.Stderr, "grad: base URL %q ends in /v1; the SDK adds /v1 itself, so it was dropped.\n", u)
 		u = strings.TrimSuffix(u, "/v1")
@@ -201,22 +206,107 @@ func isLoopback(baseURL string) bool {
 }
 
 // DefaultConfigPath is $XDG_CONFIG_HOME/gradiated/config.json (default ~/.config/gradiated/config.json),
-// the config file the grad CLI writes.
+// the config file the grad CLI writes. Pass nil to use the process environment.
+// A custom getter cannot distinguish an empty HOME from an unset one.
 func DefaultConfigPath(getenv func(string) string) string {
-	if getenv == nil {
+	path, _ := defaultConfigPath(getenv)
+	return path
+}
+
+// The process home is a fallback for saved keys only. A CLI session must
+// come from the supplied environment or an explicitly selected file.
+func defaultConfigPath(getenv func(string) string) (path string, allowLogin bool) {
+	if path := cliConfigPath(getenv); path != "" {
+		return path, true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "gradiated", "config.json"), false
+	}
+	return "", false
+}
+
+func cliConfigPath(getenv func(string) string) string {
+	processEnv := getenv == nil
+	if processEnv {
 		getenv = os.Getenv
 	}
-	if dir := getenv("XDG_CONFIG_HOME"); dir != "" {
+	if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
 		return filepath.Join(dir, "gradiated", "config.json")
 	}
-	home := getenv("HOME")
-	if home == "" {
-		home, _ = os.UserHomeDir()
+	var home string
+	var found bool
+	if processEnv {
+		home, found = os.LookupEnv("HOME")
+	} else {
+		home = getenv("HOME")
+		found = home != ""
+	}
+	if !found {
+		home = getenv("USERPROFILE")
 	}
 	if home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".config", "gradiated", "config.json")
+}
+
+func isCLIConfig(path string) bool {
+	cli := cliConfigPath(nil)
+	if cli == "" || path == "" {
+		return false
+	}
+	if path == cli {
+		return true
+	}
+	// Compare directory entries, not just file IDs. An atomic save replaces
+	// the CLI entry without updating any other hard links.
+	file, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	other, err := filepath.EvalSymlinks(cli)
+	if err != nil {
+		return false
+	}
+	// A refresh can replace the same directory entry between two stats.
+	if file == other {
+		return true
+	}
+	// Stat resolves relative paths against the actual cwd even with a symlinked PWD.
+	dir := filepath.Dir(file)
+	// A file-level bind mount can override one entry in an otherwise shared directory.
+	if !sameConfigObject(dir, filepath.Dir(other)) || !sameConfigObject(file, other) {
+		return false
+	}
+	name, want := filepath.Base(file), filepath.Base(other)
+	if name == want {
+		return true
+	}
+	if !strings.EqualFold(name, want) {
+		return false
+	}
+	// A case-insensitive lookup has one spelling in the directory. Separate
+	// hard links differing only in case have two.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	matches := 0
+	for _, entry := range entries {
+		if strings.EqualFold(name, entry.Name()) {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
+func sameConfigObject(a, b string) bool {
+	left, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(b)
+	return err == nil && os.SameFile(left, right)
 }
 
 func readProfile(path, profile string, explicitFile, explicitProfile bool) (configProfile, error) {
@@ -254,19 +344,20 @@ func readProfile(path, profile string, explicitFile, explicitProfile bool) (conf
 		}
 		return configProfile{}, nil
 	}
+	p.Name = target
 	return p, nil
 }
 
 // NewClient builds a client. Every SDK and the CLI share one precedence for each setting:
 // the option, then the selected profile (WithProfile or GRADIATED_PROFILE), then
 // GRADIATED_API_KEY / GRADIATED_BASE_URL, then the default profile of the config file, then
-// https://api.gradiated.com. The credential is always an API key: a profile's api_key counts,
-// and OAuth tokens saved by `grad login` do not. A key saved in a profile is only sent to that
+// https://api.gradiated.com. When no key applies, a saved login can supply
+// a short-lived training grant through the CLI. A key saved in a profile is only sent to that
 // profile's base URL, and a trailing /v1 on the base URL is dropped. Configuration errors (bad
 // URL, unreadable config file, no API key for a remote server) are returned by the first call
 // rather than here, before anything is sent; WithAPIKey("") talks to a server without auth.
 func NewClient(opts ...Option) *Client {
-	s := &settings{getenv: os.Getenv}
+	s := &settings{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -289,23 +380,28 @@ func NewClient(opts ...Option) *Client {
 		c.now = time.Now
 	}
 
+	getenv := s.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	profile := s.profile
 	explicitProfile := profile != ""
 	if profile == "" {
-		profile = s.getenv(EnvProfile)
+		profile = getenv(EnvProfile)
 		explicitProfile = profile != ""
 	}
 	path := s.configFile
 	explicitFile := path != ""
-	if path == "" {
-		path = DefaultConfigPath(s.getenv)
+	allowLogin := explicitFile
+	if !explicitFile {
+		path, allowLogin = defaultConfigPath(s.getenv)
 	}
 
-	envKey := strings.TrimSpace(s.getenv(EnvAPIKey))
+	envKey := strings.TrimSpace(getenv(EnvAPIKey))
 	if envKey == "" {
-		envKey = strings.TrimSpace(s.getenv(EnvAPIKeyAlt))
+		envKey = strings.TrimSpace(getenv(EnvAPIKeyAlt))
 	}
-	envURL := strings.TrimSpace(s.getenv(EnvBaseURL))
+	envURL := strings.TrimSpace(getenv(EnvBaseURL))
 	covered := (s.baseURL != nil || envURL != "") && (s.apiKey != nil || envKey != "")
 	var fileProf configProfile
 	if !covered || explicitFile || explicitProfile {
@@ -360,14 +456,21 @@ func NewClient(opts ...Option) *Client {
 		missingKey = &GradError{Code: "login_token_not_api_key", Message: "The API key is a `grad login` token (" + apiKey[:6] + "…), not an API key: create a key (`grad keys create`, or in the console) and pass it with grad.WithAPIKey or GRADIATED_API_KEY."}
 		apiKey = ""
 	}
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
+	var login func(context.Context, string) (string, error)
+	var rejectLogin func(string)
+	session, _ := fileProf.Session.(string)
+	session = strings.TrimSpace(session)
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && allowLogin && isCLIConfig(path) {
+		login, rejectLogin = cliLogin(baseURL, fileProf.Name, session)
+	}
+	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
 		msg := MissingKeyMessage(baseURL)
 		if fileKey != "" && !sameOwner {
 			msg += fmt.Sprintf(" (the key saved in profile '%s' belongs to %s, so it was not sent)", profile, owner)
 		}
 		missingKey = &GradError{Code: "missing_api_key", Message: msg}
 	}
-	c.baseURL = strings.TrimRight(baseURL, "/")
+	c.baseURL = baseURL
 	c.apiKey = apiKey
 	c.httpClient = s.httpClient
 	if c.httpClient == nil {
@@ -376,16 +479,18 @@ func NewClient(opts ...Option) *Client {
 
 	if c.configErr == nil {
 		tcfg := generated.Config{
-			BaseURL:    baseURL,
-			APIKey:     apiKey,
-			HTTPClient: c.httpClient,
-			Timeout:    s.timeout,
-			MaxRetries: s.maxRetries,
-			UserAgent:  s.userAgent,
-			Sleep:      s.sleep,
-			Rand:       s.rand,
+			BaseURL:     baseURL,
+			APIKey:      apiKey,
+			Login:       login,
+			RejectLogin: rejectLogin,
+			HTTPClient:  c.httpClient,
+			Timeout:     s.timeout,
+			MaxRetries:  s.maxRetries,
+			UserAgent:   s.userAgent,
+			Sleep:       s.sleep,
+			Rand:        s.rand,
 		}
-		t, err := generated.NewTransport(tcfg)
+		t, err := generated.NewResolvedTransport(tcfg)
 		if err != nil {
 			c.configErr = err
 		} else {
@@ -416,7 +521,7 @@ func NewClient(opts ...Option) *Client {
 // BaseURL is the resolved API root.
 func (c *Client) BaseURL() string { return c.baseURL }
 
-// APIKeyConfigured reports whether requests carry a bearer token.
+// APIKeyConfigured reports whether an API key is set. CLI grants are separate.
 func (c *Client) APIKeyConfigured() bool { return c.apiKey != "" }
 
 // String returns a redacted representation so fmt printing never leaks the API key.

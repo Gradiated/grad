@@ -1,3 +1,4 @@
+import { CliLogin } from "./login.js";
 import { ApiClient } from "./generated/client.js";
 import type { WhoamiResponse } from "./generated/models.js";
 import {
@@ -16,10 +17,12 @@ import {
 import {
   DEFAULT_BASE_URL,
   defaultConfigPath,
+  isCliConfig,
   isLoopback,
   loadProfile,
   missingKeyMessage,
   normalizeBaseURL,
+  supportsCliLogin,
   validateBaseURL,
 } from "./config.js";
 import { GradUsageError } from "./errors.js";
@@ -50,7 +53,7 @@ export interface GradOptions {
   profile?: string | undefined;
   /** Config file path (default: $XDG_CONFIG_HOME/gradiated/config.json or ~/.config/gradiated/config.json). */
   configPath?: string | undefined;
-  /** Per-attempt request timeout until response headers (and JSON bodies) arrive; default 60 s. */
+  /** Per-attempt timeout including CLI login, redirects and response headers (plus JSON bodies). Defaults to 60 s. */
   timeoutMs?: number | undefined;
   /** Retries for transient failures (default 2). */
   maxRetries?: number | undefined;
@@ -67,7 +70,7 @@ export interface GradOptions {
 export interface ResolvedConfig {
   baseURL: string;
   apiKey: string | undefined;
-  apiKeySource: "option" | "env" | "config" | "none";
+  apiKeySource: "login" | "option" | "env" | "config" | "none";
   /** Set when no key is configured for a non-loopback server: every request fails with it. */
   missingKey?: string | undefined;
 }
@@ -89,21 +92,23 @@ const checkOptions = (options: GradOptions): void => {
   }
 };
 
+type SessionConfig = ResolvedConfig & { login: CliLogin | undefined };
+
 /**
  * Resolves configuration once, with the precedence every SDK and the CLI share:
  * options, then the selected profile's `api_key` (`profile` or GRADIATED_PROFILE), then
  * GRADIATED_API_KEY / GRAD_API_KEY and GRADIATED_BASE_URL, then the profile's `api_key`,
  * then https://api.gradiated.com. A key saved in a profile is only sent to that profile's
- * own base URL. The only credential is an API key: OAuth tokens saved by `grad login`
- * are never read or sent.
+ * own base URL. In Node, a matching CLI login is the fallback when no key applies.
  */
-const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
+const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
   const explicit = options.profile ?? readEnv("GRADIATED_PROFILE");
   const name = explicit ?? "default";
   const envURL = readEnv("GRADIATED_BASE_URL");
   const envKey = readEnv("GRADIATED_API_KEY") ?? readEnv("GRAD_API_KEY");
   const covered = (options.baseURL ?? envURL) !== undefined && (options.apiKey ?? envKey) !== undefined;
-  const path = options.configPath ?? defaultConfigPath();
+  const cliPath = await defaultConfigPath(true);
+  const path = options.configPath ?? cliPath ?? await defaultConfigPath();
   const profile = covered && explicit === undefined ? undefined : await loadProfile(path, explicit);
   if (explicit !== undefined && profile === undefined) {
     throw new GradUsageError(
@@ -134,14 +139,19 @@ const resolveConfig = async (options: GradOptions): Promise<ResolvedConfig> => {
     );
   }
   let missingKey: string | undefined;
-  if (apiKey === undefined && !isLoopback(baseURL)) {
+  const cliAvailable = apiKey === undefined && await supportsCliLogin();
+  const login = cliAvailable && sameOwner && profile?.login && await isCliConfig(path, cliPath)
+    ? new CliLogin(baseURL, profile.login.profile, profile.login.session)
+    : undefined;
+  if (login) apiKeySource = "login";
+  if (!login && apiKey === undefined && !isLoopback(baseURL)) {
     const note =
       profile?.apiKey !== undefined && !sameOwner
         ? ` (the key saved in profile '${name}' belongs to ${owner}, so it was not sent)`
         : "";
-    missingKey = missingKeyMessage(baseURL) + note;
+    missingKey = missingKeyMessage(baseURL, cliAvailable) + note;
   }
-  return { baseURL, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey };
+  return { baseURL, login, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey };
 };
 
 const INSPECT_CUSTOM = Symbol.for("nodejs.util.inspect.custom");
@@ -160,7 +170,9 @@ class LazyTransport implements TransportLike {
       config,
       transport: new Transport({
         baseURL: config.baseURL,
+        baseURLResolved: true,
         apiKey: config.apiKey,
+        login: config.login,
         timeoutMs: this.#options.timeoutMs,
         maxRetries: this.#options.maxRetries,
         fetch: this.#options.fetch,
@@ -284,6 +296,7 @@ export class Grad {
       upload: (url, headers, file, request) => this.#transport.upload(url, headers, file, request),
       presignedJson: (url, request) => this.#transport.presignedJson(url, request),
       baseURL: async () => (await this.#transport.resolve()).config.baseURL,
+      usesCliLogin: async () => (await this.#transport.resolve()).transport.usesCliLogin(),
     };
     this.models = new ModelsResource(this.#core);
     this.datasets = new DatasetsResource(this.#core);

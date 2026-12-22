@@ -76,7 +76,7 @@ impl Ctx {
         Option<std::sync::Arc<crate::oauth::LoginSessionBinding>>,
     )> {
         let mut login = None;
-        let mut b = Client::builder();
+        let mut b = Client::builder().without_sdk_login();
         if let Some(u) = &self.global.base_url {
             b = b.base_url(u);
         }
@@ -86,7 +86,7 @@ impl Ctx {
         if let Some(p) = &self.global.profile {
             b = b.profile(p);
         }
-        // The SDK sends API keys only; a `grad login` session is the CLI's to send.
+        // The CLI can use the full login directly. Other SDK clients receive a training grant.
         if self.global.api_key.is_none() {
             if let Some((token, binding)) = self.login_session()? {
                 let global = self.global.clone();
@@ -133,7 +133,9 @@ impl Ctx {
     }
 
     /// The `(access_token, binding)` of the selected profile's `grad login` session.
-    fn login_session(&self) -> CliResult<Option<(String, crate::oauth::LoginSessionBinding)>> {
+    pub(crate) fn login_session(
+        &self,
+    ) -> CliResult<Option<(String, crate::oauth::LoginSessionBinding)>> {
         let resolved = grad_sdk::config::resolve(&grad_sdk::config::ConfigInputs {
             base_url: self.global.base_url.clone(),
             profile: self.global.profile.clone(),
@@ -145,30 +147,8 @@ impl Ctx {
         let Some(path) = resolved.config_path.as_ref() else {
             return Ok(None);
         };
-        let file = grad_sdk::ConfigFile::load(path)?;
-        let Some(profile) = file.profiles.get(&resolved.profile) else {
-            return Ok(None);
-        };
-        let owner = grad_sdk::config::normalize_base_url(
-            profile
-                .base_url
-                .as_deref()
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or(grad_sdk::config::DEFAULT_BASE_URL),
-        );
-        Ok(profile
-            .access_token
-            .clone()
-            .filter(|t| !t.trim().is_empty() && owner == resolved.base_url)
-            .map(|token| {
-                let binding = crate::oauth::LoginSessionBinding::from_profile(
-                    resolved.base_url,
-                    resolved.profile,
-                    profile,
-                    &token,
-                );
-                (token, binding)
-            }))
+        Ok(crate::oauth::saved_login(path, &resolved.profile)?
+            .filter(|(_, binding)| binding.base_url == resolved.base_url))
     }
 
     /// Build an API client, transparently refreshing an expiring OAuth profile first.

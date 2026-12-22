@@ -7,6 +7,12 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. The TypeScript client reports `apiKeySource: "login"` when using the CLI. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).
+
+- With only a CLI login, router selection in all four SDKs and Python decision calls report a missing workspace API key even when a fallback is configured. Set `GRADIATED_API_KEY` for inference.
+
+- The TypeScript SDK now applies one `timeoutMs` budget per attempt across all redirect hops, including requests with an API key.
+
 - Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
 
 ## [0.8.0] - 2026-12-22

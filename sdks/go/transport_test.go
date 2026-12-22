@@ -439,6 +439,10 @@ func TestConfigResolution(t *testing.T) {
 		t.Fatalf("default path %s", p)
 	}
 
+	if p := grad.DefaultConfigPath(func(k string) string { return map[string]string{"XDG_CONFIG_HOME": "cfg", "HOME": dir}[k] }); p != filepath.Join(dir, ".config", "gradiated", "config.json") {
+		t.Fatalf("relative XDG_CONFIG_HOME should be ignored, got %s", p)
+	}
+
 	bad := grad.NewClient(grad.WithBaseURL("ftp://nope"), env(nil))
 	var gerr *grad.GradError
 	if _, err := bad.Models.List(ctx); !errors.As(err, &gerr) || gerr.Code != "invalid_base_url" {
@@ -461,7 +465,7 @@ func TestConfigResolution(t *testing.T) {
 		err.Error() != grad.MissingKeyMessage(grad.DefaultBaseURL) {
 		t.Fatalf("missing key: %v", err)
 	}
-	if grad.MissingKeyMessage("https://x") != "No API key for https://x: use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack." {
+	if grad.MissingKeyMessage("https://x") != "No API key for https://x: run grad login, use grad.WithAPIKey, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack." {
 		t.Fatal("shared message drifted")
 	}
 	if _, err := grad.NewClient(env(nil), grad.WithBaseURL("https://other.example"), grad.WithAPIKey("")).Models.List(ctx); err != nil && errors.As(err, &gerr) && gerr.Code == "missing_api_key" {
@@ -504,7 +508,7 @@ func TestUserAgentAndCancellation(t *testing.T) {
 	}
 }
 
-// The SDK takes API keys only: OAuth tokens that `grad login` saves in a profile are never
+// Raw OAuth tokens that `grad login` saves in a profile are never
 // read, refreshed or sent, so a profile holding only them counts as having no key.
 func TestOAuthOnlyProfileHasNoKey(t *testing.T) {
 	ctx := context.Background()
@@ -587,7 +591,7 @@ func TestOAuthOnlyProfileHasNoKey(t *testing.T) {
 		grad.NewClient(env(map[string]string{"XDG_CONFIG_HOME": cloudDir})),
 	} {
 		if _, err := c.Models.List(ctx); !errors.As(err, &gerr) || gerr.Code != "missing_api_key" ||
-			err.Error() != grad.MissingKeyMessage(grad.DefaultBaseURL) || strings.Contains(err.Error(), "grad login") {
+			err.Error() != grad.MissingKeyMessage(grad.DefaultBaseURL) || !strings.Contains(err.Error(), "grad login") {
 			t.Fatalf("OAuth-only Cloud profile: %v", err)
 		}
 	}

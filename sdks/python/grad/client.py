@@ -35,17 +35,18 @@ class Grad:
     Configuration precedence (the same in every SDK and the CLI): explicit arguments >
     the selected profile (``profile=`` or ``GRADIATED_PROFILE``) > ``GRADIATED_API_KEY`` /
     ``GRADIATED_BASE_URL`` > the ``default`` profile of the grad config file >
-    ``https://api.gradiated.com``. The credential is an API key (a profile's ``api_key``;
-    OAuth tokens saved by ``grad login`` are not used). Without a key for a remote server
-    it raises :class:`GradConfigError` before sending anything.
+    ``https://api.gradiated.com``. API keys take precedence. Otherwise a matching
+    ``grad login`` profile supplies short-lived training credentials via the CLI.
 
     Args:
         api_key: API key (``""`` for servers without authentication).
         base_url: e.g. ``http://localhost:18787`` for a local stack.
         profile: Profile in ``~/.config/gradiated/config.json`` (default ``GRADIATED_PROFILE``,
             then ``"default"``), e.g. ``"local"`` after ``grad local up``.
-        timeout: Per-request timeout in seconds (connect and each read). Downloads and
-            event streams use their own longer read timeouts.
+        timeout: Per-request timeout in seconds (connect and each read). CLI login
+            renewal allows up to 70 seconds for startup and another 70 seconds
+            for exchange and cleanup. OS process creation itself can stall longer.
+            Downloads and event streams use their own longer read timeouts.
         max_retries: Retries for transient failures (see ``grad._transport``).
         default_headers: Extra headers sent with every request.
         project: Project for plans, runs and trainers (defaults to GRAD_PROJECT).

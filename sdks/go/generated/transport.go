@@ -25,6 +25,20 @@ import (
 	"time"
 )
 
+type loginRedirectRule struct {
+	allow   bool
+	pattern *regexp.Regexp
+}
+
+func allowsLoginRedirect(path string) bool {
+	for _, rule := range loginRedirects {
+		if rule.pattern.MatchString(path) {
+			return rule.allow
+		}
+	}
+	return false
+}
+
 // SDKVersion is the version reported in the User-Agent header.
 const SDKVersion = "0.8.0"
 
@@ -337,6 +351,10 @@ type Config struct {
 	BaseURL string
 	// APIKey is sent as a bearer token when non-empty.
 	APIKey string
+	// Login returns a short-lived credential, replacing rejected grants on 401.
+	Login func(context.Context, string) (string, error)
+	// RejectLogin evicts a rejected grant even when there is no replay.
+	RejectLogin func(string)
 	// HTTPClient is cloned; its CheckRedirect is replaced so redirects are handled by the transport.
 	HTTPClient *http.Client
 	// Timeout bounds each attempt until the response headers (and, for JSON, the body). Default 60 s.
@@ -356,20 +374,30 @@ type Config struct {
 // Transport sends requests with retries, backoff, Retry-After, timeouts and same-origin-only redirects.
 // Operations that accept an Idempotency-Key send one (reused by every retry) and retry like GETs.
 type Transport struct {
-	baseURL    string
-	origin     string
-	apiKey     string
-	httpClient *http.Client
-	timeout    time.Duration
-	maxRetries int
-	userAgent  string
-	header     http.Header
-	sleep      func(ctx context.Context, d time.Duration) error
-	rand       func() float64
+	baseURL     string
+	loginRoot   string
+	origin      string
+	apiKey      string
+	login       func(context.Context, string) (string, error)
+	rejectLogin func(string)
+	httpClient  *http.Client
+	timeout     time.Duration
+	maxRetries  int
+	userAgent   string
+	header      http.Header
+	sleep       func(ctx context.Context, d time.Duration) error
+	rand        func() float64
 }
 
 // NewTransport validates the base URL and builds a transport.
 func NewTransport(cfg Config) (*Transport, error) {
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	return NewResolvedTransport(cfg)
+}
+
+// NewResolvedTransport preserves the exact API root after profile resolution.
+// Removing /v1 from a configured path can leave a meaningful trailing slash.
+func NewResolvedTransport(cfg Config) (*Transport, error) {
 	parsed, err := url.Parse(cfg.BaseURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, &GradError{Code: "invalid_base_url", Message: fmt.Sprintf("invalid base URL %q: it must be an absolute http(s) URL", cfg.BaseURL), Cause: err}
@@ -382,16 +410,26 @@ func NewTransport(cfg Config) (*Transport, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	client.Timeout = 0
 	t := &Transport{
-		baseURL:    strings.TrimRight(cfg.BaseURL, "/"),
-		origin:     parsed.Scheme + "://" + parsed.Host,
-		apiKey:     cfg.APIKey,
-		httpClient: &client,
-		timeout:    cfg.Timeout,
-		maxRetries: DefaultMaxRetries,
-		userAgent:  cfg.UserAgent,
-		header:     cfg.Header.Clone(),
-		sleep:      cfg.Sleep,
-		rand:       cfg.Rand,
+		baseURL:     cfg.BaseURL,
+		loginRoot:   parsed.EscapedPath() + "/",
+		origin:      parsed.Scheme + "://" + parsed.Host,
+		apiKey:      cfg.APIKey,
+		login:       cfg.Login,
+		rejectLogin: cfg.RejectLogin,
+		httpClient:  &client,
+		timeout:     cfg.Timeout,
+		maxRetries:  DefaultMaxRetries,
+		userAgent:   cfg.UserAgent,
+		header:      cfg.Header.Clone(),
+		sleep:       cfg.Sleep,
+		rand:        cfg.Rand,
+	}
+	// Defaults are added one value at a time. An empty slice sends nothing,
+	// unlike a per-request override that explicitly clears a header.
+	for name, values := range t.header {
+		if len(values) == 0 {
+			delete(t.header, name)
+		}
 	}
 	if t.timeout <= 0 {
 		t.timeout = DefaultTimeout
@@ -443,6 +481,7 @@ type ResponseInfo struct {
 }
 
 type requestOptions struct {
+	workspaceKey   bool
 	timeout        time.Duration
 	idleTimeout    time.Duration
 	maxRetries     *int
@@ -467,6 +506,12 @@ func WithIdleTimeout(d time.Duration) RequestOption {
 // WithRetries overrides the retry budget for one call.
 func WithRetries(n int) RequestOption {
 	return func(o *requestOptions) { o.maxRetries = &n }
+}
+
+// RequireWorkspaceKey prevents discovery calls such as /v1/whoami from
+// starting a training login for an operation that needs a workspace key.
+func RequireWorkspaceKey() RequestOption {
+	return func(o *requestOptions) { o.workspaceKey = true }
 }
 
 // WithHeader adds a header to one call.
@@ -583,6 +628,29 @@ func (t *Transport) wait(ctx context.Context, d time.Duration, method, rawURL st
 	return nil
 }
 
+func hasAuthorization(headers ...http.Header) bool {
+	for _, header := range headers {
+		for name := range header {
+			if strings.EqualFold(name, "Authorization") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func workspaceKeyError() error {
+	return &GradError{Code: "api_key_required", Message: "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY."}
+}
+
+// CheckWorkspaceKey reports a training-only login before inference fallback handling.
+func (t *Transport) CheckWorkspaceKey() error {
+	if t.login != nil && t.apiKey == "" && !hasAuthorization(t.header) {
+		return workspaceKeyError()
+	}
+	return nil
+}
+
 // send performs retries and same-origin redirects. On success the caller owns a.resp.Body and must call a.cancel.
 // When streaming, the per-attempt timer stops once headers arrive.
 func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOptions, streaming bool) (*attempt, error) {
@@ -618,10 +686,30 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 	keyed := !createProject && (idemKey != "" || o.header.Get("Idempotency-Key") != "")
 	retrySafe := idempotent[method] || keyed
 	authed := spec.Upload == nil && !spec.Presigned
+	useLogin := authed && t.apiKey == "" && t.login != nil && !hasAuthorization(t.header, spec.Header, o.header)
+	var rejected string
 
 	for try := 0; ; try++ {
 		if err := ctx.Err(); err != nil {
 			return nil, &GradError{Code: "aborted", Message: fmt.Sprintf("%s %s was cancelled: %v", method, shown, err), Cause: err}
+		}
+		key := t.apiKey
+		if useLogin {
+			destination, err := url.Parse(target)
+			if err != nil || destination.Scheme+"://"+destination.Host != t.origin {
+				return nil, &GradError{Code: "login_origin", Message: "Grad login requires the configured origin."}
+			}
+			// A redirect can stay on the origin but leave the training API.
+			route, underRoot := strings.CutPrefix(destination.EscapedPath(), t.loginRoot)
+			if o.workspaceKey || !underRoot || strings.HasPrefix(route, "api/") || strings.HasPrefix(route, "v1/systemone") ||
+				(redirects > 0 && !allowsLoginRedirect(route)) {
+				return nil, workspaceKeyError()
+			}
+			fresh, err := t.login(ctx, rejected)
+			if err != nil {
+				return nil, err
+			}
+			key = fresh
 		}
 		attemptCtx, cancel := context.WithCancelCause(ctx)
 		timer := time.AfterFunc(timeout, func() { cancel(errTimeout) })
@@ -659,8 +747,8 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			accept = "application/json"
 		}
 		req.Header.Set("Accept", accept)
-		if t.apiKey != "" && authed {
-			req.Header.Set("Authorization", "Bearer "+t.apiKey)
+		if key != "" && authed {
+			req.Header.Set("Authorization", "Bearer "+key)
 		}
 		if payload != nil {
 			req.Header.Set("Content-Type", "application/json")
@@ -722,11 +810,25 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			loginDenied := resp.StatusCode == http.StatusUnauthorized && useLogin && req.Header.Get("Authorization") == "Bearer "+key
+			if loginDenied && t.rejectLogin != nil {
+				t.rejectLogin(key)
+			}
+			// A discarded 401 body may stall. Renew as soon as the headers arrive.
+			if loginDenied && rejected == "" {
+				timer.Stop()
+				cancel(nil)
+				resp.Body.Close()
+				rejected = key
+				try--
+				continue
+			}
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
 			timer.Stop()
 			cancel(nil)
-			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, t.apiKey != "")
+			// Presigned requests never use the SDK key, so a missing-key hint cannot help.
+			apiErr := NewAPIError(resp.StatusCode, resp.Header, raw, method, shown, !authed || req.Header.Get("Authorization") != "")
 			delay, hinted := ParseRetryAfter(resp.Header, time.Now())
 			// 409 + Retry-After on a keyed request: the first attempt is still running server-side.
 			inProgress := resp.StatusCode == http.StatusConflict && keyed && hinted
