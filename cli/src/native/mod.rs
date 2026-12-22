@@ -234,9 +234,19 @@ pub(super) async fn active_settings(id: &str) -> Option<Value> {
         .find(|row| row["model"] == id)
         .cloned()
 }
-// Resolve the parent but retain the filename as the user-facing ID. The
-// underlying GGUF can be a symlink to an extensionless content-addressed blob.
+// Named model files share a worker across symlinks. Retain the alias when
+// the underlying blob lacks the suffix required to identify its format.
 pub fn file_id(path: &Path) -> std::io::Result<PathBuf> {
+    let suffix = if path.as_os_str().as_encoded_bytes().ends_with(b".gguf") {
+        b".gguf".as_slice()
+    } else {
+        b".grad.tar.gz".as_slice()
+    };
+    if let Ok(target) = path.canonicalize() {
+        if target.as_os_str().as_encoded_bytes().ends_with(suffix) {
+            return Ok(target);
+        }
+    }
     let path = std::path::absolute(path)?;
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),

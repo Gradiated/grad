@@ -62,10 +62,33 @@ pub fn memory() -> u64 {
                 .and_then(|v| v.trim().parse::<u64>().ok())
         };
         if let Some(cap) = read("memory.max") {
-            budget = headroom(budget, Some(cap), read("memory.current"));
+            let used = read("memory.current").map(|current| {
+                let stats = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+                working_set(current, &stats)
+            });
+            budget = headroom(budget, Some(cap), used);
         }
     }
     budget
+}
+// A just-downloaded GGUF is already charged to memory.current. Discount
+// clean inactive file pages that the kernel can reclaim under pressure.
+fn working_set(current: u64, stats: &str) -> u64 {
+    let count = |key: &str| {
+        stats
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(' ')?;
+                (name == key)
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten()
+            })
+            .unwrap_or_default()
+    };
+    let reclaimable = count("inactive_file")
+        .saturating_sub(count("file_dirty"))
+        .saturating_sub(count("file_writeback"));
+    current.saturating_sub(reclaimable)
 }
 fn headroom(host: u64, limit: Option<u64>, used: Option<u64>) -> u64 {
     // Zero denotes an unknown budget elsewhere. Keep a known exhausted budget finite.
@@ -517,4 +540,18 @@ fn memory_budget_accounts_for_existing_cgroup_usage() {
     assert_eq!(headroom(20, Some(75), Some(25)), 20);
     assert_eq!(headroom(100, Some(75), Some(80)), 1);
     assert_eq!(headroom(100, None, Some(25)), 100);
+}
+
+#[test]
+fn cached_weights_do_not_consume_the_budget_twice() {
+    let stats = "anon 250
+file 1600
+active_file 200
+inactive_file 1400
+file_dirty 10
+file_writeback 20
+";
+    assert_eq!(working_set(1850, stats), 480);
+    assert_eq!(working_set(1850, ""), 1850);
+    assert_eq!(working_set(120, "inactive_file 100\nfile_dirty 120"), 120);
 }

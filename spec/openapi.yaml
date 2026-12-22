@@ -11823,6 +11823,8 @@ paths:
       security: []
       description: Available only on grad serve.
       responses:
+        '403':
+          description: The Host must be 127.0.0.1 or localhost with an optional port. Requests with an Origin header are rejected.
         '200':
           description: Loopback API status or explicitly served models.
           content:
@@ -11846,6 +11848,8 @@ paths:
       security: []
       description: Available only on grad serve.
       responses:
+        '403':
+          description: The Host must be 127.0.0.1 or localhost with an optional port. Requests with an Origin header are rejected.
         '200':
           description: Loopback API status or explicitly served models.
           content:
@@ -11902,6 +11906,8 @@ paths:
                   items:
                     type: object
       responses:
+        '403':
+          description: The Host must be 127.0.0.1 or localhost with an optional port. Requests with an Origin header are rejected.
         '200':
           description: A reply in the requested protocol or a stream of protocol events.
           content:
@@ -11944,6 +11950,8 @@ paths:
                 input:
                   description: Plain text or a sequence of Responses input items.
       responses:
+        '403':
+          description: The Host must be 127.0.0.1 or localhost with an optional port. Requests with an Origin header are rejected.
         '200':
           description: A reply in the requested protocol or a stream of protocol events.
           content:
@@ -11988,6 +11996,8 @@ paths:
                   items:
                     type: object
       responses:
+        '403':
+          description: The Host must be 127.0.0.1 or localhost with an optional port. Requests with an Origin header are rejected.
         '200':
           description: A reply in the requested protocol or a stream of protocol events.
           content:

@@ -439,7 +439,16 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
         .unwrap()
         .port()
         .to_string();
-    let args = ["serve", &id, "--port", &port, "--detach", "--offline"];
+    let alias = home.path().join("alias.gguf");
+    std::os::unix::fs::symlink(&model, &alias).unwrap();
+    let args = [
+        "serve",
+        alias.to_str().unwrap(),
+        "--port",
+        &port,
+        "--detach",
+        "--offline",
+    ];
     assert_eq!(run(&args)["ok"], true);
     let ps = run(&["ps"]);
     assert_eq!(run(&["stop", " "])["ok"], false);

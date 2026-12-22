@@ -51,7 +51,8 @@ pub(super) fn client() -> CliResult<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
-        .timeout(std::time::Duration::from_secs(180))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(|_| CliError::general("cloud_client", "Cannot initialize inference client"))
 }
@@ -65,6 +66,7 @@ pub(super) async fn chat(
     payload["chat_template_kwargs"] = json!({"enable_thinking":false});
     let resp = http
         .post(format!("{endpoint}/v1/chat/completions"))
+        .timeout(std::time::Duration::from_secs(180))
         .bearer_auth(token)
         .json(&payload)
         .send()
