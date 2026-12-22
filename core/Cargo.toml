@@ -9,7 +9,7 @@ description = "Grad model catalog, dataset validation and native training plans"
 
 [dependencies]
 jsonschema = { version = "0.46", default-features = false }
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-gencat"] }
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"

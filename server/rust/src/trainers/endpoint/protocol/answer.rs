@@ -54,6 +54,9 @@ pub(super) fn normalize(turn: &Turn, sample: &Value) -> Value {
         .get("message")
         .filter(|m| m.is_object() && sample["parsed"] != false)
     {
+        if turn.inkling && msg["name"].is_string() {
+            out["name"] = msg["name"].clone();
+        }
         text = text_content(&msg["content"]);
         reasoning = msg["reasoning_content"].as_str().unwrap_or_default().into();
         for call in msg["tool_calls"].as_array().into_iter().flatten() {

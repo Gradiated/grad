@@ -671,10 +671,18 @@ class InklingTemplateTests(unittest.TestCase):
         self.assertFalse(parse_assistant(raw.replace("Hello", ""), revision)[1])
         for invalid in ("private generated text", "x" * 65, "Ada\n"):
             self.assertFalse(parse_assistant("<|message_model|>" + invalid, revision)[1])
-        for name in ("José", "Ada Lovelace", "x" * 65, "Zoë O’Neil"):
+        from grad_trainer.templates import parse_sample
+
+        for name in ("José", "Ada Lovelace", "x" * 65, "Zoë O’Neil", "می\u200cرزا", "👩\u200d💻 Helper"):
             rendered = render_chat([user, dict(message, name=name)], template_revision=revision)
             self.assertEqual(rendered.trained_text, raw.replace("<|message_model|>", "<|message_model|>" + name))
             self.assertEqual(parse_assistant(rendered.trained_text, revision), (dict(message, name=name), True))
+            history = [user, dict(message, name=name), user]
+            self.assertEqual(parse_sample(rendered.trained_text, revision, None, history, True),
+                             ((dict(message, name=name), True), True))
+        for name in ("private generated text", "x" * 65):
+            unsolicited = raw.replace("<|message_model|>", "<|message_model|>" + name)
+            self.assertEqual(parse_sample(unsolicited, revision, None, [user], True), ((message, True), False))
         for invalid in ("Ada\n", "Ada<|content_text|>", "x</s>", "</think>", "<tool_call|>",
                         " Ada", "Ada ", " ", "Ada\u202e", "A\u200bda", "A\u2028da", "A\u2029da"):
             self.assertFalse(parse_assistant(raw.replace("<|message_model|>", "<|message_model|>" + invalid), revision)[1])

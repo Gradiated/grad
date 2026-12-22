@@ -49,7 +49,7 @@ from .templates import (
     decode_inkling_sample,
     decode_raw,
     end_of_turn_ids,
-    parse_assistant,
+    parse_sample,
     render_chat,
     render_continuation_with_media,
 )
@@ -709,7 +709,8 @@ class Session:
                     if inkling else (decode_raw(e.tokenizer, s["tokens"]), False)
                     for s in samples
                 ]
-            parsed = [(parse_assistant(raw, e.template_revision, tools), native) for raw, native in decoded]
+            messages = (p.get("continue") or p).get("messages") or []
+            parsed = [parse_sample(raw, e.template_revision, tools, messages, native) for raw, native in decoded]
             result: dict[str, Any] = {
                 "prompt_tokens": encode(prompt, "int32"),
                 "reset": reset,

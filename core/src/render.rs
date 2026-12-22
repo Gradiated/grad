@@ -376,11 +376,16 @@ impl<'a> Renderer<'a> {
             tokens.reasoning |= has_reason;
             tokens.empty_answer |= train && !has_reason && answer.trim().is_empty();
             let name = m["name"].as_str().unwrap_or_default();
-            static INVALID_NAME: LazyLock<Regex> =
-                LazyLock::new(|| Regex::new(r"[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]").unwrap());
+            // Match _valid_inkling_name without relying on Unicode table versions.
             if (!m["name"].is_null() && !m["name"].is_string())
                 || name.trim() != name
-                || INVALID_NAME.is_match(name)
+                || name.chars().any(|c| {
+                    matches!(c,
+                        '<' | '>' | '\x00'..='\x1f' | '\u{7f}'..='\u{9f}' | '\u{61c}'
+                        | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                    )
+                })
             {
                 return Err(invalid("Invalid Inkling assistant name"));
             }

@@ -199,7 +199,14 @@ fn inkling_masks_the_prompt_and_trains_the_stop_token() {
 fn inkling_display_names_preserve_text_and_reject_markup() {
     let mut messages =
         json!([{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]);
-    for name in ["José", "Ada Lovelace", "Zoë O’Neil", &"x".repeat(65)] {
+    for name in [
+        "José",
+        "Ada Lovelace",
+        "Zoë O’Neil",
+        "می\u{200c}رزا",
+        "👩\u{200d}💻 Helper",
+        &"x".repeat(65),
+    ] {
         messages[1]["name"] = json!(name);
         let pieces = spans(&json!({}), array(&messages), "inkling2@1").unwrap();
         assert!(join(&pieces, Some(true))

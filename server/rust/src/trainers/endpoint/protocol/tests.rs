@@ -293,3 +293,22 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
     assert_eq!(history.rows[0]["finish_reason"], "done");
     assert_eq!(history.rows[1]["finish_reason"], "stop");
 }
+
+#[test]
+fn inkling_named_reply_survives_history() {
+    let mut t = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","name":"Ada Lovelace","content":"Hello"},{"role":"user","content":"next"}]}),
+        "inkling2@1",
+    ).unwrap();
+    let mut group = answer(json!({"name":"Ada Lovelace","content":"answer"}), "stop");
+    let sample = &mut group["samples"][0];
+    sample["parsed"] = json!(true);
+    sample["native_turn_end"] = json!(true);
+    sample["logprobs"] = sample["tokens"].clone();
+    let result = t.finish(&group).unwrap();
+    assert_eq!(result["choices"][0]["message"]["name"], "Ada Lovelace");
+    let mut history = History::default();
+    history.record(&t, &json!({}), &group).unwrap();
+    assert_eq!(history.rows[0]["messages"][3]["name"], "Ada Lovelace");
+}

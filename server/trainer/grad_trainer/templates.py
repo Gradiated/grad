@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import json
 import re
-import unicodedata
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -48,7 +47,7 @@ CHATML_REVISIONS = ("qwen3@3", "systemone@1")
 # Qwen3.5+ (version 35, 36, 38) and Gemma 4 (large, E-series) templates.
 QWEN35_REVISIONS = {"qwen3.5@1": 35, "qwen3.6@1": 36, "qwen3.8@1": 38}
 GEMMA4_REVISIONS = {"gemma4@1": False, "gemma4-e@1": True}
-_INKLING_PARTIAL_NAME = re.compile(r"[A-Za-z0-9_-]{0,64}")
+_INKLING_SHORT_NAME = re.compile(r"[A-Za-z0-9_-]{0,64}")
 TEMPLATE_REVISIONS = ("inkling2@1", *CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
 THINKING_MODES = ("auto", "on", "off")
 REASONING_EFFORTS = ("low", "medium", "xhigh")
@@ -1320,7 +1319,8 @@ def _valid_inkling_name(name: object) -> bool:
     return (
         isinstance(name, str)
         and name == name.strip()
-        and not any(c in "<>" or unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in name)
+        # Match the planner. Keep joiners used in natural scripts and emoji.
+        and not re.search(r"[<>\x00-\x1f\x7f-\x9f\u061c\u200b\u200e-\u200f\u2028-\u202e\u2060-\u206f\ufeff]", name)
     )
 
 
@@ -1333,7 +1333,7 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
     if not body.startswith(prefix) or not _valid_inkling_name(name):
         return _message(body), False
     # Without a channel boundary, avoid echoing arbitrary generated prose as a name.
-    if not terminated and not marker and _INKLING_PARTIAL_NAME.fullmatch(name):
+    if not terminated and not marker and _INKLING_SHORT_NAME.fullmatch(name):
         return {**_message(""), **({"name": name} if name else {})}, True
     if not marker:
         return _message(body), False
@@ -1379,6 +1379,23 @@ def parse_assistant(
     if template_revision in GEMMA4_REVISIONS:
         return _parse_gemma4(body)
     return _parse_qwen3(body)
+
+
+def parse_sample(
+    raw: str, template_revision: str, tools: Sequence[dict[str, Any]] | None,
+    messages: Sequence[dict[str, Any]], native: bool,
+) -> tuple[tuple[dict[str, Any], bool], bool]:
+    """Filter generated metadata at delivery, keeping the template codec lossless."""
+    message, parsed = parse_assistant(raw, template_revision, tools)
+    if template_revision == "inkling2@1" and parsed and (name := message.get("name")):
+        if not _INKLING_SHORT_NAME.fullmatch(name) and not any(
+            m.get("role") == "assistant" and m.get("name") == name for m in messages
+        ):
+            # A framed answer is still usable. Never echo unsolicited prose
+            # as a name or reuse a prefix that differs from the visible turn.
+            del message["name"]
+            native = False
+    return (message, parsed), native
 
 
 class InvalidContinuation(RecipeDataError):
