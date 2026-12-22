@@ -484,7 +484,7 @@ export type ListIntegrationsResponse = {
 };
 
 export interface ListProjectsParams {
-  /** Match this exact project slug in the workspace. */
+  /** Match this exact project slug in the workspace. Legacy names that are not slugs match no projects. */
   name?: string | undefined;
 }
 

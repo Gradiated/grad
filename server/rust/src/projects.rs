@@ -46,7 +46,11 @@ pub(super) async fn list(
     Extension(user): Extension<Principal>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    let name = query.name.as_deref().map(valid_name).transpose()?;
+    let name = query.name.as_deref();
+    // Legacy clients look up their saved display name before listing runs.
+    if name.is_some_and(|value| valid_name(value).is_err()) {
+        return Ok(Json(json!({"projects": []})));
+    }
     let projects = state.store.projects(ws, name).await?;
     let mut body = json!({"projects": projects});
     if let Some(name) = name {
@@ -76,7 +80,7 @@ pub(super) async fn create(
                 StatusCode::CONFLICT,
                 "project_exists",
                 "Project exists",
-                "Choose another project name.",
+                "Choose another project name or use grad projects link to link the existing project.",
             )
         })?;
     Ok((StatusCode::CREATED, Json(project)))

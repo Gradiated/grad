@@ -70,12 +70,17 @@ fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
 }
 
 pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Option<String>> {
-    if let Some(value) = explicit.or_else(|| {
-        env::var("GRAD_PROJECT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    }) {
+    if let Some(value) = explicit {
         return name(&value).map(Some);
+    }
+    discover(entry)?.as_deref().map(name).transpose()
+}
+
+fn discover(entry: Option<&Path>) -> CliResult<Option<String>> {
+    if let Ok(value) = env::var("GRAD_PROJECT") {
+        if !value.trim().is_empty() {
+            return Ok(Some(value.trim().to_owned()));
+        }
     }
     let start = match entry {
         // The link's directory selects the project, even for shared scripts.
@@ -97,7 +102,11 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
         }
         let file = dir.join("grad.toml");
         match read(&file, true) {
-            Ok(Some(doc)) => return name(doc["project"]["name"].as_str().unwrap()).map(Some),
+            Ok(Some(doc)) => {
+                return Ok(Some(
+                    doc["project"]["name"].as_str().unwrap().trim().to_owned(),
+                ))
+            }
             Ok(None) => {}
             Err(e) if e.code == "io_error" => {
                 return Err(CliError::general(
@@ -119,7 +128,14 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
 }
 
 pub fn listing_selection(ctx: &Ctx, explicit: Option<String>) -> CliResult<Option<String>> {
-    match selection(explicit, None) {
+    if let Some(value) = explicit {
+        return name(&value).map(Some);
+    }
+    current(ctx)
+}
+
+fn current(ctx: &Ctx) -> CliResult<Option<String>> {
+    match discover(None) {
         Err(e) if e.code == "project_read_error" => {
             ctx.out
                 .warn(format!("{} Stopping project discovery.", e.message));
@@ -138,6 +154,10 @@ pub async fn listing_project_id(
     let Some(name) = selected else {
         return Ok(None);
     };
+    if !explicit && grad_core::validate_project_slug(name).is_err() {
+        ctx.out.warn("The configured project is not a slug. Showing all runs. Check grad projects list and update GRAD_PROJECT or grad.toml.");
+        return Ok(None);
+    }
     let index = match c.projects().list_named(Some(name)).await {
         Ok(index) => index,
         Err(e) if !explicit && matches!(e.status(), 404 | 501) => {
@@ -248,7 +268,7 @@ pub async fn submission(
 pub async fn execute(ctx: &Ctx, action: ProjectsCmd) -> CliResult {
     let out = &ctx.out;
     if matches!(action, ProjectsCmd::Current) {
-        let project = listing_selection(ctx, None)?;
+        let project = current(ctx)?;
         out.line(sanitize_inline_text(
             project.as_deref().unwrap_or("No project configured."),
         ));

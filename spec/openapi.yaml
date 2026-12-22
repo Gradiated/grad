@@ -14392,11 +14392,8 @@ paths:
       parameters:
         - schema:
             type: string
-            minLength: 1
-            maxLength: 200
-            pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
           required: false
-          description: Match this exact project slug in the workspace.
+          description: Match this exact project slug in the workspace. Legacy names that are not slugs match no projects.
           name: name
           in: query
       responses:

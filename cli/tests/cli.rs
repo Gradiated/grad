@@ -8662,6 +8662,8 @@ fn workspace_project_page_hints_keep_the_effective_scope() {
             ("exp-a", vec![], "--project exp-a"),
             ("exp-a", vec!["--all-projects"], "--all-projects"),
             ("missing", vec![], "--all-projects"),
+            ("Default project", vec![], "--all-projects"),
+            (" exp-a ", vec![], "--project exp-a"),
             ("missing", vec!["--project", "exp-a"], "--project exp-a"),
         ] {
             let mut cmd = sb.grad(Some(&srv.url));
@@ -8928,6 +8930,19 @@ fn workspace_project_discovery() {
     assert_eq!(current(), "No project configured.");
     std::fs::write(sb.path("repo/grad.toml"), "[project]\nname='repo'").unwrap();
     assert_eq!(current(), "repo");
+    std::fs::write(
+        nested.join("grad.toml"),
+        "[project]\nname='Default project'",
+    )
+    .unwrap();
+    assert_eq!(current(), "Default project");
+    std::fs::write(nested.join("train.py"), "").unwrap();
+    let mut submit = sb.grad(None);
+    submit.current_dir(&nested).env_remove("GRAD_PROJECT");
+    let invalid = run(submit, &["run", "train.py"]);
+    assert!(invalid.stderr.contains("lowercase"), "{}", invalid.stderr);
+    std::fs::remove_file(nested.join("grad.toml")).unwrap();
+
     let mut blank = sb.grad(None);
     blank.current_dir(&nested).env("GRAD_PROJECT", "  ");
     assert_eq!(run(blank, &["projects", "current"]).stdout.trim(), "repo");

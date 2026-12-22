@@ -285,6 +285,10 @@ async fn exercise(url: String) {
         api.get("/v1/projects?name=unknown").await["projects"],
         json!([])
     );
+    assert_eq!(
+        api.get("/v1/projects?name=Default%20project").await,
+        json!({"projects":[]})
+    );
     api.post("/v1/projects", &json!({"name":"line\u{2028}break"}), 422)
         .await;
     assert_eq!(

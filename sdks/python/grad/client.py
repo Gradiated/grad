@@ -70,12 +70,9 @@ class Grad:
         _env: Mapping[str, str] | None = None,
     ) -> None:
         env = os.environ if _env is None else _env
-        env_project = env.get("GRAD_PROJECT", "")
-        self.project = project if project is not None else (env_project if env_project.strip() else None)
-        if self.project is not None and (
-            len(self.project) > 200 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.project)
-        ):
-            raise GradConfigError("Use a project slug of up to 200 lowercase letters and digits with single hyphens between words.")
+        self.project = project if project is not None else (env.get("GRAD_PROJECT", "").strip() or None)
+        if project is not None:
+            self._validate_project(project)
         self._explicit_project = project is not None or env.get("GRAD_PROJECT_EXPLICIT") == "1"
         self._allow_legacy_projects = env.get("GRAD_ALLOW_LEGACY_PROJECTS") == "1"
         self._config = resolve_config(api_key=api_key, base_url=base_url, profile=profile, config_path=config_path, env=_env)
@@ -105,9 +102,15 @@ class Grad:
         self.trainers = Trainers(self)
         self.usage = r.Usage(self)
 
+    @staticmethod
+    def _validate_project(project: str) -> None:
+        if len(project) > 200 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", project):
+            raise GradConfigError("Use a project slug of up to 200 lowercase letters and digits with single hyphens between words.")
+
     def _submission_project(self) -> str | None:
         if self.project is None:
             return None
+        self._validate_project(self.project)
 
         # Normal environment selections travel directly with the request.
         # Only probe when the response can change how we handle a legacy server.

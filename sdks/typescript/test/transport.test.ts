@@ -2,6 +2,7 @@ import { inspect } from "node:util";
 import { describe, expect, it, vi } from "vitest";
 
 import { Grad } from "../src/client.js";
+import { ApiClient } from "../src/generated/client.js";
 import * as errors from "../src/errors.js";
 import {
   APIConnectionError,
@@ -209,6 +210,18 @@ describe("retries", () => {
     const unkeyed = new FakeServer().on("POST", "/v1/runs", busy, json({}));
     await expect(transport(unkeyed).json({ method: "POST", path: "/v1/runs", json: {} })).rejects.toBeInstanceOf(errors.ConflictError);
     expect(unkeyed.calls).toHaveLength(1);
+  });
+
+  it("ignores caller keys on project creation and does not replay a 500", async () => {
+    const server = new FakeServer().on("POST", "/v1/projects", json({}, 500), json({}, 409));
+    const api = new ApiClient(transport(server));
+
+    await expect(api.createProject({ name: "trial" }, {
+      idempotencyKey: "mine", headers: { "Idempotency-Key": "other" },
+    })).rejects.toBeInstanceOf(ServerError);
+
+    expect(server.calls).toHaveLength(1);
+    expect(server.calls[0]?.headers.has("Idempotency-Key")).toBe(false);
   });
 
   it("does not retry 4xx", async () => {

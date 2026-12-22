@@ -2877,7 +2877,7 @@ type ListIntegrationsResponse struct {
 
 // ListProjectsParams holds the query and header parameters of ListProjects.
 type ListProjectsParams struct {
-	// Name Match this exact project slug in the workspace.
+	// Name Match this exact project slug in the workspace. Legacy names that are not slugs match no projects.
 	Name *string
 }
 
