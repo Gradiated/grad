@@ -872,13 +872,30 @@ fn refresh_resource<'a>(server: &'a str, saved: Option<&'a str>) -> &'a str {
     if matches_resource(server, resource) {
         return resource;
     }
-    // Older, independently configured values can still include the API suffix.
-    let resource = resource.trim_end_matches('/');
-    resource.strip_suffix("/v1").unwrap_or(resource)
+    // Only interpret /v1 as a legacy API suffix when removing it recovers
+    // the profile server. Independent issuer identifiers are opaque.
+    let trimmed = resource.trim_end_matches('/');
+    if let Some(root) = trimmed.strip_suffix("/v1") {
+        if matches_resource(server, root) {
+            return root;
+        }
+        // A server configured with //v1 retains the separator at login.
+        let with_separator = &trimmed[..root.len() + 1];
+        if matches_resource(server, with_separator) {
+            return with_separator;
+        }
+    }
+    resource
 }
 
 fn inference_resource(server: &str, saved: Option<&str>) -> String {
-    format!("{}/inference", refresh_resource(server, saved))
+    let resource = refresh_resource(server, saved);
+    let prefix = if matches_resource(server, resource) {
+        resource
+    } else {
+        resource.trim_end_matches('/')
+    };
+    format!("{prefix}/inference")
 }
 
 /// Flow B: RFC 8628 Device Authorization Grant.
@@ -2343,6 +2360,24 @@ mod tests {
     }
 
     #[test]
+    fn refresh_preserves_independent_issuer_resources() {
+        let server = "https://training.example/TeamA";
+        for saved in [
+            "https://training.example/TeamA/",
+            "https://issuer.example/TeamA/",
+            "https://issuer.example/TeamA/v1",
+            "https://issuer.example/TeamA/v1/",
+            "https://training.example/Other/v1",
+        ] {
+            assert_eq!(refresh_resource(server, Some(saved)), saved);
+            assert_eq!(
+                inference_resource(server, Some(saved)),
+                format!("{}/inference", saved.trim_end_matches('/'))
+            );
+        }
+    }
+
+    #[test]
     fn inference_keeps_the_device_grant_separator() {
         let server = "https://training.example/TeamA";
         let saved = "HTTPS://training.example/TeamA/";
@@ -2357,6 +2392,10 @@ mod tests {
         );
         assert_eq!(
             inference_resource(&granted, Some(saved)),
+            "HTTPS://training.example/TeamA//inference"
+        );
+        assert_eq!(
+            inference_resource(&granted, Some("HTTPS://training.example/TeamA/v1/")),
             "HTTPS://training.example/TeamA//inference"
         );
         for independent in [

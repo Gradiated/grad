@@ -2313,7 +2313,7 @@ fn check_sdk_rotation_with_expiry(expires_at: Option<&str>, rejection: fn() -> R
         ("POST", "/oauth/token") => {
             let form = form_map(r);
             assert_eq!(form["refresh_token"], "rt_initial");
-            assert_eq!(form["resource"], "HTTPS://training.example/TeamA");
+            assert_eq!(form["resource"], "HTTPS://training.example/TeamA/v1/");
             Reply::json(
                 200,
                 json!({"access_token":"grada_rotated","refresh_token":"rt_next","expires_in":3600,"token_type":"Bearer"}),
@@ -2333,7 +2333,7 @@ fn check_sdk_rotation_with_expiry(expires_at: Option<&str>, rejection: fn() -> R
     let mut profile = json!({
         "base_url":srv.url.replace("http:", "HtTp:"), "access_token":"grada_old","refresh_token":"rt_initial",
         "token_endpoint":format!("{}/oauth/token",srv.url), "oauth_client_id":"grad-cli","oauth_scope":"training offline_access",
-        "oauth_resource":"HTTPS://training.example/TeamA","oauth_session_id":"session-a"
+        "oauth_resource":"HTTPS://training.example/TeamA/v1/","oauth_session_id":"session-a"
     });
     if let Some(expiry) = expires_at {
         profile["expires_at"] = json!(expiry);
