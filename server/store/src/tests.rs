@@ -4370,3 +4370,120 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     drop(client);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    let c = s.client().await.unwrap();
+    c.batch_execute("
+      CREATE TABLE grad_jobs(id text PRIMARY KEY, workspace_id text, kind text);
+      INSERT INTO grad_jobs VALUES ('r','a','train'),('t','a','trainer'),('x','b','train'),('e','a','eval');
+      CREATE TABLE grad_artifacts(id text, workspace_id text, run_id text, trainer_id text, source_id text, manifest jsonb);
+      INSERT INTO grad_artifacts VALUES ('ck','a','r',null,null,null),('export','a',null,null,null,
+          '{\"provenance\":{\"source\":\"trainer\",\"trainer_id\":\"t\"}}'),('upload','a',null,null,null,null);
+    ").await.unwrap();
+    c.batch_execute(include_str!(
+        "../../api/migrations/0043_project_membership.sql"
+    ))
+    .await
+    .unwrap();
+    let original = s.resolve_project("a", None).await.unwrap().unwrap();
+    let other = s.resolve_project("b", None).await.unwrap().unwrap();
+    assert_ne!(original, other);
+    assert!(s.move_run("a", "r", &other).await.is_err());
+    assert!(!s.move_run("b", "r", &other).await.unwrap());
+    let (p, replayed) = s
+        .create_project("a", "Two", Some("key"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!replayed);
+    assert_eq!(
+        s.create_project("a", "Two", Some("key")).await.unwrap(),
+        Some((p.clone(), true))
+    );
+    assert!(matches!(
+        s.create_project("a", "Three", Some("key")).await,
+        Err(StoreError::IdempotencyReused)
+    ));
+    assert!(matches!(
+        s.resolve_project("a", None).await,
+        Err(StoreError::ProjectRequired)
+    ));
+    assert!(s
+        .move_run("a", "r", p["id"].as_str().unwrap())
+        .await
+        .unwrap());
+    c.batch_execute(
+        "INSERT INTO grad_artifacts(id,workspace_id,run_id,source_id) VALUES
+         ('promoted','a','r','ck'),('fresh','a','r',null)",
+    )
+    .await
+    .unwrap();
+    let origins: Value = c
+        .query_one(
+            "SELECT jsonb_object_agg(id,source_project_id) FROM grad_artifacts",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        origins,
+        json!({"ck":original,"export":original,"upload":null,"promoted":original,"fresh":p["id"]})
+    );
+    assert!(c
+        .execute("UPDATE grad_jobs SET project_id=NULL WHERE id='t'", &[])
+        .await
+        .is_err());
+    let ambiguous = c
+        .execute(
+            "INSERT INTO grad_jobs VALUES ('ambiguous','a','train')",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ambiguous.code().unwrap().code(), "GR001");
+    assert!(s.projects("new", None).await.unwrap().is_empty());
+    assert_eq!(
+        s.resolve_project("new", Some("Research")).await.unwrap(),
+        None
+    );
+    let (research, replayed) = s
+        .create_project("new", "Research", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!replayed);
+    assert_eq!(
+        s.projects("new", None).await.unwrap(),
+        vec![research.clone()]
+    );
+    assert_eq!(
+        s.resolve_project("new", None).await.unwrap().as_deref(),
+        research["id"].as_str()
+    );
+    assert!(s.resolve_project("empty", None).await.unwrap().is_none());
+    assert!(s.projects("empty", None).await.unwrap().is_empty());
+    c.batch_execute("BEGIN; INSERT INTO grad_jobs VALUES ('rollback','empty','train'); ROLLBACK;")
+        .await
+        .unwrap();
+    assert!(s.projects("empty", None).await.unwrap().is_empty());
+    let insert = |id: &'static str| async move {
+        let db = s.client().await.unwrap();
+        db.query_one(
+            "INSERT INTO grad_jobs VALUES ($1,'empty','train') RETURNING project_id",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let (a, b) = tokio::join!(insert("first"), insert("second"));
+    assert_eq!(a, b);
+    drop(c);
+    db.cleanup().await;
+}

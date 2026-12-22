@@ -15,9 +15,9 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use super::{
-    cmp_created_newest_first, in_range, more_hint, on_interrupt, page, positive, resolve_run,
-    resolve_run_or_trainer, resolve_run_or_trainer_to_change, resolve_run_to_change, Ctx,
-    ResolvedTarget,
+    cmp_created_newest_first, in_range, more_hint_with_flag, on_interrupt, page, positive,
+    resolve_run, resolve_run_or_trainer, resolve_run_or_trainer_to_change, resolve_run_to_change,
+    Ctx, ResolvedTarget,
 };
 use crate::cli::{CheckpointsCmd, RunListKind, RunSpecArgs, RunsCmd, TrainArgs};
 use crate::output::{
@@ -621,11 +621,12 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
         .join(", ")
 }
 
-pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
+async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
     let mut req = build_request(&spec)?;
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, true)?;
     let c = ctx.client().await?;
+    req.project = super::projects::submission(ctx, &c, spec.project, spec.file.as_deref()).await?;
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
     }
@@ -664,9 +665,10 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         if request.max_cost_usd.is_some() {
             return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
         }
+        let project = super::projects::selection(a.spec.project, a.spec.file.as_deref())?;
         return crate::direct::run(
             ctx,
-            json!({"action":"train","device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
+            json!({"action":"train","project":project,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
         ).await;
     }
     if a.plan {
@@ -676,6 +678,8 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
+    req.project =
+        super::projects::submission(ctx, &c, a.spec.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
@@ -1963,52 +1967,104 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
         RunsCmd::List {
+            project,
+            all_projects,
             kind,
             samples,
             status,
             search,
             page: p,
         } => {
-            let mut runs_page: Page<Run> = Page::default();
-            let mut trainers_page: Page<Trainer> = Page::default();
-            let mut fetched_runs = false;
-            let mut fetched_trainers_primary = false;
+            let explicit = project.is_some();
+            let selected = if all_projects {
+                None
+            } else {
+                super::projects::listing_selection(ctx, project)?
+            };
+            let project_id =
+                super::projects::listing_project_id(ctx, &c, selected.as_deref(), explicit).await?;
+            let mut project_id = project_id.as_deref();
+            let (runs_page, trainers_page, fetched_runs, fetched_trainers_primary) = loop {
+                let mut runs_page: Page<Run> = Page::default();
+                let mut trainers_page: Page<Trainer> = Page::default();
+                let mut fetched_runs = false;
+                let mut fetched_trainers_primary = false;
 
-            if matches!(kind, RunListKind::All | RunListKind::Managed) {
-                if let Some(managed_statuses) = managed_status_filters(&status) {
-                    let filter = RunFilter {
-                        status: managed_statuses,
-                        search: search.clone(),
-                    };
-                    runs_page = c.runs().list(&filter, &page(&p)).await?;
-                    fetched_runs = true;
-                }
-            }
-
-            if matches!(kind, RunListKind::All | RunListKind::Interactive)
-                && statuses_could_match_trainer(&status)
-            {
-                let primary = kind == RunListKind::Interactive || !fetched_runs;
-                if primary {
-                    trainers_page = c.trainers().list(search.as_deref(), &page(&p)).await?;
-                    fetched_trainers_primary = true;
-                } else if p.cursor.is_none() {
-                    let tp = ListParams {
-                        limit: p.limit,
-                        cursor: None,
-                    };
-                    match c.trainers().list(search.as_deref(), &tp).await {
-                        Ok(pg) => trainers_page = pg,
-                        Err(
-                            SdkError::NotFound(_)
-                            | SdkError::PermissionDenied(_)
-                            | SdkError::FeatureUnavailable(_),
-                        ) => {}
-                        Err(e) => return Err(e.into()),
+                if matches!(kind, RunListKind::All | RunListKind::Managed) {
+                    if let Some(managed_statuses) = managed_status_filters(&status) {
+                        let filter = RunFilter {
+                            status: managed_statuses,
+                            search: search.clone(),
+                        };
+                        runs_page = c
+                            .runs()
+                            .list_in_project(&filter, &page(&p), project_id)
+                            .await?;
+                        fetched_runs = true;
                     }
                 }
-            }
 
+                if matches!(kind, RunListKind::All | RunListKind::Interactive)
+                    && statuses_could_match_trainer(&status)
+                {
+                    let primary = kind == RunListKind::Interactive || !fetched_runs;
+                    if primary {
+                        trainers_page = c
+                            .trainers()
+                            .list_in_project(search.as_deref(), &page(&p), project_id)
+                            .await?;
+                        fetched_trainers_primary = true;
+                    } else if p.cursor.is_none() {
+                        let tp = ListParams {
+                            limit: p.limit,
+                            cursor: None,
+                        };
+                        match c
+                            .trainers()
+                            .list_in_project(search.as_deref(), &tp, project_id)
+                            .await
+                        {
+                            Ok(pg) => trainers_page = pg,
+                            Err(
+                                SdkError::NotFound(_)
+                                | SdkError::PermissionDenied(_)
+                                | SdkError::FeatureUnavailable(_),
+                            ) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+
+                if let Some(expected) = project_id {
+                    let mut projects = runs_page
+                        .data
+                        .iter()
+                        .map(|run| run.project_id.as_deref())
+                        .chain(
+                            trainers_page
+                                .data
+                                .iter()
+                                .map(|trainer| trainer.project_id.as_deref()),
+                        );
+                    if projects.any(|id| id != Some(expected)) {
+                        if explicit {
+                            return Err(CliError::general("project_filter_unsupported", "The server did not honor the project filter. Retry after the upgrade or use --all-projects to list the workspace."));
+                        }
+                        out.warn("The server did not honor the project filter. Showing all runs.");
+                        // Either endpoint can be on an older replica. Refetch both
+                        // pages so a filtered page is never mixed with an unfiltered one.
+                        project_id = None;
+                        continue;
+                    }
+                }
+
+                break (
+                    runs_page,
+                    trainers_page,
+                    fetched_runs,
+                    fetched_trainers_primary,
+                );
+            };
             let raw_runs_len = runs_page.data.len();
             let raw_trainers_len = trainers_page.data.len();
             let (visible_trainers, hidden_samples) =
@@ -2020,29 +2076,41 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             };
             let items = merge_unified_items(runs_page.data, visible_trainers, limit);
 
+            // Keep the effective scope even if discovery fell back to the workspace.
+            let project_flag = match (selected.as_deref(), project_id) {
+                (Some(name), Some(_)) => Some(format!("--project={name}")),
+                _ if all_projects || selected.is_some() => Some("--all-projects".to_owned()),
+                _ => None,
+            };
             let (next_cursor, trainers_next_cursor) = if fetched_trainers_primary {
-                more_hint(
+                more_hint_with_flag(
                     out,
                     "/v1/trainers",
                     &p,
                     raw_trainers_len,
                     trainers_page.next_cursor.as_deref(),
+                    project_flag.as_deref(),
                 )?;
                 (trainers_page.next_cursor, None)
             } else {
                 if fetched_runs {
-                    more_hint(
+                    more_hint_with_flag(
                         out,
                         "/v1/runs",
                         &p,
                         raw_runs_len,
                         runs_page.next_cursor.as_deref(),
+                        project_flag.as_deref(),
                     )?;
                 }
                 if let Some(tc) = &trainers_page.next_cursor {
+                    let mut args = vec!["runs", "list", "--kind", "interactive", "--cursor", tc];
+                    if let Some(flag) = &project_flag {
+                        args.push(flag);
+                    }
                     out.note(format!(
-                        "more interactive sessions: grad runs list --kind interactive --cursor {}",
-                        tc
+                        "more interactive sessions: {}",
+                        grad_command(&ctx.global, &args)
                     ));
                 }
                 (runs_page.next_cursor, trainers_page.next_cursor)

@@ -969,6 +969,8 @@ pub struct SampleDelta {
 /// A new trainer's settings (`max_cost_usd` is required; the rest default on the server).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrainerOptions {
+    /// Project name in the active workspace.
+    pub project: Option<String>,
     /// A hard cap: an op that could pass it is refused before it runs.
     pub max_cost_usd: f64,
     /// Operating mode (`Train` default, or `Sample` for a sample-only session with no optimizer/grads).
@@ -1184,6 +1186,9 @@ impl TrainerOptions {
         }
         if let Some(v) = self.total_steps {
             body.insert("total_steps".into(), json!(v));
+        }
+        if let Some(v) = &self.project {
+            body.insert("project".into(), json!(v));
         }
         if let Some(v) = &self.name {
             body.insert("name".into(), json!(v));

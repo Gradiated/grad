@@ -1640,9 +1640,21 @@ impl Runs<'_> {
 
     /// Runs matching `f`, newest first (one page).
     pub async fn list(&self, f: &RunFilter, p: &ListParams) -> Result<Page<Run>> {
+        self.list_in_project(f, p, None).await
+    }
+
+    pub async fn list_in_project(
+        &self,
+        f: &RunFilter,
+        p: &ListParams,
+        project_id: Option<&str>,
+    ) -> Result<Page<Run>> {
         get(
             self.c,
-            Req::get("/v1/runs").query(f.query()).query(p.query()),
+            Req::get("/v1/runs")
+                .opt_param("project_id", project_id)
+                .query(f.query())
+                .query(p.query()),
         )
         .await
     }
@@ -2525,9 +2537,19 @@ impl Trainers<'_> {
     /// Trainers whose name contains `search` (any case) or whose id is exactly it,
     /// newest first (one page).
     pub async fn list(&self, search: Option<&str>, p: &ListParams) -> Result<Page<Trainer>> {
+        self.list_in_project(search, p, None).await
+    }
+
+    pub async fn list_in_project(
+        &self,
+        search: Option<&str>,
+        p: &ListParams,
+        project_id: Option<&str>,
+    ) -> Result<Page<Trainer>> {
         get(
             self.c,
             Req::get("/v1/trainers")
+                .opt_param("project_id", project_id)
                 .opt_param("q", search)
                 .query(p.query()),
         )

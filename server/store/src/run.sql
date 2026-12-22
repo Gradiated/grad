@@ -1,5 +1,5 @@
 SELECT jsonb_build_object(
-    'id',j.id, 'workspace_id',j.workspace_id, 'name',r.name,
+    'id',j.id, 'project_id',j.project_id, 'workspace_id',j.workspace_id, 'name',r.name,
     'dataset_id',r.dataset_id, 'dataset_name',r.dataset_name, 'dataset_version',r.dataset_version,
     'recipe_kind',r.recipe_kind, 'status',j.status,
     'resolved_config', (r.resolved_config - 'max_seq_len') ||
