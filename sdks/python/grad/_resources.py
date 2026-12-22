@@ -1463,7 +1463,7 @@ class Runs(_Resource):
                     on_status(current)
 
         def terminal() -> bool:
-            return run is not None and run.status in TERMINAL_RUN_STATUSES
+            return run is not None and run.status in TERMINAL_RUN_STATUSES and run.phase != "stopping"
 
         # A rate limit on the status endpoint must not delay event delivery.
         next_status_at = self._clock.monotonic()
@@ -1543,11 +1543,9 @@ class Runs(_Resource):
         if on_event is not None or on_metric is not None or reporter is not None:
             try:
                 if reporter is not None or on_status is not None:
-                    start = read_status(deadline, retry=False)
-                    if start is not None:
-                        status_changed(start)
-                        if reporter is not None:
-                            reporter.start(start)
+                    refresh_status()
+                    if reporter is not None and run is not None:
+                        reporter.start(run)
                 for event in wait_events():
                     if reporter is not None:
                         reporter.event(event)
@@ -1561,18 +1559,18 @@ class Runs(_Resource):
                     elif (
                         isinstance(event, PhaseEvent)
                         and on_status is not None
-                        and (run is None or run.status not in {"completed", "failed", "cancelled"})
+                        and (run is None or run.phase == "stopping" or run.status not in {"completed", "failed", "cancelled"})
                     ):
                         refresh_status()
             except PollExpired as exc:
-                if run is None or run.status not in TERMINAL_RUN_STATUSES:
+                if not terminal():
                     raise timed_out() from exc
             finally:
                 if reporter is not None:
                     reporter.close()
         backoff = h.Backoff(poll_interval)
         delay = 0.0
-        while run is None or run.status not in TERMINAL_RUN_STATUSES:
+        while run is None or not terminal():
             delay = max(delay, next_status_at - self._clock.monotonic())
             if delay > 0:
                 self._sleep(delay, deadline)

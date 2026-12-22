@@ -49,7 +49,7 @@ class CheckpointForkLiveTests(_LiveCase):
                 projects = list(pool.map(lambda _: client.projects.create("demo", repository="org/repo", directory="examples/demo"), range(4)))
             project = projects[0]["id"]
             self.assertEqual({row["id"] for row in projects}, {project})
-            client.projects.create("Second project")
+            client.projects.create("second-project")
             launch = {"id": "test-launch", "files": {"train.py": "print('private')"}}
             with client.trainers.create(LLM, max_cost_usd=1, adapter=grad.adapters.LoRA(4, alpha=8), project_id=project, launch=launch) as parent:
                 self.assertEqual(parent.project_id, project)

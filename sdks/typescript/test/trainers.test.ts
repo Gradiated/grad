@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   Artifact,
@@ -17,7 +17,8 @@ import {
   type ChatMessage,
 } from "../src/index.js";
 import type { SampledAssistantMessage } from "../src/generated/models.js";
-import { CODEC } from "../src/generated/client.js";
+import { TemporaryLoginError } from "../src/polling.js";
+import { ApiClient, CODEC } from "../src/generated/client.js";
 import { convertKeys } from "../src/transport.js";
 import { FakeServer, json, makeGrad, wire, type Call } from "./helpers.js";
 
@@ -239,6 +240,24 @@ describe("Trainer", () => {
     expect(await created.result()).toMatchObject({ loss: 1.25 });
     await next.result();
     expect(fake.ops.map((o) => o.seq)).toEqual([1, 2]);
+  });
+
+  it("reconciles a login failure on retry after the first POST landed", async () => {
+    const { fake, grad } = setup();
+    const trainer = await grad.trainers.create({ model: "test/tiny-qwen3", maxCostUsd: 5 });
+    const send = ApiClient.prototype.trainerForwardBackward;
+    const spy = vi.spyOn(ApiClient.prototype, "trainerForwardBackward").mockImplementationOnce(async function (this: ApiClient, ...args) {
+      await send.apply(this, args);
+      throw new TemporaryLoginError();
+    });
+
+    try {
+      await expect(trainer.forwardBackward([{ tokens: [1, 2] }]).result()).resolves.toMatchObject({ loss: 1.25 });
+      await trainer.optimStep(optim.adamW({ lr: 1e-4 })).result();
+      expect(fake.ops.map((o) => o.seq)).toEqual([1, 2]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("a 409 seq_conflict (a second client) is that future's error", async () => {
