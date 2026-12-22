@@ -39,7 +39,7 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && node embed-windows-program.mjs",
+    "build": "tsc -p tsconfig.build.json && node embed-lookup-program.mjs",
     "check": "tsc --noEmit && vitest run --coverage",
     "test": "vitest run",
     "coverage": "vitest run --coverage",

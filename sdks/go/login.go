@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// A local launch failure or a confirmed, empty EXIT_UNAVAILABLE preserves the cache.
+// A failure before confirmation or a confirmed, empty EXIT_UNAVAILABLE preserves the cache.
 var errTemporaryLogin = errors.New("temporary CLI login outage")
 
 func loginError() error {
@@ -160,7 +160,7 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 
 // A bare executable name on Windows can stop at ErrDot before reaching
 // the installed CLI. Search absolute PATH entries without a shell or PATHEXT.
-func windowsLoginCLI(path string, stat func(string) (os.FileInfo, error)) (string, error) {
+func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, error)) (string, error) {
 	cwd, err := stat(".")
 	if err != nil {
 		return "", err
@@ -193,27 +193,39 @@ func windowsLoginCLI(path string, stat func(string) (os.FileInfo, error)) (strin
 			}
 		}
 	}
+	name := "grad"
+	if windows {
+		name = "grad.exe"
+	}
 	for _, entry := range filepath.SplitList(path) {
 		if !filepath.IsAbs(entry) {
 			continue
 		}
-		original := filepath.Clean(entry)
+		original := entry
+		if windows {
+			original = filepath.Clean(entry)
+		}
 		dir, err := resolveLoginPath(original)
 		if err != nil || !filepath.IsAbs(dir) {
 			continue
 		}
-		target, err := resolveLoginPath(filepath.Join(dir, "grad.exe"))
-		if err != nil || !filepath.IsAbs(target) || !strings.EqualFold(filepath.Ext(target), ".exe") {
+		target, err := resolveLoginPath(filepath.Join(dir, name))
+		if err != nil || !filepath.IsAbs(target) || (windows && !strings.EqualFold(filepath.Ext(target), ".exe")) {
 			continue
 		}
 		// Still walk the original entry for junctions. Case normalization alone
 		// permits the same restricted-parent fallback as the resolved spelling.
-		if original != dir && !outsideCheckout(original, strings.EqualFold(original, dir)) {
+		if original != dir && !outsideCheckout(original, windows && strings.EqualFold(original, dir)) {
 			continue
 		}
 		targetDir := filepath.Dir(target)
 		if !outsideCheckout(dir, true) || (targetDir != dir && !outsideCheckout(targetDir, true)) {
 			continue
+		}
+		if !windows {
+			if _, err := exec.LookPath(target); err != nil {
+				continue
+			}
 		}
 		if info, err := stat(target); err == nil && info.Mode().IsRegular() {
 			return target, nil
@@ -225,13 +237,9 @@ func windowsLoginCLI(path string, stat func(string) (os.FileInfo, error)) (strin
 func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cli := "grad"
-	if runtime.GOOS == "windows" {
-		var err error
-		cli, err = windowsLoginCLI(os.Getenv("PATH"), os.Stat)
-		if err != nil {
-			return nil, err
-		}
+	cli, err := findLoginCLI(os.Getenv("PATH"), runtime.GOOS == "windows", os.Stat)
+	if err != nil {
+		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, cli, "__sdk-credential", "--profile="+profile, "--base-url="+baseURL, "--confirm")
 	cmd.Env = []string{"GRAD_SDK_PENDING_SESSION=" + session}
@@ -266,10 +274,10 @@ func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 
 func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) {
 	out, err := runLogin(baseURL, profile, session)
-	if out == nil {
+	if out == nil || out.confirmedAt.IsZero() {
 		return "", time.Time{}, errTemporaryLogin
 	}
-	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out.complete && !out.confirmedAt.IsZero() && out.data.Len() == 0 {
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out.complete && out.data.Len() == 0 {
 		return "", time.Time{}, errTemporaryLogin
 	}
 	var grant struct {

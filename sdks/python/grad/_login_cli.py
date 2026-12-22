@@ -45,6 +45,34 @@ def _outside_checkout(directory: str, resolved: str) -> bool:
     return True
 
 
+def _outside_checkout_tree(directory: str, resolved: str, parent: str) -> bool:
+    # Check the PATH entry, resolved directory and executable link target.
+    return (
+        _outside_checkout(directory, resolved)
+        and (directory == resolved or _outside_checkout(resolved, resolved))
+        and (parent == resolved or _outside_checkout(parent, parent))
+    )
+
+
+def _find_cli() -> str:
+    if os.name == "nt":
+        return _windows_cli(os.environ.get("PATH", ""))
+    for directory in os.get_exec_path():
+        if not os.path.isabs(directory):
+            continue
+        try:
+            target = os.path.realpath(os.path.join(directory, "grad"), strict=True)
+            if not os.path.isfile(target) or not os.access(target, os.X_OK):
+                continue
+            resolved = os.path.realpath(directory, strict=True)
+            parent = os.path.dirname(target)
+            if _outside_checkout_tree(directory, resolved, parent):
+                return target
+        except OSError:
+            continue
+    raise FileNotFoundError("Grad CLI unavailable")
+
+
 def _windows_cli(path: str) -> str:
     # Windows searches the working directory before PATH for bare executables.
     for entry in path.split(";"):
@@ -77,11 +105,7 @@ def _windows_cli(path: str) -> str:
                 if not target.lower().endswith(".exe"):
                     continue
                 parent = os.path.dirname(target)
-                if (
-                    _outside_checkout(directory, resolved)
-                    and (directory == resolved or _outside_checkout(resolved, resolved))
-                    and (parent == resolved or _outside_checkout(parent, parent))
-                ):
+                if _outside_checkout_tree(directory, resolved, parent):
                     return target
             except OSError:
                 # An inaccessible ancestor may conceal a checkout alias.
@@ -209,7 +233,7 @@ def _close_helper(child: subprocess.Popen[bytes]) -> None:
 
 def exchange(args: list[str], session: str, startup_deadline: float, authorize: Callable[[], float]) -> tuple[str, int]:
     """Probe first, then let the coordinator confirm this is still the active launch."""
-    executable = _windows_cli(os.environ.get("PATH", "")) if os.name == "nt" else "grad"
+    executable = _find_cli()
     if time.monotonic() >= startup_deadline:
         raise TimeoutError("timed out")
     child = None

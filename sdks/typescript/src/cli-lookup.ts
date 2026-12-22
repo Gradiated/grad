@@ -4,11 +4,13 @@ export const searchPath = (env: NodeJS.ProcessEnv) =>
 
 // This function runs in a separate Node process. Keep it independent of the
 // parent module, including any imports rewritten by a loader or a bundler.
-export const resolveWindowsCli = async (
+export const resolveCli = async (
   path: string,
-  { realpath, stat }: typeof import("node:fs/promises"),
+  fs: typeof import("node:fs/promises"),
   { dirname, isAbsolute, join, parse, relative, resolve, sep }: typeof import("node:path"),
+  windows: boolean,
 ): Promise<string> => {
+  const { realpath, stat } = fs;
   const cwd = process.cwd();
   const identity = await stat(cwd, { bigint: true });
 
@@ -36,14 +38,15 @@ export const resolveWindowsCli = async (
     }
   };
 
-  for (const entry of path.split(";")) {
-    const directory = entry.replace(/^"|"$/g, "");
+  for (const entry of path.split(windows ? ";" : ":")) {
+    const directory = windows ? entry.replace(/^"|"$/g, "") : entry;
     if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
     try {
-      const original = resolve(directory);
+      const original = windows ? resolve(directory) : directory;
       const dir = await realpath(original);
-      const target = await realpath(join(dir, "grad.exe"));
-      if (!/\.exe$/i.test(target)) continue;
+      const target = await realpath(join(dir, windows ? "grad.exe" : "grad"));
+      if (windows && !/\.exe$/i.test(target)) continue;
+      if (!windows) await fs.access(target, fs.constants.X_OK);
       // Check both sides of directory junctions and executable links.
       if (original !== dir && !(await outsideCheckout(original, false))) continue;
       if (!(await outsideCheckout(dir, true))) continue;

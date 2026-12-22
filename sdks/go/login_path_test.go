@@ -30,12 +30,12 @@ func TestWindowsLoginCLI(t *testing.T) {
 	t.Chdir(cwd)
 	sep := string(os.PathListSeparator)
 	local := strings.Join([]string{"", ".", "bin", cwd, nested, filepath.Join(root, "missing")}, sep)
-	if _, err := windowsLoginCLI(local, os.Stat); !errors.Is(err, exec.ErrNotFound) {
+	if _, err := findLoginCLI(local, true, os.Stat); !errors.Is(err, exec.ErrNotFound) {
 		t.Fatalf("expected no usable helper, got %v", err)
 	}
 	checkInstalled := func(t *testing.T, path string) {
 		t.Helper()
-		got, err := windowsLoginCLI(path+sep+bin, os.Stat)
+		got, err := findLoginCLI(path+sep+bin, true, os.Stat)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -68,7 +68,7 @@ func TestWindowsLoginCLI(t *testing.T) {
 				entry = mixed
 			}
 		}
-		got, err := windowsLoginCLI(nested+sep+entry, denied)
+		got, err := findLoginCLI(nested+sep+entry, true, denied)
 		want, resolveErr := resolveLoginPath(filepath.Join(installed, "grad.exe"))
 		if err != nil || resolveErr != nil || got != want {
 			t.Fatalf("expected verified external helper, got %q (%v)", got, err)
@@ -87,7 +87,7 @@ func TestWindowsLoginCLI(t *testing.T) {
 	t.Run("checkout directory link to external install", func(t *testing.T) {
 		alias := filepath.Join(cwd, "alias")
 		link(t, bin, alias)
-		if _, err := windowsLoginCLI(alias, os.Stat); !errors.Is(err, exec.ErrNotFound) {
+		if _, err := findLoginCLI(alias, true, os.Stat); !errors.Is(err, exec.ErrNotFound) {
 			t.Fatalf("expected checkout alias to be skipped, got %v", err)
 		}
 	})

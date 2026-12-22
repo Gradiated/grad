@@ -5,6 +5,7 @@ import errno
 import json
 import ntpath
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -386,7 +387,7 @@ class HelperTests(unittest.TestCase):
     def test_cli_unavailable_status_permits_bounded_fallback(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with (
-            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli._find_cli", return_value=sys.executable),
             patch("grad._login_cli._wait_for_ready"),
             patch("grad._login_cli.subprocess.Popen") as popen,
             patch("grad._login_cli._read_output", return_value=b""),
@@ -522,7 +523,7 @@ class HelperTests(unittest.TestCase):
         grant = """'{"access_token":"grada_fixture","expires_in":60}'"""
         login._args = ["-c", _CONFIRM + f"print({grant} + ' ' * 60000)"]
         popen = subprocess.Popen
-        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+        with patch("grad._login_cli._find_cli", return_value=sys.executable), patch(
             "grad._login_cli.subprocess.Popen", side_effect=lambda argv, **kw: popen([sys.executable, *argv[1:]], **kw)
         ), patch(
             "grad._login.threading.Thread", side_effect=AssertionError("threads unavailable")
@@ -541,7 +542,7 @@ class HelperTests(unittest.TestCase):
             self.assertIn("--confirm", argv)
             return popen([sys.executable, "-c", "raise SystemExit(2)"], **kwargs)
 
-        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+        with patch("grad._login_cli._find_cli", return_value=sys.executable), patch(
             "grad._login_cli.subprocess.Popen", side_effect=older_cli
         ) as exchange:
             with self.assertRaisesRegex(grad.GradConfigError, "grad --version.*upgrade the Grad CLI"):
@@ -552,7 +553,7 @@ class HelperTests(unittest.TestCase):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with (
             patch("grad._login_cli.sys", SimpleNamespace(platform="win32")),
-            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli._find_cli", return_value=sys.executable),
             patch("grad._login_cli.subprocess.Popen") as popen,
             patch("grad._login_cli._read_pipe", return_value=b"") as read,
         ):
@@ -567,7 +568,7 @@ class HelperTests(unittest.TestCase):
     @patch("grad._login_cli._wait_for_ready", new=lambda child, until: None)
     def test_failed_exchange_does_not_suggest_upgrading(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
-        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+        with patch("grad._login_cli._find_cli", return_value=sys.executable), patch(
             "grad._login_cli.subprocess.Popen"
         ) as popen, patch("grad._login_cli._read_output", return_value=b""):
             popen.return_value.returncode = 1
@@ -960,7 +961,7 @@ class HelperTests(unittest.TestCase):
             return popen.return_value
 
         with (
-            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli._find_cli", return_value=sys.executable),
             patch("grad._login_cli.subprocess.Popen", side_effect=slow_launch) as popen,
             patch("grad._login_cli._read_output") as read,
             patch("grad._login.time", clock),
@@ -1022,7 +1023,7 @@ class HelperTests(unittest.TestCase):
             patch("grad._login_cli._close_helper", side_effect=close),
             patch("grad._login.time", clock),
             patch("grad._login_cli.time", clock),
-            patch("grad._login_cli._windows_cli", return_value=sys.executable),
+            patch("grad._login_cli._find_cli", return_value=sys.executable),
             patch("grad._login_cli.subprocess.Popen") as popen,
             patch("grad._login_cli._wait_for_ready", side_effect=ready),
             patch("grad._login_cli._read_output", side_effect=read),
@@ -1058,7 +1059,7 @@ class HelperTests(unittest.TestCase):
             login._pending.until = time.monotonic() - 1
             return b"+"
 
-        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+        with patch("grad._login_cli._find_cli", return_value=sys.executable), patch(
             "grad._login_cli.subprocess.Popen"
         ) as popen, patch("grad._login_cli._read_pipe", side_effect=slow_probe):
             with self.assertRaises(grad.GradConfigError):
@@ -1085,7 +1086,7 @@ class HelperTests(unittest.TestCase):
             children.append(child)
             return child
 
-        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+        with patch("grad._login_cli._find_cli", return_value=sys.executable), patch(
             "grad._login_cli.subprocess.Popen", side_effect=launch
         ) as exchange, ThreadPoolExecutor(1) as pool:
             owner = pool.submit(login.token)
@@ -1118,7 +1119,7 @@ class HelperTests(unittest.TestCase):
             child.returncode = 0
             return b'{"access_token":"grada_new","expires_in":60}'
 
-        with patch("grad._login_cli._windows_cli", return_value=sys.executable), patch(
+        with patch("grad._login_cli._find_cli", return_value=sys.executable), patch(
             "grad._login_cli.subprocess.Popen"
         ) as exchange, patch("grad._login_cli._read_output", side_effect=slow_read), ThreadPoolExecutor(1) as pool:
             owner = pool.submit(login.token)
@@ -1212,6 +1213,28 @@ class HelperTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "uses the shared shell fixture")
 class CliLoginTests(unittest.TestCase):
+    def setUp(self):
+        # Install the fixture outside the checkout, including when CI runs at the repo root.
+        self.bin = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        shutil.copy(Path(__file__).resolve().parents[3] / "spec/fixtures/auth/cli/grad", self.bin)
+        self.enterContext(patch.dict(os.environ, {"PATH": f"{self.bin}:{os.defpath}"}))
+
+    def test_only_external_absolute_executables_can_supply_login(self):
+        checkout = self.bin / "checkout"
+        nested = checkout / "tools"
+        nested.mkdir(parents=True)
+        alias = self.bin / "alias"
+        alias.mkdir()
+        for directory in (checkout, nested):
+            shutil.copy(self.bin / "grad", directory)
+        (alias / "grad").symlink_to(nested / "grad")
+        with contextlib.chdir(checkout):
+            os.environ["PATH"] = f":.:tools:{checkout}:{nested}:{alias}"
+            with self.assertRaises(FileNotFoundError):
+                _login_cli._find_cli()
+            os.environ["PATH"] += f":{self.bin}"
+            self.assertEqual(_login_cli._find_cli(), str(self.bin / "grad"))
+
     def test_fork_resets_inherited_login_locks(self):
         # Fork a single-threaded interpreter even when the suite runs in parallel.
         code = """
@@ -1378,12 +1401,11 @@ with login._lock, pending.helper_lock:
             self.assertIsNone(login._pending)
 
     def test_notebook_interrupt_allows_the_helper_to_finish_before_retry(self):
-        fake_cli = Path(__file__).resolve().parents[3] / "spec/fixtures/auth/cli"
         url = "https://training.example"
         login = CliLogin(url, "work", "fixture-session")
         with tempfile.TemporaryDirectory() as home, patch.dict(
             os.environ,
-            {"PATH": f"{fake_cli}:{os.defpath}", "TEST_GRAD_URL": url, "XDG_CONFIG_HOME": home},
+            {"PATH": f"{self.bin}:{os.defpath}", "TEST_GRAD_URL": url, "XDG_CONFIG_HOME": home},
             clear=True,
         ):
             def interrupt_once(child, until):
@@ -1396,7 +1418,6 @@ with login._lock, pending.helper_lock:
             self.assertEqual(login.token(), "grada_rejected")
 
     def test_expiry_retry_cache_and_key_precedence(self):
-        fake_cli = Path(__file__).resolve().parents[3] / "spec/fixtures/auth/cli"
         url = "https://training.example"
         seen = []
 
@@ -1412,7 +1433,7 @@ with login._lock, pending.helper_lock:
             patch.dict(
                 os.environ,
                 {
-                    "PATH": f"{fake_cli}:{os.defpath}",
+                    "PATH": f"{self.bin}:{os.defpath}",
                     "TEST_GRAD_URL": url,
                     "XDG_CONFIG_HOME": home,
                 },

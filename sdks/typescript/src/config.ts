@@ -22,7 +22,8 @@ const optStr = (value: unknown): string | undefined => {
 export const defaultConfigPath = async (): Promise<string | undefined> => {
   if (!isNode()) return undefined;
   const xdg = readEnv("XDG_CONFIG_HOME");
-  const home = readEnv("HOME") ?? readEnv("USERPROFILE");
+  // An explicitly empty HOME disables the CLI's USERPROFILE fallback.
+  const home = process.env.HOME ?? readEnv("USERPROFILE");
   if (xdg) {
     const { isAbsolute, parse } = await import("node:path");
     // Match the CLI. A Windows root without a drive or share is relative to the current drive.

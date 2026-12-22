@@ -189,6 +189,15 @@ describe("configuration", () => {
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
+  it("uses USERPROFILE only when HOME is absent", async () => {
+    delete process.env.XDG_CONFIG_HOME;
+    process.env.USERPROFILE = scratch();
+    process.env.HOME = "";
+    expect(await defaultConfigPath()).toBeUndefined();
+    delete process.env.HOME;
+    expect(await defaultConfigPath()).toBe(`${process.env.USERPROFILE}/.config/gradiated/config.json`);
+  });
+
   it("rejects malformed config files and base URLs loudly", async () => {
     delete process.env.GRADIATED_API_KEY;
     delete process.env.GRADIATED_BASE_URL;

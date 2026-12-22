@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { GradUsageError } from "./errors.js";
-import { searchPath } from "./windows-lookup.js";
-import { windowsLookupProgram } from "./windows-program.js";
+import { searchPath } from "./cli-lookup.js";
+import { lookupProgram } from "./lookup-program.js";
 
 const LOGIN_PHASE_MS = 65_000;
 const MAX_GRANT_SECONDS = 300;
@@ -89,12 +89,14 @@ export class CliLogin {
     if (!this.#waiters.size) this.#timer.unref();
   }
 
-  private async discoverWindowsCli(): Promise<string> {
+  private async discoverCli(): Promise<string> {
     const { execFile } = await import("node:child_process");
-    const env = { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot };
+    const env = process.platform === "win32"
+      ? { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot }
+      : { PATH: process.env.PATH ?? "" };
 
     return new Promise((resolve, reject) => {
-      const child = execFile(process.execPath, ["--input-type=module", "-"], { env, windowsHide: true }, (error, path) => {
+      const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { env, windowsHide: true }, (error, path) => {
         if (error || !path || performance.now() >= deadline) reject(loginError());
         else resolve(path);
       });
@@ -106,7 +108,7 @@ export class CliLogin {
       this.armTimer(stop);
       unref(child);
       child.stdin?.on("error", stop);
-      child.stdin?.end(windowsLookupProgram);
+      child.stdin?.end(lookupProgram);
     });
   }
 
@@ -114,7 +116,7 @@ export class CliLogin {
     let confirmedAt: number | undefined;
     try {
       const { execFile } = await import("node:child_process");
-      const cli = process.platform === "win32" ? await this.discoverWindowsCli() : "grad";
+      const cli = await this.discoverCli();
       const env = { ...process.env };
       for (const key of Object.keys(env)) {
         if (["GRADIATED_API_KEY", "GRAD_API_KEY", "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION"].includes(key.toUpperCase())) {

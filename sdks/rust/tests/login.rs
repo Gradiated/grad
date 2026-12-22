@@ -49,9 +49,11 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     env::set_var("TEST_GRAD_URL", &server.url);
     env::set_var(
         "PATH",
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../spec/fixtures/auth/cli:/bin:/usr/bin"
+        format!(
+            "{}:/bin:/usr/bin",
+            fs::canonicalize("../../spec/fixtures/auth/cli")
+                .unwrap()
+                .display()
         ),
     );
     let cli = Client::builder().without_sdk_login().build().unwrap();

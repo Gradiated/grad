@@ -25,7 +25,6 @@ struct Grant {
 
 // A restricted ancestor may deny metadata even for a traversable install.
 // Only compare canonical local paths on one drive, never aliases or shares.
-#[cfg(any(windows, test))]
 fn verified_local_install(dir: &Path, resolved: &Path, cwd: &Path) -> bool {
     let local = |path: &Path| {
         let name = path.to_str()?;
@@ -45,10 +44,10 @@ fn verified_local_install(dir: &Path, resolved: &Path, cwd: &Path) -> bool {
             .any(|(a, b)| a != b)
 }
 
-// Never let Windows search the caller's working directory for a helper.
+// Never search the caller's working directory for a helper.
 // Compare directory handles so junctions and alternate spellings count too.
-#[cfg(any(windows, test))]
-fn start_windows<T>(
+fn start_from_path<T>(
+    windows: bool,
     path: &std::ffi::OsStr,
     cwd: &Path,
     mut spawn: impl FnMut(&Path) -> std::io::Result<T>,
@@ -75,15 +74,10 @@ fn start_windows<T>(
             return None;
         }
         // Win32 collapses .. before traversing junctions. Keep verbatim paths intact.
-        let candidate = std::path::absolute(dir.join("grad.exe")).ok()?;
+        let candidate =
+            std::path::absolute(dir.join(if windows { "grad.exe" } else { "grad" })).ok()?;
         let dir = candidate.parent()?;
         let target = candidate.canonicalize().ok()?;
-        // Never select a batch script.
-        let name = target.file_name()?.to_ascii_lowercase();
-        if name.as_encoded_bytes().ends_with(b".cmd") || name.as_encoded_bytes().ends_with(b".bat")
-        {
-            return None;
-        }
         // Check both sides of directory junctions and executable links.
         let resolved = dir.canonicalize().ok()?;
         let parent = target.parent()?;
@@ -91,6 +85,15 @@ fn start_windows<T>(
             || !outside_checkout(dir, &resolved)
             || (dir != resolved && !outside_checkout(&resolved, &resolved))
             || (parent != resolved && !outside_checkout(parent, parent))
+        {
+            return None;
+        }
+        if !windows {
+            return Some(target);
+        }
+        // Never select a batch script.
+        let name = target.file_name()?.to_ascii_lowercase();
+        if name.as_encoded_bytes().ends_with(b".cmd") || name.as_encoded_bytes().ends_with(b".bat")
         {
             return None;
         }
@@ -104,7 +107,16 @@ fn start_windows<T>(
     });
     for candidate in candidates {
         match spawn(&candidate) {
-            Err(err) if err.raw_os_error() == Some(ERROR_BAD_EXE_FORMAT) => continue,
+            Err(err) if windows && err.raw_os_error() == Some(ERROR_BAD_EXE_FORMAT) => continue,
+            Err(err)
+                if !windows
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                continue
+            }
             result => return result.ok(),
         }
     }
@@ -128,18 +140,12 @@ fn start(args: [String; 2], session: String) -> Option<Child> {
             .kill_on_drop(true)
             .spawn()
     };
-    #[cfg(windows)]
-    {
-        start_windows(
-            &std::env::var_os("PATH")?,
-            &std::env::current_dir().ok()?,
-            spawn,
-        )
-    }
-    #[cfg(not(windows))]
-    {
-        spawn(Path::new("grad")).ok()
-    }
+    start_from_path(
+        cfg!(windows),
+        &std::env::var_os("PATH")?,
+        &std::env::current_dir().ok()?,
+        spawn,
+    )
 }
 
 async fn probe(child: &mut Child) -> Option<()> {
@@ -157,9 +163,11 @@ async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option
     // SDK timeout before authorizing rotation, regardless of launch latency.
     let grant = match timeout(limit, probe(child)).await {
         Ok(Some(())) => timeout(limit, read_grant(child)).await.ok().flatten(),
-        _ => None,
+        // The helper cannot check or rotate the session before confirmation.
+        _ => Some(Reply::Unavailable),
     };
-    if grant.is_none() {
+    // A completed exchange already waited for the child. Stop an incomplete one.
+    if child.id().is_some() {
         let _ = child.start_kill();
     }
     finish(grant);
@@ -172,7 +180,9 @@ async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option
 
 async fn read_grant(child: &mut Child) -> Option<Reply> {
     let confirmed = Instant::now();
-    child.stdin.take()?.write_all(b"!").await.ok()?;
+    if child.stdin.take()?.write_all(b"!").await.is_err() {
+        return Some(Reply::Unavailable);
+    }
     let mut output = Vec::new();
     child
         .stdout
@@ -406,12 +416,18 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    let (send, receive) = tokio::sync::oneshot::channel();
+    let (send, receive) = watch::channel(None);
+    let mut cache = Cache {
+        grant: Some(("cached".into(), Instant::now() + Duration::from_secs(25))),
+        pending: Some(receive),
+        ..Cache::default()
+    };
     exchange(&mut child, Duration::from_millis(25), move |grant| {
-        send.send(grant.is_none()).unwrap();
+        send.send(grant).unwrap();
     })
     .await;
-    assert!(receive.await.unwrap());
+    cache.settle();
+    assert_eq!(cache.usable(5).as_deref(), Some("cached"));
     assert!(child.id().is_none());
     assert!(!child.try_wait().unwrap().unwrap().success());
 }
@@ -431,6 +447,29 @@ fn restricted_parents_require_disjoint_verified_local_paths() {
         assert!(!verified_local_install(Path::new(dir), Path::new(dir), cwd));
     }
     assert!(!verified_local_install(bin, bin, Path::new(r"C:\")));
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_cli_skips_checkout_and_relative_paths() {
+    use std::{env::join_paths, fs, os::unix::fs::symlink};
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("checkout");
+    let nested = cwd.join("tools");
+    let bin = root.path().join("installed");
+    let alias = root.path().join("alias");
+    for dir in [&nested, &bin, &alias] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    for dir in [&cwd, &nested, &bin] {
+        fs::write(dir.join("grad"), b"").unwrap();
+    }
+    symlink(nested.join("grad"), alias.join("grad")).unwrap();
+    let path = join_paths([Path::new(""), Path::new("."), &cwd, &nested, &alias, &bin]).unwrap();
+    assert_eq!(
+        start_from_path(false, &path, &cwd, |p| Ok(p.to_owned())),
+        Some(bin.join("grad").canonicalize().unwrap())
+    );
 }
 
 #[test]
@@ -483,14 +522,15 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
         entries.push(link_helper("wrapper.BAT"));
         let native = link_helper("grad-native.bin");
         assert_eq!(
-            start_windows(native.as_os_str(), &cwd, select),
+            start_from_path(true, native.as_os_str(), &cwd, select),
             Some(native.join("grad.exe"))
         );
     }
-    assert!(start_windows(&join_paths(&entries).unwrap(), &cwd, select).is_none());
+    assert!(start_from_path(true, &join_paths(&entries).unwrap(), &cwd, select).is_none());
     #[cfg(windows)]
     assert_eq!(
-        start_windows(
+        start_from_path(
+            true,
             cwd.join("..").join("installed tools").as_os_str(),
             &cwd,
             select
@@ -499,7 +539,7 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
     );
     entries.push(bin.clone());
     assert_eq!(
-        start_windows(&join_paths(&entries).unwrap(), &cwd, select),
+        start_from_path(true, &join_paths(&entries).unwrap(), &cwd, select),
         Some(bin.join("grad.exe").canonicalize().unwrap())
     );
 }
@@ -521,7 +561,7 @@ fn windows_cli_only_retries_bad_executable_format() {
     let first = first.canonicalize().unwrap();
     let second = second.canonicalize().unwrap();
     for (error, expected) in [(193, Some(second.join("grad.exe"))), (5, None)] {
-        let launched = start_windows(&path, &cwd, |candidate| {
+        let launched = start_from_path(true, &path, &cwd, |candidate| {
             if candidate.starts_with(&first) {
                 Err(io::Error::from_raw_os_error(error))
             } else {

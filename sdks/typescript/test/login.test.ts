@@ -6,12 +6,34 @@ import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
 import { CliLogin } from "../src/login.js";
-import { resolveWindowsCli, searchPath } from "../src/windows-lookup.js";
-import { windowsLookupProgram } from "../src/windows-program.js";
+import { resolveCli, searchPath } from "../src/cli-lookup.js";
+import { lookupProgram } from "../src/lookup-program.js";
 import { Transport } from "../src/transport.js";
 
 const windowsCli = async (env: NodeJS.ProcessEnv) =>
-  resolveWindowsCli(searchPath(env), await import("node:fs/promises"), await import("node:path"));
+  resolveCli(searchPath(env), await import("node:fs/promises"), await import("node:path"), true);
+
+it.skipIf(process.platform === "win32")("only launches Unix helpers installed outside the working tree", async () => {
+  const root = mkdtempSync(join(tmpdir(), "grad-path-"));
+  const cwd = join(root, "checkout");
+  const nested = join(cwd, "bin");
+  const bin = join(root, "installed");
+  const alias = join(root, "alias");
+  try {
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(bin);
+    mkdirSync(alias);
+    for (const dir of [cwd, nested, bin]) writeFileSync(join(dir, "grad"), "", { mode: 0o700 });
+    symlinkSync(join(nested, "grad"), join(alias, "grad"));
+    const selected = execFileSync(process.execPath, ["--input-type=module", "-", process.platform], {
+      input: lookupProgram, cwd, encoding: "utf8", timeout: 5000,
+      env: { PATH: ["", ".", "bin", cwd, nested, alias, bin].join(":") },
+    });
+    expect(selected).toBe(realpathSync.native(join(bin, "grad")));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it("resolves the Windows helper only from absolute PATH entries outside the working directory", async () => {
   const root = mkdtempSync(join(tmpdir(), "grad-path-"));
@@ -103,21 +125,21 @@ it("keeps the packaged lookup independent of application transpiler helpers", as
   try {
     mkdirSync(dist);
     writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module" }));
-    copyFileSync(new URL("../embed-windows-program.mjs", import.meta.url), join(root, "embed-windows-program.mjs"));
-    for (const name of ["windows-lookup", "windows-program"]) {
+    copyFileSync(new URL("../embed-lookup-program.mjs", import.meta.url), join(root, "embed-lookup-program.mjs"));
+    for (const name of ["cli-lookup", "lookup-program"]) {
       const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8");
       writeFileSync(join(dist, name + ".js"), ts.transpileModule(source, {
         compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
       }).outputText);
     }
-    execFileSync(process.execPath, ["embed-windows-program.mjs"], { cwd: root });
-    const packaged = readFileSync(join(dist, "windows-program.js"), "utf8");
+    execFileSync(process.execPath, ["embed-lookup-program.mjs"], { cwd: root });
+    const packaged = readFileSync(join(dist, "lookup-program.js"), "utf8");
     // A loader may lower async functions to calls to a module-scoped __awaiter.
     const transformed = ts.transpileModule(packaged, {
       compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2016 },
     }).outputText;
     const program = execFileSync(process.execPath, ["--input-type=module", "-"], {
-      cwd: root, input: transformed + "\nprocess.stdout.write(windowsLookupProgram);",
+      cwd: root, input: transformed + "\nprocess.stdout.write(lookupProgram);",
     });
     const cwd = join(root, "checkout");
     const bin = join(root, "installed");
@@ -125,7 +147,7 @@ it("keeps the packaged lookup independent of application transpiler helpers", as
     mkdirSync(bin);
     writeFileSync(join(cwd, "grad.exe"), "");
     writeFileSync(join(bin, "grad.exe"), "");
-    const selected = execFileSync(process.execPath, ["--input-type=module", "-"], {
+    const selected = execFileSync(process.execPath, ["--input-type=module", "-", "win32"], {
       input: program, cwd, encoding: "utf8", timeout: 5000,
       env: { PATH: [cwd, bin].join(";"), SystemRoot: process.env.SystemRoot },
     });
@@ -149,9 +171,9 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
     const login = new CliLogin("https://training.example", "work", "fixture-session");
     const request = login.token();
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
-    expect(spawn.mock.calls[0]?.[1]).toEqual(["--input-type=module", "-"]);
+    expect(spawn.mock.calls[0]?.[1]).toEqual(["--input-type=module", "-", "win32"]);
     expect(readFile).not.toHaveBeenCalled();
-    expect(lookup.stdin.read().toString()).toBe(windowsLookupProgram);
+    expect(lookup.stdin.read().toString()).toBe(lookupProgram);
     await vi.advanceTimersByTimeAsync(64_900);
     spawn.mock.calls[0]?.[3](null, "C:/installed/grad.exe");
     await vi.advanceTimersByTimeAsync(200);
@@ -171,7 +193,8 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
 it("keeps a usable grant when the next helper exits before confirmation", async () => {
   const first = fakeChild();
   const second = fakeChild();
-  const spawn = vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second).mockImplementation(() => { throw new Error("offline"); });
+  const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(first)
+    .mockReturnValueOnce(fakeChild()).mockReturnValueOnce(second).mockImplementation(() => { throw new Error("offline"); });
   const platform = process.platform;
   try {
     Object.defineProperty(process, "platform", { value: "linux" });
@@ -179,12 +202,16 @@ it("keeps a usable grant when the next helper exits before confirmation", async 
     const login = new CliLogin("https://training.example", "work", "fixture-session");
     const request = login.token();
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    spawn.mock.calls[0]?.[3](null, "/bin/grad");
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
     first.stdout.write("+");
-    spawn.mock.calls[0]?.[3](null, '+{"access_token":"grada_test","expires_in":25}');
+    spawn.mock.calls[1]?.[3](null, '+{"access_token":"grada_test","expires_in":25}');
     await expect(request).resolves.toBe("grada_test");
     await expect(login.token()).resolves.toBe("grada_test");
-    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
-    spawn.mock.calls[1]?.[3](new Error("startup failed"), "");
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(3));
+    spawn.mock.calls[2]?.[3](null, "/bin/grad");
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(4));
+    spawn.mock.calls[3]?.[3](new Error("startup failed"), "");
     await new Promise((resolve) => setImmediate(resolve));
     await expect(login.token()).resolves.toBe("grada_test");
   } finally {

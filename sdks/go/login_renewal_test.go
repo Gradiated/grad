@@ -125,3 +125,29 @@ func TestRenewalFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginBeforeConfirmation(t *testing.T) {
+	root := t.TempDir()
+	checkout := filepath.Join(root, "checkout")
+	for _, dir := range []string{checkout, filepath.Join(checkout, "bin"), root} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "grad"), []byte("#!/bin/sh\nexit 2\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(checkout)
+	path := ":.:" + checkout + ":" + filepath.Join(checkout, "bin")
+	if _, err := findLoginCLI(path, false, os.Stat); err == nil {
+		t.Fatal("found a checkout-local helper")
+	}
+	t.Setenv("PATH", path+":"+root)
+	out, err := runLogin("https://training.example", "work", "fixture-session")
+	if out == nil || err == nil || !out.confirmedAt.IsZero() {
+		t.Fatal("expected helper to exit before confirmation")
+	}
+	if _, _, err := exchangeLogin("https://training.example", "work", "fixture-session"); err != errTemporaryLogin {
+		t.Fatal("startup failure must preserve a usable grant")
+	}
+}
