@@ -19,9 +19,14 @@ export const supportsCliLogin = async (): Promise<boolean> => {
   const { electron, bun, deno, nw } = process.versions;
   if (electron || bun || deno || nw || "pkg" in process) return false;
 
-  // Custom embedders can expose all of Node's runtime metadata.
+  // Other packagers can report isSea() === false. Check their launch
+  // arguments independently, including aliases used to launch the app.
+  const script = process.argv?.[1];
+  if (script && (script === process.execPath || (script === process.argv0 && /[\\/]/.test(script)))) return false;
+
+  // Re-executing an arbitrary renamed binary could restart an embedded app.
   const binary = process.execPath.split(/[\\/]/).pop() ?? "";
-  if (!/^node(?:js)?(?:-?\d+(?:\.\d+)*)?(?:_g|-debug)?(?:\.exe)?$/i.test(binary)) return false;
+  if (!/^node(?:js)?(?:-?v?\d+(?:\.\d+)*|-nightly|-canary)?(?:_g|-debug)?(?:\.exe)?$/i.test(binary)) return false;
 
   try {
     const sea = process.getBuiltinModule?.("node:sea");
@@ -35,9 +40,7 @@ export const supportsCliLogin = async (): Promise<boolean> => {
     return false;
   }
 
-  // Before node:sea, packaged apps repeat the executable as their script.
-  const script = process.argv?.[1];
-  return !script || (script !== process.execPath && script !== process.argv0);
+  return true;
 };
 
 const optStr = (value: unknown): string | undefined => {
@@ -137,7 +140,7 @@ export const validateBaseURL = (baseURL: string): void => {
 /** Suggest only credential sources available in this runtime. */
 export const missingKeyMessage = (baseURL: string, cliAvailable: boolean): string =>
   !cliAvailable
-    ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires standalone Node.js. For a local Grad stack, set \`GRADIATED_PROFILE=local\` or pass its loopback URL as \`baseURL\`.`
+    ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires a recognized standalone Node.js executable such as \`node\` or \`nodejs\`. Use an API key in packaged apps or with a custom executable name. For a local Grad stack, pass its loopback URL as \`baseURL\`.`
     : `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
 
 /** True when the URL points at this machine (local stacks often run without auth). */
