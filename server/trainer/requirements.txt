@@ -3,7 +3,7 @@
 #   requirements-cpu.lock (CPU torch from download.pytorch.org, Python 3.13, cpu image and CI)
 # Regenerate both with the uv commands in README.md.
 torch==2.15.0
-transformers==5.23.0
+transformers==5.25.0
 peft==0.21.3
 tokenizers==0.23.3
 safetensors==0.8.0
