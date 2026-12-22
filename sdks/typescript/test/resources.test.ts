@@ -189,7 +189,7 @@ describe("configuration", () => {
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
-  it.each(["electron", "bun", "deno", "nw", "pkg", "sea", "legacy-sea"])("avoids launching the %s host as Node for CLI login", async (host) => {
+  it.each(["electron", "bun", "deno", "nw", "pkg", "sea", "embedded", "legacy-sea", "legacy-alias", "early-sea"])("avoids launching the %s host as Node for CLI login", async (host) => {
     for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) delete process.env[key];
     const root = scratch();
     process.env.XDG_CONFIG_HOME = root;
@@ -199,13 +199,21 @@ describe("configuration", () => {
     writeFileSync(file, JSON.stringify({ profiles: { default: profile } }));
     const fetch = vi.fn(async () => new Response("{}"));
     const alias = path.resolve("link-to-app");
+    const binary = path.resolve(host === "embedded" ? "my-application" : "node-22");
+    const legacy = host.startsWith("legacy-");
+    if (legacy || host === "early-sea") {
+      vi.doMock("node:module", () => ({
+        isBuiltin: () => !legacy,
+        createRequire: () => () => ({ isSea: () => true }),
+      }));
+    }
     vi.stubGlobal("process", Object.create(process, {
       versions: { value: { ...process.versions, [host]: "1.0" } },
-      execPath: { value: path.resolve("node-22") },
+      execPath: { value: binary },
       ...(host === "pkg" ? { pkg: { value: {} } } : {}),
-      getBuiltinModule: { value: host === "legacy-sea" ? undefined : () => ({ isSea: () => host === "sea" }) },
+      getBuiltinModule: { value: legacy || host === "early-sea" ? undefined : () => ({ isSea: () => host === "sea" }) },
       argv0: { value: alias },
-      argv: { value: [process.execPath, host === "legacy-sea" ? alias : "script.js"] },
+      argv: { value: [binary, host === "legacy-sea" ? binary : host === "legacy-alias" ? alias : "script.js"] },
     }));
     try {
       const client = new Grad({ fetch });
@@ -217,6 +225,7 @@ describe("configuration", () => {
       writeFileSync(file, JSON.stringify({ profiles: { default: { ...profile, api_key: "grad_test" } } }));
       expect((await new Grad().config()).apiKeySource).toBe("config");
     } finally {
+      vi.doUnmock("node:module");
       vi.unstubAllGlobals();
     }
   });
@@ -237,10 +246,12 @@ describe("configuration", () => {
     const configPath = dir + path.sep + "." + path.sep + "config.json";
     expect((await new Grad({ configPath }).config()).apiKeySource).toBe("login");
     expect((await new Grad({ configPath: copy }).config()).apiKeySource).toBe("none");
-    for (const binary of ["node-22", "node-20.11.1", "custom-node-debug"]) {
+    for (const binary of ["node-22", "node-20.11.1", "nodejs22.1", "node_g", "node-debug.exe", "node"]) {
       vi.stubGlobal("process", Object.create(process, {
         execPath: { value: path.resolve(binary) },
-        getBuiltinModule: { value: undefined },
+        getBuiltinModule: { value: binary === "node" ? () => ({ isSea: () => false }) : undefined },
+        argv0: { value: "node" },
+        argv: { value: [process.execPath, binary === "node" ? "node" : "script.js"] },
       }));
       try {
         expect((await new Grad({ configPath }).config()).apiKeySource).toBe("login");

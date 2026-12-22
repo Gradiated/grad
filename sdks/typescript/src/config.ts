@@ -14,17 +14,30 @@ const isNode = (): boolean =>
 
 // Lookup re-executes process.execPath with a Node script on stdin. Embedded
 // runtimes can expose Node APIs while execPath starts the application itself.
-export const supportsCliLogin = (): boolean => {
+export const supportsCliLogin = async (): Promise<boolean> => {
   if (!isNode() || process.release?.name !== "node" || !process.execPath) return false;
   const { electron, bun, deno, nw } = process.versions;
   if (electron || bun || deno || nw || "pkg" in process) return false;
 
-  // Ask the runtime directly so a bundler does not need to resolve node:sea.
-  // Older Node versions repeat the executable as the script argument in a
-  // single-executable app. argv0 retains the invocation path through symlinks.
+  // Custom embedders can expose all of Node's runtime metadata.
+  const binary = process.execPath.split(/[\\/]/).pop() ?? "";
+  if (!/^node(?:js)?(?:-?\d+(?:\.\d+)*)?(?:_g|-debug)?(?:\.exe)?$/i.test(binary)) return false;
+
+  try {
+    const sea = process.getBuiltinModule?.("node:sea");
+    if (sea) return !sea.isSea();
+
+    // Node 20.12–20.15 has node:sea but no getBuiltinModule. Resolve the
+    // builtin at runtime so bundlers need not recognize it.
+    const { isBuiltin, createRequire } = await import("node:module");
+    if (isBuiltin("node:sea")) return !createRequire(process.execPath)("node:sea").isSea();
+  } catch {
+    return false;
+  }
+
+  // Before node:sea, packaged apps repeat the executable as their script.
   const script = process.argv?.[1];
-  if (script && (script === process.execPath || script === process.argv0)) return false;
-  return !process.getBuiltinModule?.("node:sea")?.isSea();
+  return !script || (script !== process.execPath && script !== process.argv0);
 };
 
 const optStr = (value: unknown): string | undefined => {
@@ -124,7 +137,7 @@ export const validateBaseURL = (baseURL: string): void => {
 /** Suggest only credential sources available in this runtime. */
 export const missingKeyMessage = (baseURL: string, cliAvailable: boolean): string =>
   !cliAvailable
-    ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires standalone Node.js. For a local Grad stack, select the local profile or pass its loopback URL.`
+    ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires standalone Node.js. For a local Grad stack, set \`GRADIATED_PROFILE=local\` or pass its loopback URL as \`baseURL\`.`
     : `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
 
 /** True when the URL points at this machine (local stacks often run without auth). */
