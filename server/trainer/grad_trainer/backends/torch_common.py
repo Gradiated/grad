@@ -10,7 +10,7 @@ import random
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -530,6 +530,24 @@ def load_named(params: dict[str, torch.nn.Parameter], directory: Path) -> None:
     with torch.no_grad():
         for name, param in params.items():
             param.copy_(loaded[name].to(param.device, param.dtype))
+
+
+@contextlib.contextmanager
+def accumulate_gradients(params: dict[str, torch.nn.Parameter]) -> Iterator[None]:
+    """Commit a trainer operation only after the whole backward pass succeeds."""
+    pending = {name: p.grad for name, p in params.items()}
+    for p in params.values():
+        p.grad = None
+    try:
+        yield
+        for name, p in params.items():
+            before = pending[name]
+            if before is not None:
+                p.grad = before if p.grad is None else p.grad.add_(before)
+    except BaseException:
+        for name, p in params.items():
+            p.grad = pending[name]
+        raise
 
 
 def make_optimizer(params: Iterable[torch.nn.Parameter], spec: TrainSpec) -> torch.optim.Optimizer:

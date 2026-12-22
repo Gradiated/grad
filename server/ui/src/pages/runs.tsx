@@ -281,11 +281,11 @@ const TrainerUnifiedRow = ({ trainer, now }: { trainer: Trainer; now: number }) 
           )}
         </div>
       </td>
-      <td className="clip" title={`${trainer.model} (LoRA r${trainer.adapter.rank} α${trainer.adapter.alpha})`}>
+      <td className="clip" title={trainer.adapter.kind === "encoder_full" ? trainer.model : `${trainer.model} (LoRA r${trainer.adapter.rank} α${trainer.adapter.alpha})`}>
         <div className="cell-main">
           <span className="title mono">{trainer.model}</span>
           <span className="sub">
-            {mode === "sample" ? "sample session" : `interactive · LoRA r${trainer.adapter.rank} α${trainer.adapter.alpha}`}
+            {mode === "sample" ? "sample session" : trainer.adapter.kind === "encoder_full" ? "interactive · full encoder" : `interactive · LoRA r${trainer.adapter.rank} α${trainer.adapter.alpha}`}
           </span>
         </div>
       </td>

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::deploy::ModelVersion;
 use crate::error::{Error, Result};
-use crate::{Artifact, ArtifactFormat, Client, DeploymentMode};
+use crate::{Artifact, Client, DeploymentMode};
 
 /// Options for [`Client::deploy`].
 #[derive(Debug, Clone)]
@@ -44,7 +44,7 @@ pub struct Deployment {
     pub status: String,
     pub created: bool,
     pub artifact: String,
-    /// The shape: `decision`, `router` or `chat`.
+    /// The shape: `decision`, `router`, `embedding` or `chat`.
     pub kind: String,
     /// `model@version`: pass it to `Client::decision`/`Client::router` to call this version.
     pub reference: String,
@@ -141,11 +141,6 @@ impl Client {
                 Err(e) => return Err(e),
             }
         }
-        let kind = match artifact.format {
-            ArtifactFormat::DecisionBundle => "decision",
-            ArtifactFormat::RouterBundle => "router",
-            _ => "chat",
-        };
         let served = format!("{}/{}", cred.organization_slug, model);
         Ok(Deployment {
             reference: format!("{}@{}", model, version.name),
@@ -160,7 +155,7 @@ impl Client {
             status: status.into(),
             created,
             artifact: artifact.id.clone(),
-            kind: kind.into(),
+            kind: artifact.format.model_kind().into(),
             info: version,
         })
     }

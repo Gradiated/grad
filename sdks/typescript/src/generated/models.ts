@@ -379,11 +379,14 @@ export interface CreateTrainerEndpointTokenRequest {
   reasoningEffort?: ReasoningEffort | undefined;
 }
 
+/** Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding. */
 export interface CreateTrainerRequest {
-  /** A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`. */
+  /** A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
+  /** Require this task before creating or replaying a session. */
+  task?: TrainerTask | undefined;
   mode?: TrainerMode | undefined;
-  /** Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition. */
+  /** Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer. */
   fromArtifact?: string | undefined;
   /** Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step. */
   fromCheckpoint?: string | undefined;
@@ -531,6 +534,12 @@ export interface DatasetVersionSummary {
 
 /** One training sequence: token ids with per-token fields, or a chat the trainer renders. */
 export type Datum = {
+  document: string;
+} | {
+  query: string;
+  positive?: string | undefined;
+  negatives?: Array<string> | undefined;
+} | {
   tokens: Tensor;
   weights?: Tensor | undefined;
   coefficients?: Tensor | undefined;
@@ -723,6 +732,16 @@ export interface DroLoss {
   /** Default `1 / sum(weights)` of this call. */
   scale?: number | undefined;
   beta?: number | undefined;
+}
+
+export interface EmbeddingExample {
+  positive: string;
+  /** The highest-ranked relevant document before training. */
+  baselinePositive?: string | undefined;
+  baselineRank: number;
+  rank: number;
+  baselineResults: Array<string>;
+  results: Array<string>;
 }
 
 export interface Environment {
@@ -1139,6 +1158,7 @@ export interface ForwardRequest {
 /** `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null. */
 export interface ForwardResult {
   type: "forward";
+  embeddings?: Array<Array<number>> | undefined;
   logprobs: Array<Tensor>;
   loss: number | null;
   lossSum: number | null;
@@ -1247,6 +1267,11 @@ export interface ImportanceSamplingLoss {
   type: "importance_sampling";
   /** Default `1 / sum(weights)` of this call. */
   scale?: number | undefined;
+}
+
+export interface InfoNCELoss {
+  type: "infonce";
+  temp: number;
 }
 
 /** A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only. */
@@ -1472,7 +1497,7 @@ export interface NpoLoss {
   beta?: number | undefined;
 }
 
-/** Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`). */
+/** Training objective used to resolve `lr: "auto"` (omit for encoders to use the embedding rate, defaults to `sft` for language models). */
 export type OptimStepObjective = "sft" | "rl" | "dpo";
 
 export const OptimStepObjectiveValues = ["sft", "rl", "dpo"] as const;
@@ -2234,7 +2259,7 @@ export interface RunEventsPage {
   tailCursor: string;
 }
 
-/** One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened. */
+/** One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened. */
 export interface RunExample {
   id: string;
   recordId: string | null;
@@ -2243,6 +2268,7 @@ export interface RunExample {
   messages: Array<ExampleMessage>;
   /** Messages were dropped or shortened to fit the bounds. */
   truncated?: boolean | undefined;
+  embedding?: EmbeddingExample | undefined;
   router?: RouterExample | null | undefined;
   decision?: DecisionExample | null | undefined;
 }
@@ -2624,11 +2650,13 @@ export interface Trainer {
   /** Input modalities accepted by this trainer's base model (`text`, `image`, `audio`). */
   modalities: Array<Modality>;
   mode: TrainerMode;
+  task?: TrainerTask | undefined;
   adapter: {
-    kind: "lora";
-    rank: number;
-    alpha: number;
+    kind: "lora" | "encoder_full";
+    rank?: number | undefined;
+    alpha?: number | undefined;
     trainMultimodalProjector?: boolean | undefined;
+    pooling?: string | undefined;
   };
   status: TrainerStatus;
   /** Optimizer steps taken. */
@@ -2689,9 +2717,9 @@ export interface Trainer {
   consoleUrl?: string | null | undefined;
 }
 
-/** The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings. */
+/** Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings. */
 export interface TrainerAdapter {
-  kind?: "lora" | undefined;
+  kind?: "lora" | "encoder_full" | undefined;
   rank?: number | undefined;
   alpha?: number | undefined;
   /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */
@@ -2718,14 +2746,14 @@ export interface TrainerExportRequest {
 }
 
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
-export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
+export type TrainerLoss = InfoNCELoss | CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
 
-/** Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
+/** Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
 export interface TrainerLossMetrics {
   tokens: number;
   /** Tokens the loss reads (nonzero weight or coefficient). */
   trainedTokens: number;
-  tokenAccuracy: number;
+  tokenAccuracy?: number | undefined;
   truncated?: number | undefined;
   /** RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0). */
   klSampleTrain?: number | undefined;
@@ -2764,7 +2792,7 @@ export interface TrainerMetricPoint {
   timestamp: string;
 }
 
-/** `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */
+/** `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */
 export type TrainerMode = "train" | "sample";
 
 export const TrainerModeValues = ["train", "sample"] as const;
@@ -2881,6 +2909,11 @@ export interface TrainerSessionsResponse {
 export type TrainerStatus = "queued" | "loading" | "ready" | "parked" | "closed" | "failed";
 
 export const TrainerStatusValues = ["queued", "loading", "ready", "parked", "closed", "failed"] as const;
+
+/** The model operations available in this session, determined by the base model. */
+export type TrainerTask = "language" | "embedding";
+
+export const TrainerTaskValues = ["language", "embedding"] as const;
 
 export interface TrainerUsage {
   tokens: number;

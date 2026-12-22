@@ -977,13 +977,6 @@ class _RolloutRequestHandler(http.server.BaseHTTPRequestHandler):
 
                 resp_bytes = upstream.read()
                 latency_ms = (time.perf_counter() - t0) * 1000.0
-                self.send_response(upstream.status_code)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(resp_bytes)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(resp_bytes)
-
                 if upstream.status_code < 400:
                     try:
                         parsed = json.loads(resp_bytes.decode("utf-8"))
@@ -1009,6 +1002,14 @@ class _RolloutRequestHandler(http.server.BaseHTTPRequestHandler):
                             prompt_override_hash=override_hash,
                             used_snapshot=(route_kind == "snapshot"),
                         )
+
+                # A client can call finish() as soon as the response arrives. Record the turn first.
+                self.send_response(upstream.status_code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(resp_bytes)
         except httpx.HTTPError as exc:
             raise _ProxyHTTPError(502, f"Upstream request failed: {_redact_secrets(str(exc))}") from None
 

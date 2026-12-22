@@ -86,6 +86,7 @@ fn worker<'a>(name: &'a str, gpu: &'a Value, interactive: bool) -> WorkerClaim<'
             cpu: false,
             fallback: false,
             interactive,
+            encoder_trainer: false,
         },
     }
 }

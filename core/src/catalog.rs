@@ -40,6 +40,19 @@ impl Catalog {
             .expect("built-in calibration");
         let models: Vec<Extra> = serde_json::from_str(extra.unwrap_or("[]"))
             .map_err(|_| invalid("Invalid GRAD_EXTRA_MODELS_JSON"))?;
+        // Preserve the embedding default of installations that supplied their
+        // own encoder before the built-in catalog had one.
+        if models.iter().any(|m| {
+            m.default_for
+                .as_ref()
+                .is_some_and(|kinds| kinds.iter().any(|k| k == "embedding"))
+        }) {
+            for entry in &mut entries {
+                if let Some(kinds) = entry["default_for"].as_array_mut() {
+                    kinds.retain(|kind| kind != "embedding");
+                }
+            }
+        }
         for m in models {
             let id = m.id.trim().to_lowercase();
             if id.is_empty()
@@ -91,6 +104,20 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_embedding_default_replaces_the_builtin() {
+        let extra = json!([{"id":"custom","family":"encoder","adapters":["encoder_full"],
+            "calibrated_lrs":{"embedding":0.001},"price_per_million_tokens_usd":1, "default_for":["embedding"]}]);
+        let catalog = Catalog::configured(false, Some(&extra.to_string())).unwrap();
+        let defaults: Vec<_> = catalog
+            .0
+            .iter()
+            .filter(|m| m["default_for"] == json!(["embedding"]))
+            .map(|m| &m["id"])
+            .collect();
+        assert_eq!(defaults, [&json!("custom")]);
+    }
+
     #[test]
     fn extra_models_are_local_to_the_server() {
         let extra = json!([{"id":"CUSTOM","family":"llm","adapters":["lora"],"calibrated_lrs":{"sft":0.001},"price_per_million_tokens_usd":1}]);

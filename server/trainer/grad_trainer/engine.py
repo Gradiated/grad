@@ -533,10 +533,6 @@ class LoraEngine:
         stats = getattr(loss, "stats", None)
         segment_aware = bool(getattr(loss, "segment_aware", False))
         needs_entropy = bool(getattr(loss, "needs_entropy", False))
-        pending = {n: p.grad for n, p in self.params.items()}
-        if backward:
-            for p in self.params.values():
-                p.grad = None
         loss_sum = 0.0
         correct = 0.0
         trained = 0
@@ -545,7 +541,7 @@ class LoraEngine:
         scalars: dict[str, float] = {}
         maxima: dict[str, float] = {}
         batch_context: dict[str, Any] | None = None
-        try:
+        with tc.accumulate_gradients(self.params) if backward else contextlib.nullcontext():
             if prepared.needs_batch_context and len(groups) > 1:
                 state = loss.init_context()  # type: ignore[attr-defined]
                 for out in self._run_groups(
@@ -596,16 +592,7 @@ class LoraEngine:
                             scalars[name] = float(v)
                         else:
                             sums[name] = sums.get(name, 0.0) + float(v)
-        except BaseException:
-            if backward:
-                for n, p in self.params.items():
-                    p.grad = pending[n]
-            raise
         if backward:
-            for n, p in self.params.items():
-                before = pending[n]
-                if before is not None:
-                    p.grad = before if p.grad is None else p.grad.add_(before)
             self.pending_calls += 1
             if getattr(loss, "name", None):
                 self.loss_types.add(str(loss.name))

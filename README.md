@@ -217,7 +217,7 @@ You can import data from `.jsonl`/`.parquet`, Hugging Face, or live trace source
 | `DPORecipe` *(coming soon)* | Preference-aligned LoRA | `prompt` + `chosen` + `rejected` |
 | `GRPORecipe` *(coming soon)* | Verifiable RL with deterministic validators | Prompts + `expected_output` |
 | `CartridgeRecipe` *(coming soon)* | PrefixKV cartridge replacing a long system prompt | Static `Context` + prompts |
-| `EmbeddingRecipe` *(coming soon)* | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) |
+| [`EmbeddingRecipe`](docs/TRAINER_API.md#encoder-training) | Domain-tuned dense retrieval encoder | `query` + `positive` (+ `negatives`) |
 | `DistillRecipe` *(coming soon)* | Small LoRA student trained from a larger teacher | Prompts + `teacher` model |
 
 ### Train a router from local traces

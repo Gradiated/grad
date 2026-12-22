@@ -264,7 +264,14 @@ async fn export(
         manifest = json!({})
     }
     manifest["schema"] = "grad.artifact/1".into();
-    manifest["format"] = "peft_lora".into();
+    let format = match TrainerTask::from_trainer(t)? {
+        TrainerTask::Embedding => {
+            manifest["recipe_kind"] = "embedding".into();
+            "encoder_safetensors"
+        }
+        TrainerTask::Language => "peft_lora",
+    };
+    manifest["format"] = format.into();
     manifest["trainer_id"] = id.into();
     manifest["trainer_seq"] = seq.into();
     manifest["provenance"] = json!({"source":"trainer","trainer_id":id});
@@ -277,7 +284,7 @@ async fn export(
         name,
         model: text(t, "model")?,
         recipe: text(&manifest, "recipe_kind")?,
-        format: "peft_lora",
+        format,
         key: &blob.key,
         sha: &blob.sha,
         size: blob.size,

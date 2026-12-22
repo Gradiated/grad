@@ -275,6 +275,54 @@ def op_posts(sender: Any) -> list[Sent]:
     return [s for s in sender.sent if s.method == "POST" and s.path.rsplit("/", 1)[1] in RESULTS | {"forward": 0}]
 
 
+class EncoderTrainerTests(unittest.TestCase):
+    def test_wrong_trainer_kind_does_not_abort_a_replay(self) -> None:
+        client = mock.Mock()
+        client.wire.create_trainer.return_value = trainer_json()
+        with self.assertRaisesRegex(ValueError, "Expected EncoderTrainer"):
+            tr.Trainers(client).create_encoder(max_cost_usd=1)
+        client.wire.close_trainer.assert_not_called()
+
+    def test_handles_follow_the_task_through_the_whole_lifecycle(self) -> None:
+        client = mock.Mock()
+        trainers = tr.Trainers(client)
+        client._transport.clock.monotonic.return_value = 0.0
+        encoder = trainer_json(task="embedding", step=3, usage={"cost_usd": 0.25})
+        client.wire.create_trainer.return_value = encoder
+        client.wire.get_trainer.return_value = encoder
+        client.wire.close_trainer.return_value = {**encoder, "status": "closed"}
+        handle = trainers.create_encoder(max_cost_usd=1, total_steps=7, checkpoint_ttl_s=500)
+        body = client.wire.create_trainer.call_args.args[0]
+        self.assertEqual((body["total_steps"], body["checkpoint_ttl_s"]), (7, 500))
+        for t in (handle, trainers.get(TID), trainers.resume_encoder("ckpt_123", max_cost_usd=1)):
+            self.assertIsInstance(t, grad.TrainerSession)
+            self.assertIsInstance(t, grad.EncoderTrainer)
+            self.assertIs(t.refresh().wait_ready(), t)
+            self.assertEqual((t.step, t.cost_usd), (3, 0.25))
+            self.assertFalse(hasattr(t, "sample"))
+        self.assertIsInstance(trainers.close(handle), grad.EncoderTrainer)
+        client.wire.close_trainer.assert_called_with(TID, {"abort": False})
+
+    def test_list_dispatches_each_record_and_accepts_older_servers(self) -> None:
+        client = mock.Mock()
+        client.wire.list_trainers.side_effect = [
+            {"data": [trainer_json()], "next_cursor": "more"},
+            {"data": [trainer_json(adapter={"kind": "encoder_full"})]},
+        ]
+        page = tr.Trainers(client).list()
+        self.assertIsInstance(page.data[0], grad.Trainer)
+        self.assertIsInstance(page.next_page().data[0], grad.EncoderTrainer)
+
+    def test_invalid_encoder_input_does_not_submit(self) -> None:
+        client = mock.Mock()
+        handle = grad.EncoderTrainer.from_api(trainer_json(), client)
+        with self.assertRaises(ValueError):
+            handle.embed([" "])
+        with self.assertRaises(ValueError):
+            handle.forward_backward([{"query": "q"}])
+        client.wire.submit_trainer_op.assert_not_called()
+
+
 class SeqAndFutures(unittest.TestCase):
     def test_seqs_start_at_next_seq_and_one_poll_resolves_every_future(self) -> None:
         trainer, server, sender = setup(next_seq=5)

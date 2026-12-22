@@ -805,3 +805,37 @@ fn effort_reaches_training_and_preview_without_changing_defaults() {
     assert!(grad_core::preview_options(&row, &recipe).is_err());
     assert!(plan(&request(recipe), &rows, 1).is_err());
 }
+
+#[test]
+fn embedding_checks_temperature_before_queueing() {
+    let rows = [json!({"query":"chair", "positive":"felt pads","negatives":["hammer"]})];
+    for temp in [1e-25, 5e-7, 1e-6, 0.05] {
+        for recipe in [
+            json!({"kind":"embedding","temp":temp}),
+            json!({"kind":"embedding","loss":{"kind":"infonce","temp":temp}}),
+        ] {
+            let result = plan(&request(recipe), &rows, 1);
+            assert_eq!(result.is_ok(), temp >= 1e-6, "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn embedding_uses_catalog_encoder_and_native_pooling() {
+    let rows: Vec<_> = (0..32)
+        .map(|i| json!({"query":format!("problem {i}"), "positive":format!("product {i}")}))
+        .collect();
+    for (recipe, size) in [
+        (json!({"kind":"embedding"}), "small"),
+        (
+            json!({"kind":"embedding","model":"baai/bge-base-en-v1.5"}),
+            "base",
+        ),
+    ] {
+        let p = plan(&request(recipe), &rows, 1).unwrap();
+        let config = &p["resolved_config"];
+        assert_eq!(config["model"], format!("baai/bge-{size}-en-v1.5"));
+        assert_eq!(config["recipe_params"]["pool"], "cls");
+        assert_eq!(config["adapter"]["kind"], "encoder_full");
+    }
+}

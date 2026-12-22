@@ -289,11 +289,27 @@ describe("model discovery and names", () => {
 describe("contracts", () => {
   const fixtures = path.join(repoRoot, "tests", "fixtures", "contracts");
 
+  it("keeps all embedding keys when metadata is incomplete", async () => {
+    const expected = { base_model: null, dimensions: null, max_seq_length: null, normalize: false, pooling: null };
+    const encoder = await contractFromVersion("e", "acme", { adapter: { format: "encoder_safetensors", normalize: false } });
+    expect(contractJson(encoder).embedding).toEqual(expected);
+    expect(encoder.fingerprint).toBe(await fingerprint(expected));
+  });
+
   it("reproduces the shared fingerprints", async () => {
     const cases = JSON.parse(readFileSync(path.join(fixtures, "fingerprints.json"), "utf8")).cases;
     for (const c of cases) {
       expect(canonicalJson(c.structure)).toBe(c.canonical);
       expect(await fingerprint(c.structure)).toBe(c.fingerprint);
+    }
+    const fixture = cases.find((c: { kind: string }) => c.kind === "embedding");
+    const { base_model, ...fields } = fixture.structure;
+    for (const version of [
+      { base_model_id: base_model, adapter: { format: "encoder_safetensors", ...fields } },
+      { contract: { kind: "embedding", embedding: fixture.structure } },
+    ]) {
+      const encoder = await contractFromVersion("e", "acme", version);
+      expect(contractJson(encoder)).toMatchObject({ kind: "embedding", input: "text", embedding: fixture.structure, fingerprint: fixture.fingerprint });
     }
     const router = await contractFromVersion("r", "acme", { id: "v", name: "v1", adapter: { format: "router_bundle", candidates: ["openai/gpt-5.5", "anthropic/claude-sonnet-5-5", "openai/gpt-5-mini"], fallback_model: "openai/gpt-5.5" } });
     expect(router.fingerprint).toBe(cases[2].fingerprint);
