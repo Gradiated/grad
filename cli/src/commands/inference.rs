@@ -45,7 +45,7 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
         }
         ModelsCmd::Get { target, model } => {
             if !target.local && !target.cloud {
-                return data::get_model(ctx, model).await;
+                return data::get_model(ctx, model.trim().to_ascii_lowercase()).await;
             }
             let resolved = target::current(ctx, &target)?;
             return catalog::inspect(ctx, resolved, Some(model), None, None).await;

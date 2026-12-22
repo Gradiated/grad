@@ -85,3 +85,20 @@ class ModelCacheTest(unittest.TestCase):
         cache.cleanup(dict(args, operation="remove", yes=True))
         self.assertFalse(self.folder.exists())
         self.assertTrue(user.exists())
+
+    def test_metadata_change_only_rehashes_once(self):
+        path = self.folder / "model.safetensors"
+        path.write_bytes(b"abcdef")
+        meta = dict(self.meta, verified=cache.fingerprint(path))
+        cache.publish(self.root / "current.json", {"revision": self.folder.name, "files": {path.name: meta}})
+        with patch.object(cache, "valid", wraps=cache.valid) as verify:
+            self.assertEqual(cache.installed(Path(self.args["cache"])), [self.model])
+            verify.assert_not_called()
+            replacement = self.folder / "replacement"
+            replacement.write_bytes(b"abcdef")
+            replacement.replace(path)
+            self.assertEqual(cache.installed(Path(self.args["cache"])), [self.model])
+            self.assertEqual(cache.installed(Path(self.args["cache"])), [self.model])
+            verify.assert_called_once()
+            path.write_bytes(b"broken")
+            self.assertEqual(cache.installed(Path(self.args["cache"])), [])

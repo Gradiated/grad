@@ -340,3 +340,13 @@ fn noninteractive_failure_is_json_lines_without_json_flag() {
         "offline_cache_miss"
     );
 }
+
+#[test]
+fn cloud_v1_profile_keeps_its_own_credentials() {
+    let h = TempDir::new().unwrap();
+    let dir = h.path().join(".config/gradiated");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"),r#"{"profiles":{"default":{},"team":{"base_url":"https://api.gradiated.com/v1/","api_key":"fixture"}},"default_profile":"team"}"#).unwrap();
+    let selected = result(&mut grad(&h), &["target", "cloud"]);
+    assert_eq!(selected["data"]["target"], "cloud");
+}

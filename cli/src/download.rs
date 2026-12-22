@@ -78,12 +78,15 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&
             }
         };
         let Some(payload) = line.strip_prefix("GRAD_EVENT ") else {
-            diagnostic = runtime_diagnostic(&line).or(diagnostic);
+            if !line.trim().is_empty() {
+                diagnostic = runtime_diagnostic(&line);
+            }
             continue;
         };
         let Ok(event) = serde_json::from_str::<Event>(payload) else {
             continue;
         };
+        diagnostic = None;
         let state = event.event;
         phase = match state {
             State::Completed | State::Cached => "model",

@@ -29,7 +29,7 @@ fn install(cache: &Path) -> io::Result<PathBuf> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
-    /// Standard library only, using the same interpreter as a model pull.
+    /// Standard library only, compatible with either managed Python version.
     Cache,
     Preview,
     Probe,
@@ -177,13 +177,29 @@ pub fn command_with_offline(
     offline: bool,
 ) -> io::Result<Command> {
     let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
-    let mut device = device_selector(device, inherited.as_deref());
+    let mut device = if runtime == Runtime::Cache {
+        "cpu"
+    } else {
+        device_selector(device, inherited.as_deref())
+    };
     let backend = Backend::parse(device)?;
     // A caller-supplied PyTorch build owns accelerator discovery. Only managed
     // environments need a dependency lock for this host.
     let mut metal_preview = false;
     let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
         (Command::new(python), install(cache)?)
+    } else if runtime == Runtime::Cache {
+        // Cache operations need no torch, device discovery or platform-specific lock.
+        let mut uv = Command::new(uv::resolve(cache, offline)?);
+        uv.args([
+            "run",
+            "--no-project",
+            "--no-config",
+            "--python",
+            ">=3.12,<3.14",
+            "python",
+        ]);
+        (uv, install(cache)?)
     } else {
         let lock = backend
             .managed_lock(std::env::consts::OS, std::env::consts::ARCH, runtime)
@@ -208,7 +224,7 @@ pub fn command_with_offline(
         // exercise PyTorch and its optimizer before advertising GPU support.
         metal_preview = runtime == Runtime::Preview && lock == "mps";
         let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
-        if runtime != Runtime::Cache && !metal_preview && !cpu_probe {
+        if !metal_preview && !cpu_probe {
             uv.arg("--with-requirements")
                 .arg(trainer.join(format!("requirements-{lock}.lock")));
         }

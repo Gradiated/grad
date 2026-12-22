@@ -57,10 +57,15 @@ class Transfer:
 def locked(root, *, wait=False):
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            raise SetupError("model_busy", "Model is in use. Retry after the active operation finishes.") from None
+        deadline = time.monotonic() + (120 if wait else 0)
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SetupError("model_busy", "Model is in use. Retry after the active operation finishes.") from None
+                time.sleep(0.25)
         yield
 
 
@@ -127,11 +132,29 @@ def fetch(client, url, dest, meta, progress):
     part.replace(dest)
 
 
-def cached_bytes(root, spec):
+def fingerprint(path):
+    # Filesystem timestamps can be coarse. Include a bounded content sample for
+    # same-tick changes without scanning multi-GB shards on every cache lookup.
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        sample = hashlib.sha256(stream.read(4096))
+        if stat.st_size > 4096:
+            stream.seek(max(4096, stat.st_size - 4096))
+            sample.update(stream.read(4096))
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns, sample.hexdigest()]
+
+
+def publish(marker, saved):
+    # Only the holder of the model lock replaces the marker.
+    temp = marker.with_suffix(".tmp")
+    temp.write_text(json.dumps(saved))
+    temp.replace(marker)
+
+
+def cached_bytes(root, spec, *, refresh=True):
     """The same readiness predicate for inspection, pull and offline generation."""
     try:
         marker = root / "current.json"
-        verified_at = marker.stat().st_ctime_ns
         saved = json.loads(marker.read_text())
         if saved["revision"] != spec.revision:
             return None
@@ -139,22 +162,40 @@ def cached_bytes(root, spec):
         if not files or not any(name.endswith(".safetensors") for name in files):
             return None
         total = 0
+        changed = False
         for name, meta in files.items():
             path = root / spec.revision / name
             if Path(name).name != name or not path.is_file() or path.stat().st_size != meta["size"]:
                 return None
-            # A marker is published only after verifying all files. Rehash replacements
-            # and in-place edits, including edits that preserve size and mtime.
-            if path.stat().st_ctime_ns >= verified_at and not valid(path, meta):
-                return None
+            identity = fingerprint(path)
+            if meta.get("verified") != identity:
+                if not valid(path, meta) or fingerprint(path) != identity:
+                    return None
+                meta["verified"] = identity
+                changed = True
             total += meta["size"]
+        if changed and refresh:
+            publish(marker, saved)
         return total
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
 def installed(directory):
-    return [model for model, spec in INFERENCE_MODELS.items() if cached_bytes(directory / model, spec) is not None]
+    ready = []
+    for model, spec in INFERENCE_MODELS.items():
+        root = directory / model
+        if not (root / "current.json").is_file():
+            continue
+        try:
+            with locked(root):
+                size = cached_bytes(root, spec)
+        except (SetupError, OSError):
+            # A running generation owns the lock. Inspect without writing.
+            size = cached_bytes(root, spec, refresh=False)
+        if size is not None:
+            ready.append(model)
+    return ready
 
 
 def prepare(args, root):
@@ -187,7 +228,9 @@ def prepare(args, root):
                         os.link(Path(cached).resolve(), path)
                     except OSError:
                         pass
-            if valid(path, meta):
+            identity = fingerprint(path) if path.is_file() else None
+            if valid(path, meta) and identity == fingerprint(path):
+                meta["verified"] = identity
                 progress.done += meta["size"]
                 continue
             part = path.with_name(name + ".partial")
@@ -209,9 +252,8 @@ def prepare(args, root):
         for name in pending:
             url = f"https://huggingface.co/{spec.repo}/resolve/{spec.revision}/{quote(name)}"
             fetch(client, url, dest / name, files[name], progress)
-        temp = root / "current.tmp"
-        temp.write_text(json.dumps({"revision": spec.revision, "files": files}))
-        temp.replace(marker)
+            files[name]["verified"] = fingerprint(dest / name)
+        publish(marker, {"revision": spec.revision, "files": files})
         progress.event("completed")
         return dest
 
