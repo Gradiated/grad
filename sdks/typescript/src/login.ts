@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { GradUsageError } from "./errors.js";
-import { searchPath } from "./windows-lookup.js";
+import { searchPath, windowsLookupProgram } from "./windows-lookup.js";
 
 const LOGIN_PHASE_MS = 65_000;
 const MAX_GRANT_SECONDS = 300;
@@ -90,9 +90,6 @@ export class CliLogin {
 
   private async discoverWindowsCli(): Promise<string> {
     const { execFile } = await import("node:child_process");
-    const { readFile } = await import("node:fs/promises");
-    // Only the parent has access to a package manager's virtual filesystem.
-    const script = new URL("./windows-lookup.js", import.meta.url);
     const env = { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot };
 
     return new Promise((resolve, reject) => {
@@ -108,10 +105,7 @@ export class CliLogin {
       this.armTimer(stop);
       unref(child);
       child.stdin?.on("error", stop);
-      // Keep user-controlled paths in the environment, separate from the program.
-      void readFile(script, "utf8").then((source) => {
-        if (!child.killed) child.stdin?.end(source + "\nprocess.stdout.write(await windowsCli(process.env));");
-      }).catch(stop);
+      child.stdin?.end(windowsLookupProgram());
     });
   }
 

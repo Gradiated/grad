@@ -1,12 +1,14 @@
-// This module also runs from stdin in an isolated Node process. Only import built-ins.
 // Node workers can inherit a case-sensitive copy of the Windows environment.
 export const searchPath = (env: NodeJS.ProcessEnv) =>
   env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
 
-// Never let Windows search the working directory for a bare executable.
-export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
-  const { realpath, stat } = await import("node:fs/promises");
-  const { dirname, isAbsolute, join, parse, relative, resolve, sep } = await import("node:path");
+// This function runs in a separate Node process. Keep it independent of the
+// parent module, including any imports rewritten by a loader or a bundler.
+export const resolveWindowsCli = async (
+  path: string,
+  { realpath, stat }: typeof import("node:fs/promises"),
+  { dirname, isAbsolute, join, parse, relative, resolve, sep }: typeof import("node:path"),
+): Promise<string> => {
   const cwd = process.cwd();
   const identity = await stat(cwd, { bigint: true });
 
@@ -34,8 +36,6 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
     }
   };
 
-  const path = searchPath(env);
-
   for (const entry of path.split(";")) {
     const directory = entry.replace(/^"|"$/g, "");
     if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
@@ -57,3 +57,7 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   }
   throw new Error("Grad CLI unavailable");
 };
+
+// Only SDK code goes into the program. PATH is passed separately in the environment.
+export const windowsLookupProgram = () =>
+  `process.stdout.write(await (${resolveWindowsCli})(process.env.PATH, await import("node:fs/promises"), await import("node:path")));`;
