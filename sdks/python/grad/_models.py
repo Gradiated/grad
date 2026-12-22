@@ -212,11 +212,11 @@ class CursorTrail:
             raise PaginationLoopError(self.endpoint, cursor)
         self._seen[cursor] = None
 
-    def _advance(self, depth: int, cursor: str) -> CursorTrail:
+    def _advance(self, depth: int, cursor: str, *, root: bool) -> CursorTrail:
         """Extend this walk in place, copying only the common prefix when it branches."""
         with self._lock:
             trail = self
-            if depth == 0 or depth < len(self._seen):
+            if root or depth < len(self._seen):
                 # The root never retains a completed walk. Revisiting a later page
                 # keeps its ancestors but discards cursors from the previous suffix.
                 trail = CursorTrail(self.endpoint)
@@ -256,6 +256,7 @@ class Page(Generic[T]):
         self._fetch_next = fetch_next
         self._trail = trail or CursorTrail("list")
         self._depth = len(self._trail._seen)
+        self._root = True
 
     @property
     def has_more(self) -> bool:
@@ -267,10 +268,11 @@ class Page(Generic[T]):
         if self._fetch_next is None or not self.has_more:
             return None
         cursor = str(self.next_cursor)
-        trail = self._trail._advance(self._depth, cursor)
+        trail = self._trail._advance(self._depth, cursor, root=self._root)
         page = self._fetch_next(cursor)
         page._trail = trail
         page._depth = self._depth + 1
+        page._root = False
         return page
 
     def iter_pages(self) -> Iterator[Page[T]]:

@@ -84,6 +84,13 @@ class SyncPaginationTests(unittest.TestCase):
         with self.assertRaises(PaginationLoopError):
             page.next_page()
 
+    def test_independent_roots_can_share_a_seeded_trail(self) -> None:
+        trail = CursorTrail("runs")
+        trail.follow("a", [1])
+        for _ in range(2):
+            page = grad.Page([2], "b", lambda _: grad.Page([3], None), trail=trail)
+            self.assertEqual(page.to_list(), [2, 3])
+
     def test_a_list_can_be_walked_again(self) -> None:
         pages = [with_cursor(RUNS_PAGE, "c1"), with_cursor(RUNS_PAGE, "c2"), with_cursor(RUNS_PAGE, None)]
         # The second walk reuses the first page and fetches c1 and c2 again.
