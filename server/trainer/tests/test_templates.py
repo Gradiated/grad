@@ -691,6 +691,9 @@ class InklingTemplateTests(unittest.TestCase):
         tokenizer = Mock()
         text = "<|message_model|><|content_text|>Hi"
         tokenizer.decode.return_value = text
+        for literal in ("<eos>", "<|endoftext|>"):
+            self.assertEqual(parse_assistant(text + literal, "inkling2@1"),
+                             ({"role": "assistant", "content": "Hi" + literal}, True))
         generic, native = decode_inkling_sample(tokenizer, [2, 9], [4], [4, 9])
         self.assertFalse(native)
         self.assertEqual(tokenizer.decode.call_args.args[0], [2])

@@ -295,6 +295,30 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
 }
 
 #[test]
+fn inkling_messages_preserve_empty_replies_and_out_of_order_tags() {
+    for content in ["", "Use </think> to close and <think> to open."] {
+        let user = json!({"role":"user","content":"Hi"});
+        let make = |messages: Value| {
+            turn_with_template(
+                Protocol::Messages,
+                json!({"messages":messages}),
+                "inkling2@1",
+            )
+            .unwrap()
+        };
+        let mut t = make(json!([user]));
+        let mut message = json!({"content":content});
+        if !content.is_empty() {
+            message["reasoning_content"] = json!("");
+        }
+        let reply = t.finish(&answer(message, "stop")).unwrap();
+        let replay = make(json!([user,{"role":"assistant","content":reply["content"]},user]));
+        assert_eq!(replay.messages.len(), 3);
+        assert_eq!(replay.messages[1], t.answers[0]);
+    }
+}
+
+#[test]
 fn inkling_messages_replay_matches_literal_answer_branch() {
     let user = json!({"role":"user","content":"Hi"});
     let mut t =

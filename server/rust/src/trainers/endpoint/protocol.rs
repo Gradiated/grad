@@ -91,7 +91,7 @@ pub(super) fn normalize_inkling_literal(message: &mut Value) {
         && message["reasoning"].is_null()
         && message["content"]
             .as_str()
-            .is_some_and(|s| s.contains("</think>") && !s.contains("<think>"))
+            .is_some_and(|s| s.contains("</think>") && !s.trim_start().starts_with("<think>"))
     {
         message["reasoning_content"] = json!("");
     }
@@ -106,7 +106,9 @@ impl Turn {
         name: &str,
         snapshot: Option<i32>,
     ) -> Result<Self> {
-        let mut messages = messages(protocol, body)?;
+        let inkling = trainer["template_revision"] == "inkling2@1"
+            || trainer["model"] == "thinkingmachines/inkling-2-mini";
+        let mut messages = messages(protocol, body, inkling)?;
         let tools = tools(body)?;
         let model = body
             .get("model")
@@ -177,8 +179,6 @@ impl Turn {
             });
         // Inkling deltas have already lost their channel markers. Only the
         // final parsed message can separate reasoning from answer text.
-        let inkling = trainer["template_revision"] == "inkling2@1"
-            || trainer["model"] == "thinkingmachines/inkling-2-mini";
         if inkling {
             for message in &mut messages {
                 normalize_inkling_literal(message);
@@ -432,7 +432,7 @@ fn text_content(value: &Value) -> String {
         .join("\n")
 }
 
-fn messages(protocol: Protocol, body: &Value) -> Result<Vec<Value>> {
+fn messages(protocol: Protocol, body: &Value, inkling: bool) -> Result<Vec<Value>> {
     let source = body["messages"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -464,7 +464,9 @@ fn messages(protocol: Protocol, body: &Value) -> Result<Vec<Value>> {
                 if !calls.is_empty() {
                     row["tool_calls"] = Value::Array(calls);
                 }
-                if parts.iter().all(|p| p["type"] == "tool_result") {
+                if (!inkling || role != "assistant" || !parts.is_empty())
+                    && parts.iter().all(|p| p["type"] == "tool_result")
+                {
                     continue;
                 }
                 row["content"] = text_content(&raw["content"]).into();

@@ -1371,9 +1371,13 @@ def parse_assistant(
     string ``arguments``), and whether it parsed cleanly. A malformed tool call is not an error:
     the whole reply is the ``content`` and ``parsed`` is False (an environment gets it as text).
     The canonical text of a message re-renders to itself (``render(parse(text)) == text``)."""
-    body = _strip_end(text, end_of_turn_texts(template_revision))
+    ends = end_of_turn_texts(template_revision)
     if template_revision == "inkling2@1":
+        # decode_inkling_sample already maps actual EOS IDs to the native
+        # terminator. Generic EOS spellings can be ordinary answer text.
+        body = text.removesuffix(ends[0])
         return _parse_inkling(body, terminated=body != text)
+    body = _strip_end(text, ends)
     if template_revision in QWEN35_REVISIONS:
         return _parse_qwen35(body, tools)
     if template_revision in GEMMA4_REVISIONS:
