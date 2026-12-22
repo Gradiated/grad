@@ -234,6 +234,8 @@ The SDK follows the CLI and ignores relative `XDG_CONFIG_HOME` values. Set an ab
 
 Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login works in Node.js only.
 
+If login keeps failing, check `grad --version`. SDK login requires Grad CLI 0.8.0 or later. Upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
+
 Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file. The SDK runs PATH lookup in a separate Node process so it can stop a stalled network lookup. If Node requires a custom library search path on Unix, use absolute directories outside the working tree. The SDK filters library paths before starting either process.
 
 When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.

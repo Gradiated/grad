@@ -140,7 +140,7 @@ class CliLogin:
                 if cached is not None:
                     return cached[0]
                 owner = pending = _Renewal()
-                pending.previous = self._grant
+                pending.previous = self._usable(self._grant, _EXPIRY_GUARD)
                 self._grant = None
                 self._pending = pending
             return pending
@@ -152,7 +152,7 @@ class CliLogin:
                 return pending
 
             if owner is not None:
-                if deadline is None:
+                if deadline is None and owner.previous is None:
                     self._refresh(owner)
                 else:
                     # Do not let a worker start an exchange if Thread.start
@@ -168,9 +168,9 @@ class CliLogin:
             if owner is not None and not owner.dispatched and not owner.done():
                 self._finish(owner)
 
-        # A proactive renewal must not consume a short request deadline.
+        # Proactive renewal should never stall a request with a usable grant.
         # Recheck after dispatch in case another request received a 401.
-        if deadline is not None and pending.previous is not None:
+        if pending.previous is not None:
             current = self._current(deadline)
             if isinstance(current, str):
                 return current

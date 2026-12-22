@@ -141,6 +141,32 @@ func TestEmptyHomeKeepsWindowsKeysOnly(t *testing.T) {
 	}
 }
 
+func TestCustomEnvWithoutHomeFindsSavedKeysOnly(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", "")
+	path := filepath.Join(home, ".config", "gradiated", "config.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"profiles":{"prod":{"api_key":"grad_fixture"},"login":{"oauth_session_id":"fixture"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(key string) string {
+		if key == EnvProfile {
+			return "prod"
+		}
+		return ""
+	}
+	if DefaultConfigPath(getenv) != path || !NewClient(WithEnv(getenv)).APIKeyConfigured() {
+		t.Fatal("custom env lost the saved key in the process home")
+	}
+	if err, ok := NewClient(WithEnv(getenv), WithProfile("login")).configErr.(*GradError); !ok || err.Code != "missing_api_key" {
+		t.Fatal("a saved-key fallback must not opt into CLI login")
+	}
+}
+
 func TestDefaultLoginHome(t *testing.T) {
 	user := t.TempDir()
 	t.Setenv("USERPROFILE", user)
@@ -156,7 +182,7 @@ func TestDefaultLoginHome(t *testing.T) {
 	if DefaultConfigPath(nil) != want || DefaultConfigPath(os.Getenv) != want {
 		t.Fatal("missing USERPROFILE fallback")
 	}
-	if DefaultConfigPath(func(string) string { return "" }) != "" {
+	if runtime.GOOS != "windows" && DefaultConfigPath(func(string) string { return "" }) != "" {
 		t.Fatal("custom environment read the process home")
 	}
 	if err := os.MkdirAll(filepath.Dir(want), 0700); err != nil {
