@@ -279,7 +279,17 @@ async fn exercise(url: String) {
         .unwrap();
     assert!(degraded.contains("grad_jobs_open{"));
     assert!(degraded.contains("grad_price_list_confirmed 1"));
-    assert!(!degraded.contains("grad_usage_export_lag_seconds"));
+    // A failed sample keeps the backlog gauges' families, without samples.
+    for gauge in [
+        "grad_usage_export_lag_seconds",
+        "grad_usage_export_pending_rows",
+        "grad_usage_parked_rows",
+    ] {
+        assert!(degraded.contains(&format!("# TYPE {gauge} gauge\n")));
+        assert!(!degraded
+            .lines()
+            .any(|l| l.starts_with(&format!("{gauge} "))));
+    }
     assert!(degraded.contains("grad_usage_backlog_sample_complete 0"));
     db.batch_execute("ROLLBACK TO SAVEPOINT sampling")
         .await
