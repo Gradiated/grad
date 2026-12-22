@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Fine-tune Inkling 2 Mini with text SFT and export attention LoRA adapters.
+
 - Group runs and trainers with `grad projects`. Workspaces with multiple projects require a selection for plans and submissions. Names are lowercase slugs unique within a workspace. Use `--project lab-1` or `Grad(project="lab-1")`. Artifact provenance includes the producing `project_id` ([#290](https://github.com/Gradiated/grad/pull/290)).
 
 - New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.

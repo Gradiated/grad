@@ -159,6 +159,7 @@ fn emit_calls(body: &mut String, calls: &[Value], version: u8) -> Result<()> {
 }
 
 enum Template {
+    Inkling,
     Qwen(u8),
     Gemma { small: bool },
     Encoder,
@@ -205,6 +206,7 @@ impl Tokens {
 impl<'a> Renderer<'a> {
     pub fn new(recipe: &'a Recipe, model: &Value) -> Result<Self> {
         let template = match model["template_revision"].as_str() {
+            Some("inkling2@1") => Template::Inkling,
             Some("qwen3@3") => Template::Qwen(3),
             Some("qwen3.5@1") => Template::Qwen(35),
             Some("qwen3.6@1") => Template::Qwen(36),
@@ -299,7 +301,7 @@ impl<'a> Renderer<'a> {
                     "<audio|>",
                 ],
                 Template::Gemma { small: false } => &["<|image>", "<|image|>", "<image|>"],
-                Template::Encoder => &[],
+                Template::Inkling | Template::Encoder => &[],
             };
             if let Some(end) = markers
                 .iter()
@@ -316,8 +318,97 @@ impl<'a> Renderer<'a> {
         self.render(messages, tools, false)
     }
 
+    fn inkling(&self, messages: &[Value], tools: &[Value], preview: bool) -> Result<Tokens> {
+        let mut tokens = self.tokens(preview);
+        let last = messages.iter().rposition(|m| m["role"] == "assistant");
+        let all = self.recipe.train_on.as_deref() == Some("all_assistant")
+            && !matches!(self.recipe.kind.as_str(), "grpo" | "router");
+        let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
+        let effort = match (thinking, self.recipe.reasoning_effort.as_deref()) {
+            ("off", _) => "0",
+            (_, Some("low")) => "0.2",
+            (_, Some("medium")) => "0.7",
+            (_, Some("xhigh")) => "0.99",
+            _ => "0.9",
+        };
+        let prefix = format!(
+            "<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>"
+        );
+        let mut emitted = false;
+        for (i, m) in messages.iter().enumerate() {
+            let role = m["role"].as_str().unwrap_or_default();
+            if !tools.is_empty()
+                || !array(&m["tool_calls"]).is_empty()
+                || !matches!(role, "system" | "assistant" | "user")
+                || !(m["content"].is_string()
+                    || (role == "assistant"
+                        && m["content"].is_null()
+                        && !reasoning(m, "").0.trim().is_empty())
+                    || m["content"].as_array().is_some_and(|parts| {
+                        parts.iter().all(|part| {
+                            matches!(part["type"].as_str(), Some("text" | "input_text"))
+                                && part["text"].is_string()
+                        })
+                    }))
+            {
+                return Err(unsupported("Inkling supports plain text messages only"));
+            }
+            if !emitted && role != "system" {
+                tokens.emit(&prefix, self.piece(&prefix), false);
+                emitted = true;
+            }
+            let content = text(m);
+            if role != "assistant" {
+                if m["train"] == true {
+                    return Err(invalid("Only assistant turns can be trained"));
+                }
+                let piece = format!("<|message_{role}|><|content_text|>{content}<|end_message|>");
+                tokens.emit(&piece, self.piece(&piece), false);
+                continue;
+            }
+            let train = m["train"].as_bool().unwrap_or(all || last == Some(i));
+            let (reason, answer) = reasoning(m, &content);
+            let has_reason = !reason.trim().is_empty();
+            if train && ((thinking == "on" && !has_reason) || (thinking == "off" && has_reason)) {
+                return Err(invalid("Inkling reasoning does not match thinking mode"));
+            }
+            tokens.assistants += 1;
+            tokens.reasoning |= has_reason;
+            tokens.empty_answer |= train && !has_reason && answer.trim().is_empty();
+            let name = m["name"].as_str().unwrap_or_default();
+            // Match _valid_inkling_name without relying on Unicode table versions.
+            if (!m["name"].is_null() && !m["name"].is_string())
+                || name.trim() != name
+                || name.chars().any(|c| {
+                    matches!(c,
+                        '<' | '>' | '\x00'..='\x1f' | '\u{7f}'..='\u{9f}' | '\u{61c}'
+                        | '\u{200b}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                    )
+                })
+            {
+                return Err(invalid("Invalid Inkling assistant name"));
+            }
+            let header = format!("<|message_model|>{name}");
+            let mut piece = String::new();
+            if !reason.is_empty() {
+                write!(piece, "{header}<|content_thinking|>{reason}<|end_message|>").unwrap();
+            }
+            if !answer.is_empty() || reason.is_empty() {
+                write!(piece, "{header}<|content_text|>{answer}<|end_message|>").unwrap();
+            }
+            piece.push_str("<|content_model_end_sampling|>");
+            tokens.emit(&piece, self.piece(&piece), train);
+        }
+        if !emitted {
+            tokens.emit(&prefix, self.piece(&prefix), false);
+        }
+        Ok(tokens)
+    }
+
     pub fn render(&self, messages: &[Value], tools: &[Value], preview: bool) -> Result<Tokens> {
         let version = match self.template {
+            Template::Inkling => return self.inkling(messages, tools, preview),
             Template::Qwen(version) => version,
             Template::Gemma { small } => return self.gemma(messages, tools, preview, small),
             Template::Encoder => {

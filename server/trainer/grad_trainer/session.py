@@ -46,8 +46,11 @@ from .multimodal import (
 from .sampler import SampleItem, StreamCallback
 from .templates import (
     InvalidContinuation,
+    decode_inkling_sample,
     decode_raw,
-    parse_assistant,
+    end_of_turn_ids,
+    inkling_prompt_assistants,
+    parse_sample,
     render_chat,
     render_continuation_with_media,
 )
@@ -115,8 +118,18 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
         None if top_k is None else int(top_k),
         int(request.get("top_logprobs", 0) or 0),
         bool(request.get("prompt_logprobs", False)),
-        None if not stop else tuple(stop),
+        # An explicit empty list disables the native stops for direct sampling.
+        None if stop is None else tuple(stop),
+        bool(request.get("include_native_stops", False)),
     )
+
+
+def _sample_stops(engine: LoraEngine, request: dict[str, Any]) -> tuple[list[int], list[str]]:
+    ids, strings = engine.resolve_stops(request.get("stop"))
+    # resolve_stops(None) already includes all defaults.
+    if request.get("include_native_stops") and request.get("stop") is not None:
+        ids = sorted(set(ids).union(engine.stop_ids()))
+    return ids, strings
 
 
 class CheckpointExpired(RecipeDataError):
@@ -583,7 +596,7 @@ class Session:
         top_logprobs = int(request.get("top_logprobs", 0) or 0)
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
-        stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
+        stop_ids, stop_strings = _sample_stops(e, request)
         # Only grow for continuations at dispatch, when no prompt can
         # already generate. A mixed request uses the mandatory prompts' limit.
         sample_limit = e.max_len
@@ -680,11 +693,29 @@ class Session:
             for i, samples in zip(active_indices, out):
                 groups[i] = samples
         results = []
+        inkling = e.template_revision == "inkling2@1"
+        turn_ids: list[int] = []
+        eos_ids: list[int] = []
+        if inkling:
+            with self.renderer._lock:
+                turn_ids = end_of_turn_ids(e.tokenizer, e.template_revision)
+                eos_ids = sorted(set(stop_ids).intersection(e.stop_ids()))
         for p, (prompt, reset, _media), samples in zip(wire, prompts, groups):
             tools = (p.get("continue") or p).get("tools")
             with self.renderer._lock:
-                raws = [decode_raw(e.tokenizer, s["tokens"]) for s in samples]
-            parsed = [parse_assistant(raw, e.template_revision, tools) for raw in raws]
+                decoded = [
+                    decode_inkling_sample(
+                        e.tokenizer, s["tokens"], turn_ids, eos_ids if s["finish_reason"] == "stop" else []
+                    )
+                    if inkling else (decode_raw(e.tokenizer, s["tokens"]), False)
+                    for s in samples
+                ]
+            messages = (p.get("continue") or p).get("messages") or []
+            if inkling and "tokens" in p:
+                with self.renderer._lock:
+                    context = decode_raw(e.tokenizer, prompt)
+                messages = inkling_prompt_assistants(context)
+            parsed = [(parse_sample(raw, e.template_revision, tools, messages), native) for raw, native in decoded]
             result: dict[str, Any] = {
                 "prompt_tokens": encode(prompt, "int32"),
                 "reset": reset,
@@ -696,9 +727,10 @@ class Session:
                         "finish_reason": s["finish_reason"],
                         "message": message,
                         "parsed": ok,
+                        **({"native_turn_end": native} if request.get("include_native_stops") else {}),
                         **({"top_logprobs": s["top_logprobs"]} if top_logprobs > 0 and "top_logprobs" in s else {}),
                     }
-                    for s, (message, ok) in zip(samples, parsed)
+                    for s, ((message, ok), native) in zip(samples, parsed)
                 ],
             }
             if prompt_logprobs and samples and "prompt_logprobs" in samples[0]:

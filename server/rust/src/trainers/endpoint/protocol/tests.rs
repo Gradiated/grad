@@ -1,6 +1,10 @@
 use super::*;
 
 fn turn(protocol: Protocol, body: Value) -> Result<Turn> {
+    turn_with_template(protocol, body, "qwen3@3")
+}
+
+fn turn_with_template(protocol: Protocol, body: Value, revision: &str) -> Result<Turn> {
     let grant = Grant {
         ws: "ws".into(),
         trainer: "trainer".into(),
@@ -11,7 +15,7 @@ fn turn(protocol: Protocol, body: Value) -> Result<Turn> {
     };
     Turn::new(
         protocol,
-        &json!({"model":"example","step":12}),
+        &json!({"model":"example","step":12,"template_revision":revision,"stop_token_ids":[42]}),
         &grant,
         &body,
         "demo",
@@ -222,13 +226,298 @@ fn compatibility_effort_overrides() {
 fn effort_survives_continuation_for_both_protocols() {
     for protocol in [Protocol::Chat, Protocol::Messages] {
         let mut body = json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}],"reasoning_effort":"low"});
-        let t = turn(protocol, body.clone()).unwrap();
+        let mut t = turn(protocol, body.clone()).unwrap();
         let mut history =
             History::from_rows(vec![json!({"messages": &t.messages[..2], "tools":t.tools,
             "finish_reason":"done","segments":[{"tokens":[1,2]}]})]);
-        let request = history.prepare(&t, true);
+        let request = history.prepare(&mut t, true);
         assert_eq!(request["prompts"][0]["continue"]["reasoning_effort"], "low");
         body["reasoning_effort"] = json!("invalid");
         assert!(turn(protocol, body).is_err());
     }
+}
+
+#[test]
+fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
+    let mut t = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"stream":true}),
+        "inkling2@1",
+    )
+    .unwrap();
+    for text in ["plan", "answer"] {
+        assert!(t.delta(&json!({"index":0,"delta_text":text})).is_empty());
+    }
+    assert!(t.emitted[0].is_empty());
+    let mut group = answer(
+        json!({"content":"answer","reasoning_content":"plan"}),
+        "stop",
+    );
+    let reply = t.finish(&group).unwrap();
+    let message = &reply["choices"][0]["message"];
+    assert_eq!(message["content"], "answer");
+    assert_eq!(message["reasoning_content"], "plan");
+    assert_eq!(t.end(&reply).len(), 2);
+    let mut batch = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"n":2,"stop":"custom"}),
+        "inkling2@1",
+    )
+    .unwrap();
+    assert_eq!(batch.request["stop"], json!(["custom"]));
+    let stops: Vec<_> = (0..16).map(|i| format!("stop{i}")).collect();
+    let full = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"stop":stops}),
+        "inkling2@1",
+    )
+    .unwrap();
+    assert_eq!(full.request["stop"], json!(stops));
+    group["samples"][0]["parsed"] = json!(true);
+    group["samples"][0]["logprobs"] = group["samples"][0]["tokens"].clone();
+    let mut bad = group["samples"][0].clone();
+    bad["parsed"] = json!(false);
+    bad["text"] = json!("private");
+    group["samples"].as_array_mut().unwrap().push(bad);
+    let result = batch.finish(&group).unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], "answer");
+    assert_eq!(result["choices"][1]["message"]["content"], "");
+    assert_eq!(batch.answers.len(), 2);
+    let mut history = History::default();
+    history.record(&batch, &json!({}), &group).unwrap();
+    assert_eq!(history.rows[0]["finish_reason"], "stop");
+    group["samples"][0]["native_turn_end"] = json!(true);
+    group["samples"][1]["native_turn_end"] = json!(true);
+    let mut history = History::default();
+    history.record(&batch, &json!({}), &group).unwrap();
+    assert_eq!(history.rows[0]["finish_reason"], "done");
+    assert_eq!(history.rows[1]["finish_reason"], "stop");
+}
+
+#[test]
+fn inkling_messages_preserve_empty_replies_and_literal_tags_without_history() {
+    for content in [
+        "",
+        "Use </think> to close and <think> to open.",
+        "Use <think> to open and </think> to close.",
+        "<think>literal</think>answer",
+    ] {
+        let user = json!({"role":"user","content":"Hi"});
+        let make = |messages: Value| {
+            turn_with_template(
+                Protocol::Messages,
+                json!({"messages":messages}),
+                "inkling2@1",
+            )
+            .unwrap()
+        };
+        let mut t = make(json!([user]));
+        let mut message = json!({"content":content});
+        if !content.is_empty() {
+            message["reasoning_content"] = json!("");
+        }
+        let reply = t.finish(&answer(message, "stop")).unwrap();
+        let replay = make(json!([user,{"role":"assistant","content":reply["content"]},user]));
+        assert_eq!(replay.messages.len(), 3);
+        assert_eq!(replay.messages[1], t.answers[0]);
+    }
+}
+
+#[test]
+fn inkling_messages_replay_matches_literal_answer_branch() {
+    let user = json!({"role":"user","content":"Hi"});
+    let mut t =
+        turn_with_template(Protocol::Messages, json!({"messages":[user]}), "inkling2@1").unwrap();
+    let group = answer(
+        json!({"content":"use </think> tags","reasoning_content":""}),
+        "stop",
+    );
+    let reply = t.finish(&group).unwrap();
+    let mut next = turn_with_template(
+        Protocol::Messages,
+        json!({"messages":[user,
+        {"role":"assistant","content":reply["content"]},{"role":"user","content":"next"}]}),
+        "inkling2@1",
+    )
+    .unwrap();
+    assert_eq!(next.messages[1], t.answers[0]);
+    let row = |msg: Value, id: u32| {
+        json!({"messages":[user,msg],"tools":t.tools,
+        "finish_reason":"done","segments":[{"tokens":[id]}]})
+    };
+    let mut history = History::from_rows(vec![
+        row(t.answers[0].clone(), 1),
+        row(json!({"role":"assistant","content":"other"}), 2),
+    ]);
+    assert_eq!(
+        history.prepare(&mut next, true)["prompts"][0]["continue"]["tokens"],
+        json!([1])
+    );
+}
+
+#[test]
+fn inkling_chat_replay_restores_only_empty_reasoning() {
+    for name in [None, Some("Ada")] {
+        let user = json!({"role":"user","content":"Hi"});
+        let sent = json!({"role":"assistant","content":"use </think> tags"});
+        let mut stored = sent.clone();
+        if let Some(name) = name {
+            stored["name"] = json!(name);
+        }
+        let mut t = turn_with_template(
+            Protocol::Chat,
+            json!({"messages":[user,sent,{"role":"user","content":"next"}]}),
+            "inkling2@1",
+        )
+        .unwrap();
+        let row = |msg: &Value| {
+            json!({"messages":[user,msg],"tools":null,
+            "finish_reason":"done","segments":[{"tokens":[42]}]})
+        };
+        stored["reasoning_content"] = json!("private");
+        let mut other = History::from_rows(vec![row(&stored)]);
+        assert!(other.prepare(&mut t, true)["prompts"][0]["continue"].is_null());
+        stored["reasoning_content"] = json!("");
+        let mut history = History::from_rows(vec![row(&stored)]);
+        let request = history.prepare(&mut t, true);
+        assert_eq!(request["prompts"][0]["continue"]["tokens"], json!([42]));
+        assert_eq!(request["prompts"][0]["continue"]["messages"][1], stored);
+    }
+}
+
+#[test]
+fn inkling_preserves_inline_thinking_and_normalizes_literal_replays() {
+    for protocol in [Protocol::Chat, Protocol::Messages] {
+        let user = json!({"role":"user","content":"Hi"});
+        let make = |msg: Value| {
+            turn_with_template(protocol, json!({"messages":[user,msg,user]}), "inkling2@1").unwrap()
+        };
+        for content in [
+            "<think>plan</think>answer",
+            "Assistant:\n<think>plan</think>answer",
+        ] {
+            let inline = json!({"role":"assistant","content":content});
+            assert_eq!(make(inline.clone()).messages[1], inline);
+        }
+        let literal = json!({"role":"assistant","content":"use </think> tags"});
+        let row = |msg: Value| json!({"messages":[user,msg],"tools":null,"finish_reason":"done","segments":[{"tokens":[42]}]});
+        let mut t = make(literal.clone());
+        assert_eq!(t.messages[1]["reasoning_content"], "");
+        let mut old = History::from_rows(vec![row(literal.clone())]);
+        let request = old.prepare(&mut t, true);
+        assert_eq!(
+            request["prompts"][0]["continue"]["messages"][1]["reasoning_content"],
+            ""
+        );
+        let named = |name: &str| {
+            row(
+                json!({"role":"assistant","name":name,"content":"use </think> tags","reasoning_content":""}),
+            )
+        };
+        let mut tied = History::from_rows(vec![named("Ada"), named("Sam")]);
+        let request = tied.prepare(&mut t, true);
+        assert_eq!(
+            request["prompts"][0]["messages"][1]["reasoning_content"],
+            ""
+        );
+        assert!(t.messages[1].get("name").is_none());
+        t.messages[1]["name"] = Value::Null;
+        let mut unique = History::from_rows(vec![named("Ada")]);
+        assert!(unique.prepare(&mut t, true)["prompts"][0]["continue"].is_null());
+        assert!(t.messages[1]["name"].is_null());
+    }
+}
+
+#[test]
+fn inkling_named_reply_survives_history() {
+    let mut t = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","name":"Ada Lovelace","content":"Hello"},{"role":"user","content":"next"}]}),
+        "inkling2@1",
+    ).unwrap();
+    let reply = json!({"name":"Ada Lovelace","content":"use </think> tags","reasoning_content":""});
+    let mut group = answer(reply.clone(), "stop");
+    let sample = &mut group["samples"][0];
+    sample["parsed"] = json!(true);
+    sample["native_turn_end"] = json!(true);
+    sample["logprobs"] = sample["tokens"].clone();
+    let result = t.finish(&group).unwrap();
+    assert_eq!(result["choices"][0]["message"]["name"], "Ada Lovelace");
+    let mut history = History::default();
+    history.record(&t, &json!({}), &group).unwrap();
+    for message in [
+        &result["choices"][0]["message"],
+        &history.rows[0]["messages"][3],
+    ] {
+        assert_eq!(message["name"], "Ada Lovelace");
+        assert_eq!(message["reasoning_content"], "");
+        assert_eq!(message["content"], reply["content"]);
+    }
+}
+
+#[test]
+fn inkling_followup_omitting_a_name_selects_only_a_unique_choice() {
+    let mut t = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"second"},{"role":"user","content":"next"}]}),
+        "inkling2@1",
+    ).unwrap();
+    let row = |name: &str, content: &str| json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","name":name,"content":content}],"tools":t.tools,"finish_reason":"done","segments":[{"tokens":[name]}]});
+    let mut ambiguous = History::from_rows(vec![row("Ada", "second"), row("José", "second")]);
+    let mut unique = History::from_rows(vec![row("Ada", "first"), row("José", "second")]);
+    assert!(ambiguous.prepare(&mut t, true)["prompts"][0]["continue"].is_null());
+    let request = unique.prepare(&mut t, true);
+    assert_eq!(request["prompts"][0]["continue"]["tokens"], json!(["José"]));
+    assert_eq!(t.messages[1]["name"], "José");
+}
+
+#[test]
+fn inkling_longest_named_history_and_assistant_prefill() {
+    let messages = json!([
+        {"role":"user","content":"Hi"}, {"role":"assistant","content":"same"},
+        {"role":"user","content":"next"}, {"role":"assistant","content":"extended"},
+        {"role":"user","content":"more"}
+    ]);
+    let mut t =
+        turn_with_template(Protocol::Chat, json!({"messages":messages}), "inkling2@1").unwrap();
+    let mut long = json!({"messages": &t.messages[..4], "tools":t.tools,
+                         "finish_reason":"done","segments":[{"tokens":[4]}]});
+    long["messages"][1]["name"] = json!("Ada");
+    let short = json!({"messages": &t.messages[..2], "tools":t.tools,
+                     "finish_reason":"done","segments":[{"tokens":[2]}]});
+    let mut named = short.clone();
+    named["messages"][1]["name"] = json!("José");
+    let mut sibling = long.clone();
+    sibling["messages"][1]["name"] = json!("José");
+    for rows in [
+        vec![short.clone(), long.clone(), sibling.clone()],
+        vec![sibling, long.clone(), short.clone()],
+    ] {
+        let mut tied = History::from_rows(rows);
+        let req = tied.prepare(&mut t, true);
+        assert_eq!(req["prompts"][0]["continue"]["tokens"], json!([2]));
+        assert_eq!(req["prompts"][0]["continue"]["messages"], messages);
+
+        let mut prefill =
+            turn_with_template(Protocol::Chat, json!({"messages":messages}), "inkling2@1").unwrap();
+        prefill.messages[4]["role"] = json!("assistant");
+        let before = tied.rows.clone();
+        assert!(tied.prepare(&mut prefill, true)["prompts"][0]["continue"].is_null());
+        let mut group = answer(json!({"content":"reply"}), "stop");
+        group["samples"][0]["logprobs"] = group["samples"][0]["tokens"].clone();
+        prefill.finish(&group).unwrap();
+        tied.record(&prefill, &json!({}), &group).unwrap();
+        assert_eq!(&tied.rows[1..], before.as_slice());
+        let next = tied.prepare(&mut t, true);
+        assert_eq!(next["prompts"][0]["continue"]["tokens"], json!([2]));
+    }
+    let mut history = History::from_rows(vec![short, named, long]);
+    let req = history.prepare(&mut t, true);
+    assert_eq!(req["prompts"][0]["continue"]["tokens"], json!([4]));
+    assert_eq!(t.messages[1]["name"], "Ada");
+    t.messages[1].as_object_mut().unwrap().remove("name");
+    t.messages[4]["role"] = json!("assistant");
+    let prefill = history.prepare(&mut t, true);
+    assert!(prefill["prompts"][0]["continue"].is_null());
+    assert_eq!(prefill["prompts"][0]["messages"][1]["name"], "Ada");
 }
