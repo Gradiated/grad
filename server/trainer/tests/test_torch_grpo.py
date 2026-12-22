@@ -19,6 +19,7 @@ from grad_trainer.errors import RecipeConfigError, RecipeDataError
 from grad_trainer.losses import GRPOKL, Datum
 from grad_trainer.recipes.grpo import (
     GRPOTask,
+    _hidden_tags,
     compute_group_advantages,
     extract_reference_text,
     resolve_grpo_settings,
@@ -250,6 +251,33 @@ class ValidatorTests(unittest.TestCase):
 
 
 class GRPOUnitTests(unittest.TestCase):
+    def test_special_reasoning_tokens_and_explicit_references(self) -> None:
+        class Tokenizer:
+            vocab = ["<think>", "</think>", "x", "4", "<eos>"]
+
+            def encode(self, text, **kwargs):
+                return [self.vocab.index(text)]
+
+            def decode(self, ids, *, skip_special_tokens, **kwargs):
+                return "".join(self.vocab[i] for i in ids if not skip_special_tokens or i in (2, 3))
+
+        task = object.__new__(GRPOTask)
+        task.tokenizer = Tokenizer()
+        task._tags = _hidden_tags(task.tokenizer)
+        task.settings, task.score_fn = resolve_grpo_settings({"validator": "exact_match"})
+        sample = {"tokens": [0, 2, 1, 3, 4], "text": "x4"}
+        self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, sample), 1.0)
+        item = {"reference": "<think>\nx</think>4", "in_reasoning": True}
+        sample = {"tokens": [2, 1, 3, 4], "text": "x4"}
+        self.assertEqual(task._reward(item, sample), 1.0)
+        for validator in ("json", "regex", "non_empty"):
+            params = {"validator": validator}
+            if validator == "regex":
+                params["validator_pattern"] = "^4$"
+            task.settings, task.score_fn = resolve_grpo_settings(params)
+            self.assertEqual(task._reward(item, sample), 1.0)
+            self.assertEqual(task._reward(item, {"tokens": [2, 4], "text": "x"}), 0.0)
+
     def test_advantages_and_settings(self) -> None:
         adv, std = compute_group_advantages([1.0, 0.0, 1.0, 0.0], "group_std")
         self.assertAlmostEqual(std, 0.5)

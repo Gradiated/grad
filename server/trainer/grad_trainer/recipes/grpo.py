@@ -25,6 +25,7 @@ from ..errors import RecipeConfigError, RecipeDataError
 from ..losses import GRPOKL, PPO, Datum
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
+from ..templates import decode_raw
 from ..trainer import EvalResult
 from ..validators import PROMPT_ONLY_VALIDATORS, build_validator
 from .base import RecipeRunner
@@ -174,6 +175,16 @@ def _apply_system_prompt(messages: list[dict[str, Any]], system_prompt: str | No
     return [{"role": "system", "content": system_prompt}] + messages
 
 
+def _hidden_tags(tokenizer: Any) -> dict[int, str]:
+    """Find reasoning delimiters omitted by the sampler's skip_special_tokens decode."""
+    tags = {}
+    for tag in ("<think>", "</think>"):
+        ids = tokenizer.encode(tag, add_special_tokens=False)
+        if len(ids) == 1 and decode_raw(tokenizer, ids) == tag and not tokenizer.decode(ids, skip_special_tokens=True):
+            tags[ids[0]] = tag
+    return tags
+
+
 def answer_text(reply: str, *, in_reasoning: bool) -> str | None:
     """Skip leading reasoning blocks, returning None if generation stopped inside one.
 
@@ -226,6 +237,7 @@ class GRPOTask(TorchTask):
             work_dir=workdir / "engine",
         )
         self.tokenizer = self.engine.tokenizer
+        self._tags = _hidden_tags(self.tokenizer)
         self.model, self.lm, self.lora = self.engine.model, self.engine.lm, self.engine.lora
         self.params, self.optimizer = self.engine.params, self.engine.optimizer
         self.micro_batch_tokens = self.engine.micro_batch_tokens
@@ -294,11 +306,29 @@ class GRPOTask(TorchTask):
             out.append({"prompt_ids": prompt_ids, "reference": ref, "in_reasoning": in_reasoning})
         return out
 
-    def _reward(self, item: dict[str, Any], reply: str) -> float:
-        """Scores the answer alone, as evals do; a reference with its own ``<think>`` is compared
-        to the whole reply."""
+    def _reply_text(self, sample: dict[str, Any]) -> str:
+        """Restore hidden reasoning tags while still dropping EOS and other special tokens."""
+        tokens = sample["tokens"]
+        if not self._tags or self._tags.keys().isdisjoint(tokens):
+            return sample["text"]
+        parts = []
+        start = 0
+        for i, token in enumerate(tokens):
+            if token in self._tags:
+                parts.append(self.tokenizer.decode(tokens[start:i], skip_special_tokens=True))
+                parts.append(self._tags[token])
+                start = i + 1
+        parts.append(self.tokenizer.decode(tokens[start:], skip_special_tokens=True))
+        return "".join(parts)
+
+    def _reward(self, item: dict[str, Any], sample: dict[str, Any]) -> float:
+        """Score the answer unless the validator compares against an explicit reasoning trace."""
         ref = item["reference"]
-        if ref is None or "<think>" not in ref:
+        reply = self._reply_text(sample)
+        if self.settings.validator not in PROMPT_ONLY_VALIDATORS and ref and "<think>" in ref:
+            if item["in_reasoning"]:
+                reply = "<think>\n" + reply
+        else:
             answer = answer_text(reply, in_reasoning=item["in_reasoning"])
             if answer is None:
                 return 0.0
@@ -385,7 +415,7 @@ class GRPOTask(TorchTask):
                 comp_tokens = sample["tokens"]
                 all_lengths.append(len(comp_tokens))
                 metered_tokens += len(prompt_ids) + len(comp_tokens)
-                r = self._reward(item, sample["text"])
+                r = self._reward(item, sample)
                 rewards.append(r)
                 all_rewards.append(r)
 
@@ -483,7 +513,7 @@ class GRPOTask(TorchTask):
         lengths: list[int] = []
         for item, group in zip(self.eval_items, groups):
             sample = group[0]
-            rewards.append(self._reward(item, sample["text"]))
+            rewards.append(self._reward(item, sample))
             lengths.append(len(sample["tokens"]))
         mean_reward = sum(rewards) / len(rewards)
         pass_at_1 = sum(1 for r in rewards if r >= 1.0 - 1e-9) / len(rewards)
