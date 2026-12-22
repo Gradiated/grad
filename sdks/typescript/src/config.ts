@@ -19,11 +19,11 @@ const optStr = (value: unknown): string | undefined => {
 };
 
 /** `$XDG_CONFIG_HOME/gradiated/config.json`, else `~/.config/gradiated/config.json` (written by `grad login`). */
-export const defaultConfigPath = async (): Promise<string | undefined> => {
+export const defaultConfigPath = async (forLogin = false): Promise<string | undefined> => {
   if (!isNode()) return undefined;
   const xdg = readEnv("XDG_CONFIG_HOME");
   // An explicitly empty HOME disables the CLI's USERPROFILE fallback.
-  const home = process.env.HOME ?? readEnv("USERPROFILE");
+  const home = (forLogin ? process.env.HOME : readEnv("HOME")) ?? readEnv("USERPROFILE");
   if (xdg) {
     const { isAbsolute, parse } = await import("node:path");
     // Match the CLI. A Windows root without a drive or share is relative to the current drive.

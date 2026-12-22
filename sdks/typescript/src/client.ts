@@ -105,8 +105,8 @@ const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
   const envURL = readEnv("GRADIATED_BASE_URL");
   const envKey = readEnv("GRADIATED_API_KEY") ?? readEnv("GRAD_API_KEY");
   const covered = (options.baseURL ?? envURL) !== undefined && (options.apiKey ?? envKey) !== undefined;
-  const defaultPath = await defaultConfigPath();
-  const path = options.configPath ?? defaultPath;
+  const cliPath = await defaultConfigPath(true);
+  const path = options.configPath ?? cliPath ?? await defaultConfigPath();
   const profile = covered && explicit === undefined ? undefined : await loadProfile(path, explicit);
   if (explicit !== undefined && profile === undefined) {
     throw new GradUsageError(
@@ -137,7 +137,7 @@ const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
     );
   }
   let missingKey: string | undefined;
-  const login = apiKey === undefined && sameOwner && profile?.login && path === defaultPath
+  const login = apiKey === undefined && sameOwner && profile?.login && path === cliPath
     ? new CliLogin(baseURL, profile.login.profile, profile.login.session)
     : undefined;
   if (login) apiKeySource = "login";

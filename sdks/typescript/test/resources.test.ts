@@ -189,11 +189,20 @@ describe("configuration", () => {
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
-  it("uses USERPROFILE only when HOME is absent", async () => {
+  it("keeps USERPROFILE keys but disables CLI fallback when HOME is empty", async () => {
     delete process.env.XDG_CONFIG_HOME;
     process.env.USERPROFILE = scratch();
     process.env.HOME = "";
-    expect(await defaultConfigPath()).toBeUndefined();
+    delete process.env.GRADIATED_API_KEY;
+    delete process.env.GRAD_API_KEY;
+    delete process.env.GRADIATED_BASE_URL;
+    const file = path.join(process.env.USERPROFILE, ".config", "gradiated", "config.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const profile = { base_url: "https://api.test", oauth_session_id: "fixture" };
+    writeFileSync(file, JSON.stringify({ profiles: { default: profile } }));
+    expect((await new Grad().config()).apiKeySource).toBe("none");
+    writeFileSync(file, JSON.stringify({ profiles: { default: { ...profile, api_key: "grad_test" } } }));
+    expect((await new Grad().config()).apiKeySource).toBe("config");
     delete process.env.HOME;
     expect(await defaultConfigPath()).toBe(`${process.env.USERPROFILE}/.config/gradiated/config.json`);
   });
