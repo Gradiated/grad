@@ -252,9 +252,16 @@ class ValidatorTests(unittest.TestCase):
 
 
 class GRPOUnitTests(unittest.TestCase):
+    def test_raw_choice_uses_the_answer_after_the_prompt_opened_trace(self) -> None:
+        reference = answer_reference("work</think>C")
+        for text, expected in (("Answer: C</think>B", False), ("Answer: B</think>C", True)):
+            output = answer_reference(text)
+            self.assertIsNotNone(output)
+            self.assertEqual(choice_matches(output, reference), expected)
+
     def test_special_reasoning_tokens_and_explicit_references(self) -> None:
         class Tokenizer:
-            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4"]
+            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4", "<think>x</think>", "Answer: C"]
 
             def encode(self, text, **kwargs):
                 return [self.vocab.index(text)]
@@ -291,6 +298,11 @@ class GRPOUnitTests(unittest.TestCase):
         ):
             self.assertEqual(task._reward({"reference": ref, "in_reasoning": True}, rollout), 1.0)
         self.assertEqual(task._reward({"reference": "</think>", "in_reasoning": False}, {"tokens": [1], "text": ""}), 0.0)
+        empty = {"tokens": [1, 3], "text": "4"}
+        self.assertEqual(task._reward({"reference": "</think>4", "in_reasoning": True}, empty), 1.0)
+        mixed = {"tokens": [9, 0, 10], "text": "<think>x</think>Answer: C"}
+        self.assertIsNone(task._answer(mixed, False))
+        self.assertEqual(answer_reference("4 occurrences of </think>"), "4 occurrences of </think>")
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "contains"})
         self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
         self.assertEqual(task._reward({"reference": "<think>", "in_reasoning": True}, sample), 0.0)

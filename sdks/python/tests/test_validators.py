@@ -12,6 +12,14 @@ class MathEquivalenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.v = validators.MathEquivalence()
 
+    def test_math_grades_only_answers_after_reasoning(self) -> None:
+        for opening in ("<think>", ""):
+            trace = opening + r"\boxed{7}</think>"
+            self.assertEqual(self.v(trace + "4", trace + "5"), 0.0)
+            self.assertEqual(self.v(trace + "4", "4"), 1.0)
+            self.assertEqual(self.v("4", trace + "4"), 1.0)
+        self.assertEqual(self.v("<think>4", "4"), 0.0)
+
     def test_numbers_formatting_and_extraction(self) -> None:
         cases_match = [
             ("42", "42"),

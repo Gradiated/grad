@@ -1636,6 +1636,15 @@ class ExactMatch(Validator):
         return 1.0 if _strip_for_reference(text, ref).strip() == ref.strip() else 0.0
 
 
+def _math_answer(text: str) -> str:
+    """Match the server grader for full and prompt-opened reasoning traces."""
+    suffix = text.partition("</think>")[2].lstrip()
+    if suffix and not text.lstrip().startswith("<think>"):
+        text = suffix
+    answer = _strip_leading_think(text).strip()
+    return "" if answer.startswith("<think>") else answer
+
+
 class MathEquivalence(Validator):
     """Mathematical equivalence check for MATH-500 style answers (``\\boxed{...}``), local and server-side."""
 
@@ -1646,7 +1655,7 @@ class MathEquivalence(Validator):
         """Score ``output`` locally with the same MATH-500 equivalence grader the server runs."""
         text, exp = _text_and_expected(output, expected)
         ref = _expected_text(exp)
-        return 1.0 if math_equivalence_matches(_strip_for_reference(text, ref).strip(), ref) else 0.0
+        return 1.0 if ref and math_equivalence_matches(_math_answer(text), _math_answer(ref)) else 0.0
 
 
 class IFEval(Validator):

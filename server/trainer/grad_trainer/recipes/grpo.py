@@ -307,7 +307,7 @@ class GRPOTask(TorchTask):
                 continue
             if not opened:
                 prefix = decode(tokens[start:i], skip_special_tokens=True).lstrip()
-                if tag == "<think>" and not prefix:
+                if tag == "<think>" and answer_text(prefix) == "":
                     opened = True
                 elif tag == "</think>" and "<think>" not in self._tags.values() and prefix.startswith("<think>"):
                     opened = True  # only the closing tag is special
@@ -346,7 +346,7 @@ class GRPOTask(TorchTask):
         if self.settings.validator in ("exact_match", "contains") and ref and "</think>" in ref:
             target = ref.lstrip()
             full = target.startswith("<think>")
-            partial = opened and target.find("</think>") > 0 and not full
+            partial = opened and not full and bool(target.partition("</think>")[2].strip())
             if full or partial:
                 tokens = sample["tokens"]
                 trace = sample["text"]

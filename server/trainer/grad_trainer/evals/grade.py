@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 
 from graders.sdk import ifeval_score, math_equivalence_matches
-from graders.trainer import ANSWER_VALIDATORS, answer_reference, answer_text, choice_matches, final_number_matches
+from graders.trainer import ANSWER_VALIDATORS, answer_reference, choice_matches, final_number_matches
 
 CHECKS = {
     "choice": choice_matches,
@@ -26,9 +26,11 @@ if "--ready" in sys.argv[2:]:
 for line in sys.stdin:
     try:
         name, output, reference = json.loads(line)
-        if name in ANSWER_VALIDATORS and reference and ("</think>" in reference or reference.lstrip().startswith("<think>")):
-            reference = answer_reference(reference)
-            output = answer_text(output)
+        if name in ANSWER_VALIDATORS:
+            # Raw score-mode completions can start inside a prompt-opened block,
+            # just like their references. Grade only the answer on both sides.
+            reference = answer_reference(reference) if reference else None
+            output = answer_reference(output)
         if name in ANSWER_VALIDATORS and (not reference or output is None):
             reply = "0.0"
         else:
