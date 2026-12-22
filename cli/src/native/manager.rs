@@ -26,6 +26,7 @@ struct Manager {
 }
 struct Worker {
     child: Child,
+    weight_bytes: u64,
     handle: Arc<Handle>,
     spec: Spec,
     owners: BTreeSet<u32>,
@@ -45,7 +46,7 @@ impl Worker {
     fn active(&self) -> bool {
         Arc::strong_count(&self.handle) > 1
     }
-    async fn spawn(spec: Spec) -> CliResult<Self> {
+    async fn spawn(spec: Spec, weight_bytes: u64) -> CliResult<Self> {
         let directory = tempfile::Builder::new()
             .prefix("grad-model-")
             .tempdir_in(socket()?.parent().unwrap())?;
@@ -53,6 +54,20 @@ impl Worker {
         let binary = &spec.binary;
         let client = client_at(&path)?;
         let mut cmd = Command::new(binary);
+        cmd.envs(&spec.worker_env);
+        let library_var = if cfg!(target_os = "macos") {
+            "DYLD_LIBRARY_PATH"
+        } else {
+            "LD_LIBRARY_PATH"
+        };
+        let mut dirs = vec![binary
+            .parent()
+            .ok_or_else(|| err("Invalid runtime path"))?
+            .to_owned()];
+        if let Some(existing) = spec.worker_env.get(library_var) {
+            dirs.extend(std::env::split_paths(existing).filter(|p| !p.as_os_str().is_empty()));
+        }
+        cmd.env(library_var, std::env::join_paths(dirs).map_err(err)?);
         cmd.arg("-m")
             .arg(&spec.path)
             .arg("--host")
@@ -73,7 +88,6 @@ impl Worker {
                 "--cache-ram",
                 "0",
             ])
-            .env("LD_LIBRARY_PATH", binary.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -101,6 +115,7 @@ impl Worker {
         record(&spec.model, "loaded");
         Ok(Self {
             child,
+            weight_bytes,
             spec,
             handle: Arc::new(Handle {
                 client,
@@ -182,14 +197,16 @@ impl Manager {
                 } else {
                     let bytes = spec.path.metadata()?.len();
                     let mut available = assets::memory();
-                    if cfg!(target_os = "macos") {
+                    if available > 0 {
                         for w in manager.workers.values() {
-                            available = available
-                                .saturating_sub(assets::estimate(
-                                    w.spec.path.metadata().map_or(0, |m| m.len()),
-                                    w.spec.context,
-                                ))
-                                .max(1);
+                            // Linux already charges anonymous KV and runtime allocations
+                            // but treats mapped weights as reclaimable. macOS reports total RAM.
+                            let reserved = if cfg!(target_os = "macos") {
+                                assets::estimate(w.weight_bytes, w.spec.context)
+                            } else {
+                                w.weight_bytes
+                            };
+                            available = available.saturating_sub(reserved).max(1);
                         }
                     }
                     let requirement = assets::estimate(bytes, spec.context);
@@ -199,7 +216,7 @@ impl Manager {
                     drop(manager);
                     let worker = tokio::select! {
                         _=cancellation.changed()=>return Err(cancelled()),
-                        result=Worker::spawn(spec)=>result?,
+                        result=Worker::spawn(spec,bytes)=>result?,
                     };
                     manager = state.lock().await;
                     if cancellation.has_changed().unwrap_or(true) {
@@ -388,6 +405,7 @@ async fn stop_all_invalidates_queued_loads() {
     let request = Control::Load {
         spec: Spec {
             binary: "unused".into(),
+            worker_env: Default::default(),
             path: "unused".into(),
             model: "queued".into(),
             quant: "q4".into(),

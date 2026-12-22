@@ -17,9 +17,10 @@ pub async fn convert(
     ctx: &Ctx,
     id: &str,
     opts: &DownloadArgs,
+    preference: Quantization,
 ) -> CliResult<(PathBuf, &'static str)> {
-    let quant = match opts.quantization {
-        Some(Quantization::Q8) => "q8_0",
+    let quant = match preference {
+        Quantization::Q8 => "q8_0",
         _ => "q4_k_m",
     };
     let path = PathBuf::from(id);

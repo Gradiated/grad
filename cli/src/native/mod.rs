@@ -22,6 +22,8 @@ use std::{
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Spec {
     pub binary: PathBuf,
+    #[serde(default)]
+    pub worker_env: std::collections::BTreeMap<String, String>,
     pub model: String,
     pub path: PathBuf,
     pub quant: String,
@@ -130,13 +132,7 @@ async fn start() -> CliResult {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.env_clear();
-    for k in [
-        "PATH",
-        "HOME",
-        "XDG_DATA_HOME",
-        "TMPDIR",
-        "CUDA_VISIBLE_DEVICES",
-    ] {
+    for k in ["PATH", "HOME", "XDG_DATA_HOME", "TMPDIR"] {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }
@@ -182,6 +178,7 @@ async fn control(op: Control) -> CliResult<Value> {
         Err(e) if e.is_connect() || e.is_request() => {
             match op {
                 Control::Load { .. } => start().await?,
+                Control::StopAll if e.is_connect() => return Ok(json!([])),
                 Control::List => {}
                 _ => return Err(err(e)),
             }
@@ -267,6 +264,9 @@ pub async fn status(ctx: &Ctx, stop: Option<String>, all: bool) -> CliResult {
         return Err(CliError::usage("Provide a model ID or use grad stop --all"));
     }
     let v = if tokio::net::UnixStream::connect(socket()?).await.is_err() {
+        if stop.is_some() {
+            return Err(err("Model is not running"));
+        }
         json!([])
     } else {
         control(match stop {

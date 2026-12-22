@@ -16,6 +16,8 @@ static ENGINE: LazyLock<TranslationEngine> = LazyLock::new(TranslationEngine::de
 
 pub fn error(path: &str, status: u16, message: &str) -> Response {
     let code = match status {
+        401 => "authentication_error",
+        403 => "permission_error",
         404 => "not_found_error",
         400 => "invalid_request_error",
         _ => "api_error",

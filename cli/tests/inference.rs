@@ -372,13 +372,17 @@ fn native_catalog_is_readable_without_python() {
 }
 
 #[cfg(unix)]
-#[test]
-fn native_manager_isolates_private_workers_and_resumes_history() {
-    use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
-    let home = TempDir::new().unwrap();
+fn fake_worker(home: &TempDir) -> std::path::PathBuf {
+    use std::{fs, os::unix::fs::PermissionsExt};
     let worker = home.path().join("llama-server");
     fs::write(&worker,r#"#!/usr/bin/env python3
-import sys,socketserver,http.server,json
+import sys,socketserver,http.server,json,os
+if sys.argv[sys.argv.index('--alias')+1].endswith('.grad.tar.gz'):
+ assert os.environ.get('HIP_VISIBLE_DEVICES')=='2'
+ assert os.environ.get('GGML_TEST')=='fixture'
+ assert 'GRAD_API_KEY' not in os.environ
+ if sys.platform.startswith("linux"):
+  assert '/extra/libs' in os.environ['LD_LIBRARY_PATH'].split(':')
 class Handler(http.server.BaseHTTPRequestHandler):
  def do_GET(self):
   self.send_response(200)
@@ -393,6 +397,63 @@ class Handler(http.server.BaseHTTPRequestHandler):
 socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serve_forever()
 "#).unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    worker
+}
+
+#[cfg(unix)]
+#[test]
+fn converted_bundle_reuses_active_quantization_and_custom_worker_environment() {
+    use sha2::{Digest, Sha256};
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let bundle = home.path().join("adapter.grad.tar.gz");
+    std::fs::write(&bundle, b"fixture").unwrap();
+    let model = bundle.to_str().unwrap();
+    let digest = hex::encode(Sha256::digest(b"fixture"));
+    let dir = home
+        .path()
+        .join(".local/share/gradiated/local/inference-v2/bundles")
+        .join(format!("{digest}-q8_0"));
+    let run = |args: &[&str]| {
+        result(
+            grad(&home)
+                .env("GRAD_LLAMA_SERVER", &worker)
+                .env("GRAD_API_KEY", "fixture")
+                .env("GGML_TEST", "fixture")
+                .env("LD_LIBRARY_PATH", "/extra/libs")
+                .env("HIP_VISIBLE_DEVICES", "2"),
+            args,
+        )
+    };
+    assert_eq!(run(&["ps"])["ok"], true);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.gguf"), b"fixture").unwrap();
+    let first = run(&[
+        "infer",
+        model,
+        "hello",
+        "--local",
+        "--offline",
+        "--quantization",
+        "q8",
+    ]);
+    assert_eq!(first["ok"], true);
+    let ps = run(&["ps"]);
+    assert_eq!(ps["data"][0]["quantization"], "q8_0");
+    assert_eq!(
+        run(&["infer", model, "again", "--local", "--offline"])["ok"],
+        true
+    );
+    assert_eq!(ps, run(&["ps"]));
+    assert_eq!(run(&["stop", "--all"])["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn native_manager_isolates_private_workers_and_resumes_history() {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
     let model = home.path().join("a.gguf");
     let other = home.path().join("b.gguf");
     fs::write(&model, "fixture").unwrap();
@@ -444,6 +505,8 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
     let args = [
         "serve",
         alias.to_str().unwrap(),
+        "--quantization",
+        "auto",
         "--port",
         &port,
         "--detach",

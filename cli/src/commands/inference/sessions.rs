@@ -128,6 +128,11 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
         || ctx.global.is_non_interactive()
         || !std::io::stdout().is_terminal()
     {
+        if std::io::stdin().is_terminal() {
+            return Err(CliError::usage(
+                "Pipe a UTF-8 message to stdin for non-interactive chat.",
+            ));
+        }
         Some(read_prompt(None).await?)
     } else {
         None

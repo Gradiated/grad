@@ -233,10 +233,17 @@ pub(super) async fn cleanup(ctx: &Ctx, model: Option<String>, yes: bool) -> CliR
 }
 
 fn legacy(model: &str, opts: &DownloadArgs) -> CliResult<bool> {
-    Ok(opts.offline
-        && opts.quantization.is_none()
-        && opts.context.is_none()
-        && super::catalog::ids().any(|id| id == model)
-        && !crate::native::assets::cached(model)
-        && cache_root()?.join(model).join("current.json").is_file())
+    if !super::catalog::ids().any(|id| id == model)
+        || opts.context.is_some()
+        || matches!(
+            opts.quantization,
+            Some(crate::cli::Quantization::Q4 | crate::cli::Quantization::Q8)
+        )
+    {
+        return Ok(false);
+    }
+    Ok(!crate::native::assets::supported()
+        || (opts.offline
+            && !crate::native::assets::cached(model)
+            && cache_root()?.join(model).join("current.json").is_file()))
 }

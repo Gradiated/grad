@@ -99,12 +99,22 @@ fn headroom(host: u64, limit: Option<u64>, used: Option<u64>) -> u64 {
     host.min(remaining.unwrap_or(u64::MAX))
 }
 
+fn platform(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("macos-arm64"),
+        ("linux", "x86_64") => Some("ubuntu-x64"),
+        ("linux", "aarch64") => Some("ubuntu-arm64"),
+        _ => None,
+    }
+}
+pub fn supported() -> bool {
+    cfg!(unix)
+        && (std::env::var_os("GRAD_LLAMA_SERVER").is_some()
+            || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
+}
 fn engine() -> CliResult<&'static Asset> {
-    let platform=match (std::env::consts::OS,std::env::consts::ARCH){
-        ("macos","aarch64")=>"macos-arm64",("linux","x86_64")=>"ubuntu-x64",("linux","aarch64")=>"ubuntu-arm64",
-        _=>return Err(CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server."))
-    };
-    Ok(&RELEASES.engines[platform])
+    let key=platform(std::env::consts::OS,std::env::consts::ARCH).ok_or_else(||CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server."))?;
+    Ok(&RELEASES.engines[key])
 }
 fn weights() -> CliResult<PathBuf> {
     Ok(root()?.join("weights"))
@@ -428,6 +438,40 @@ async fn install(mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
 fn signature(_: &Path) -> CliResult<String> {
     Err(unsupported())
 }
+fn preference(explicit: Option<Quantization>, active: Option<&str>) -> Quantization {
+    match (explicit, active) {
+        (None | Some(Quantization::Auto), Some("q4" | "q4_k_m")) => Quantization::Q4,
+        (None | Some(Quantization::Auto), Some("q8" | "q8_0")) => Quantization::Q8,
+        (q, _) => q.unwrap_or(Quantization::Auto),
+    }
+}
+
+// Capture settings per worker so a long-lived manager never inherits the
+// caller's entire environment or freezes device selection at daemon startup.
+fn worker_env() -> BTreeMap<String, String> {
+    let custom = std::env::var_os("GRAD_LLAMA_SERVER").is_some();
+    std::env::vars_os()
+        .filter_map(|(name, value)| {
+            let name = name.into_string().ok()?;
+            let device = matches!(
+                name.as_str(),
+                "CUDA_VISIBLE_DEVICES"
+                    | "HIP_VISIBLE_DEVICES"
+                    | "ROCR_VISIBLE_DEVICES"
+                    | "GGML_VK_VISIBLE_DEVICES"
+            );
+            let runtime = matches!(
+                name.as_str(),
+                "LD_LIBRARY_PATH" | "DYLD_LIBRARY_PATH" | "HSA_OVERRIDE_GFX_VERSION"
+            ) || name.starts_with("GGML_");
+            if device || (custom && runtime) {
+                Some((name, value.into_string().ok()?))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
 pub enum Usage {
     Text,
     Agent,
@@ -453,17 +497,13 @@ pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs, usage: Usage) -> 
             Usage::Text => 8192,
             Usage::Agent => 32768,
         });
-    let preferred = match (opts.quantization, active["quantization"].as_str()) {
-        (None | Some(Quantization::Auto), Some("q4")) => Quantization::Q4,
-        (None | Some(Quantization::Auto), Some("q8")) => Quantization::Q8,
-        (q, _) => q.unwrap_or(Quantization::Auto),
-    };
+    let preferred = preference(opts.quantization, active["quantization"].as_str());
     let result = async {
         let (path, quant) = if id.ends_with(".grad.tar.gz") {
             install(mode, id, opts).await?;
-            bundle::convert(ctx, id, opts).await?
+            bundle::convert(ctx, id, opts, preferred).await?
         } else if id.ends_with(".gguf") {
-            if opts.quantization.is_some() {
+            if matches!(opts.quantization, Some(Quantization::Q4 | Quantization::Q8)) {
                 return Err(CliError::usage(
                     "A GGUF file already specifies its quantization",
                 ));
@@ -485,6 +525,7 @@ pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs, usage: Usage) -> 
         install(mode, id, opts).await?;
         Ok(Spec {
             binary: binary()?,
+            worker_env: worker_env(),
             model: id.to_owned(),
             path,
             quant: quant.into(),
@@ -554,4 +595,14 @@ file_writeback 20
     assert_eq!(working_set(1850, stats), 480);
     assert_eq!(working_set(1850, ""), 1850);
     assert_eq!(working_set(120, "inactive_file 100\nfile_dirty 120"), 120);
+}
+
+#[test]
+fn preference_respects_explicit_overrides_and_converted_bundles() {
+    use Quantization::*;
+    assert!(matches!(preference(None, Some("q8_0")), Q8));
+    assert!(matches!(preference(Some(Auto), Some("q4_k_m")), Q4));
+    assert!(matches!(preference(Some(Q4), Some("q8_0")), Q4));
+    assert!(platform("macos", "x86_64").is_none());
+    assert_eq!(platform("macos", "aarch64"), Some("macos-arm64"));
 }
