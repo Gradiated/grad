@@ -230,6 +230,8 @@ Configuration resolves in the same order across all SDKs and the CLI:
 
 The credential is an API key: `api_key=`, `GRADIATED_API_KEY`, or a profile's `api_key`. The SDK has no token logic: it never reads, refreshes or sends the OAuth session `grad login` saves for the CLI, so a profile that holds only that session counts as having no key. A key saved in a profile is only sent to that profile's own base URL. A missing key for a non-loopback server raises `GradConfigError` before sending any request (pass `api_key=""` for an unauthenticated dev server). Optional client settings: `timeout=` (default 60 s per attempt) and `max_retries=` (default 2).
 
+`client.imports.wait(id, timeout=seconds)` shares one deadline across status requests, dataset readiness checks, retries and polling delays. A zero or negative timeout now raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check. On timeout, `error.resource` holds the last known import job, or `None` if no status arrived.
+
 ## Errors
 
 All exceptions inherit from `grad.GradError`. HTTP errors subclass `grad.GradAPIError` and expose `status`, `code`, `detail`, and `request_id`:

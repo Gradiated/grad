@@ -2984,6 +2984,19 @@ async fn eval_success_replays_after_releasing_worker_id() {
     )
     .await
     .unwrap();
+    // The completed label eval releases the run waiting on it, claimable now.
+    let released: bool = s
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT waiting_on IS NULL AND payload ? 'claimable_at' FROM grad_jobs WHERE id='dependent'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(released);
     assert_eq!(s.eval_closed_by("eval", &lease).await.unwrap(), "a");
     let other = evals::Lease {
         key: "other".into(),

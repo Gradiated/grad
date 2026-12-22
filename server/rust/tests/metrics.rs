@@ -25,11 +25,6 @@ const NOT_RESTORED: &str = "not restored, so the panels that read it stay empty"
 /// export, each named exactly as read: the issue restoring it, or why it is
 /// missing. See CONTRIBUTING.md.
 const NOT_EXPORTED: &[(&str, &str)] = &[
-    ("grad_job_attempts_total", "gradiated-internal#187"),
-    (
-        "grad_job_claim_latency_seconds_bucket",
-        "gradiated-internal#187",
-    ),
     (
         "grad_run_phase_duration_seconds_bucket",
         "gradiated-internal#208",
