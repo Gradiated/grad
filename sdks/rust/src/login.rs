@@ -174,14 +174,18 @@ enum Reply {
     Unavailable,
 }
 
-async fn exchange(child: &mut Child, deadline: Instant, finish: impl FnOnce(Option<Reply>)) {
+async fn exchange(
+    child: &mut Child,
+    deadline: Instant,
+    exchange_limit: Duration,
+    finish: impl FnOnce(Option<Reply>),
+) {
     // The CLI has started its 60-second timer when it replies. Start a fresh
     // SDK timeout before authorizing rotation, regardless of launch latency.
     let grant = match timeout_at(deadline.into(), probe(child)).await {
-        Ok(Some(())) if Instant::now() < deadline => timeout(PHASE_TIMEOUT, read_grant(child))
+        Ok(Some(())) if Instant::now() < deadline => timeout(exchange_limit, read_grant(child))
             .await
-            .ok()
-            .flatten(),
+            .unwrap_or(Some(Reply::Unavailable)),
         // The helper cannot check or rotate the session before confirmation.
         _ => Some(Reply::Unavailable),
     };
@@ -203,19 +207,25 @@ async fn read_grant(child: &mut Child) -> Option<Reply> {
         return Some(Reply::Unavailable);
     }
     let mut output = Vec::new();
-    child
+    // Even on a local pipe failure, let the CLI finish saving its session.
+    let read = child
         .stdout
         .take()?
         .take(65537)
         .read_to_end(&mut output)
-        .await
-        .ok()?;
+        .await;
     if output.len() > 65536 {
         return None;
     }
-    let status = child.wait().await.ok()?;
+    let Ok(status) = child.wait().await else {
+        return Some(Reply::Unavailable);
+    };
     if !status.success() {
-        return (status.code() == Some(6) && output.is_empty()).then_some(Reply::Unavailable);
+        return (status.code() == Some(6) && read.is_ok() && output.is_empty())
+            .then_some(Reply::Unavailable);
+    }
+    if read.is_err() {
+        return Some(Reply::Unavailable);
     }
     let grant: Grant = serde_json::from_slice(&output).ok()?;
     ((1..=MAX_GRANT_SECONDS).contains(&grant.expires_in)
@@ -305,7 +315,7 @@ fn renew(
                     let _ = send.send(Some(Reply::Unavailable));
                     return;
                 };
-                exchange(&mut child, deadline, move |grant| {
+                exchange(&mut child, deadline, PHASE_TIMEOUT, move |grant| {
                     let _ = send.send(grant);
                 })
                 .await;
@@ -502,6 +512,7 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
     exchange(
         &mut child,
         Instant::now() + Duration::from_millis(25),
+        PHASE_TIMEOUT,
         move |grant| {
             send.send(grant).unwrap();
         },
@@ -511,6 +522,29 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
     assert_eq!(cache.usable(5).as_deref(), Some("cached"));
     assert!(child.id().is_none());
     assert!(!child.try_wait().unwrap().unwrap().success());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn confirmed_timeout_preserves_a_usable_grant() {
+    let mut child = Command::new("sh")
+        .args(["-c", "printf +; cat >/dev/null; exec sleep 30"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    exchange(
+        &mut child,
+        Instant::now() + Duration::from_secs(5),
+        Duration::from_millis(50),
+        |reply| {
+            assert!(matches!(reply, Some(Reply::Unavailable)));
+        },
+    )
+    .await;
+    assert!(child.stdin.is_none(), "must reach confirmation");
+    assert!(child.id().is_none());
 }
 
 #[test]

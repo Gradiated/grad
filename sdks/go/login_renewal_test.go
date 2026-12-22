@@ -220,3 +220,16 @@ func TestExpiredReplacementKeepsUsableGrant(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestLoginLocalFailuresAfterConfirmation(t *testing.T) {
+	out := &loginOutput{confirmedAt: time.Now()}
+	for _, err := range []error{context.DeadlineExceeded, io.ErrClosedPipe} {
+		if _, _, got := loginResult(out, err); got != errTemporaryLogin {
+			t.Fatal("local failures should preserve a usable grant")
+		}
+	}
+	out.overflow = true
+	if _, _, got := loginResult(out, context.Canceled); got == nil || got == errTemporaryLogin {
+		t.Fatal("oversized output is a protocol failure")
+	}
+}

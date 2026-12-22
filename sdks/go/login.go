@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// A failure before confirmation or a confirmed, empty EXIT_UNAVAILABLE preserves the cache.
+// Local failures and a confirmed, empty EXIT_UNAVAILABLE preserve the cache.
 var errTemporaryLogin = errors.New("temporary CLI login outage")
 
 func loginError() error {
@@ -127,6 +127,7 @@ type loginOutput struct {
 	data        bytes.Buffer
 	confirmedAt time.Time
 	complete    bool
+	overflow    bool
 }
 
 // os/exec can return the helper's exit status even if WaitDelay cut off
@@ -162,6 +163,7 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	if out.data.Len()+len(p) > 65536 {
+		out.overflow = true
 		out.cancel()
 		return 0, io.ErrShortBuffer
 	}
@@ -304,15 +306,41 @@ func (out *loginOutput) run(ctx context.Context, baseURL, profile, session strin
 		input.Close()
 		return err
 	}
-	return cmd.Run()
+	// A timer kill can also look like a normal exit code on Windows.
+	// Record whether CommandContext actually stopped the helper.
+	kill := cmd.Cancel
+	killed := false
+	cmd.Cancel = func() error {
+		err := kill()
+		killed = err == nil
+		return err
+	}
+	err = cmd.Run()
+	if killed && !out.overflow {
+		return context.DeadlineExceeded
+	}
+	return err
 }
 
 func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) {
-	out, err := runLogin(baseURL, profile, session)
+	return loginResult(runLogin(baseURL, profile, session))
+}
+
+func loginResult(out *loginOutput, err error) (string, time.Time, error) {
 	if out == nil || out.confirmedAt.IsZero() {
 		return "", time.Time{}, errTemporaryLogin
 	}
-	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 6 && out.complete && out.data.Len() == 0 {
+	if out.overflow {
+		return "", time.Time{}, loginError()
+	}
+	if exit, ok := err.(*exec.ExitError); ok {
+		if exit.ExitCode() == 6 && out.complete && out.data.Len() == 0 {
+			return "", time.Time{}, errTemporaryLogin
+		}
+		return "", time.Time{}, loginError()
+	}
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+		// Local wait, read or timeout failure. No CLI refusal was received.
 		return "", time.Time{}, errTemporaryLogin
 	}
 	var grant struct {

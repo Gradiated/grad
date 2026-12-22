@@ -135,15 +135,18 @@ export class CliLogin {
       env.GRAD_SDK_PENDING_SESSION = this.#session;
 
       const output = await new Promise<string | undefined>((resolve, reject) => {
+        let readFailed = false;
         const child = execFile(cli, this.#args, { cwd, env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
-          if (confirmedAt !== undefined && error?.code === 6 && stdout === "+") resolve(undefined);
-          else if (error || confirmedAt === undefined) reject(new Error("Grad login failed"));
+          if (confirmedAt !== undefined && error?.code === 6 && stdout === "+" && !readFailed) resolve(undefined);
+          else if (error) reject(loginError()); // Explicit refusal or invalid output.
+          else if (readFailed || confirmedAt === undefined) resolve(undefined);
           else resolve(stdout.slice(1));
         });
 
         const stop = () => {
+          // A local timer expiring says nothing about the saved session.
+          resolve(undefined);
           stopChild(child);
-          reject(loginError());
         };
 
         const startupDeadline = performance.now() + LOGIN_PHASE_MS;
@@ -152,6 +155,8 @@ export class CliLogin {
         child.stdin?.on("error", () => {
           if (confirmedAt === undefined) stop();
         });
+        // Let the helper finish persisting any rotation even if our pipe fails.
+        child.stdout?.on("error", () => { readFailed = true; });
         child.stdout?.once("data", (chunk: string | Buffer) => {
           // A busy event loop can dispatch stdout before an overdue timer.
           if (child.killed || performance.now() >= startupDeadline || chunk.toString() !== "+") return stop();

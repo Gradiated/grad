@@ -196,7 +196,7 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
   }
 });
 
-it("keeps a usable grant when the next helper exits before confirmation", async () => {
+it.each(["startup", "read", "timeout"])("keeps a usable grant after a local %s failure", async failure => {
   const first = fakeChild();
   const second = fakeChild();
   const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(first)
@@ -217,9 +217,29 @@ it("keeps a usable grant when the next helper exits before confirmation", async 
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(3));
     spawn.mock.calls[2]?.[3](null, "/bin/grad");
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(4));
-    spawn.mock.calls[3]?.[3](new Error("startup failed"), "");
+    if (failure === "startup") {
+      spawn.mock.calls[3]?.[3](new Error("startup failed"), "");
+    } else if (failure === "read") {
+      second.stdout.write("+");
+      second.stdout.emit("error", new Error("pipe failed"));
+      spawn.mock.calls[3]?.[3](null, "+");
+    } else {
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      try {
+        second.stdout.write("+");
+        const stop = timers.mock.calls.find(([, ms]) => ms === 65_000)?.[0];
+        if (typeof stop !== "function") throw new Error("missing exchange timer");
+        stop();
+        expect(second.kill).toHaveBeenCalledOnce();
+      } finally {
+        timers.mockRestore();
+      }
+    }
     await new Promise((resolve) => setImmediate(resolve));
     await expect(login.token()).resolves.toBe("grada_test");
+    // That access starts a new proactive exchange. Settle its failed lookup
+    // before removing the child_process mock or starting the next fixture.
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(5));
   } finally {
     Object.defineProperty(process, "platform", { value: platform });
     vi.doUnmock("node:child_process");
