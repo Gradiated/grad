@@ -17,6 +17,9 @@ info:
     both client_id and actor (act.sub) with training:mcp as the only scope.
     All three paths check current membership in the token's workspace and
     organization. MCP permissions are limited even for admins.
+    Cloud /v1/deployments/* routes require a direct user login. SDK grants
+    and MCP tokens receive HTTP 403 (deployments_need_login) before any
+    exchange for model access.
     Bare training JWTs and gradr_ refresh tokens
     receive HTTP 401. Run grad login again to replace an old user session.
     Self-hosted API keys and internal service authentication are unchanged.

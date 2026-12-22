@@ -863,15 +863,22 @@ pub async fn run_pkce_flow(
     })
 }
 
-// A slash left by removing /v1 belongs to the authorized identifier.
-// Ignore extra trailing slashes only on a separately supplied resource.
-fn inference_resource(server: &str, saved: Option<&str>) -> String {
-    let prefix = match saved {
-        None => server,
-        Some(resource) if matches_resource(server, resource) => resource,
-        Some(resource) => resource.trim_end_matches('/'),
+// A resource matching the profile was normalized at login. Stripping a
+// second /v1 or slash could change the identifier authorized by the issuer.
+fn refresh_resource<'a>(server: &'a str, saved: Option<&'a str>) -> &'a str {
+    let Some(resource) = non_empty(saved) else {
+        return server;
     };
-    format!("{prefix}/inference")
+    if matches_resource(server, resource) {
+        return resource;
+    }
+    // Older, independently configured values can still include the API suffix.
+    let resource = resource.trim_end_matches('/');
+    resource.strip_suffix("/v1").unwrap_or(resource)
+}
+
+fn inference_resource(server: &str, saved: Option<&str>) -> String {
+    format!("{}/inference", refresh_resource(server, saved))
 }
 
 /// Flow B: RFC 8628 Device Authorization Grant.
@@ -1976,11 +1983,11 @@ async fn ensure_fresh_token_for(
         .unwrap_or(DEFAULT_CLIENT_ID)
         .to_string();
     // The issuer can match the original resource identifier byte for byte.
-    let saved_resource = non_empty(profile.oauth_resource.as_deref());
+    let saved_resource = profile.oauth_resource.as_deref();
     let resource = if inference.is_some() {
         inference_resource(&effective_base_url, saved_resource)
     } else {
-        saved_resource.unwrap_or(&effective_base_url).to_owned()
+        refresh_resource(&effective_base_url, saved_resource).to_owned()
     };
     let requested = Instant::now();
     // Check under the profile lock. A different process may have used most
@@ -2316,6 +2323,23 @@ mod tests {
         assert!(parse_rfc3339("not-a-timestamp").is_none());
         assert!(parse_rfc3339("2026-13-01T00:00:00Z").is_none());
         assert!(parse_rfc3339("2026-11-30T25:00:00Z").is_none());
+    }
+
+    #[test]
+    fn refresh_normalizes_legacy_profiles_only_once() {
+        let server = "https://training.example/TeamA";
+        let saved = Some(" HTTPS://training.example/TeamA/v1/ ");
+        assert_eq!(
+            refresh_resource(server, saved),
+            "HTTPS://training.example/TeamA"
+        );
+        assert_eq!(
+            inference_resource(server, saved),
+            "HTTPS://training.example/TeamA/inference"
+        );
+        let granted = config::normalize_base_url("https://training.example/TeamA/v1/v1");
+        assert_eq!(refresh_resource(&granted, Some(&granted)), granted);
+        assert_eq!(refresh_resource(server, Some("  ")), server);
     }
 
     #[test]

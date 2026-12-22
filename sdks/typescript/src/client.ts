@@ -53,7 +53,7 @@ export interface GradOptions {
   profile?: string | undefined;
   /** Config file path (default: $XDG_CONFIG_HOME/gradiated/config.json or ~/.config/gradiated/config.json). */
   configPath?: string | undefined;
-  /** Per-attempt request timeout until response headers (and JSON bodies) arrive; default 60 s. */
+  /** Per-attempt timeout including CLI login, redirects and response headers (plus JSON bodies). Defaults to 60 s. */
   timeoutMs?: number | undefined;
   /** Retries for transient failures (default 2). */
   maxRetries?: number | undefined;
