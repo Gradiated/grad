@@ -268,6 +268,10 @@ func isCLIConfig(path string) bool {
 	if err != nil {
 		return false
 	}
+	// A refresh can replace the same directory entry between two stats.
+	if file == other {
+		return true
+	}
 	// Stat resolves relative paths against the actual cwd even with a symlinked PWD.
 	dir := filepath.Dir(file)
 	// A file-level bind mount can override one entry in an otherwise shared directory.

@@ -240,7 +240,8 @@ class HelperTests(unittest.TestCase):
             path.write_text(json.dumps({"profiles": {"default": {"oauth_session_id": "fixture-session"}}}))
             alias = Path(home) / "alias.json"
             alias.symlink_to(path)
-            self.assertEqual(resolve_config(config_path=alias).login_session, "fixture-session")
+            with patch.object(Path, "samefile", return_value=False):
+                self.assertEqual(resolve_config(config_path=alias).login_session, "fixture-session")
             hardlink = Path(home) / "hardlink.json"
             os.link(path, hardlink)
             self.assertIsNone(resolve_config(config_path=hardlink, require_key=False).login_session)

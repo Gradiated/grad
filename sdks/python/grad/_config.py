@@ -50,6 +50,9 @@ def _is_cli_config(path: Path) -> bool:
         # Atomic saves replace one directory entry, leaving other hard links stale.
         target = path.resolve(strict=True)
         cli = cli_path.resolve(strict=True)
+        # A refresh can replace the same directory entry between two stats.
+        if str(target) == str(cli):
+            return True
         # A file-level mount can override one entry in a shared directory.
         if not target.parent.samefile(cli.parent) or not target.samefile(cli):
             return False
