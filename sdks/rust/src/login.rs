@@ -33,21 +33,39 @@ fn start_windows<T>(
 ) -> Option<T> {
     const ERROR_BAD_EXE_FORMAT: i32 = 193;
     let cwd = same_file::Handle::from_path(cwd).ok()?;
+    let outside_checkout = |dir: &Path| {
+        dir.ancestors()
+            .all(|parent| same_file::Handle::from_path(parent).is_ok_and(|handle| handle != cwd))
+    };
     let candidates = std::env::split_paths(path).filter_map(|dir| {
-        if !dir.is_absolute() || same_file::Handle::from_path(&dir).ok()? == cwd {
+        if !dir.is_absolute() {
             return None;
         }
         let candidate = dir.join("grad.exe");
         let target = candidate.canonicalize().ok()?;
-        // Never select a batch script. Keep the absolute .exe spelling when
-        // launching so Command won't try appending .exe to a native target.
+        // Never select a batch script.
         let name = target.file_name()?.to_ascii_lowercase();
         if name.as_encoded_bytes().ends_with(b".cmd") || name.as_encoded_bytes().ends_with(b".bat")
         {
             return None;
         }
-        (target.is_file() && same_file::Handle::from_path(target.parent()?).ok()? != cwd)
-            .then_some(candidate)
+        // Check both sides of directory junctions and executable links.
+        let resolved = dir.canonicalize().ok()?;
+        let parent = target.parent()?;
+        if !target.is_file()
+            || !outside_checkout(&dir)
+            || (dir != resolved && !outside_checkout(&resolved))
+            || (parent != resolved && !outside_checkout(parent))
+        {
+            return None;
+        }
+        // Launch the checked path when possible. Keep the .exe link for
+        // other native targets so Command won't append a second extension.
+        Some(if name.as_encoded_bytes().ends_with(b".exe") {
+            target
+        } else {
+            candidate
+        })
     });
     for candidate in candidates {
         match spawn(&candidate) {
@@ -373,6 +391,7 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
     fs::create_dir_all(cwd.join("nested")).unwrap();
     fs::create_dir(&bin).unwrap();
     fs::write(cwd.join("grad.exe"), b"").unwrap();
+    fs::write(cwd.join("nested/grad.exe"), b"").unwrap();
     fs::write(bin.join("grad.exe"), b"").unwrap();
 
     let select = |path: &Path| Ok(path.to_owned());
@@ -381,6 +400,7 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
         PathBuf::from("."),
         PathBuf::from("tools"),
         cwd.clone(),
+        cwd.join("nested"),
         cwd.join("nested").join(".."),
         root.path().join("missing"),
     ];
@@ -390,6 +410,15 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
         fs::create_dir(&linked).unwrap();
         std::os::unix::fs::symlink(cwd.join("grad.exe"), linked.join("grad.exe")).unwrap();
         entries.push(linked);
+        let alias = root.path().join("alias");
+        let shim = cwd.join("shim");
+        fs::create_dir(&shim).unwrap();
+        std::os::unix::fs::symlink(&shim, &alias).unwrap();
+        std::os::unix::fs::symlink(bin.join("grad.exe"), shim.join("grad.exe")).unwrap();
+        entries.push(alias);
+        let local = cwd.join("local");
+        std::os::unix::fs::symlink(&bin, &local).unwrap();
+        entries.push(local);
         let link_helper = |name: &str| {
             let target = root.path().join(name);
             fs::write(&target, b"").unwrap();
@@ -410,7 +439,7 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
     entries.push(bin.clone());
     assert_eq!(
         start_windows(&join_paths(&entries).unwrap(), &cwd, select),
-        Some(bin.join("grad.exe"))
+        Some(bin.join("grad.exe").canonicalize().unwrap())
     );
 }
 
@@ -419,6 +448,8 @@ fn windows_cli_only_retries_bad_executable_format() {
     use std::{env::join_paths, fs, io};
 
     let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("checkout");
+    fs::create_dir(&cwd).unwrap();
     let first = root.path().join("first");
     let second = root.path().join("second");
     for dir in [&first, &second] {
@@ -426,8 +457,10 @@ fn windows_cli_only_retries_bad_executable_format() {
         fs::write(dir.join("grad.exe"), b"").unwrap();
     }
     let path = join_paths([&first, &second]).unwrap();
+    let first = first.canonicalize().unwrap();
+    let second = second.canonicalize().unwrap();
     for (error, expected) in [(193, Some(second.join("grad.exe"))), (5, None)] {
-        let launched = start_windows(&path, root.path(), |candidate| {
+        let launched = start_windows(&path, &cwd, |candidate| {
             if candidate.starts_with(&first) {
                 Err(io::Error::from_raw_os_error(error))
             } else {

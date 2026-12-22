@@ -139,6 +139,8 @@ let pick = router.select(&messages, grad::SelectOptions::default()).await?;     
 
 Run `grad login` once and keep `grad` on your PATH. `Client::new()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
 
+On Windows, install `grad.exe` in an absolute PATH directory outside the working directory and its subdirectories. Links must also resolve outside that tree.
+
 When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.
 
 A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.

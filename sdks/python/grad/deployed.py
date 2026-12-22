@@ -751,12 +751,9 @@ class DeployedModel:
                 retryable = error.code != "queue_limit" and transport._retry_status(
                     method, resp.status_code, attempt, keyed=False, retry_after=error.retry_after,
                 )
-            if retries and retryable:
-                if self._backoff(attempt, error.retry_after, deadline):
-                    attempt += 1
-                    continue
-                if method == "GET":
-                    raise DeadlineExceeded(f"Timed out reading {path}.", code="timeout") from error
+            if retries and retryable and self._backoff(attempt, error.retry_after, deadline):
+                attempt += 1
+                continue
             if method == "POST" and 400 <= resp.status_code < 500 and resp.status_code != 429:
                 self._forget()
             raise from_api_error(error, str(self.ref)) from error

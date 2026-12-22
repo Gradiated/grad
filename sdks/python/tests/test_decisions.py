@@ -211,11 +211,15 @@ class DecideTests(unittest.TestCase):
             self.assertTrue(closed.wait(2))
 
     def test_versions_does_not_retry_beyond_deadline(self) -> None:
-        cloud = mock.Mock(return_value=httpx.Response(503, headers={"Retry-After": "5"}))
-        with client(cloud) as sdk:
-            with self.assertRaises(DeadlineExceeded):
-                sdk.model("support-triage").versions(timeout=1)
-            cloud.assert_called_once()
+        for status, error in ((429, RateLimited), (503, Unavailable)):
+            cloud = mock.Mock(return_value=httpx.Response(status, headers={"Retry-After": "5"}))
+            with self.subTest(status=status), client(cloud) as sdk:
+                with self.assertRaises(error) as caught:
+                    sdk.model("support-triage").versions(timeout=1)
+                self.assertEqual(caught.exception.status, status)
+                if status == 429:
+                    self.assertEqual(caught.exception.retry_after, 5)
+                cloud.assert_called_once()
 
     def test_slow_login_during_first_contract_load_respects_decision_deadline(self) -> None:
         release = threading.Event()

@@ -14,13 +14,22 @@ USAGE_ERROR = (
     "If the CLI is out of date, upgrade the Grad CLI on PATH."
 )
 if os.name == "nt":
-    USAGE_ERROR += " The SDK ignores the current directory and relative PATH entries on Windows."
+    USAGE_ERROR += " The SDK ignores the working directory, its subdirectories and relative PATH entries on Windows."
 HELPER_TIMEOUT = 65
 MAX_GRANT_SECONDS = 300
 
 
 class UsageError(Exception):
     """The CLI rejected the invocation before contacting the server."""
+
+
+def _outside_checkout(directory: str) -> bool:
+    base = Path(directory)
+    # Preserve a literal trailing space when checking Windows directories.
+    return all(
+        not os.path.samefile(os.path.join(str(parent), ""), os.curdir)
+        for parent in (base, *base.parents)
+    )
 
 
 def _windows_cli(path: str) -> str:
@@ -38,15 +47,20 @@ def _windows_cli(path: str) -> str:
             if not Path(directory).is_absolute():
                 continue
             candidate = os.path.join(directory, "grad.exe")
-            # Retain the separator for the current-directory check, including
-            # when the directory name ends in a literal space.
-            prefix = candidate.removesuffix("grad.exe")
             try:
-                if os.path.isfile(candidate) and not os.path.samefile(prefix, os.curdir):
-                    return candidate
+                if not os.path.isfile(candidate):
+                    continue
+                # Check both sides of directory junctions and executable links.
+                prefix = candidate.removesuffix("grad.exe")
+                resolved = os.path.realpath(prefix, strict=True)
+                target = os.path.realpath(candidate, strict=True)
+                if not target.lower().endswith(".exe"):
+                    continue
+                directories_to_check = {directory, resolved, os.path.dirname(target)}
+                if all(_outside_checkout(folder) for folder in directories_to_check):
+                    return target
             except OSError:
-                # A share can allow file lookup but deny directory metadata.
-                # Never run a candidate we cannot distinguish from the current directory.
+                # An inaccessible ancestor may conceal a checkout alias.
                 continue
     raise FileNotFoundError("Grad CLI unavailable")
 

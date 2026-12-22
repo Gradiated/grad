@@ -1,5 +1,6 @@
 """Exercise the same CLI credential protocol as the Go, Node and Rust clients."""
 
+import contextlib
 import errno
 import json
 import ntpath
@@ -34,15 +35,19 @@ _CONFIRM = (
 class HelperTests(unittest.TestCase):
     def test_windows_lookup_excludes_working_directory(self):
         with tempfile.TemporaryDirectory() as home:
-            root = Path(home)
-            (root / "grad.exe").touch()
+            root = Path(home).resolve()
+            checkout = root / "checkout"
+            nested = checkout / "tools"
+            nested.mkdir(parents=True)
+            (checkout / "grad.exe").touch()
+            (nested / "grad.exe").touch()
             binary = root / "bin" / "grad.exe"
             binary.parent.mkdir()
             binary.touch()
             previous = os.getcwd()
             try:
-                os.chdir(root)
-                self.assertEqual(Path(_windows_cli(f".;{root};{binary.parent}")), binary)
+                os.chdir(checkout)
+                self.assertEqual(Path(_windows_cli(f".;{checkout};{nested};{binary.parent}")), binary.resolve())
                 self.assertEqual(Path(_windows_cli(f'  "{binary.parent}"  ')), binary)
                 self.assertEqual(Path(_windows_cli(f".; {binary.parent} ")), binary)
                 spaced = root / "bin\u00a0" / "grad.exe"
@@ -51,12 +56,38 @@ class HelperTests(unittest.TestCase):
                 self.assertEqual(Path(_windows_cli(str(spaced.parent))), spaced)
                 self.assertEqual(Path(_windows_cli(f'" {binary.parent} "')), binary)
                 with self.assertRaises(FileNotFoundError):
-                    _windows_cli(f".;{root}")
+                    _windows_cli(f".;{checkout};{nested}")
                 if os.name == "nt":
                     with self.assertRaises(FileNotFoundError):
                         _windows_cli(str(binary.parent).removeprefix(binary.drive))
             finally:
                 os.chdir(previous)
+
+    def test_windows_lookup_checks_directory_and_executable_links(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home).resolve()
+            checkout, external = root / "checkout", root / "external"
+            nested = checkout / "tools"
+            nested.mkdir(parents=True)
+            external.mkdir()
+            (external / "grad.exe").touch()
+            alias = root / "alias"
+            shim = root / "shim"
+            shim.mkdir()
+            (nested / "helper.exe").touch()
+            try:
+                alias.symlink_to(nested, target_is_directory=True)
+                (nested / "grad.exe").symlink_to(external / "grad.exe")
+                (shim / "grad.exe").symlink_to(nested / "helper.exe")
+                (checkout / "alias").symlink_to(external, target_is_directory=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 1314:
+                    self.skipTest("Windows symlink privileges required")
+                raise
+            with contextlib.chdir(checkout):
+                for entry in (alias, shim, checkout / "alias"):
+                    with self.subTest(entry=entry), self.assertRaises(FileNotFoundError):
+                        _windows_cli(str(entry))
 
     @staticmethod
     def windows_lookup(entry, installations, cwd=r"C:\work", *, inaccessible=()):
@@ -66,7 +97,10 @@ class HelperTests(unittest.TestCase):
                 raise PermissionError
             return path == PureWindowsPath(cwd)
 
-        paths = SimpleNamespace(join=ntpath.join, isfile=installations.__contains__, samefile=samefile)
+        paths = SimpleNamespace(
+            join=ntpath.join, isfile=installations.__contains__, samefile=samefile,
+            realpath=lambda path, strict: path, dirname=ntpath.dirname,
+        )
         with (
             patch("grad._login_cli.Path", PureWindowsPath),
             patch("grad._login_cli.os", SimpleNamespace(path=paths, curdir=".")),
