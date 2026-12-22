@@ -14,6 +14,45 @@ pub(crate) const RELEASE: &str = "SELECT jsonb_build_object(
     'created_at',created_at
 ),storage_key FROM grad_artifacts j WHERE kind='release'";
 
+pub(crate) fn serving_copy_key(
+    workspace: &str,
+    source: &str,
+    sha: &str,
+    bytes: u64,
+) -> Option<String> {
+    // Cloud rejects larger bundles before accessing storage.
+    const MAX_SERVING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    let ws = crate::workspace_key(workspace);
+    (bytes <= MAX_SERVING_BYTES && source.starts_with(&format!("ws/{ws}/jobs/")))
+        .then(|| format!("artifacts/{ws}/{sha}"))
+}
+
+impl crate::Objects {
+    async fn verify_release(
+        &self,
+        key: &str,
+        sha: &[u8; 32],
+        bytes: u64,
+    ) -> Result<String, StoreError> {
+        use futures_util::StreamExt;
+        use sha2::{Digest, Sha256};
+
+        let mut stream = self.stream(key).await?;
+        let mut digest = Sha256::new();
+        let mut size = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| StoreError::Storage)?;
+            size += chunk.len() as u64;
+            digest.update(chunk);
+        }
+        let actual: [u8; 32] = digest.finalize().into();
+        if size != bytes || actual != *sha {
+            return Err(StoreError::Conflict);
+        }
+        Ok(key.to_owned())
+    }
+}
+
 impl Store {
     pub async fn artifacts(&self, workspace: &str, query: &RunQuery) -> Result<Value, StoreError> {
         self.artifacts_named(workspace, query, None).await
@@ -66,6 +105,53 @@ impl Store {
             .await?
             .map(|(value, key)| self.resolve_artifact_key(workspace, text(&value, "sha256")?, key))
             .transpose()
+    }
+
+    /// Verify the actual download object. A pin keeps the job key live for
+    /// existing downloads and worker leases, and adds a serving copy.
+    pub async fn verified_release_key(
+        &self,
+        workspace: &str,
+        id: &str,
+        digest: &[u8; 32],
+        bytes: u64,
+        pin: bool,
+    ) -> Result<String, StoreError> {
+        let sha = hex::encode(digest);
+        let size = i64::try_from(bytes).map_err(|_| StoreError::InvalidRecord)?;
+        let row = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT storage_key FROM grad_artifacts WHERE workspace_id=$1 AND id=$2
+             AND kind='release' AND expired_at IS NULL AND sha256=$3 AND size_bytes=$4",
+                &[&workspace, &id, &sha, &size],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let source = self.resolve_artifact_key(workspace, &sha, row.try_get(0)?)?;
+        let objects = self.objects()?;
+        let dest = serving_copy_key(workspace, &source, &sha, bytes).filter(|_| pin);
+        let Some(dest) = dest else {
+            return objects.verify_release(&source, digest, bytes).await;
+        };
+        // Wait out any sweep that started before the release committed.
+        // Later sweeps see the live release in referenced.sql. Release
+        // the checkout before touching object storage.
+        {
+            let mut client = self.db().await?;
+            let tx = client.transaction().await?;
+            crate::maintenance::protect_blob(&tx, &dest).await?;
+            tx.commit().await?;
+        }
+        match objects.verify_release(&dest, digest, bytes).await {
+            Err(StoreError::NotFound | StoreError::Conflict) => {
+                objects.verify_release(&source, digest, bytes).await?;
+                objects.copy(&source, &dest).await?;
+                objects.verify_release(&dest, digest, bytes).await
+            }
+            result => result,
+        }
     }
 
     pub(crate) fn resolve_artifact_key(

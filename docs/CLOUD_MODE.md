@@ -196,7 +196,9 @@ With `GRAD_CLOUD_GATEWAY_URL` set, eval workers send completions to `{GRAD_CLOUD
 | Route | Scope | Behavior |
 | --- | --- | --- |
 | `GET /internal/v1/workspaces/{ws}/integrations/{id}/usage`, `POST …/rotated` | `integrations:usage`, `integrations:rotated` | Integration integrity on Cloud ([Integrations](#integrations)). |
-| `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` (or `artifacts:pin`) | Resolves a released artifact for serving: returns `{artifact, object, download_url, expires_at}` (15-min presigned GET), verifying the stored bundle's full-object SHA-256 on every call (`409 artifact_not_servable` for `reference` bundles, `409 artifact_checksum_mismatch` on mismatch). |
+| `GET /internal/v1/workspaces/{ws}/artifacts/{id}` | `artifacts:read` or `artifacts:pin` | Returns `{artifact, object, download_url, expires_at}` with a 15-minute signed URL. Grad checks the returned object's full SHA-256 on every call. Reference bundles return `409 artifact_not_servable`. A checksum mismatch returns `409 artifact_checksum_mismatch`. |
+
+Use `artifacts:pin` when publishing to Cloud. For interactive trainer exports up to Cloud's 4 GiB limit, Grad keeps a verified serving copy under `artifacts/` alongside the original job upload. Both remain available for the lifetime of the release. A caller with only `artifacts:read` gets the original download URL and key, which can be under `ws/`. That request never creates a serving copy.
 
 ## Integrations
 
