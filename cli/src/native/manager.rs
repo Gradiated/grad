@@ -20,6 +20,7 @@ type Shared = Arc<Mutex<Manager>>;
 #[derive(Default)]
 struct Manager {
     startup: Arc<Mutex<()>>,
+    cancel_loads: tokio::sync::watch::Sender<()>,
     workers: BTreeMap<String, Worker>,
     public: Option<(u16, tokio::task::JoinHandle<()>)>,
 }
@@ -150,15 +151,22 @@ impl Manager {
     }
     async fn apply(state: Shared, op: Control) -> CliResult<Value> {
         // Serialize cold starts for the memory check. Existing workers, list and stop stay responsive.
-        let startup = state.lock().await.startup.clone();
+        let (startup, mut cancellation) = {
+            let m = state.lock().await;
+            (m.startup.clone(), m.cancel_loads.subscribe())
+        };
         let _guard = if matches!(op, Control::Load { .. }) {
             Some(startup.lock().await)
         } else {
             None
         };
         let mut manager = state.lock().await;
+        let cancelled = || err("Model startup cancelled by grad stop --all");
         match op {
             Control::Load { spec, port, owner } => {
+                if cancellation.has_changed().unwrap_or(true) {
+                    return Err(cancelled());
+                }
                 let mut listener = match (port, &manager.public) {
                     (Some(p), Some((existing, _))) if p != *existing => {
                         return Err(err(format!("Grad is already serving on port {existing}")))
@@ -189,8 +197,14 @@ impl Manager {
                         return Err(err("Insufficient memory. Stop another model or reduce context or quantization."));
                     }
                     drop(manager);
-                    let worker = Worker::spawn(spec).await?;
+                    let worker = tokio::select! {
+                        _=cancellation.changed()=>return Err(cancelled()),
+                        result=Worker::spawn(spec)=>result?,
+                    };
                     manager = state.lock().await;
+                    if cancellation.has_changed().unwrap_or(true) {
+                        return Err(cancelled());
+                    }
                     if let Some(p) = port.filter(|_| listener.is_none() && manager.public.is_none())
                     {
                         listener = Some(TcpListener::bind(("127.0.0.1", p)).await?);
@@ -231,10 +245,12 @@ impl Manager {
                     }
                 }
             }
+            Control::StopAll => {
+                manager.cancel_loads.send_replace(());
+                manager.workers.clear();
+            }
             Control::Stop { model } => {
-                if model.is_empty() {
-                    manager.workers.clear()
-                } else if manager.workers.remove(&model).is_none() {
+                if manager.workers.remove(&model).is_none() {
                     return Err(err("Model is not running"));
                 }
             }
@@ -363,3 +379,34 @@ pub(super) async fn run() -> CliResult {
     Ok(())
 }
 use std::future::IntoFuture;
+
+#[tokio::test]
+async fn stop_all_invalidates_queued_loads() {
+    let state = Shared::default();
+    let startup = state.lock().await.startup.clone();
+    let guard = startup.lock().await;
+    let request = Control::Load {
+        spec: Spec {
+            binary: "unused".into(),
+            path: "unused".into(),
+            model: "queued".into(),
+            quant: "q4".into(),
+            context: 8192,
+        },
+        port: Some(8000),
+        owner: None,
+    };
+    let pending = Manager::apply(state.clone(), request);
+    tokio::pin!(pending);
+    // Poll up to the startup lock before processing the stop request.
+    assert!(matches!(
+        futures_util::poll!(&mut pending),
+        std::task::Poll::Pending
+    ));
+    Manager::apply(state.clone(), Control::StopAll)
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(pending.await.unwrap_err().message.contains("cancelled"));
+    assert!(state.lock().await.public.is_none());
+}

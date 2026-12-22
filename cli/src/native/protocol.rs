@@ -1,5 +1,7 @@
 //! Only this module knows the external wire formats. Workers use Chat Completions.
-use super::{manager::Handle, *};
+#[cfg(unix)]
+use super::manager::Handle;
+use super::*;
 use axum::{
     body::Body,
     http::StatusCode,
@@ -95,6 +97,7 @@ fn request(wire: Wire, input: Value) -> Result<Value, &'static str> {
     }
     Ok(body)
 }
+#[cfg(unix)]
 pub(super) async fn generate(handle: Arc<Handle>, path: &str, input: Value) -> Response {
     let wire = match path {
         "/v1/messages" => Wire::AnthropicMessages,

@@ -11809,6 +11809,198 @@ components:
       name: Idempotency-Key
       in: header
 paths:
+  # The local manager has its own unauthenticated transport. Keep these out
+  # of the authenticated training SDKs, including when both use localhost.
+  /health:
+    get:
+      operationId: localInferenceHealth
+      x-internal: true
+      servers:
+        - url: http://127.0.0.1:{port}
+          variables:
+            port:
+              default: '8000'
+      security: []
+      description: Available only on grad serve.
+      responses:
+        '200':
+          description: Loopback API status or explicitly served models.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+  /v1/models:
+    get:
+      operationId: localInferenceModels
+      x-internal: true
+      servers:
+        - url: http://127.0.0.1:{port}
+          variables:
+            port:
+              default: '8000'
+      security: []
+      description: Available only on grad serve.
+      responses:
+        '200':
+          description: Loopback API status or explicitly served models.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object:
+                    type: string
+                    enum: [list]
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, object, owned_by]
+                      properties:
+                        id:
+                          type: string
+                        object:
+                          type: string
+                          enum: [model]
+                        owned_by:
+                          type: string
+                          enum: [grad]
+  /v1/chat/completions:
+    post:
+      operationId: localInferenceChatCompletions
+      x-internal: true
+      servers:
+        - url: http://127.0.0.1:{port}
+          variables:
+            port:
+              default: '8000'
+      security: []
+      description: |
+        Available only on grad serve. Send a full stateless ChatCompletions request for a
+        served model. Supports text, tools and streaming. Media, previous_response_id,
+        store=true and background=true are unsupported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, messages]
+              properties:
+                model:
+                  type: string
+                stream:
+                  type: boolean
+                messages:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: A reply in the requested protocol or a stream of protocol events.
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Invalid or unsupported request.
+        '404':
+          description: No such served model.
+  /v1/responses:
+    post:
+      operationId: localInferenceResponses
+      x-internal: true
+      servers:
+        - url: http://127.0.0.1:{port}
+          variables:
+            port:
+              default: '8000'
+      security: []
+      description: |
+        Available only on grad serve. Send a full stateless Responses request for a
+        served model. Supports text, tools and streaming. Media, previous_response_id,
+        store=true and background=true are unsupported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, input]
+              properties:
+                model:
+                  type: string
+                stream:
+                  type: boolean
+                input:
+                  description: Plain text or a sequence of Responses input items.
+      responses:
+        '200':
+          description: A reply in the requested protocol or a stream of protocol events.
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Invalid or unsupported request.
+        '404':
+          description: No such served model.
+  /v1/messages:
+    post:
+      operationId: localInferenceMessages
+      x-internal: true
+      servers:
+        - url: http://127.0.0.1:{port}
+          variables:
+            port:
+              default: '8000'
+      security: []
+      description: |
+        Available only on grad serve. Send a full stateless Messages request for a
+        served model. Supports text, tools and streaming. Media, previous_response_id,
+        store=true and background=true are unsupported.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, messages]
+              properties:
+                model:
+                  type: string
+                stream:
+                  type: boolean
+                messages:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '200':
+          description: A reply in the requested protocol or a stream of protocol events.
+          content:
+            application/json:
+              schema:
+                type: object
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          description: Invalid or unsupported request.
+        '404':
+          description: No such served model.
   /v1/base-models:
     get:
       operationId: listBaseModels

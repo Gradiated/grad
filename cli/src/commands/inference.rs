@@ -79,7 +79,7 @@ pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
             || args.download.max_download_gb.is_some()
             || args.download.quantization.is_some()
             || args.download.context.is_some()
-            || model.starts_with('/'))
+            || std::path::Path::new(&model).is_absolute())
     {
         return Err(CliError::usage("Local download options require --local"));
     }

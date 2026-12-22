@@ -4,6 +4,7 @@ mod bridge;
 pub use bridge::{bridge, Token};
 pub mod bundle;
 pub mod history;
+#[cfg(unix)]
 mod manager;
 mod protocol;
 use crate::{
@@ -14,9 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::Stdio,
     time::Duration,
 };
 
@@ -31,18 +30,30 @@ pub struct Spec {
 pub(crate) fn err(e: impl std::fmt::Display) -> CliError {
     CliError::general("native_runtime", e.to_string())
 }
+#[cfg(unix)]
+use std::{os::unix::fs::DirBuilderExt, process::Stdio};
+#[cfg(not(unix))]
+fn unsupported() -> CliError {
+    CliError::usage(
+        "The local inference manager requires Linux or macOS. Use --cloud for hosted inference.",
+    )
+}
 pub fn root() -> CliResult<PathBuf> {
     let p = crate::local::data_dir()?.join("inference-v2");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&p)?;
-    use std::os::unix::fs::PermissionsExt;
-    if p.symlink_metadata()?.permissions().mode() & 0o077 != 0 {
-        return Err(err("Local inference directory must be private (0700)"));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(&p)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if p.symlink_metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err(err("Local inference directory must be private (0700)"));
+        }
     }
     Ok(p)
 }
+#[cfg(unix)]
 fn socket() -> CliResult<PathBuf> {
     // Keep the socket name short even for long macOS home directories.
     use sha2::{Digest, Sha256};
@@ -64,6 +75,7 @@ fn socket() -> CliResult<PathBuf> {
     }
     Ok(dir.join("manager.sock"))
 }
+#[cfg(unix)]
 fn client_at(path: &Path) -> CliResult<reqwest::Client> {
     reqwest::Client::builder()
         .unix_socket(path.to_owned())
@@ -73,9 +85,25 @@ fn client_at(path: &Path) -> CliResult<reqwest::Client> {
         .map_err(err)
 }
 pub fn client() -> CliResult<reqwest::Client> {
-    client_at(&socket()?)
+    #[cfg(unix)]
+    {
+        client_at(&socket()?)
+    }
+    #[cfg(not(unix))]
+    {
+        Err(unsupported())
+    }
+}
+#[cfg(not(unix))]
+async fn start() -> CliResult {
+    Err(unsupported())
+}
+#[cfg(not(unix))]
+pub async fn status(_: &Ctx, _: Option<String>, _: bool) -> CliResult {
+    Err(unsupported())
 }
 pub const BASE: &str = "http://localhost";
+#[cfg(unix)]
 pub fn daemon() -> std::process::ExitCode {
     match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -88,6 +116,7 @@ pub fn daemon() -> std::process::ExitCode {
         Err(_) => std::process::ExitCode::FAILURE,
     }
 }
+#[cfg(unix)]
 async fn start() -> CliResult {
     let path = socket()?;
     if tokio::net::UnixStream::connect(&path).await.is_ok() {
@@ -134,6 +163,7 @@ enum Control {
         owner: Option<u32>,
     },
     List,
+    StopAll,
     Stop {
         model: String,
     },
@@ -191,16 +221,28 @@ pub(super) async fn active_settings(id: &str) -> Option<Value> {
         .find(|row| row["model"] == id)
         .cloned()
 }
+// Resolve the parent but retain the filename as the user-facing ID. The
+// underlying GGUF can be a symlink to an extensionless content-addressed blob.
+pub fn file_id(path: &Path) -> std::io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        _ => Err(std::io::Error::other("Expected a model file")),
+    }
+}
 fn lookup_id(model: String) -> String {
     if model.ends_with(".gguf") || model.ends_with(".grad.tar.gz") {
-        return Path::new(&model)
-            .canonicalize()
+        return file_id(Path::new(&model))
             .map(|p| p.display().to_string())
             .unwrap_or(model);
     }
     model.trim().to_ascii_lowercase()
 }
-pub async fn status(ctx: &Ctx, stop: Option<String>) -> CliResult {
+#[cfg(unix)]
+pub async fn status(ctx: &Ctx, stop: Option<String>, all: bool) -> CliResult {
+    if stop.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(CliError::usage("Provide a model ID or use grad stop --all"));
+    }
     let v = if tokio::net::UnixStream::connect(socket()?).await.is_err() {
         json!([])
     } else {
@@ -208,6 +250,7 @@ pub async fn status(ctx: &Ctx, stop: Option<String>) -> CliResult {
             Some(model) => Control::Stop {
                 model: lookup_id(model),
             },
+            None if all => Control::StopAll,
             None => Control::List,
         })
         .await?

@@ -10,8 +10,7 @@ use std::path::PathBuf;
 
 pub(super) fn model_ref(id: &str) -> CliResult<String> {
     if id.ends_with(".gguf") || id.ends_with(".grad.tar.gz") {
-        return Ok(std::path::Path::new(id)
-            .canonicalize()?
+        return Ok(native::file_id(std::path::Path::new(id))?
             .to_string_lossy()
             .into_owned());
     }
@@ -78,7 +77,7 @@ async fn connect(
     opts: &DownloadArgs,
 ) -> CliResult<(reqwest::Client, &'static str, Option<cloud::Credentials>)> {
     if target == Target::Cloud {
-        if model.starts_with('/')
+        if std::path::Path::new(model).is_absolute()
             || opts.offline
             || opts.context.is_some()
             || opts.quantization.is_some()
@@ -250,7 +249,8 @@ pub async fn launch(
             cmd
         }
     };
-    cmd.env_remove("GRADIATED_API_KEY")
+    cmd.env_remove(grad_sdk::config::ENV_API_KEY)
+        .env_remove(grad_sdk::config::ENV_API_KEY_ALT)
         .env_remove("GRADIATED_TOKEN");
     let status = cmd.args(args).kill_on_drop(true).status().await?;
     if !status.success() {

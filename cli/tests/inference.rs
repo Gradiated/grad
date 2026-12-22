@@ -371,6 +371,7 @@ fn native_catalog_is_readable_without_python() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn native_manager_isolates_private_workers_and_resumes_history() {
     use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
@@ -395,9 +396,11 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
     let model = home.path().join("a.gguf");
     let other = home.path().join("b.gguf");
     fs::write(&model, "fixture").unwrap();
-    fs::write(&other, "fixture").unwrap();
+    let blob = home.path().join("blob");
+    fs::write(&blob, "fixture").unwrap();
+    std::os::unix::fs::symlink(&blob, &other).unwrap();
     let id = model.canonicalize().unwrap().display().to_string();
-    let private = other.canonicalize().unwrap().display().to_string();
+    let private = other.display().to_string();
     let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
     let chat = |args: &[&str]| {
         let mut child = grad(&home)
@@ -439,6 +442,40 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
     let args = ["serve", &id, "--port", &port, "--detach", "--offline"];
     assert_eq!(run(&args)["ok"], true);
     let ps = run(&["ps"]);
+    assert_eq!(run(&["stop", " "])["ok"], false);
+    assert_eq!(run(&["stop", ""])["ok"], false);
+    assert_eq!(
+        run(&["chat", "--list", "--search", "assistant"])["data"],
+        serde_json::json!([])
+    );
+    let agent = home.path().join("codex");
+    fs::write(
+        &agent,
+        r#"#!/bin/sh
+test -n "$GRAD_SESSION_TOKEN" && test -z "$GRAD_API_KEY" && test -z "$GRADIATED_API_KEY"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut launch = grad(&home);
+    launch
+        .env("PATH", home.path())
+        .env("GRAD_API_KEY", "fixture")
+        .env("GRADIATED_API_KEY", "fixture")
+        .env("GRAD_LLAMA_SERVER", &worker);
+    assert!(launch
+        .args([
+            "launch",
+            "codex",
+            "--local",
+            "--model",
+            &private,
+            "--context",
+            "8192"
+        ])
+        .status()
+        .unwrap()
+        .success());
     assert_eq!(ps["data"].as_array().unwrap().len(), 2);
     assert_eq!(run(&args)["ok"], true);
     assert_eq!(ps, run(&["ps"]));
@@ -462,4 +499,29 @@ socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serv
     assert_eq!(run(&["stop", &id])["ok"], true);
     assert_eq!(run(&["stop", "--all"])["data"], serde_json::json!([]));
     assert!(!run(&["logs"]).to_string().contains("unique phrase"));
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_bundle_keeps_legacy_server_with_converter_installed() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = TempDir::new().unwrap();
+    let script = home.path().join("python");
+    fs::write(&script,"#!/bin/sh\nread -r request || :\ncase \"$request\" in *serve*) exit 0;; *) exit 1;; esac\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(&script, home.path().join("convert_hf_to_gguf.py")).unwrap();
+    let bundle = home.path().join("test.grad.tar.gz");
+    fs::write(&bundle, "test").unwrap();
+    let out = grad(&home)
+        .env("PATH", home.path())
+        .env("GRAD_TRAINER_PYTHON", &script)
+        .arg("serve")
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

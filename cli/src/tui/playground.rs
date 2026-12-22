@@ -79,6 +79,7 @@ pub struct ChatMessage {
     pub content: String,
     pub reasoning: String,
     pub streaming: bool,
+    incomplete: bool,
     pub stats: Option<TurnStats>,
     pub tone: Tone,
 }
@@ -367,6 +368,7 @@ impl Model {
             role: Role::User,
             content: prompt,
             reasoning: String::new(),
+            incomplete: false,
             streaming: false,
             stats: None,
             tone: Tone::Plain,
@@ -375,6 +377,7 @@ impl Model {
             role: Role::Assistant,
             content: String::new(),
             reasoning: String::new(),
+            incomplete: true,
             streaming: true,
             stats: None,
             tone: Tone::Plain,
@@ -465,6 +468,7 @@ impl Model {
 
         if let Some(msg) = msg_opt {
             msg.streaming = false;
+            msg.incomplete = stopped;
             msg.stats = Some(TurnStats {
                 ttft_ms,
                 total_ms,
@@ -516,6 +520,7 @@ impl Model {
             role: Role::Notice,
             content: error,
             reasoning: String::new(),
+            incomplete: false,
             streaming: false,
             stats: None,
             tone: Tone::Bad,
@@ -528,6 +533,7 @@ impl Model {
             role: Role::Notice,
             content: text.into(),
             reasoning: String::new(),
+            incomplete: false,
             streaming: false,
             stats: None,
             tone,
@@ -540,6 +546,9 @@ impl Model {
     /// failed or was stopped before producing text is skipped so chat templates never
     /// receive consecutive user messages.
     pub fn api_messages(&self) -> Vec<Value> {
+        self.transcript(false)
+    }
+    fn transcript(&self, completed_only: bool) -> Vec<Value> {
         let mut out = Vec::new();
         if let Some(sys) = &self.system_prompt {
             out.push(json!({"role": "system", "content": sys}));
@@ -549,6 +558,9 @@ impl Model {
             match msg.role {
                 Role::User => {
                     pending_user = Some(&msg.content);
+                }
+                Role::Assistant if completed_only && (msg.incomplete || msg.content.is_empty()) => {
+                    pending_user = None;
                 }
                 Role::Assistant if !msg.streaming && !msg.content.is_empty() => {
                     if let Some(user_text) = pending_user.take() {
@@ -564,7 +576,7 @@ impl Model {
                 _ => {}
             }
         }
-        if let Some(user_text) = pending_user {
+        if let Some(user_text) = pending_user.filter(|_| !completed_only) {
             out.push(json!({"role": "user", "content": user_text}));
         }
         out
@@ -2286,6 +2298,7 @@ pub async fn run_session(
                 role,
                 content,
                 reasoning: String::new(),
+                incomplete: false,
                 streaming: false,
                 stats: None,
                 tone: Tone::Plain,
@@ -2414,9 +2427,9 @@ pub async fn run_session(
                     StreamEvent::Done { id, prompt_tokens, completion_tokens } => {
                         if model.active.as_ref().is_some_and(|a| a.id == id) {
                             active_task = None;
+                            model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
+                            if let Some(session)=&session { session.save(&model.transcript(true))?; }
                         }
-                        model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
-                        if let Some(session)=&session { session.save(&model.api_messages())?; }
                     }
                     StreamEvent::Failed { id, error } => {
                         if model.active.as_ref().is_some_and(|a| a.id == id) {
@@ -2588,6 +2601,23 @@ mod tests {
         assert!(done.contains("POST /v1/chat/completions"), "{done}");
     }
 
+    #[test]
+    fn history_omits_interrupted_turns() {
+        let mut m = Model::new(sample_config());
+        let t = Instant::now();
+        for outcome in ["stop", "fail", "ok"] {
+            let id = m.start_turn(outcome.into(), t);
+            m.append_delta(id, "reply", "", t);
+            if outcome == "fail" {
+                m.fail_turn(id, "failure".into());
+            } else {
+                m.finish_turn(id, None, None, outcome == "stop", t);
+            }
+        }
+        let history = m.transcript(true);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["content"], "ok");
+    }
     #[test]
     fn key_handling_starter_prompts_slash_commands_and_esc() {
         let mut m = Model::new(sample_config());

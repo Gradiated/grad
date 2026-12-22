@@ -355,7 +355,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 The API supports `GET /health`, `GET /v1/models` and streaming or nonstreaming text and tool requests at `POST /v1/chat/completions`, `POST /v1/responses` and `POST /v1/messages`. Send the full conversation each time. Server-side response storage, background responses and media inputs are unsupported. Tool quality depends on the model.
 
-For final `.grad.tar.gz` adapters and merged artifacts, install `convert_hf_to_gguf.py` on PATH with its Python dependencies. Grad uses the training runtime to merge adapters and the llama.cpp quantizer to cache a converted copy. Conversion can require the original full-precision weights, substantial RAM and temporary disk space. Without the converter, basic foreground bundle serving still uses the training runtime.
+For final `.grad.tar.gz` adapters and merged artifacts, install `convert_hf_to_gguf.py` on PATH with its Python dependencies. Grad uses the training runtime to merge adapters and the llama.cpp quantizer to cache a converted copy. Conversion can require the original full-precision weights, substantial RAM and temporary disk space. Plain `grad serve BUNDLE` keeps the training runtime and the `local` model alias. Pass `--detach`, `--context` or `--quantization` to opt into native bundle serving.
 
 ## Train locally
 

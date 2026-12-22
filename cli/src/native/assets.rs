@@ -40,10 +40,40 @@ pub fn memory() -> u64 {
         .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
         .unwrap_or_default()
         * 1024;
-    let limit = fs::read_to_string("/sys/fs/cgroup/memory.max")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    host.min(limit.unwrap_or(u64::MAX))
+    let root = Path::new("/sys/fs/cgroup");
+    let group = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let relative = group
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .unwrap_or("");
+    let mut budget = host;
+    // A nested cgroup can share a tighter parent limit with sibling workers.
+    for path in Path::new(relative).ancestors() {
+        if !path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let dir = root.join(path);
+        let read = |name: &str| {
+            fs::read_to_string(dir.join(name))
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        if let Some(cap) = read("memory.max") {
+            budget = headroom(budget, Some(cap), read("memory.current"));
+        }
+    }
+    budget
+}
+fn headroom(host: u64, limit: Option<u64>, used: Option<u64>) -> u64 {
+    // Zero denotes an unknown budget elsewhere. Keep a known exhausted budget finite.
+    let remaining = limit.map(|cap| cap.saturating_sub(used.unwrap_or_default()).max(1));
+    if host == 0 {
+        return remaining.unwrap_or_default();
+    }
+    host.min(remaining.unwrap_or(u64::MAX))
 }
 
 fn engine() -> CliResult<&'static Asset> {
@@ -145,6 +175,7 @@ fn event(mode: Mode, kind: &str, id: &str, component: &str, done: u64, total: u6
         );
     }
 }
+#[cfg(unix)]
 fn signature(p: &Path) -> CliResult<String> {
     use std::os::unix::fs::MetadataExt;
     let m = p.metadata()?;
@@ -182,6 +213,15 @@ fn select(
     match preference {
         Quantization::Q4 => "q4",
         Quantization::Q8 => "q8",
+        Quantization::Auto
+            if has("q8")
+                && !has("q4")
+                && (available == 0
+                    || estimate(variants["q8"].bytes, context)
+                        <= available.saturating_mul(9) / 10) =>
+        {
+            "q8"
+        }
         Quantization::Auto
             if (has("q4") && !has("q8"))
                 || estimate(variants["q8"].bytes, context) > available.saturating_mul(8) / 10 =>
@@ -255,6 +295,7 @@ async fn fetch(
             format!("Need {} bytes, above --max-download-gb.", total - done),
         ));
     }
+    #[cfg(unix)]
     if let Ok(stat) = rustix::fs::statvfs(path.parent().unwrap()) {
         if stat.f_bavail.saturating_mul(stat.f_frsize) < total - done {
             return Err(err("Insufficient disk space for download"));
@@ -272,10 +313,14 @@ async fn fetch(
         if done > 0 {
             req = req.header("range", format!("bytes={done}-"))
         }
-        let mut response = req
-            .send()
-            .await
-            .map_err(|e| err(e.without_url()))?
+        let response = req.send().await.map_err(|e| err(e.without_url()))?;
+        if done > 0 && response.status() == 416 {
+            fs::remove_file(&part)?;
+            return Err(err(
+                "Registry rejected the resume offset. Retry to restart the download.",
+            ));
+        }
+        let mut response = response
             .error_for_status()
             .map_err(|e| err(e.without_url()))?;
         if done > 0
@@ -286,7 +331,10 @@ async fn fetch(
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|s| s.starts_with(&format!("bytes {done}-"))))
         {
-            return Err(err("Model registry did not honor the resume offset"));
+            fs::remove_file(&part)?;
+            return Err(err(
+                "Model registry did not honor the resume offset. Retry to restart the download.",
+            ));
         }
         let mut out = fs::OpenOptions::new()
             .create(true)
@@ -353,6 +401,15 @@ async fn install(mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
     Ok(())
 }
 
+#[cfg(not(unix))]
+fn signature(_: &Path) -> CliResult<String> {
+    Err(unsupported())
+}
+#[cfg(not(unix))]
+pub async fn prepare(_: &Ctx, _: &str, _: &DownloadArgs) -> CliResult<Spec> {
+    Err(unsupported())
+}
+#[cfg(unix)]
 pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs) -> CliResult<Spec> {
     if opts
         .max_download_gb
@@ -445,4 +502,12 @@ pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
         removed.push(p);
     }
     Ok(removed)
+}
+
+#[test]
+fn memory_budget_accounts_for_existing_cgroup_usage() {
+    assert_eq!(headroom(100, Some(75), Some(25)), 50);
+    assert_eq!(headroom(20, Some(75), Some(25)), 20);
+    assert_eq!(headroom(100, Some(75), Some(80)), 1);
+    assert_eq!(headroom(100, None, Some(25)), 100);
 }

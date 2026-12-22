@@ -60,8 +60,8 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             download,
             args,
         } => inference::launch(ctx, agent, model, target, download, args).await,
-        Command::Ps => native::status(ctx, None).await,
-        Command::Stop { model, .. } => native::status(ctx, Some(model.unwrap_or_default())).await,
+        Command::Ps => native::status(ctx, None, false).await,
+        Command::Stop { model, all } => native::status(ctx, model, all).await,
         Command::Logs { model } => native::logs(ctx, model),
         Command::Serve {
             bundle,
@@ -72,10 +72,7 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             if !bundle.to_string_lossy().ends_with(".tar.gz")
                 || (bundle.is_file()
                     && bundle.to_string_lossy().ends_with(".grad.tar.gz")
-                    && (detach
-                        || download.context.is_some()
-                        || download.quantization.is_some()
-                        || native::bundle::supported()))
+                    && (detach || download.context.is_some() || download.quantization.is_some()))
             {
                 return inference::serve(ctx, bundle, port, detach, download).await;
             }
@@ -136,7 +133,9 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
     if argv.len() == 2 && argv[1] == "__inference_manager" {
+        telemetry::close_inherited_fds();
         return native::daemon();
     }
     if argv.len() == 2 && argv[1] == "__telemetry-send" {
