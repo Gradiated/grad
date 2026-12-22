@@ -3,6 +3,8 @@ package grad
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -111,5 +113,42 @@ func TestCloudHTTPClientTunesTheDefaultTransport(t *testing.T) {
 	transport, ok := newCloudHTTPClient().Transport.(*http.Transport)
 	if !ok || transport.IdleConnTimeout != cloudIdleTimeout || transport.MaxIdleConnsPerHost != cloudMaxIdleConnsPerHost {
 		t.Fatalf("unexpected cloud transport %#v", transport)
+	}
+}
+
+func TestDefaultLoginHome(t *testing.T) {
+	user := t.TempDir()
+	t.Setenv("USERPROFILE", user)
+	t.Setenv("XDG_CONFIG_HOME", "relative")
+	t.Setenv("HOME", "")
+	if DefaultConfigPath(nil) != "" {
+		t.Fatal("explicitly empty HOME should suppress USERPROFILE")
+	}
+	if err := os.Unsetenv("HOME"); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(user, ".config", "gradiated", "config.json")
+	if DefaultConfigPath(nil) != want || DefaultConfigPath(os.Getenv) != want {
+		t.Fatal("missing USERPROFILE fallback")
+	}
+	if DefaultConfigPath(func(string) string { return "" }) != "" {
+		t.Fatal("custom environment read the process home")
+	}
+	if err := os.MkdirAll(filepath.Dir(want), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(want, []byte(`{"profiles":{"default":{"base_url":"https://training.example","oauth_session_id":"fixture-session"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{EnvAPIKey, EnvAPIKeyAlt, EnvBaseURL, EnvProfile} {
+		t.Setenv(key, "")
+	}
+	if NewClient().BaseURL() != "https://training.example" {
+		t.Fatal("client missed saved login profile")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if DefaultConfigPath(nil) != filepath.Join(home, ".config", "gradiated", "config.json") {
+		t.Fatal("HOME should override USERPROFILE")
 	}
 }

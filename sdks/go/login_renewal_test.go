@@ -4,8 +4,10 @@ package grad
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -149,5 +151,72 @@ func TestLoginBeforeConfirmation(t *testing.T) {
 	}
 	if _, _, err := exchangeLogin("https://training.example", "work", "fixture-session"); err != errTemporaryLogin {
 		t.Fatal("startup failure must preserve a usable grant")
+	}
+}
+
+func TestStalledLoginDiscovery(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	var calls atomic.Int32
+	login, _ := cachedLogin(func() (string, time.Time, error) {
+		if calls.Add(1) == 1 {
+			_, err := runLoginWith("https://training.example", "work", "fixture-session", 25*time.Millisecond, func() (string, error) {
+				<-release
+				return "", os.ErrNotExist
+			})
+			if err == context.DeadlineExceeded {
+				return "", time.Time{}, errTemporaryLogin
+			}
+			return "unexpected", time.Now().Add(time.Minute), nil
+		}
+		return "current", time.Now().Add(time.Minute), nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := login(ctx, ""); err == nil || ctx.Err() != nil {
+		t.Fatal("discovery did not expire before the request deadline")
+	}
+	if got, err := login(ctx, ""); err != nil || got != "current" {
+		t.Fatal("retry joined the stalled discovery")
+	}
+}
+
+func TestOverdueReadinessCannotConfirm(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	// Simulate an overdue timer whose callback has not run yet.
+	out := &loginOutput{input: w, deadline: time.Now().Add(-time.Second), timer: time.AfterFunc(time.Hour, func() {}), cancel: func() {}}
+	defer out.timer.Stop()
+	if _, err := out.Write([]byte("+")); err == nil {
+		t.Fatal("accepted late readiness")
+	}
+	if p, err := io.ReadAll(r); err != nil || len(p) != 0 {
+		t.Fatal("sent a late confirmation")
+	}
+}
+
+func TestExpiredReplacementKeepsUsableGrant(t *testing.T) {
+	var calls atomic.Int32
+	login, _ := cachedLogin(func() (string, time.Time, error) {
+		switch calls.Add(1) {
+		case 1:
+			return "current", time.Now().Add(25 * time.Second), nil
+		case 2:
+			return "expired", time.Now().Add(-time.Second), nil
+		default:
+			return "", time.Time{}, errTemporaryLogin
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for calls.Load() < 3 {
+		if got, err := login(ctx, ""); err != nil || got != "current" || ctx.Err() != nil {
+			t.Fatal("expired replacement displaced a usable grant")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }

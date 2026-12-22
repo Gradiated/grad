@@ -11,9 +11,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
     sync::watch,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 
+const PHASE_TIMEOUT: Duration = Duration::from_secs(65);
 const MAX_GRANT_SECONDS: u64 = 300;
 const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.";
 
@@ -135,8 +136,11 @@ fn start_from_path<T>(
     None
 }
 
-fn start(args: [String; 2], session: String) -> Option<Child> {
+fn start(args: [String; 2], session: String, deadline: Instant) -> Option<Child> {
     let spawn = |cli: &Path| {
+        if Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
         Command::new(cli)
             .arg("__sdk-credential")
             .args(&args)
@@ -170,11 +174,14 @@ enum Reply {
     Unavailable,
 }
 
-async fn exchange(child: &mut Child, limit: Duration, finish: impl FnOnce(Option<Reply>)) {
+async fn exchange(child: &mut Child, deadline: Instant, finish: impl FnOnce(Option<Reply>)) {
     // The CLI has started its 60-second timer when it replies. Start a fresh
     // SDK timeout before authorizing rotation, regardless of launch latency.
-    let grant = match timeout(limit, probe(child)).await {
-        Ok(Some(())) => timeout(limit, read_grant(child)).await.ok().flatten(),
+    let grant = match timeout_at(deadline.into(), probe(child)).await {
+        Ok(Some(())) if Instant::now() < deadline => timeout(PHASE_TIMEOUT, read_grant(child))
+            .await
+            .ok()
+            .flatten(),
         // The helper cannot check or rotate the session before confirmation.
         _ => Some(Reply::Unavailable),
     };
@@ -259,7 +266,7 @@ impl Cache {
                 // A shared exchange can reissue a grant after a concurrent 401.
                 let now = Instant::now();
                 self.rejected.retain(|_, until| now < *until);
-                if !self.rejected.contains_key(token) {
+                if now < *expires_at && !self.rejected.contains_key(token) {
                     self.grant = Some((token.clone(), *expires_at));
                 }
             }
@@ -275,7 +282,11 @@ impl Cache {
 }
 
 // The worker owns the only sender. A closed channel wakes every waiter.
-fn renew(args: [String; 2], session: String) -> Option<Renewal> {
+fn renew(
+    limit: Duration,
+    launch: impl FnOnce(Instant) -> Option<Child> + Send + 'static,
+) -> Option<Renewal> {
+    let deadline = Instant::now() + limit;
     let (send, receive) = watch::channel(None);
     // A cancelled caller may stop driving its runtime during rotation.
     std::thread::Builder::new()
@@ -287,15 +298,20 @@ fn renew(args: [String; 2], session: String) -> Option<Renewal> {
                 return;
             };
             runtime.block_on(async move {
-                let Some(mut child) = start(args, session) else {
+                // Only this task can confirm a launch. A late blocking lookup
+                // loses its receiver and any child it returns is killed on drop.
+                let startup = tokio::task::spawn_blocking(move || launch(deadline));
+                let Ok(Ok(Some(mut child))) = timeout_at(deadline.into(), startup).await else {
                     let _ = send.send(Some(Reply::Unavailable));
                     return;
                 };
-                exchange(&mut child, Duration::from_secs(65), move |grant| {
+                exchange(&mut child, deadline, move |grant| {
                     let _ = send.send(grant);
                 })
                 .await;
             });
+            // Do not wait for an uninterruptible filesystem call on shutdown.
+            runtime.shutdown_background();
         })
         .ok()?;
     Some(receive)
@@ -315,6 +331,7 @@ async fn wait_for_grant(
             Some(Reply::Issued { token, .. }) if rejected == Some(token.as_str()) => {
                 return Ok(None); // Preserve the original 401 without replaying it.
             }
+            Some(Reply::Issued { expires_at, .. }) if Instant::now() >= *expires_at => 5,
             Some(Reply::Issued { .. }) => 0,
             Some(Reply::Unavailable) => 5,
             None => return Err(ERROR.to_owned()),
@@ -357,7 +374,9 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                         return Ok(Some(token));
                     }
                     if cached.pending.is_none() {
-                        cached.pending = renew(args, session);
+                        cached.pending = renew(PHASE_TIMEOUT, move |deadline| {
+                            start(args, session, deadline)
+                        });
                     }
                     // Let the worker rotate in the background while this grant is usable.
                     if let Some(token) = cached.usable(5) {
@@ -389,6 +408,52 @@ fn out_of_order_rejections_block_reissue_without_evicting_a_different_grant() {
         cache.settle();
         assert_eq!(cache.usable(0).as_deref(), Some("current"));
     }
+}
+
+#[test]
+fn expired_replacement_preserves_usable_grant() {
+    let (tx, rx) = watch::channel(None);
+    let mut cache = Cache {
+        grant: Some(("current".into(), Instant::now() + Duration::from_secs(20))),
+        pending: Some(rx),
+        ..Cache::default()
+    };
+    tx.send(Some(Reply::Issued {
+        token: "expired".into(),
+        expires_at: Instant::now(),
+    }))
+    .unwrap();
+    cache.settle();
+    assert_eq!(cache.usable(5).as_deref(), Some("current"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stalled_discovery_releases_shared_renewal() {
+    let (release, stalled) = std::sync::mpsc::channel();
+    let (done, finished) = tokio::sync::oneshot::channel();
+    let pending = renew(Duration::from_millis(50), move |deadline| {
+        let _ = stalled.recv();
+        let _ = done.send(Instant::now() >= deadline);
+        None
+    })
+    .unwrap();
+    let cache = Mutex::new(Cache {
+        pending: Some(pending.clone()),
+        ..Cache::default()
+    });
+    timeout(Duration::from_secs(5), async {
+        let (first, second) = tokio::join!(
+            wait_for_grant(&cache, pending.clone(), None),
+            wait_for_grant(&cache, pending, None)
+        );
+        assert!(first.is_err() && second.is_err());
+        assert!(cache.lock().unwrap().pending.is_none());
+        release.send(()).unwrap();
+        assert!(finished.await.unwrap());
+    })
+    .await
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -434,9 +499,13 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
         pending: Some(receive),
         ..Cache::default()
     };
-    exchange(&mut child, Duration::from_millis(25), move |grant| {
-        send.send(grant).unwrap();
-    })
+    exchange(
+        &mut child,
+        Instant::now() + Duration::from_millis(25),
+        move |grant| {
+            send.send(grant).unwrap();
+        },
+    )
     .await;
     cache.settle();
     assert_eq!(cache.usable(5).as_deref(), Some("cached"));

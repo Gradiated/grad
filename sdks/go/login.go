@@ -22,9 +22,15 @@ func loginError() error {
 	return &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
 }
 
+func cliLogin(baseURL, profile, session string) (func(context.Context, string) (string, error), func(string)) {
+	return cachedLogin(func() (string, time.Time, error) {
+		return exchangeLogin(baseURL, profile, session)
+	})
+}
+
 // A request may stop waiting, but the CLI must be allowed to persist a
 // rotated refresh token. Concurrent callers share the bounded exchange.
-func cliLogin(baseURL, profile, session string) (func(context.Context, string) (string, error), func(string)) {
+func cachedLogin(renew func() (string, time.Time, error)) (func(context.Context, string) (string, error), func(string)) {
 	type exchange struct {
 		done chan struct{}
 		err  error
@@ -63,7 +69,7 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 			flight = &exchange{done: make(chan struct{})}
 			pending = flight
 			go func() {
-				fresh, expiry, err := exchangeLogin(baseURL, profile, session)
+				fresh, expiry, err := renew()
 				mu.Lock()
 				defer mu.Unlock()
 				now := time.Now()
@@ -72,7 +78,7 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 						delete(denied, grant)
 					}
 				}
-				if _, rejected := denied[fresh]; rejected || err == errTemporaryLogin {
+				if _, rejected := denied[fresh]; rejected || err == errTemporaryLogin || (err == nil && !now.Before(expiry)) {
 					flight.err = loginError()
 				} else {
 					token, expiresAt = fresh, expiry
@@ -116,6 +122,7 @@ const maxLoginTTL = 300
 type loginOutput struct {
 	input       io.WriteCloser
 	timer       *time.Timer
+	deadline    time.Time
 	cancel      context.CancelFunc
 	data        bytes.Buffer
 	confirmedAt time.Time
@@ -132,12 +139,15 @@ func (out *loginOutput) ReadFrom(src io.Reader) (int64, error) {
 
 func (out *loginOutput) Write(p []byte) (int, error) {
 	if out.input != nil {
-		if !bytes.Equal(p, []byte("+")) || !out.timer.Reset(loginPhaseTimeout) {
+		if !bytes.Equal(p, []byte("+")) || !time.Now().Before(out.deadline) || !out.timer.Stop() {
 			// Returning a copy error alone leaves cmd.Run waiting for the helper.
 			out.cancel()
 			out.input.Close()
 			return 0, io.ErrUnexpectedEOF
 		}
+		// Successfully stopping the startup timer commits us to waiting for
+		// the exchange. Its own timer cancels the command without detaching it.
+		out.timer = time.AfterFunc(loginPhaseTimeout, out.cancel)
 		// No grant can be issued before confirmation. Exclude CLI startup
 		// while still accounting for time spent exchanging the grant.
 		confirmedAt := time.Now()
@@ -235,11 +245,42 @@ func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, err
 }
 
 func runLogin(baseURL, profile, session string) (*loginOutput, error) {
+	return runLoginWith(baseURL, profile, session, loginPhaseTimeout, func() (string, error) {
+		return findLoginCLI(os.Getenv("PATH"), runtime.GOOS == "windows", os.Stat)
+	})
+}
+
+func runLoginWith(baseURL, profile, session string, limit time.Duration, lookup func() (string, error)) (*loginOutput, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	cli, err := findLoginCLI(os.Getenv("PATH"), runtime.GOOS == "windows", os.Stat)
+	expired := make(chan struct{})
+	out := &loginOutput{deadline: time.Now().Add(limit), cancel: cancel}
+	out.timer = time.AfterFunc(limit, func() {
+		cancel()
+		close(expired)
+	})
+	// Discovery and process creation can block in the OS. An expired
+	// startup loses the right to confirm even if the worker returns later.
+	done := make(chan error, 1)
+	go func() {
+		done <- out.run(ctx, baseURL, profile, session, lookup)
+	}()
+	select {
+	case <-expired:
+		return nil, context.DeadlineExceeded
+	case err := <-done:
+		out.timer.Stop()
+		return out, err
+	}
+}
+
+func (out *loginOutput) run(ctx context.Context, baseURL, profile, session string, lookup func() (string, error)) error {
+	cli, err := lookup()
 	if err != nil {
-		return nil, err
+		return err
+	}
+	if !time.Now().Before(out.deadline) {
+		return context.DeadlineExceeded
 	}
 	cmd := exec.CommandContext(ctx, cli, "__sdk-credential", "--profile="+profile, "--base-url="+baseURL, "--confirm")
 	cmd.Env = []string{"GRAD_SDK_PENDING_SESSION=" + session}
@@ -255,21 +296,15 @@ func runLogin(baseURL, profile, session string) (*loginOutput, error) {
 	cmd.WaitDelay = time.Second
 	input, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	timer := time.AfterFunc(loginPhaseTimeout, cancel)
-	defer timer.Stop()
-	out := &loginOutput{input: input, timer: timer, cancel: cancel}
+	out.input = input
 	cmd.Stdout = out
 	if _, err := io.WriteString(input, "?"); err != nil {
 		input.Close()
-		return nil, err
+		return err
 	}
-	err = cmd.Run()
-	if cmd.Process == nil {
-		return nil, err
-	}
-	return out, err
+	return cmd.Run()
 }
 
 func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) {

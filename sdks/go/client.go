@@ -206,17 +206,26 @@ func isLoopback(baseURL string) bool {
 }
 
 // DefaultConfigPath is $XDG_CONFIG_HOME/gradiated/config.json (default ~/.config/gradiated/config.json),
-// the config file the grad CLI writes.
+// the config file the grad CLI writes. Pass nil to use the process environment.
+// A custom getter cannot distinguish an empty HOME from an unset one.
 func DefaultConfigPath(getenv func(string) string) string {
-	if getenv == nil {
+	processEnv := getenv == nil
+	if processEnv {
 		getenv = os.Getenv
 	}
 	if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
 		return filepath.Join(dir, "gradiated", "config.json")
 	}
-	home := getenv("HOME")
-	if home == "" {
-		home, _ = os.UserHomeDir()
+	var home string
+	var found bool
+	if processEnv {
+		home, found = os.LookupEnv("HOME")
+	} else {
+		home = getenv("HOME")
+		found = home != ""
+	}
+	if !found {
+		home = getenv("USERPROFILE")
 	}
 	if home == "" {
 		return ""
@@ -272,7 +281,7 @@ func readProfile(path, profile string, explicitFile, explicitProfile bool) (conf
 // URL, unreadable config file, no API key for a remote server) are returned by the first call
 // rather than here, before anything is sent; WithAPIKey("") talks to a server without auth.
 func NewClient(opts ...Option) *Client {
-	s := &settings{getenv: os.Getenv}
+	s := &settings{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -295,10 +304,14 @@ func NewClient(opts ...Option) *Client {
 		c.now = time.Now
 	}
 
+	getenv := s.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	profile := s.profile
 	explicitProfile := profile != ""
 	if profile == "" {
-		profile = s.getenv(EnvProfile)
+		profile = getenv(EnvProfile)
 		explicitProfile = profile != ""
 	}
 	path := s.configFile
@@ -307,11 +320,11 @@ func NewClient(opts ...Option) *Client {
 		path = DefaultConfigPath(s.getenv)
 	}
 
-	envKey := strings.TrimSpace(s.getenv(EnvAPIKey))
+	envKey := strings.TrimSpace(getenv(EnvAPIKey))
 	if envKey == "" {
-		envKey = strings.TrimSpace(s.getenv(EnvAPIKeyAlt))
+		envKey = strings.TrimSpace(getenv(EnvAPIKeyAlt))
 	}
-	envURL := strings.TrimSpace(s.getenv(EnvBaseURL))
+	envURL := strings.TrimSpace(getenv(EnvBaseURL))
 	covered := (s.baseURL != nil || envURL != "") && (s.apiKey != nil || envKey != "")
 	var fileProf configProfile
 	if !covered || explicitFile || explicitProfile {
@@ -370,7 +383,7 @@ func NewClient(opts ...Option) *Client {
 	var rejectLogin func(string)
 	session, _ := fileProf.Session.(string)
 	session = strings.TrimSpace(session)
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && path == DefaultConfigPath(os.Getenv) {
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && path == DefaultConfigPath(nil) {
 		login, rejectLogin = cliLogin(baseURL, fileProf.Name, session)
 	}
 	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
