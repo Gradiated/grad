@@ -321,7 +321,8 @@ impl<'a> Renderer<'a> {
     fn inkling(&self, messages: &[Value], tools: &[Value], preview: bool) -> Result<Tokens> {
         let mut tokens = self.tokens(preview);
         let last = messages.iter().rposition(|m| m["role"] == "assistant");
-        let all = self.recipe.train_on.as_deref() == Some("all_assistant");
+        let all = self.recipe.train_on.as_deref() == Some("all_assistant")
+            && !matches!(self.recipe.kind.as_str(), "grpo" | "router");
         let thinking = self.recipe.thinking.as_deref().unwrap_or("auto");
         let effort = match (thinking, self.recipe.reasoning_effort.as_deref()) {
             ("off", _) => "0",
@@ -339,7 +340,13 @@ impl<'a> Renderer<'a> {
             if !tools.is_empty()
                 || !array(&m["tool_calls"]).is_empty()
                 || !matches!(role, "system" | "assistant" | "user")
-                || !m["content"].is_string()
+                || !(m["content"].is_string()
+                    || m["content"].as_array().is_some_and(|parts| {
+                        parts.iter().all(|part| {
+                            matches!(part["type"].as_str(), Some("text" | "input_text"))
+                                && part["text"].is_string()
+                        })
+                    }))
             {
                 return Err(unsupported("Inkling supports plain text messages only"));
             }
@@ -364,6 +371,7 @@ impl<'a> Renderer<'a> {
             }
             tokens.assistants += 1;
             tokens.reasoning |= has_reason;
+            tokens.empty_answer |= train && !has_reason && answer.trim().is_empty();
             let name = m["name"].as_str().unwrap_or_default();
             let header = format!("<|message_model|>{name}");
             let mut piece = String::new();

@@ -194,3 +194,26 @@ fn inkling_masks_the_prompt_and_trains_the_stop_token() {
     );
     assert_eq!(join(&pieces,Some(false)),"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>");
 }
+
+#[test]
+fn inkling_text_parts_and_empty_answer_warning() {
+    let recipe: Recipe = serde_json::from_value(json!({"kind":"sft"})).unwrap();
+    let model = json!({"template_revision":"inkling2@1", "chars_per_token":4});
+    let renderer = Renderer::new(&recipe, &model).unwrap();
+    let mut messages = json!([{"role":"user","content":[{"type":"text","text":"Hi"}]},
+                              {"role":"assistant","content":"  "}]);
+    let result = renderer.render(array(&messages), &[], true).unwrap();
+    assert!(result.empty_answer);
+    assert!(
+        join(&result.segments.unwrap(), Some(false)).contains("<|content_text|>Hi<|end_message|>")
+    );
+    messages[1]["train"] = json!(false);
+    assert!(
+        !renderer
+            .render(array(&messages), &[], true)
+            .unwrap()
+            .empty_answer
+    );
+    messages[0]["content"][0]["type"] = json!("image_url");
+    assert!(renderer.render(array(&messages), &[], true).is_err());
+}

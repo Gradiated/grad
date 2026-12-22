@@ -621,6 +621,26 @@ class RenderParityFixtureTests(unittest.TestCase):
 
 
 class InklingTemplateTests(unittest.TestCase):
+    def test_native_sampling_and_text_parts(self):
+        from grad_trainer.templates import parse_assistant, end_of_turn_texts
+
+        revision = "inkling2@1"
+        user = {"role": "user", "content": [{"type": "text", "text": "Hi"}]}
+        prompt = render_chat([user], template_revision=revision, add_generation_prompt=True, enable_thinking=False)
+        self.assertEqual(prompt.text, "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+                         "<|message_user|><|content_text|>Hi<|end_message|>")
+        stop, = end_of_turn_texts(revision)
+        self.assertEqual(stop, "<|content_model_end_sampling|>")
+        raw = ("<|message_model|><|content_thinking|>plan<|end_message|>"
+               "<|message_model|><|content_text|>Hello<|end_message|>" + stop)
+        message, parsed = parse_assistant(raw, revision)
+        self.assertTrue(parsed)
+        self.assertEqual(message, {"role": "assistant", "content": "Hello", "reasoning_content": "plan"})
+        self.assertEqual(render_chat([user, message], template_revision=revision).trained_text, raw)
+        self.assertFalse(parse_assistant(raw[:30], revision)[1])
+        with self.assertRaises(RecipeDataError):
+            render_chat([dict(user, content=[{"type": "image_url"}])], template_revision=revision)
+
     def test_mask_and_stop(self):
         chat = render_chat(MULTI_TURN, template_revision="inkling2@1")
         self.assertTrue(chat.text.startswith(

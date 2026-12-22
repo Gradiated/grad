@@ -839,3 +839,15 @@ fn embedding_uses_catalog_encoder_and_native_pooling() {
         assert_eq!(config["adapter"]["kind"], "encoder_full");
     }
 }
+
+#[test]
+fn inkling_rejects_nf4_before_execution() {
+    let req = request(
+        json!({"kind":"sft","model":"thinkingmachines/inkling-2-mini",
+        "adapter":{"kind":"lora","quantization":"nf4"}}),
+    );
+    assert!(plan(&req, &[record()], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("NF4"));
+}

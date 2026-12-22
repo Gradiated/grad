@@ -394,6 +394,16 @@ fn combine<T: PartialEq>(direct: Option<T>, nested: Option<T>, field: &str) -> R
 
 impl Recipe {
     pub fn adapter(&self, model: &Value) -> Result<Value> {
+        if model["template_revision"] == "inkling2@1"
+            && self
+                .adapter
+                .as_ref()
+                .is_some_and(|a| a.quantization.is_some())
+        {
+            return Err(invalid(
+                "Inkling requires its original mixed precision checkpoint and does not support NF4",
+            ));
+        }
         if matches!(self.kind.as_str(), "router" | "decision") {
             if self.adapter.as_ref().is_some_and(|a| {
                 a.kind != "frozen_head"

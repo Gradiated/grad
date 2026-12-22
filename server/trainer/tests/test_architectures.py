@@ -79,6 +79,16 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_inkling_context_limit(self):
+        from grad_trainer.backends.torch_common import text_max_len
+
+        config = mock.Mock(model_type="inkling2_loop")
+        config.get_text_config.return_value.max_position_embeddings = 1048576
+        self.assertEqual(text_max_len(config), 4096)
+        self.assertEqual(text_max_len(config, 16384, cap=8192), 4096)
+        self.assertEqual(text_max_len(config, 2048), 2048)
+        self.assertEqual(text_max_len(config, cap=512), 512)
+
     def test_inkling_separates_sequences_even_with_softmax_attention(self):
         from grad_trainer.backends.torch_common import packable
 

@@ -295,10 +295,18 @@ def render_chat(
     turns = _assistant_turns(messages, record_id, train_on, thinking)
     media_out: list[MediaItem] = []
     if template_revision == "inkling2@1":
-        if tools or any(m["role"] == "tool" or m.get("tool_calls") or not isinstance(m.get("content"), str)
-                        for m in messages):
+        def plain(content: Any) -> bool:
+            return isinstance(content, str) or isinstance(content, list) and all(
+                isinstance(part, dict) and part.get("type") in ("text", "input_text")
+                and isinstance(part.get("text"), str) for part in content
+            )
+
+        if tools or any(m["role"] == "tool" or m.get("tool_calls") or not plain(m.get("content")) for m in messages):
             raise RecipeDataError("Inkling supports plain text messages only.")
-        effort = "0" if thinking == "off" else {"low": "0.2", "medium": "0.7", "xhigh": "0.99"}.get(reasoning_effort, "0.9")
+        # Inkling generates its own message_model header. The pinned template
+        # adds no generation suffix, and controls thinking via the effort level.
+        disabled = thinking == "off" or (add_generation_prompt and not enable_thinking)
+        effort = "0" if disabled else {"low": "0.2", "medium": "0.7", "xhigh": "0.99"}.get(reasoning_effort, "0.9")
         prefix = Segment(f"<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>", False)
         segs = []
         emitted = False
@@ -308,7 +316,7 @@ def render_chat(
                 segs.append(prefix)
                 emitted = True
             if role != "assistant":
-                segs.append(Segment(f"<|message_{role}|><|content_text|>{msg['content']}<|end_message|>", False))
+                segs.append(Segment(f"<|message_{role}|><|content_text|>{message_text(msg['content'])}<|end_message|>", False))
                 continue
             reasoning, answer = _split_reasoning(msg)
             header = "<|message_model|>" + (msg.get("name") or "")
@@ -964,6 +972,8 @@ _GEMMA_END = ("<turn|>", "<|tool_response>")
 def end_of_turn_texts(template_revision: str) -> tuple[str, ...]:
     """What an assistant turn of ``template_revision`` ends with (a single special token in the
     real tokenizers): where ``sample`` stops by default and what a ``continue`` must end with."""
+    if template_revision == "inkling2@1":
+        return ("<|content_model_end_sampling|>",)
     return _GEMMA_END if template_revision in GEMMA4_REVISIONS else _CHATML_END
 
 
@@ -1285,6 +1295,26 @@ def _parse_gemma4(text: str) -> tuple[dict[str, Any], bool]:
     return _message(rest.strip(), reasoning, calls), True
 
 
+def _parse_inkling(body: str) -> tuple[dict[str, Any], bool]:
+    reasoning = ""
+    answer = ""
+    remaining = body
+    for channel in ("thinking", "text"):
+        header = f"<|message_model|><|content_{channel}|>"
+        if not remaining.startswith(header):
+            continue
+        value, end, remaining = remaining[len(header):].partition("<|end_message|>")
+        if not end:
+            return _message(body), False
+        if channel == "thinking":
+            reasoning = value
+        else:
+            answer = value
+    if remaining or not body:
+        return _message(body), False
+    return _message(answer, reasoning), True
+
+
 def parse_assistant(
     text: str, template_revision: str, tools: Sequence[dict[str, Any]] | None = None
 ) -> tuple[dict[str, Any], bool]:
@@ -1294,6 +1324,8 @@ def parse_assistant(
     the whole reply is the ``content`` and ``parsed`` is False (an environment gets it as text).
     The canonical text of a message re-renders to itself (``render(parse(text)) == text``)."""
     body = _strip_end(text, end_of_turn_texts(template_revision))
+    if template_revision == "inkling2@1":
+        return _parse_inkling(body)
     if template_revision in QWEN35_REVISIONS:
         return _parse_qwen35(body, tools)
     if template_revision in GEMMA4_REVISIONS:
