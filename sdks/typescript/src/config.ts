@@ -12,6 +12,13 @@ export interface ProfileConfig {
 const isNode = (): boolean =>
   typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node === "string";
 
+// Lookup re-executes process.execPath with a Node script on stdin. Embedded
+// runtimes can expose Node APIs while execPath starts the application itself.
+const supportsCliLogin = (): boolean =>
+  isNode() && process.release?.name === "node" &&
+  !process.versions.electron && !process.versions.bun && !process.versions.deno && !process.versions.nw &&
+  /[\\/]node(?:js)?\d*(?:\.exe)?$/i.test(process.execPath);
+
 const optStr = (value: unknown): string | undefined => {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -86,7 +93,7 @@ export const loadProfile = async (
   const session = optStr(record.oauth_session_id);
   return {
     ...(baseURL !== undefined ? { baseURL } : {}),
-    ...(session ? { login: { profile: resolvedProfile, session } } : {}),
+    ...(session && supportsCliLogin() ? { login: { profile: resolvedProfile, session } } : {}),
     ...(apiKey !== undefined ? { apiKey } : {}),
   };
 };
@@ -108,7 +115,9 @@ export const validateBaseURL = (baseURL: string): void => {
 
 /** The error every SDK and the CLI give when no API key is configured for a remote server. */
 export const missingKeyMessage = (baseURL: string): string =>
-  `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
+  !supportsCliLogin()
+    ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires standalone Node.js.`
+    : `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
 
 /** True when the URL points at this machine (local stacks often run without auth). */
 export const isLoopback = (baseURL: string): boolean => {

@@ -189,6 +189,33 @@ describe("configuration", () => {
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
+  it.each(["electron", "bun", "deno", "nw", "packaged"])("avoids launching the %s host as Node for CLI login", async (host) => {
+    for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) delete process.env[key];
+    const root = scratch();
+    process.env.XDG_CONFIG_HOME = root;
+    mkdirSync(path.join(root, "gradiated"));
+    const file = path.join(root, "gradiated", "config.json");
+    const profile = { base_url: "https://api.test", oauth_session_id: "fixture" };
+    writeFileSync(file, JSON.stringify({ profiles: { default: profile } }));
+    const fetch = vi.fn(async () => new Response("{}"));
+    vi.stubGlobal("process", Object.create(process, {
+      versions: { value: { ...process.versions, [host]: "1.0" } },
+      execPath: { value: host === "packaged" ? path.resolve("app") : process.execPath },
+    }));
+    try {
+      const client = new Grad({ fetch });
+      expect((await client.config()).apiKeySource).toBe("none");
+      await expect(client.models.list()).rejects.toMatchObject({
+        code: "missing_api_key", message: expect.stringContaining("standalone Node.js"),
+      });
+      expect(fetch).not.toHaveBeenCalled();
+      writeFileSync(file, JSON.stringify({ profiles: { default: { ...profile, api_key: "grad_test" } } }));
+      expect((await new Grad().config()).apiKeySource).toBe("config");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("recognizes the CLI config with equivalent separators but rejects a separate copy", async () => {
     delete process.env.GRADIATED_API_KEY;
     delete process.env.GRAD_API_KEY;
