@@ -846,7 +846,7 @@ fn timing_metrics(body: &mut String, timings: &JobTimings) {
         body,
         "grad_job_claim_latency_seconds",
         "histogram",
-        "Time from a job becoming claimable (created, unblocked or resumed) to its first claim.",
+        "Time from a job becoming claimable (created, or unblocked or resumed before any claim) to its first claim.",
     );
     for (kind, latency) in &timings.claim_latency {
         let labels = format!("kind=\"{}\"", label(kind));
@@ -1243,7 +1243,7 @@ mod tests {
             // The TypeScript server timed this from creation, which counted a
             // run blocked on a label eval or sitting cancelled as waiting.
             "# HELP grad_job_claim_latency_seconds Time from a job becoming claimable \
-             (created, unblocked or resumed) to its first claim.",
+             (created, or unblocked or resumed before any claim) to its first claim.",
             // The TypeScript server's help, word for word.
             "# HELP grad_job_attempts_total Job attempts started (claims).",
         ] {

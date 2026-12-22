@@ -54,7 +54,8 @@ impl Timed {
 /// creation and releases write it, so a replica without stamps still moves
 /// it. Time the server spends preparing a claimable job before handing it
 /// out, such as converting a legacy import's data, counts as waiting, and so
-/// does any back-off (`retry_at`) before a job's first claim.
+/// does any back-off (`retry_at`) before a job's first claim. So does a
+/// provider sync's wait for its dataset's fold: folds have their own claims.
 pub(crate) fn claimable_since(row: &str) -> String {
     format!(
         "CASE WHEN {row}.kind IN ('train','eval')
@@ -68,25 +69,12 @@ pub(crate) fn claimable_since(row: &str) -> String {
 /// first claim waited from when its job last became claimable
 /// ([`claimable_since`]) until the lease is written (not the transaction's
 /// start: a claim that waited for the claim lock waited). The `grad_jobs p`
-/// subquery reads the job as it was before this `UPDATE`; the version
-/// subquery reads the row it returns, for the `source_version` it pins.
-///
-/// A provider sync waits while its dataset has a pending version, so it's
-/// claimable from when the latest one up to the version it pins became ready:
-/// a fold readies its version and supersedes those below, so that's found
-/// walking the key down from the pin. An inline push's version, ready as it's
-/// created, never held it.
+/// subquery reads the job as it was before this `UPDATE`.
 pub(crate) fn columns(table: &str) -> String {
     format!(
         "{} AS claim_kind,{table}.attempt AS claim_attempt,
-         CASE WHEN {table}.attempt=1 THEN greatest(0,extract(epoch FROM clock_timestamp()-greatest(
-           (SELECT {} FROM grad_jobs p WHERE p.id={table}.id),
-           (SELECT v.ready_at FROM grad_dataset_versions v
-            WHERE {table}.kind='import' AND {table}.payload->'source'->>'kind'='provider'
-              AND v.dataset_id={table}.payload->>'dataset_id'
-              AND v.version<=({table}.payload->>'source_version')::int
-              AND v.ready_at>v.created_at
-            ORDER BY v.version DESC LIMIT 1))))::float8 END AS claim_wait",
+         CASE WHEN {table}.attempt=1 THEN greatest(0,extract(epoch FROM clock_timestamp()-
+           (SELECT {} FROM grad_jobs p WHERE p.id={table}.id)))::float8 END AS claim_wait",
         outcomes::kind(table),
         claimable_since("p")
     )

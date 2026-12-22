@@ -1317,7 +1317,7 @@ async fn commit_fold(
         return Ok(true);
     }
     tx.execute(
-        "UPDATE grad_dataset_versions SET state='ready',record_count=$3,base_fold=$4,delta_fold=$5,ready_at=clock_timestamp()
+        "UPDATE grad_dataset_versions SET state='ready',record_count=$3,base_fold=$4,delta_fold=$5,ready_at=now()
          WHERE dataset_id=$1 AND version=$2",
         &[&input.dataset_id, &input.version, &records, &base, &delta],
     )

@@ -245,7 +245,7 @@ impl Store {
                 .map_err(|_| StoreError::Storage)?;
             let n = tx
                 .execute(
-                    "UPDATE grad_dataset_versions SET state='ready',ready_at=clock_timestamp(),record_count=$3
+                    "UPDATE grad_dataset_versions SET state='ready',ready_at=now(),record_count=$3
                  WHERE dataset_id=$1 AND version=$2 AND state='pending'",
                     &[&id, &version, &count],
                 )

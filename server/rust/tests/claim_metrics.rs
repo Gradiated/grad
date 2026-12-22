@@ -116,11 +116,6 @@ async fn exercise(url: String) {
         )
         .await
         .unwrap();
-    // A second dataset, whose version an inline push makes ready at once.
-    store
-        .push_records("a", "pushed", &[json!({"prompt":"three"})], json!({}), None)
-        .await
-        .unwrap();
     // A legacy dataset, whose JSONL part an import converts before its claim.
     store.create_dataset("a", "old", &json!({})).await.unwrap();
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
@@ -158,7 +153,6 @@ async fn exercise(url: String) {
            ('import','import','{{}}'),
            ('import2','import','{{}}'),
            ('sync','import','{{}}'),
-           ('sync2','import','{{}}'),
            ('eval','eval','{{}}'),
            ('trainer','trainer','{{}}'),
            ('dataset','dataset','{{\"op\":\"fold\",\"dataset_id\":\"missing\"}}')
@@ -179,18 +173,12 @@ async fn exercise(url: String) {
            payload=jsonb_build_object('dataset_id',(SELECT id FROM grad_datasets WHERE name='old')) WHERE id='import';
          UPDATE grad_jobs SET payload=jsonb_build_object('retry_at',now()-interval '10 minutes') WHERE id='import2';
          -- A provider sync waited for its dataset's pending version, ready 5
-         -- minutes ago. Another's version was pushed ready: it waited all along.
+         -- minutes ago: that counts as waiting too.
          UPDATE grad_jobs j SET payload=jsonb_build_object('dataset_id',d.id,
            'source',jsonb_build_object('kind','provider','source_id','src'))
-           FROM grad_datasets d WHERE (j.id,d.name) IN (('sync','examples'),('sync2','pushed'));
+           FROM grad_datasets d WHERE j.id='sync' AND d.name='examples';
          UPDATE grad_dataset_versions v SET created_at=now()-interval '20 minutes',
            ready_at=now()-interval '5 minutes' FROM grad_datasets d WHERE d.id=v.dataset_id AND d.name='examples';
-         -- An inline push then makes version 2 ready at once: the sync pins it,
-         -- and still waited from version 1's release.
-         INSERT INTO grad_dataset_versions(dataset_id,version,state,record_count,created_at,ready_at)
-           SELECT id,2,'ready',record_count,now()-interval '1 minute',now()-interval '1 minute'
-           FROM grad_datasets WHERE name='examples';
-         UPDATE grad_datasets SET version=2,ready_version=2 WHERE name='examples';
          -- The eval waits on its client's outputs.
          UPDATE grad_jobs SET status='awaiting_outputs' WHERE id='eval';
          -- A trainer op submitted before the first claim writes updated_at: the wait goes on.
@@ -209,7 +197,7 @@ async fn exercise(url: String) {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(jobs, 10, "only the jobs this test claims");
+    assert_eq!(jobs, 9, "only the jobs this test claims");
 
     // Each claim function claims its kind.
     let local = store.claim_run("local").await.unwrap().unwrap();
@@ -256,21 +244,10 @@ async fn exercise(url: String) {
         .unwrap()
         .get(0);
     assert_eq!(converted, 1, "the first poll converts the import's part");
-    for name in ["import", "import2", "sync", "sync2"] {
+    for name in ["import", "import2", "sync"] {
         let req = json!({"worker_id":name,"worker_key":name});
         assert!(store.claim_import(&req).await.unwrap().is_some());
     }
-    // The sync pinned the inline-pushed head, version 2, and still waited from
-    // version 1's release.
-    let pinned: Option<String> = pg
-        .query_one(
-            "SELECT payload->>'source_version' FROM grad_jobs WHERE id='sync'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert_eq!(pinned.as_deref(), Some("2"));
     // A fold with nothing to fold completes in its claim. It still claimed.
     let fold = json!({"worker_id":"dataset","worker_key":"dataset"});
     assert!(store.claim_fold(&fold).await.unwrap().is_none());
@@ -329,19 +306,13 @@ async fn exercise(url: String) {
 
     let text = scrape(&url, tmp.path()).await;
     // Each kind's attempts, first claims and cumulative buckets around their
-    // waits: an hour, 5 minutes for the sync released by its version, seconds
-    // for the eval and the resumed run.
+    // waits: an hour, seconds for the eval and the resumed run.
     let hour = &[("3600", 0), ("7200", 1)][..];
     for (kind, attempts, claims, buckets) in [
         ("train", 5, 4, &[("60", 1), ("3600", 1), ("7200", 4)][..]),
         ("trainer", 1, 1, hour),
         ("import", 2, 2, &[("3600", 0), ("7200", 2)]),
-        (
-            "sync",
-            2,
-            2,
-            &[("300", 0), ("600", 1), ("3600", 1), ("7200", 2)],
-        ),
+        ("sync", 1, 1, hour),
         ("dataset", 1, 1, hour),
         ("eval", 1, 1, &[("60", 1)]),
     ] {
