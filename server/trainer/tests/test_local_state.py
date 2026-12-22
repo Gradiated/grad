@@ -15,7 +15,8 @@ class LocalRunTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.records = self.root / "records.json"
         self.records.write_text('[{"id": 1}]')
-        self.plan = {"resolved_config": {"model": "tiny"}, "device": {"id": "cpu"}}
+        self.plan = {"resolved_config": {"model": "tiny", "name": "original-run", "lr": 0.001,
+                                         "adapter": {"rank": 4}}, "device": {"id": "cpu"}}
         self.run = LocalRun.create(self.root / "original", self.plan, self.records, None)
 
     def save(self, run, step):
@@ -83,3 +84,68 @@ class LocalRunTest(unittest.TestCase):
         (self.run.directory / "artifact.grad.tar.gz").touch()
         with self.assertRaisesRegex(ValueError, "already finished"):
             self.resume()
+
+    def test_resume_reports_changed_settings_without_their_values(self):
+        self.save(self.run, 1)
+        self.plan["resolved_config"].update(name="private-project-name", lr=0.002, adapter={"rank": 8})
+        with self.assertRaises(ValueError) as caught:
+            self.resume()
+        message = str(caught.exception)
+        self.assertIn("Changed resolved settings: adapter, lr, name.", message)
+        self.assertNotIn("private-project-name", message)
+        self.assertNotIn("original-run", message)
+        self.assertNotIn("0.002", message)
+        self.assertNotIn("records changed", message)
+        self.assertFalse((self.root / "next").exists())
+
+    def test_resume_distinguishes_changed_records_and_combined_mismatches(self):
+        self.save(self.run, 1)
+        self.records.write_text('[{"private_record_value": "do-not-print"}]')
+        for changed_settings in (False, True):
+            with self.subTest(changed_settings=changed_settings):
+                if changed_settings:
+                    self.plan["resolved_config"]["name"] = "another-private-name"
+                with self.assertRaises(ValueError) as caught:
+                    self.resume()
+                message = str(caught.exception)
+                self.assertIn("Training records changed (content or order).", message)
+                self.assertEqual("Changed resolved settings: name." in message, changed_settings)
+                self.assertNotIn("do-not-print", message)
+                self.assertNotIn("private_record_value", message)
+                self.assertNotIn("another-private-name", message)
+                self.assertFalse((self.root / "next").exists())
+
+    def test_resume_reports_added_and_removed_settings_even_when_null(self):
+        self.save(self.run, 1)
+        del self.plan["resolved_config"]["name"]
+        self.plan["resolved_config"]["base_artifact"] = None
+        with self.assertRaisesRegex(ValueError, "Changed resolved settings: base_artifact, name\\."):
+            self.resume()
+
+    def test_matching_settings_do_not_bypass_checkpoint_validation(self):
+        self.save(self.run, 1)
+        for pointer in ("../outside", "0", "1-invalid", "99"):
+            with self.subTest(pointer=pointer):
+                (self.run.directory / "latest").write_text(pointer)
+                with self.assertRaisesRegex(ValueError, "Missing or invalid local checkpoint"):
+                    self.resume()
+                self.assertFalse((self.root / "next").exists())
+
+    def test_resume_without_a_readable_records_hash_is_rejected(self):
+        self.save(self.run, 1)
+        digest = self.run.directory / "records.sha256"
+        for broken, changed_settings in (("missing", False), ("missing", True), ("directory", False)):
+            with self.subTest(broken=broken, changed_settings=changed_settings):
+                digest.unlink(missing_ok=True)
+                if broken == "directory":
+                    digest.mkdir()
+                self.plan["resolved_config"]["lr"] = 0.002 if changed_settings else 0.001
+                with self.assertRaises(ValueError) as caught:
+                    self.resume()
+                message = str(caught.exception)
+                self.assertIn("no readable records hash", message)
+                self.assertNotIn("Training records changed", message)
+                self.assertEqual("Changed resolved settings: lr." in message, changed_settings)
+                self.assertFalse((self.root / "next").exists())
+                if broken == "directory":
+                    digest.rmdir()
