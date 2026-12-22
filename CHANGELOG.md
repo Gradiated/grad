@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- grad-server exports `grad_job_attempts_total` and `grad_job_claim_latency_seconds` again, so the dashboard shows attempts started and how long jobs wait for their first claim.
+- grad-server exports `grad_job_attempts_total` and `grad_job_claim_latency_seconds` again, so the dashboard shows attempts started and how long jobs wait for their first claim. Claim latency now runs from when a job becomes claimable, not from its creation, so runs waiting on a label eval, evals waiting on client outputs and runs resumed before their first claim show shorter waits than before ([#269](https://github.com/Gradiated/grad/pull/269)).
 
 - grad-server exports `grad_db_query_duration_seconds` and `grad_db_query_errors_total` again, so the database error alert and the dashboard's Postgres query panel work. Queries whose caller stopped waiting are counted on the new `grad_db_queries_cancelled_total` ([#268](https://github.com/Gradiated/grad/pull/268)).
 
