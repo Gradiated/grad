@@ -80,6 +80,31 @@ class SyncPaginationTests(unittest.TestCase):
         self.assertEqual(len(first), 3 * len(RUNS_PAGE["data"]))
         self.assertEqual([s.query.get("cursor") for s in sender.sent], [None, ["c1"], ["c2"], ["c1"], ["c2"]])
 
+    def test_interleaved_walks_can_use_different_page_boundaries(self) -> None:
+        # The first walk follows a -> b -> z. The second follows a -> c -> b.
+        pages = [with_cursor(RUNS_PAGE, cursor) for cursor in ("a", "b", "z", "c", "b", None, None)]
+        client, sender, _ = make_client({"GET /v1/runs": [json_reply(p) for p in pages]})
+        root = client.runs.list()
+        first = root.iter_pages()
+        self.assertIs(next(first), root)
+        self.assertEqual(next(first).next_cursor, "b")
+        self.assertEqual(next(first).next_cursor, "z")
+        self.assertEqual([p.next_cursor for p in root.iter_pages()], ["a", "c", "b", None])
+        self.assertEqual([p.next_cursor for p in first], [None])
+        self.assertEqual(len(sender.sent), 7)
+
+    def test_branch_from_a_later_page_keeps_only_ancestor_cursors(self) -> None:
+        # Two calls from page a fetch b independently. Only the second branch cycles back to a.
+        pages = [with_cursor(RUNS_PAGE, cursor) for cursor in ("a", "b", "c", None, "d", "c", "a")]
+        client, sender, _ = make_client({"GET /v1/runs": [json_reply(p) for p in pages]})
+        a = client.runs.list().next_page()
+        assert a is not None
+        self.assertEqual([p.next_cursor for p in a.iter_pages()], ["b", "c", None])
+        with self.assertRaises(PaginationLoopError) as ctx:
+            list(a.iter_pages())
+        self.assertEqual(ctx.exception.cursor, "a")
+        self.assertEqual(len(sender.sent), 7)
+
     def test_dataset_records_and_metrics_raise_on_repeated_cursor(self) -> None:
         client, sender, _ = make_client(
             {

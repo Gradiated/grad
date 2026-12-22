@@ -11,7 +11,9 @@ import builtins
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
+from itertools import islice
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from ._errors import NotAvailableInV0Error, PaginationLoopError, RunFailedError
@@ -195,7 +197,7 @@ class CursorTrail:
     def __init__(self, endpoint: str) -> None:
         self.endpoint = endpoint
         self._owners: dict[str, int] = {}
-        self._fetched: dict[str, int] = {}
+        self._lock = Lock()
         self._pages = 0
 
     def register(self) -> int:
@@ -203,11 +205,19 @@ class CursorTrail:
         self._pages += 1
         return self._pages
 
-    def page_for(self, cursor: str) -> int:
-        """The id of the page fetched with ``cursor``: walking the list again reaches the same page."""
-        if cursor not in self._fetched:
-            self._fetched[cursor] = self.register()
-        return self._fetched[cursor]
+    def _advance(self, depth: int, cursor: str) -> CursorTrail:
+        """Extend this walk in place, copying only the common prefix when it branches."""
+        with self._lock:
+            trail = self
+            if depth == 0 or depth < len(self._owners):
+                # The root never retains a completed walk. Revisiting a later page
+                # keeps its ancestors but discards cursors from the previous suffix.
+                trail = CursorTrail(self.endpoint)
+                trail._owners = dict(islice(self._owners.items(), depth))
+            if cursor in trail._owners:
+                raise PaginationLoopError(self.endpoint, cursor)
+            trail._owners[cursor] = 0
+            return trail
 
     def follow(self, next_cursor: Any, data: Sequence[Any], *, page_id: int = 0, allow_empty: bool = False) -> str | None:
         """The next cursor to request after a page with ``data`` and ``next_cursor``."""
@@ -226,6 +236,8 @@ class Page(Generic[T]):
 
     The walk stops at an empty page and raises :class:`grad.PaginationLoopError` if the
     server repeats a cursor, so a buggy server cannot make iteration loop forever.
+    Iterating again reuses this page and fetches later pages afresh. Changes on the
+    server can shift page boundaries, so call the list endpoint again for a fresh first page.
     """
 
     def __init__(
@@ -240,7 +252,7 @@ class Page(Generic[T]):
         self.next_cursor = next_cursor
         self._fetch_next = fetch_next
         self._trail = trail or CursorTrail("list")
-        self._id = self._trail.register()
+        self._depth = 0
 
     @property
     def has_more(self) -> bool:
@@ -249,14 +261,13 @@ class Page(Generic[T]):
 
     def next_page(self) -> Page[T] | None:
         """Fetch the next page, or ``None`` at the end."""
-        if self._fetch_next is None:
+        if self._fetch_next is None or not self.has_more:
             return None
-        cursor = self._trail.follow(self.next_cursor, self.data, page_id=self._id)
-        if cursor is None:
-            return None
+        cursor = str(self.next_cursor)
+        trail = self._trail._advance(self._depth, cursor)
         page = self._fetch_next(cursor)
-        page._trail = self._trail
-        page._id = self._trail.page_for(cursor)
+        page._trail = trail
+        page._depth = self._depth + 1
         return page
 
     def iter_pages(self) -> Iterator[Page[T]]:
