@@ -736,6 +736,95 @@ fn grpo_admits_user_images_only_on_image_models() {
 }
 
 #[test]
+fn grpo_warns_that_oversized_image_prompts_are_skipped_not_truncated() {
+    let models = json!([{
+        "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"grpo":0.00002},
+        "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+        "modalities":["text","image"],"template_revision":"qwen3.5@1"
+    }]);
+    let catalog = grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap();
+    let mut req = request(
+        json!({"kind":"grpo","model":"test/vision","validator":"exact_match","batch_size":1,"max_tokens":16}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let ask = |text: String, with_image: bool| {
+        let mut content = vec![json!({"type":"text","text":text})];
+        if with_image {
+            content.insert(0, image.clone());
+        }
+        json!({"messages":[{"role":"user","content":content}],"expected_output":"42"})
+    };
+    let short = ask("Top bar?".into(), true);
+    let long_image = ask("x ".repeat(3000), true);
+    let long_text = ask("x ".repeat(3000), false);
+    let words = |p: &Value| p["warnings"].to_string();
+
+    let fits = catalog.plan(&req, std::slice::from_ref(&short), 1).unwrap();
+    let mixed = catalog
+        .plan(
+            &req,
+            &[short.clone(), long_image.clone(), long_text.clone()],
+            1,
+        )
+        .unwrap();
+    // The oversized image record stays usable (only the trainer knows its real size) ...
+    assert_eq!(mixed["usable_records"], 3);
+    let w = words(&mixed);
+    assert!(
+        w.contains("1 training image records are estimated to exceed 1024 tokens"),
+        "{w}"
+    );
+    assert!(
+        w.contains("skips an image prompt that does not fit instead of truncating it"),
+        "{w}"
+    );
+    assert!(w.contains("Step and token estimates exclude them"), "{w}");
+    // ... the text record keeps the ordinary truncation warning, counted without the image one ...
+    assert!(
+        w.contains("1 training records exceed 1024 tokens and will be truncated"),
+        "{w}"
+    );
+    // ... and the schedule covers the two rows that will train.
+    assert_eq!(mixed["estimated_steps"], 2);
+    let text_only = catalog
+        .plan(&req, &[short.clone(), long_text.clone()], 1)
+        .unwrap();
+    assert_eq!(mixed["estimated_tokens"], text_only["estimated_tokens"]);
+    assert!(!words(&fits).contains("image records"));
+    assert!(!words(&text_only).contains("image records"));
+
+    // When every training row may be skipped, the plan still stands but says so.
+    let only = catalog
+        .plan(&req, std::slice::from_ref(&long_image), 1)
+        .unwrap();
+    assert_eq!(only["usable_records"], 1);
+    assert_eq!(only["estimated_steps"], 1);
+    assert!(words(&only).contains("Training may have no usable examples"));
+
+    // Held-out image prompts that may not fit are reported too.
+    req["split"] = json!({"eval_fraction":0.5,"seed":3});
+    let held: Vec<Value> = (0..8)
+        .map(|i| {
+            let mut r = if i % 2 == 0 {
+                long_image.clone()
+            } else {
+                short.clone()
+            };
+            r["id"] = json!(format!("r{i}"));
+            r
+        })
+        .collect();
+    let split = catalog.plan(&req, &held, 1).unwrap();
+    assert_eq!(split["usable_records"], 8);
+    assert!(
+        words(&split).contains("held-out image records"),
+        "{}",
+        words(&split)
+    );
+}
+
+#[test]
 fn decision_tasks_check_label_ranges_schema_conflicts_and_missing_answers() {
     let questions = json!({"rating":{"type":"score","score_range":[1,5]}});
     let req = request(json!({"kind":"decision"}));

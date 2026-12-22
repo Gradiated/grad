@@ -298,6 +298,12 @@ pub struct Counts {
     pub truncated: usize,
     pub eval_tokens: usize,
     pub limit: usize,
+    /// GRPO image prompts estimated not to fit: the trainer skips such a prompt whole
+    /// instead of truncating it. Kept out of `items`/`tokens`/`trained` (see `measure`).
+    pub image_over: usize,
+    image_over_eval: usize,
+    image_over_tokens: usize,
+    image_over_trained: usize,
     assistants: usize,
     reasoning: bool,
 }
@@ -366,9 +372,23 @@ impl Counts {
                 prompt.insert(0, json!({"role":"system","content":system}));
             }
         }
-        let p = render.chat(&prompt, &[])?.total + 3;
+        let rendered = render.chat(&prompt, &[])?;
+        let p = rendered.total + 3;
         let raw = p + recipe.max_tokens.unwrap_or(1024);
         let seq = raw.min(self.limit);
+        if rendered.has_media && raw > self.limit {
+            // An estimate only: the trainer measures processor-expanded image tokens.
+            if eval {
+                self.image_over_eval += 1;
+            } else {
+                let passes = if recipe.kl_coef == Some(0.) { 2 } else { 3 };
+                let factor = passes * recipe.group_size.unwrap_or(8);
+                self.image_over += 1;
+                self.image_over_tokens += factor * seq;
+                self.image_over_trained += factor * seq.saturating_sub(p);
+            }
+            return Ok(None);
+        }
         if eval {
             self.eval_tokens += seq;
         } else {
@@ -604,6 +624,25 @@ pub fn measure(
         warnings.push(format!(
             "{} of {} records may lose all trained tokens or part of their media at the {limit}-token limit. {basis} The trainer checks the actual tokenization.",
             uncertain.usable, records.len()
+        ));
+    }
+    if counts.image_over + counts.image_over_eval > 0 {
+        let (over, held) = (counts.image_over, counts.image_over_eval);
+        let basis = if counts.items == 0 && over > 0 {
+            counts.items = over;
+            counts.tokens += counts.image_over_tokens;
+            counts.trained += counts.image_over_trained;
+            "All eligible training rows are among them, so estimates include them. Training may have no usable examples."
+        } else {
+            "Step and token estimates exclude them."
+        };
+        let held = if held > 0 {
+            format!(" {held} held-out image records are also estimated not to fit and would be left out of evaluation.")
+        } else {
+            String::new()
+        };
+        warnings.push(format!(
+            "{over} training image records are estimated to exceed {limit} tokens including max_tokens. GRPO skips an image prompt that does not fit instead of truncating it, so usable records, steps and tokens may be lower. {basis}{held} The trainer checks the actual image token counts."
         ));
     }
     if empty_answers > 0 {
