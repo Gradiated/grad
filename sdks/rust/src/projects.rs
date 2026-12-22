@@ -16,6 +16,11 @@ pub struct ProjectList {
     pub matched_name: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct RunProject {
+    pub project: String,
+}
+
 pub struct Projects<'a>(&'a Client);
 
 impl Client {
@@ -41,16 +46,12 @@ impl Projects<'_> {
         self.0.t().json(req.json(json!({"name":name}))).await
     }
 
-    pub async fn move_run(&self, run: &str, name: &str) -> Result<()> {
+    pub async fn move_run(&self, run: &str, name: &str) -> Result<RunProject> {
         util::check_path_param("run", run)?;
         let req = Req::new(
             Method::PUT,
             format!("/v1/run-projects/{}", util::encode_segment(run)),
         );
-        self.0
-            .t()
-            .json::<serde_json::Value>(req.json(json!({"project":name})))
-            .await?;
-        Ok(())
+        self.0.t().json(req.json(json!({"project":name}))).await
     }
 }

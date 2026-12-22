@@ -258,7 +258,7 @@ Commit the generated `grad.toml` to share the selection. Grad writes only the pr
 name = "Reasoning"
 ```
 
-The CLI checks `--project`, then `GRAD_PROJECT`, then the nearest `grad.toml` up to the Git root. Discovery starts beside the Python script or training recipe file, or in the current directory for other commands. This lets several projects share a repository. Discovery skips symlinks and other non-regular files. Files larger than 64 KiB are rejected. An unreadable configuration stops planning, submission and script execution. Listing and `grad projects current` warn and stop searching. Set `GRAD_PROJECT` or pass `--project` to override discovery. `grad projects current` shows the directory selection offline.
+The CLI checks `--project`, then `GRAD_PROJECT`, then the nearest `grad.toml` up to the Git root or your home directory. On Unix, discovery stops before a world-writable parent such as `/tmp`. Discovery starts beside the Python script or training recipe file, or in the current directory for other commands. This lets several projects share a repository. Discovery skips symlinks and other non-regular files. Files larger than 64 KiB are rejected. An unreadable configuration stops planning, submission and script execution. Listing and `grad projects current` warn and stop searching. Set `GRAD_PROJECT` or pass `--project` to override discovery. `grad projects current` shows the directory selection offline.
 
 ```bash
 grad run --project "Ablations" reasoning/train.py
@@ -266,6 +266,8 @@ grad train -f reasoning/recipe.yaml --project "Ablations"
 grad runs list --all-projects
 grad projects move run_123 "Default project"
 ```
+
+Moving a run requires `runs:write`. Grad resolves the destination name during the move without a separate lookup. With `--json`, the result includes the stored name in `data.project`.
 
 Grad migrates existing runs to an ordinary project named **Default project**. In an empty workspace, the first run without a selection creates **Default project**. If you create a named project first, that is the only project. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. If the folder or environment names a project missing from this workspace, listing warns and shows all runs. Explicit filters and submissions still require a matching project. If the server cannot filter an implicit selection, listing warns and shows all runs. Plans and submissions preserve that selection during rolling upgrades. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to allow plans and submissions without the implicit project if the lookup returns 404 or 501. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
 

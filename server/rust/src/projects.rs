@@ -120,7 +120,11 @@ pub(super) async fn move_run(
         .ok_or_else(|| Problem::invalid("Unknown project. Check grad projects list."))?;
     let project_id = project["id"].as_str().ok_or_else(Problem::internal)?;
     if !state.store.move_run(ws, &id, project_id).await? {
-        return Err(Problem::missing("run", "run_not_found", &id));
+        return Err(if id.starts_with("trn_") {
+            Problem::missing("trainer", "trainer_not_found", &id)
+        } else {
+            Problem::missing("run", "run_not_found", &id)
+        });
     }
     Ok(Json(json!({"project": project["name"]})))
 }

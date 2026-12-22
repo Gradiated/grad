@@ -289,16 +289,52 @@ async fn exercise(url: String) {
     );
     api.post("/v1/projects", &json!({"name":"ablation"}), 409)
         .await;
-    api.post("/v1/runs/plan", &request, 422).await;
+    let missing = api.post("/v1/runs/plan", &request, 422).await;
+    assert!(missing["detail"]
+        .as_str()
+        .unwrap()
+        .contains("project field"));
     scoped["project"] = Value::Null;
     api.post("/v1/runs/plan", &scoped, 422).await;
     scoped["project"] = json!("Ablation");
     api.post("/v1/runs/plan", &scoped, 200).await;
     api.post("/v1/runs", &request, 422).await;
     api.post("/v1/trainers", &interactive, 422).await;
+    for (id, code) in [
+        ("trn_missing", "trainer_not_found"),
+        ("run_missing", "run_not_found"),
+    ] {
+        let error = data(
+            api.request(Method::PUT, &format!("/v1/run-projects/{id}"))
+                .json(&json!({"project":"Ablation"})),
+            404,
+        )
+        .await;
+        assert_eq!(error["code"], code);
+    }
+    let issued = api
+        .post(
+            "/v1/keys",
+            &json!({"name":"writer","scopes":["runs:write"]}),
+            201,
+        )
+        .await;
+    let writer = Api {
+        url: api.url.clone(),
+        key: issued["secret"].as_str().unwrap().to_owned(),
+        client: api.client.clone(),
+    };
+    assert_eq!(
+        writer.get("/v1/projects").await["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
     let move_trainer = format!("/v1/run-projects/{}", trainer["id"].as_str().unwrap());
     let moved = data(
-        api.request(Method::PUT, &move_trainer)
+        writer
+            .request(Method::PUT, &move_trainer)
             .json(&json!({"project":format!("{}aBLation", " ".repeat(200))})),
         200,
     )

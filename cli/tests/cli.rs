@@ -8629,6 +8629,63 @@ fn workspace_project_cli() {
 }
 
 #[test]
+fn workspace_project_move_uses_the_server_resolved_name() {
+    let sb = Sandbox::new("projects-move");
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("PUT", "/v1/run-projects/trn_1") => Reply::json(200, json!({"project":"Exp A"})),
+        _ => handler(r),
+    });
+    let result = run(
+        sb.grad(Some(&srv.url)),
+        &["--json", "projects", "move", "trn_1", " exp a "],
+    );
+    expect(&result, 0);
+    assert_eq!(srv.count("GET", "/v1/projects"), 0);
+    assert_eq!(
+        srv.last("PUT", "/v1/run-projects/trn_1").unwrap().json(),
+        json!({"project":"exp a"})
+    );
+    assert_eq!(result.json()["data"]["project"], "Exp A");
+}
+
+#[test]
+fn workspace_project_discovery_stops_at_home() {
+    let sb = Sandbox::new("projects-home");
+    let home = sb.path("home");
+    let child = home.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='outer'").unwrap();
+    let current = || {
+        let mut cmd = sb.grad(None);
+        cmd.current_dir(&child)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("GRAD_PROJECT");
+        run(cmd, &["projects", "current"]).stdout.trim().to_owned()
+    };
+    assert_eq!(current(), "No project configured.");
+    std::fs::write(home.join("grad.toml"), "[project]\nname='mine'").unwrap();
+    assert_eq!(current(), "mine");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_project_discovery_skips_shared_temp_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("projects-shared");
+    let shared = sb.path("shared");
+    let child = shared.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    std::fs::write(shared.join("grad.toml"), "[project]\nname='unrelated'").unwrap();
+    let mut cmd = sb.grad(None);
+    cmd.current_dir(&child).env_remove("GRAD_PROJECT");
+    let result = run(cmd, &["projects", "current"]);
+    expect(&result, 0);
+    assert_eq!(result.stdout.trim(), "No project configured.");
+}
+
+#[test]
 fn workspace_project_legacy_server() {
     let sb = Sandbox::new("projects-legacy");
     let srv = MockServer::start(|r| match r.path() {

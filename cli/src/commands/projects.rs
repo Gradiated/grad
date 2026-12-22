@@ -14,7 +14,11 @@ use toml_edit::DocumentMut;
 
 fn name(value: &str) -> CliResult<String> {
     let value = value.trim();
-    if value.is_empty() || value.chars().count() > 200 || value.chars().any(char::is_control) {
+    if value.is_empty()
+        || value.chars().count() > 200
+        || value.chars().any(char::is_control)
+        || value.contains(['\u{2028}', '\u{2029}'])
+    {
         return Err(CliError::usage(
             "Expected a project name of 1–200 characters.",
         ));
@@ -87,9 +91,18 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
             .parent()
             .ok_or_else(|| CliError::usage("Missing project directory."))?
             .canonicalize()?,
-        None => env::current_dir()?,
+        None => env::current_dir()?.canonicalize()?,
     };
+    let home = env::home_dir().map(|path| path.canonicalize().unwrap_or(path));
     for dir in start.ancestors() {
+        #[cfg(unix)]
+        if dir != start {
+            use std::os::unix::fs::PermissionsExt;
+            // A shared ancestor such as /tmp can contain another user's link.
+            if dir.metadata()?.permissions().mode() & 0o002 != 0 {
+                break;
+            }
+        }
         let file = dir.join("grad.toml");
         match read(&file, true) {
             Ok(Some(doc)) => return name(doc["project"]["name"].as_str().unwrap()).map(Some),
@@ -106,7 +119,7 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
             Err(e) => return Err(e),
         }
         let git = dir.join(".git");
-        if git.is_symlink() || git.try_exists()? {
+        if home.as_deref() == Some(dir) || git.is_symlink() || git.try_exists()? {
             break;
         }
     }
@@ -283,14 +296,13 @@ pub async fn execute(ctx: &Ctx, action: ProjectsCmd) -> CliResult {
             run_id,
             name: value,
         } => {
-            let project = resolve(&api.list_named(Some(&name(&value)?)).await?, &value)?;
-            api.move_run(&run_id, &project.name).await?;
+            let moved = api.move_run(&run_id, &name(&value)?).await?;
             out.line(format!(
                 "Moved {} to {}",
                 sanitize_inline_text(&run_id),
-                sanitize_inline_text(&project.name)
+                sanitize_inline_text(&moved.project)
             ));
-            return out.done(&project);
+            return out.done(&moved);
         }
         ProjectsCmd::Current => unreachable!(),
     };
