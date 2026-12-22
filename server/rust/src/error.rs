@@ -156,7 +156,7 @@ impl From<StoreError> for Problem {
                 "Unprocessable request",
                 "The pagination cursor is malformed.",
             ),
-            StoreError::Query(code) if code == "GR001" => Self::invalid("Select a project before creating a run or trainer."),
+            StoreError::ProjectRequired => Self::invalid("Select a project. Use grad projects list, then grad projects link NAME or --project NAME."),
             StoreError::InvalidFilter => Self::invalid("Invalid list filter."),
             StoreError::NotFound => Self::new(
                 StatusCode::NOT_FOUND,

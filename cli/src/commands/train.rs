@@ -626,7 +626,7 @@ async fn plan(ctx: &Ctx, spec: RunSpecArgs, project: Option<String>, from_flag: 
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, true)?;
     let c = ctx.client().await?;
-    req.project = super::projects::submission(ctx, &c, project, spec.file.as_deref()).await?;
+    req.project = super::projects::submission(ctx, &c, project, spec.file.as_deref(), true).await?;
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
     }
@@ -678,7 +678,8 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
-    req.project = super::projects::submission(ctx, &c, a.project, a.spec.file.as_deref()).await?;
+    req.project =
+        super::projects::submission(ctx, &c, a.project, a.spec.file.as_deref(), false).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;

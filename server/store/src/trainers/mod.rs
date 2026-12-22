@@ -160,7 +160,7 @@ impl Store {
         ws: &str,
         input: &Value,
         key: Option<&str>,
-        project: &str,
+        project: Option<&str>,
     ) -> Result<Value> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;

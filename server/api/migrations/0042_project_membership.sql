@@ -27,7 +27,8 @@ CREATE FUNCTION grad_ensure_project(ws text) RETURNS void LANGUAGE sql AS $$
     ON CONFLICT DO NOTHING
 $$;
 
--- Support writers from before the migration during rolling upgrades.
+-- Resolve omitted selections inside the job transaction, including inserts
+-- from older writers during rolling upgrades. Failed jobs leave no seed.
 CREATE FUNCTION grad_seed_job_project() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM grad_ensure_project(NEW.workspace_id);

@@ -22,7 +22,11 @@ fn valid_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-pub(crate) async fn resolve(state: &AppState, ws: &str, name: Option<&Value>) -> Result<String> {
+pub(crate) async fn resolve(
+    state: &AppState,
+    ws: &str,
+    name: Option<&Value>,
+) -> Result<Option<String>> {
     let selected = name
         .filter(|value| !value.is_null())
         .map(|value| {
@@ -33,13 +37,15 @@ pub(crate) async fn resolve(state: &AppState, ws: &str, name: Option<&Value>) ->
             )
         })
         .transpose()?;
-    state.store.resolve_project(ws, selected).await?.ok_or_else(|| {
-        if selected.is_none() {
-            Problem::invalid("Select a project. Use grad projects list, then grad projects link NAME or --project NAME.")
-        } else {
-            Problem::invalid("Unknown project. Check grad projects list.")
-        }
-    })
+    let project = state.store.resolve_project(ws, selected).await?;
+    if selected.is_some() && project.is_none() {
+        return Err(Problem::invalid(
+            "Unknown project. Check grad projects list.",
+        ));
+    }
+    // With no selection the insert trigger chooses the sole project or seeds
+    // the first one atomically, after validation and billing checks.
+    Ok(selected.and(project))
 }
 
 pub(super) async fn list(

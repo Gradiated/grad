@@ -71,6 +71,7 @@ class Grad:
         env = os.environ if _env is None else _env
         env_project = env.get("GRAD_PROJECT", "").strip()
         self._explicit_project = project is not None or env.get("GRAD_PROJECT_EXPLICIT") == "1"
+        self._allow_legacy_projects = env.get("GRAD_ALLOW_LEGACY_PROJECTS") == "1"
         self.project = (project.strip() if project is not None else env_project) or None
         self._config = resolve_config(api_key=api_key, base_url=base_url, profile=profile, config_path=config_path, env=_env)
         self._transport = Transport(
@@ -100,10 +101,11 @@ class Grad:
         self.usage = r.Usage(self)
 
     def _submission_project(self) -> str | None:
-        if self.project is None:
-            return None
+        # Reads and writes may hit different server versions during a rollout.
+        if self.project is None or not self._allow_legacy_projects:
+            return self.project
 
-        # Probe before creating a job. Never replay a submission without its project.
+        # Even with legacy compatibility enabled, never retry a write unscoped.
         try:
             self.wire.list_projects(name=self.project)
         except GradAPIError as error:

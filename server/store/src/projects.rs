@@ -56,10 +56,6 @@ impl Store {
         name: Option<&str>,
     ) -> Result<Option<String>, StoreError> {
         let db = self.db().await?;
-        if name.is_none() {
-            db.query_one("SELECT grad_ensure_project($1)", &[&ws])
-                .await?;
-        }
         let rows = db
             .query(
                 "SELECT id FROM grad_projects WHERE workspace_id=$1
@@ -67,6 +63,10 @@ impl Store {
                 &[&ws, &name],
             )
             .await?;
-        Ok((rows.len() == 1).then(|| rows[0].get(0)))
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => Ok(Some(row.get(0))),
+            _ => Err(StoreError::ProjectRequired),
+        }
     }
 }

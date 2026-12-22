@@ -358,7 +358,9 @@ async fn submit(
     let budget = request["max_cost_usd"].as_f64();
     let project = crate::projects::resolve(state, ws, request.get("project")).await?;
     let (dataset, mut plan, labels) = resolve(state, ws, request, None).await?;
-    plan["project_id"] = project.into();
+    if let Some(project) = project {
+        plan["project_id"] = project.into();
+    }
     let eval = plan["cost_breakdown"]["eval_usd"]
         .as_f64()
         .unwrap_or_default();

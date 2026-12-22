@@ -43,14 +43,10 @@ fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
             file.display()
         ))
     };
-    let doc = match fs::read_to_string(file) {
-        Ok(text) => text.parse::<DocumentMut>(),
-        Err(_) if discover => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let doc = match doc {
+    let text = fs::read_to_string(file)?;
+    let doc = match text.parse::<DocumentMut>() {
         Ok(doc) => doc,
-        Err(_) if discover => return Ok(None),
+        Err(_) if discover && !text.contains("project") => return Ok(None),
         Err(_) => return Err(invalid()),
     };
     let project = doc.get("project");
@@ -149,14 +145,23 @@ pub async fn submission(
     client: &grad_sdk::Client,
     explicit: Option<String>,
     entry: Option<&Path>,
+    planning: bool,
 ) -> CliResult<Option<String>> {
     let implicit = explicit.is_none();
     let Some(value) = selection(explicit, entry)? else {
         return Ok(None);
     };
     match client.projects().list_named(Some(&value)).await {
-        Ok(index) => Ok(Some(resolve(&index, &value)?.name)),
+        Ok(index) => {
+            resolve(&index, &value)?;
+            // Request hashes include the spelling supplied by the caller.
+            Ok(Some(value))
+        }
         Err(e) if implicit && matches!(e.status(), 404 | 501) => {
+            // A lookup can hit an older replica than the subsequent write.
+            if !planning && env::var("GRAD_ALLOW_LEGACY_PROJECTS").as_deref() != Ok("1") {
+                return Ok(Some(value));
+            }
             ctx.out.warn("This server does not support projects. Ignoring the folder or environment selection.");
             Ok(None)
         }

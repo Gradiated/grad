@@ -8539,7 +8539,9 @@ fn workspace_project_legacy_server() {
     let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
     for (flags, path) in [(&["--plan"][..], "/v1/runs/plan"), (&[][..], "/v1/runs")] {
         let args = [&train[..], flags].concat();
-        let implicit = run(grad(), &args);
+        let mut legacy = grad();
+        legacy.env("GRAD_ALLOW_LEGACY_PROJECTS", "1");
+        let implicit = run(legacy, &args);
         expect(&implicit, 0);
         assert!(implicit.stderr.contains("does not support projects"));
         assert!(srv
@@ -8551,6 +8553,15 @@ fn workspace_project_legacy_server() {
         let explicit = run(grad(), &[&args[..], &["--project", "linked"]].concat());
         assert_ne!(explicit.code, 0);
         assert_eq!(srv.count("POST", path), 1);
+        let mut mixed = grad();
+        mixed.env_remove("GRAD_ALLOW_LEGACY_PROJECTS");
+        expect(&run(mixed, &args), 0);
+        let sent = srv.last("POST", path).unwrap().json();
+        if flags.is_empty() {
+            assert_eq!(sent["project"], "linked");
+        } else {
+            assert!(sent.get("project").is_none());
+        }
     }
 }
 
@@ -8627,10 +8638,12 @@ fn workspace_project_discovery() {
         std::fs::write(nested.join("grad.toml"), text).unwrap();
         assert_eq!(current(), "repo");
     }
-    std::fs::write(nested.join("grad.toml"), "[project]\nname=123").unwrap();
-    let mut invalid = sb.grad(None);
-    invalid.current_dir(&nested);
-    assert_ne!(run(invalid, &["projects", "current"]).code, 0);
+    for text in ["[project]\nname=123", "[project]\nname='unfinished"] {
+        std::fs::write(nested.join("grad.toml"), text).unwrap();
+        let mut invalid = sb.grad(None);
+        invalid.current_dir(&nested).env_remove("GRAD_PROJECT");
+        assert_ne!(run(invalid, &["projects", "current"]).code, 0);
+    }
     std::fs::remove_file(nested.join("grad.toml")).unwrap();
     std::fs::create_dir(nested.join("grad.toml")).unwrap();
     assert_eq!(current(), "repo");

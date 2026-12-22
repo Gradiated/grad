@@ -4351,7 +4351,10 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
         s.create_project("a", "Three", Some("key")).await,
         Err(StoreError::IdempotencyReused)
     ));
-    assert_eq!(s.resolve_project("a", None).await.unwrap(), None);
+    assert!(matches!(
+        s.resolve_project("a", None).await,
+        Err(StoreError::ProjectRequired)
+    ));
     assert!(s
         .move_run("a", "r", p["id"].as_str().unwrap())
         .await
@@ -4404,11 +4407,24 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
         s.resolve_project("new", None).await.unwrap().as_deref(),
         research["id"].as_str()
     );
-    let (a, b) = tokio::join!(
-        s.resolve_project("empty", None),
-        s.resolve_project("empty", None)
-    );
-    assert_eq!(a.unwrap().unwrap(), b.unwrap().unwrap());
+    assert!(s.resolve_project("empty", None).await.unwrap().is_none());
+    assert!(s.projects("empty", None).await.unwrap().is_empty());
+    c.batch_execute("BEGIN; INSERT INTO grad_jobs VALUES ('rollback','empty','train'); ROLLBACK;")
+        .await
+        .unwrap();
+    assert!(s.projects("empty", None).await.unwrap().is_empty());
+    let insert = |id: &'static str| async move {
+        let db = s.client().await.unwrap();
+        db.query_one(
+            "INSERT INTO grad_jobs VALUES ($1,'empty','train') RETURNING project_id",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let (a, b) = tokio::join!(insert("first"), insert("second"));
+    assert_eq!(a, b);
     drop(c);
     db.cleanup().await;
 }

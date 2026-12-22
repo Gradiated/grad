@@ -346,7 +346,10 @@ async fn create(
                 .ok_or_else(Problem::internal)?,
         )
         .await?;
-    let trainer = state.store.create_trainer(ws, &body, key, &project).await?;
+    let trainer = state
+        .store
+        .create_trainer(ws, &body, key, project.as_deref())
+        .await?;
     Ok((StatusCode::ACCEPTED, Json(enrich(&state, trainer))))
 }
 
