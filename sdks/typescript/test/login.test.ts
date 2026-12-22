@@ -7,12 +7,14 @@ import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
 import { CliLogin } from "../src/login.js";
-import { resolveCli, searchPath } from "../src/cli-lookup.js";
+import { createLookup, searchPath } from "../src/cli-lookup.js";
 import { lookupProgram } from "../src/lookup-program.js";
 import { Transport } from "../src/transport.js";
 
-const windowsCli = async (env: NodeJS.ProcessEnv) =>
-  resolveCli(searchPath(env), await import("node:fs/promises"), await import("node:path"), true);
+const windowsCli = async (env: NodeJS.ProcessEnv) => {
+  const lookup = await createLookup(process.cwd(), await import("node:fs/promises"), await import("node:path"));
+  return lookup.resolveCli(searchPath(env), true);
+};
 
 it.skipIf(process.platform === "win32")("only launches Unix helpers installed outside the working tree", async () => {
   const root = mkdtempSync(join(tmpdir(), "grad-path-"));
@@ -467,6 +469,58 @@ it("does not start a fresh login budget for a 401 replay", async () => {
   }
 });
 
+it.skipIf(process.platform === "win32").each(["linux", "darwin"])(
+  "filters library paths before starting either login process on %s", async platform => {
+    const original = process.platform;
+    const root = mkdtempSync(join(tmpdir(), "grad-libs-"));
+    const cwd = join(root, "checkout");
+    const nested = join(cwd, "lib");
+    const lib = join(root, "installed");
+    const alias = join(root, "alias");
+    const external = join(root, "external");
+    const name = platform === "linux" ? "LD_LIBRARY_PATH" : "DYLD_LIBRARY_PATH";
+    const helper = fakeChild();
+    const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(helper);
+    try {
+      mkdirSync(nested, { recursive: true });
+      mkdirSync(lib);
+      symlinkSync(nested, alias);
+      const ambiguous = join(root, "bad:path");
+      mkdirSync(ambiguous);
+      symlinkSync(ambiguous, join(root, "ambiguous"));
+      symlinkSync(lib, external);
+      symlinkSync(lib, join(cwd, "out"));
+      vi.spyOn(process, "cwd").mockReturnValue(cwd);
+      Object.defineProperty(process, "platform", { value: platform });
+      vi.doMock("node:child_process", () => ({ execFile: spawn }));
+      const entries = ["", ".", "lib", cwd, nested, alias, join(cwd, "out"), join(root, "ambiguous"), external, ""];
+      vi.stubEnv(name, entries.join(platform === "linux" ? ";" : ":"));
+      vi.stubEnv("DYLD_FALLBACK_LIBRARY_PATH", ".:");
+      vi.stubEnv("NODE_OPTIONS", "--no-warnings");
+      vi.stubEnv("GRAD_SDK_PENDING_SESSION", "fixture-session");
+
+      const request = new CliLogin("https://training.example", "work", "fixture-session").token();
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+      const lookupEnv = spawn.mock.calls[0]?.[2].env;
+      spawn.mock.calls[0]?.[3](null, "/bin/grad");
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+      helper.stdout.write("+");
+      spawn.mock.calls[1]?.[3](null, '+{"access_token":"grada_test","expires_in":300}');
+      await expect(request).resolves.toBe("grada_test");
+      expect(lookupEnv).toEqual({ PATH: process.env.PATH, [name]: realpathSync.native(lib) });
+      const cliEnv = spawn.mock.calls[1]?.[2].env;
+      expect(cliEnv[name]).toBe(realpathSync.native(lib));
+      expect(cliEnv.DYLD_FALLBACK_LIBRARY_PATH).toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      Object.defineProperty(process, "platform", { value: original });
+      vi.doUnmock("node:child_process");
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
 it.each([
   { phase: "setup", late: false },
   { phase: "waiting for readiness", late: true },
@@ -481,13 +535,8 @@ it.each([
   try {
     Object.defineProperty(process, "platform", { value: "linux" });
     vi.doMock("node:child_process", () => ({ execFile: spawn }));
-    vi.stubEnv("LD_LIBRARY_PATH", "/opt/node/lib");
-    vi.stubEnv("NODE_OPTIONS", "--no-warnings");
-    vi.stubEnv("GRAD_SDK_PENDING_SESSION", "fixture-session");
-
     const request = new CliLogin("https://training.example", "work", "fixture-session").token();
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
-    expect(spawn.mock.calls[0]?.[2].env).toEqual({ PATH: process.env.PATH, LD_LIBRARY_PATH: "/opt/node/lib" });
     spawn.mock.calls[0]?.[3](null, "/bin/grad");
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
     expect(spawn.mock.calls[1]?.[0]).toBe("/bin/grad");

@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { GradUsageError } from "./errors.js";
-import { searchPath } from "./cli-lookup.js";
+import { libraryPaths, searchPath } from "./cli-lookup.js";
 import { lookupProgram } from "./lookup-program.js";
 
 const LOGIN_PHASE_MS = 65_000;
@@ -89,23 +89,14 @@ export class CliLogin {
     if (!this.#waiters.size) this.#timer.unref();
   }
 
-  private async discoverCli(): Promise<string> {
+  private async discoverCli(cwd: string, libraries: NodeJS.ProcessEnv): Promise<string> {
     const { execFile } = await import("node:child_process");
-    // Node may need a library search path to start. Keep application options
-    // and credentials out of the process that only locates the CLI.
-    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "" };
-    if (process.platform === "win32") {
-      env.PATH = searchPath(process.env);
-      env.SystemRoot = process.env.SystemRoot;
-    } else if (process.platform === "darwin") {
-      env.DYLD_LIBRARY_PATH = process.env.DYLD_LIBRARY_PATH;
-      env.DYLD_FALLBACK_LIBRARY_PATH = process.env.DYLD_FALLBACK_LIBRARY_PATH;
-    } else {
-      env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
-    }
+    const env = process.platform === "win32"
+      ? { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot }
+      : { PATH: process.env.PATH ?? "", ...libraries };
 
     return new Promise((resolve, reject) => {
-      const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { env, windowsHide: true }, (error, path) => {
+      const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { cwd, env, windowsHide: true }, (error, path) => {
         if (error || !path || performance.now() >= deadline) reject(loginError());
         else resolve(path);
       });
@@ -125,17 +116,26 @@ export class CliLogin {
     let confirmedAt: number | undefined;
     try {
       const { execFile } = await import("node:child_process");
-      const cli = await this.discoverCli();
+      // Pin the working directory across validation, discovery and CLI startup.
+      const cwd = process.cwd();
       const env = { ...process.env };
+      const libraries = await new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
+        this.armTimer(() => reject(loginError()));
+        void libraryPaths(cwd, env).then(resolve, reject);
+      });
+      const cli = await this.discoverCli(cwd, libraries);
+      // The helper must use the same verified paths as the resolver.
       for (const key of Object.keys(env)) {
-        if (["GRADIATED_API_KEY", "GRAD_API_KEY", "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION"].includes(key.toUpperCase())) {
+        const loaderSetting = process.platform !== "win32" && /^(LD_|DYLD_)/.test(key);
+        if (loaderSetting || ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION"].includes(key.toUpperCase())) {
           delete env[key];
         }
       }
+      Object.assign(env, libraries);
       env.GRAD_SDK_PENDING_SESSION = this.#session;
 
       const output = await new Promise<string | undefined>((resolve, reject) => {
-        const child = execFile(cli, this.#args, { env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
+        const child = execFile(cli, this.#args, { cwd, env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
           if (confirmedAt !== undefined && error?.code === 6 && stdout === "+") resolve(undefined);
           else if (error || confirmedAt === undefined) reject(new Error("Grad login failed"));
           else resolve(stdout.slice(1));

@@ -232,7 +232,7 @@ Configuration resolves in the standard order: constructor options (`new Grad({ b
 
 Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login works in Node.js only.
 
-Install `grad` in a trusted, absolute PATH directory outside the working directory and its subdirectories. Links must also resolve outside that tree. On Windows the target must be an `.exe` file. The SDK runs PATH lookup in a separate Node process so it can stop a stalled network lookup.
+Install `grad` in a trusted, absolute PATH directory outside the working directory and its subdirectories. Links must also resolve outside that tree. On Windows the target must be an `.exe` file. The SDK runs PATH lookup in a separate Node process so it can stop a stalled network lookup. If Node requires a custom library search path on Unix, use absolute directories outside the working tree. The SDK filters library paths before starting either process.
 
 When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.
 

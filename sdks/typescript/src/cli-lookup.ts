@@ -4,14 +4,12 @@ export const searchPath = (env: NodeJS.ProcessEnv) =>
 
 // This function runs in a separate Node process. Keep it independent of the
 // parent module, including any imports rewritten by a loader or a bundler.
-export const resolveCli = async (
-  path: string,
+export const createLookup = async (
+  cwd: string,
   fs: typeof import("node:fs/promises"),
   { dirname, isAbsolute, join, parse, relative, resolve, sep }: typeof import("node:path"),
-  windows: boolean,
-): Promise<string> => {
+) => {
   const { realpath, stat } = fs;
-  const cwd = process.cwd();
   const identity = await stat(cwd, { bigint: true });
 
   // Separate shares can expose the same directory under unrelated names.
@@ -38,25 +36,56 @@ export const resolveCli = async (
     }
   };
 
-  for (const entry of path.split(windows ? ";" : ":")) {
-    const directory = windows ? entry.replace(/^"|"$/g, "") : entry;
-    if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
-    try {
-      const original = windows ? resolve(directory) : directory;
-      const dir = await realpath(original);
-      const target = await realpath(join(dir, windows ? "grad.exe" : "grad"));
-      if (windows && !/\.exe$/i.test(target)) continue;
-      if (!windows) await fs.access(target, fs.constants.X_OK);
-      // Check both sides of directory junctions and executable links.
-      if (original !== dir && !(await outsideCheckout(original, false))) continue;
-      if (!(await outsideCheckout(dir, true))) continue;
-      const targetDir = dirname(target);
-      if (targetDir !== dir && !(await outsideCheckout(targetDir, true))) continue;
-      // Launch the checked path even if the PATH entry or link is redirected later.
-      if ((await stat(target)).isFile()) return target;
-    } catch {
-      // Ignore missing PATH entries.
+  const externalDirectory = async (original: string) => {
+    const dir = await realpath(original);
+    if (original !== dir && !(await outsideCheckout(original, false))) return undefined;
+    return await outsideCheckout(dir, true) ? dir : undefined;
+  };
+
+  const resolveCli = async (path: string, windows: boolean): Promise<string> => {
+    for (const entry of path.split(windows ? ";" : ":")) {
+      const directory = windows ? entry.replace(/^"|"$/g, "") : entry;
+      if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
+      try {
+        const dir = await externalDirectory(windows ? resolve(directory) : directory);
+        if (!dir) continue;
+        const target = await realpath(join(dir, windows ? "grad.exe" : "grad"));
+        if (windows && !/\.exe$/i.test(target)) continue;
+        if (!windows) await fs.access(target, fs.constants.X_OK);
+        const targetDir = dirname(target);
+        if (targetDir !== dir && !(await outsideCheckout(targetDir, true))) continue;
+        // Launch the checked path even if the PATH entry or link is redirected later.
+        if ((await stat(target)).isFile()) return target;
+      } catch {
+        // Ignore missing PATH entries.
+      }
     }
+    throw new Error("Grad CLI unavailable");
+  };
+
+  return { externalDirectory, resolveCli };
+};
+
+export const libraryPaths = async (cwd: string, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> => {
+  const keys = process.platform === "darwin" ? ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"] : ["LD_LIBRARY_PATH"];
+  const safe: NodeJS.ProcessEnv = {};
+  if (process.platform === "win32" || !keys.some(key => env[key])) return safe;
+
+  const fs = await import("node:fs/promises");
+  const { externalDirectory } = await createLookup(cwd, fs, await import("node:path"));
+  for (const key of keys) {
+    const dirs = new Set<string>();
+    for (const entry of env[key]?.split(key === "LD_LIBRARY_PATH" ? /[:;]/ : ":") ?? []) {
+      if (!entry.startsWith("/") || entry.includes("$")) continue;
+      try {
+        const dir = await externalDirectory(entry);
+        // Link targets can introduce new separators or loader substitutions.
+        if (dir && !/[:;$]/.test(dir) && (await fs.stat(dir)).isDirectory()) dirs.add(dir);
+      } catch {
+        // Never forward an unverifiable entry, even as an empty component.
+      }
+    }
+    if (dirs.size) safe[key] = [...dirs].join(":");
   }
-  throw new Error("Grad CLI unavailable");
+  return safe;
 };
