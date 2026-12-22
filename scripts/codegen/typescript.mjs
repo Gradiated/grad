@@ -3,7 +3,7 @@
  * `ApiClient` with one method per operation (plus `<op>Stream` for SSE).
  * The HTTP runtime (sdks/typescript/src/transport.ts) is hand-written.
  */
-import { compareStrings, parameterMaxima, sanitizeSingleLine, toCamel, toPascal, toSnake } from "./ir.mjs";
+import { compareStrings, loginRedirectPattern, parameterMaxima, sanitizeSingleLine, toCamel, toPascal, toSnake } from "./ir.mjs";
 
 
 export const HEADER = "// AUTO-GENERATED from spec/openapi.yaml by scripts/generate-sdks.mjs. DO NOT EDIT.\n";
@@ -397,6 +397,7 @@ ${methods.join("\n\n")}
   const index = `${HEADER}export * from "./models.js";\nexport * from "./client.js";\n`;
 
   return {
+    "login-redirects.ts": `${HEADER}export const loginRedirect = new RegExp(${JSON.stringify(loginRedirectPattern(ir))});\n`,
     "models.ts": models,
     "client.ts": client.replace(/\n{3,}/g, "\n\n"),
     "index.ts": index,

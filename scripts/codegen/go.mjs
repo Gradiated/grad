@@ -4,7 +4,7 @@
  * operation. Output is gofmt-clean (the codegen tests run gofmt -l on it).
  * The HTTP runtime (sdks/go/generated/transport.go) is hand-written.
  */
-import { compareStrings, parameterMaxima, sanitizeSingleLine, toPascal, toSnake } from "./ir.mjs";
+import { compareStrings, loginRedirectPattern, parameterMaxima, sanitizeSingleLine, toPascal, toSnake } from "./ir.mjs";
 
 
 export const HEADER = "// Code generated from spec/openapi.yaml by scripts/generate-sdks.mjs. DO NOT EDIT.\n";
@@ -501,7 +501,7 @@ export const generateGoFiles = async (ir) => {
     return `// ${name} is the largest ${m.param} accepted by ${goName(m.op)} (the server clamps larger values).\nconst ${name} = ${m.maximum}`;
   });
   const maximaBlock = maxima.length ? `${maxima.join("\n\n")}\n\n` : "";
-  const client = `${HEADER}\npackage generated\n\n${importBlock}\n\n${maximaBlock}// Client is the generated low-level client: one typed method per OpenAPI operation.\ntype Client struct {\n\tT *Transport\n}\n\n// NewClient wraps a Transport.\nfunc NewClient(t *Transport) *Client { return &Client{T: t} }\n\n${clientBody}\n`;
+  const client = `${HEADER}\npackage generated\n\n${importBlock}\n\nconst loginRedirectPattern = ${JSON.stringify(loginRedirectPattern(ir))}\n\n${maximaBlock}// Client is the generated low-level client: one typed method per OpenAPI operation.\ntype Client struct {\n\tT *Transport\n}\n\n// NewClient wraps a Transport.\nfunc NewClient(t *Transport) *Client { return &Client{T: t} }\n\n${clientBody}\n`;
 
   const doc = `${HEADER}\n// Package generated is the low-level wire client for the Gradiated training and serving API.\n// Use the github.com/Gradiated/grad/sdks/go package instead; this one tracks spec/openapi.yaml exactly.\npackage generated\n`;
   return {

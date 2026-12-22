@@ -4,7 +4,7 @@
  * maxima. The Rust SDK's transport and resources are hand-written, so no
  * client is generated.
  */
-import { compareStrings, parameterMaxima, sanitizeSingleLine, schemaClosure, toPascal, toSnake } from "./ir.mjs";
+import { compareStrings, loginRedirectPattern, parameterMaxima, sanitizeSingleLine, schemaClosure, toPascal, toSnake } from "./ir.mjs";
 
 /** The schemas the Rust SDK and CLI use; everything they reference is generated too. */
 export const RUST_MODELS = [
@@ -344,6 +344,8 @@ macro_rules! string_enum {
         }
     };
 }
+
+pub(crate) const LOGIN_REDIRECT_PATTERN: &str = ${JSON.stringify(loginRedirectPattern(ir))};
 
 ${sorted.join("\n\n")}
 ${maxima.length ? `\n${maxima.join("\n")}\n` : ""}`;

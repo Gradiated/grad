@@ -763,14 +763,23 @@ it("requires a workspace key before using inference or workspace routes", async 
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each(["/api/v1/credentials/current", "/team/api/v1/workspaces", "/team/v1/systemone", "/team/v1/runs"])(
-  "checks the grant scope before following a redirect to %s", async location => {
+it.each([
+  ["/api/v1/credentials/current", false],
+  ["/team/api/v1/workspaces", false],
+  ["/team/v1/systemone", false],
+  ["/team/v1/deployments/identity", false],
+  ["/team/v1/keys", false],
+  ["/team/v1/runs/r1/unlisted", false],
+  ["/team/v1/runs/x%2Fy", false],
+  ["/team/v1/runs", true],
+  ["/team/v1/runs/run-1/metrics?limit=10", true],
+] as const)(
+  "checks the grant scope before following a redirect to %s", async (location, allowed) => {
     const token = vi.fn(async () => "grada_fixture");
     const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 302, headers: { location } }))
       .mockResolvedValueOnce(Response.json({ data: [] }));
     const transport = new Transport({ baseURL: "https://training.example/team", login: { token }, fetch });
     const request = transport.json({ method: "GET", path: "/v1/models" });
-    const allowed = location === "/team/v1/runs";
     if (allowed) await expect(request).resolves.toEqual({ data: [] });
     else await expect(request).rejects.toMatchObject({ code: "api_key_required" });
     expect(token).toHaveBeenCalledTimes(allowed ? 2 : 1);

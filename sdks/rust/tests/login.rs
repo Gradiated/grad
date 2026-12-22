@@ -70,6 +70,11 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     assert!(!home.join("exchange").exists());
     let state = home.join("exchange");
     let client = Client::new();
+    let err = client
+        .deploy("example", Default::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("GRADIATED_API_KEY"));
     let model = client.model("acme/model").unwrap();
     let err = model.versions().await.unwrap_err();
     assert!(err.to_string().contains("GRADIATED_API_KEY"));

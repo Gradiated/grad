@@ -16,6 +16,22 @@ const IDEMPOTENCY_HEADER = "idempotency-key";
 const OPERATION_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const TEMPLATE_PARAM_RE = /\{([^}]+)\}/g;
 
+// A redirect is server-selected. Only follow public training reads with
+// a CLI grant. Require whole path segments and unescaped URL parameters.
+export const loginRedirectPattern = ({ operations }) => {
+  const training = new Set(["Artifacts", "Checkpoints", "Datasets", "Environments", "Evals", "Media", "Runs", "Trainers", "Usage"]);
+  const paths = operations
+    .filter(op => !op.internal && op.method === "GET" && op.path.startsWith("/v1/"))
+    .filter(op => op.id === "whoami" || op.id === "listBaseModels" || training.has(op.tags[0]))
+    .map(op => op.path.slice(1).split("/").map(segment => {
+      if (/^\{[^{}]+\}$/.test(segment)) return "[A-Za-z0-9._~-]+";
+      if (!/^[A-Za-z0-9_-]+$/.test(segment)) throw new Error("Unsupported login redirect path: " + op.path);
+      return segment;
+    }).join("/"))
+    .sort(compareStrings);
+  return paths.length ? "^(" + paths.join("|") + ")$" : "a^";
+};
+
 /** Locale-independent, byte-stable string comparison (never `localeCompare`). */
 export const compareStrings = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 

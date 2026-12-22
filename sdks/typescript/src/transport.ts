@@ -4,8 +4,10 @@
  * that stop at the response headers for streams, SSE parsing, request ids,
  * and the camelCase <-> wire key codec. Browser-safe: no Node imports. */
 
+import { loginRedirect } from "./generated/login-redirects.js";
+
 /** The problem's `used_by` (the same shape as the generated `IntegrationUsage`; this runtime
- * imports nothing generated, so it builds against any spec). */
+ * does not depend on specific generated models). */
 export interface ProblemUsedBy {
   count: number;
   sources: Array<{ id: string; dataset: string }>;
@@ -707,9 +709,9 @@ export class Transport implements TransportLike {
           throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
         }
         // Re-evaluate the resolved URL before every grant lookup, including redirects.
-        const path = destination.pathname.startsWith(loginRoot) ? destination.pathname.slice(loginRoot.length - 1) : "";
-        if (spec.requiresWorkspaceKey || !path || path.startsWith("/api/") || path.startsWith("/v1/systemone")
-          || (redirects > 0 && (!path.startsWith("/v1/") || path.includes("%")))) {
+        const path = destination.pathname.startsWith(loginRoot) ? destination.pathname.slice(loginRoot.length) : "";
+        if (spec.requiresWorkspaceKey || !path || path.startsWith("api/") || path.startsWith("v1/systemone")
+          || (redirects > 0 && !loginRedirect.test(path))) {
           throw new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
         }
       }

@@ -233,7 +233,8 @@ impl ClientBuilder {
         if !self.login_token {
             config::refuse_login_tokens(resolved.api_key.as_deref())?;
         }
-        let base = config::validate_base_url(&resolved.base_url)?;
+        // Parse with the same separator as the request, including after dot segments.
+        let base = config::validate_base_url(&format!("{}/", resolved.base_url))?;
         let http = transport::build_http(
             self.connect_timeout.unwrap_or(Duration::from_secs(10)),
             self.read_timeout.unwrap_or(Duration::from_secs(120)),
@@ -331,7 +332,7 @@ impl Client {
     /// Use this base URL.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         let url = config::normalize_base_url(&url.into());
-        match config::validate_base_url(&url) {
+        match config::validate_base_url(&format!("{url}/")) {
             Ok(base) => {
                 // A profile key or CLI login token/refresher stays bound to the server it was configured for.
                 if url != self.resolved.base_url {

@@ -288,7 +288,17 @@ func TestLoginRequiresKeyForInference(t *testing.T) {
 }
 
 func TestLoginRechecksRedirectScope(t *testing.T) {
-	for _, location := range []string{"/api/v1/credentials/current", "/team/api/v1/workspaces", "/team/v1/systemone", "/team/v1/runs"} {
+	for location, allowed := range map[string]bool{
+		"/api/v1/credentials/current":          false,
+		"/team/api/v1/workspaces":              false,
+		"/team/v1/systemone":                   false,
+		"/team/v1/deployments/identity":        false,
+		"/team/v1/keys":                        false,
+		"/team/v1/runs/r1/unlisted":            false,
+		"/team/v1/runs/x%2Fy":                  false,
+		"/team/v1/runs":                        true,
+		"/team/v1/runs/run-1/metrics?limit=10": true,
+	} {
 		t.Run(location, func(t *testing.T) {
 			logins := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -296,7 +306,7 @@ func TestLoginRechecksRedirectScope(t *testing.T) {
 					http.Redirect(w, r, location, http.StatusFound)
 					return
 				}
-				if location != "/team/v1/runs" {
+				if !allowed {
 					t.Error("followed a workspace redirect with a training grant")
 				}
 				w.WriteHeader(http.StatusNoContent)
@@ -313,7 +323,7 @@ func TestLoginRechecksRedirectScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			err = transport.DoJSON(context.Background(), generated.RequestSpec{Method: "GET", Path: "/v1/models"}, nil)
-			if location == "/team/v1/runs" {
+			if allowed {
 				if err != nil || logins != 2 {
 					t.Fatal("training redirect refused")
 				}

@@ -19,6 +19,7 @@ import {
   toSnake,
 } from "./generate-sdks.mjs";
 import { goName, goParamIdent } from "./codegen/go.mjs";
+import { loginRedirectPattern } from "./codegen/ir.mjs";
 import { RUST_MODELS, rsIdent } from "./codegen/rust.mjs";
 import { tsParamIdent, tsTypeName } from "./codegen/typescript.mjs";
 
@@ -99,6 +100,20 @@ test("every public operation is generated for Python, typed; x-internal ops are 
   assert.ok(py.includes("LIST_EVAL_OUTPUTS_LIMIT_MAX = 200"));
   assert.ok(py.includes("def download_artifact(self, id: str, *, timeout: float | None = None) -> Response:"));
   assert.ok(py.includes("def get_run(self, id: str, *, timeout: float | None = None) -> Run:"));
+});
+
+test("CLI login redirects are limited to public training reads", async () => {
+  const ir = buildIR(await parseSpecFile(specPath));
+  const allow = new RegExp(loginRedirectPattern(ir));
+  for (const route of ["v1/whoami", "v1/base-models", "v1/runs/run-1/metrics", "v1/trainers/t1/ops/op1/stream"]) {
+    assert.ok(allow.test(route), route);
+  }
+  for (const route of [
+    "v1/keys", "v1/keys/k1", "v1/deployments/identity", "v1/integrations", "v1/sources",
+    "v1/trainer-jobs/j1/dataset", "v1/runs/r1/cancel", "v1/trainers/t1/ops/x%2Fy", "v1/runs//metrics",
+  ]) {
+    assert.ok(!allow.test(route), route);
+  }
 });
 
 test("generated files on disk match the spec (no drift)", async () => {

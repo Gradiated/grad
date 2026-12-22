@@ -23,13 +23,17 @@ use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{ApiErrorBody, Error, Result};
 use crate::util;
 
 const MAX_REDIRECTS: usize = 5;
+static LOGIN_REDIRECT: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
+    regex_lite::Regex::new(crate::generated::LOGIN_REDIRECT_PATTERN)
+        .expect("generated redirect pattern")
+});
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Request body.
@@ -347,20 +351,15 @@ impl Transport {
         if !req.auth || req.absolute || self.token_refresher.is_none() {
             return Ok(());
         }
-        // Check the resolved route under the configured root on every hop.
-        let root = match self.base.as_ref().map(Url::path) {
-            Some("/") if !self.base_url.ends_with('/') => "",
-            Some(path) => path,
-            None => return self.require_workspace_key(),
+        // The root includes the separator used to construct the request URL.
+        let Some(root) = self.base.as_ref() else {
+            return self.require_workspace_key();
         };
-        let route = url
-            .path()
-            .strip_prefix(root)
-            .and_then(|tail| tail.strip_prefix('/'));
+        let route = url.path().strip_prefix(root.path());
         if route.is_none_or(|path| {
             path.starts_with("api/")
                 || path.starts_with("v1/systemone")
-                || (redirected && (!path.starts_with("v1/") || path.contains('%')))
+                || (redirected && !LOGIN_REDIRECT.is_match(path))
         }) {
             self.require_workspace_key()?;
         }
@@ -1042,6 +1041,41 @@ mod tests {
             .t()
             .url_for(&Req::new(Method::GET, "/v1/runs"))
             .is_ok());
+    }
+
+    #[test]
+    fn login_redirects_match_training_reads_under_the_normalized_root() {
+        let mut client = crate::Client::builder()
+            .base_url("https://training.example/team/.")
+            .api_key("")
+            .build()
+            .unwrap();
+        client.transport.token_refresher = Some(TokenRefresher {
+            refresh: Arc::new(|_, _| panic!("must not renew")),
+            reject_sdk_grant: Some(Arc::new(|_| panic!("must not evict"))),
+        });
+        let req = Req::get("/v1/base-models");
+        let url = client.t().url_for(&req).unwrap();
+        assert_eq!(url.path(), "/team/v1/base-models");
+        for (path, allowed) in [
+            ("/team/v1/runs", true),
+            ("/team/v1/runs/run-1/metrics", true),
+            ("/team/v1/keys", false),
+            ("/team/v1/deployments/identity", false),
+            ("/team/v1/runs/x/unlisted", false),
+            ("/team/v1/runs/a%2Fb", false),
+            ("/team-other/v1/runs", false),
+        ] {
+            let target = url.join(path).unwrap();
+            assert_eq!(
+                client
+                    .t()
+                    .check_grant_destination(&req, &target, true)
+                    .is_ok(),
+                allowed,
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
