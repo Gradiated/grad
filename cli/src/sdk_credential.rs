@@ -135,8 +135,11 @@ async fn confirm_launch(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     limit: Duration,
-) -> Result<Instant, ()> {
-    wait_for_io(limit, move || handshake(input, output)).await?
+) -> Result<Instant, Failure> {
+    wait_for_io(limit, move || handshake(input, output))
+        .await
+        .map_err(|_| Unavailable)?
+        .map_err(|_| Refused)
 }
 
 enum Failure {
@@ -192,9 +195,7 @@ async fn exchange(global: Global, confirm: bool) -> Result<ExitCode, Failure> {
     if input.is_terminal() || std::env::var_os("GRAD_SDK_SESSION").is_some() {
         return Err(Refused);
     }
-    let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70))
-        .await
-        .map_err(|_| Refused)?;
+    let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70)).await?;
 
     // This one-shot helper can share the caller's terminal. Once rotation
     // starts, let the bounded exchange save the replacement even if the
@@ -414,11 +415,10 @@ mod tests {
         for prefix in [b"".as_slice(), b"?"] {
             let (reader, mut writer) = std::io::pipe().unwrap();
             writer.write_all(prefix).unwrap();
-            assert!(
-                confirm_launch(reader, Vec::new(), Duration::from_millis(25))
-                    .await
-                    .is_err()
-            );
+            assert!(matches!(
+                confirm_launch(reader, Vec::new(), Duration::from_millis(25)).await,
+                Err(Failure::Unavailable)
+            ));
             drop(writer);
         }
     }

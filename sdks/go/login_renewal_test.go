@@ -346,6 +346,9 @@ func TestOverdueReadinessCannotConfirm(t *testing.T) {
 	if p, err := io.ReadAll(r); err != nil || len(p) != 0 {
 		t.Fatal("sent a late confirmation")
 	}
+	if _, _, err := loginResult(out, exec.Command("sh", "-c", "exit 1").Run()); err != errTemporaryLogin {
+		t.Fatal("EOF after late readiness must remain retryable")
+	}
 }
 
 func TestExpiredReplacementKeepsUsableGrant(t *testing.T) {

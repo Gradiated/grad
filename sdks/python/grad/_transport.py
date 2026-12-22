@@ -249,7 +249,7 @@ class Transport:
             return False
         return keyed or method in IDEMPOTENT_METHODS or status == 429
 
-    def _retry_failure(self, method: str, exc: httpx.TransportError, attempt: int, *, keyed: bool) -> bool:
+    def _retry_failure(self, method: str, exc: httpx.TransportError | httpx.DecodingError, attempt: int, *, keyed: bool) -> bool:
         if attempt >= self.retry.max_retries:
             return False
         return isinstance(exc, NOT_SENT) or keyed or method in IDEMPOTENT_METHODS
@@ -349,8 +349,6 @@ class Transport:
                 raise PollWriteResponseError("Lost the response to an acknowledged write.", method=method, url=url, cause=exc) from exc
             if isinstance(exc, TimeoutError):
                 raise httpx.TimeoutException(str(exc)) from exc
-            if isinstance(exc, httpx.DecodingError):
-                raise httpx.TransportError("Could not decode the poll response.") from exc
             raise
         return response
 
@@ -404,11 +402,18 @@ class Transport:
                     resp = self._poll_request(
                         method, url, headers, body, timeout, deadline, login, token, replayable and rejected is None, streaming,
                     )
-            except httpx.TransportError as exc:
+            except (httpx.TransportError, httpx.DecodingError) as exc:
                 if retry and replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
                     self._retry_sleep(self._backoff(attempt, None), deadline)
                     attempt += 1
                     continue
+                if isinstance(exc, httpx.DecodingError):
+                    # An unreadable history page must not be suppressed as an
+                    # unavailable connection after a terminal run snapshot.
+                    raise InvalidResponseError(
+                        f"Could not decode the response to {method} {url}.",
+                        method=method, url=url, status=None, request_id=None,
+                    ) from exc
                 raise self.connection_error(method, url, exc) from exc
             if resp.is_success:
                 return resp

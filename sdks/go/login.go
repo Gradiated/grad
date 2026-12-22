@@ -143,6 +143,7 @@ type loginOutput struct {
 	data        bytes.Buffer
 	confirmedAt time.Time
 	badProbe    bool
+	ready       bool
 	complete    bool
 	overflow    bool
 }
@@ -157,7 +158,8 @@ func (out *loginOutput) ReadFrom(src io.Reader) (int64, error) {
 
 func (out *loginOutput) Write(p []byte) (int, error) {
 	if out.input != nil {
-		out.badProbe = !bytes.Equal(p, []byte("+"))
+		out.ready = bytes.Equal(p, []byte("+"))
+		out.badProbe = !out.ready
 		if out.badProbe || !time.Now().Before(out.deadline) || !out.timer.Stop() {
 			// Returning a copy error alone leaves cmd.Run waiting for the helper.
 			out.cancel()
@@ -384,6 +386,11 @@ func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) 
 
 func loginResult(out *loginOutput, err error) (string, time.Time, error) {
 	if out == nil || out.confirmedAt.IsZero() {
+		// If we closed stdin after a valid probe, the CLI can exit 1 on EOF
+		// before CommandContext kills it. That is not a setup refusal.
+		if out != nil && out.ready {
+			return "", time.Time{}, errTemporaryLogin
+		}
 		var exit *exec.ExitError
 		if (out != nil && out.badProbe) || (errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 2)) ||
 			errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {

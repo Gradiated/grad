@@ -207,7 +207,7 @@ impl RunEvent {
                     return;
                 }
                 // Workers may still report drain phases after cancellation.
-                if stopping && p.meta.attempt == run.attempt && p.phase != RunPhase::Queued {
+                if stopping && p.meta.attempt == run.attempt && status != RunStatus::Queued {
                     return;
                 }
                 if run.finished_at.is_some() || (run.status.is_terminal() && !stopping) {

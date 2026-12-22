@@ -175,6 +175,9 @@ fn draining_worker_cannot_reopen_a_cancelled_run() {
         assert_eq!(run.phase, Some(RunPhase::Stopping));
         assert_eq!(run.attempt, 2);
     }
+    phase(2, RunPhase::WaitingForCompute).apply(&mut run);
+    assert_eq!(run.status, RunStatus::Queued);
+    assert_eq!(run.phase, Some(RunPhase::WaitingForCompute));
     phase(3, RunPhase::Starting).apply(&mut run);
     assert_eq!(run.status, RunStatus::Running);
 }

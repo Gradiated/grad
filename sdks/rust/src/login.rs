@@ -190,13 +190,13 @@ fn start(args: [String; 2], session: String, deadline: Instant) -> io::Result<Ch
 async fn probe(child: &mut Child) -> Result<(), Reply> {
     let stdin = child.stdin.as_mut().ok_or(Reply::Unavailable)?;
     let stdout = child.stdout.as_mut().ok_or(Reply::Unavailable)?;
-    // A previous CLI can close stdin before the probe arrives. Only a
-    // usage error on exit establishes that it doesn't support the handshake.
+    // A shim or older CLI can reject the command before reading the probe.
+    // Wait for its exit code so a broken pipe doesn't mask that rejection.
     let _ = stdin.write_all(b"?").await;
     match stdout.read_u8().await {
         Ok(b'+') => Ok(()),
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => match child.wait().await {
-            Ok(status) if status.code() == Some(2) => Err(Reply::NotConfigured),
+            Ok(status) if matches!(status.code(), Some(1 | 2)) => Err(Reply::NotConfigured),
             _ => Err(Reply::Unavailable),
         },
         _ => Err(Reply::Unavailable),
@@ -678,10 +678,11 @@ async fn delayed_waiter_joins_replacement_after_concurrent_401() {
 
 #[cfg(all(test, unix))]
 #[tokio::test]
-async fn only_a_usage_error_makes_a_failed_probe_permanent() {
+async fn probe_distinguishes_command_rejection_from_temporary_failures() {
     for (script, retry) in [
         ("exit 2", false),
-        ("exit 1", true),
+        ("exit 1", false),
+        ("exit 6", true),
         ("exit 0", true),
         ("printf x", true),
     ] {

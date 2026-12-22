@@ -289,6 +289,15 @@ class WaitEventsTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
 
+    def test_corrupt_history_surfaces_after_retries_even_for_a_terminal_run(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        history = f"{status}/events"
+        client, sender, _ = make_client({status: FINAL_RUN, history: httpx.DecodingError("bad gzip")}, max_retries=1)
+        with client, self.assertRaisesRegex(grad.InvalidResponseError, "Could not decode") as error:
+            client.runs.wait(RID, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertIsInstance(error.exception.__cause__, httpx.DecodingError)
+        self.assertEqual(sender.paths(), [status, history, history])
+
     def test_terminal_status_survives_unavailable_event_history(self) -> None:
         status = f"GET /v1/runs/{RID}"
         client, _, _ = make_client({status: FINAL_RUN, f"{status}/events": refused()}, max_retries=0)

@@ -26,7 +26,7 @@ const temporaryStartupFailure = (error: unknown) => {
   if (!error || typeof error !== "object") return false;
 
   const { code, killed, signal } = error as { code?: unknown; killed?: boolean; signal?: string | null };
-  return killed || !!signal || (typeof code === "string" &&
+  return killed || signal === "SIGKILL" || signal === "SIGTERM" || (typeof code === "string" &&
     ["EAGAIN", "EINTR", "EMFILE", "ENFILE", "ENOMEM", "ETIMEDOUT", "EIO", "EBUSY"].includes(code));
 };
 
@@ -103,9 +103,9 @@ export class CliLogin {
     }
   }
 
-  private armTimer(stop: () => void): void {
+  private armTimer(stop: () => void, delay = LOGIN_PHASE_MS): void {
     clearTimeout(this.#timer);
-    this.#timer = setTimeout(stop, LOGIN_PHASE_MS);
+    this.#timer = setTimeout(stop, delay);
     if (!this.#waiters.size) this.#timer.unref();
   }
 
@@ -157,7 +157,9 @@ export class CliLogin {
 
       const output = await new Promise<string | undefined>((resolve, reject) => {
         let readFailed = false;
+        let probing = true;
         const child = execFile(cli, this.#args, { cwd, env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
+          probing = false;
           // EX_IOERR means the CLI validated the grant but could not deliver it.
           if ((confirmedAt === undefined && temporaryStartupFailure(error)) || error?.code === 74 || (error?.code === 6 && stdout === "+" && !readFailed)) resolve(undefined);
           else if (error) reject(loginError()); // Explicit refusal or invalid output.
@@ -166,6 +168,7 @@ export class CliLogin {
         });
 
         const stop = () => {
+          probing = false;
           // A local timer expiring says nothing about the saved session.
           resolve(undefined);
           stopChild(child);
@@ -174,12 +177,20 @@ export class CliLogin {
         const startupDeadline = performance.now() + LOGIN_PHASE_MS;
         this.armTimer(stop);
         unref(child);
-        // EPIPE can precede a usage error from an incompatible CLI. Let the
-        // exit callback classify it, with the phase timer bounding a hang.
-        child.stdin?.on("error", () => {});
+        // Allow a usage error to arrive after EPIPE, but don't wait a full
+        // phase for a launcher whose descendants inherited its output pipes.
+        child.stdin?.on("error", () => {
+          if (!probing) return;
+
+          probing = false;
+          this.armTimer(stop, Math.min(1_000, startupDeadline - performance.now()));
+        });
         // Let the helper finish persisting any rotation even if our pipe fails.
         child.stdout?.on("error", () => { readFailed = true; });
         child.stdout?.once("data", (chunk: string | Buffer) => {
+          if (!probing) return;
+
+          probing = false;
           // A busy event loop can dispatch stdout before an overdue timer.
           if (child.killed || performance.now() >= startupDeadline) return stop();
           if (chunk.toString() !== "+") {

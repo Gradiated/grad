@@ -223,6 +223,8 @@ it.each([
   ["helper", { code: "EAGAIN" }, true],
   ["helper", { code: "EMFILE" }, true],
   ["helper", { code: 2 }, false],
+  ["helper", { signal: "SIGSEGV" }, false],
+  ["helper", { signal: "SIGTERM" }, true],
 ] as const)("classifies %s startup failure %j for polling", async (stage, error, retry) => {
   const helper = fakeChild();
   const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(helper);
@@ -243,6 +245,34 @@ it.each([
     expect(canReconnect(await result, false)).toBe(retry);
   } finally {
     vi.doUnmock("node:child_process");
+  }
+});
+
+it("bounds a broken probe pipe without authorizing a late helper", async () => {
+  const helper = fakeChild();
+  const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(helper);
+
+  vi.useFakeTimers();
+  try {
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    const login = new CliLogin("https://training.example", "work", "fixture-session");
+    const result = login.token().catch((err: unknown) => err);
+
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    spawn.mock.calls[0]?.[3](null, "/bin/grad");
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+
+    helper.stdin.emit("error", Object.assign(new Error(), { code: "EPIPE" }));
+    helper.stdout.write("+");
+    expect(helper.stdin.read().toString()).toBe("?");
+    expect(helper.kill).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(helper.kill).toHaveBeenCalledWith("SIGKILL");
+    expect(canReconnect(await result, false)).toBe(true);
+  } finally {
+    vi.doUnmock("node:child_process");
+    vi.useRealTimers();
   }
 });
 
