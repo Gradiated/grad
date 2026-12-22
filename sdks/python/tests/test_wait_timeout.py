@@ -115,6 +115,7 @@ class ResourceWaitTests(unittest.TestCase):
             with self.assertRaises(WaitTimeoutError) as ctx:
                 client.artifacts.wait_import("imp_1", timeout=1)
         self.assertEqual(ctx.exception.resource.status, "completed")
+        self.assertIn("fetching artifact art_1", str(ctx.exception))
         self.assertEqual(sender.paths(), [path])
 
 

@@ -264,6 +264,8 @@ When the router has no known fallback, its first `select()` can spend up to five
 
 `client.imports.wait(id, timeout=seconds)` shares one deadline across status requests, dataset readiness checks, retries and polling delays. A zero or negative timeout now raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check. On timeout, `error.resource` holds the last known import job, or `None` if no status arrived.
 
+Run, eval, dataset and artifact import waits also check the deadline before starting a status request. A completed artifact import still needs a final artifact read within the same budget. If that times out, check the last import status on `error.resource` and fetch the artifact separately with `client.artifacts.get(artifact_id)`.
+
 ## Errors
 
 All exceptions inherit from `grad.GradError`. HTTP errors subclass `grad.GradAPIError` and expose `status`, `code`, `detail`, and `request_id`:

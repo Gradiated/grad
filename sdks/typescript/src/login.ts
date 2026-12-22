@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { TemporaryLoginError } from "./polling.js";
 import { GradUsageError } from "./errors.js";
 import { libraryPaths, searchPath } from "./cli-lookup.js";
 import { lookupProgram } from "./lookup-program.js";
@@ -21,10 +22,14 @@ const stopChild = (child: ChildProcess) => {
 
 const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
 
+// Background exchanges can finish with no waiter. Fulfill with the error
+// so only an active waiter throws it.
+type ExchangeResult = string | TemporaryLoginError | undefined;
+
 /** Only the CLI can rotate a login. Concurrent requests share one exchange. */
 export class CliLogin {
   #grant: { token: string; expiresAt: number } | undefined;
-  #pending: Promise<string | undefined> | undefined;
+  #pending: Promise<ExchangeResult> | undefined;
   readonly #rejected = new Map<string, number>();
   #timer: NodeJS.Timeout | undefined;
   readonly #waiters = new Set<symbol>();
@@ -77,10 +82,11 @@ export class CliLogin {
       let fresh = await this.#pending;
       // A concurrent 401 can replace the grant before this waiter resumes.
       // Join at most one existing exchange, without launching another.
-      if (fresh && this.#rejected.has(fresh) && !signal?.aborted) {
+      if (typeof fresh === "string" && this.#rejected.has(fresh) && !signal?.aborted) {
         fresh = await this.#pending;
       }
 
+      if (fresh instanceof TemporaryLoginError) throw fresh;
       if (fresh && this.#grant?.token === fresh && performance.now() < this.#grant.expiresAt) return fresh;
       throw loginError();
     } finally {
@@ -103,13 +109,14 @@ export class CliLogin {
 
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { cwd, env, windowsHide: true }, (error, path) => {
-        if (error || !path || performance.now() >= deadline) reject(loginError());
+        if (performance.now() >= deadline) reject(new TemporaryLoginError());
+        else if (error || !path) reject(loginError());
         else resolve(path);
       });
       const deadline = performance.now() + LOGIN_PHASE_MS;
       const stop = () => {
         stopChild(child);
-        reject(loginError());
+        reject(new TemporaryLoginError());
       };
       this.armTimer(stop);
       unref(child);
@@ -118,7 +125,7 @@ export class CliLogin {
     });
   }
 
-  private async exchange(): Promise<string | undefined> {
+  private async exchange(): Promise<ExchangeResult> {
     let confirmedAt: number | undefined;
     try {
       const { execFile } = await import("node:child_process");
@@ -126,7 +133,7 @@ export class CliLogin {
       const cwd = process.cwd();
       const env = { ...process.env };
       const libraries = await new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
-        this.armTimer(() => reject(loginError()));
+        this.armTimer(() => reject(new TemporaryLoginError()));
         void libraryPaths(cwd, env).then(resolve, reject);
       });
       const cli = await this.discoverCli(cwd, libraries);
@@ -166,7 +173,11 @@ export class CliLogin {
         child.stdout?.on("error", () => { readFailed = true; });
         child.stdout?.once("data", (chunk: string | Buffer) => {
           // A busy event loop can dispatch stdout before an overdue timer.
-          if (child.killed || performance.now() >= startupDeadline || chunk.toString() !== "+") return stop();
+          if (child.killed || performance.now() >= startupDeadline) return stop();
+          if (chunk.toString() !== "+") {
+            reject(loginError());
+            return stopChild(child);
+          }
 
           // The CLI's 60-second timer is running. Give it a fresh window
           // to finish and persist rotation before confirming this launch.
@@ -176,7 +187,7 @@ export class CliLogin {
         });
         child.stdin?.write("?");
       });
-      if (output === undefined) return undefined; // Keep any still-usable grant.
+      if (output === undefined) return new TemporaryLoginError(); // Keep any still-usable grant.
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
       if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= MAX_GRANT_SECONDS) {
         const now = performance.now();
@@ -185,7 +196,8 @@ export class CliLogin {
         this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
         return token;
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof TemporaryLoginError) return error;
       // Before confirmation the helper has not checked the saved session.
       if (confirmedAt === undefined) return undefined;
       // Subprocess diagnostics may contain credentials.

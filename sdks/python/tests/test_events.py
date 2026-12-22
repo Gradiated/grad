@@ -373,6 +373,41 @@ class WaitEventsTests(unittest.TestCase):
                 self.assertEqual(sender.paths().count(status), 2)
                 self.assertEqual(sender.sent[-1].query["cursor"], ["after"])
 
+    def test_history_detects_a_second_resume(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        metric = next(event for event in EVENTS if event["type"] == "metric")
+        client, sender, _ = make_client({
+            status: [run_with(status="stopped_budget"), run_with(status="stopped_balance"), run_with(status="running")],
+            f"{status}/events": [
+                {"status": "running", "data": [metric], "next_cursor": "more"},
+                {"status": "queued", "data": []},
+                sse_reply(frame(EVENTS[-1])),
+            ],
+        })
+        with client:
+            run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(sender.sent[-1].headers.get("last-event-id"), str(metric["seq"]))
+
+    def test_history_page_timeout_restarts_after_callback(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, _, clock = make_client({
+            status: FINAL_RUN,
+            f"{status}/events": [
+                {"data": EVENTS[:1], "next_cursor": "more"},
+                {**PAGE, "data": EVENTS[-1:]},
+            ],
+        }, timeout=1)
+        seen: list[grad.RunEvent] = []
+
+        def receive(event: grad.RunEvent) -> None:
+            seen.append(event)
+            clock.now += 1.5
+
+        with client:
+            client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=receive, progress=False)
+        self.assertEqual([event.seq for event in seen], [EVENTS[0]["seq"], EVENTS[-1]["seq"]])
+
     def test_resumed_history_keeps_following_when_refresh_is_busy(self) -> None:
         status = f"GET /v1/runs/{RID}"
         client, sender, clock = make_client({

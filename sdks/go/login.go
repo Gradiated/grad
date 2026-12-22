@@ -18,7 +18,11 @@ import (
 // Local failures and a confirmed, empty EXIT_UNAVAILABLE preserve the cache.
 var errTemporaryLogin = errors.New("temporary CLI login outage")
 
-func loginError() error {
+// An absent or incompatible helper also preserves the cache, but waiting
+// longer cannot make that installation usable.
+var errLoginSetup = errors.New("CLI login helper unavailable")
+
+func loginError() *GradError {
 	return &GradError{Code: "login_unavailable", Message: "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."}
 }
 
@@ -78,8 +82,12 @@ func cachedLogin(renew func() (string, time.Time, error)) (func(context.Context,
 						delete(denied, grant)
 					}
 				}
-				if _, rejected := denied[fresh]; rejected || err == errTemporaryLogin || (err == nil && !now.Before(expiry)) {
-					flight.err = loginError()
+				if _, rejected := denied[fresh]; rejected || err == errTemporaryLogin || err == errLoginSetup || (err == nil && !now.Before(expiry)) {
+					failure := loginError()
+					if err == errTemporaryLogin {
+						failure.Cause = errTemporaryLogin
+					}
+					flight.err = failure
 				} else {
 					token, expiresAt = fresh, expiry
 					flight.err = err
@@ -134,6 +142,7 @@ type loginOutput struct {
 	cancel      context.CancelFunc
 	data        bytes.Buffer
 	confirmedAt time.Time
+	badProbe    bool
 	complete    bool
 	overflow    bool
 }
@@ -148,7 +157,8 @@ func (out *loginOutput) ReadFrom(src io.Reader) (int64, error) {
 
 func (out *loginOutput) Write(p []byte) (int, error) {
 	if out.input != nil {
-		if !bytes.Equal(p, []byte("+")) || !time.Now().Before(out.deadline) || !out.timer.Stop() {
+		out.badProbe = !bytes.Equal(p, []byte("+"))
+		if out.badProbe || !time.Now().Before(out.deadline) || !out.timer.Stop() {
 			// Returning a copy error alone leaves cmd.Run waiting for the helper.
 			out.cancel()
 			out.input.Close()
@@ -374,6 +384,11 @@ func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) 
 
 func loginResult(out *loginOutput, err error) (string, time.Time, error) {
 	if out == nil || out.confirmedAt.IsZero() {
+		var exit *exec.ExitError
+		if (out != nil && out.badProbe) || (errors.As(err, &exit) && exit.ExitCode() == 2) ||
+			errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			return "", time.Time{}, errLoginSetup
+		}
 		return "", time.Time{}, errTemporaryLogin
 	}
 	if out.overflow {

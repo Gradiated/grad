@@ -424,6 +424,18 @@ async fn redirects_same_origin_get_only() {
 }
 
 #[tokio::test]
+async fn expired_wait_does_not_start_a_status_request() {
+    let srv = MockServer::start(|_| Reply::json(200, run_json("r", "completed")));
+    let c = client(&srv.url);
+    let opts = fast_wait().timeout(Duration::ZERO);
+    assert!(matches!(
+        c.runs().wait("r", &opts).await,
+        Err(Error::WaitTimeout { .. })
+    ));
+    assert!(srv.requests().is_empty());
+}
+
+#[tokio::test]
 async fn poll_timeouts_include_pending_login() {
     let c = Client::builder()
         .ignore_env(true)

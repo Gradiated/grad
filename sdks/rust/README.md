@@ -151,6 +151,8 @@ Explicit API keys, environment keys and saved profile keys take precedence over 
 
 The HTTP timeout starts after CLI login renewal. To bound the entire call, including login and retries, wrap the SDK future in `tokio::time::timeout`. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry while the operating system finishes a stalled lookup. Each process can have up to 16 login workers, including stalled lookups. At capacity, requests can still use a valid cached grant. Requests that need a new grant fail until a worker finishes. A confirmed helper has a separate 65 seconds to save the renewed login. A shared renewal can finish after the caller times out.
 
+Polling waits use one deadline for login, status requests, backoff and any final artifact fetch. A zero timeout returns `Error::WaitTimeout` before the first request. Use `get` for a single status check. If an import finishes at the deadline, you can fetch its artifact separately.
+
 Requests default to a 60 s per-attempt timeout (downloads, uploads, and SSE streams use connect/idle timeouts) and retry twice with jittered backoff on `408`, `429`, and `5xx`, reusing one `Idempotency-Key` per `POST`. A `Retry-After` over 60 s or `429 queue_limit` returns immediately.
 
 Every call returns `grad::Result<T>`. `grad::Error` maps each problem to a typed variant (`Authentication`, `PermissionDenied`, `NotFound`, `Conflict`, `Validation`, `RateLimit`, `QueueLimit`, `FeatureUnavailable`, `InferenceUnavailable`, `Server`, `TrainerOp`, `Connection`, `Timeout`, `ChecksumMismatch`, ...) carrying `code`, `detail`, and `request_id`.

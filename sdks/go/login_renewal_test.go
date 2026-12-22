@@ -28,6 +28,63 @@ func TestRenewalFallback(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
+	t.Run("poll retries only temporary renewal failures", func(t *testing.T) {
+		for _, state := range []string{"outage", "broken-pipe", "invalid", "denied"} {
+			set(state)
+			login, _ := cliLogin(os.Getenv("TEST_GRAD_URL"), "work", "fixture-session")
+			sleeps := 0
+			c := NewClient(WithSleep(func(context.Context, time.Duration) error {
+				sleeps++
+				if sleeps > 1 {
+					t.Fatal("unexpected second retry")
+				}
+				set("early")
+				return nil
+			}))
+			err := c.poll(ctx, newWaitConfig(nil), "login", func(ctx context.Context) (string, bool, error) {
+				token, err := login(ctx, "")
+				if err != nil && !definite(err) {
+					t.Fatal("pre-send failure consumed a sequence")
+				}
+				return "", token != "", err
+			})
+			if state == "outage" || state == "broken-pipe" {
+				if err != nil || sleeps != 1 {
+					t.Fatalf("%s: sleeps=%d, err=%v", state, sleeps, err)
+				}
+			} else if err == nil || sleeps != 0 {
+				t.Fatalf("%s: expected immediate refusal", state)
+			}
+		}
+	})
+	t.Run("stream retries a temporary outage before opening", func(t *testing.T) {
+		set("outage")
+		config := DefaultConfigPath(os.Getenv)
+		if err := os.MkdirAll(filepath.Dir(config), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(config, []byte(`{"default_profile":"work","profiles":{"work":{"base_url":"https://training.example","oauth_session_id":"fixture-session"}}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sleeps := 0
+		c := NewClient(WithEnv(func(key string) string {
+			if key == "XDG_CONFIG_HOME" {
+				return home
+			}
+			return ""
+		}), WithSleep(func(context.Context, time.Duration) error {
+			sleeps++
+			set("denied")
+			return nil
+		}))
+		for _, err := range c.Runs.Events(ctx, "run", EventsOptions{Follow: true}) {
+			if err == nil || isTransient(err) || sleeps != 1 {
+				t.Fatalf("expected refusal after one retry, sleeps=%d, err=%v", sleeps, err)
+			}
+			return
+		}
+		t.Fatal("missing stream error")
+	})
 	t.Run("grant delivery failed", func(t *testing.T) {
 		set("broken-pipe")
 		if _, _, err := exchangeLogin(os.Getenv("TEST_GRAD_URL"), "work", "fixture-session"); err != errTemporaryLogin {
@@ -178,6 +235,12 @@ func TestLoginFromHomeAndRoot(t *testing.T) {
 }
 
 func TestLoginBeforeConfirmation(t *testing.T) {
+	if _, _, err := loginResult(&loginOutput{badProbe: true}, context.DeadlineExceeded); err != errLoginSetup {
+		t.Fatal("malformed handshake should not be retried")
+	}
+	if _, _, err := loginResult(nil, exec.ErrNotFound); err != errLoginSetup {
+		t.Fatal("missing CLI should not be retried")
+	}
 	root := t.TempDir()
 	checkout := filepath.Join(root, "checkout")
 	for _, dir := range []string{checkout, filepath.Join(checkout, "bin"), root} {
@@ -198,8 +261,8 @@ func TestLoginBeforeConfirmation(t *testing.T) {
 	if out == nil || err == nil || !out.confirmedAt.IsZero() {
 		t.Fatal("expected helper to exit before confirmation")
 	}
-	if _, _, err := exchangeLogin("https://training.example", "work", "fixture-session"); err != errTemporaryLogin {
-		t.Fatal("startup failure must preserve a usable grant")
+	if _, _, err := exchangeLogin("https://training.example", "work", "fixture-session"); err != errLoginSetup {
+		t.Fatal("incompatible CLI should preserve the grant without retrying")
 	}
 }
 

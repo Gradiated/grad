@@ -1195,7 +1195,12 @@ class Runs(_Resource):
         trail = CursorTrail(f"GET /v1/runs/{run_id}/events")
         cursor: str | None = None
         while True:
-            with self._client._transport.poll_deadline(deadline):
+            # A stalled page must not hold a known result for the full wait.
+            # Callbacks and earlier pages only count against the overall deadline.
+            page_deadline = deadline
+            if deadline is not None:
+                page_deadline = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
+            with self._client._transport.poll_deadline(page_deadline):
                 page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
             if deadline is not None and not isinstance(page, dict):
                 # A proxy can return an SSE body even for a JSON replay.
@@ -1210,8 +1215,11 @@ class Runs(_Resource):
                     return
                 # The run finished again during the refresh. Drain the remaining
                 # history, including events appended after the old last page.
-                on_resume = None
-                nxt: str | None = trail.follow(page.get("next_cursor"), data, allow_empty=True) or page.get("tail_cursor")
+                # A second stop can itself be resumed on a later page.
+                after = page.get("next_cursor") or page.get("tail_cursor")
+                if not page.get("next_cursor") and after == cursor:
+                    return
+                nxt: str | None = trail.follow(after, data, allow_empty=True)
             else:
                 nxt = trail.follow(page.get("next_cursor"), data)
             if nxt is None:
@@ -1445,10 +1453,7 @@ class Runs(_Resource):
             while True:
                 replay = terminal()
                 if replay:
-                    # Even a server that ignores Accept and keeps streaming
-                    # must not hold a known result for the full wait budget.
-                    end = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
-                    events = self._event_pages(run_id, end, refresh_resumed)
+                    events = self._event_pages(run_id, deadline, refresh_resumed)
                 else:
                     events = self._follow_events(run_id, deadline, last_seq)
                 try:
@@ -1674,6 +1679,12 @@ class Artifacts(_Resource):
             return self._poll_read(lambda: self.get(artifact_id), deadline, backoff)
         except PollExpired:
             budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+            if job is not None and job.status == "completed" and job.artifact_id:
+                raise WaitTimeoutError(
+                    f"Artifact import {import_id} completed, but fetching artifact {job.artifact_id} "
+                    f"exceeded the {budget:g}s wait budget. Call client.artifacts.get() to retrieve it.",
+                    resource=job,
+                ) from None
             status = job.status if job else "unknown"
             raise WaitTimeoutError(
                 f"Timed out waiting for artifact import {import_id} after {budget:g}s (last status: {status}).",

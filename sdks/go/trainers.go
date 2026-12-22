@@ -1564,6 +1564,10 @@ func (t *Trainer) send() {
 // definite reports a refusal the server answered (4xx other than 408/429): the op was not
 // created and its seq is still free.
 func definite(err error) bool {
+	// Renewal failed before sending the op, so its sequence is still free.
+	if errors.Is(err, errTemporaryLogin) {
+		return true
+	}
 	var api *APIError
 	if errors.As(err, &api) {
 		return api.Status >= 400 && api.Status < 500 && api.Status != http.StatusRequestTimeout && api.Status != http.StatusTooManyRequests

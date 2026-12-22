@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
+import { canReconnect, pollUntil } from "../src/polling.js";
 import { CliLogin } from "../src/login.js";
 import { createLookup, libraryPaths, searchPath } from "../src/cli-lookup.js";
 import { lookupProgram } from "../src/lookup-program.js";
@@ -676,6 +677,35 @@ it.skipIf(process.platform === "win32")("serves short requests while one proacti
   } finally {
     timers.mockRestore();
     writeFileSync(state + ".continue", "");
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform === "win32")("retries temporary renewal outages during polling and initial stream opens", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-poll-"));
+  const state = join(home, "exchange");
+  const url = "https://training.example";
+  try {
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", url);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    for (const failure of ["outage", "broken-pipe", "invalid", "denied"]) {
+      const login = new CliLogin(url, "work", "fixture-session");
+      writeFileSync(state, failure);
+      const retry = failure === "outage" || failure === "broken-pipe";
+      const error = await login.token().catch((err: unknown) => err);
+      expect(error).toMatchObject({ code: "login_unavailable" });
+      expect(canReconnect(error, false)).toBe(retry);
+      expect(canReconnect(error, true)).toBe(retry);
+
+      const sleep = vi.fn(async () => { writeFileSync(state, "early"); });
+      const wait = pollUntil("grant", () => login.token(), () => true, { timeoutMs: 2000 }, { sleep, now: Date.now });
+      if (retry) await expect(wait).resolves.toBe("grada_near");
+      else await expect(wait).rejects.toMatchObject({ code: "login_unavailable" });
+      expect(sleep).toHaveBeenCalledTimes(retry ? 1 : 0);
+    }
+  } finally {
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   }
