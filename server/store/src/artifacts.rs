@@ -68,6 +68,55 @@ impl Store {
             .transpose()
     }
 
+    /// Serving can read releases under artifacts/ only. Pin a verified trainer
+    /// export on first publish, including exports created before this change.
+    pub async fn pin_serving_release(
+        &self,
+        workspace: &str,
+        id: &str,
+        source: &str,
+        digest: &[u8; 32],
+    ) -> Result<String, StoreError> {
+        let ws = crate::workspace_key(workspace);
+        let sha = hex::encode(digest);
+        let dest = format!("artifacts/{ws}/{sha}");
+        if source == dest {
+            return Ok(dest);
+        }
+        if !source.starts_with(&format!("ws/{ws}/jobs/")) {
+            return Err(StoreError::InvalidRecord);
+        }
+
+        let mut client = self.db().await?;
+        let tx = client.transaction().await?;
+        let row = tx
+            .query_opt(
+                "SELECT storage_key FROM grad_artifacts WHERE workspace_id=$1 AND id=$2
+             AND kind='release' AND sha256=$3 FOR UPDATE",
+                &[&workspace, &id, &sha],
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let current: &str = row.try_get(0)?;
+        if current == dest {
+            // A concurrent publication already pinned this release.
+            return Ok(dest);
+        }
+        if current != source {
+            return Err(StoreError::Conflict);
+        }
+
+        crate::maintenance::protect_blob(&tx, &dest).await?;
+        self.objects()?.copy(source, &dest).await?;
+        tx.execute(
+            "UPDATE grad_artifacts SET storage_key=$3 WHERE workspace_id=$1 AND id=$2",
+            &[&workspace, &id, &dest],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(dest)
+    }
+
     pub(crate) fn resolve_artifact_key(
         &self,
         workspace: &str,

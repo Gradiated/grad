@@ -3243,6 +3243,62 @@ async fn cancelled_training_can_report_usage_once_without_extending_its_lease() 
 }
 
 #[tokio::test]
+async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
+    use sha2::{Digest, Sha256};
+
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let objects = s.objects().unwrap();
+    let bytes = b"exported encoder";
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let sha = hex::encode(digest);
+    let source = queue::job_blob("w", "trainer", 1, &sha);
+    let dest = format!("artifacts/w/{sha}");
+    let client = s.client().await.unwrap();
+    client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
+        VALUES ('export','w','release','model','embedding',$1,$2,$3,'search','1','encoder_safetensors',now())",
+        &[&source, &sha, &(bytes.len() as i64)]).await.unwrap();
+    drop(client);
+
+    // A failed copy must leave the export downloadable at its original key.
+    assert!(s
+        .pin_serving_release("w", "export", &source, &digest)
+        .await
+        .is_err());
+    assert_eq!(
+        s.artifact_key("w", "export").await.unwrap().unwrap(),
+        source
+    );
+    objects.put(&source, bytes.to_vec()).await.unwrap();
+    assert!(s
+        .pin_serving_release("other", "export", &source, &digest)
+        .await
+        .is_err());
+    assert!(s
+        .pin_serving_release("w", "export", &source, &[0; 32])
+        .await
+        .is_err());
+    assert!(s
+        .pin_serving_release("w", "other", &source, &digest)
+        .await
+        .is_err());
+    assert!(objects.head(&dest).await.is_err());
+
+    let pin = || s.pin_serving_release("w", "export", &source, &digest);
+    let (a, b) = tokio::join!(pin(), pin());
+    assert_eq!(a.unwrap(), dest);
+    assert_eq!(b.unwrap(), dest);
+    objects.delete(&source).await.unwrap();
+    assert_eq!(s.artifact_key("w", "export").await.unwrap().unwrap(), dest);
+    assert_eq!(pin().await.unwrap(), dest);
+    assert_eq!(objects.get(&dest).await.unwrap(), bytes);
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_bytes() {
     let Some(db) = Database::new().await else {
         return;

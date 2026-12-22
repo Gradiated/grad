@@ -80,9 +80,10 @@ async fn resolve(
         ));
     }
     // A name can be moved to another release. Resolve the storage object by immutable ID.
+    let release_id = artifact["id"].as_str().ok_or_else(Problem::internal)?;
     let key = s
         .store
-        .artifact_key(&ws, artifact["id"].as_str().ok_or_else(Problem::internal)?)
+        .artifact_key(&ws, release_id)
         .await?
         .ok_or_else(missing)?;
     let objects = s.store.objects()?;
@@ -102,10 +103,14 @@ async fn resolve(
         bytes += chunk.len() as u64;
         digest.update(chunk);
     }
-    let sha = digest.finalize();
+    let sha: [u8; 32] = digest.finalize().into();
     if artifact["sha256"] != hex::encode(sha) {
         return Err(mismatch());
     }
+    let key = s
+        .store
+        .pin_serving_release(&ws, release_id, &key, &sha)
+        .await?;
     let url = match objects.signed_get_for(&key, 900).await? {
         Some(url) => url,
         None => crate::uploads::get_url(&s, &key).await?,
