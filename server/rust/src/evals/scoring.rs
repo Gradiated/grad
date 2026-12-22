@@ -752,7 +752,11 @@ impl Scorers {
     }
 
     async fn validator(&self, name: &str, response: &str, reference: Option<&str>) -> Result<f64> {
-        let stripped = if reference.is_some_and(|s| s.contains("<think>")) {
+        // The Python choice and numeric graders handle both complete and
+        // prompt-opened traces. Stripping twice can cut into the answer.
+        let stripped = if matches!(name, "choice" | "math_equivalence" | "final_number")
+            || reference.is_some_and(|s| s.contains("<think>"))
+        {
             response
         } else {
             strip_think(response)
@@ -925,6 +929,47 @@ mod tests {
             ),
             Some(Duration::from_secs(300))
         );
+    }
+
+    #[tokio::test]
+    async fn graders_consume_the_reasoning_prefix_once() {
+        let scorers = Scorers::new(&[], Duration::ZERO).unwrap();
+        for (name, output, reference, expected) in [
+            ("choice", "Answer: B\n</think>\n\nAnswer: C", "C", 1.),
+            ("choice", "Answer: B\n</think>\n\nAnswer: C", "B", 0.),
+            ("final_number", "42\n</think>\n", "42", 0.),
+            ("math_equivalence", "\\boxed{7}\n</think>\n4", "4", 1.),
+            ("choice", "Answer: A ...</think> Answer: B", "B", 0.),
+            (
+                "choice",
+                "B. Note the </think> tag closes reasoning.",
+                "B",
+                1.,
+            ),
+            ("choice", "<think>Answer: B", "B", 0.),
+            (
+                "math_equivalence",
+                r"\boxed{4}. The tag </think> closes reasoning.",
+                "4",
+                1.,
+            ),
+            ("choice", "Answer: B</think>C", "work</think>C", 1.),
+            ("choice", "Answer: C</think>B", "work</think>C", 0.),
+            (
+                "math_equivalence",
+                r"<think>work</think>\boxed{4}. The tag </think> closes reasoning.",
+                "4",
+                1.,
+            ),
+        ] {
+            assert_eq!(
+                scorers
+                    .validator(name, output, Some(reference))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

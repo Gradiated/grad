@@ -10,8 +10,8 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 
-from graders.sdk import ifeval_score, math_equivalence_matches
-from graders.trainer import choice_matches, final_number_matches
+from graders.sdk import _raw_answer, ifeval_score, math_equivalence_matches
+from graders.trainer import ANSWER_VALIDATORS, answer_reference, choice_matches, final_number_matches
 
 CHECKS = {
     "choice": choice_matches,
@@ -26,7 +26,13 @@ if "--ready" in sys.argv[2:]:
 for line in sys.stdin:
     try:
         name, output, reference = json.loads(line)
-        reply = json.dumps(float(CHECKS[name](output, reference)), allow_nan=False)
+        if name in ANSWER_VALIDATORS and reference:
+            output = _raw_answer(output, reference)
+            reference = answer_reference(reference)
+        if name in ANSWER_VALIDATORS and (not reference or not output):
+            reply = "0.0"
+        else:
+            reply = json.dumps(float(CHECKS[name](output, reference)), allow_nan=False)
     except Exception:
         # Keep the protocol aligned without echoing the row or exception.
         reply = "null"
