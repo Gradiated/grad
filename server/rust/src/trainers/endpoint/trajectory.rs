@@ -20,16 +20,23 @@ pub(super) fn count(tensor: &Value) -> Result<usize> {
     Ok(bytes(tensor)?.len() / 4)
 }
 
-fn matches_without_name((stored, sent): (&Value, &Value)) -> bool {
+fn matches_inkling_replay((stored, sent): (&Value, &Value)) -> bool {
     if stored == sent {
         return true;
     }
-    if stored["role"] != "assistant" || !stored["name"].is_string() || sent.get("name").is_some() {
+    if stored["role"] != "assistant" || sent["role"] != "assistant" {
         return false;
     }
-    let mut unnamed = stored.clone();
-    unnamed.as_object_mut().unwrap().remove("name");
-    unnamed == *sent
+    // Clients can omit the display name and the empty channel used to
+    // disambiguate literal </think> text. Never infer nonempty reasoning.
+    let mut replay = sent.clone();
+    if replay["name"].is_null() && stored["name"].is_string() {
+        replay["name"] = stored["name"].clone();
+    }
+    if replay["reasoning_content"].is_null() && stored["reasoning_content"] == "" {
+        replay["reasoning_content"] = json!("");
+    }
+    replay == *stored
 }
 
 impl History {
@@ -57,7 +64,7 @@ impl History {
             }
             let exact = turn.messages.starts_with(prior);
             if !(exact
-                || turn.inkling && prior.iter().zip(&turn.messages).all(matches_without_name))
+                || turn.inkling && prior.iter().zip(&turn.messages).all(matches_inkling_replay))
             {
                 continue;
             }
