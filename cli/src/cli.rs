@@ -1620,7 +1620,7 @@ Examples:
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Count runs per status (optionally of the runs --search matches)
+    /// Count managed runs per status across all workspace projects, optionally filtered by --search
     Counts {
         /// Only names containing this text (any case), or this exact id
         #[arg(long, value_name = "TEXT")]

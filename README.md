@@ -267,6 +267,8 @@ grad runs list --all-projects
 grad projects move run_123 "Default project"
 ```
 
+`grad runs counts` counts managed runs across all projects in the workspace, even in a linked directory. Use `--search` to narrow the counts by name or ID.
+
 Moving a run requires `runs:write`. Grad resolves the destination name during the move without a separate lookup. With `--json`, the result includes the stored name in `data.project`.
 
 Grad migrates existing runs to an ordinary project named **Default project**. In an empty workspace, the first run without a selection creates **Default project**. If you create a named project first, that is the only project. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. If the folder or environment names a project missing from this workspace, listing warns and shows all runs. Explicit filters and submissions still require a matching project. If the server cannot filter an implicit selection, listing warns and shows all runs. Plans and submissions preserve that selection during rolling upgrades. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to allow plans and submissions without the implicit project if the lookup returns 404 or 501. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.

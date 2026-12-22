@@ -8629,6 +8629,48 @@ fn workspace_project_cli() {
 }
 
 #[test]
+fn workspace_project_page_hints_keep_the_effective_scope() {
+    let sb = Sandbox::new("projects-pages");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" if r.query().contains("name=Missing") => {
+            Reply::json(200, json!({"projects":[]}))
+        }
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp A"}]})),
+        "/v1/runs" | "/v1/trainers" => {
+            let mut item = if r.path() == "/v1/runs" {
+                run_obj("run_1", "first", "queued")
+            } else {
+                trainer_obj("trn_1", "first", "ready")
+            };
+            item["project_id"] = "p".into();
+            Reply::json(200, json!({"data":[item],"next_cursor":"page2"}))
+        }
+        _ => handler(r),
+    });
+
+    for kind in ["managed", "interactive"] {
+        for (link, extra, hint) in [
+            ("Exp A", vec![], "'--project=Exp A'"),
+            ("Exp A", vec!["--all-projects"], "--all-projects"),
+            ("Missing", vec![], "--all-projects"),
+            ("Missing", vec!["--project", "Exp A"], "'--project=Exp A'"),
+        ] {
+            let mut cmd = sb.grad(Some(&srv.url));
+            cmd.env("GRAD_PROJECT", link);
+            let result = run(cmd, &[vec!["runs", "list", "--kind", kind], extra].concat());
+            expect(&result, 0);
+            assert!(
+                result
+                    .stderr
+                    .contains(&format!("more: --cursor page2 {hint}")),
+                "{kind} {link}: {}",
+                result.stderr
+            );
+        }
+    }
+}
+
+#[test]
 fn workspace_project_move_uses_the_server_resolved_name() {
     let sb = Sandbox::new("projects-move");
     let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
