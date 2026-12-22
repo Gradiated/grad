@@ -24,7 +24,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ._errors import GradAPIError, GradError
+from ._errors import GradAPIError, GradConfigError, GradError
 from ._transport import RETRY_STATUSES
 from .contracts import Contract, ContractCheck, ContractMismatch, DeployedModelError, contract_from_version
 from .deploy import ModelVersion
@@ -125,15 +125,15 @@ class Slots:
                 self._limit = limit
                 self._cond.notify_all()
 
-    def acquire(self, deadline: float | None = None) -> float:
+    def acquire(self, *, deadline: float | None = None) -> float:
         """Only inference calls exclude time queued behind other calls."""
         started = time.monotonic()
         with self._cond:
             while self._used >= self._limit:
-                remaining = None if deadline is None else deadline - time.monotonic()
-                if remaining is not None and remaining <= 0:
+                left = None if deadline is None else deadline - time.monotonic()
+                if left is not None and left <= 0:
                     raise TimeoutError("timed out waiting for a request slot")
-                self._cond.wait(remaining)
+                self._cond.wait(None if left is None else min(left, threading.TIMEOUT_MAX))
             self._used += 1
         return time.monotonic() - started if deadline is None else 0.0
 
@@ -177,9 +177,14 @@ def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
 
 def timed_request(
     http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots,
+    attempt_timeout: float | None = None,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
     the deadline adjusted for time spent waiting for an inference slot.
+
+    With an explicit ``attempt_timeout``, run a single transport attempt with that
+    per-phase timeout. The deadline includes slot acquisition and there is no
+    background drain or implicit retry. The defaults below are for inference.
 
     httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
     trickling body could outlast them: the request runs on its own thread, the caller stops
@@ -190,26 +195,29 @@ def timed_request(
     :data:`MAX_DRAINING` drain places if one is free and finishes in the background, so its
     connection returns to the pool warm (closing it would make the next call pay a new TCP and
     TLS handshake, which from far away needn't fit in a router's deadline). Without a place it
-    is stopped at once. Either way its socket is shut down when its time is up, so the thread
-    ends; only a connection still being opened can't be stopped early, and its connect times
-    out by the same limit.
+    is stopped at once. Cancellation shuts down an exclusively held HTTP/1.1 socket
+    when available. Connection setup (including TLS) can continue until its phase
+    timeout. Custom transports must honor timeouts. HTTP/2 multiplexes requests
+    on a single socket, so timed calls reject it before sending request headers.
 
     A request sent on a reused connection that fails before any answer (the server, a NAT or a
     load balancer had dropped it) is sent once more at once, on a new connection, while the
     caller still waits: inference requests are idempotent, and httpx retries no POST itself.
     The server may have read the request before dropping the connection, so this can, rarely,
     run it twice."""
-    deadline += slots.acquire(deadline if method == "GET" else None)
+    # Polling and metadata reads count queue time against their deadlines.
+    bounded_queue = method == "GET" or attempt_timeout is not None
+    deadline += slots.acquire(deadline=deadline if bounded_queue else None)
     outcome: dict[str, Any] = {}
     lock = threading.Lock()
     state: dict[str, Any] = {
         "abandoned": False, "killed": False, "closing": False, "done": False,
-        "drain": False, "timer": None, "response": None, "extensions": None,
+        "drain": False, "timer": None, "response": None, "pending": None,
     }
     if deadline - time.monotonic() <= 0:
         slots.release()
         raise TimeoutError("timed out")
-    limit = deadline + DRAIN_GRACE
+    limit = deadline + DRAIN_GRACE if attempt_timeout is None else deadline
 
     def kill() -> None:
         """Stop the request: shut its connection's socket down, which unblocks any read or write."""
@@ -217,36 +225,62 @@ def timed_request(
             state["killed"] = True
             if state["closing"] or state["done"]:
                 return  # The connection is back in the pool, or about to be: not ours to close.
-            resp, extensions = state["response"], state["extensions"]
-            stream = resp.extensions.get("network_stream") if resp is not None else _pending_stream(http, extensions)
-            _shutdown_stream(stream)
+            resp = state["response"]
+            if resp is not None:
+                if resp.http_version in ("HTTP/1.0", "HTTP/1.1"):
+                    _shutdown_stream(resp.extensions.get("network_stream"))
+            elif state["pending"] is not None:
+                _shutdown_stream(_pending_stream(http, state["pending"]))
 
     def send() -> httpx.Response:
         """Send the request; once more, at once, if a reused connection turns out to have been
         dropped before any answer."""
         for attempt in range(2):
             used = {"traced": False, "connected": False}
+            setup_stream: Any = None
 
             def trace(event: str, info: Mapping[str, Any]) -> None:
+                nonlocal setup_stream
                 used["traced"] = True
                 used["connected"] |= ".connect_" in event  # connect_tcp, connect_unix_socket, socks.connect_tcp
-                if state["killed"]:  # Stopped while connecting: never write the request.
+                if event.endswith((".connect_tcp.complete", ".connect_unix_socket.complete", ".start_tls.complete")):
+                    setup_stream = info.get("return_value")
+                elif event.endswith(".send_request_headers.started"):
+                    if event.startswith("http2."):
+                        raise GradConfigError("Deadline-bound requests require an HTTP/1.1 transport. Disable HTTP/2.")
+                    # Pool assignment alone doesn't mean we own this connection.
+                    # HTTP/1.1 has now claimed it exclusively for this request.
+                    with lock:
+                        if state["killed"]:
+                            raise TimeoutError("timed out")
+                        if event.startswith("http11."):
+                            state["pending"] = request
+                elif event.endswith(".response_closed.started"):
+                    with lock:
+                        state["pending"] = None
+                elif state["killed"] and event.endswith((
+                    ".connect_tcp.started", ".connect_unix_socket.started", ".start_tls.started",
+                )):
+                    # Between connect and TLS the pool cannot yet close the raw stream.
+                    if event.endswith(".start_tls.started") and setup_stream is not None:
+                        setup_stream.close()
                     raise TimeoutError("timed out")
 
             left = limit - time.monotonic()
             if left <= 0 or state["killed"]:
                 raise TimeoutError("timed out")
             request = http.build_request(
-                method, url, headers=headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
+                method, url, headers=headers, content=content, timeout=httpx.Timeout(left if attempt_timeout is None else attempt_timeout),
+                extensions={"trace": trace},
             )
-            with lock:
-                state["extensions"] = request.extensions
             try:
                 return http.send(request, stream=True)
             except STALE_CONNECTION_ERRORS:
                 reused = used["traced"] and not used["connected"]
-                if attempt or not reused or state["abandoned"] or time.monotonic() >= deadline:
+                if attempt_timeout is not None or attempt or not reused or state["abandoned"] or time.monotonic() >= deadline:
                     raise
+            finally:
+                setup_stream = None
         raise AssertionError("unreachable")
 
     def run() -> None:
@@ -254,23 +288,30 @@ def timed_request(
             resp = send()
             try:
                 with lock:
+                    state["pending"] = None
                     state["response"] = resp
+                    state["closing"] = resp.is_closed
                 if resp.is_stream_consumed:  # Already read (a mock transport).
                     outcome["value"] = resp
                     return
+                if resp.is_closed:
+                    raise httpx.ReadError("Response closed before its body was read", request=resp.request)
+                body = bytearray()
                 try:
-                    body = bytearray()
-                    for chunk in resp.iter_raw():
+                    # iter_raw() closes on exhaustion. Keep ownership until the
+                    # finally block marks the socket off limits to kill().
+                    assert isinstance(resp.stream, httpx.SyncByteStream)
+                    for chunk in resp.stream:
                         body += chunk
                         if state["killed"] or time.monotonic() >= limit:
                             raise TimeoutError("timed out")
-                    # The copy decodes the raw bytes using the original headers.
                     outcome["value"] = httpx.Response(
                         resp.status_code, headers=resp.headers, content=bytes(body), request=resp.request, extensions=resp.extensions
                     )
-                except (httpx.TransportError, httpx.DecodingError):
-                    # An optional manifest can be absent. Its 403/404 still
-                    # matters when the server truncates the error message.
+                except (httpx.TransportError, httpx.DecodingError) as exc:
+                    exc.request = resp.request
+                    # Polls need status and Retry-After even on a truncated error
+                    # body. Optional metadata also relies on the 403/404 status.
                     if method != "GET" or resp.is_success or time.monotonic() >= deadline:
                         raise
                     outcome["value"] = httpx.Response(resp.status_code, headers=resp.headers, content=b"", request=resp.request)
@@ -296,12 +337,17 @@ def timed_request(
     except BaseException:
         slots.release()
         raise
-    worker.join(max(0.0, deadline - time.monotonic()))
+    # Platform locks limit individual waits even for a finite deadline.
+    while worker.is_alive():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        worker.join(min(remaining, threading.TIMEOUT_MAX))
     if worker.is_alive():
         # The caller gives up now; the request drains if a place is free, else it stops.
         with lock:
             state["abandoned"] = True
-            drain = not state["done"] and slots.try_drain()
+            drain = attempt_timeout is None and not state["done"] and slots.try_drain()
             state["drain"] = drain
             if drain:
                 state["timer"] = timer = threading.Timer(max(0.0, limit - time.monotonic()), kill)
@@ -316,18 +362,22 @@ def timed_request(
     return outcome["value"], deadline
 
 
-def _pending_stream(http: httpx.Client, extensions: Any) -> Any:
-    """The network stream of the pooled connection carrying the request whose extensions are
-    ``extensions`` before its response arrives (httpcore internals; ``None`` when it can't be
-    found: another transport, or no connection yet)."""
-    if extensions is None:
-        return None
+def _pending_stream(http: httpx.Client, request: httpx.Request) -> Any:
+    """Find a claimed HTTP/1.1 stream before response headers arrive, if using httpcore."""
     try:
-        pool = http._transport._pool  # type: ignore[attr-defined]
+        # Select the same mount as HTTPX, including environment proxies.
+        transport = http._transport_for_url(request.url)
+        pool = transport._pool  # type: ignore[attr-defined]
         for pending in list(pool._requests):
-            if pending.request.extensions is extensions:
-                connection = getattr(pending.connection, "_connection", None)
-                return getattr(connection, "_network_stream", None)
+            if pending.request.extensions is request.extensions:
+                # A forwarding proxy wraps the HTTP connection one level deeper.
+                connection = pending.connection
+                for _ in range(3):
+                    stream = getattr(connection, "_network_stream", None)
+                    if stream is not None:
+                        return stream
+                    connection = getattr(connection, "_connection", None)
+                return None
     except Exception:  # noqa: BLE001 - best effort: the phase timeouts still bound the request
         return None
     return None

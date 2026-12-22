@@ -248,6 +248,8 @@ If the client has only a training login, `router.select()` raises `RouterError` 
 
 When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
 
+`client.imports.wait(id, timeout=seconds)` shares one deadline across status requests, dataset readiness checks, retries and polling delays. A zero or negative timeout now raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check. On timeout, `error.resource` holds the last known import job, or `None` if no status arrived.
+
 ## Errors
 
 All exceptions inherit from `grad.GradError`. HTTP errors subclass `grad.GradAPIError` and expose `status`, `code`, `detail`, and `request_id`:
