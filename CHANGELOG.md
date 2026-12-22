@@ -7,6 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.
 - Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
 
 ## [0.8.0] - 2026-12-22

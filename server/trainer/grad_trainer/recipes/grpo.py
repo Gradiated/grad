@@ -23,6 +23,7 @@ from ..config import TrainSpec
 from ..engine import AdamW, LoraEngine
 from ..errors import RecipeConfigError, RecipeDataError
 from ..losses import GRPOKL, PPO, Datum
+from ..multimodal import tokenize_multimodal
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
 from ..templates import decode_raw
@@ -236,6 +237,11 @@ class GRPOTask(TorchTask):
 
         self.skipped_records = 0
         self.truncated = 0
+        # Image prompts are never cut: one that does not fit is skipped whole and counted here.
+        self.skipped_media_over_context = 0
+        # Image prompts that fit at encoding but not a later, smaller sampler context.
+        self.rollout_media_skips = 0
+        self.observed_modalities: set[str] = {"text"}
         with setup_step("tokenize"):
             self.train_items = self._encode_items(train)
             self.eval_items = self._encode_items(held_out)
@@ -282,15 +288,25 @@ class GRPOTask(TorchTask):
                 add_generation_prompt=True,
                 enable_thinking=self.spec.thinking != "off",
             )
-            if rendered.media:
-                self.engine.close()
-                raise RecipeDataError("GRPO currently supports text-only records.")
             in_reasoning = rendered.segments[-1].text.endswith("<think>\n")
+            if rendered.media:
+                try:
+                    tok = tokenize_multimodal(rendered, self.engine.processor, self.tokenizer)
+                except Exception:
+                    self.engine.close()
+                    raise
+                prompt_ids = tok.input_ids.tolist()
+                if len(prompt_ids) > budget:
+                    self.skipped_media_over_context += 1
+                    continue
+                self.observed_modalities.update(m.kind for m in tok.media)
+                out.append({"prompt_ids": prompt_ids, "media": tok.media, "reference": ref, "in_reasoning": in_reasoning})
+                continue
             prompt_ids = self.tokenize(rendered, None).input_ids.tolist()
             if len(prompt_ids) > budget:
                 prompt_ids = prompt_ids[-budget:]
                 self.truncated += 1
-            out.append({"prompt_ids": prompt_ids, "reference": ref, "in_reasoning": in_reasoning})
+            out.append({"prompt_ids": prompt_ids, "media": (), "reference": ref, "in_reasoning": in_reasoning})
         return out
 
     def _answer(self, sample: dict[str, Any], opened: bool) -> str | None:
@@ -389,6 +405,7 @@ class GRPOTask(TorchTask):
         comp_tokens: list[int],
         comp_logprobs: list[float],
         advantage: float,
+        media: tuple[Any, ...] = (),
     ) -> Datum:
         p_len = len(prompt_ids)
         total = p_len + len(comp_tokens)
@@ -402,31 +419,59 @@ class GRPOTask(TorchTask):
         adv = np.zeros(total, dtype=np.float32)
         adv[p_len:] = float(advantage)
         adv[:1] = 0.0
-        return Datum(tokens=tokens, weights=weights, sampling_logprobs=slp, advantages=adv)
+        return Datum(tokens=tokens, weights=weights, sampling_logprobs=slp, advantages=adv, media=media)
 
-    def _rollout_prompts(self, items: Sequence[dict[str, Any]]) -> list[list[int]]:
+    def _rollout_prompts(self, items: Sequence[dict[str, Any]]) -> list[list[int] | None]:
         """Re-check the active sampler's context limit before sampling so a strict vLLM
-        worker restart with a smaller profiled KV cache clips prompts instead of raising."""
+        worker restart with a smaller profiled KV cache clips text prompts instead of raising.
+        An image prompt is never clipped (that could cut its image tokens): one that no longer
+        fits is returned as ``None`` and counted in ``rollout_media_skips``."""
         current_max_len = self.engine.sample_max_len()
-        if current_max_len < self.max_len:
-            budget = current_max_len - self.settings.max_tokens
-            if budget <= 0:
-                raise RecipeConfigError(
-                    f"GRPO max_tokens ({self.settings.max_tokens}) must be less than active sampler max_seq_len ({current_max_len})."
-                )
-            return [it["prompt_ids"][-budget:] if len(it["prompt_ids"]) > budget else it["prompt_ids"] for it in items]
-        return [it["prompt_ids"] for it in items]
+        if current_max_len >= self.max_len:
+            return [it["prompt_ids"] for it in items]
+        budget = current_max_len - self.settings.max_tokens
+        if budget <= 0:
+            raise RecipeConfigError(
+                f"GRPO max_tokens ({self.settings.max_tokens}) must be less than active sampler max_seq_len ({current_max_len})."
+            )
+        out: list[list[int] | None] = []
+        for it in items:
+            ids = it["prompt_ids"]
+            if len(ids) <= budget:
+                out.append(ids)
+            elif it.get("media"):
+                self.rollout_media_skips += 1
+                out.append(None)
+            else:
+                out.append(ids[-budget:])
+        return out
+
+    def _sample(self, items: Sequence[dict[str, Any]], **kwargs: Any) -> list[list[dict[str, Any]] | None]:
+        """Sample each item with its own images; an item that no longer fits gets ``None``."""
+        prompts = self._rollout_prompts(items)
+        keep = [i for i, p in enumerate(prompts) if p is not None]
+        out: list[list[dict[str, Any]] | None] = [None] * len(items)
+        if keep:
+            groups = self.engine.sample(
+                [prompts[i] for i in keep],
+                media=[items[i]["media"] for i in keep],
+                **kwargs,
+            )
+            for i, group in zip(keep, groups):
+                out[i] = group
+        return out
 
     def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
-        items = [self.train_items[i] for i in indices]
-        prompts = self._rollout_prompts(items)
-        groups = self.engine.sample(
-            prompts,
+        all_items = [self.train_items[i] for i in indices]
+        sampled = self._sample(
+            all_items,
             num_samples=self.settings.group_size,
             max_tokens=self.settings.max_tokens,
             temperature=self.settings.temperature,
             top_p=1.0,
         )
+        items = [it for it, g in zip(all_items, sampled) if g is not None]
+        groups = [g for g in sampled if g is not None]
 
         datums: list[Datum] = []
         all_rewards: list[float] = []
@@ -434,7 +479,8 @@ class GRPOTask(TorchTask):
         skipped_groups = 0
         metered_tokens = 0
 
-        for item, prompt_ids, group in zip(items, prompts, groups):
+        for item, group in zip(items, groups):
+            prompt_ids = item["prompt_ids"]
             rewards: list[float] = []
             for sample in group:
                 comp_tokens = sample["tokens"]
@@ -452,9 +498,10 @@ class GRPOTask(TorchTask):
                 comp_tokens = sample["tokens"]
                 if not comp_tokens:
                     continue
-                datums.append(self._build_datum(prompt_ids, comp_tokens, sample["logprobs"], adv))
+                datums.append(self._build_datum(prompt_ids, comp_tokens, sample["logprobs"], adv, item["media"]))
 
         self._total_groups += len(items)
+        context_skipped = len(all_items) - len(items)
         self._skipped_groups += skipped_groups
         mean_reward = sum(all_rewards) / len(all_rewards) if all_rewards else 0.0
         mean_tokens = sum(all_lengths) / len(all_lengths) if all_lengths else 0.0
@@ -479,6 +526,7 @@ class GRPOTask(TorchTask):
                         sampling_logprobs=d.sampling_logprobs,
                         advantages=d.advantages,
                         ref_logprobs=np.where(d.weights != 0, rlp, 0.0).astype(np.float32),
+                        media=d.media,
                     )
                     for d, rlp in zip(datums, ref_lps)
                 ]
@@ -516,7 +564,8 @@ class GRPOTask(TorchTask):
             "loss": loss_val,
             "reward": mean_reward,
             "kl_ref": kl_ref,
-            "zero_var_skipped": skipped_groups / len(items),
+            "zero_var_skipped": skipped_groups / len(items) if items else 0.0,
+            "context_skipped": float(context_skipped),
             "mean_tokens": mean_tokens,
             "clip_fraction": clip_fraction,
             "grad_norm": grad_norm,
@@ -526,9 +575,8 @@ class GRPOTask(TorchTask):
     def evaluate(self) -> EvalResult | None:
         if not self.eval_items:
             return None
-        prompts = self._rollout_prompts(self.eval_items)
-        groups = self.engine.sample(
-            prompts,
+        groups = self._sample(
+            self.eval_items,
             num_samples=1,
             max_tokens=self.settings.max_tokens,
             temperature=0.0,
@@ -537,6 +585,10 @@ class GRPOTask(TorchTask):
         rewards: list[float] = []
         lengths: list[int] = []
         for item, group in zip(self.eval_items, groups):
+            if group is None:  # did not fit the active sampler: scored as a failure
+                rewards.append(0.0)
+                lengths.append(0)
+                continue
             sample = group[0]
             rewards.append(self._reward(item, sample))
             lengths.append(len(sample["tokens"]))
@@ -575,8 +627,9 @@ class GRPOTask(TorchTask):
             "skip_zero_var": self.settings.skip_zero_var,
             "reference_model": self.reference_model,
             "max_seq_len": self.max_len,
-            "packing": "varlen" if self.varlen else "padded",
-            "modalities": ["text"],
+            # Batches holding images run padded (LoraEngine._plan_micro).
+            "packing": "varlen" if self.varlen and self.observed_modalities == {"text"} else "padded",
+            "modalities": [m for m in ("text", "image", "audio") if m in self.observed_modalities],
         }
 
     def final_report(self) -> dict[str, Any]:
@@ -590,6 +643,16 @@ class GRPOTask(TorchTask):
             warnings.append(
                 f"{self.truncated} prompts exceeded max_seq_len - max_tokens ({self.max_len - self.settings.max_tokens}) "
                 "and were left-truncated."
+            )
+        if self.skipped_media_over_context:
+            warnings.append(
+                f"{self.skipped_media_over_context} image prompts did not fit max_seq_len - max_tokens "
+                "and were skipped whole rather than truncated."
+            )
+        if self.rollout_media_skips:
+            warnings.append(
+                f"Image prompts were skipped {self.rollout_media_skips} times because the active sampler's context "
+                "shrank below their length; skipped held-out prompts scored 0."
             )
         return {
             "eval_reward": None if result is None else result.score,
@@ -615,6 +678,8 @@ class GRPOTask(TorchTask):
             "eval_examples": len(self.eval_items),
             "skipped_records": self.skipped_records,
             "truncated": self.truncated,
+            "skipped_media_over_context": self.skipped_media_over_context,
+            "rollout_media_skips": self.rollout_media_skips,
             "warnings": warnings,
         }
 

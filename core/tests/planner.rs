@@ -701,6 +701,41 @@ fn grpo_uses_references_across_record_shapes_and_caps_steps() {
 }
 
 #[test]
+fn grpo_admits_user_images_only_on_image_models() {
+    let catalog = |modalities: Value| {
+        let models = json!([{
+            "id":"test/vision","family":"llm","adapters":["lora"],"calibrated_lrs":{"grpo":0.00002},
+            "price_per_million_tokens_usd":0.4,"max_context_tokens":1024,
+            "modalities":modalities,"template_revision":"qwen3.5@1"
+        }]);
+        grad_core::Catalog::configured(true, Some(&models.to_string())).unwrap()
+    };
+    let mut req = request(
+        json!({"kind":"grpo","model":"test/vision","validator":"exact_match","batch_size":1,"max_tokens":16}),
+    );
+    req["split"] = json!({"eval_fraction":0.0});
+    let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}});
+    let asked = json!({"messages":[{"role":"user","content":[image, {"type":"text","text":"Top bar?"}]}],
+        "expected_output":"42"});
+    let vision = catalog(json!(["text", "image"]));
+    assert_eq!(
+        vision.plan(&req, std::slice::from_ref(&asked), 1).unwrap()["usable_records"],
+        1
+    );
+
+    let answered = json!({"messages":[{"role":"user","content":"Q"},
+        {"role":"assistant","content":[image]}],"expected_output":"42"});
+    let err = vision.plan(&req, &[answered], 1).unwrap_err().to_string();
+    assert!(err.contains("Only user and tool messages"), "{err}");
+
+    let err = catalog(json!(["text"]))
+        .plan(&req, &[asked], 1)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("image-capable model"), "{err}");
+}
+
+#[test]
 fn decision_tasks_check_label_ranges_schema_conflicts_and_missing_answers() {
     let questions = json!({"rating":{"type":"score","score_range":[1,5]}});
     let req = request(json!({"kind":"decision"}));

@@ -61,11 +61,11 @@ pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<()> {
                 if !matches!(m["role"].as_str(), Some("user" | "tool")) {
                     return Err(invalid("Only user and tool messages can include images"));
                 }
-                if !(matches!(recipe.kind.as_str(), "sft" | "dpo" | "reward")
+                if !(matches!(recipe.kind.as_str(), "sft" | "dpo" | "reward" | "grpo")
                     || recipe.off_policy())
                     || !array(&model["modalities"]).iter().any(|m| m == "image")
                 {
-                    return Err(invalid("Image records require an image-capable model with SFT, DPO, reward or off-policy distillation"));
+                    return Err(invalid("Image records require an image-capable model with SFT, DPO, reward, GRPO or off-policy distillation"));
                 }
                 image_uri(part["image_url"]["url"].as_str().unwrap_or_default())?;
                 count += 1;
