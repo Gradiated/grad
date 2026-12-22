@@ -232,7 +232,7 @@ Configuration resolves in the standard order: constructor options (`new Grad({ b
 
 The SDK follows the CLI and ignores relative `XDG_CONFIG_HOME` values. Set an absolute path or pass `configPath` to read API keys from a specific file.
 
-Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login requires a standalone Node.js executable (`node` or `nodejs`, including versioned names such as `node22` and `node-22`). In Electron, Bun, Deno or packaged applications, use an API key.
+Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login requires standalone Node.js. In Electron, Bun, Deno or packaged applications, use an API key.
 
 If login keeps failing, check `grad --version`. SDK login requires Grad CLI 0.8.0 or later. Upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
 

@@ -139,7 +139,7 @@ const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
     );
   }
   let missingKey: string | undefined;
-  const cliAvailable = apiKey === undefined && await supportsCliLogin();
+  const cliAvailable = apiKey === undefined && supportsCliLogin();
   const login = cliAvailable && sameOwner && profile?.login && await isCliConfig(path, cliPath)
     ? new CliLogin(baseURL, profile.login.profile, profile.login.session)
     : undefined;
