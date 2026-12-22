@@ -355,6 +355,19 @@ fn inkling_longest_named_history_and_assistant_prefill() {
         let req = tied.prepare(&mut t, true);
         assert_eq!(req["prompts"][0]["continue"]["tokens"], json!([2]));
         assert_eq!(req["prompts"][0]["continue"]["messages"], messages);
+
+        let mut prefill =
+            turn_with_template(Protocol::Chat, json!({"messages":messages}), "inkling2@1").unwrap();
+        prefill.messages[4]["role"] = json!("assistant");
+        let before = tied.rows.clone();
+        assert!(tied.prepare(&mut prefill, true)["prompts"][0]["continue"].is_null());
+        let mut group = answer(json!({"content":"reply"}), "stop");
+        group["samples"][0]["logprobs"] = group["samples"][0]["tokens"].clone();
+        prefill.finish(&group).unwrap();
+        tied.record(&prefill, &json!({}), &group).unwrap();
+        assert_eq!(&tied.rows[1..], before.as_slice());
+        let next = tied.prepare(&mut t, true);
+        assert_eq!(next["prompts"][0]["continue"]["tokens"], json!([2]));
     }
     let mut history = History::from_rows(vec![short, named, long]);
     let req = history.prepare(&mut t, true);

@@ -92,7 +92,6 @@ impl History {
             let prior = self.rows[i]["messages"].as_array().unwrap();
             turn.messages[..prior.len()].clone_from_slice(prior);
         }
-        self.head = matched.or((explicit && !ambiguous && !self.rows.is_empty()).then_some(0));
         let mut prompt = json!({"messages":turn.messages,"thinking":turn.thinking});
         if let Some(effort) = &turn.reasoning_effort {
             prompt["reasoning_effort"] = json!(effort);
@@ -117,6 +116,13 @@ impl History {
                 self.continuing = true;
             }
         }
+        // An ambiguous replay borrows the exact prefix only for continuation.
+        // A fresh prompt must record a new rollout instead of replacing it.
+        self.head = if ambiguous {
+            matched.filter(|_| self.continuing)
+        } else {
+            matched.or((explicit && !self.rows.is_empty()).then_some(0))
+        };
         let mut request = turn.request.clone();
         request["prompts"] = json!([prompt]);
         request
