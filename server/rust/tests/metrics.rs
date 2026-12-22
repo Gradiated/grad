@@ -1,6 +1,6 @@
 //! Exercise the real metrics listener and KEDA queue projection over PostgreSQL.
 use promql_parser::{
-    label::MatchOp,
+    label::{MatchOp, Matcher},
     parser::{parse, Expr, VectorSelector},
 };
 use regex::Regex;
@@ -199,7 +199,10 @@ fn could_match_grad(pattern: &str) -> bool {
         Some('?' | '*' | '{') => &literal[..literal.len().saturating_sub(1)],
         _ => &literal[..],
     };
-    pattern.contains(['|', '\\']) || literal.contains("grad_") || "grad_".starts_with(literal)
+    pattern.contains(['|', '\\']) || literal.starts_with("grad_")
+        // A recorded name (`job:grad_x:rate5m`) may be built from a grad series.
+        || literal.contains(':')
+        || "grad_".starts_with(literal)
 }
 
 /// Grafana's interval variables and what mimirtool fills in for them before it
@@ -245,39 +248,54 @@ fn selectors<'a>(expr: &'a Expr, found: &mut Vec<&'a VectorSelector>) {
 /// match a `grad_` name, a variable in a name, or a series recorded from a grad
 /// metric (`job:grad_x:rate5m`), which depends on rules this check can't see.
 fn series(promql: &str) -> Result<Vec<String>, String> {
-    let mut query = promql.to_owned();
-    for (variable, value) in GRAFANA_INTERVALS {
-        query = query.replace(variable, value);
-    }
+    // Only whole variables in a duration's place, a range or an offset, so one
+    // anywhere else (`$interval_metric`, `grad_x$__interval`) stays a variable.
+    let durations = Regex::new(r"\[[^\[\]]*\]|\boffset\s+-?\$\{?\w+\}?").unwrap();
+    let query = durations.replace_all(promql, |duration: &regex::Captures| {
+        let mut duration = duration[0].to_owned();
+        for (variable, value) in GRAFANA_INTERVALS {
+            let name = regex::escape(&variable[1..]);
+            let whole = Regex::new(&format!(r"\$(?:\{{{name}\}}|{name}\b)")).unwrap();
+            duration = whole.replace_all(&duration, *value).into_owned();
+        }
+        duration
+    });
     let expr = parse(&query).map_err(|e| format!("can't parse it as PromQL: {e}"))?;
     let mut found = Vec::new();
     selectors(&expr, &mut found);
     let variable = Regex::new(r"\$\{|\$[A-Za-z_]|\[\[[A-Za-z_]").unwrap();
     let mut names = Vec::new();
     for vs in found {
-        let mut named = vs.name.is_some();
         names.extend(vs.name.clone());
-        let matchers = vs.matchers.matchers.iter();
-        let matchers = matchers.chain(vs.matchers.or_matchers.iter().flatten());
-        for matcher in matchers.filter(|m| m.name == "__name__") {
-            if variable.is_match(&matcher.value) {
-                return Err("write a series name without template variables".into());
-            }
-            match &matcher.op {
-                MatchOp::Equal => {
-                    named = true;
-                    names.push(matcher.value.clone());
+        // Each `or` branch selects on its own; a metric before the braces names them all.
+        let groups: Vec<&[Matcher]> = match vs.matchers.or_matchers.as_slice() {
+            [] => vec![&vs.matchers.matchers],
+            branches => branches.iter().map(Vec::as_slice).collect(),
+        };
+        for group in groups {
+            let mut named = vs.name.is_some();
+            for matcher in group.iter().filter(|m| m.name == "__name__") {
+                if variable.is_match(&matcher.value) {
+                    return Err("write a series name without template variables".into());
                 }
-                MatchOp::Re(_) if could_match_grad(&matcher.value) => {
-                    return Err("match a grad_ series by its exact __name__, not by regex".into());
+                match &matcher.op {
+                    MatchOp::Equal => {
+                        named = true;
+                        names.push(matcher.value.clone());
+                    }
+                    MatchOp::Re(_) if could_match_grad(&matcher.value) => {
+                        return Err(
+                            "match a grad_ series by its exact __name__, not by regex".into()
+                        );
+                    }
+                    MatchOp::Re(_) => named = true,
+                    MatchOp::NotEqual | MatchOp::NotRe(_) => {}
                 }
-                MatchOp::Re(_) => named = true,
-                MatchOp::NotEqual | MatchOp::NotRe(_) => {}
             }
-        }
-        // `{job="x"}` or `{__name__!~"kube_.*"}` reads every series.
-        if !named {
-            return Err("name the series a selector reads".into());
+            // `{job="x"}` or `{__name__!~"kube_.*"}` reads every series.
+            if !named {
+                return Err("name the series a selector reads".into());
+            }
         }
     }
     if names.iter().any(|name| name.contains(":grad_")) {
@@ -439,6 +457,11 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
                 if let Some((series, _label)) = args.rsplit_once(',') {
                     read(file, &place, series);
                 }
+            } else if let Some(matcher) = call("label_names") {
+                // `label_names()` reads no series; `label_names(match)` reads its match.
+                if !matcher.trim().is_empty() {
+                    read(file, &place, matcher);
+                }
             } else if let Some(expr) = call("query_result") {
                 read(file, &place, expr);
             } else {
@@ -548,9 +571,11 @@ fn series_are_read_from_selectors() {
     assert_eq!(read(quoted), ["grad_jobs_open", "grad_jobs.extra"]);
     let by_name = r#"{__name__="grad_jobs"} or {__name__="up"} or {"__name__"="grad_q"}"#;
     assert_eq!(read(by_name), ["grad_jobs", "grad_q"]);
+    let branches = r#"{__name__="grad_a" or __name__="grad_b"} or grad_c{a="1" or b="2"}"#;
+    assert_eq!(read(branches), ["grad_a", "grad_b", "grad_c"]);
     let strings = r#"label_replace(grad_jobs, "grad_pool", "$1", "k", "(.*)")"#;
     assert_eq!(read(strings), ["grad_jobs"]);
-    let intervals = "rate(grad_a[$__rate_interval]) + rate(grad_b[5m] offset -1h)";
+    let intervals = "rate(grad_a[$__rate_interval]) + rate(grad_b[${__interval}] offset -1h)";
     assert_eq!(read(intervals), ["grad_a", "grad_b"]);
     assert_eq!(
         read("max(grad_a) # was grad_b\n+ grad_c"),
@@ -558,6 +583,10 @@ fn series_are_read_from_selectors() {
     );
     assert_eq!(
         read(r#"{__name__=~"kube_deployment_.*$"}"#),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        read(r#"{__name__=~"kube_grad_exporter_.*"}"#),
         Vec::<String>::new()
     );
     assert_eq!(
@@ -584,6 +613,10 @@ fn unchecked_reads_fail() {
         r#"{"job:grad_x:rate5m"}"#,
         r#"{__name__="instance:grad_requests:rate5m"}"#,
         r#"{__name__=~"job:grad_.*"}"#,
+        r#"{__name__="grad_jobs" or job="api"}"#,
+        r#"{__name__="$interval_metric"}"#,
+        r#"{__name__="grad_trainer_x$__interval"}"#,
+        r#"{__name__=~"job:.*"}"#,
     ] {
         assert!(series(promql).is_err(), "{promql}");
     }
