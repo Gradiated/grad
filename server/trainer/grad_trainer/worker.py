@@ -68,7 +68,7 @@ _PREWARM_SETUP_STEPS = frozenset({"dataset", "resume", "base_artifact", "model_d
 #: provider syncs (merge syncs pinned to a dataset version), dataset jobs (which honor a
 #: sync's provider snapshot and pending rows) and exports (which honor ``include_raw``) only to
 #: workers that declare them, so an older worker never runs them.
-CAPABILITIES = ("source_merge_sync", "export_include_raw", "dataset_provider_snapshots")
+CAPABILITIES = ("source_merge_sync", "export_include_raw", "dataset_provider_snapshots", "encoder_trainer_v1")
 T = TypeVar("T")
 _CHUNK = 1024 * 1024
 #: How long a finished attempt retries a request grad-server doesn't answer (an upload ticket,
