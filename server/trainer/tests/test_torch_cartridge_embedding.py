@@ -105,6 +105,40 @@ EMBEDDING = {"model": BERT_ID, "batch_size": 8, "epochs": 2, "lr": 1e-3, "warmup
 
 
 class EmbeddingTests(TorchCase):
+    def test_chunk_recomputation_preserves_full_batch_gradients(self) -> None:
+        from unittest.mock import patch
+
+        import torch
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.encoder_engine import EncoderEngine
+
+        engine = EncoderEngine(parse_train_spec("embedding", EMBEDDING), self.tmpdir())
+        pairs = engine.prepare_pairs(TRIPLETS[:4])
+        # Include dropout so replaying a different random mask changes the gradients.
+        engine.model.embeddings.dropout.p = 0.1
+        sizes = []
+
+        def observe_chunk(model, args, kwargs):
+            sizes.append(kwargs["input_ids"].numel())
+
+        with engine.model.register_forward_pre_hook(observe_chunk, with_kwargs=True), patch(
+            "grad_trainer.encoder_engine.MAX_BACKWARD_TOKENS", 16
+        ):
+            torch.manual_seed(42)
+            with patch("grad_trainer.encoder_engine.checkpoint", side_effect=lambda fn, *args, **kw: fn(*args)):
+                reference = engine.backward(pairs)
+            expected = {k: p.grad.clone() for k, p in engine.params.items() if p.grad is not None}
+            engine.model.zero_grad(set_to_none=True)
+            chunks = len(sizes)
+            sizes.clear()
+
+            torch.manual_seed(42)
+            self.assertEqual(engine.backward(pairs), reference)
+            self.assertLessEqual(max(sizes), 16)
+            self.assertEqual(len(sizes), 2 * chunks)
+            for name, grad in expected.items():
+                torch.testing.assert_close(engine.params[name].grad, grad)
+
     def test_single_report_query_and_encoder_continuation(self) -> None:
         from grad_trainer.config import parse_train_spec
         from grad_trainer.encoder_session import EncoderSession

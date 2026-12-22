@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from .artifact_formats import FORMAT_VERSIONS
 from .backends import torch_common as tc
@@ -19,6 +20,8 @@ from .runner_types import BaseArtifact
 
 POOLING = ("mean", "cls", "last_token")
 MIN_INFONCE_TEMP = 1e-6
+# Bound the activation footprint of a full BGE-base backward on the smallest supported GPU.
+MAX_BACKWARD_TOKENS = 1024
 
 
 def pooling_name(params: dict[str, Any]) -> str:
@@ -169,21 +172,31 @@ class EncoderEngine(TorchEngine):
             )
         return out
 
+    def _encode_chunk(self, ids: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        with tc.autocast(self.device):
+            hidden = self.model(input_ids=ids, attention_mask=mask).last_hidden_state.float()
+            if self.pooling == "cls":
+                pooled = hidden[:, 0]
+            elif self.pooling == "last_token":
+                pooled = tc.last_token_pool(hidden, mask)
+            else:
+                m = mask[..., None].float()
+                pooled = (hidden * m).sum(1) / m.sum(1).clamp(min=1.0)
+            return F.normalize(pooled, dim=-1)
+
     def encode(self, sequences: list[list[int]], *, grad: bool) -> torch.Tensor:
+        budget = min(self.micro_batch_tokens, MAX_BACKWARD_TOKENS) if grad else self.micro_batch_tokens
         outs = []
-        for chunk in tc.chunk_by_tokens(range(len(sequences)), [len(s) for s in sequences], self.micro_batch_tokens):
-            ids, mask = tc.padded_batch([sequences[i] for i in chunk], self.pad_id, self.device)
-            with torch.set_grad_enabled(grad), tc.autocast(self.device):
-                hidden = self.model(input_ids=ids, attention_mask=mask).last_hidden_state.float()
-                if self.pooling == "cls":
-                    pooled = hidden[:, 0]
-                elif self.pooling == "last_token":
-                    pooled = tc.last_token_pool(hidden, mask)
+        with torch.set_grad_enabled(grad):
+            for chunk in tc.chunk_by_tokens(range(len(sequences)), [len(s) for s in sequences], budget):
+                ids, mask = tc.padded_batch([sequences[i] for i in chunk], self.pad_id, self.device)
+                # InfoNCE needs all vectors at once. Recompute each chunk with its original
+                # dropout mask during backward instead of retaining every layer's activations.
+                if grad:
+                    outs.append(checkpoint(self._encode_chunk, ids, mask, use_reentrant=False))
                 else:
-                    m = mask[..., None].float()
-                    pooled = (hidden * m).sum(1) / m.sum(1).clamp(min=1.0)
-                outs.append(F.normalize(pooled, dim=-1))
-        return torch.cat(outs)
+                    outs.append(self._encode_chunk(ids, mask))
+            return torch.cat(outs)
 
     def backward(self, pairs: list[dict[str, Any]], *, temp: float | None = None) -> dict[str, float]:
         temperature = self.temp if temp is None else temp
