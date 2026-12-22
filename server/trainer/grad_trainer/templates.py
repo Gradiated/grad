@@ -47,6 +47,7 @@ CHATML_REVISIONS = ("qwen3@3", "systemone@1")
 # Qwen3.5+ (version 35, 36, 38) and Gemma 4 (large, E-series) templates.
 QWEN35_REVISIONS = {"qwen3.5@1": 35, "qwen3.6@1": 36, "qwen3.8@1": 38}
 GEMMA4_REVISIONS = {"gemma4@1": False, "gemma4-e@1": True}
+_INKLING_NAME = re.compile(r"[A-Za-z0-9_-]{0,64}")
 TEMPLATE_REVISIONS = ("inkling2@1", *CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
 THINKING_MODES = ("auto", "on", "off")
 REASONING_EFFORTS = ("low", "medium", "xhigh")
@@ -325,7 +326,10 @@ def render_chat(
                 segs.append(Segment(f"<|message_{role}|><|content_text|>{message_text(msg['content'])}<|end_message|>", False))
                 continue
             reasoning, answer = _split_reasoning(msg)
-            header = "<|message_model|>" + (msg.get("name") or "")
+            name = "" if msg.get("name") is None else msg["name"]
+            if not isinstance(name, str) or not _INKLING_NAME.fullmatch(name):
+                raise RecipeDataError("Invalid Inkling assistant name.")
+            header = "<|message_model|>" + name
             body = f"{header}<|content_thinking|>{reasoning}<|end_message|>" if reasoning else ""
             if answer or not reasoning:
                 body += f"{header}<|content_text|>{answer}<|end_message|>"
@@ -999,6 +1003,16 @@ def decode_raw(tokenizer: Any, ids: Sequence[int]) -> str:
     return tokenizer.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
 
 
+def decode_inkling_sample(
+    tokenizer: Any, tokens: Sequence[int], turn_ids: Sequence[int], eos_ids: Sequence[int],
+) -> tuple[str, bool]:
+    """Normalize generic EOS for parsing only. Continuations require the actual turn token."""
+    native_end = len(tokens) > 0 and tokens[-1] in turn_ids
+    if len(tokens) > 0 and not native_end and tokens[-1] in eos_ids:
+        return decode_raw(tokenizer, tokens[:-1]) + end_of_turn_texts("inkling2@1")[0], False
+    return decode_raw(tokenizer, tokens), native_end
+
+
 def _call(index: int, name: str, arguments: str) -> dict[str, Any]:
     return {"id": f"call_{index}", "type": "function", "function": {"name": name, "arguments": arguments}}
 
@@ -1307,9 +1321,11 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
     remaining = body
     prefix = "<|message_model|>"
     name, marker, _ = body.removeprefix(prefix).partition("<|content_")
-    if not terminated and body.startswith(prefix) and not marker and re.fullmatch(r"[A-Za-z0-9_-]{0,64}", name):
+    if not body.startswith(prefix) or not _INKLING_NAME.fullmatch(name):
+        return _message(body), False
+    if not terminated and not marker:
         return {**_message(""), **({"name": name} if name else {})}, True
-    if not body.startswith(prefix) or not marker or "<|" in name:
+    if not marker:
         return _message(body), False
     for channel in ("thinking", "text"):
         header = f"{prefix}{name}<|content_{channel}|>"

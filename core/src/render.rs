@@ -376,6 +376,14 @@ impl<'a> Renderer<'a> {
             tokens.reasoning |= has_reason;
             tokens.empty_answer |= train && !has_reason && answer.trim().is_empty();
             let name = m["name"].as_str().unwrap_or_default();
+            if (!m["name"].is_null() && !m["name"].is_string())
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            {
+                return Err(invalid("Invalid Inkling assistant name"));
+            }
             let header = format!("<|message_model|>{name}");
             let mut piece = String::new();
             if !reason.is_empty() {

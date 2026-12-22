@@ -46,7 +46,9 @@ from .multimodal import (
 from .sampler import SampleItem, StreamCallback
 from .templates import (
     InvalidContinuation,
+    decode_inkling_sample,
     decode_raw,
+    end_of_turn_ids,
     parse_assistant,
     render_chat,
     render_continuation_with_media,
@@ -122,7 +124,7 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
 
 def _sample_stops(engine: LoraEngine, request: dict[str, Any]) -> tuple[list[int], list[str]]:
     ids, strings = engine.resolve_stops(request.get("stop"))
-    if request.get("include_native_stops"):
+    if request.get("include_native_stops") and request.get("stop") is not None:
         ids = sorted(set(ids).union(engine.stop_ids()))
     return ids, strings
 
@@ -688,11 +690,20 @@ class Session:
             for i, samples in zip(active_indices, out):
                 groups[i] = samples
         results = []
+        inkling = e.template_revision == "inkling2@1"
+        if inkling:
+            with self.renderer._lock:
+                turn_ids = end_of_turn_ids(e.tokenizer, e.template_revision)
+                eos_ids = e.stop_ids()
         for p, (prompt, reset, _media), samples in zip(wire, prompts, groups):
             tools = (p.get("continue") or p).get("tools")
             with self.renderer._lock:
-                raws = [decode_raw(e.tokenizer, s["tokens"]) for s in samples]
-            parsed = [parse_assistant(raw, e.template_revision, tools) for raw in raws]
+                decoded = [
+                    decode_inkling_sample(e.tokenizer, s["tokens"], turn_ids, eos_ids)
+                    if inkling else (decode_raw(e.tokenizer, s["tokens"]), False)
+                    for s in samples
+                ]
+            parsed = [(parse_assistant(raw, e.template_revision, tools), native) for raw, native in decoded]
             result: dict[str, Any] = {
                 "prompt_tokens": encode(prompt, "int32"),
                 "reset": reset,
@@ -704,9 +715,10 @@ class Session:
                         "finish_reason": s["finish_reason"],
                         "message": message,
                         "parsed": ok,
+                        **({"native_turn_end": native} if request.get("include_native_stops") else {}),
                         **({"top_logprobs": s["top_logprobs"]} if top_logprobs > 0 and "top_logprobs" in s else {}),
                     }
-                    for s, (message, ok) in zip(samples, parsed)
+                    for s, ((message, ok), native) in zip(samples, parsed)
                 ],
             }
             if prompt_logprobs and samples and "prompt_logprobs" in samples[0]:

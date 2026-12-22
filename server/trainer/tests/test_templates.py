@@ -621,6 +621,21 @@ class RenderParityFixtureTests(unittest.TestCase):
 
 
 class InklingTemplateTests(unittest.TestCase):
+    def test_only_a_native_token_can_resume_an_inkling_sample(self):
+        from unittest.mock import Mock
+        from grad_trainer.templates import decode_inkling_sample, parse_assistant
+
+        tokenizer = Mock()
+        text = "<|message_model|><|content_text|>Hi"
+        tokenizer.decode.return_value = text
+        generic, native = decode_inkling_sample(tokenizer, [2, 9], [4], [4, 9])
+        self.assertFalse(native)
+        self.assertEqual(tokenizer.decode.call_args.args[0], [2])
+        self.assertFalse(parse_assistant(generic, "inkling2@1")[1])
+        self.assertEqual(decode_inkling_sample(tokenizer, [2, 7], [4], [4, 9]), (text, False))
+        tokenizer.decode.return_value = text + "<|end_message|><|content_model_end_sampling|>"
+        self.assertTrue(decode_inkling_sample(tokenizer, [2, 4], [4], [4, 9])[1])
+
     def test_native_sampling_and_text_parts(self):
         from grad_trainer.templates import parse_assistant, end_of_turn_texts
 
@@ -655,6 +670,9 @@ class InklingTemplateTests(unittest.TestCase):
         self.assertFalse(parse_assistant(raw.replace("Hello", ""), revision)[1])
         for invalid in ("private generated text", "x" * 65, "Ada\n"):
             self.assertFalse(parse_assistant("<|message_model|>" + invalid, revision)[1])
+            self.assertFalse(parse_assistant(raw.replace("<|message_model|>", "<|message_model|>" + invalid), revision)[1])
+            with self.assertRaisesRegex(ValueError, "assistant name"):
+                render_chat([user, dict(message, name=invalid)], template_revision=revision)
         self.assertEqual(parse_assistant("<|message_model|>Ada", revision),
                          (dict(role="assistant", name="Ada", content=""), True))
         named = raw.replace("<|message_model|>", "<|message_model|>Ada")

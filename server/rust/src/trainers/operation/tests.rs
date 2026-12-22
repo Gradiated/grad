@@ -235,6 +235,9 @@ fn inkling_endpoint_preserves_user_stop_budget_while_loading() {
     t["model"] = "thinkingmachines/inkling-2-mini".into();
     let stops: Vec<_> = (0..16).map(|i| format!("stop{i}")).collect();
     let mut req = json!({"prompts":[{"tokens":tokens(3)}],"max_tokens":5,"stop":stops});
+    let mut defaults = json!({"prompts":[{"tokens":tokens(3)}],"max_tokens":5});
+    prepare_submission("sample", &t, &mut defaults, Submission::Endpoint).unwrap();
+    assert_eq!(defaults["include_native_stops"], true);
     let mut endpoint = req.clone();
     prepare_submission("sample", &t, &mut endpoint, Submission::Endpoint).unwrap();
     assert_eq!(endpoint["include_native_stops"], true);

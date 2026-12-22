@@ -286,7 +286,8 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
     let mut history = History::default();
     history.record(&batch, &json!({}), &group).unwrap();
     assert_eq!(history.rows[0]["finish_reason"], "stop");
-    batch.request.as_object_mut().unwrap().remove("stop");
+    group["samples"][0]["native_turn_end"] = json!(true);
+    group["samples"][1]["native_turn_end"] = json!(true);
     let mut history = History::default();
     history.record(&batch, &json!({}), &group).unwrap();
     assert_eq!(history.rows[0]["finish_reason"], "done");

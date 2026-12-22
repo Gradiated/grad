@@ -482,7 +482,6 @@ fn prepare_submission(
     // Validate the caller's stops first. Only compatibility requests add to
     // the tokenizer defaults, which may be unknown until the worker loads.
     if matches!(submission, Submission::Endpoint)
-        && body["stop"].is_array()
         && (trainer["template_revision"] == "inkling2@1"
             || trainer["model"] == "thinkingmachines/inkling-2-mini")
     {

@@ -93,9 +93,9 @@ impl History {
             row["messages"] = Value::Array(messages);
             row["turns"] = (step + 1).into();
             row["finish_reason"] = if sample["finish_reason"] == "stop"
-                // A custom stop can cut a channel short. Only reuse tokens
-                // when the sample can safely extend a complete turn.
-                && !(turn.inkling && (sample["parsed"] != true || turn.request["stop"].is_array()))
+                // Only the tokenizer can distinguish an actual native turn end
+                // from a matched stop string or a generic end-of-text token.
+                && (!turn.inkling || (sample["parsed"] == true && sample["native_turn_end"] == true))
             {
                 "done".into()
             } else {
