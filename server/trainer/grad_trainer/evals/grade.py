@@ -10,8 +10,8 @@ import sys
 
 sys.path.insert(0, sys.argv[1])
 
-from graders.sdk import ifeval_score, math_equivalence_matches
-from graders.trainer import ANSWER_VALIDATORS, answer_reference, answer_text, choice_matches, final_number_matches
+from graders.sdk import _raw_answer, ifeval_score, math_equivalence_matches
+from graders.trainer import ANSWER_VALIDATORS, answer_reference, choice_matches, final_number_matches
 
 CHECKS = {
     "choice": choice_matches,
@@ -26,14 +26,10 @@ if "--ready" in sys.argv[2:]:
 for line in sys.stdin:
     try:
         name, output, reference = json.loads(line)
-        if name in ANSWER_VALIDATORS:
-            # Chat content is already an answer. Raw score-mode rows can instead
-            # supply a pair of traces missing their prompt-supplied openers.
-            # A bare closing tag in just the output is not evidence of reasoning.
-            paired = reference and not reference.lstrip().startswith("<think>") and reference.partition("</think>")[2].strip()
-            output = answer_reference(output) if paired else answer_text(output)
-            reference = answer_reference(reference) if reference else None
-        if name in ANSWER_VALIDATORS and (not reference or output is None):
+        if name in ANSWER_VALIDATORS and reference:
+            output = _raw_answer(output, reference)
+            reference = answer_reference(reference)
+        if name in ANSWER_VALIDATORS and (not reference or not output):
             reply = "0.0"
         else:
             reply = json.dumps(float(CHECKS[name](output, reference)), allow_nan=False)

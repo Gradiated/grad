@@ -935,6 +935,10 @@ mod tests {
     async fn graders_consume_the_reasoning_prefix_once() {
         let scorers = Scorers::new(&[], Duration::ZERO).unwrap();
         for (name, output, reference, expected) in [
+            ("choice", "Answer: B\n</think>\n\nAnswer: C", "C", 1.),
+            ("choice", "Answer: B\n</think>\n\nAnswer: C", "B", 0.),
+            ("final_number", "42\n</think>\n", "42", 0.),
+            ("math_equivalence", "\\boxed{7}\n</think>\n4", "4", 1.),
             ("choice", "Answer: A ...</think> Answer: B", "B", 0.),
             (
                 "choice",

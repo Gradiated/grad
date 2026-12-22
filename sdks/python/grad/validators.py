@@ -1636,12 +1636,23 @@ class ExactMatch(Validator):
         return 1.0 if _strip_for_reference(text, ref).strip() == ref.strip() else 0.0
 
 
-def _math_answer(text: str, *, partial: bool) -> str:
-    """Match the server grader for full and prompt-opened reasoning traces."""
-    prefix, delimiter, suffix = text.partition("</think>")
-    standalone = not prefix.rpartition("\n")[2].strip()
-    if partial and delimiter and (standalone or suffix.strip()) and not text.lstrip().startswith("<think>"):
-        text = suffix.lstrip()
+_THINK_CLOSE_LINE = re.compile(r"^[ \t]*</think>[ \t]*\r?$", re.MULTILINE)
+
+
+def _raw_answer(text: str, reference: str) -> str:
+    """Extract a raw completion's answer for local and hosted graders.
+
+    A closing line is a boundary on its own. An inline closing tag is
+    literal unless the reference also uses the prompt-opened trace format.
+    """
+    if not text.lstrip().startswith("<think>"):
+        boundary = _THINK_CLOSE_LINE.search(text)
+        if boundary:
+            text = text[boundary.end():].lstrip()
+        elif not reference.lstrip().startswith("<think>") and reference.partition("</think>")[2].strip():
+            suffix = text.partition("</think>")[2].lstrip()
+            if suffix:
+                text = suffix
     answer = _strip_leading_think(text).strip()
     return "" if answer.startswith("<think>") else answer
 
@@ -1658,10 +1669,7 @@ class MathEquivalence(Validator):
         ref = _expected_text(exp)
         if not ref:
             return 0.0
-        # As in the hosted grader, only infer a prompt-supplied opener for
-        # raw completions when the reference uses that format too.
-        paired = not ref.lstrip().startswith("<think>") and bool(ref.partition("</think>")[2].strip())
-        return float(math_equivalence_matches(_math_answer(text, partial=paired), _math_answer(ref, partial=True)))
+        return float(math_equivalence_matches(_raw_answer(text, ref), _raw_answer(ref, ref)))
 
 
 class IFEval(Validator):

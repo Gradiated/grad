@@ -26,6 +26,13 @@ class MathEquivalenceTests(unittest.TestCase):
         self.assertEqual(self.v("4", r"\boxed{4} occurrences of </think>"), 1.0)
         self.assertEqual(self.v(r"\boxed{4}. The tag </think> closes reasoning.", "4"), 1.0)
 
+    def test_raw_math_completion_with_plain_reference(self) -> None:
+        for delimiter in ("\n</think>\n\n", "\r\n  </think>  \r\n"):
+            output = r"\boxed{7}" + delimiter + "4"
+            self.assertEqual(self.v(output, "4"), 1.0)
+            self.assertEqual(self.v(output, "7"), 0.0)
+            self.assertEqual(self.v(r"\boxed{7}" + delimiter, "7"), 0.0)
+
     def test_numbers_formatting_and_extraction(self) -> None:
         cases_match = [
             ("42", "42"),
