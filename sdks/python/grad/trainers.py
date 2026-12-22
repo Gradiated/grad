@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 import httpx
 
+from . import _projects
 from ._errors import (
     APIConnectionError,
     GradAPIError,
@@ -2965,7 +2966,10 @@ class Trainers(_Resource):
         ):
             if value is not None:
                 body[field_name] = value
-        return Trainer.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
+        target = None if body.get("mode") == "sample" else _projects.resolve(self._client)
+        trainer = Trainer.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
+        _projects.assign(self._client, target, trainer.id)
+        return trainer
 
     def get(self, trainer_id: str) -> Trainer:
         """A trainer by id; it can submit ops too (its seqs continue from ``next_seq``)."""

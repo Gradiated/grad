@@ -676,6 +676,14 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
+    let selected = match super::projects::selection(a.project, a.spec.file.as_deref())? {
+        Some(name) => {
+            let api = c.workspace_projects().await?;
+            let project = super::projects::resolve(&api.list().await?, &name)?;
+            Some((api, project))
+        }
+        None => None,
+    };
     let pushed = file.is_some();
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
@@ -715,6 +723,19 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         .await?;
     if let Some(s) = spinner {
         s.finish();
+    }
+    if let Some((api, project)) = selected {
+        match api.assign(&run.id, &project, true).await {
+            Err(_) => out.warn(format!(
+                "Run {} started, but project assignment could not be confirmed. Use grad projects move with this ID. Do not resubmit.",
+                sanitize_inline_text(&run.id)
+            )),
+            Ok(actual) if actual.id != project.id => out.warn(format!(
+                "Kept the existing project for this run: {}",
+                sanitize_inline_text(&actual.name)
+            )),
+            Ok(_) => {}
+        }
     }
     // The plan's warnings (e.g. "run X is already running"); --wait shows them as events.
     if !a.wait || out.json {
@@ -1963,12 +1984,19 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
         RunsCmd::List {
+            project,
+            all_projects,
             kind,
             samples,
             status,
             search,
             page: p,
         } => {
+            let selected = if all_projects {
+                None
+            } else {
+                super::projects::selection(project, None)?
+            };
             let mut runs_page: Page<Run> = Page::default();
             let mut trainers_page: Page<Trainer> = Page::default();
             let mut fetched_runs = false;
@@ -2011,6 +2039,22 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
 
             let raw_runs_len = runs_page.data.len();
             let raw_trainers_len = trainers_page.data.len();
+            if let Some(name) = selected {
+                let index = c.workspace_projects().await?.list().await?;
+                let project = super::projects::resolve(&index, &name)?;
+                let moves: std::collections::HashMap<_, _> = index
+                    .assignments
+                    .iter()
+                    .map(|m| (m.run_id.as_str(), m.project_id.as_str()))
+                    .collect();
+                let matches = |id: &str| {
+                    moves
+                        .get(id)
+                        .map_or(project.is_default, |p| *p == project.id)
+                };
+                runs_page.data.retain(|r| matches(&r.id));
+                trainers_page.data.retain(|r| matches(&r.id));
+            }
             let (visible_trainers, hidden_samples) =
                 filter_trainers(trainers_page.data, samples, &status, search.as_deref());
             let limit = if kind == RunListKind::All {

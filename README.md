@@ -238,6 +238,39 @@ run = client.runs.create(
 print(run.eval_report)
 ```
 
+## Workspace projects
+
+Group managed runs and interactive trainers in Gradiated Cloud. In a directory you want to share, choose a project in the active workspace.
+
+```bash
+grad projects list
+grad projects create "Reasoning" --link
+# For an existing project, use grad projects link "Reasoning"
+grad projects current
+grad run train.py
+grad runs list
+```
+
+Commit the generated `grad.toml` to share the selection. It contains only the project name. Each collaborator uses their own credentials and workspace.
+
+```toml
+[project]
+name = "Reasoning"
+```
+
+The CLI checks `--project`, then `GRAD_PROJECT`, then the nearest `grad.toml` up to the Git root. Discovery starts beside the Python script or training recipe file, or in the current directory for other commands. This lets several projects share a repository. `grad projects current` shows the directory selection offline.
+
+```bash
+grad run --project "Ablations" reasoning/train.py
+grad train -f reasoning/recipe.yaml --project "Ablations"
+grad runs list --all-projects
+grad projects move run_123 "Default project"
+```
+
+With no selection, new Cloud runs go to **Default project** and `grad runs list` shows all projects. A project filter applies to the fetched page. Use the next cursor to see more. `grad train --local` skips workspace grouping.
+
+`grad run` passes the name through `GRAD_PROJECT`. Use a Python SDK with project support to apply it to Grad submissions. The launcher leaves ordinary Python training loops alone. An unknown project stops submission. If linking fails after launch, use the returned run ID with `grad projects move` to repair the assignment without starting another run.
+
 ## Interactive trainers and RL
 
 When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](https://gradiated.com/docs/training/trainer-api/).

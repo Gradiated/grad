@@ -46,6 +46,7 @@ class Grad:
             Downloads and event streams use their own longer read timeouts.
         max_retries: Retries for transient failures (see ``grad._transport``).
         default_headers: Extra headers sent with every request.
+        project: Workspace project for new managed runs and trainers (defaults to GRAD_PROJECT).
         config_path: Override the config file location.
 
     Use it as a context manager (or call :meth:`close`) to release pooled connections.
@@ -57,6 +58,7 @@ class Grad:
         *,
         base_url: str | None = None,
         profile: str | None = None,
+        project: str | None = None,
         timeout: float = 60.0,
         max_retries: int = 2,
         default_headers: Mapping[str, str] | None = None,
@@ -65,6 +67,7 @@ class Grad:
         _clock: Clock | None = None,
         _env: Mapping[str, str] | None = None,
     ) -> None:
+        self.project = project if project is not None else (os.environ if _env is None else _env).get("GRAD_PROJECT")
         self._config = resolve_config(api_key=api_key, base_url=base_url, profile=profile, config_path=config_path, env=_env)
         self._transport = Transport(
             self._config,

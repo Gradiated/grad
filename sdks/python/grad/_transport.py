@@ -35,6 +35,7 @@ from typing import IO, Any
 import httpx
 
 from ._login import CliLogin
+from ._projects import project_route
 from ._config import ResolvedConfig, is_loopback
 from ._errors import (
     APIConnectionError,
@@ -297,6 +298,8 @@ class Transport:
     def _login_for(self, url: str, headers: Mapping[str, str]) -> CliLogin | None:
         if not url.startswith(self.base_url + "/") or not self.uses_training_login(headers):
             return None
+        if project_route(url[len(self.base_url):]):
+            return self._login
         if url.startswith((self.base_url + "/api/", self.base_url + "/v1/systemone")):
             raise GradConfigError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.")
         return self._login

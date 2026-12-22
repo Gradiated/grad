@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 
+from . import _projects
 from . import _helpers as h
 from . import _progress
 from ._errors import (
@@ -1068,7 +1069,9 @@ class Runs(_Resource):
         ``run.warnings`` and are issued as Python warnings.
         """
         body = h.run_body(dataset=dataset, name=name, recipe=recipe, split=split, max_cost_usd=max_cost_usd)
+        target = _projects.resolve(self._client)
         run = Run.from_api(self._wire.create_run(body, idempotency_key=idempotency_key), self._client)
+        _projects.assign(self._client, target, run.id)
         for message in run.warnings:
             warnings.warn(message, stacklevel=2)
         # wait()'s progress line doesn't print these a second time.
