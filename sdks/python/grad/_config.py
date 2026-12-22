@@ -32,16 +32,46 @@ ENV_PROFILE = "GRADIATED_PROFILE"
 DEFAULT_PROFILE = "default"
 
 
+def _cli_config_path(env: Mapping[str, str]) -> Path | None:
+    xdg = env.get("XDG_CONFIG_HOME")
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg) / "gradiated" / "config.json"
+    home = env.get("HOME", env.get("USERPROFILE"))
+    return Path(home) / ".config" / "gradiated" / "config.json" if home else None
+
+
+def _is_cli_config(path: Path) -> bool:
+    cli_path = _cli_config_path(os.environ)
+    if cli_path is None:
+        return False
+    if str(path) == str(cli_path):
+        return True
+    try:
+        # Atomic saves replace one directory entry, leaving other hard links stale.
+        target = path.resolve(strict=True)
+        cli = cli_path.resolve(strict=True)
+        if not target.parent.samefile(cli.parent):
+            return False
+        if target.name == cli.name:
+            return True
+        name = cli.name.casefold()
+        if target.name.casefold() != name or not target.samefile(cli):
+            return False
+        # A case-insensitive alias has just one spelling in the directory.
+        return sum(entry.name.casefold() == name for entry in cli.parent.iterdir()) == 1
+    except (OSError, RuntimeError):
+        return False
+
+
 def default_config_path(env: Mapping[str, str] | None = None) -> Path:
     """Location of the grad config file for this environment."""
     env = os.environ if env is None else env
-    xdg = env.get("XDG_CONFIG_HOME")
-    if xdg and Path(xdg).is_absolute():
-        base = xdg
-    else:
-        home = env.get("HOME") or env.get("USERPROFILE")
-        base = str(Path(home) / ".config") if home else str(Path.home() / ".config")
-    return Path(base) / "gradiated" / "config.json"
+    # Keep Python's broader home lookup for profiles with saved API keys.
+    path = _cli_config_path(env)
+    if path is not None:
+        return path
+    home = env.get("USERPROFILE")
+    return (Path(home) if home else Path.home()) / ".config" / "gradiated" / "config.json"
 
 
 def normalize_base_url(raw: str) -> str:
@@ -233,10 +263,11 @@ def resolve_config(
         resolved_key = resolved_key.strip()
         if any(ch.isspace() for ch in resolved_key):
             raise GradConfigError("The API key contains whitespace; check GRADIATED_API_KEY.")
-    session = _opt_str(entry, "oauth_session_id") if same_owner and resolved_key is None and path == default_config_path(os.environ) else None
-    expected_session = env.get("GRAD_SDK_SESSION")
-    if expected_session and session and expected_session != session and require_key:
-        raise GradConfigError("Grad login changed. Retry the command.")
+    # The CLI inherits the process environment, even when the SDK was given
+    # a custom mapping. Only select a session the helper can actually read.
+    session = None
+    if same_owner and resolved_key is None and _is_cli_config(path):
+        session = _opt_str(entry, "oauth_session_id")
     if not resolved_key:
         if not session and require_key and resolved_key is None and not is_loopback(normalized):
             note = ""

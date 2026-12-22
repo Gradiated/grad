@@ -130,7 +130,7 @@ impl Store {
             {predicate}
             ORDER BY j.created_at DESC, j.id COLLATE "C" DESC LIMIT $5"#
         );
-        let rows = self.client().await?.query(&sql, &args).await?;
+        let rows = self.db().await?.query(&sql, &args).await?;
         render(&rows, limit, |item| {
             Ok(json!([text(item, "created_at")?, text(item, "id")?]))
         })
@@ -161,7 +161,7 @@ impl Store {
             (None, None, None)
         };
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 include_str!("checkpoint.sql"),

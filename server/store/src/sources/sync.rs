@@ -1,5 +1,5 @@
 use super::*;
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
 
 async fn enqueue(
     tx: &Transaction<'_>,
@@ -66,7 +66,7 @@ async fn current_sync(
 
 impl Store {
     pub async fn schedule_sources(&self) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let due = tx
             .query(
@@ -101,7 +101,7 @@ impl Store {
         Ok(())
     }
     pub async fn sync_source(&self, ws: &str, id: &str, options: Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let cooldown = std::env::var("SOURCE_SYNC_INTERVAL_SECONDS")
             .ok()
@@ -211,7 +211,7 @@ impl Store {
                 return Ok(crate::segments::merge_for_source(rows));
             }
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         // A ready inline append has no exact-version manifest. Filter each
         // raw part before retaining rows, preserving sequence within the part.
@@ -258,7 +258,7 @@ impl Store {
         Ok(crate::segments::merge_for_source(rows))
     }
     pub async fn source_worker_spec(&self, ws: &str, job: &str) -> Result<Value> {
-        let row=self.client().await?.query_opt("SELECT j.payload->'source'||jsonb_build_object(
+        let row=self.db().await?.query_opt("SELECT j.payload->'source'||jsonb_build_object(
             'dataset_id',s.dataset_id,'dataset_version',coalesce(j.payload->'source_version',to_jsonb(d.ready_version)),'integration_id',s.integration_id,
             'project_scope',coalesce(s.integration_id,s.workspace_id),'project',s.project,'filters',s.filters,
             'sample_rate',s.sample_rate,'max_records',least(s.max_records_per_sync,CASE WHEN s.max_records_per_day IS NOT NULL THEN

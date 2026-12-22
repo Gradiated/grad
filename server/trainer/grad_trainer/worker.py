@@ -1518,7 +1518,24 @@ class TrainerWorker:
                 return
             bundle = job_dir / f"checkpoint-{step}.grad.tar.gz"
             started = time.monotonic()
-            reason = "emergency" if state.emergency else "periodic"
+
+            def decide() -> tuple[str, dict[str, Any]]:
+                # The save the worker hands the run back on (below) is the one a reclaim asked
+                # for, so it counts as the emergency one, as does any save the runner marks
+                # emergency. The loop marks each save when it takes it, so an earlier one still
+                # uploading when the notice lands stays periodic.
+                hands_back = state.emergency and step >= state.step
+                marked = metadata.get("emergency") is True or metadata.get("reason") == "emergency"
+                reason = "emergency" if marked or hands_back else "periodic"
+                # Both marks say so, for the server (checkpoint_reason in grad_store::metrics)
+                # and API clients alike; a reason of the runner's own is kept.
+                marks: dict[str, Any] = {"emergency": True} if reason == "emergency" else {}
+                if metadata.get("reason") in (None, "periodic", "emergency"):
+                    marks["reason"] = reason
+                return reason, marks
+
+            reason, marks = decide()
+            registering = False
             try:
                 inner = dict(metadata.get("manifest") or {})
                 fmt = metadata.get("artifact_format") or inner.get("format")
@@ -1532,6 +1549,10 @@ class TrainerWorker:
                     state, "checkpoint", bundle, info.sha256, info.size_bytes
                 )
                 upload_seconds = round(time.monotonic() - upload_started, 3)
+                # A reclaim noticed during the upload can make this the save the run is
+                # handed back on. From here on the label is the one the server gets.
+                reason, marks = decide()
+                registering = True
                 self._post(
                     state,
                     "checkpoints",
@@ -1540,37 +1561,45 @@ class TrainerWorker:
                         "eval_score": eval_score,
                         "upload_id": upload_id,
                         "format": fmt,
-                        "metadata": {**metadata, "upload_seconds": upload_seconds},
+                        "metadata": {**metadata, "upload_seconds": upload_seconds, **marks},
                     },
                 )
-                took = time.monotonic() - started
-                self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
-                _log(
-                    f"checkpoint step {step} saved",
-                    step=step,
-                    reason=reason,
-                    size_bytes=info.size_bytes,
-                    upload_s=upload_seconds,
-                    duration_s=round(took, 3),
-                )
+            # A save that failed before its registration is labelled as of now: the notice may
+            # have landed during the upload. One that failed registering keeps its label.
             except (LeaseLost, WorkerAuthError):
+                reason = reason if registering else decide()[0]
                 self.telemetry.observe_checkpoint(None, reason=reason, ok=False)
                 raise
             except ServerError as exc:
+                reason = reason if registering else decide()[0]
                 if exc.status == 409:
                     _log(f"checkpoint step {step} ignored: {exc}", "warn", step=step, reason=reason)
                 else:
                     checkpoint_failed(step, reason, exc)
             except Exception as exc:
+                reason = reason if registering else decide()[0]
                 checkpoint_failed(step, reason, exc)
             else:
+                # Registered: nothing from here on can count it as a lost save.
                 state.checkpoint_failures = 0
+                took = time.monotonic() - started
+                try:
+                    self.telemetry.observe_checkpoint(took, reason=reason, ok=True)
+                    _log(
+                        f"checkpoint step {step} saved",
+                        step=step,
+                        reason=reason,
+                        size_bytes=info.size_bytes,
+                        upload_s=upload_seconds,
+                        duration_s=round(took, 3),
+                    )
+                except Exception:
+                    _log_traceback(f"checkpoint step {step} saved, but reporting it failed", step=step)
             finally:
                 bundle.unlink(missing_ok=True)
                 if state.checkpoint_started is not None:
                     state.checkpoint_seconds = time.monotonic() - state.checkpoint_started
-            # The emergency checkpoint is the last one taken (an earlier one may still be
-            # uploading when the notice lands): hand the run back once it is in.
+            # As decided before the post, unless the notice landed during the post itself.
             if state.emergency and step >= state.step:
                 raise _HandBack()
 

@@ -1,5 +1,5 @@
-use crate::{Store, StoreError};
-use deadpool_postgres::{tokio_postgres::Row, Client};
+use crate::{db::Client, Store, StoreError};
+use deadpool_postgres::tokio_postgres::Row;
 use std::time::Duration;
 
 pub struct TransferSigner {
@@ -23,8 +23,7 @@ async fn execute(
 ) -> Result<Option<Row>, StoreError> {
     let tx = client.transaction().await?;
     let result = async {
-        tx.batch_execute("SET LOCAL statement_timeout = '1200ms'")
-            .await?;
+        tx.control("SET LOCAL statement_timeout = '1200ms'").await?;
         match op {
             Operation::Lookup => tx.query_opt(
                 "SELECT extract(epoch FROM expires_at)::bigint, payload_key
@@ -67,21 +66,21 @@ impl Store {
             .acquire_owned()
             .await
             .map_err(|_| StoreError::Unavailable)?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let key = public_key.to_vec();
         let task = tokio::spawn(async move {
             let _permit = permit;
             let mut reusable = false;
             // Start the transport watchdog after scheduling. Leave room for
             // transaction setup and rollback around the 1.2s statement limit.
-            let result = tokio::time::timeout(
+            let result = crate::db::watchdog(
                 Duration::from_secs(3),
                 execute(&mut client, &key, op, &mut reusable),
             )
             .await;
             if !reusable {
                 // Transport timeout or incomplete transaction cleanup.
-                drop(Client::take(client));
+                client.discard();
             }
             result.unwrap_or(Err(StoreError::Unavailable))
         });

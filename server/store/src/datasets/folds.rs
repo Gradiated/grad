@@ -2,14 +2,16 @@
 //! merges a dataset's parts (`dataset_jobs.run_fold`), one bounded chunk of
 //! versions at a time, so the API never holds a dataset in memory. A minor
 //! fold rewrites the delta; a major fold rewrites the base, bucket by bucket.
+use crate::db::Transaction;
 use crate::{
     limits::Pool,
     new_id,
     outcomes::{self, Failure, Finished},
     queue::job_blob,
-    text, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    Store, StoreError,
 };
-use deadpool_postgres::tokio_postgres::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -632,7 +634,7 @@ impl Store {
     /// Leases a fold to a dataset worker with its input as storage keys; the
     /// API signs them. A fold with nothing left to fold completes unclaimed.
     pub async fn claim_fold(&self, req: &Value) -> Result<Option<Value>> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let lease = req["lease_seconds"].as_i64().unwrap_or(120).clamp(10, 3600) as i32;
         let expired = tx
@@ -664,12 +666,20 @@ impl Store {
         };
         let row = tx
             .query_one(
-                "UPDATE grad_jobs SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
+                &format!(
+                    "UPDATE grad_jobs SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
                    lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
-                 WHERE id=$4 RETURNING workspace_id,attempt,to_jsonb(lease_expires_at),payload",
+                 WHERE id=$4 RETURNING workspace_id,attempt,to_jsonb(lease_expires_at),payload,{}",
+                    timing::columns("grad_jobs")
+                ),
                 &[&worker, &key, &lease, &id, &replay],
             )
             .await?;
+        let timed = if replay {
+            Timed::default()
+        } else {
+            Timed::claim(&row)?
+        };
         let ws: String = row.try_get(0)?;
         let attempt: i32 = row.try_get(1)?;
         let deadline: Value = row.try_get(2)?;
@@ -694,6 +704,7 @@ impl Store {
                 let Some(mut input) = self.fold_input(&tx, &dataset).await? else {
                     done.add(finish(&tx, &id, "completed", None, Failure::JobError).await?);
                     outcomes::commit(tx, done).await?;
+                    timed.record();
                     return Ok(None);
                 };
                 let (mode, bits) = fold_plan(&input, &SETTINGS);
@@ -709,6 +720,7 @@ impl Store {
             }
         };
         outcomes::commit(tx, done).await?;
+        timed.record();
         let (mode, bits) = (input.mode.as_str(), input.bucket_bits);
         let base = input.base.as_ref();
         let spec = json!({
@@ -735,7 +747,7 @@ impl Store {
     /// that runs both takes the older first.
     pub async fn fold_first(&self) -> Result<bool> {
         Ok(self
-            .client()
+            .db()
             .await?
             .query_one(
                 "WITH c AS (SELECT j.kind,j.created_at FROM grad_jobs j
@@ -770,7 +782,7 @@ impl Store {
     /// attempts on hand-back, then let dataset recovery back off a failed job.
     pub async fn fold_unclaim(&self, id: &str, req: &Value) -> Result<()> {
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 &format!(
@@ -803,7 +815,7 @@ impl Store {
     /// Extends the lease of a fold the worker still holds.
     pub async fn fold_heartbeat(&self, id: &str, req: &Value) -> Result<Value> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "UPDATE grad_jobs SET lease_seconds=coalesce($5,lease_seconds),
@@ -833,7 +845,7 @@ impl Store {
     /// The workspace of a fold the worker still leases.
     pub async fn fold_lease(&self, id: &str, req: &Value) -> Result<String> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT workspace_id FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
@@ -849,7 +861,7 @@ impl Store {
     /// a long major fold can sign its base again.
     pub async fn fold_inputs(&self, id: &str, attempt: i32, key: &str) -> Result<Value> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT payload->'fold' FROM grad_jobs WHERE id=$1 AND kind='dataset' AND payload->>'op'='fold'
@@ -902,7 +914,7 @@ impl Store {
                 Err(e) => return Err(e),
             }
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let mut tx = client.transaction().await?;
         let job = match lock(&tx, id, req).await {
             Ok(job) => job,
@@ -1066,7 +1078,7 @@ impl Store {
     /// first one did.
     async fn closed_fold(&self, id: &str, attempt: i32, key: &str) -> Result<Value> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT status FROM grad_jobs WHERE id=$1 AND kind='dataset' AND attempt=$2

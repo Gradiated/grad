@@ -19,6 +19,7 @@ import {
   toSnake,
 } from "./generate-sdks.mjs";
 import { goName, goParamIdent } from "./codegen/go.mjs";
+import { loginRedirectRules } from "./codegen/ir.mjs";
 import { RUST_MODELS, rsIdent } from "./codegen/rust.mjs";
 import { tsParamIdent, tsTypeName } from "./codegen/typescript.mjs";
 
@@ -99,6 +100,87 @@ test("every public operation is generated for Python, typed; x-internal ops are 
   assert.ok(py.includes("LIST_EVAL_OUTPUTS_LIMIT_MAX = 200"));
   assert.ok(py.includes("def download_artifact(self, id: str, *, timeout: float | None = None) -> Response:"));
   assert.ok(py.includes("def get_run(self, id: str, *, timeout: float | None = None) -> Run:"));
+});
+
+const redirectMatcher = rules => route => rules.find(rule => new RegExp(rule.pattern).test(route))?.allow ?? false;
+
+test("CLI login redirects are limited to public training reads", async () => {
+  const ir = buildIR(await parseSpecFile(specPath));
+  const allow = redirectMatcher(publicIR(ir).loginRedirects);
+  for (const route of [
+    "v1/artifacts/model@latest", "v1/artifacts/model%40latest", "v1/environments/math%403",
+    "v1/whoami", "v1/base-models", "v1/runs/run-1/metrics", "v1/runs/plan-1",
+    "v1/evals/planned", "v1/trainers/t1/ops/wait-1", "v1/trainers/t1/ops/op1/stream",
+  ]) {
+    assert.ok(allow(route), route);
+  }
+  for (const route of [
+    "v1/artifacts/a%2Fb@latest", "v1/artifacts/a%2540latest", "v1/runs/a%40latest",
+    "v1/runs/plan", "v1/evals/plan", "v1/trainers/t1/ops/wait",
+    "v1/keys", "v1/keys/k1", "v1/deployments/identity", "v1/integrations", "v1/sources",
+    "v1/trainer-jobs/j1/dataset", "v1/runs/r1/cancel", "v1/trainers/t1/ops/x%2Fy", "v1/runs//metrics",
+  ]) {
+    assert.ok(!allow(route), route);
+  }
+});
+
+test("unrelated dotted paths generate for every SDK without changing login redirects", async () => {
+  const spec = await parseSpecFile(fixturePath);
+  const before = publicIR(buildIR(spec)).loginRedirects;
+  spec.paths["/v1/catalog/feed.json"] = {
+    get: { operationId: "getCatalogFeed", tags: ["Catalog"], responses: { "200": { description: "OK" } } },
+  };
+  const python = await generateFromSpec(spec, { targets: ["py"] });
+  const all = await generateFromSpec(spec, { rustModels: "all" });
+  const client = "sdks/python/grad/_generated/client.py";
+  assert.ok(python.files[client].includes("def get_catalog_feed("));
+  assert.equal(python.files[client], all.files[client]);
+  assert.deepEqual(publicIR(all.ir).loginRedirects, before);
+});
+
+test("login redirect literals are escaped even when they shadow a training read", () => {
+  const read = { tags: ["Runs"], method: "GET", internal: false };
+  const allow = redirectMatcher(loginRedirectRules([
+    { ...read, path: "/v1/runs/{id}" },
+    { ...read, path: "/v1/runs/plan.json", method: "POST" },
+    { ...read, path: "/v1/runs/{id}.private", internal: true },
+    { ...read, path: "/v1/reports/{id}/metrics.v1+raw" },
+  ]));
+  assert.ok(!allow("v1/runs/plan.json"));
+  assert.ok(allow("v1/runs/planXjson"));
+  assert.ok(!allow("v1/runs/x.private"));
+  assert.ok(allow("v1/runs/x-private"));
+  assert.ok(allow("v1/reports/r1/metrics.v1+raw"));
+  assert.ok(!allow("v1/reports/r1/metricsXv11raw"));
+});
+
+test("login redirects prefer longer literal prefixes before matching parameters", () => {
+  const read = { tags: ["Runs"], method: "GET", internal: false };
+  for (const suffix of ["", ".json"]) {
+    const routes = [
+      { ...read, path: `/v1/runs/{id}${suffix}`, method: "POST" },
+      { ...read, path: `/v1/runs/~{id}${suffix}` },
+      { ...read, path: `/v1/runs/~~{id}${suffix}`, internal: true },
+    ];
+    for (const order of [routes, [...routes].reverse()]) {
+      const allow = redirectMatcher(loginRedirectRules(order));
+      assert.equal(allow(`v1/runs/r1${suffix}`), false);
+      assert.equal(allow(`v1/runs/~r1${suffix}`), true);
+      assert.equal(allow(`v1/runs/~~r1${suffix}`), false);
+    }
+  }
+});
+
+test("internal routes still reserve paths, with a more specific public read taking precedence", () => {
+  const operation = { tags: ["Runs"], method: "GET", internal: false };
+  const allow = redirectMatcher(loginRedirectRules([
+    { ...operation, path: "/v1/runs/{id}/{part}" },
+    { ...operation, path: "/v1/runs/private/{part}", internal: true },
+    { ...operation, path: "/v1/runs/private/summary" },
+  ]));
+  assert.ok(allow("v1/runs/other/metrics"));
+  assert.ok(!allow("v1/runs/private/metrics"));
+  assert.ok(allow("v1/runs/private/summary"));
 });
 
 test("generated files on disk match the spec (no drift)", async () => {

@@ -7,7 +7,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 impl Store {
     pub async fn publications(&self, ws: &str) -> Result<Value> {
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 "SELECT jsonb_build_object('id',id,'run_ids',run_ids,
@@ -25,7 +25,7 @@ impl Store {
     }
 
     pub async fn public_catalog(&self, ws: &str) -> Result<Value> {
-        let rows=self.client().await?.query("SELECT DISTINCT p.slug FROM grad_projects p JOIN grad_publications b
+        let rows=self.db().await?.query("SELECT DISTINCT p.slug FROM grad_projects p JOIN grad_publications b
             ON p.id=b.project_id WHERE p.workspace_id=$1 AND b.listed AND b.revoked_at IS NULL ORDER BY p.slug LIMIT 500",&[&ws]).await?;
         let data = rows
             .iter()
@@ -46,7 +46,7 @@ impl Store {
         compare_parent: bool,
         key: Option<&str>,
     ) -> Result<(Value, bool)> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if let Some(saved) = replay(
             &tx,
@@ -104,7 +104,7 @@ impl Store {
         id: &str,
         key: Option<&str>,
     ) -> Result<(Value, bool)> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if let Some(saved) = replay(&tx, ws, key, &json!(["revoke", actor, id])).await? {
             return Ok(saved);
@@ -120,7 +120,7 @@ impl Store {
 
     pub async fn public_project(&self, ws: &str, slug: &str) -> Result<Value> {
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 "SELECT b.id FROM grad_publications b JOIN grad_projects p ON p.id=b.project_id
@@ -142,7 +142,7 @@ impl Store {
     }
 
     pub async fn publication(&self, id: &str, source: bool) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let grant=tx.query_opt("SELECT workspace_id,run_ids,checkpoint_id,checkpoint_metadata,parent_publication FROM grad_publications
             WHERE id=$1 AND revoked_at IS NULL FOR SHARE",&[&id]).await?.ok_or(StoreError::NotFound)?;
@@ -227,7 +227,7 @@ impl Store {
         key: Option<&str>,
     ) -> Result<(Value, bool)> {
         let project = self.project_id(ws, project).await?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let source = tx
             .query_opt(
@@ -304,7 +304,7 @@ impl Store {
 impl Store {
     pub async fn export_state(&self, ws: &str, id: &str) -> Result<Value> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let row=self.client().await?.query_opt(
+        let row=self.db().await?.query_opt(
             "SELECT storage_key,sha256,base_model,step,manifest->'adapter',size_bytes FROM grad_artifacts
              WHERE workspace_id=$1 AND id=$2 AND kind='checkpoint' AND trainer_id IS NOT NULL
              AND manifest->>'format'='trainer_state' AND expired_at IS NULL
@@ -347,7 +347,7 @@ impl Store {
         {
             return Err(StoreError::InvalidFilter);
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if let Some(saved) = replay(&tx, ws, request_key, body).await? {
             return Ok(saved);

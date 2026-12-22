@@ -6832,6 +6832,9 @@ components:
           type: object
           additionalProperties: {}
           default: {}
+          description: Free-form metadata stored on the checkpoint. Set `reason` to `emergency` (or `emergency`
+            to `true`) for a checkpoint saved because the worker's compute is being reclaimed;
+            `grad_checkpoints_total` counts it as an emergency checkpoint and every other one as periodic.
       required:
         - worker_id
         - attempt

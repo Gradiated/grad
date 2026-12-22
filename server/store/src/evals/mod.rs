@@ -5,12 +5,12 @@ mod outputs;
 pub use outputs::Page;
 mod worker;
 
+use crate::db::Transaction;
 use crate::{
     new_id,
     outcomes::{self, Failure, Finished},
     Store, StoreError,
 };
-use deadpool_postgres::tokio_postgres::Transaction;
 use serde_json::{json, Value};
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -57,7 +57,7 @@ impl Store {
             "{} AND j.workspace_id=$1 AND j.id=$2",
             include_str!("../eval.sql")
         );
-        self.client()
+        self.db()
             .await?
             .query_opt(&sql, &[&workspace, &id])
             .await?
@@ -72,7 +72,7 @@ impl Store {
         key: &str,
         digest: &str,
     ) -> Result<Option<String>> {
-        let row=self.client().await?.query_opt(
+        let row=self.db().await?.query_opt(
             "SELECT id,kind='eval' AND request_hash=$3 FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2",
             &[&workspace,&key,&digest]).await?;
         row.map(|r| {
@@ -92,7 +92,7 @@ impl Store {
         key: Option<&str>,
         digest: &str,
     ) -> Result<(String, bool)> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let created = self
             .insert_eval(&tx, workspace, config, key, digest)
@@ -142,7 +142,7 @@ impl Store {
     }
 
     pub async fn cancel_eval(&self, workspace: &str, id: &str) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let cancelled=tx.query(
             &format!("UPDATE grad_jobs SET status='cancelled',finished_at=coalesce(finished_at,now()),updated_at=now()
@@ -163,7 +163,7 @@ impl Store {
         id: &str,
         guard: &Guard<'_>,
     ) -> Result<(Value, Vec<Value>)> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         guard.lock(&tx, id).await?;
         let spec: Value = tx
@@ -184,7 +184,7 @@ impl Store {
     }
 
     pub async fn baseline_scores(&self, workspace: &str, id: &str, model: &str) -> Result<Value> {
-        let rows=self.client().await?.query(
+        let rows=self.db().await?.query(
             "SELECT o.task_id,avg(o.score) FROM grad_eval_outputs o JOIN grad_jobs j ON o.eval_id=j.id
              WHERE j.workspace_id=$1 AND j.id=$2 AND j.status='completed' AND o.model=$3 GROUP BY o.task_id",
             &[&workspace,&id,&model]).await?;
@@ -203,7 +203,7 @@ impl Store {
         error: Option<&str>,
         report: Option<&Value>,
     ) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         guard.lock(&tx, id).await?;
         if let Some(report) = report {
@@ -222,7 +222,9 @@ impl Store {
                 &[&id,&report["summary"],&report["gate"],&report["total_cost_usd"].as_f64().unwrap_or(0.),&scored_version]).await?;
         }
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,last_error=$3,worker_id=NULL,lease_expires_at=NULL,updated_at=now(),
-            finished_at=CASE WHEN $2 IN ('completed','failed','cancelled') THEN now() END WHERE id=$1{}", outcomes::returning()),
+            payload=CASE WHEN $2='queued' THEN payload||{} ELSE payload END,
+            finished_at=CASE WHEN $2 IN ('completed','failed','cancelled') THEN now() END WHERE id=$1{}",
+            crate::timing::CLAIMABLE, outcomes::returning()),
             &[&id,&status,&error]).await?;
         let mut done = Finished::read(&finished, Failure::JobError)?;
         if matches!(status, "completed" | "failed" | "cancelled") {

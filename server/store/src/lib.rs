@@ -20,6 +20,7 @@ mod outcomes;
 pub mod queue;
 mod segments;
 pub mod sources;
+mod timing;
 pub mod trainers;
 pub use segments::{decode as decode_segment, decode_fold_segment, parquet_rows, FoldOverlay};
 mod imports;
@@ -29,6 +30,7 @@ mod artifacts;
 mod blobs;
 mod connection;
 mod datasets;
+pub mod db;
 mod events;
 mod jobs;
 mod migrations;
@@ -172,6 +174,17 @@ impl Store {
         Ok(store)
     }
 
+    /// A session whose queries reach grad_db_query_* metrics.
+    pub async fn db(&self) -> Result<db::Client, StoreError> {
+        db::checkout(&self.pool)
+            .await
+            .map_err(|_| StoreError::Unavailable)
+    }
+
+    /// A session outside the query metrics, for migrations, which detach it
+    /// from the pool, and the Cloud auth lookup, whose database isn't grad's:
+    /// the TypeScript server counted neither. Everything else uses
+    /// [`Store::db`].
     pub async fn client(&self) -> Result<Client, StoreError> {
         self.pool.get().await.map_err(|_| StoreError::Unavailable)
     }
@@ -247,7 +260,7 @@ impl Store {
     /// Readiness follows durable storage. A Valkey outage degrades live
     /// streams and notifications, but PostgreSQL-backed routes can still serve.
     pub async fn health(&self) -> Result<(), StoreError> {
-        self.client().await?.simple_query("SELECT 1").await?;
+        self.db().await?.simple_query("SELECT 1").await?;
         Ok(())
     }
 
@@ -260,7 +273,7 @@ impl Store {
     }
 
     pub async fn key_by_hash(&self, hex_sha256: &str) -> Result<Option<WorkspaceKey>, StoreError> {
-        let row = self.client().await?.query_opt(
+        let row = self.db().await?.query_opt(
             "SELECT name, workspace_id, scopes FROM grad_api_keys WHERE key_hash = $1 AND revoked_at IS NULL",
             &[&hex_sha256],
         ).await?;

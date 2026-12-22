@@ -24,10 +24,9 @@ impl Store {
     /// Retrying a parked event changes its transaction ID, not its creation time.
     /// Bound work on PostgreSQL even if the caller times out during a scrape.
     pub async fn usage_backlog(&self) -> Result<UsageBacklog, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        tx.batch_execute("SET LOCAL statement_timeout = '400ms'")
-            .await?;
+        tx.control("SET LOCAL statement_timeout = '400ms'").await?;
         let row = tx
             .query_one(
                 "WITH pending AS (
@@ -54,7 +53,7 @@ impl Store {
 
     pub async fn billing_workspace(&self, id: &str) -> Result<String, StoreError> {
         Ok(self
-            .client()
+            .db()
             .await?
             .query_opt("SELECT workspace_id FROM grad_jobs WHERE id=$1", &[&id])
             .await?
@@ -69,7 +68,7 @@ impl Store {
         F: FnOnce(Vec<Value>) -> Fut,
         Fut: Future<Output = Result<Vec<(usize, String)>, StoreError>>,
     {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         // Never skip an older uncommitted transaction, even if it reserved a
         // lower sequence number before the last exported row was inserted.

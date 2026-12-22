@@ -2,7 +2,7 @@ import { checkRouter, type Contract, type ContractCheck, ContractMismatch, contr
 import type { Core } from "./core.js";
 import { cloudIdentity, Drains, type ModelRef, parseModelRef, systemOneLatency, systemOneRequestId, type Usage, usageFrom } from "./deployed.js";
 import { routingState, type RouterInput, type RouterInputFormat } from "./routing-input.js";
-import { APIError, APITimeoutError, GradError, NotFoundError } from "./transport.js";
+import { APIError, APITimeoutError, GradError, NotFoundError, WorkspaceKeyError } from "./transport.js";
 
 /** Milliseconds `select` waits for the router before falling back. */
 export const DEFAULT_ROUTER_TIMEOUT_MS = 3_000;
@@ -47,7 +47,7 @@ export interface RouterSelectOptions<M extends string = string> {
   format?: RouterInputFormat | undefined;
   /** Restrict this call to some trained candidates (e.g. while a provider is down). */
   candidates?: readonly M[] | undefined;
-  /** Bounds the whole call (default the router's `timeoutMs`). */
+  /** Selection budget after initial configuration and any required fallback lookup. */
   timeoutMs?: number | undefined;
   /** Throw {@link RouterError} instead of falling back. */
   strict?: boolean | undefined;
@@ -125,7 +125,8 @@ export class Router<M extends string = string> {
 
   /**
    * Choose a model for your provider request or message list. Invalid input throws
-   * `RouterInputError`. Router failures fall back with `fallback: true` unless `strict`.
+   * `RouterInputError`. A training-only login raises `api_key_required`.
+   * Router failures fall back with `fallback: true` unless `strict`.
    */
   async select<Input extends RouterInput>(input: Input, options?: RouterSelectOptions<M>): Promise<RouterSelection<M>>;
   async select(input: object, options: RouterSelectOptions<M> & { format: "gemini" }): Promise<RouterSelection<M>>;
@@ -134,15 +135,18 @@ export class Router<M extends string = string> {
     const perCall = options.candidates !== undefined ? this.subset(options.candidates) : undefined;
     const budget = positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
     let chosen: string | undefined = options.fallback !== undefined || this.fallback !== undefined ? callFallback(options.fallback, this.fallback, perCall) : undefined;
-    if (chosen === undefined && this.#info === undefined) {
-      // No fallback known yet: the first metadata load (the trained fallback) gets its own budget
-      // before selecting, so failing open never has nothing to fall back to.
-      await withDeadline(this.#refresh(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS).catch(() => undefined);
-    }
-    const deadline = Date.now() + budget;
     let usedInfo = false;
     let offered: readonly string[] | undefined = perCall ?? this.candidates;
     try {
+      // Check the credential mode before starting the selection budget.
+      if (await withDeadline(this.#core.usesCliLogin(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS)) {
+        throw new WorkspaceKeyError();
+      }
+      if (chosen === undefined && this.#info === undefined) {
+        // Load the trained fallback under its own budget when none was supplied.
+        await withDeadline(this.#refresh(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS).catch(() => undefined);
+      }
+      const deadline = Date.now() + budget;
       return await withDeadline(
         (async () => {
           let model = this.#direct();
@@ -162,6 +166,7 @@ export class Router<M extends string = string> {
         deadline,
       );
     } catch (error) {
+      if (error instanceof WorkspaceKeyError) throw error;
       if (usedInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
       if (options.strict && error instanceof ContractMismatch) throw error;
       const why = reason(error);
@@ -307,7 +312,7 @@ export class Router<M extends string = string> {
 
   async #fetchInfo(deadline: number): Promise<RouterInfo> {
     const get = async (path: string, until: number): Promise<Record<string, unknown>> =>
-      record(await this.#core.transport.json({ method: "GET", path }, remaining(until)));
+      record(await this.#core.transport.json({ method: "GET", path, requiresWorkspaceKey: true }, remaining(until)));
     const identity = await cloudIdentity(this.#core, get, deadline);
     if (this.ref.org !== undefined && this.ref.org !== identity.org) throw new RouterError(`router ${this.name} belongs to another organization than this API key (${identity.org})`);
     const base = `/api/v1/workspaces/${encodeURIComponent(identity.workspaceId)}/tasks/${encodeURIComponent(this.ref.model)}`;

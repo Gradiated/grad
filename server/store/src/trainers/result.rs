@@ -57,7 +57,7 @@ impl Store {
 
     pub async fn save_trainer_state(&self, id: &str, body: &Value) -> Result<Value> {
         let blob = self.trainer_upload(id, body).await?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, body).await?;
         let trainer = lock(&tx, &ws, id).await?;
@@ -117,7 +117,7 @@ impl Store {
         } else {
             None
         };
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, body).await?;
         let t = lock(&tx, &ws, id).await?;

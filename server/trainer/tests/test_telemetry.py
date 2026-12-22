@@ -11,7 +11,7 @@ import urllib.request
 from typing import Any
 from unittest import mock
 
-from fixtures.fake_protocol_server import FakeProtocolServer
+from fixtures.fake_protocol_server import FakeProtocolServer, checkpoint_reason
 from fixtures.stub_runners import StubRunner
 from test_worker_protocol import DATASET, KEY, train_job
 
@@ -175,6 +175,7 @@ class WorkerIntegrationTests(unittest.TestCase):
 
         ckpt = srv.bodies("checkpoints")[0]
         self.assertIsInstance(ckpt["metadata"]["upload_seconds"], float)
+        self.assertEqual(checkpoint_reason(ckpt["metadata"]), "periodic")
         self.assertEqual(telemetry.phase, "idle")
         self.assertIsNone(worker.client.traceparent)
 

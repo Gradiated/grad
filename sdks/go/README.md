@@ -162,9 +162,19 @@ pick, _ := router.Select(ctx, messages, nil)                                   /
 
 Configuration resolves in standard order: client options (`grad.NewClient(grad.WithBaseURL(...), grad.WithAPIKey(...), grad.WithProfile(...))`) → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile of `$XDG_CONFIG_HOME/gradiated/config.json` → `https://api.gradiated.com`.
 
+The SDK follows the CLI and ignores relative `XDG_CONFIG_HOME` values. Set an absolute path or pass `grad.WithConfigFile` to read API keys from a specific file.
+
 Run `grad login` once and keep `grad` on your PATH. `grad.NewClient()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
 
-Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login.
+Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file.
+
+When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.
+
+A CLI login gives the SDK read and write access to datasets, runs and artifacts. To list data sources, use an API key with `sources:read`.
+
+Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login.
+
+Use a context deadline to bound the entire call, including login. `grad.WithTimeout` applies to each HTTP attempt. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry while the operating system finishes a stalled lookup. Each process can have up to 16 login workers, including stalled lookups. At capacity, requests can still use a valid cached grant. Requests that need a new grant fail until a worker finishes. A confirmed helper has a separate 65 seconds to save the renewed login. Cancelling a request stops its wait while the shared helper finishes saving the login.
 
 Requests retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After` (reusing one `Idempotency-Key` per `POST`). Redirects leaving the API origin are refused.
 

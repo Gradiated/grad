@@ -74,7 +74,7 @@ pub use trainer::{
 pub use usage::{UsageBound, UsageQuery, UsageSummaryQuery};
 pub use util::sha256_hex;
 
-/// Default total timeout of one JSON request.
+/// Default timeout for one JSON HTTP attempt.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default number of retries for retryable failures.
 pub const DEFAULT_MAX_RETRIES: u32 = 2;
@@ -158,11 +158,12 @@ impl ClientBuilder {
         F: Fn(bool, Option<String>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::result::Result<Option<String>, String>> + Send + 'static,
     {
-        self.token_refresher = Some(transport::TokenRefresher(Arc::new(
-            move |force, current| {
+        self.token_refresher = Some(transport::TokenRefresher {
+            refresh: Arc::new(move |force, current| {
                 Box::pin(refresher(force, current)) as Pin<Box<dyn Future<Output = _> + Send>>
-            },
-        )));
+            }),
+            reject_sdk_grant: None,
+        });
         self
     }
 
@@ -190,7 +191,8 @@ impl ClientBuilder {
         self
     }
 
-    /// Total timeout of one JSON request (default 60 s). Downloads and SSE are not bounded by it.
+    /// Timeout for one JSON HTTP attempt (default 60 s). CLI login renewal
+    /// runs before the attempt and has a separate timeout. Downloads and SSE use idle timeouts.
     pub fn timeout(mut self, d: Duration) -> Self {
         self.timeout = Some(d);
         self
@@ -231,7 +233,7 @@ impl ClientBuilder {
         if !self.login_token {
             config::refuse_login_tokens(resolved.api_key.as_deref())?;
         }
-        let base = config::validate_base_url(&resolved.base_url)?;
+        let base = config::request_base_url(&resolved.base_url)?;
         let http = transport::build_http(
             self.connect_timeout.unwrap_or(Duration::from_secs(10)),
             self.read_timeout.unwrap_or(Duration::from_secs(120)),
@@ -329,7 +331,7 @@ impl Client {
     /// Use this base URL.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         let url = config::normalize_base_url(&url.into());
-        match config::validate_base_url(&url) {
+        match config::request_base_url(&url) {
             Ok(base) => {
                 // A profile key or CLI login token/refresher stays bound to the server it was configured for.
                 if url != self.resolved.base_url {
@@ -362,7 +364,7 @@ impl Client {
         self
     }
 
-    /// Total timeout of one JSON request.
+    /// Timeout for one JSON HTTP attempt, excluding CLI login renewal.
     pub fn with_timeout(mut self, d: Duration) -> Self {
         self.transport.timeout = d;
         self
@@ -587,6 +589,17 @@ mod tests {
         let dbg = format!("{:?} {:?}", c, c.resolved_config());
         assert!(!dbg.contains("grad_super_secret"), "{}", dbg);
         assert!(dbg.contains("REDACTED"));
+    }
+
+    #[test]
+    fn invalid_base_url_reports_the_input_without_a_request_separator() {
+        for url in ["localhost:8080", "https://example.test?query"] {
+            let client = Client::builder().ignore_env(true).ignore_config_file(true);
+            let error = client.base_url(url).build().unwrap_err().to_string();
+            assert!(error.contains(&format!("'{url}'")), "{error}");
+            let updated = Client::new().with_base_url(url);
+            assert_eq!(updated.transport.deferred.as_deref(), Some(error.as_str()));
+        }
     }
 
     #[test]

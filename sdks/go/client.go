@@ -135,7 +135,8 @@ func defaultHTTPClient(baseURL string) *http.Client {
 // WithHTTPClient uses a custom *http.Client (its redirect policy is replaced by the SDK's same-origin policy).
 func WithHTTPClient(c *http.Client) Option { return func(s *settings) { s.httpClient = c } }
 
-// WithTimeout bounds each request attempt until its response headers (and the body for JSON calls). Default 60 s.
+// WithTimeout bounds each HTTP attempt until its response headers (and the body for JSON calls). Default 60 s.
+// Use a context deadline to also bound the wait for a shared CLI login renewal.
 func WithTimeout(d time.Duration) Option { return func(s *settings) { s.timeout = d } }
 
 // WithMaxRetries sets the retry budget for transient failures (default 2).
@@ -169,7 +170,7 @@ type configFile struct {
 // configProfile reads the server, API key and CLI session ID. OAuth tokens stay with the CLI.
 type configProfile struct {
 	Name    string `json:"-"`
-	Session string `json:"oauth_session_id"`
+	Session any    `json:"oauth_session_id"`
 	BaseURL string `json:"base_url"`
 	APIKey  string `json:"api_key"`
 }
@@ -181,6 +182,9 @@ func MissingKeyMessage(baseURL string) string {
 
 func normalizeBaseURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if scheme, rest, ok := strings.Cut(u, ":"); ok {
+		u = strings.ToLower(scheme) + ":" + rest
+	}
 	if strings.HasSuffix(u, "/v1") {
 		fmt.Fprintf(os.Stderr, "grad: base URL %q ends in /v1; the SDK adds /v1 itself, so it was dropped.\n", u)
 		u = strings.TrimSuffix(u, "/v1")
@@ -202,22 +206,97 @@ func isLoopback(baseURL string) bool {
 }
 
 // DefaultConfigPath is $XDG_CONFIG_HOME/gradiated/config.json (default ~/.config/gradiated/config.json),
-// the config file the grad CLI writes.
+// the config file the grad CLI writes. Pass nil to use the process environment.
+// A custom getter cannot distinguish an empty HOME from an unset one.
 func DefaultConfigPath(getenv func(string) string) string {
-	if getenv == nil {
+	path := cliConfigPath(getenv)
+	if path == "" && getenv == nil {
+		// On Windows, UserHomeDir can still find saved keys in USERPROFILE
+		// when an explicitly empty HOME disables CLI login.
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, ".config", "gradiated", "config.json")
+		}
+	}
+	return path
+}
+
+func cliConfigPath(getenv func(string) string) string {
+	processEnv := getenv == nil
+	if processEnv {
 		getenv = os.Getenv
 	}
-	if dir := getenv("XDG_CONFIG_HOME"); dir != "" {
+	if dir := getenv("XDG_CONFIG_HOME"); filepath.IsAbs(dir) {
 		return filepath.Join(dir, "gradiated", "config.json")
 	}
-	home := getenv("HOME")
-	if home == "" {
-		home, _ = os.UserHomeDir()
+	var home string
+	var found bool
+	if processEnv {
+		home, found = os.LookupEnv("HOME")
+	} else {
+		home = getenv("HOME")
+		found = home != ""
+	}
+	if !found {
+		home = getenv("USERPROFILE")
 	}
 	if home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".config", "gradiated", "config.json")
+}
+
+func isCLIConfig(path string) bool {
+	cli := cliConfigPath(nil)
+	if cli == "" || path == "" {
+		return false
+	}
+	if path == cli {
+		return true
+	}
+	// Compare directory entries, not just file IDs. An atomic save replaces
+	// the CLI entry without updating any other hard links.
+	file, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	other, err := filepath.EvalSymlinks(cli)
+	if err != nil {
+		return false
+	}
+	// Stat resolves relative paths against the actual cwd even with a symlinked PWD.
+	dir := filepath.Dir(file)
+	if !sameConfigObject(dir, filepath.Dir(other)) {
+		return false
+	}
+	name, want := filepath.Base(file), filepath.Base(other)
+	if name == want {
+		return true
+	}
+	if !strings.EqualFold(name, want) || !sameConfigObject(file, other) {
+		return false
+	}
+	// A case-insensitive lookup has one spelling in the directory. Separate
+	// hard links differing only in case have two.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	matches := 0
+	for _, entry := range entries {
+		if strings.EqualFold(name, entry.Name()) {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
+func sameConfigObject(a, b string) bool {
+	left, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(b)
+	return err == nil && os.SameFile(left, right)
 }
 
 func readProfile(path, profile string, explicitFile, explicitProfile bool) (configProfile, error) {
@@ -268,7 +347,7 @@ func readProfile(path, profile string, explicitFile, explicitProfile bool) (conf
 // URL, unreadable config file, no API key for a remote server) are returned by the first call
 // rather than here, before anything is sent; WithAPIKey("") talks to a server without auth.
 func NewClient(opts ...Option) *Client {
-	s := &settings{getenv: os.Getenv}
+	s := &settings{}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -291,10 +370,14 @@ func NewClient(opts ...Option) *Client {
 		c.now = time.Now
 	}
 
+	getenv := s.getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
 	profile := s.profile
 	explicitProfile := profile != ""
 	if profile == "" {
-		profile = s.getenv(EnvProfile)
+		profile = getenv(EnvProfile)
 		explicitProfile = profile != ""
 	}
 	path := s.configFile
@@ -303,11 +386,11 @@ func NewClient(opts ...Option) *Client {
 		path = DefaultConfigPath(s.getenv)
 	}
 
-	envKey := strings.TrimSpace(s.getenv(EnvAPIKey))
+	envKey := strings.TrimSpace(getenv(EnvAPIKey))
 	if envKey == "" {
-		envKey = strings.TrimSpace(s.getenv(EnvAPIKeyAlt))
+		envKey = strings.TrimSpace(getenv(EnvAPIKeyAlt))
 	}
-	envURL := strings.TrimSpace(s.getenv(EnvBaseURL))
+	envURL := strings.TrimSpace(getenv(EnvBaseURL))
 	covered := (s.baseURL != nil || envURL != "") && (s.apiKey != nil || envKey != "")
 	var fileProf configProfile
 	if !covered || explicitFile || explicitProfile {
@@ -363,8 +446,11 @@ func NewClient(opts ...Option) *Client {
 		apiKey = ""
 	}
 	var login func(context.Context, string) (string, error)
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && fileProf.Session != "" && path == DefaultConfigPath(os.Getenv) {
-		login = cliLogin(baseURL, fileProf.Name, fileProf.Session)
+	var rejectLogin func(string)
+	session, _ := fileProf.Session.(string)
+	session = strings.TrimSpace(session)
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && isCLIConfig(path) {
+		login, rejectLogin = cliLogin(baseURL, fileProf.Name, session)
 	}
 	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
 		msg := MissingKeyMessage(baseURL)
@@ -373,7 +459,7 @@ func NewClient(opts ...Option) *Client {
 		}
 		missingKey = &GradError{Code: "missing_api_key", Message: msg}
 	}
-	c.baseURL = strings.TrimRight(baseURL, "/")
+	c.baseURL = baseURL
 	c.apiKey = apiKey
 	c.httpClient = s.httpClient
 	if c.httpClient == nil {
@@ -382,17 +468,18 @@ func NewClient(opts ...Option) *Client {
 
 	if c.configErr == nil {
 		tcfg := generated.Config{
-			BaseURL:    baseURL,
-			APIKey:     apiKey,
-			Login:      login,
-			HTTPClient: c.httpClient,
-			Timeout:    s.timeout,
-			MaxRetries: s.maxRetries,
-			UserAgent:  s.userAgent,
-			Sleep:      s.sleep,
-			Rand:       s.rand,
+			BaseURL:     baseURL,
+			APIKey:      apiKey,
+			Login:       login,
+			RejectLogin: rejectLogin,
+			HTTPClient:  c.httpClient,
+			Timeout:     s.timeout,
+			MaxRetries:  s.maxRetries,
+			UserAgent:   s.userAgent,
+			Sleep:       s.sleep,
+			Rand:        s.rand,
 		}
-		t, err := generated.NewTransport(tcfg)
+		t, err := generated.NewResolvedTransport(tcfg)
 		if err != nil {
 			c.configErr = err
 		} else {

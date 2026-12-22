@@ -773,7 +773,10 @@ GRAD_TELEMETRY_DISABLED=1).")]
     #[command(name = "__telemetry-send", hide = true)]
     InternalTelemetrySend,
     #[command(name = "__sdk-credential", hide = true)]
-    InternalSdkCredential,
+    InternalSdkCredential {
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

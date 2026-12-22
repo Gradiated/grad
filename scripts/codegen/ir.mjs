@@ -16,6 +16,59 @@ const IDEMPOTENCY_HEADER = "idempotency-key";
 const OPERATION_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const TEMPLATE_PARAM_RE = /\{([^}]+)\}/g;
 
+// Match paths before methods. A literal like /runs/plan must win over
+// /runs/{id} even when the literal has no public GET operation.
+export const loginRedirectRules = (operations) => {
+  const training = new Set(["Artifacts", "Checkpoints", "Datasets", "Environments", "Evals", "Media", "Runs", "Trainers", "Usage"]);
+  const paths = new Map();
+  for (const op of operations) {
+    if (!op.path.startsWith("/v1/")) continue;
+    const read = !op.internal && op.method === "GET"
+      && (op.id === "whoami" || op.id === "listBaseModels" || training.has(op.tags[0]));
+    paths.set(op.path, read || paths.get(op.path) === true);
+  }
+
+  const routes = [...paths].map(([path, allow]) => ({
+    path, allow, parts: path.slice(1).split("/").map(segment => segment.split(TEMPLATE_PARAM_RE)),
+  }));
+  // Match literals before parameters at the first differing segment. For
+  // overlapping templates, prefer a longer fixed prefix, then a longer suffix.
+  routes.sort((a, b) => {
+    for (let i = 0; i < Math.min(a.parts.length, b.parts.length); i++) {
+      const left = a.parts[i], right = b.parts[i];
+      if (left.length === 1 || right.length === 1) {
+        if (left.length !== right.length) return left.length === 1 ? -1 : 1;
+        continue;
+      }
+      const order = right[0].length - left[0].length || right.at(-1).length - left.at(-1).length;
+      if (order) return order;
+    }
+    return a.parts.length - b.parts.length || compareStrings(a.path, b.path);
+  });
+
+  // Keep a denial only if a broader read could otherwise accept it. Combine
+  // adjacent rules of the same kind so each SDK needs just a few regexes.
+  const overlaps = (a, b) => a.length === b.length
+    && a.every((part, i) => part.length > 1 || b[i].length > 1 || part[0] === b[i][0]);
+  const id = "[A-Za-z0-9._~-]+";
+  const segmentPattern = (part, index, parts) => {
+    // Artifact and environment references accept name@version. Only permit
+    // the encoded @ delimiter, never arbitrary escapes or path separators.
+    if (index === 2 && ["artifacts", "environments"].includes(parts[1][0])
+        && part.length === 3 && !part[0] && part[1] === "id" && !part[2]) {
+      return id + "((@|%40)" + id + ")?";
+    }
+    return part.map((text, i) => i % 2 ? id : text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
+  };
+  const groups = [];
+  for (const [index, { parts, allow }] of routes.entries()) {
+    if (!allow && !routes.some((other, i) => i > index && other.allow && overlaps(parts, other.parts))) continue;
+    if (groups.at(-1)?.allow !== allow) groups.push({ allow, patterns: [] });
+    groups.at(-1).patterns.push(parts.map(segmentPattern).join("/"));
+  }
+  return groups.map(({ allow, patterns }) => ({ allow, pattern: "^(" + patterns.join("|") + ")$" }));
+};
+
 /** Locale-independent, byte-stable string comparison (never `localeCompare`). */
 export const compareStrings = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -500,7 +553,7 @@ export const publicIR = (ir) => {
   const operations = ir.operations.filter((op) => !op.internal);
   const keep = reachableSchemas(ir.schemas, operations);
   const schemas = Object.fromEntries(Object.entries(ir.schemas).filter(([name]) => keep.has(name)));
-  return { ...ir, operations, schemas };
+  return { ...ir, operations, schemas, loginRedirects: loginRedirectRules(ir.operations) };
 };
 
 /** Integer query parameters with a documented `maximum` (page sizes), per operation. */

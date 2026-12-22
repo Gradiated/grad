@@ -1,66 +1,191 @@
+import type { ChildProcess } from "node:child_process";
 import { GradUsageError } from "./errors.js";
+import { libraryPaths, searchPath } from "./cli-lookup.js";
+import { lookupProgram } from "./lookup-program.js";
 
-// Never let Windows search the working directory for a bare executable.
-export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
-  const { realpathSync, statSync } = await import("node:fs");
-  const { isAbsolute, join, parse } = await import("node:path");
-  const cwd = realpathSync.native(process.cwd()).toLowerCase();
-  // Node worker threads can inherit a case-sensitive copy of the Windows environment.
-  const path = env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
+const LOGIN_PHASE_MS = 65_000;
+const MAX_GRANT_SECONDS = 300;
 
-  for (const entry of path.split(";")) {
-    const directory = entry.replace(/^"|"$/g, "");
-    if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
-    try {
-      if (realpathSync.native(directory).toLowerCase() === cwd) continue;
-      const candidate = join(directory, "grad.exe");
-      if (statSync(candidate).isFile()) return candidate;
-    } catch {
-      // Ignore missing PATH entries.
-    }
+const unref = (child: ChildProcess) => {
+  child.unref();
+  for (const pipe of child.stdio) {
+    if (pipe && "unref" in pipe && typeof pipe.unref === "function") pipe.unref();
   }
-  throw new Error("Grad CLI unavailable");
 };
+
+const stopChild = (child: ChildProcess) => {
+  child.kill("SIGKILL");
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+};
+
+const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
 
 /** Only the CLI can rotate a login. Concurrent requests share one exchange. */
 export class CliLogin {
-  #grant?: { token: string; renewAt: number };
-  #pending: Promise<string> | undefined;
+  #grant: { token: string; expiresAt: number } | undefined;
+  #pending: Promise<string | undefined> | undefined;
+  readonly #rejected = new Map<string, number>();
+  #timer: NodeJS.Timeout | undefined;
+  readonly #waiters = new Set<symbol>();
 
   readonly #args: string[];
   readonly #session: string;
 
   constructor(baseURL: string, profile: string, session: string) {
-    this.#args = ["__sdk-credential", "--profile=" + profile, "--base-url=" + baseURL];
+    this.#args = ["__sdk-credential", "--profile=" + profile, "--base-url=" + baseURL, "--confirm"];
     this.#session = session;
   }
 
-  async token(rejected?: string): Promise<string> {
-    if (this.#grant && this.#grant.token !== rejected && performance.now() < this.#grant.renewAt) {
-      return this.#grant.token;
+  private pruneRejections(now: number): void {
+    for (const [grant, until] of this.#rejected) {
+      if (until <= now) this.#rejected.delete(grant);
     }
-    return this.#pending ??= this.exchange().finally(() => { this.#pending = undefined; });
   }
 
-  private async exchange(): Promise<string> {
-    if (this.#grant) this.#grant.renewAt = 0;
-    const start = performance.now();
+  reject(token: string): void {
+    if (this.#grant?.token === token) this.#grant = undefined;
+    // A delayed 401 must not undo the rejection of a newer grant.
+    const now = performance.now();
+    this.pruneRejections(now);
+    this.#rejected.set(token, now + MAX_GRANT_SECONDS * 1000);
+  }
+
+  async token(rejected?: string, signal?: AbortSignal): Promise<string> {
+    if (rejected) this.reject(rejected);
+    if (this.#grant && performance.now() + 30_000 < this.#grant.expiresAt) return this.#grant.token;
+
+    this.#pending ??= this.exchange().finally(() => {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+      this.#pending = undefined;
+    });
+    // Let the shared exchange finish without spending the request's deadline.
+    if (this.#grant && performance.now() + 5_000 < this.#grant.expiresAt) return this.#grant.token;
+
+    // Only the phase timer keeps Node alive, and only while a request needs it.
+    const waiter = Symbol();
+    const release = () => {
+      if (this.#waiters.delete(waiter) && !this.#waiters.size) this.#timer?.unref();
+    };
+    if (!signal?.aborted) {
+      this.#waiters.add(waiter);
+      this.#timer?.ref();
+      signal?.addEventListener("abort", release, { once: true });
+    }
+    try {
+      const fresh = await this.#pending;
+      if (fresh && this.#grant?.token === fresh && performance.now() < this.#grant.expiresAt) return fresh;
+      throw loginError();
+    } finally {
+      signal?.removeEventListener("abort", release);
+      release();
+    }
+  }
+
+  private armTimer(stop: () => void): void {
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(stop, LOGIN_PHASE_MS);
+    if (!this.#waiters.size) this.#timer.unref();
+  }
+
+  private async discoverCli(cwd: string, libraries: NodeJS.ProcessEnv): Promise<string> {
+    const { execFile } = await import("node:child_process");
+    const env = process.platform === "win32"
+      ? { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE }
+      : { PATH: process.env.PATH ?? "", HOME: process.env.HOME, ...libraries };
+
+    return new Promise((resolve, reject) => {
+      const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { cwd, env, windowsHide: true }, (error, path) => {
+        if (error || !path || performance.now() >= deadline) reject(loginError());
+        else resolve(path);
+      });
+      const deadline = performance.now() + LOGIN_PHASE_MS;
+      const stop = () => {
+        stopChild(child);
+        reject(loginError());
+      };
+      this.armTimer(stop);
+      unref(child);
+      child.stdin?.on("error", stop);
+      child.stdin?.end(lookupProgram);
+    });
+  }
+
+  private async exchange(): Promise<string | undefined> {
+    let confirmedAt: number | undefined;
     try {
       const { execFile } = await import("node:child_process");
-      const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
-      const output = await new Promise<string>((resolve, reject) => {
-        execFile(cli, this.#args, {
-          env: { ...process.env, GRAD_SDK_SESSION: this.#session }, timeout: 65_000, windowsHide: true,
-        }, (error, stdout) => error ? reject(error) : resolve(stdout));
+      // Pin the working directory across validation, discovery and CLI startup.
+      const cwd = process.cwd();
+      const env = { ...process.env };
+      const libraries = await new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
+        this.armTimer(() => reject(loginError()));
+        void libraryPaths(cwd, env).then(resolve, reject);
       });
+      const cli = await this.discoverCli(cwd, libraries);
+      // The helper must use the same verified paths as the resolver.
+      for (const key of Object.keys(env)) {
+        const loaderSetting = process.platform !== "win32" && /^(LD_|DYLD_)/.test(key);
+        if (loaderSetting || ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION"].includes(key.toUpperCase())) {
+          delete env[key];
+        }
+      }
+      Object.assign(env, libraries);
+      env.GRAD_SDK_PENDING_SESSION = this.#session;
+
+      const output = await new Promise<string | undefined>((resolve, reject) => {
+        let readFailed = false;
+        const child = execFile(cli, this.#args, { cwd, env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
+          // EX_IOERR means the CLI validated the grant but could not deliver it.
+          if (error?.code === 74 || (error?.code === 6 && stdout === "+" && !readFailed)) resolve(undefined);
+          else if (error) reject(loginError()); // Explicit refusal or invalid output.
+          else if (readFailed || confirmedAt === undefined) resolve(undefined);
+          else resolve(stdout.slice(1));
+        });
+
+        const stop = () => {
+          // A local timer expiring says nothing about the saved session.
+          resolve(undefined);
+          stopChild(child);
+        };
+
+        const startupDeadline = performance.now() + LOGIN_PHASE_MS;
+        this.armTimer(stop);
+        unref(child);
+        child.stdin?.on("error", () => {
+          if (confirmedAt === undefined) stop();
+        });
+        // Let the helper finish persisting any rotation even if our pipe fails.
+        child.stdout?.on("error", () => { readFailed = true; });
+        child.stdout?.once("data", (chunk: string | Buffer) => {
+          // A busy event loop can dispatch stdout before an overdue timer.
+          if (child.killed || performance.now() >= startupDeadline || chunk.toString() !== "+") return stop();
+
+          // The CLI's 60-second timer is running. Give it a fresh window
+          // to finish and persist rotation before confirming this launch.
+          this.armTimer(stop);
+          confirmedAt = performance.now();
+          child.stdin?.end("!");
+        });
+        child.stdin?.write("?");
+      });
+      if (output === undefined) return undefined; // Keep any still-usable grant.
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
-      if (typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= 300) {
-        this.#grant = { token, renewAt: start + (ttl - 30) * 1000 };
+      if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= MAX_GRANT_SECONDS) {
+        const now = performance.now();
+        this.pruneRejections(now);
+        if (this.#rejected.has(token) || confirmedAt + ttl * 1000 <= now) return undefined;
+        this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
         return token;
       }
     } catch {
+      // Before confirmation the helper has not checked the saved session.
+      if (confirmedAt === undefined) return undefined;
       // Subprocess diagnostics may contain credentials.
     }
-    throw new GradUsageError("Grad login unavailable. Set GRADIATED_API_KEY to continue.", "missing_api_key");
+    // Background renewals may have no waiter. Record refusal without an unhandled rejection.
+    this.#grant = undefined;
+    return undefined;
   }
 }

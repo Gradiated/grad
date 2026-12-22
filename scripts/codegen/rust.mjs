@@ -345,6 +345,10 @@ macro_rules! string_enum {
     };
 }
 
+pub(crate) const LOGIN_REDIRECTS: &[(bool, &str)] = &[
+${ir.loginRedirects.map(({ allow, pattern }) => `    (${allow}, ${JSON.stringify(pattern)}),`).join("\n")}
+];
+
 ${sorted.join("\n\n")}
 ${maxima.length ? `\n${maxima.join("\n")}\n` : ""}`;
 };

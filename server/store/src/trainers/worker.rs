@@ -34,13 +34,15 @@ impl Store {
             return Ok(None);
         }
         let (worker, key, seconds) = (request.worker, request.key, request.seconds);
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if !crate::internal::lock_claim(&tx, key).await? {
             return Ok(None);
         }
         let mut done = maintenance::expire_leases(&tx).await?;
-        let id = if let Some(id) = crate::queue::held_job(&tx, "trainer", worker, key).await? {
+        let (id, timed) = if let Some(id) =
+            crate::queue::held_job(&tx, "trainer", worker, key).await?
+        {
             // Retry after a lost response. Keep the attempt, ready state and pending ops.
             tx.execute(
                 "UPDATE grad_jobs SET lease_seconds=$2,
@@ -48,7 +50,7 @@ impl Store {
                 &[&id, &seconds],
             )
             .await?;
-            id
+            (id, Timed::default())
         } else {
             let Some(id) = self
                 .candidate(&tx, crate::limits::Pool::Trainer(&request.capabilities))
@@ -68,9 +70,10 @@ impl Store {
                 outcomes::commit(tx, done).await?;
                 return Ok(None);
             }
-            tx.execute(
-                "UPDATE grad_jobs SET worker_id=$2,worker_key=$3,attempt=attempt+1,status='running',lease_seconds=$4,
-                 lease_expires_at=now()+$4::int*interval '1 second',updated_at=now() WHERE id=$1",
+            let claimed = tx.query_one(
+                &format!("UPDATE grad_jobs SET worker_id=$2,worker_key=$3,attempt=attempt+1,status='running',lease_seconds=$4,
+                 lease_expires_at=now()+$4::int*interval '1 second',updated_at=now() WHERE id=$1 RETURNING {}",
+                 timing::columns("grad_jobs")),
                 &[&id,&worker,&key,&seconds],
             ).await?;
             tx.execute(
@@ -78,7 +81,8 @@ impl Store {
                 &[&id],
             )
             .await?;
-            id
+            let timed = Timed::claim(&claimed)?;
+            (id, timed)
         };
         let id = id.as_str();
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
@@ -93,14 +97,16 @@ impl Store {
                 .await?,
             );
             outcomes::commit(tx, done).await?;
+            timed.record();
             return Ok(None);
         }
         outcomes::commit(tx, done).await?;
+        timed.record();
         Ok(Some(job))
     }
 
     pub async fn trainer_lease(&self, id: &str, request: &Value) -> Result<String> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         tx.commit().await?;
@@ -108,7 +114,7 @@ impl Store {
     }
 
     pub async fn trainer_heartbeat(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         let seconds = request
@@ -126,7 +132,7 @@ impl Store {
     }
 
     pub async fn trainer_ready(&self, id: &str, request: &Value) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         let info = json!({"tokenizer_repo":request["tokenizer_repo"],"tokenizer_revision":request["tokenizer_revision"],
@@ -146,7 +152,7 @@ impl Store {
     }
 
     pub async fn trainer_complete(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -169,7 +175,7 @@ impl Store {
     }
 
     pub async fn park_trainer(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -210,7 +216,7 @@ const WORK: &str = "json_build_object('id',id,'seq',seq,'type',type,'snapshot_se
 
 impl Store {
     pub async fn next_trainer_op(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -246,7 +252,7 @@ impl Store {
     }
 
     pub async fn trainer_samples(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         ops::expire(&tx, id).await?;
@@ -274,7 +280,7 @@ impl Store {
     }
 
     pub async fn trainer_media(&self, ws: &str, ids: &[String]) -> Result<Value> {
-        let row=self.client().await?.query_one("SELECT coalesce(jsonb_object_agg(id,jsonb_build_object('storage_key',storage_key,'kind',kind)),'{}'::jsonb) FROM grad_media WHERE workspace_id=$1 AND id=ANY($2)",&[&ws,&ids]).await?;
+        let row=self.db().await?.query_one("SELECT coalesce(jsonb_object_agg(id,jsonb_build_object('storage_key',storage_key,'kind',kind)),'{}'::jsonb) FROM grad_media WHERE workspace_id=$1 AND id=ANY($2)",&[&ws,&ids]).await?;
         let items: Value = row.try_get(0)?;
         if ids.iter().any(|key| items.get(key).is_none()) {
             return Err(StoreError::NotFound);
@@ -290,7 +296,7 @@ impl Store {
     ) -> Result<Value> {
         let kind = if checkpoint { "checkpoint" } else { "release" };
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT jsonb_build_object('storage_key',storage_key,'key',id,

@@ -16,6 +16,7 @@ import _fakes  # noqa: F401  (puts the SDK on sys.path)
 import httpx
 
 import grad
+from grad._login import CliLogin
 from grad import (
     ChoiceAnswer,
     ContractMismatch,
@@ -129,6 +130,78 @@ def client(cloud: Cloud, **kwargs: Any) -> Grad:
 
 
 class DecideTests(unittest.TestCase):
+    def test_training_login_cannot_be_used_for_inference(self) -> None:
+        cloud = Cloud()
+        login = CliLogin("https://api.test", "work", "fixture")
+        login._save(("grada_old", 300), time.monotonic())
+        with Grad(api_key="", base_url="https://api.test", _http_transport=httpx.MockTransport(cloud), _env={}) as sdk:
+            sdk._transport._login = login
+            triage = sdk.decision("support-triage", schema=TRIAGE)
+            with mock.patch.object(login, "_exchange") as helper, mock.patch("grad.deployed.executor") as pool:
+                with self.assertRaisesRegex(grad.DeployedModelError, "GRADIATED_API_KEY") as failed:
+                    triage.decide(TICKET, default={})
+                self.assertEqual(failed.exception.code, "api_key_required")
+                with self.assertRaisesRegex(grad.DeployedModelError, "workspace API key"):
+                    triage.versions()
+                pool.assert_not_called()
+                routers = [
+                    sdk.router("acme/support-router", fallback="a", candidates=["a", "b"]),
+                    sdk.router("support-router", fallback="a"),
+                    sdk.router("support-router"),
+                ]
+                with mock.patch("grad.routing._executor") as router_pool:
+                    for router in routers:
+                        for strict in (False, True):
+                            with self.assertRaisesRegex(grad.RouterError, "GRADIATED_API_KEY") as error:
+                                router.select([{"role": "user", "content": "hello"}], strict=strict)
+                            self.assertEqual(error.exception.code, "api_key_required")
+                        with self.assertRaisesRegex(grad.RouterError, "workspace API key"):
+                            router.info()
+                    router_pool.assert_not_called()
+                self.assertFalse(cloud.seen)
+                self.assertEqual(login.token(), "grada_old")
+                helper.assert_not_called()
+
+    def test_versions_stops_waiting_for_a_slow_body(self) -> None:
+        release = threading.Event()
+        closed = threading.Event()
+
+        class SlowBody(httpx.SyncByteStream):
+            def __iter__(self) -> Any:
+                yield b'{"data":'
+                release.wait(5)
+                yield b'[]}'
+
+            def close(self) -> None:
+                closed.set()
+
+        class SlowVersions(Cloud):
+            def __call__(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/versions"):
+                    return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=SlowBody())
+                return super().__call__(request)
+
+        with client(SlowVersions()) as sdk:
+            started = time.monotonic()
+            try:
+                with self.assertRaises(DeadlineExceeded):
+                    sdk.model("support-triage").versions(timeout=0.2)
+                self.assertLess(time.monotonic() - started, 2.0)
+            finally:
+                release.set()
+            self.assertTrue(closed.wait(2))
+
+    def test_versions_does_not_retry_beyond_deadline(self) -> None:
+        for status, error in ((429, RateLimited), (503, Unavailable)):
+            cloud = mock.Mock(return_value=httpx.Response(status, headers={"Retry-After": "5"}))
+            with self.subTest(status=status), client(cloud) as sdk:
+                with self.assertRaises(error) as caught:
+                    sdk.model("support-triage").versions(timeout=1)
+                self.assertEqual(caught.exception.status, status)
+                if status == 429:
+                    self.assertEqual(caught.exception.retry_after, 5)
+                cloud.assert_called_once()
+
     def test_boolean_threshold_does_not_change_score_or_request(self) -> None:
         def decision(_: httpx.Request) -> httpx.Response:
             return httpx.Response(200, json={"answers": {"escalate": {"type": "noul", "noul": 0.229}}, "latency_ms": 32.5}, headers={"x-typesafe-request-id": "decision-request"})
@@ -266,6 +339,7 @@ class DecideTests(unittest.TestCase):
         r = client(cloud).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["escalate"])
         self.assertTrue(r.escalate)
         self.assertEqual(len(cloud.bodies()), 3)
+        self.assertEqual(len({r.headers["x-request-id"] for r in cloud.seen if r.url.path == "/v1/systemone"}), 1)
 
         calls = {"n": 0}
 
@@ -403,6 +477,176 @@ class DecideTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "fork"), "requires fork")
+    def test_fresh_client_after_fork_uses_its_own_metadata_workers(self) -> None:
+        import subprocess
+        import sys
+
+        from pathlib import Path
+
+        # A child must not use either an inherited executor or its locked mutex.
+        code = """
+import os, signal
+from test_decisions import Cloud, client
+from grad import deployed
+
+parent = deployed.executor()
+versions = deployed.executor(versions=True)
+with deployed._EXECUTOR_LOCK:
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(5)
+        with client(Cloud()) as sdk:
+            model = sdk.model("support-triage")
+            assert model.versions(timeout=1)
+            assert model.contract(timeout=1).kind == "decision"
+            assert deployed.executor() is not parent
+            assert deployed.executor(versions=True) is not versions
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+assert deployed.executor() is parent
+assert deployed.executor(versions=True) is versions
+"""
+        tests = Path(__file__).resolve().parent
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tests.parent), str(tests)))}
+        subprocess.run([sys.executable, "-c", code], env=env, check=True, timeout=10)
+
+    def test_slow_version_reads_cannot_starve_other_contracts(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from grad import deployed
+
+        started, release = threading.Event(), threading.Event()
+
+        def slow_versions(deadline: float) -> list[Any]:
+            started.set()
+            release.wait(5)
+            return []
+
+        # A single worker makes one slow read enough to saturate a shared pool.
+        with (
+            client(Cloud()) as sdk,
+            ThreadPoolExecutor(1) as contracts,
+            ThreadPoolExecutor(1) as callers,
+            mock.patch.object(deployed, "_EXECUTOR", contracts),
+        ):
+            model = sdk.model("slow")
+            with mock.patch.object(model, "_load_versions", side_effect=slow_versions):
+                pending = callers.submit(model.versions)
+                try:
+                    self.assertTrue(started.wait(2))
+                    self.assertEqual(sdk.model("support-triage").contract(timeout=1).kind, "decision")
+                finally:
+                    release.set()
+                self.assertEqual(pending.result(2), [])
+
+    def test_versions_deadline_includes_decoding(self) -> None:
+        from grad.deploy import ModelVersion
+
+        release = threading.Event()
+        decode = ModelVersion.from_api
+
+        def slow_decode(row: Any) -> ModelVersion:
+            release.wait(5)
+            return decode(row)
+
+        with client(Cloud()) as sdk, mock.patch.object(ModelVersion, "from_api", side_effect=slow_decode) as convert:
+            started = time.monotonic()
+            try:
+                with self.assertRaises(DeadlineExceeded):
+                    sdk.model("support-triage").versions(timeout=0.25)
+                self.assertLess(time.monotonic() - started, 2)
+                convert.assert_called_once()
+            finally:
+                release.set()
+
+    def test_truncated_optional_manifest_keeps_the_http_status(self) -> None:
+        class Truncated(httpx.SyncByteStream):
+            def __iter__(self) -> Any:
+                yield b'{"detail":'
+                raise httpx.RemoteProtocolError("incomplete body")
+
+        class MissingManifest(Cloud):
+            def __call__(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.startswith("/v1/artifacts/"):
+                    return httpx.Response(404, stream=Truncated())
+                return super().__call__(request)
+
+        with client(MissingManifest(), max_retries=0) as sdk:
+            self.assertEqual(sdk.model("support-triage").contract().kind, "decision")
+
+    def test_metadata_retries_keep_the_same_request_id(self) -> None:
+        ids = []
+
+        class Busy(Cloud):
+            def __call__(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/versions"):
+                    ids.append(request.headers["x-request-id"])
+                    if len(ids) == 1:
+                        return httpx.Response(503)
+                return super().__call__(request)
+
+        with client(Busy()) as sdk:
+            self.assertTrue(sdk.model("support-triage").versions())
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(ids[0], ids[1])
+
+    def test_metadata_can_load_while_inference_is_saturated(self) -> None:
+        from grad.deployed import Slots
+
+        with client(Cloud()) as sdk:
+            model = sdk.model("support-triage")
+            model._slots = Slots(1)
+            model._slots.acquire()
+            try:
+                self.assertTrue(model.versions(timeout=1))
+                self.assertEqual(model.contract(timeout=1).kind, "decision")
+            finally:
+                model._slots.release()
+
+    def test_metadata_deadline_includes_waiting_for_a_slot(self) -> None:
+        from grad.deployed import Slots
+
+        cloud = Cloud()
+        with client(cloud) as sdk:
+            model = sdk.model("support-triage")
+            model._metadata_slots = Slots(1)
+            model._metadata_slots.acquire()
+            try:
+                with self.assertRaises(DeadlineExceeded):
+                    model.versions(timeout=0.02)
+                self.assertEqual(cloud.seen, [])
+            finally:
+                model._metadata_slots.release()
+            self.assertTrue(model.versions())
+
+    def test_versions_closes_a_connection_with_incomplete_headers(self) -> None:
+        import socket
+
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        self.addCleanup(srv.close)
+        stopped = threading.Event()
+
+        def trickle() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(65536)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nX-Incomplete: ")
+                try:
+                    for _ in range(80):
+                        time.sleep(0.05)
+                        conn.sendall(b"x")
+                except OSError:
+                    stopped.set()
+
+        threading.Thread(target=trickle, daemon=True).start()
+        with Grad(base_url=f"http://127.0.0.1:{srv.getsockname()[1]}", api_key="", _env={}) as sdk:
+            model = sdk.model("support-triage")
+            with mock.patch("grad.deployed.DRAIN_GRACE", 0.1), self.assertRaises(DeadlineExceeded):
+                model.versions(timeout=0.25)
+            self.assertTrue(stopped.wait(1.5), "the metadata connection kept reading past its grace period")
+
     def test_model_kind_contract_versions_and_typed(self) -> None:
         g = client(Cloud())
         m = g.model("support-triage")

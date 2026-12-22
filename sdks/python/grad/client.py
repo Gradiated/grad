@@ -40,8 +40,10 @@ class Grad:
         base_url: e.g. ``http://localhost:18787`` for a local stack.
         profile: Profile in ``~/.config/gradiated/config.json`` (default ``GRADIATED_PROFILE``,
             then ``"default"``), e.g. ``"local"`` after ``grad local up``.
-        timeout: Per-request timeout in seconds (connect and each read). Downloads and
-            event streams use their own longer read timeouts.
+        timeout: Per-request timeout in seconds (connect and each read). CLI login
+            renewal allows up to 70 seconds for startup and another 70 seconds
+            for exchange and cleanup. OS process creation itself can stall longer.
+            Downloads and event streams use their own longer read timeouts.
         max_retries: Retries for transient failures (see ``grad._transport``).
         default_headers: Extra headers sent with every request.
         config_path: Override the config file location.

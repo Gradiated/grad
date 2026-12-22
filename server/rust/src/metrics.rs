@@ -3,17 +3,19 @@
 use crate::{Listeners, ServerError, ServerError::Configuration as Invalid};
 use axum::{
     extract::{MatchedPath, Query, Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
     Json, Router,
 };
+use futures_util::future::{BoxFuture, FutureExt, Shared};
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
-        REACHABLE_OUTCOMES, STATES,
+        Histogram, JobOutcomes, JobTimings, Queries, Snapshot, CHECKPOINT_REASONS,
+        CLAIM_LATENCY_BUCKETS, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, KINDS, REACHABLE_OUTCOMES,
+        STATES,
     },
     Store,
 };
@@ -25,7 +27,7 @@ use std::{
     fmt::Write,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -68,6 +70,9 @@ impl Settings {
     }
 }
 
+/// A queue snapshot. It is reused for FRESH after its refresh finished, at
+/// `at`, and served stale until its data, taken at `data.taken`, is
+/// STALE_LIMIT old.
 struct Sample {
     at: Instant,
     timestamp: String,
@@ -121,8 +126,41 @@ struct Metrics {
     _probe_task: tokio_util::task::AbortOnDropHandle<()>,
     settings: Settings,
     store: Store,
-    last: tokio::sync::Mutex<Option<Arc<Sample>>>,
+    snapshots: Mutex<Snapshots>,
     requests: Requests,
+}
+
+type Refresh = Shared<BoxFuture<'static, Option<Arc<Sample>>>>;
+
+/// The latest queue snapshot and the one refresh in flight, if any.
+#[derive(Default)]
+struct Snapshots {
+    last: Option<Arc<Sample>>,
+    refresh: Option<Refresh>,
+}
+
+/// A snapshot younger than this is served without a refresh.
+const FRESH: Duration = Duration::from_secs(5);
+/// How long a scrape waits for the queue snapshot at most: Prometheus gives
+/// up at 10 s by default, and the slowest prod scrape took 3.1 s.
+const SNAPSHOT_BUDGET: Duration = Duration::from_secs(8);
+/// How long `/metrics/queue` waits for it: KEDA's metrics-api scaler gives up
+/// after 3 s by default.
+const QUEUE_BUDGET: Duration = Duration::from_secs(2);
+/// While a refresh fails or runs past the budget, the last snapshot is served
+/// if it is younger than this.
+const STALE_LIMIT: Duration = Duration::from_secs(120);
+
+/// Ends the refresh in flight, also if it panics.
+struct Settle<'a>(&'a Mutex<Snapshots>);
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refresh = None;
+    }
 }
 
 impl Metrics {
@@ -156,28 +194,82 @@ impl Metrics {
         .flatten()
     }
 
-    async fn sample(&self) -> Result<Arc<Sample>, StatusCode> {
-        let mut guard = self.last.lock().await;
-        if let Some(sample) = guard
-            .as_ref()
-            .filter(|s| s.at.elapsed() < Duration::from_secs(5))
-        {
+    /// A fresh snapshot, or the refresh in flight, starting one if none is.
+    /// It runs on its own task: a caller that stops waiting cancels none of
+    /// its queries, and what it finds serves the callers after it.
+    fn refresh(self: &Arc<Self>) -> Result<Arc<Sample>, Refresh> {
+        let mut snapshots = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(sample) = snapshots.last.as_ref().filter(|s| s.at.elapsed() < FRESH) {
             return Ok(sample.clone());
         }
-        let data = self
+        let refresh = snapshots.refresh.get_or_insert_with(|| {
+            // A panic is printed by the panic hook.
+            let task = tokio::spawn(self.clone().snapshot());
+            async move { task.await.ok().flatten() }.boxed().shared()
+        });
+        Err(refresh.clone())
+    }
+
+    async fn snapshot(self: Arc<Self>) -> Option<Arc<Sample>> {
+        let _settle = Settle(&self.snapshots);
+        // A refresh ends within its checkout, 35 s for the snapshot's
+        // statements, and its Valkey reads.
+        let data = match self
             .store
             .metrics_snapshot(self.settings.by_workspace)
             .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let timestamp = crate::tickets::timestamp(OffsetDateTime::now_utc())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        {
+            Ok(data) => data,
+            Err(error) => {
+                eprintln!("Queue metrics snapshot failed: {error}");
+                return None;
+            }
+        };
+        // `sampled_at`: when the data was taken, the time its age runs from.
+        let taken = OffsetDateTime::now_utc() - data.taken.elapsed();
+        let Ok(timestamp) = crate::tickets::timestamp(taken) else {
+            eprintln!("Queue metrics snapshot failed: cannot format the time.");
+            return None;
+        };
         let sample = Arc::new(Sample {
             at: Instant::now(),
             timestamp,
             data,
         });
-        *guard = Some(sample.clone());
-        Ok(sample)
+        self.snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last = Some(sample.clone());
+        Some(sample)
+    }
+
+    /// The snapshot to serve: a fresh one, or the refresh it waits up to
+    /// `budget` for. When that fails or runs late, the last one if it is
+    /// younger than STALE_LIMIT.
+    async fn current(self: &Arc<Self>, budget: Duration) -> Option<Arc<Sample>> {
+        let refresh = match self.refresh() {
+            Ok(sample) => return Some(sample),
+            Err(refresh) => refresh,
+        };
+        match tokio::time::timeout(budget, refresh).await {
+            Ok(Some(sample)) => Some(sample),
+            _ => self.last(STALE_LIMIT),
+        }
+    }
+
+    /// The last snapshot, if younger than `age`.
+    fn last(&self, age: Duration) -> Option<Arc<Sample>> {
+        let snapshots = self
+            .snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        snapshots
+            .last
+            .clone()
+            .filter(|s| s.data.taken.elapsed() < age)
     }
 }
 
@@ -202,7 +294,7 @@ pub(crate) fn attach(
         probe,
         settings,
         store,
-        last: Default::default(),
+        snapshots: Default::default(),
         requests: Default::default(),
     });
     let app = app.layer(middleware::from_fn_with_state(state.clone(), observe));
@@ -307,7 +399,10 @@ async fn queue(
     State(state): State<Arc<Metrics>>,
     Query(filter): Query<Filter>,
 ) -> Result<Json<Value>, StatusCode> {
-    let snapshot = state.sample().await?;
+    let snapshot = state
+        .current(QUEUE_BUDGET)
+        .await
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(depth(
         &snapshot,
         filter.kinds.as_deref().unwrap_or("train,import"),
@@ -320,7 +415,8 @@ fn label(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn format_metrics(sample: &Sample, requests: &Requests) -> String {
+/// What this process counts, served even when PostgreSQL is down.
+fn process_metrics(requests: &Requests) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -349,16 +445,22 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
             );
         }
     }
+    out
+}
+
+/// The snapshot's gauges as of `now`: ages count on from when it was taken,
+/// as if nothing moved since, and are 0 when nothing waits.
+fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String {
+    let late = now
+        .saturating_duration_since(sample.data.taken)
+        .as_secs_f64();
+    let age = |seconds: Option<f64>| seconds.map_or(0., |s| (s + late).max(0.));
+    let mut out = process_metrics(requests);
     let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
-    let _ = writeln!(out, "# TYPE grad_queue_limit_rejections_total counter");
+    // Written with no samples too, so tests/metrics.rs sees every family the
+    // alerts and dashboard read. The source families below are too.
+    let _ = writeln!(out, "# TYPE grad_worker_phase gauge");
     for (name, k) in &sample.data.kinds {
-        if matches!(name.as_str(), "train" | "trainer" | "eval" | "import") {
-            let _ = writeln!(
-                out,
-                "grad_queue_limit_rejections_total{{kind=\"{name}\"}} {}",
-                k.rejections
-            );
-        }
         let _ = writeln!(out, "grad_jobs_open{{kind=\"{name}\"}} {}", k.open);
         for status in STATES {
             let _ = writeln!(
@@ -370,7 +472,7 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
         let _ = writeln!(
             out,
             "grad_job_oldest_queued_age_seconds{{kind=\"{name}\"}} {}",
-            k.oldest_seconds
+            age(k.oldest_seconds)
         );
         if name != "sync" {
             let _ = writeln!(
@@ -381,7 +483,7 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
             let _ = writeln!(
                 out,
                 "grad_job_fair_share_wait_seconds{{kind=\"{name}\"}} {}",
-                k.fair_share_wait
+                age(k.fair_share_wait)
             );
             let _ = writeln!(out, "grad_workers_online{{kind=\"{name}\"}} {}", k.workers);
             let _ = writeln!(
@@ -415,6 +517,14 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
             label(ws)
         );
     }
+    for name in [
+        "grad_sources",
+        "grad_sources_paused",
+        "grad_source_consecutive_failures",
+        "grad_source_sync_lag_seconds",
+    ] {
+        let _ = writeln!(out, "# TYPE {name} gauge");
+    }
     for source in &sample.data.sources {
         let tag = label(&source.provider);
         let _ = writeln!(out, "grad_sources{{provider=\"{tag}\"}} {}", source.count);
@@ -431,20 +541,28 @@ fn format_metrics(sample: &Sample, requests: &Requests) -> String {
         let _ = writeln!(
             out,
             "grad_source_sync_lag_seconds{{provider=\"{tag}\"}} {}",
-            source.lag
+            age(source.lag)
         );
     }
-    let _ = writeln!(out, "grad_usage_flush_lag_seconds {}", sample.data.lag);
+    let _ = writeln!(out, "grad_usage_flush_lag_seconds {}", age(sample.data.lag));
     let _ = writeln!(
         out,
         "# TYPE grad_dataset_unfolded_age_seconds gauge\ngrad_dataset_unfolded_age_seconds {}",
-        sample.data.unfolded_age
+        age(sample.data.unfolded_age)
     );
     out
 }
 
 fn gauge(body: &mut String, name: &str, value: impl std::fmt::Display) {
-    let _ = writeln!(body, "# TYPE {name} gauge\n{name} {value}");
+    maybe_gauge(body, name, Some(value));
+}
+
+/// A gauge's `# TYPE` line on every scrape, and its sample when it has one.
+fn maybe_gauge(body: &mut String, name: &str, value: Option<impl std::fmt::Display>) {
+    let _ = writeln!(body, "# TYPE {name} gauge");
+    if let Some(value) = value {
+        let _ = writeln!(body, "{name} {value}");
+    }
 }
 
 /// A family's `# HELP` and `# TYPE`, written even before its first sample.
@@ -535,6 +653,220 @@ fn job_metrics(body: &mut String, outcomes: &JobOutcomes) {
     }
 }
 
+/// grad_http_errors_total: problem+json responses this process sent, by code.
+static ERRORS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// Codes exported at 0 from the first scrape, so their first error counts:
+/// the TypeScript server's six, `store_unavailable` (which this server sends
+/// where that one sent `auth_unavailable` and `database_unavailable`),
+/// `shutting_down`, `other`, and the auth and fencing codes the dashboard
+/// reads that this server sends.
+const SEEDED_ERROR_CODES: [&str; 15] = [
+    "lease_lost",
+    "queue_limit",
+    "auth_unavailable",
+    "worker_auth_unavailable",
+    "database_unavailable",
+    "internal_error",
+    "store_unavailable",
+    "unauthorized",
+    "forbidden",
+    "worker_host_mismatch",
+    "gpu_memory_exceeds_token",
+    "job_kind_forbidden",
+    "workspace_suspended",
+    "shutting_down",
+    "other",
+];
+
+/// Distinct codes counted, besides the seeded ones, before the rest count as
+/// `other`. Cloud passes product API codes through, so the vocabulary is not
+/// this server's alone.
+const MAX_ERROR_CODES: usize = 256;
+
+/// Count one problem+json response.
+pub(crate) fn count_error(code: &str) {
+    count(
+        &mut ERRORS.lock().unwrap_or_else(PoisonError::into_inner),
+        code,
+    );
+}
+
+/// A code outside the vocabulary's shape, or a new unseeded one once
+/// MAX_ERROR_CODES are counted, counts as `other`.
+fn count(errors: &mut BTreeMap<String, u64>, code: &str) {
+    let known = code.len() <= 64
+        && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let seeded = |code: &str| SEEDED_ERROR_CODES.contains(&code);
+    let room = errors.contains_key(code)
+        || seeded(code)
+        || errors.keys().filter(|k| !seeded(k)).count() < MAX_ERROR_CODES;
+    let code = if known && room { code } else { "other" };
+    match errors.get_mut(code) {
+        Some(count) => *count += 1,
+        None => {
+            errors.insert(code.into(), 1);
+        }
+    }
+}
+
+fn error_metrics(body: &mut String, errors: &BTreeMap<String, u64>) {
+    family(
+        body,
+        "grad_http_errors_total",
+        "counter",
+        "problem+json error responses by error code (queue_limit, lease_lost, auth_unavailable, ...).",
+    );
+    let mut series: BTreeMap<&str, u64> = SEEDED_ERROR_CODES.iter().map(|c| (*c, 0)).collect();
+    series.extend(errors.iter().map(|(code, count)| (code.as_str(), *count)));
+    for (code, count) in series {
+        let _ = writeln!(body, "grad_http_errors_total{{code=\"{code}\"}} {count}");
+    }
+}
+
+fn token_review_metrics(body: &mut String, reviews: &crate::internal::TokenReviews) {
+    family(
+        body,
+        "grad_token_reviews_total",
+        "counter",
+        "Kubernetes TokenReviews, by result (authenticated, rejected, error, saturated: refused because 8 were in flight).",
+    );
+    for (result, count) in reviews.results() {
+        let _ = writeln!(
+            body,
+            "grad_token_reviews_total{{result=\"{result}\"}} {count}"
+        );
+    }
+    family(
+        body,
+        "grad_token_review_duration_seconds",
+        "histogram",
+        "Kubernetes TokenReview call duration.",
+    );
+    histogram(
+        body,
+        "grad_token_review_duration_seconds",
+        "",
+        &reviews.duration,
+    );
+    family(
+        body,
+        "grad_token_reviews_in_flight",
+        "gauge",
+        "Kubernetes TokenReviews in flight on this replica.",
+    );
+    let _ = writeln!(body, "grad_token_reviews_in_flight {}", reviews.in_flight);
+}
+
+/// Counted by this process, so served without a snapshot too.
+fn rejection_metrics(body: &mut String, counts: &BTreeMap<&str, u64>) {
+    let _ = writeln!(body, "# TYPE grad_queue_limit_rejections_total counter");
+    for kind in ["eval", "import", "train", "trainer"] {
+        let _ = writeln!(
+            body,
+            "grad_queue_limit_rejections_total{{kind=\"{kind}\"}} {}",
+            counts.get(kind).unwrap_or(&0)
+        );
+    }
+}
+
+/// Registered checkpoints, every recipe and reason from 0.
+fn checkpoint_metrics(body: &mut String, mut counts: BTreeMap<(String, &str), u64>) {
+    for recipe in grad_core::RECIPE_KINDS {
+        for reason in CHECKPOINT_REASONS {
+            counts.entry((recipe.into(), reason)).or_default();
+        }
+    }
+    family(
+        body,
+        "grad_checkpoints_total",
+        "counter",
+        "Checkpoints registered, by recipe and reason (periodic, emergency).",
+    );
+    for ((recipe, reason), count) in &counts {
+        let _ = writeln!(
+            body,
+            "grad_checkpoints_total{{recipe_kind=\"{}\",reason=\"{reason}\"}} {count}",
+            label(recipe)
+        );
+    }
+}
+
+fn query_metrics(body: &mut String, queries: &Queries) {
+    family(
+        body,
+        "grad_db_query_duration_seconds",
+        "histogram",
+        "Postgres query duration.",
+    );
+    histogram(
+        body,
+        "grad_db_query_duration_seconds",
+        "",
+        &queries.duration,
+    );
+    family(
+        body,
+        "grad_db_query_errors_total",
+        "counter",
+        "Postgres queries that failed.",
+    );
+    let _ = writeln!(body, "grad_db_query_errors_total {}", queries.errors);
+    family(
+        body,
+        "grad_db_queries_cancelled_total",
+        "counter",
+        "Postgres queries whose caller stopped waiting before they finished, left out of grad_db_query_duration_seconds.",
+    );
+    let _ = writeln!(
+        body,
+        "grad_db_queries_cancelled_total {}",
+        queries.cancelled
+    );
+}
+
+/// Every kind starts at 0, so a replica exports grad_job_attempts_total
+/// before its first claim and `rate()` sees it.
+fn with_zero_timings(mut timings: JobTimings) -> JobTimings {
+    for kind in KINDS {
+        timings.attempts.entry(kind.into()).or_default();
+        timings
+            .claim_latency
+            .entry(kind.into())
+            .or_insert_with(|| Histogram::new(CLAIM_LATENCY_BUCKETS));
+    }
+    timings
+}
+
+fn timing_metrics(body: &mut String, timings: &JobTimings) {
+    family(
+        body,
+        "grad_job_claim_latency_seconds",
+        "histogram",
+        "Time from a job becoming claimable (created, or unblocked or resumed before any claim) to its first claim.",
+    );
+    for (kind, latency) in &timings.claim_latency {
+        let labels = format!("kind=\"{}\"", label(kind));
+        histogram(body, "grad_job_claim_latency_seconds", &labels, latency);
+    }
+    family(
+        body,
+        "grad_job_attempts_total",
+        "counter",
+        "Job attempts started (claims).",
+    );
+    for (kind, count) in &timings.attempts {
+        let _ = writeln!(
+            body,
+            "grad_job_attempts_total{{kind=\"{}\"}} {count}",
+            label(kind)
+        );
+    }
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -544,14 +876,57 @@ fn price_metrics(body: &mut String, age: Option<Duration>) {
     }
 }
 
-async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCode> {
-    let (snapshot, valkey, backlog) =
-        tokio::join!(state.sample(), state.store.valkey_healthy(), state.usage());
-    let snapshot = snapshot?;
-    let mut body = format_metrics(&snapshot, &state.requests);
+/// A scrape's wait for the snapshot: 80% of the timeout Prometheus sends with
+/// every scrape, as 8 s is of its 10 s default, and at most SNAPSHOT_BUDGET.
+fn scrape_budget(headers: &HeaderMap) -> Duration {
+    headers
+        .get("x-prometheus-scrape-timeout-seconds")
+        .and_then(|value| value.to_str().ok()?.trim().parse::<f64>().ok())
+        .filter(|seconds| *seconds > 0.)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds * 0.8).ok())
+        .map_or(SNAPSHOT_BUDGET, |budget| budget.min(SNAPSHOT_BUDGET))
+}
+
+async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Response {
+    // Every part answers within the budget, or is left out, so the scrape
+    // reaches Prometheus before it gives up.
+    let budget = scrape_budget(&headers);
+    // On its own task, so a short scrape can't cut the shared billing sample
+    // off and leave its cache empty.
+    let usage = tokio::spawn({
+        let state = state.clone();
+        async move { state.usage().await }
+    });
+    let (snapshot, valkey, backlog) = tokio::join!(
+        state.current(budget),
+        tokio::time::timeout(budget, state.store.valkey_healthy()),
+        tokio::time::timeout(budget, usage)
+    );
+    // Without Valkey the ping returns at once, so one still running at the
+    // budget timed out: down, as SELF_HOSTING.md documents a timeout.
+    let valkey = valkey.unwrap_or(Some(false));
+    let backlog = backlog.ok().and_then(Result::ok).flatten();
+    // Without a snapshot the queue gauges are missing, but the failed queries
+    // this process counted still reach the database error alert.
+    let mut body = match &snapshot {
+        Some(snapshot) => format_metrics(snapshot, &state.requests, Instant::now()),
+        None => process_metrics(&state.requests),
+    };
     job_metrics(
         &mut body,
         &with_zero_series(grad_store::metrics::job_outcomes()),
+    );
+    error_metrics(
+        &mut body,
+        &ERRORS.lock().unwrap_or_else(PoisonError::into_inner),
+    );
+    token_review_metrics(&mut body, &crate::internal::token_reviews());
+    query_metrics(&mut body, &grad_store::metrics::queries());
+    rejection_metrics(&mut body, &state.store.queue_rejections());
+    checkpoint_metrics(&mut body, grad_store::metrics::checkpoints());
+    timing_metrics(
+        &mut body,
+        &with_zero_timings(grad_store::metrics::job_timings()),
     );
     let health = &state.health;
     gauge(
@@ -583,15 +958,22 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
             "grad_usage_backlog_sample_complete",
             u8::from(backlog.is_some_and(UsageBacklog::complete)),
         );
-        if let Some(usage) = backlog {
-            gauge(
-                &mut body,
-                "grad_usage_export_lag_seconds",
-                usage.oldest_seconds,
-            );
-            gauge(&mut body, "grad_usage_export_pending_rows", usage.pending);
-            gauge(&mut body, "grad_usage_parked_rows", usage.parked);
-        }
+        // A failed sample omits these samples, not their families.
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_lag_seconds",
+            backlog.map(|u| u.oldest_seconds),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_pending_rows",
+            backlog.map(|u| u.pending),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_parked_rows",
+            backlog.map(|u| u.parked),
+        );
     }
     if let Some(up) = valkey {
         gauge(
@@ -610,14 +992,14 @@ async fn scrape(State(state): State<Arc<Metrics>>) -> Result<Response, StatusCod
             u8::from(up)
         );
     }
-    Ok((
+    (
         [(
             header::CONTENT_TYPE,
             "text/plain; version=0.0.4; charset=utf-8",
         )],
         body,
     )
-        .into_response())
+        .into_response()
 }
 
 #[cfg(test)]
@@ -723,6 +1105,201 @@ mod tests {
     }
 
     #[test]
+    fn error_codes_start_at_zero_and_unknown_codes_count_as_other() {
+        let mut body = String::new();
+        let errors = [("queue_limit".into(), 2), ("validation_error".into(), 1)];
+        error_metrics(&mut body, &errors.into());
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(
+            lines[..2],
+            [
+                // The TypeScript server's help, word for word.
+                "# HELP grad_http_errors_total problem+json error responses by error code \
+                 (queue_limit, lease_lost, auth_unavailable, ...).",
+                "# TYPE grad_http_errors_total counter",
+            ]
+        );
+        assert_eq!(lines.len(), 2 + SEEDED_ERROR_CODES.len() + 1);
+        for line in [
+            r#"grad_http_errors_total{code="database_unavailable"} 0"#,
+            r#"grad_http_errors_total{code="store_unavailable"} 0"#,
+            r#"grad_http_errors_total{code="worker_host_mismatch"} 0"#,
+            r#"grad_http_errors_total{code="queue_limit"} 2"#,
+            r#"grad_http_errors_total{code="validation_error"} 1"#,
+        ] {
+            assert!(lines.contains(&line), "{line} missing from {body}");
+        }
+
+        let mut errors = BTreeMap::new();
+        let longest = format!("code_{}", "z".repeat(59));
+        for code in ["Bad", "", "9lives", "a-b", "a\"}", &format!("{longest}z")] {
+            count(&mut errors, code);
+        }
+        count(&mut errors, &longest);
+        assert_eq!(errors, [("other".into(), 6), (longest, 1)].into());
+        // Seeded codes take none of the MAX_ERROR_CODES unseeded slots.
+        count(&mut errors, "queue_limit");
+        for n in 1..MAX_ERROR_CODES {
+            count(&mut errors, &format!("code_{n}"));
+        }
+        count(&mut errors, "one_too_many");
+        count(&mut errors, "code_9");
+        count(&mut errors, "lease_lost");
+        assert_eq!(errors.len(), MAX_ERROR_CODES + 3);
+        assert_eq!((errors["other"], errors["code_9"]), (7, 2));
+        assert_eq!((errors["queue_limit"], errors["lease_lost"]), (1, 1));
+
+        count_error("unit_test_count_error");
+        let errors = ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
+        let counted = errors.get("unit_test_count_error").copied();
+        assert_eq!(counted, Some(1));
+    }
+
+    #[test]
+    fn token_reviews_start_at_zero_with_the_typescript_names() {
+        let mut body = String::new();
+        token_review_metrics(&mut body, &crate::internal::TokenReviews::default());
+        let bounds = "0.005 0.01 0.025 0.05 0.1 0.25 0.5 1 2.5 5 10 30 +Inf";
+        let mut expected = vec![
+            "# HELP grad_token_reviews_total Kubernetes TokenReviews, by result (authenticated, \
+             rejected, error, saturated: refused because 8 were in flight)."
+                .to_owned(),
+            "# TYPE grad_token_reviews_total counter".into(),
+        ];
+        for result in ["authenticated", "rejected", "error", "saturated"] {
+            expected.push(format!("grad_token_reviews_total{{result=\"{result}\"}} 0"));
+        }
+        expected.extend([
+            "# HELP grad_token_review_duration_seconds Kubernetes TokenReview call duration."
+                .into(),
+            "# TYPE grad_token_review_duration_seconds histogram".into(),
+        ]);
+        for le in bounds.split(' ') {
+            expected.push(format!(
+                "grad_token_review_duration_seconds_bucket{{le=\"{le}\"}} 0"
+            ));
+        }
+        expected.extend([
+            "grad_token_review_duration_seconds_sum 0".into(),
+            "grad_token_review_duration_seconds_count 0".into(),
+            "# HELP grad_token_reviews_in_flight Kubernetes TokenReviews in flight on this replica."
+                .into(),
+            "# TYPE grad_token_reviews_in_flight gauge".into(),
+            "grad_token_reviews_in_flight 0".into(),
+        ]);
+        assert_eq!(body.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn query_metrics_keep_the_typescript_families() {
+        let mut duration = Histogram::new(grad_store::metrics::QUERY_DURATION_BUCKETS);
+        for seconds in [0.003, 0.2, 40.] {
+            duration.observe(seconds);
+        }
+        let mut body = String::new();
+        query_metrics(
+            &mut body,
+            &Queries {
+                duration,
+                errors: 2,
+                cancelled: 4,
+            },
+        );
+        for line in [
+            "# HELP grad_db_query_duration_seconds Postgres query duration.",
+            "# TYPE grad_db_query_duration_seconds histogram",
+            r#"grad_db_query_duration_seconds_bucket{le="0.005"} 1"#,
+            r#"grad_db_query_duration_seconds_bucket{le="0.1"} 1"#,
+            r#"grad_db_query_duration_seconds_bucket{le="0.25"} 2"#,
+            r#"grad_db_query_duration_seconds_bucket{le="30"} 2"#,
+            r#"grad_db_query_duration_seconds_bucket{le="+Inf"} 3"#,
+            "grad_db_query_duration_seconds_count 3",
+            "# HELP grad_db_query_errors_total Postgres queries that failed.",
+            "# TYPE grad_db_query_errors_total counter",
+            "grad_db_query_errors_total 2",
+            "# TYPE grad_db_queries_cancelled_total counter",
+            "grad_db_queries_cancelled_total 4",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn timings_start_at_zero_with_the_typescript_help() {
+        let mut body = String::new();
+        timing_metrics(&mut body, &with_zero_timings(JobTimings::default()));
+        // Per kind: 13 bounds, +Inf, _sum and _count, then the counter. Each
+        // family: HELP and TYPE.
+        assert_eq!(body.lines().count(), 6 * 17 + 2 * 2);
+        for kind in KINDS {
+            let line = format!(r#"grad_job_attempts_total{{kind="{kind}"}} 0"#);
+            assert!(body.lines().any(|l| l == line), "{line} missing");
+        }
+        for line in [
+            r#"grad_job_claim_latency_seconds_bucket{kind="sync",le="86400"} 0"#,
+            // The TypeScript server timed this from creation, which counted a
+            // run blocked on a label eval or sitting cancelled as waiting.
+            "# HELP grad_job_claim_latency_seconds Time from a job becoming claimable \
+             (created, or unblocked or resumed before any claim) to its first claim.",
+            // The TypeScript server's help, word for word.
+            "# HELP grad_job_attempts_total Job attempts started (claims).",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scrape_waits_within_its_scrapers_timeout() {
+        let budget = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "X-Prometheus-Scrape-Timeout-Seconds",
+                value.parse().unwrap(),
+            );
+            scrape_budget(&headers)
+        };
+        assert_eq!(scrape_budget(&HeaderMap::new()), SNAPSHOT_BUDGET);
+        assert_eq!(budget("10"), SNAPSHOT_BUDGET);
+        assert_eq!(budget("5"), Duration::from_secs(4));
+        assert_eq!(budget("0.5"), Duration::from_millis(400));
+        assert_eq!(budget("60"), SNAPSHOT_BUDGET);
+        for invalid in ["0", "-1", "NaN", "inf", "1e400", "ten"] {
+            assert_eq!(budget(invalid), SNAPSHOT_BUDGET, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn checkpoints_start_at_zero_for_every_recipe_and_reason() {
+        let mut body = String::new();
+        checkpoint_metrics(&mut body, [(("sft".into(), "emergency"), 2)].into());
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(
+            lines[..2],
+            [
+                "# HELP grad_checkpoints_total Checkpoints registered, by recipe and reason (periodic, emergency).",
+                "# TYPE grad_checkpoints_total counter",
+            ]
+        );
+        assert_eq!(
+            lines.len(),
+            2 + grad_core::RECIPE_KINDS.len() * CHECKPOINT_REASONS.len()
+        );
+        for line in [
+            r#"grad_checkpoints_total{recipe_kind="sft",reason="emergency"} 2"#,
+            r#"grad_checkpoints_total{recipe_kind="sft",reason="periodic"} 0"#,
+            r#"grad_checkpoints_total{recipe_kind="grpo",reason="emergency"} 0"#,
+        ] {
+            assert!(lines.contains(&line), "{line} missing from {body}");
+        }
+    }
+
+    #[test]
     fn settings_validate_ports_and_flags() {
         let settings = Settings::read(|_| None).unwrap().unwrap();
         assert!(settings.port.is_none() && settings.token.is_none() && !settings.by_workspace);
@@ -759,18 +1336,42 @@ mod tests {
                 )]
                 .into(),
                 workspaces: vec![("a\"b\nc".into(), "train".into(), "queued".into(), 2)],
-                sources: vec![grad_store::metrics::Source {
-                    provider: "test".into(),
-                    count: 3,
-                    paused: 1,
-                    failures: 2,
-                    lag: 12.,
-                }],
-                unfolded_age: 42.,
+                sources: vec![
+                    grad_store::metrics::Source {
+                        provider: "test".into(),
+                        count: 3,
+                        paused: 1,
+                        failures: 2,
+                        lag: Some(12.),
+                    },
+                    // Synced after the snapshot's transaction began.
+                    grad_store::metrics::Source {
+                        provider: "new".into(),
+                        count: 1,
+                        paused: 0,
+                        failures: 0,
+                        lag: Some(-2.),
+                    },
+                ],
+                unfolded_age: Some(42.),
                 ..Snapshot::default()
             },
         };
-        let text = format_metrics(&sample, &Requests::default());
+        let requests = Requests::default();
+        let tags = ("GET".into(), "/health/ready".into(), "2xx".into());
+        requests.totals.lock().unwrap().insert(tags, (1, 0.01));
+        let text = format_metrics(&sample, &requests, sample.data.taken);
+        // A `# TYPE` line that drifted from its samples' name would hide a
+        // dropped metric from tests/metrics.rs.
+        for family in text.lines().filter_map(|l| l.strip_prefix("# TYPE ")) {
+            let name = family.split_once(' ').unwrap().0;
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with(&format!("{name}{{"))
+                        || l.starts_with(&format!("{name} "))),
+                "{name} has no samples in {text}"
+            );
+        }
         assert!(text.contains(r#"workspace="a\"b\nc""#));
         assert!(text.contains(r#"grad_worker_phase{kind="train",phase="training"} 1"#));
         assert!(text.contains(r#"grad_worker_tokens_per_second{kind="train"} 18"#));
@@ -779,5 +1380,17 @@ mod tests {
         assert!(text.contains("grad_sources_paused{provider=\"test\"} 1"));
         assert!(text.contains("grad_source_sync_lag_seconds{provider=\"test\"} 12"));
         assert!(text.contains("grad_dataset_unfolded_age_seconds 42"));
+        assert!(text.contains("grad_source_sync_lag_seconds{provider=\"new\"} 0\n"));
+        // Served 30 s later, the ages count on and none waiting stays 0.
+        let later = format_metrics(
+            &sample,
+            &Requests::default(),
+            sample.data.taken + Duration::from_secs(30),
+        );
+        assert!(later.contains("grad_source_sync_lag_seconds{provider=\"test\"} 42\n"));
+        assert!(later.contains("grad_source_sync_lag_seconds{provider=\"new\"} 28\n"));
+        assert!(later.contains("grad_dataset_unfolded_age_seconds 72\n"));
+        assert!(later.contains("grad_job_oldest_queued_age_seconds{kind=\"train\"} 0\n"));
+        assert!(later.contains("grad_usage_flush_lag_seconds 0\n"));
     }
 }

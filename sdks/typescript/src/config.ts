@@ -19,11 +19,31 @@ const optStr = (value: unknown): string | undefined => {
 };
 
 /** `$XDG_CONFIG_HOME/gradiated/config.json`, else `~/.config/gradiated/config.json` (written by `grad login`). */
-export const defaultConfigPath = (): string | undefined => {
+export const defaultConfigPath = async (forLogin = false): Promise<string | undefined> => {
+  if (!isNode()) return undefined;
   const xdg = readEnv("XDG_CONFIG_HOME");
-  if (xdg) return `${xdg.replace(/\/+$/, "")}/gradiated/config.json`;
-  const home = readEnv("HOME") ?? readEnv("USERPROFILE");
+  // An explicitly empty HOME disables the CLI's USERPROFILE fallback.
+  const home = (forLogin ? process.env.HOME : readEnv("HOME")) ?? readEnv("USERPROFILE");
+  if (xdg) {
+    const { isAbsolute, parse } = await import("node:path");
+    // Match the CLI. A Windows root without a drive or share is relative to the current drive.
+    if (isAbsolute(xdg) && (process.platform !== "win32" || parse(xdg).root.length > 1)) {
+      return `${xdg.replace(/\/+$/, "")}/gradiated/config.json`;
+    }
+  }
   return home ? `${home.replace(/[\\/]+$/, "")}/.config/gradiated/config.json` : undefined;
+};
+
+/** An explicit path may spell the CLI file differently, especially on Windows. */
+export const isCliConfig = async (path: string | undefined, cliPath: string | undefined): Promise<boolean> => {
+  if (!path || !cliPath) return false;
+  if (path === cliPath) return true;
+  const { realpath } = await import("node:fs/promises");
+  try {
+    return await realpath(path) === await realpath(cliPath);
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -105,7 +125,7 @@ const warned = new Set<string>();
 
 /** Strips trailing slashes and a trailing `/v1` (the SDK adds it), warning once per URL. */
 export const normalizeBaseURL = (baseURL: string, warn = true): string => {
-  const trimmed = baseURL.trim().replace(/\/+$/, "");
+  const trimmed = baseURL.trim().replace(/^https?:/i, scheme => scheme.toLowerCase()).replace(/\/+$/, "");
   if (!trimmed.endsWith("/v1")) return trimmed;
   if (warn && !warned.has(trimmed)) {
     warned.add(trimmed);

@@ -95,7 +95,7 @@ func (c *Client) Deploy(ctx context.Context, ref string, opts *DeployOptions) (*
 		return nil, err
 	}
 	call := func(method, path string, body, out any, info func(generated.ResponseInfo), retries int) error {
-		ro := []generated.RequestOption{generated.WithRetries(retries)}
+		ro := []generated.RequestOption{generated.RequireWorkspaceKey(), generated.WithRetries(retries)}
 		if info != nil {
 			ro = append(ro, generated.WithResponseInfo(info))
 		}

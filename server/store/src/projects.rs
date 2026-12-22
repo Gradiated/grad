@@ -5,7 +5,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 impl Store {
     pub async fn projects(&self, ws: &str) -> Result<Value> {
-        let rows = self.client().await?.query(
+        let rows = self.db().await?.query(
             "SELECT to_jsonb(p) || jsonb_build_object('run_count',count(j.id),
                'active',count(*) FILTER(WHERE j.status IN ('queued','running')),
                'last_activity',max(j.updated_at))
@@ -26,7 +26,7 @@ impl Store {
         input: &Value,
         key: Option<&str>,
     ) -> Result<(Value, bool)> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if let Some(saved) = replay(&tx, ws, key, &json!(["project", input])).await? {
             return Ok(saved);
@@ -44,7 +44,7 @@ impl Store {
 
     pub async fn project_id(&self, ws: &str, reference: &str) -> Result<String> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT id FROM grad_projects WHERE workspace_id=$1 AND (id=$2 OR slug=$2)",
@@ -58,7 +58,7 @@ impl Store {
     pub async fn project_runs(&self, ws: &str, project: &str, run: Option<&str>) -> Result<Value> {
         let id = self.project_id(ws, project).await?;
         let rows = self
-            .client()
+            .db()
             .await?
             .query(include_str!("project_runs.sql"), &[&ws, &id, &run])
             .await?;
@@ -71,7 +71,7 @@ impl Store {
 }
 
 pub(crate) async fn record(
-    tx: &deadpool_postgres::Transaction<'_>,
+    tx: &crate::db::Transaction<'_>,
     ws: &str,
     id: &str,
     input: &Value,
@@ -102,7 +102,7 @@ pub(crate) async fn record(
 // A unique receipt serializes concurrent retries. Both reservation and result
 // are written in the transaction which creates the resource.
 pub(crate) async fn replay(
-    tx: &deadpool_postgres::Transaction<'_>,
+    tx: &crate::db::Transaction<'_>,
     ws: &str,
     key: Option<&str>,
     request: &Value,
@@ -117,7 +117,7 @@ pub(crate) async fn replay(
 }
 
 pub(crate) async fn finish(
-    tx: deadpool_postgres::Transaction<'_>,
+    tx: crate::db::Transaction<'_>,
     ws: &str,
     key: Option<&str>,
     result: Value,

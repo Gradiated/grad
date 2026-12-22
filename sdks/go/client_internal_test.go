@@ -3,6 +3,9 @@ package grad
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -111,5 +114,66 @@ func TestCloudHTTPClientTunesTheDefaultTransport(t *testing.T) {
 	transport, ok := newCloudHTTPClient().Transport.(*http.Transport)
 	if !ok || transport.IdleConnTimeout != cloudIdleTimeout || transport.MaxIdleConnsPerHost != cloudMaxIdleConnsPerHost {
 		t.Fatalf("unexpected cloud transport %#v", transport)
+	}
+}
+
+func TestEmptyHomeKeepsWindowsKeysOnly(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows USERPROFILE fallback")
+	}
+	user := t.TempDir()
+	t.Setenv("USERPROFILE", user)
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", EnvAPIKey, EnvAPIKeyAlt, EnvBaseURL, EnvProfile} {
+		t.Setenv(key, "")
+	}
+	path := filepath.Join(user, ".config", "gradiated", "config.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"profiles":{"work":{"api_key":"grad_fixture"},"login":{"oauth_session_id":"fixture"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if DefaultConfigPath(nil) != path || !NewClient(WithProfile("work")).APIKeyConfigured() {
+		t.Fatal("lost the saved Windows API key")
+	}
+	if err, ok := NewClient(WithProfile("login")).configErr.(*GradError); !ok || err.Code != "missing_api_key" {
+		t.Fatal("an empty HOME must still disable CLI login via USERPROFILE")
+	}
+}
+
+func TestDefaultLoginHome(t *testing.T) {
+	user := t.TempDir()
+	t.Setenv("USERPROFILE", user)
+	t.Setenv("XDG_CONFIG_HOME", "relative")
+	t.Setenv("HOME", "")
+	if runtime.GOOS != "windows" && DefaultConfigPath(nil) != "" {
+		t.Fatal("explicitly empty HOME should suppress USERPROFILE")
+	}
+	if err := os.Unsetenv("HOME"); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(user, ".config", "gradiated", "config.json")
+	if DefaultConfigPath(nil) != want || DefaultConfigPath(os.Getenv) != want {
+		t.Fatal("missing USERPROFILE fallback")
+	}
+	if DefaultConfigPath(func(string) string { return "" }) != "" {
+		t.Fatal("custom environment read the process home")
+	}
+	if err := os.MkdirAll(filepath.Dir(want), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(want, []byte(`{"profiles":{"default":{"base_url":"https://training.example","oauth_session_id":"fixture-session"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{EnvAPIKey, EnvAPIKeyAlt, EnvBaseURL, EnvProfile} {
+		t.Setenv(key, "")
+	}
+	if NewClient().BaseURL() != "https://training.example" {
+		t.Fatal("client missed saved login profile")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if DefaultConfigPath(nil) != filepath.Join(home, ".config", "gradiated", "config.json") {
+		t.Fatal("HOME should override USERPROFILE")
 	}
 }

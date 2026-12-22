@@ -397,6 +397,13 @@ ${methods.join("\n\n")}
   const index = `${HEADER}export * from "./models.js";\nexport * from "./client.js";\n`;
 
   return {
+    "login-redirects.ts": `${HEADER}const rules: [boolean, RegExp][] = [
+${ir.loginRedirects.map(({ allow, pattern }) => `  [${allow}, new RegExp(${JSON.stringify(pattern)})],`).join("\n")}
+];
+
+export const allowsLoginRedirect = (path: string): boolean =>
+  rules.find(([, pattern]) => pattern.test(path))?.[0] ?? false;
+`,
     "models.ts": models,
     "client.ts": client.replace(/\n{3,}/g, "\n\n"),
     "index.ts": index,

@@ -2,8 +2,8 @@
 //! Its caller records them once the transaction commits, so a rolled-back
 //! finish is never counted. A status or error code a kind newly reaches also
 //! goes in `metrics::REACHABLE_OUTCOMES`, so its series starts at 0.
-use crate::{metrics, StoreError};
-use deadpool_postgres::{tokio_postgres::Row, Transaction};
+use crate::{db::Transaction, metrics, StoreError};
+use deadpool_postgres::tokio_postgres::Row;
 
 /// Why a job failed when its row doesn't say. As the TypeScript server's
 /// `failureCode`, an artifact import's code comes first, then a failure count
@@ -15,18 +15,26 @@ pub(crate) enum Failure {
     PreemptionsExhausted,
 }
 
+/// The metrics `kind` of `table`'s job: a source's import is a sync.
+pub(crate) fn kind(table: &str) -> String {
+    format!(
+        "CASE WHEN {table}.kind='import' AND {table}.payload->'source' ? 'source_id' THEN 'sync'
+           ELSE {table}.kind END"
+    )
+}
+
 /// The outcome columns of `table`, its name or alias in the statement. A row
 /// counts only if this transaction set its `finished_at`.
 pub(crate) fn columns(table: &str) -> String {
     format!(
-        "CASE WHEN {table}.kind='import' AND {table}.payload->'source' ? 'source_id' THEN 'sync'
-           ELSE {table}.kind END AS outcome_kind,
+        "{} AS outcome_kind,
          coalesce((SELECT r.recipe_kind FROM grad_runs r WHERE r.id={table}.id),'none') AS outcome_recipe_kind,
          {table}.status AS outcome_status,
          greatest(0,extract(epoch FROM {table}.finished_at-{table}.created_at))::float8 AS outcome_seconds,
          {table}.payload->'artifact'->>'error_code' AS outcome_artifact_code,
          {table}.failed_attempts>={table}.max_attempts AS outcome_exhausted,
-         coalesce({table}.finished_at=now(),false) AS outcome_finished"
+         coalesce({table}.finished_at=now(),false) AS outcome_finished",
+        kind(table)
     )
 }
 

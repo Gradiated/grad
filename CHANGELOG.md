@@ -9,11 +9,21 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## [0.8.0] - 2026-12-20
 
-- Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).
+- Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. The TypeScript client reports `apiKeySource: "login"` when using the CLI. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).
+
+- With only a CLI login, router selection in all four SDKs and Python decision calls report a missing workspace API key even when a fallback is configured. Set `GRADIATED_API_KEY` for inference.
+
+- The TypeScript SDK now applies one `timeoutMs` budget per attempt across all redirect hops, including requests with an API key.
 
 - Load JSONL tasks with `grad.load_tasks` or run native Harbor tasks. Each rollout gets its own state. The Python SDK supports editable benchmark graders and pinned evaluation datasets ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - The Cloud API can read an allowlisted live view of a workspace run or interactive trainer over the private listener with the `runs:share` scope ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- grad-server exports `grad_job_attempts_total` and `grad_job_claim_latency_seconds` again, so the dashboard shows attempts started and how long jobs wait for their first claim. Runs waiting on a label eval, evals waiting on client outputs and runs resumed before their first claim are now timed from when they become claimable, not from creation, so their waits are shorter than before ([#269](https://github.com/Gradiated/grad/pull/269)).
+
+- grad-server exports `grad_db_query_duration_seconds` and `grad_db_query_errors_total` again, so the database error alert and the dashboard's Postgres query panel work. Queries whose caller stopped waiting are counted on the new `grad_db_queries_cancelled_total` ([#268](https://github.com/Gradiated/grad/pull/268)).
+
+- `/metrics/queue` reports `sampled_at` as when its data was taken, not when its refresh finished. `grad_queue_limit_rejections_total` is served even while PostgreSQL is down ([#268](https://github.com/Gradiated/grad/pull/268)).
 
 - Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
 
@@ -22,6 +32,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
+
+- grad-server exports `grad_http_errors_total` again, so the dashboard's error-by-code panels work.
+
+- A draining grad-server replica's readiness check answers `503 shutting_down` again, instead of `store_unavailable`.
+
+- grad-server exports `grad_token_reviews_total`, `grad_token_review_duration_seconds` and `grad_token_reviews_in_flight` again, so the TokenReview saturation alert and the dashboard's TokenReview panels work.
+
+- grad-server exports `grad_checkpoints_total` again, so the dashboard counts registered and emergency checkpoints. Only workers on this release mark emergency checkpoints; older ones count as periodic. The checkpoint upload panels are still empty.
 
 ## [0.7.1] - 2026-12-19
 

@@ -1,4 +1,4 @@
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
 use serde_json::{json, Value};
 
 use crate::{
@@ -93,7 +93,7 @@ impl Store {
         let Some(run) = self.run(workspace, id).await? else {
             return Ok(None);
         };
-        let client = self.client().await?;
+        let client = self.db().await?;
         let metrics_only = stream != Stream::Events;
         let rows = if stream == Stream::Curve {
             client

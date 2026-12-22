@@ -22,7 +22,8 @@ import {
   Trajectory,
   ValidationError,
 } from "../src/index.js";
-import { BASE, FakeServer, json, makeGrad, problemFixture, wire } from "./helpers.js";
+import { defaultConfigPath } from "../src/config.js";
+import { BASE, FakeServer, json, makeGrad, problemFixture, repoRoot, wire } from "./helpers.js";
 
 const scratch = () => mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "grad-ts-"));
 
@@ -170,10 +171,7 @@ describe("configuration", () => {
   it("finds the config under XDG_CONFIG_HOME, then HOME", async () => {
     delete process.env.GRADIATED_API_KEY;
     delete process.env.GRADIATED_BASE_URL;
-    const xdg = scratch();
-    const { mkdirSync } = await import("node:fs");
-    mkdirSync(path.join(xdg, "gradiated"));
-    writeFileSync(path.join(xdg, "gradiated", "config.json"), JSON.stringify({ profiles: { default: { base_url: "http://xdg", api_key: "k" } } }));
+    const xdg = path.join(repoRoot, "sdks/typescript/test/fixtures/xdg");
     process.env.XDG_CONFIG_HOME = xdg;
     expect((await new Grad().config()).baseURL).toBe("http://xdg");
     delete process.env.XDG_CONFIG_HOME;
@@ -182,6 +180,49 @@ describe("configuration", () => {
     writeFileSync(path.join(home, ".config", "gradiated", "config.json"), JSON.stringify({ profiles: { default: { base_url: "http://home" } } }));
     process.env.HOME = home;
     expect(await new Grad().config()).toEqual({ baseURL: "http://home", apiKeySource: "none" });
+
+    // Use the real fixture when reachable. Across Windows drives, "." is
+    // still relative and the selected config path must be the same.
+    const relative = path.relative(process.cwd(), xdg);
+    process.env.XDG_CONFIG_HOME = path.isAbsolute(relative) ? "." : relative || ".";
+    expect(path.normalize((await defaultConfigPath())!)).toBe(path.join(home, ".config", "gradiated", "config.json"));
+    expect((await new Grad().config()).baseURL).toBe("http://home");
+  });
+
+  it("recognizes the CLI config with equivalent separators but rejects a separate copy", async () => {
+    delete process.env.GRADIATED_API_KEY;
+    delete process.env.GRAD_API_KEY;
+    delete process.env.GRADIATED_PROFILE;
+    delete process.env.GRADIATED_BASE_URL;
+    const root = scratch();
+    process.env.XDG_CONFIG_HOME = root;
+    const dir = path.join(root, "gradiated");
+    mkdirSync(dir);
+    const profile = JSON.stringify({ profiles: { default: { oauth_session_id: "fixture" } } });
+    writeFileSync(path.join(dir, "config.json"), profile);
+    const copy = path.join(root, "config.json");
+    writeFileSync(copy, profile);
+    const configPath = dir + path.sep + "." + path.sep + "config.json";
+    expect((await new Grad({ configPath }).config()).apiKeySource).toBe("login");
+    expect((await new Grad({ configPath: copy }).config()).apiKeySource).toBe("none");
+  });
+
+  it("keeps USERPROFILE keys but disables CLI fallback when HOME is empty", async () => {
+    delete process.env.XDG_CONFIG_HOME;
+    process.env.USERPROFILE = scratch();
+    process.env.HOME = "";
+    delete process.env.GRADIATED_API_KEY;
+    delete process.env.GRAD_API_KEY;
+    delete process.env.GRADIATED_BASE_URL;
+    const file = path.join(process.env.USERPROFILE, ".config", "gradiated", "config.json");
+    mkdirSync(path.dirname(file), { recursive: true });
+    const profile = { base_url: "https://api.test", oauth_session_id: "fixture" };
+    writeFileSync(file, JSON.stringify({ profiles: { default: profile } }));
+    expect((await new Grad().config()).apiKeySource).toBe("none");
+    writeFileSync(file, JSON.stringify({ profiles: { default: { ...profile, api_key: "grad_test" } } }));
+    expect((await new Grad().config()).apiKeySource).toBe("config");
+    delete process.env.HOME;
+    expect(await defaultConfigPath()).toBe(`${process.env.USERPROFILE}/.config/gradiated/config.json`);
   });
 
   it("rejects malformed config files and base URLs loudly", async () => {
