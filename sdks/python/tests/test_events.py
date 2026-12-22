@@ -20,6 +20,7 @@ from _fakes import Reply, fixture, json_reply, make_client, refused
 
 import grad
 from grad import _progress
+from grad._login import CliLogin
 from grad._models import run_event_from_api
 
 PAGE = fixture("run-events-page.json")
@@ -101,6 +102,18 @@ class EventsIteratorTests(unittest.TestCase):
         self.assertEqual(summary(events), [summary([run_event_from_api(e)])[0] for e in EVENTS])
         self.assertEqual(sender.sent[0].header("Accept"), "text/event-stream")
         self.assertIsNone(sender.sent[0].header("Last-Event-ID"))
+
+    def test_first_event_connection_retries_a_temporary_login_outage(self) -> None:
+        path = f"GET /v1/runs/{RID}/events"
+        client, sender, clock = make_client({path: sse_reply(frame(EVENTS[-1]))})
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with client, mock.patch.object(client._transport, "_login_for", return_value=login), mock.patch.object(
+            login, "_exchange", side_effect=[ConnectionError, ("grada_new", 300)]
+        ):
+            run = client.runs.wait(RID, timeout=5, progress=False, on_event=lambda _: None)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(sender.paths(), [path])
+        self.assertEqual(len(clock.sleeps), 1)
 
     def test_login_and_stream_retries_share_the_event_deadline(self) -> None:
         client, sender, clock = make_client({

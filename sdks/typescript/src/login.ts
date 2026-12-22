@@ -74,7 +74,13 @@ export class CliLogin {
       signal?.addEventListener("abort", release, { once: true });
     }
     try {
-      const fresh = await this.#pending;
+      let fresh = await this.#pending;
+      // A concurrent 401 can replace the grant before this waiter resumes.
+      // Join at most one existing exchange, without launching another.
+      if (fresh && this.#rejected.has(fresh) && !signal?.aborted) {
+        fresh = await this.#pending;
+      }
+
       if (fresh && this.#grant?.token === fresh && performance.now() < this.#grant.expiresAt) return fresh;
       throw loginError();
     } finally {

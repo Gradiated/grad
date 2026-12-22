@@ -135,6 +135,22 @@ async fn follows_typed_events_and_reconnects_without_repeats() {
 }
 
 #[tokio::test]
+async fn event_timeout_keeps_the_last_phase_without_an_extra_request() {
+    let srv = MockServer::start(move |_| stream(blocks()[..2].concat()));
+    let err = client(&srv.url)
+        .runs()
+        .wait_with_events(
+            "run_1",
+            &WaitOptions::default().timeout(Duration::from_millis(500)),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::WaitTimeout { status, .. } if status == "queued"));
+    assert_eq!(srv.count("GET", "/v1/runs/run_1"), 0);
+}
+
+#[tokio::test]
 async fn gives_up_after_its_reconnect_budget_in_a_row() {
     let (all, conns) = (blocks(), Arc::new(AtomicUsize::new(0)));
     let c2 = conns.clone();

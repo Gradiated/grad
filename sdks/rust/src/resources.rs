@@ -1833,19 +1833,22 @@ impl Runs<'_> {
         check_path_param("run id", id)?;
         let poll = Poller::new(opts);
         let mut stream = self.events(id, true);
+        let mut status = String::from("unknown");
         loop {
             let next = poll
-                .read("run", id, "unknown", async { Ok(stream.next().await) })
+                .read("run", id, &status, async { Ok(stream.next().await) })
                 .await?;
             match next {
                 Some(Ok(ev)) => {
                     on_event(&ev);
-                    if let RunEvent::Completed(done) = ev {
-                        return finish_run(done.run);
+                    match ev {
+                        RunEvent::Phase(phase) => status = phase.run_status().as_str().to_owned(),
+                        RunEvent::Completed(done) => return finish_run(done.run),
+                        _ => (),
                     }
                 }
                 Some(Err(e)) => return Err(e),
-                None => return finish_run(poll.read("run", id, "unknown", self.get(id)).await?),
+                None => return finish_run(poll.read("run", id, &status, self.get(id)).await?),
             }
         }
     }

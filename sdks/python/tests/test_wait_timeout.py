@@ -13,7 +13,7 @@ import httpx
 from _fakes import FakeClock, Reply, make_client, problem, timed_out
 
 from grad._login import CliLogin
-from grad import AuthenticationError, Grad, ImportFailedError, WaitTimeoutError
+from grad import AuthenticationError, Grad, GradConfigError, ImportFailedError, WaitTimeoutError
 
 STATUS = "GET /v1/imports/imp_1"
 RUNNING = {"id": "imp_1", "dataset": "logs", "status": "running"}
@@ -21,6 +21,33 @@ COMPLETED = {**RUNNING, "status": "completed", "dataset_version": 2}
 
 
 class ImportWaitTests(unittest.TestCase):
+    def test_import_wait_retries_only_temporary_login_failures(self) -> None:
+        for failure, retry in [(ConnectionError, True), (TimeoutError, True), (FileNotFoundError, False), (ValueError, False)]:
+            client, sender, clock = make_client({STATUS: {**RUNNING, "status": "completed"}})
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            with self.subTest(failure=failure), client, patch.object(client._transport, "_login_for", return_value=login), patch.object(
+                login, "_exchange", side_effect=[failure, ("grada_new", 300)]
+            ) as exchange:
+                if retry:
+                    self.assertEqual(client.imports.wait("imp_1", timeout=5).status, "completed")
+                    self.assertEqual(sender.paths(), [STATUS])
+                    self.assertEqual(exchange.call_count, 2)
+                    self.assertEqual(len(clock.sleeps), 1)
+                else:
+                    with self.assertRaises(GradConfigError):
+                        client.imports.wait("imp_1", timeout=5)
+                    self.assertEqual(exchange.call_count, 1)
+                    self.assertEqual(clock.sleeps, [])
+
+    def test_persistent_login_outage_exhausts_only_the_wait_budget(self) -> None:
+        client, sender, clock = make_client({STATUS: RUNNING})
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with client, patch.object(client._transport, "_login_for", return_value=login), patch.object(login, "_exchange", side_effect=ConnectionError):
+            with self.assertRaises(WaitTimeoutError):
+                client.imports.wait("imp_1", timeout=1)
+        self.assertEqual(sender.paths(), [])
+        self.assertAlmostEqual(sum(clock.sleeps), 1)
+
     def test_login_wait_uses_the_poll_budget_before_sending(self) -> None:
         client, sender, _ = make_client({STATUS: RUNNING})
         login = CliLogin("https://training.example", "work", "fixture-session")

@@ -28,7 +28,6 @@ pub mod usage;
 mod util;
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -160,7 +159,8 @@ impl ClientBuilder {
     {
         self.token_refresher = Some(transport::TokenRefresher {
             refresh: Arc::new(move |force, current| {
-                Box::pin(refresher(force, current)) as Pin<Box<dyn Future<Output = _> + Send>>
+                let future = refresher(force, current);
+                Box::pin(async move { future.await.map_err(Error::Config) })
             }),
             reject_sdk_grant: None,
         });

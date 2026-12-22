@@ -79,6 +79,7 @@ from ._models import (
     TERMINAL_RUN_STATUSES,
 )
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl, RunCounts
+from ._login import LoginUnavailable
 from ._transport import PollExpired, SSEDecoder, iter_sse, quote_path_param
 from .recipes import _thinking
 from .records import Trajectory
@@ -88,11 +89,11 @@ from .rubrics import model_ref
 if TYPE_CHECKING:
     from .client import Grad
 
-TRANSIENT = (APIConnectionError, ServerError, RateLimitError)
+TRANSIENT = (APIConnectionError, ServerError, RateLimitError, LoginUnavailable)
 SSE_READ_TIMEOUT = 45.0
 #: Dropped or refused event streams in a row before ``events(follow=True)`` gives up (the same in all four SDKs).
-#: It applies once the stream has been open: a first connection that fails (after the client's usual
-#: request retries) raises at once.
+#: A temporary CLI renewal failure also uses this budget before the stream opens.
+#: Other initial connection failures surface after the usual request retries.
 MAX_EVENT_RECONNECTS = 20
 #: Page size of ``runs.events()`` JSON pages.
 EVENTS_PAGE_LIMIT = 100
@@ -1006,7 +1007,7 @@ class Imports(_Resource):
                             return job
             except PollExpired:
                 break
-            except APIConnectionError:
+            except (APIConnectionError, LoginUnavailable):
                 pass  # Keep the last successful status for WaitTimeoutError.
             except GradAPIError as exc:
                 if not isinstance(exc, (ServerError, RateLimitError)) and exc.status != 408:
@@ -1185,7 +1186,7 @@ class Runs(_Resource):
                 return
             except TRANSIENT as exc:
                 failures += 1
-                if not connected or failures > MAX_EVENT_RECONNECTS:
+                if (not connected and not isinstance(exc, LoginUnavailable)) or failures > MAX_EVENT_RECONNECTS:
                     raise exc
                 if self._expired(deadline):
                     return
@@ -1937,6 +1938,8 @@ class Evals(_Resource):
                             continue
                     except PollExpired:
                         break
+                    except LoginUnavailable:
+                        pass  # Check which scores are still missing on the next poll.
                 elif ev.status in TERMINAL_EVAL_STATUSES:
                     if ev.status == "failed" and raise_on_failure:
                         raise EvalFailedError(f"Eval {ev.id} ({ev.name}) failed: {ev.error or 'no error reported'}", resource=ev, error=ev.error)

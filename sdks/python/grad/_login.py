@@ -42,6 +42,10 @@ def _locked(lock: threading.RLock, action: Callable[[], _T], timeout: float = -1
     raise TimeoutError("timed out")
 
 
+class LoginUnavailable(GradConfigError):
+    """The CLI could not renew a grant due to a temporary outage."""
+
+
 class _Renewal(Future[str | None]):
     def __init__(self) -> None:
         super().__init__()
@@ -52,7 +56,10 @@ class _Renewal(Future[str | None]):
         self.helper_owner: threading.Thread | None = None
         self.dispatched = False
         self.error = ERROR
+        # A previous grant can survive a missing CLI or bad invocation, but
+        # only temporary exchange failures should make polling retry.
         self.transient_failure = False
+        self.retryable = False
         self.previous: tuple[str, float] | None = None
 
 
@@ -208,6 +215,8 @@ class CliLogin:
             if current is None or current is pending:
                 break
             pending = current
+        if pending.retryable:
+            raise LoginUnavailable(pending.error)
         raise GradConfigError(pending.error)
 
     def _result(self, pending: _Renewal, deadline: float | None) -> str | None:
@@ -240,7 +249,7 @@ class CliLogin:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("timed out") from None
                 if now >= pending.until and not pending.done():
-                    raise GradConfigError(ERROR) from None
+                    raise LoginUnavailable(ERROR) from None
 
     def _save(self, grant: tuple[str, int], started: float) -> None:
         token, ttl = grant
@@ -250,10 +259,11 @@ class CliLogin:
             # An unusable response is not a refusal of the previous grant.
             self._pending.transient_failure = True
 
-    def _mark_transient(self, pending: _Renewal) -> None:
+    def _mark_transient(self, pending: _Renewal, *, retryable: bool = False) -> None:
         # A late helper cannot change the outcome of an abandoned renewal.
         def mark() -> None:
             if self._pending is pending and not pending.done():
+                pending.retryable = retryable
                 pending.transient_failure = True
 
         _locked(self._lock, mark)
@@ -288,10 +298,10 @@ class CliLogin:
                     return
                 try:
                     grant = self._exchange(pending)
-                except (OSError, subprocess.TimeoutExpired):
+                except (OSError, subprocess.TimeoutExpired) as exc:
                     # Local I/O errors, timeouts and CLI endpoint outages
                     # permit fallback. Session refusals and bad replies do not.
-                    self._mark_transient(pending)
+                    self._mark_transient(pending, retryable=isinstance(exc, (ConnectionError, TimeoutError, subprocess.TimeoutExpired)))
                     return
 
                 def save() -> None:

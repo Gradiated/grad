@@ -1,4 +1,4 @@
-use crate::{config::ResolvedConfig, transport::TokenRefresher};
+use crate::{config::ResolvedConfig, transport::TokenRefresher, Error};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -16,7 +16,7 @@ use tokio::{
 
 const PHASE_TIMEOUT: Duration = Duration::from_secs(65);
 const MAX_GRANT_SECONDS: u64 = 300;
-const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.";
+pub(crate) const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.";
 
 #[derive(Deserialize)]
 struct Grant {
@@ -194,6 +194,7 @@ async fn probe(child: &mut Child) -> Option<()> {
 enum Reply {
     Issued { token: String, expires_at: Instant },
     Unavailable,
+    NotConfigured,
 }
 
 async fn exchange(
@@ -208,6 +209,7 @@ async fn exchange(
         Ok(Some(())) if Instant::now() < deadline => timeout(exchange_limit, read_grant(child))
             .await
             .unwrap_or(Some(Reply::Unavailable)),
+        Ok(None) => Some(Reply::NotConfigured),
         // The helper cannot check or rotate the session before confirmation.
         _ => Some(Reply::Unavailable),
     };
@@ -310,7 +312,7 @@ impl Cache {
                     self.grant = Some((token.clone(), *expires_at));
                 }
             }
-            Some(Reply::Unavailable) => (),
+            Some(Reply::Unavailable | Reply::NotConfigured) => (),
             None => self.grant = None,
         };
     }
@@ -365,7 +367,12 @@ async fn supervise(
             .await;
         }
         outcome => {
-            let _ = send.send(Some(Reply::Unavailable));
+            let failure = if matches!(outcome, Ok(Ok(None))) && Instant::now() < deadline {
+                Reply::NotConfigured
+            } else {
+                Reply::Unavailable
+            };
+            let _ = send.send(Some(failure));
             drop(send);
             // The caller can retry now. Keep ownership of any late helper
             // until it has been stopped and reaped, without confirming it.
@@ -383,31 +390,38 @@ async fn wait_for_grant(
     cache: &Mutex<Cache>,
     mut receive: Renewal,
     rejected: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Error> {
     let mut joined_replacement = false;
     loop {
         let received = receive.changed().await.is_ok();
-        let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
+        let mut cached = cache.lock().map_err(|_| Error::Config(ERROR.to_owned()))?;
         cached.settle();
-        let margin = match &*receive.borrow() {
+        let (margin, retry) = match &*receive.borrow() {
             Some(Reply::Issued { token, .. }) if rejected == Some(token.as_str()) => {
                 return Ok(None); // Preserve the original 401 without replaying it.
             }
-            Some(Reply::Issued { expires_at, .. }) if Instant::now() >= *expires_at => 5,
-            Some(Reply::Issued { .. }) => 0,
-            Some(Reply::Unavailable) => 5,
-            None if !received => 5,
-            None => return Err(ERROR.to_owned()),
+            Some(Reply::Issued { expires_at, .. }) if Instant::now() >= *expires_at => (5, false),
+            Some(Reply::Issued { .. }) => (0, false),
+            Some(Reply::NotConfigured) => (5, false),
+            Some(Reply::Unavailable) => (5, true),
+            None if !received => (5, true),
+            None => return Err(Error::Config(ERROR.to_owned())),
         };
         if let Some(token) = cached.usable(margin) {
             return Ok(Some(token));
         }
+        if retry {
+            return Err(Error::LoginUnavailable);
+        }
         // Another caller may have already rejected this reply. Follow its
         // replacement once, without launching a new exchange or retrying outages.
         if joined_replacement || margin != 0 || cached.grant.is_some() {
-            return Err(ERROR.to_owned());
+            return Err(Error::Config(ERROR.to_owned()));
         }
-        receive = cached.pending.clone().ok_or_else(|| ERROR.to_owned())?;
+        receive = cached
+            .pending
+            .clone()
+            .ok_or_else(|| Error::Config(ERROR.to_owned()))?;
         joined_replacement = true;
     }
 }
@@ -431,7 +445,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
             let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
             Box::pin(async move {
                 let receive = {
-                    let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
+                    let mut cached = cache.lock().map_err(|_| Error::Config(ERROR.to_owned()))?;
                     cached.settle();
                     if let Some(token) = cached.usable(30) {
                         return Ok(Some(token));
@@ -445,7 +459,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                     if let Some(token) = cached.usable(5) {
                         return Ok(Some(token));
                     }
-                    cached.pending.clone().ok_or_else(|| ERROR.to_owned())?
+                    cached.pending.clone().ok_or(Error::LoginUnavailable)?
                 };
                 let rejected = current.as_deref().filter(|_| force);
                 wait_for_grant(&cache, receive, rejected).await
