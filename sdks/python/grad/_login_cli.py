@@ -23,13 +23,26 @@ class UsageError(Exception):
     """The CLI rejected the invocation before contacting the server."""
 
 
-def _outside_checkout(directory: str) -> bool:
+def _outside_checkout(directory: str, resolved: str) -> bool:
     base = Path(directory)
-    # Preserve a literal trailing space when checking Windows directories.
-    return all(
-        not os.path.samefile(os.path.join(str(parent), ""), os.curdir)
-        for parent in (base, *base.parents)
-    )
+    for parent in (base, *base.parents):
+        try:
+            if os.path.samefile(os.path.join(str(parent), ""), os.curdir):
+                return False
+        except PermissionError:
+            # Only a verified, same-drive local path can disambiguate a
+            # restricted ancestor. Never guess across junctions or shares.
+            if parent == base:
+                return False
+            cwd = Path(os.path.realpath(os.curdir, strict=True).removeprefix("\\\\?\\"))
+            install = Path(resolved.removeprefix("\\\\?\\"))
+            return (
+                len(cwd.drive) == 2
+                and cwd.drive.lower() == install.drive.lower()
+                and Path(directory.removeprefix("\\\\?\\")) == install
+                and not install.is_relative_to(cwd)
+            )
+    return True
 
 
 def _windows_cli(path: str) -> str:
@@ -46,18 +59,29 @@ def _windows_cli(path: str) -> str:
         for directory in directories:
             if not Path(directory).is_absolute():
                 continue
+            ordinary = not directory.startswith(("\\\\?\\", "\\\\.\\"))
+            if ordinary:
+                directory = os.path.normpath(directory)
             candidate = os.path.join(directory, "grad.exe")
             try:
                 if not os.path.isfile(candidate):
                     continue
                 # Check both sides of directory junctions and executable links.
-                prefix = candidate.removesuffix("grad.exe")
+                # realpath removes the final separator. Use verbatim syntax
+                # so Win32 cannot trim a literal space from the directory.
+                prefix = directory
+                if ordinary and directory.endswith(" ") and Path(directory).drive:
+                    prefix = "\\\\?\\UNC\\" + directory[2:] if directory.startswith("\\\\") else "\\\\?\\" + directory
                 resolved = os.path.realpath(prefix, strict=True)
                 target = os.path.realpath(candidate, strict=True)
                 if not target.lower().endswith(".exe"):
                     continue
-                directories_to_check = {directory, resolved, os.path.dirname(target)}
-                if all(_outside_checkout(folder) for folder in directories_to_check):
+                parent = os.path.dirname(target)
+                if (
+                    _outside_checkout(directory, resolved)
+                    and (directory == resolved or _outside_checkout(resolved, resolved))
+                    and (parent == resolved or _outside_checkout(parent, parent))
+                ):
                     return target
             except OSError:
                 # An inaccessible ancestor may conceal a checkout alias.

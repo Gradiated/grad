@@ -48,6 +48,7 @@ class HelperTests(unittest.TestCase):
             try:
                 os.chdir(checkout)
                 self.assertEqual(Path(_windows_cli(f".;{checkout};{nested};{binary.parent}")), binary.resolve())
+                self.assertEqual(Path(_windows_cli(str(checkout / ".." / "bin"))), binary.resolve())
                 self.assertEqual(Path(_windows_cli(f'  "{binary.parent}"  ')), binary)
                 self.assertEqual(Path(_windows_cli(f".; {binary.parent} ")), binary)
                 spaced = root / "bin\u00a0" / "grad.exe"
@@ -97,9 +98,19 @@ class HelperTests(unittest.TestCase):
                 raise PermissionError
             return path == PureWindowsPath(cwd)
 
+        def realpath(path, *, strict):
+            if path == ".":
+                return cwd
+            # ntpath.realpath normalizes away a trailing separator before
+            # Win32 interprets a non-verbatim final component.
+            normalized = ntpath.normpath(path)
+            if not normalized.startswith("\\\\?\\") and normalized.endswith(" "):
+                raise FileNotFoundError
+            return normalized
+
         paths = SimpleNamespace(
             join=ntpath.join, isfile=installations.__contains__, samefile=samefile,
-            realpath=lambda path, strict: path, dirname=ntpath.dirname,
+            realpath=realpath, dirname=ntpath.dirname, normpath=ntpath.normpath,
         )
         with (
             patch("grad._login_cli.Path", PureWindowsPath),
@@ -135,6 +146,33 @@ class HelperTests(unittest.TestCase):
         )
         with self.assertRaises(FileNotFoundError):
             self.windows_lookup(extended + " ", installations, cwd=extended + " ")
+
+    @unittest.skipUnless(os.name == "nt", "requires native Win32 path resolution")
+    def test_windows_literal_space_directory(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home).resolve()
+            if len(root.drive) != 2:
+                self.skipTest("requires a local drive")
+            literal = Path("\\\\?\\" + str(root / "bin "))
+            literal.mkdir()
+            binary = literal / "grad.exe"
+            try:
+                binary.touch()
+                (root / "checkout").mkdir()
+                with contextlib.chdir(root / "checkout"):
+                    self.assertTrue(os.path.samefile(_windows_cli(str(root / "bin ")), binary))
+            finally:
+                binary.unlink(missing_ok=True)
+                literal.rmdir()
+
+    def test_windows_lookup_restricted_parent_requires_verified_local_paths(self):
+        binary = r"C:\installed\bin\grad.exe"
+        denied = {PureWindowsPath(r"C:\installed")}
+        self.assertEqual(self.windows_lookup(r"C:\work\..\installed\bin", {binary}, inaccessible=denied), binary)
+        for directory in (r"C:\work\private\bin", r"\\server\tools\private\bin", r"D:\private\bin"):
+            installed = ntpath.join(directory, "grad.exe")
+            with self.subTest(directory=directory), self.assertRaises(FileNotFoundError):
+                self.windows_lookup(directory, {installed}, inaccessible={PureWindowsPath(directory).parent})
 
     def test_windows_lookup_joins_bare_unc_share_roots(self):
         for root in (r"\\server\tools", r"\\?\UNC\server\tools"):

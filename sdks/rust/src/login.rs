@@ -23,6 +23,28 @@ struct Grant {
     expires_in: u64,
 }
 
+// A restricted ancestor may deny metadata even for a traversable install.
+// Only compare canonical local paths on one drive, never aliases or shares.
+#[cfg(any(windows, test))]
+fn verified_local_install(dir: &Path, resolved: &Path, cwd: &Path) -> bool {
+    let local = |path: &Path| {
+        let name = path.to_str()?;
+        let name = name.strip_prefix(r"\\?\").unwrap_or(name);
+        let bytes = name.as_bytes();
+        (bytes.first()?.is_ascii_alphabetic() && bytes.get(1..3)? == br":\")
+            .then(|| name.to_lowercase())
+    };
+    let (Some(dir), Some(resolved), Some(cwd)) = (local(dir), local(resolved), local(cwd)) else {
+        return false;
+    };
+    dir == resolved
+        && dir.as_bytes()[0] == cwd.as_bytes()[0]
+        && dir
+            .split('\\')
+            .zip(cwd.trim_end_matches('\\').split('\\'))
+            .any(|(a, b)| a != b)
+}
+
 // Never let Windows search the caller's working directory for a helper.
 // Compare directory handles so junctions and alternate spellings count too.
 #[cfg(any(windows, test))]
@@ -32,16 +54,29 @@ fn start_windows<T>(
     mut spawn: impl FnMut(&Path) -> std::io::Result<T>,
 ) -> Option<T> {
     const ERROR_BAD_EXE_FORMAT: i32 = 193;
-    let cwd = same_file::Handle::from_path(cwd).ok()?;
-    let outside_checkout = |dir: &Path| {
-        dir.ancestors()
-            .all(|parent| same_file::Handle::from_path(parent).is_ok_and(|handle| handle != cwd))
+    let checkout = same_file::Handle::from_path(cwd).ok()?;
+    let outside_checkout = |dir: &Path, resolved: &Path| {
+        for parent in dir.ancestors() {
+            match same_file::Handle::from_path(parent) {
+                Ok(handle) if handle == checkout => return false,
+                Ok(_) => {}
+                Err(err) if parent != dir && err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return cwd
+                        .canonicalize()
+                        .is_ok_and(|root| verified_local_install(dir, resolved, &root));
+                }
+                Err(_) => return false,
+            }
+        }
+        true
     };
     let candidates = std::env::split_paths(path).filter_map(|dir| {
         if !dir.is_absolute() {
             return None;
         }
-        let candidate = dir.join("grad.exe");
+        // Win32 collapses .. before traversing junctions. Keep verbatim paths intact.
+        let candidate = std::path::absolute(dir.join("grad.exe")).ok()?;
+        let dir = candidate.parent()?;
         let target = candidate.canonicalize().ok()?;
         // Never select a batch script.
         let name = target.file_name()?.to_ascii_lowercase();
@@ -53,9 +88,9 @@ fn start_windows<T>(
         let resolved = dir.canonicalize().ok()?;
         let parent = target.parent()?;
         if !target.is_file()
-            || !outside_checkout(&dir)
-            || (dir != resolved && !outside_checkout(&resolved))
-            || (parent != resolved && !outside_checkout(parent))
+            || !outside_checkout(dir, &resolved)
+            || (dir != resolved && !outside_checkout(&resolved, &resolved))
+            || (parent != resolved && !outside_checkout(parent, parent))
         {
             return None;
         }
@@ -382,6 +417,23 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
 }
 
 #[test]
+fn restricted_parents_require_disjoint_verified_local_paths() {
+    let cwd = Path::new(r"\\?\C:\work");
+    let bin = Path::new(r"\\?\C:\tools\bin");
+    assert!(verified_local_install(Path::new(r"C:\TOOLS\bin"), bin, cwd));
+    assert!(!verified_local_install(Path::new(r"C:\alias"), bin, cwd));
+    for dir in [
+        r"C:\Work\bin",
+        r"D:\tools",
+        r"\\server\tools",
+        r"\\?\UNC\server\tools",
+    ] {
+        assert!(!verified_local_install(Path::new(dir), Path::new(dir), cwd));
+    }
+    assert!(!verified_local_install(bin, bin, Path::new(r"C:\")));
+}
+
+#[test]
 fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
     use std::{env::join_paths, fs, path::PathBuf};
 
@@ -436,6 +488,15 @@ fn windows_cli_skips_relative_paths_working_directory_and_scripts() {
         );
     }
     assert!(start_windows(&join_paths(&entries).unwrap(), &cwd, select).is_none());
+    #[cfg(windows)]
+    assert_eq!(
+        start_windows(
+            cwd.join("..").join("installed tools").as_os_str(),
+            &cwd,
+            select
+        ),
+        Some(bin.join("grad.exe").canonicalize().unwrap())
+    );
     entries.push(bin.clone());
     assert_eq!(
         start_windows(&join_paths(&entries).unwrap(), &cwd, select),
