@@ -424,6 +424,8 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
     decoder = language_model_prefix(model)
     present = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if name.startswith(decoder + ".")}
     if getattr(model.config, "model_type", None) == "inkling2_loop":
+        if settings["rank"] > 32:
+            raise RecipeConfigError("Inkling supports LoRA rank at most 32.")
         targets = adapter.get("target_modules") or ["q_proj", "k_proj", "v_proj", "o_proj"]
         allowed = {f"{p}_proj.linear" for p in "qkvo"}
         settings["target_modules"] = [t if t in allowed else f"{t}.linear" for t in targets]

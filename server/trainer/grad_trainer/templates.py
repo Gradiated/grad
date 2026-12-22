@@ -1303,9 +1303,8 @@ def _parse_inkling(body: str) -> tuple[dict[str, Any], bool]:
         header = f"<|message_model|><|content_{channel}|>"
         if not remaining.startswith(header):
             continue
-        value, end, remaining = remaining[len(header):].partition("<|end_message|>")
-        if not end:
-            return _message(body), False
+        # A token limit or user stop can end the final channel before its delimiter.
+        value, _, remaining = remaining[len(header):].partition("<|end_message|>")
         if channel == "thinking":
             reasoning = value
         else:

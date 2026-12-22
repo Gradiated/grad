@@ -461,6 +461,9 @@ impl Recipe {
         }
         let rank = adapter.and_then(|a| a.rank).unwrap_or(32);
         let alpha = adapter.and_then(|a| a.alpha).unwrap_or(32);
+        if model["template_revision"] == "inkling2@1" && rank > 32 {
+            return Err(invalid("Inkling supports LoRA rank at most 32"));
+        }
         if !(1..=256).contains(&rank) || !(1..=512).contains(&alpha) {
             return Err(invalid("LoRA rank must be 1–256 and alpha 1–512"));
         }

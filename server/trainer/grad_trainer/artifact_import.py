@@ -116,7 +116,7 @@ _ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 _DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
 _INKLING_TENSOR = re.compile(
     r"base_model\.model\.model\.language_model\.layers\.(0|[1-9]\d*)\."
-    r"(self_attn)\.([qkvo]_proj\.linear)\.lora_(A|B)\.weight"
+    r"(self_attn)\.([qkvo]_proj\.linear)\.lora_(A|B)(?:\.default)?\.weight"
 )
 _LORA_TENSOR = re.compile(r"base_model\.model\.model\.layers\.(\d+)\.(self_attn|mlp)\.(\w+)\.lora_(A|B)(?:\.default)?\.weight")
 
@@ -428,6 +428,8 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
                 weights,
                 f"{tensor} has shape {list(info['shape'])}, expected {expected} (r={rank}; {base.model_id} hidden_size={text['hidden_size']})",
             )
+        if inkling and (layer, module, side) in seen:
+            raise InvalidArtifact(weights, f"Duplicate Inkling tensor {tensor}")
         seen.add((layer, module, side))
     if not seen:
         raise InvalidArtifact(weights, "holds no LoRA tensors")

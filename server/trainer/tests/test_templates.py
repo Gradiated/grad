@@ -637,6 +637,10 @@ class InklingTemplateTests(unittest.TestCase):
         self.assertTrue(parsed)
         self.assertEqual(message, {"role": "assistant", "content": "Hello", "reasoning_content": "plan"})
         self.assertEqual(render_chat([user, message], template_revision=revision).trained_text, raw)
+        self.assertEqual(parse_assistant(raw.split("Hello")[0] + "Hel", revision),
+                         (dict(message, content="Hel"), True))
+        self.assertEqual(parse_assistant(raw.split("plan")[0] + "pl", revision),
+                         (dict(message, content="", reasoning_content="pl"), True))
         self.assertFalse(parse_assistant(raw[:30], revision)[1])
         with self.assertRaises(RecipeDataError):
             render_chat([dict(user, content=[{"type": "image_url"}])], template_revision=revision)

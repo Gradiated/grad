@@ -851,3 +851,15 @@ fn inkling_rejects_nf4_before_execution() {
         .to_string()
         .contains("NF4"));
 }
+
+#[test]
+fn inkling_rejects_unservable_ranks_before_execution() {
+    let req = request(
+        json!({"kind":"sft","model":"thinkingmachines/inkling-2-mini",
+        "adapter":{"kind":"lora","rank":64}}),
+    );
+    assert!(plan(&req, &[record()], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("rank at most 32"));
+}

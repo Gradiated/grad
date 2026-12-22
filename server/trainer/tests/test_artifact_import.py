@@ -119,6 +119,9 @@ class ArtifactImportTests(TorchCase):
         path = root / "adapter_model.safetensors"
         save_file(weights, path)
         self.assertEqual(artifact_import.check_lora(root, base, config)["target_modules"], cfg["target_modules"])
+        named = {k.replace(".weight", ".default.weight"): v for k, v in weights.items()}
+        save_file(named, path)
+        self.assertEqual(artifact_import.check_lora(root, base, config)["target_modules"], cfg["target_modules"])
         weights.popitem()
         weights.popitem()
         save_file(weights, path)
