@@ -232,7 +232,11 @@ pub(super) async fn plan(
     Extension(user): Extension<Principal>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>> {
-    let (_, mut plan, _) = resolve(&state, user.require("runs:read")?, request, None).await?;
+    let ws = user.require("runs:read")?;
+    if !request["project"].is_null() {
+        crate::projects::resolve(&state, ws, request.get("project")).await?;
+    }
+    let (_, mut plan, _) = resolve(&state, ws, request, None).await?;
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
         .and_then(Value::as_array_mut)

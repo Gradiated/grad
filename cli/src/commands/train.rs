@@ -1982,7 +1982,17 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             };
             let project_id = if let Some(name) = selected {
                 match c.projects().list_named(Some(&name)).await {
-                    Ok(index) => Some(super::projects::resolve(&index, &name)?.id),
+                    Ok(index) => match super::projects::resolve(&index, &name) {
+                        Ok(project) => Some(project.id),
+                        Err(_) if !explicit => {
+                            out.warn(format!(
+                                "Project '{}' not found in this workspace. Showing all runs.",
+                                sanitize_inline_text(&name)
+                            ));
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    },
                     Err(e) if !explicit && matches!(e.status(), 404 | 501) => {
                         out.warn("This server does not support projects. Showing all runs.");
                         None

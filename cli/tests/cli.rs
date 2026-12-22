@@ -8555,6 +8555,39 @@ fn workspace_project_legacy_server() {
 }
 
 #[test]
+fn workspace_project_missing_link_only_falls_back_when_listing() {
+    let sb = Sandbox::new("projects-missing");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" => Reply::json(200, json!({"projects":[], "matched_name":"linked"})),
+        "/v1/runs" if r.method == "GET" => Reply::json(
+            200,
+            json!({"data":[run_obj("run_1","first","queued")],"next_cursor":null}),
+        ),
+        _ => handler(r),
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='linked'").unwrap();
+    let result = run(grad(), &["--json", "runs", "list", "--kind", "managed"]);
+    expect(&result, 0);
+    assert_eq!(result.json()["data"]["data"][0]["id"], "run_1");
+    assert!(result.json()["warnings"]
+        .to_string()
+        .contains("Showing all runs"));
+    assert_ne!(
+        run(grad(), &["runs", "list", "--project", "linked"]).code,
+        0
+    );
+    assert_ne!(
+        run(
+            grad(),
+            &["train", "--dataset", "d", "--name", "n", "--recipe", "sft"]
+        )
+        .code,
+        0
+    );
+}
+
+#[test]
 fn workspace_project_server_name_matching() {
     let sb = Sandbox::new("projects-filter");
     let srv = MockServer::start(|r| {

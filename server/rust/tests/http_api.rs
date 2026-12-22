@@ -175,7 +175,12 @@ async fn exercise(url: String) {
     let mut quantized = request.clone();
     quantized["recipe"]["adapter"] = json!({"kind":"lora","quantization":"nf4"});
     reject_managed_nf4(&api, &quantized).await;
+    let before = api.get("/v1/projects").await;
+    let mut scoped = request.clone();
+    scoped["project"] = json!("missing");
+    api.post("/v1/runs/plan", &scoped, 422).await;
     let plan = api.post("/v1/runs/plan", &request, 200).await;
+    assert_eq!(api.get("/v1/projects").await, before);
     let run = api.post("/v1/runs", &request, 202).await;
     assert_eq!(run["resolved_config"], plan["resolved_config"]);
     let path = format!("/v1/runs/{}", run["id"].as_str().unwrap());

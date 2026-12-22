@@ -18,7 +18,6 @@ WHERE j.workspace_id = p.workspace_id AND j.kind IN ('train', 'trainer');
 ALTER TABLE grad_jobs
     ADD CONSTRAINT grad_job_project_required CHECK (kind NOT IN ('train', 'trainer') OR project_id IS NOT NULL),
     ADD CONSTRAINT grad_job_project_fk FOREIGN KEY (workspace_id, project_id) REFERENCES grad_projects(workspace_id, id);
-CREATE INDEX grad_jobs_project ON grad_jobs (workspace_id, project_id) WHERE project_id IS NOT NULL;
 
 -- There is no workspace table in standalone Grad. Bootstrap on first use.
 -- The seed is an ordinary project. Never prefer it in a multi-project workspace.
@@ -32,7 +31,11 @@ $$;
 CREATE FUNCTION grad_seed_job_project() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     PERFORM grad_ensure_project(NEW.workspace_id);
-    SELECT id INTO STRICT NEW.project_id FROM grad_projects WHERE workspace_id = NEW.workspace_id;
+    SELECT min(id) INTO NEW.project_id FROM grad_projects
+    WHERE workspace_id = NEW.workspace_id HAVING count(*) = 1;
+    IF NEW.project_id IS NULL THEN
+        RAISE EXCEPTION 'Select a project before creating a run or trainer.' USING ERRCODE = 'GR001';
+    END IF;
     RETURN NEW;
 END $$;
 CREATE TRIGGER grad_seed_job_project BEFORE INSERT ON grad_jobs

@@ -4378,13 +4378,14 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
         .execute("UPDATE grad_jobs SET project_id=NULL WHERE id='t'", &[])
         .await
         .is_err());
-    assert!(c
+    let ambiguous = c
         .execute(
             "INSERT INTO grad_jobs VALUES ('ambiguous','a','train')",
-            &[]
+            &[],
         )
         .await
-        .is_err());
+        .unwrap_err();
+    assert_eq!(ambiguous.code().unwrap().code(), "GR001");
     assert!(s.projects("new", None).await.unwrap().is_empty());
     assert_eq!(
         s.resolve_project("new", Some("Research")).await.unwrap(),
