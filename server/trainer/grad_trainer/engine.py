@@ -78,6 +78,10 @@ Abort = Callable[[], bool] | None
 
 
 class LoraEngine:
+    # Accounting only. A backend can charge padded kernel tiles without
+    # altering token IDs, loss masks or the effective batch.
+    micro_batch_alignment = 1
+
     def __init__(
         self,
         *,
@@ -447,6 +451,8 @@ class LoraEngine:
         if not has_media:
             pack_limit = min(self.max_len, self.micro_batch_tokens)
             rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], pack_limit, self.varlen)]
+            if self.micro_batch_alignment > 1:
+                lengths = [n + (-n % self.micro_batch_alignment) for n in lengths]
             return examples, False, tc.group_rows(rows, lengths, self.micro_batch_tokens)
         rows = [[keep[j] for j in row] for row in tc.batch_rows([lengths[i] for i in keep], self.max_len, False)]
         media_counts = [

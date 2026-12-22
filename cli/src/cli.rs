@@ -1346,6 +1346,10 @@ pub struct TrainArgs {
     /// Train an SFT adapter with a frozen 4-bit NF4 base on CUDA
     #[arg(long, requires = "direct")]
     pub qlora: bool,
+    /// Local SFT token budget per forward/backward pass (default: automatic).
+    /// A single example may exceed it. Does not change --batch-size.
+    #[arg(long, requires = "direct")]
+    pub micro_batch_tokens: Option<std::num::NonZeroU32>,
     /// Continue a direct run from its last checkpoint in a new run directory
     #[arg(
         long,

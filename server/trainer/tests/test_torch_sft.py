@@ -169,6 +169,60 @@ class SFTTests(TorchCase):
             grads.append(torch.cat([p.grad.flatten() for p in task.params.values() if p.grad is not None]))
         self.assertTrue(torch.allclose(grads[0], grads[1], atol=1e-6))
 
+    def test_metal_groups_charge_shorter_rows_for_whole_deltanet_chunks(self) -> None:
+        import numpy as np
+
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.losses import Datum
+
+        engine = object.__new__(LoraEngine)
+        engine.varlen = False
+        engine.max_len = engine.micro_batch_tokens = 2048
+        engine.micro_batch_alignment = 64
+        lengths = [2048] + [65] * 31
+        masks = [np.ones(n) for n in lengths]
+        datums = [Datum(tokens=np.arange(n), weights=mask) for n, mask in zip(lengths, masks)]
+        examples, _, groups = engine._plan_micro(datums, masks)
+        self.assertEqual([len(g) for g in groups], [1, 16, 15])
+        self.assertEqual([len(tokens) for tokens, _ in examples.values()], lengths)
+
+    def test_local_sizing_rechecks_actual_rows_and_preserves_gradients(self) -> None:
+        from unittest.mock import patch
+
+        import torch
+
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.sft import SFTTask
+        from grad_trainer.sft_memory import _PROFILES
+
+        # Use the tiny CPU model for real tokenization and gradients. Only
+        # the sizing inputs simulate a catalog model and Metal device.
+        sizing = {
+            "device": {"id": "mps", "name": "Metal", "memory_gib": 5.2},
+            "workload": {"max_tokens": 2048, "context_tokens": 262144, "train_items": 32,
+                         "weights_gb": 1.7, "param_billions": 0.8},
+        }
+        gradients = []
+        for options in [{}, {"_local_sft_memory": sizing}, {"_local_sft_memory": sizing, "micro_batch_tokens": 12}]:
+            config = {**CONFIG, "recipe_kind": "sft", "batch_size": 8, **options}
+            with patch.dict(_PROFILES, {QWEN_ID: _PROFILES["qwen/qwen3.5-0.8b"]}):
+                task = SFTTask(parse_train_spec("sft", config), RECORDS[:8], [], self.tmpdir())
+            if options:
+                longest = max(task.item_tokens(i) for i in range(8))
+                self.assertEqual(task.engine.micro_batch_tokens, task.micro_batch_tokens)
+                self.assertLess(task.micro_batch_tokens, 8 * longest)
+                if "micro_batch_tokens" in options:
+                    self.assertEqual(task.micro_batch_tokens, 12)
+                else:
+                    self.assertGreaterEqual(task.micro_batch_tokens, longest)
+                    self.assertEqual(task.engine.micro_batch_alignment, 64)
+                    self.assertEqual(task.micro_batch_tokens % 64, 0)
+            task.accumulate(list(range(8)))
+            gradients.append(torch.cat([p.grad.flatten() for p in task.params.values() if p.grad is not None]))
+            task.engine.close()
+        for grads in gradients[1:]:
+            self.assertTrue(torch.allclose(gradients[0], grads, atol=1e-6))
+
     def test_per_token_reduction_and_truncation(self) -> None:
         out = run_recipe(
             "sft", {**CONFIG, "epochs": 1, "reduction": "per_token", "max_seq_len": 24}, RECORDS, self.tmpdir()

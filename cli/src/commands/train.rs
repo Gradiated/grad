@@ -651,6 +651,9 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     }
     if a.direct {
         let request = build_request(&a.spec)?;
+        if a.micro_batch_tokens.is_some() && request.recipe.kind != grad_sdk::RecipeKind::Sft {
+            return Err(CliError::usage("--micro-batch-tokens requires local SFT"));
+        }
         let d = &request.dataset;
         if !d.starts_with("hf://") && !std::path::Path::new(d).is_file() {
             return Err(CliError::usage(
@@ -666,7 +669,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         }
         return crate::direct::run(
             ctx,
-            json!({"action":"train","device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
+            json!({"action":"train","device":a.device,"qlora":a.qlora,"micro_batch_tokens":a.micro_batch_tokens,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
         ).await;
     }
     if a.plan {

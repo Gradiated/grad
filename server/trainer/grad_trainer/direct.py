@@ -16,6 +16,7 @@ import warnings
 
 from .gpu import ALLOC_CONF
 from .placement import Device, preview_metal, resolve_device
+from .sft_memory import estimate, sizing_warnings
 
 
 def _omit_missing(value):
@@ -43,8 +44,18 @@ def plan(resolved: dict, device: Device) -> dict:
     if resolved.get("resolved_config", {}).get("adapter", {}).get("quantization") == "nf4" and not device.id.startswith("cuda:"):
         raise ValueError("QLoRA requires a CUDA device. Omit --qlora to train with a full-precision base.")
     minimum = resolved.get("min_gpu_memory_gb")
-    resolved["peak_training_memory_gib"] = None
-    if device.memory_gib is not None:
+    config = resolved.get("resolved_config", {})
+    workload = resolved.pop("sft_workload", {})
+    memory = estimate(config, workload, device)
+    resolved["peak_training_memory_gib"] = memory["peak_gib"] if memory else None
+    if memory:
+        resolved["sft_memory"] = memory
+        basis = "Metal estimate is uncalibrated" if device.id == "mps" else "CUDA estimate uses H100 reference data"
+        resolved["warnings"].append(
+            f"{basis}. Assumes longest-row padding. Actual token lengths and peak memory can vary."
+        )
+        resolved["warnings"].extend(sizing_warnings(memory))
+    elif device.memory_gib is not None:
         note = "The catalog minimum is independent of batch size. " if minimum else ""
         resolved["warnings"].append(
             note + "Peak training memory is unknown and may exceed the scheduling budget. "
@@ -80,6 +91,7 @@ def train(args: dict, device: Device, stdout) -> dict:
         run_id = args["run_id"]
         directory = Path(args["directory"])
     else:
+        workload = args["resolved"].get("sft_workload")
         resolved = plan(args["resolved"], device)
         if args["plan"]:
             return resolved
@@ -89,6 +101,10 @@ def train(args: dict, device: Device, stdout) -> dict:
         from .local_state import LocalRun
 
         local = LocalRun.create(directory, resolved, Path(args["records_path"]), args.get("resume"))
+        # Sizing is a local execution choice, outside the checkpoint identity.
+        # The task recomputes it with actual token lengths before the first step.
+        if "sft_memory" in resolved:
+            config = {**config, "_local_sft_memory": {"device": asdict(device), "workload": workload}}
         print(f"Run directory: {directory}", file=sys.stderr)
 
     from .bundles import bundle_run

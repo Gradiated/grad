@@ -805,3 +805,82 @@ fn effort_reaches_training_and_preview_without_changing_defaults() {
     assert!(grad_core::preview_options(&row, &recipe).is_err());
     assert!(plan(&request(recipe), &rows, 1).is_err());
 }
+
+#[test]
+fn local_sft_workload_includes_eval_width_and_preserves_saved_plans() {
+    let model = "qwen/qwen3.5-0.8b";
+    let mut req = request(json!({"kind":"sft","model":model}));
+    req["split"] = json!({"seed":75,"eval_fraction":0.1});
+    let rows = [
+        json!({"session_id":"a","prompt":"short","completion":"A"}),
+        json!({"session_id":"i","prompt":"long ".repeat(512),"completion":"A"}),
+        json!({"session_id":"a","prompt":"missing answer"}),
+    ];
+    let longest = &preview(&rows[1], model).unwrap()["estimated_tokens"];
+    for rule in [None, Some("auto@2"), Some("auto@3")] {
+        let mut local = grad_core::plan_local(&req, &rows, 7, rule).unwrap();
+        let workload = local
+            .as_object_mut()
+            .unwrap()
+            .remove("sft_workload")
+            .unwrap();
+        assert_eq!(
+            workload,
+            json!({
+                "max_tokens": longest, "train_items": 1, "context_tokens": 262144,
+                "weights_gb": 1.7, "param_billions": 0.8,
+            })
+        );
+        assert_eq!(
+            local,
+            grad_core::plan_with_rule(&req, &rows, 7, rule).unwrap()
+        );
+    }
+}
+
+#[test]
+fn local_sft_sizes_for_uncertain_rows_even_when_the_schedule_excludes_them() {
+    let mut req = request(json!({"kind":"sft","model":"qwen/qwen3.5-0.8b"}));
+    req["split"] = json!({"eval_fraction":0.0});
+    let rows = [
+        record(),
+        json!({"prompt":"x ".repeat(650_000),"completion":"A"}),
+    ];
+    let local = grad_core::plan_local(&req, &rows, 1, None).unwrap();
+    assert!(local["warnings"]
+        .to_string()
+        .contains("estimates exclude those rows"));
+    assert_eq!(local["sft_workload"]["max_tokens"], 262144);
+    assert_eq!(local["sft_workload"]["train_items"], 2);
+    let all_uncertain = grad_core::plan_local(&req, &rows[1..], 1, None).unwrap();
+    assert_eq!(all_uncertain["sft_workload"]["max_tokens"], 262144);
+    assert_eq!(all_uncertain["sft_workload"]["train_items"], 1);
+}
+
+#[test]
+fn local_sft_workload_skips_media_missing_model_sizes_and_other_recipes() {
+    let image = json!({"messages":[
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,ABCD"}}]},
+        {"role":"assistant","content":"white"}
+    ]});
+    for (recipe, rows) in [
+        (
+            json!({"kind":"sft","model":"qwen/qwen3.5-0.8b"}),
+            vec![record(), image],
+        ),
+        (
+            json!({"kind":"sft","model":"test/tiny-qwen3"}),
+            vec![record()],
+        ),
+        (
+            json!({"kind":"dpo"}),
+            vec![json!({"prompt":"Q","chosen":"yes","rejected":"no"})],
+        ),
+    ] {
+        let req = request(recipe);
+        assert_eq!(
+            grad_core::plan_local(&req, &rows, 1, None).unwrap(),
+            plan(&req, &rows, 1).unwrap()
+        );
+    }
+}
