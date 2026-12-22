@@ -27,8 +27,8 @@ impl History {
             ..Default::default()
         }
     }
-    pub fn prepare(&mut self, turn: &Turn, explicit: bool) -> Value {
-        let matched = self
+    pub fn prepare(&mut self, turn: &mut Turn, explicit: bool) -> Value {
+        let mut matched = self
             .rows
             .iter()
             .enumerate()
@@ -40,7 +40,43 @@ impl History {
             })
             .max_by_key(|(_, r)| r["messages"].as_array().map(Vec::len))
             .map(|(i, _)| i);
-        self.head = matched.or((explicit && !self.rows.is_empty()).then_some(0));
+        // Some clients omit assistant names when replaying a choice. Restore
+        // them only for a unique matching branch, never from an arbitrary row.
+        let mut ambiguous = false;
+        if turn.inkling && matched.is_none() {
+            let mut candidates = self.rows.iter().enumerate().filter_map(|(i, row)| {
+                let prior = row["messages"].as_array()?;
+                if row["tools"] != turn.tools || prior.len() >= turn.messages.len() {
+                    return None;
+                }
+                prior
+                    .iter()
+                    .zip(&turn.messages)
+                    .all(|(stored, sent)| {
+                        if stored == sent {
+                            return true;
+                        }
+                        if stored["role"] != "assistant"
+                            || !stored["name"].is_string()
+                            || sent.get("name").is_some()
+                        {
+                            return false;
+                        }
+                        let mut unnamed = stored.clone();
+                        unnamed.as_object_mut().unwrap().remove("name");
+                        unnamed == *sent
+                    })
+                    .then_some((i, prior))
+            });
+            if let Some((i, prior)) = candidates.next() {
+                ambiguous = candidates.next().is_some();
+                if !ambiguous {
+                    turn.messages[..prior.len()].clone_from_slice(prior);
+                    matched = Some(i);
+                }
+            }
+        }
+        self.head = matched.or((explicit && !ambiguous && !self.rows.is_empty()).then_some(0));
         let mut prompt = json!({"messages":turn.messages,"thinking":turn.thinking});
         if let Some(effort) = &turn.reasoning_effort {
             prompt["reasoning_effort"] = json!(effort);

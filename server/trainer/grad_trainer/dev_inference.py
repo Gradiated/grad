@@ -290,7 +290,7 @@ def generate(
         new = new[:stop_at + 1]
     if inkling:
         raw, _ = decode_inkling_sample(tok, new, native, stops)
-        (message, parsed), _ = parse_sample(raw, loaded.template_revision, tools, messages, False)
+        message, parsed = parse_sample(raw, loaded.template_revision, tools, messages)
         if not parsed:
             message = {"role": "assistant", "content": ""}
     else:

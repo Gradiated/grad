@@ -226,11 +226,11 @@ fn compatibility_effort_overrides() {
 fn effort_survives_continuation_for_both_protocols() {
     for protocol in [Protocol::Chat, Protocol::Messages] {
         let mut body = json!({"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"reply"},{"role":"user","content":"next"}],"reasoning_effort":"low"});
-        let t = turn(protocol, body.clone()).unwrap();
+        let mut t = turn(protocol, body.clone()).unwrap();
         let mut history =
             History::from_rows(vec![json!({"messages": &t.messages[..2], "tools":t.tools,
             "finish_reason":"done","segments":[{"tokens":[1,2]}]})]);
-        let request = history.prepare(&t, true);
+        let request = history.prepare(&mut t, true);
         assert_eq!(request["prompts"][0]["continue"]["reasoning_effort"], "low");
         body["reasoning_effort"] = json!("invalid");
         assert!(turn(protocol, body).is_err());
@@ -311,4 +311,20 @@ fn inkling_named_reply_survives_history() {
     let mut history = History::default();
     history.record(&t, &json!({}), &group).unwrap();
     assert_eq!(history.rows[0]["messages"][3]["name"], "Ada Lovelace");
+}
+
+#[test]
+fn inkling_followup_omitting_a_name_selects_only_a_unique_choice() {
+    let mut t = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"second"},{"role":"user","content":"next"}]}),
+        "inkling2@1",
+    ).unwrap();
+    let row = |name: &str, content: &str| json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","name":name,"content":content}],"tools":t.tools,"finish_reason":"done","segments":[{"tokens":[name]}]});
+    let mut ambiguous = History::from_rows(vec![row("Ada", "second"), row("José", "second")]);
+    let mut unique = History::from_rows(vec![row("Ada", "first"), row("José", "second")]);
+    assert!(ambiguous.prepare(&mut t, true)["prompts"][0]["continue"].is_null());
+    let request = unique.prepare(&mut t, true);
+    assert_eq!(request["prompts"][0]["continue"]["tokens"], json!(["José"]));
+    assert_eq!(t.messages[1]["name"], "José");
 }

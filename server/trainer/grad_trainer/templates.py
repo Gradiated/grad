@@ -1381,21 +1381,37 @@ def parse_assistant(
     return _parse_qwen3(body)
 
 
+def inkling_prompt_assistants(text: str) -> list[dict[str, Any]]:
+    """Recognize only complete assistant turns from a caller's raw token prompt."""
+    stop, = end_of_turn_texts("inkling2@1")
+    turns = []
+    for segment in text.split(stop)[:-1]:
+        header = "<|message_model|>"
+        if not segment.startswith(header):
+            _, boundary, tail = segment.partition("<|end_message|>" + header)
+            if not boundary:
+                continue
+            segment = header + tail
+        message, ok = parse_assistant(segment + stop, "inkling2@1")
+        if ok and message.get("name"):
+            turns.append(message)
+    return turns
+
+
 def parse_sample(
     raw: str, template_revision: str, tools: Sequence[dict[str, Any]] | None,
-    messages: Sequence[dict[str, Any]], native: bool,
-) -> tuple[tuple[dict[str, Any], bool], bool]:
+    messages: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
     """Filter generated metadata at delivery, keeping the template codec lossless."""
     message, parsed = parse_assistant(raw, template_revision, tools)
     if template_revision == "inkling2@1" and parsed and (name := message.get("name")):
         if not _INKLING_SHORT_NAME.fullmatch(name) and not any(
-            m.get("role") == "assistant" and m.get("name") == name for m in messages
+            m.get("role") in ("assistant", "system") and m.get("name") == name for m in messages
         ):
-            # A framed answer is still usable. Never echo unsolicited prose
-            # as a name or reuse a prefix that differs from the visible turn.
+            # Metadata filtering cannot change the actual last token. The
+            # continuation renderer independently checks for an exact prefix.
             del message["name"]
-            native = False
-    return (message, parsed), native
+    return message, parsed
 
 
 class InvalidContinuation(RecipeDataError):

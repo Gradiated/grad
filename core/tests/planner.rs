@@ -671,6 +671,14 @@ fn mixed_inputs_report_skipped_rows_and_infer_targets() {
 }
 
 #[test]
+fn standalone_grpo_accepts_unicode_regex_validators() {
+    for pattern in [r"####\s*\d+", r"\p{L}+"] {
+        let req = request(json!({"kind":"grpo","validator":"regex","validator_pattern":pattern}));
+        plan(&req, &[json!({"prompt":"Q","expected_output":"42"})], 1).unwrap();
+    }
+}
+
+#[test]
 fn grpo_uses_references_across_record_shapes_and_caps_steps() {
     let mut req =
         request(json!({"kind":"grpo","batch_size":1,"max_steps":2,"system_prompt":"Be precise."}));
