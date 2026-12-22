@@ -58,6 +58,9 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     };
     args["resolved"] = grad_core::plan_with_rule(&request, &records, 1, saved_rule.as_deref())
         .map_err(|e| CliError::usage(e.to_string()))?;
+    if let Some(name) = args["project"].as_str().map(str::to_owned) {
+        args["resolved"]["project"] = name.into();
+    }
     if args["plan"] != true {
         let path = dir.join("records.json");
         let mut writer = BufWriter::new(File::create_new(&path)?);

@@ -15,6 +15,7 @@ mod format;
 #[rustfmt::skip]
 pub mod generated;
 pub mod models;
+pub mod projects;
 pub mod recipes;
 mod resources;
 pub mod router_input;

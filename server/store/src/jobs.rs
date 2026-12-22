@@ -215,14 +215,15 @@ impl Store {
             .as_f64()
             .ok_or(StoreError::InvalidRecord)?;
         let memory = plan["min_gpu_memory_gb"].as_f64();
+        let project = plan["project_id"].as_str();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let id = new_id("run");
         let inserted = tx.execute(
-            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'train','queued',$6,$7,$3,$4,now(),now(),$5)
+            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb,project_id)
+            VALUES ($1,$2,'train','queued',$6,$7,$3,$4,now(),now(),$5,$8)
             ON CONFLICT (workspace_id, idempotency_key) DO NOTHING",
-            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts,&payload]).await?;
+            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts,&payload,&project]).await?;
         if inserted == 0 {
             tx.rollback().await?;
             drop(client);

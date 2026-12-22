@@ -156,6 +156,7 @@ impl From<StoreError> for Problem {
                 "Unprocessable request",
                 "The pagination cursor is malformed.",
             ),
+            StoreError::ProjectRequired => Self::invalid("This workspace has multiple projects. Set the project field to a project name or pass --project NAME in the CLI."),
             StoreError::InvalidFilter => Self::invalid("Invalid list filter."),
             StoreError::NotFound => Self::new(
                 StatusCode::NOT_FOUND,

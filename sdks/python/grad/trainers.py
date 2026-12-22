@@ -1515,6 +1515,7 @@ class TrainerSession(APIObject):
     id: str
     name: str = ""
     model: str = ""
+    project_id: str | None = None
     modalities: list[str] = field(default_factory=lambda: ["text"])
     mode: str = "train"
     adapter: AttrDict = field(default_factory=AttrDict)
@@ -3081,6 +3082,9 @@ class Trainers(_Resource):
         ):
             if value is not None:
                 body[field_name] = value
+        project = self._client._submission_project()
+        if project is not None:
+            body["project"] = project
         handle = _TrainerRecord.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
         if not isinstance(handle, expected):
             raise ValueError(f"Expected {expected.__name__}, got {type(handle).__name__} ({handle.id}).")

@@ -1798,6 +1798,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "toml_edit",
  "unicode-width 0.2.0",
  "url",
 ]

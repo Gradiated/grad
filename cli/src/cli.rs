@@ -30,6 +30,7 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "train",
             "serve",
             "runs",
+            "projects",
             "models",
             "artifacts",
             "checkpoints",
@@ -376,9 +377,17 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
 Arguments after FILE go to the script. The script controls what --plan and --check do.
 Use grad runs to manage existing training runs.")]
     Run {
+        /// Select the workspace project for Grad training in the script
+        #[arg(long)]
+        project: Option<String>,
         #[arg(value_name = "FILE", required = true, num_args = 1.., trailing_var_arg = true)]
         /// Python file followed by any script arguments
         command: Vec<String>,
+    },
+    /// Organize training runs in workspace projects
+    Projects {
+        #[command(subcommand)]
+        action: ProjectsCmd,
     },
     /// Copy an editable Python project from OpenFrontier (e.g. openfrontier/dr-grpo)
     Fork(LibraryPull),
@@ -1348,6 +1357,9 @@ pub struct RenderArgs {
 #[derive(Args, Debug, Default, Clone)]
 #[command(allow_negative_numbers = true)]
 pub struct RunSpecArgs {
+    /// Workspace project name, overriding GRAD_PROJECT and grad.toml
+    #[arg(long)]
+    pub project: Option<String>,
     /// Run config YAML (as written by `grad runs get RUN --yaml`)
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub file: Option<PathBuf>,
@@ -1532,6 +1544,35 @@ pub enum RunListKind {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum ProjectsCmd {
+    /// List projects in the active workspace
+    #[command(alias = "ls")]
+    List,
+    /// Create a workspace project and optionally link this directory
+    Create {
+        /// New project name
+        name: String,
+        /// Write the project name to grad.toml in this directory
+        #[arg(long)]
+        link: bool,
+    },
+    /// Write a workspace project name to grad.toml here
+    Link {
+        /// Existing project name
+        name: String,
+    },
+    /// Show this directory's selection without contacting the server
+    Current,
+    /// Move a managed run or interactive trainer by ID
+    Move {
+        /// Managed run or interactive trainer ID
+        run_id: String,
+        /// Destination project name
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum RunsCmd {
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
@@ -1558,6 +1599,12 @@ Examples:
   grad runs list --search support --limit 5"
     )]
     List {
+        /// Filter this page by workspace project name
+        #[arg(long)]
+        project: Option<String>,
+        /// Ignore GRAD_PROJECT and grad.toml
+        #[arg(long, conflicts_with = "project")]
+        all_projects: bool,
         /// Which kinds to include: all, managed, interactive
         #[arg(long, value_enum, default_value_t = RunListKind::All)]
         kind: RunListKind,
@@ -1573,7 +1620,7 @@ Examples:
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Count runs per status (optionally of the runs --search matches)
+    /// Count managed runs per status across all workspace projects, optionally filtered by --search
     Counts {
         /// Only names containing this text (any case), or this exact id
         #[arg(long, value_name = "TEXT")]

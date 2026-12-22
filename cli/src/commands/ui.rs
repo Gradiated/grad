@@ -271,14 +271,18 @@ const TRAINER_PAGES_MAX: usize = 5;
 /// hidden there unless `--samples`), stopping at the first one older than
 /// `older_than` (the newest managed run wins then). Empty when the server has no
 /// `/v1/trainers` or the key can't read it, as in `grad runs list`.
-async fn newest_listed_trainer(c: &Client, older_than: Option<&str>) -> CliResult<Option<Trainer>> {
+async fn newest_listed_trainer(
+    c: &Client,
+    older_than: Option<&str>,
+    project_id: Option<&str>,
+) -> CliResult<Option<Trainer>> {
     let mut cursor = None;
     for _ in 0..TRAINER_PAGES_MAX {
         let p = ListParams {
             limit: Some(TRAINER_PAGE),
             cursor,
         };
-        let page = match c.trainers().list(None, &p).await {
+        let page = match c.trainers().list_in_project(None, &p, project_id).await {
             Ok(page) => page,
             Err(
                 SdkError::NotFound(_)
@@ -287,6 +291,9 @@ async fn newest_listed_trainer(c: &Client, older_than: Option<&str>) -> CliResul
             ) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        for t in &page.data {
+            check_view_project(project_id, t.project_id.as_deref())?;
+        }
         for t in page.data {
             if let Some(run_at) = older_than {
                 if cmp_created_newest_first(&t.created_at, run_at) == std::cmp::Ordering::Greater {
@@ -305,19 +312,48 @@ async fn newest_listed_trainer(c: &Client, older_than: Option<&str>) -> CliResul
     Ok(None)
 }
 
+fn check_view_project(expected: Option<&str>, actual: Option<&str>) -> CliResult {
+    if expected.is_some() && actual != expected {
+        return Err(CliError::general("project_filter_unsupported", "The server did not honor the project filter. Retry after the upgrade or open a run by ID."));
+    }
+    Ok(())
+}
+
 /// The newest managed run or interactive trainer, as `grad runs list` shows them.
-async fn newest_run_or_trainer(c: &Client) -> CliResult<ResolvedTarget> {
+async fn newest_run_or_trainer(ctx: &Ctx, c: &Client) -> CliResult<ResolvedTarget> {
+    let selected = super::projects::listing_selection(ctx, None)?;
+    let project = super::projects::listing_project_id(ctx, c, selected.as_deref(), false).await?;
+    match latest_in_project(c, project.as_deref()).await {
+        Err(e) if project.is_some() && e.code == "project_filter_unsupported" => {
+            ctx.out.warn("The server did not honor the project filter. Opening the latest run across all projects.");
+            latest_in_project(c, None).await
+        }
+        result => result,
+    }
+}
+
+async fn latest_in_project(c: &Client, project_id: Option<&str>) -> CliResult<ResolvedTarget> {
     let run = c
         .runs()
-        .list(&RunFilter::default(), &newest_only())
+        .list_in_project(&RunFilter::default(), &newest_only(), project_id)
         .await?
         .data
         .into_iter()
         .next();
-    let trainer = newest_listed_trainer(c, run.as_ref().map(|r| r.created_at.as_str())).await?;
+    if let Some(run) = &run {
+        check_view_project(project_id, run.project_id.as_deref())?;
+    }
+    let trainer =
+        newest_listed_trainer(c, run.as_ref().map(|r| r.created_at.as_str()), project_id).await?;
     match (run, trainer) {
         (_, Some(t)) => Ok(ResolvedTarget::Trainer(Box::new(t))),
         (Some(r), None) => Ok(ResolvedTarget::Run(Box::new(r))),
+        (None, None) if project_id.is_some() => Err(CliError::new(
+            EXIT_NOT_FOUND,
+            "run_not_found",
+            "No runs in the selected project yet",
+        )
+        .hint("Use `grad runs list --all-projects` to see runs in other projects.".to_string())),
         (None, None) => Err(none_yet(
             "run_not_found",
             "runs",
@@ -330,7 +366,7 @@ async fn newest_run_or_trainer(c: &Client) -> CliResult<ResolvedTarget> {
 pub async fn view_run(ctx: &Ctx, client: &Client, run: &str, args: &OpenArgs) -> CliResult {
     let (target, _) = target(client).await?;
     let resolved = if run == LATEST {
-        newest_run_or_trainer(client).await?
+        newest_run_or_trainer(ctx, client).await?
     } else {
         resolve_run_or_trainer(client, &ctx.out, run).await?
     };

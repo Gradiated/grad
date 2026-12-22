@@ -22,6 +22,7 @@ mod listeners;
 mod maintenance;
 mod media;
 mod metrics;
+mod projects;
 mod queue;
 mod runs;
 mod sources;
@@ -234,6 +235,8 @@ fn router(
         .merge(sources::routes())
         .route("/trainers", get(runs::trainers))
         .route("/runs", get(runs::list).post(runs::create))
+        .route("/projects", get(projects::list).post(projects::create))
+        .route("/run-projects/{id}", put(projects::move_run))
         .route("/runs/counts", get(runs::counts))
         .route("/runs/plan", post(runs::plan))
         .route("/runs/{id}", get(runs::get))

@@ -68,7 +68,7 @@ fn python(script: &Path) -> CliResult<Command> {
     }))
 }
 
-pub fn run(ctx: &super::Ctx, file: &Path, args: &[String]) -> CliResult {
+pub fn run(ctx: &super::Ctx, project: Option<String>, file: &Path, args: &[String]) -> CliResult {
     if !file.is_file() || file.extension().is_none_or(|ext| ext != "py") {
         return Err(CliError::usage(
             "Expected a Python file. Use grad run train.py or grad runs to manage existing runs.",
@@ -83,6 +83,11 @@ pub fn run(ctx: &super::Ctx, file: &Path, args: &[String]) -> CliResult {
     let mut cmd = python(&script)?;
     if let Some(profile) = &ctx.global.profile {
         cmd.env("GRADIATED_PROFILE", profile);
+    }
+    let explicit = project.is_some();
+    if let Some(name) = super::projects::selection(project, Some(&script))? {
+        cmd.env("GRAD_PROJECT_EXPLICIT", if explicit { "1" } else { "0" });
+        cmd.env("GRAD_PROJECT", name);
     }
     cmd.arg(script).args(args);
     // Replace ourselves so signals reach the same process as a direct invocation.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
 
@@ -10,6 +11,7 @@ import httpx
 
 from . import _resources as r
 from ._config import ResolvedConfig, resolve_config
+from ._errors import GradAPIError, GradConfigError
 from ._generated.client import GeneratedApiClient
 from ._models import Whoami
 from ._transport import Clock, RetryPolicy, Transport
@@ -45,6 +47,7 @@ class Grad:
             event streams use their own longer read timeouts.
         max_retries: Retries for transient failures (see ``grad._transport``).
         default_headers: Extra headers sent with every request.
+        project: Project for plans, runs and trainers (defaults to GRAD_PROJECT).
         config_path: Override the config file location.
 
     Use it as a context manager (or call :meth:`close`) to release pooled connections.
@@ -56,6 +59,7 @@ class Grad:
         *,
         base_url: str | None = None,
         profile: str | None = None,
+        project: str | None = None,
         timeout: float = 60.0,
         max_retries: int = 2,
         default_headers: Mapping[str, str] | None = None,
@@ -64,6 +68,13 @@ class Grad:
         _clock: Clock | None = None,
         _env: Mapping[str, str] | None = None,
     ) -> None:
+        env = os.environ if _env is None else _env
+        env_project = env.get("GRAD_PROJECT", "").strip()
+        if project is not None and not project.strip():
+            raise GradConfigError("Expected a non-empty project name.")
+        self._explicit_project = project is not None or env.get("GRAD_PROJECT_EXPLICIT") == "1"
+        self._allow_legacy_projects = env.get("GRAD_ALLOW_LEGACY_PROJECTS") == "1"
+        self.project = (project.strip() if project is not None else env_project) or None
         self._config = resolve_config(api_key=api_key, base_url=base_url, profile=profile, config_path=config_path, env=_env)
         self._transport = Transport(
             self._config,
@@ -90,6 +101,28 @@ class Grad:
         self.sources = r.Sources(self)
         self.trainers = Trainers(self)
         self.usage = r.Usage(self)
+
+    def _submission_project(self) -> str | None:
+        if self.project is None:
+            return None
+
+        # Normal environment selections travel directly with the request.
+        # Only probe when the response can change how we handle a legacy server.
+        if not self._explicit_project and not self._allow_legacy_projects:
+            return self.project
+        try:
+            self.wire.list_projects(name=self.project)
+        except GradAPIError as error:
+            if error.status == 403:
+                return self.project  # Write-only credentials can still submit by name.
+            if error.status not in (404, 501):
+                raise
+            if self._explicit_project:
+                raise GradConfigError("This server does not support projects.") from error
+            warnings.warn("This server does not support projects. Ignoring GRAD_PROJECT.", stacklevel=3)
+            return None
+
+        return self.project
 
     @property
     def base_url(self) -> str:
