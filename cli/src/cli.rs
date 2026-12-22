@@ -1550,7 +1550,7 @@ pub enum ProjectsCmd {
     List,
     /// Create a workspace project and optionally link this directory
     Create {
-        /// New project name
+        /// New project slug (lowercase letters and digits separated by hyphens)
         name: String,
         /// Write the project name to grad.toml in this directory
         #[arg(long)]

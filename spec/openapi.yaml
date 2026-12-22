@@ -2867,13 +2867,19 @@ components:
           type: string
         name:
           type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
       required: [id, name]
     ProjectList:
       type: object
       properties:
         matched_name:
           type: string
-          description: The requested name when Grad applied the case-insensitive name filter.
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: The requested slug when Grad applied the name filter.
         projects:
           type: array
           items:
@@ -2886,6 +2892,7 @@ components:
           type: string
           minLength: 1
           maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
       required: [name]
       additionalProperties: false
     RunProject:
@@ -2895,6 +2902,7 @@ components:
           type: string
           minLength: 1
           maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
       required: [project]
       additionalProperties: false
     PlanRunRequest:
@@ -2906,7 +2914,8 @@ components:
             - "null"
           minLength: 1
           maxLength: 200
-          description: Workspace project name. Required when several projects exist.
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: Workspace project slug. Required when several projects exist.
         dataset:
           type: string
           minLength: 1
@@ -5797,7 +5806,7 @@ components:
     ArtifactProvenance:
       type: object
       properties:
-        source_project_id:
+        project_id:
           type:
             - string
             - "null"
@@ -9450,7 +9459,8 @@ components:
             - "null"
           minLength: 1
           maxLength: 200
-          description: Workspace project name. Required when several projects exist.
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: Workspace project slug. Required when several projects exist.
         model:
           type: string
           minLength: 1
@@ -14385,10 +14395,8 @@ paths:
       parameters:
         - schema:
             type: string
-            minLength: 1
-            maxLength: 200
           required: false
-          description: Match a project name using workspace name comparison rules.
+          description: Match this exact project slug in the workspace. Legacy names that are not slugs match no projects.
           name: name
           in: query
       responses:
@@ -14448,10 +14456,8 @@ paths:
                 $ref: "#/components/schemas/Problem"
     post:
       operationId: createProject
-      summary: Create a workspace project
+      summary: Create a project with a slug unique within this workspace
       tags: *a3
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:

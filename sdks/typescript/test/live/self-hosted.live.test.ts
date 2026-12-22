@@ -125,7 +125,7 @@ describe.skipIf(skip !== undefined)("live: self-hosted with the reference worker
     expect(run.artifact.provenance).toEqual({
       source: "run",
       runId: run.id,
-      sourceProjectId: run.projectId,
+      projectId: run.projectId,
       trainerId: null,
       uploader: null,
       uri: null,
