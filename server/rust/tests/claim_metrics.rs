@@ -172,13 +172,13 @@ async fn exercise(url: String) {
          UPDATE grad_jobs SET created_at=created_at-interval '1 second',
            payload=jsonb_build_object('dataset_id',(SELECT id FROM grad_datasets WHERE name='old')) WHERE id='import';
          UPDATE grad_jobs SET payload=jsonb_build_object('retry_at',now()-interval '10 minutes') WHERE id='import2';
-         -- A provider sync waited for its dataset's pending version, ready 5
-         -- minutes ago: that counts as waiting too.
+         -- A provider sync's dataset has a pending head: it waits for its fold.
          UPDATE grad_jobs j SET payload=jsonb_build_object('dataset_id',d.id,
            'source',jsonb_build_object('kind','provider','source_id','src'))
            FROM grad_datasets d WHERE j.id='sync' AND d.name='examples';
-         UPDATE grad_dataset_versions v SET created_at=now()-interval '20 minutes',
-           ready_at=now()-interval '5 minutes' FROM grad_datasets d WHERE d.id=v.dataset_id AND d.name='examples';
+         INSERT INTO grad_dataset_versions(dataset_id,version,created_at)
+           SELECT id,2,now() FROM grad_datasets WHERE name='examples';
+         UPDATE grad_datasets SET version=2 WHERE name='examples';
          -- The eval waits on its client's outputs.
          UPDATE grad_jobs SET status='awaiting_outputs' WHERE id='eval';
          -- A trainer op submitted before the first claim writes updated_at: the wait goes on.
@@ -244,10 +244,22 @@ async fn exercise(url: String) {
         .unwrap()
         .get(0);
     assert_eq!(converted, 1, "the first poll converts the import's part");
-    for name in ["import", "import2", "sync"] {
+    for name in ["import", "import2"] {
         let req = json!({"worker_id":name,"worker_key":name});
         assert!(store.claim_import(&req).await.unwrap().is_some());
     }
+    // The sync waits while its head is pending, and its wait for the fold
+    // counts once the fold makes the head ready.
+    let req = json!({"worker_id":"sync","worker_key":"sync"});
+    assert!(store.claim_import(&req).await.unwrap().is_none());
+    pg.batch_execute(
+        "UPDATE grad_dataset_versions v SET state='ready',ready_at=now() FROM grad_datasets d
+           WHERE d.id=v.dataset_id AND d.name='examples' AND v.version=2;
+         UPDATE grad_datasets SET ready_version=2 WHERE name='examples';",
+    )
+    .await
+    .unwrap();
+    assert!(store.claim_import(&req).await.unwrap().is_some());
     // A fold with nothing to fold completes in its claim. It still claimed.
     let fold = json!({"worker_id":"dataset","worker_key":"dataset"});
     assert!(store.claim_fold(&fold).await.unwrap().is_none());
