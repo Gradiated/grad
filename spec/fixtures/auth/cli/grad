@@ -27,6 +27,7 @@ case "$(cat "$state" 2>/dev/null || true)" in
   first) token=second; ttl=25 ;;
   inherited) sleep 3 & exit 6 ;;
   near|expiring|outage|revoked|second) exit 6 ;;
+  broken-pipe) printf 'partial'; exit 74 ;;
   invalid) printf 'unexpected'; exit 6 ;;
   pause)
     # Simulate rotation after the old refresh token has been consumed.

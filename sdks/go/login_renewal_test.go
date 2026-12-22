@@ -27,6 +27,12 @@ func TestRenewalFallback(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
+	t.Run("grant delivery failed", func(t *testing.T) {
+		set("broken-pipe")
+		if _, _, err := exchangeLogin(os.Getenv("TEST_GRAD_URL"), "work", "fixture-session"); err != errTemporaryLogin {
+			t.Fatal("broken pipe treated as a refusal")
+		}
+	})
 	t.Run("reissued before replay", func(t *testing.T) {
 		login, reject := cliLogin(os.Getenv("TEST_GRAD_URL"), "work", "fixture-session")
 		set("early")

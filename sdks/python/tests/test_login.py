@@ -395,6 +395,10 @@ class HelperTests(unittest.TestCase):
             login._save(("grada_short", 25), time.monotonic() - 2)
             self.assertEqual(login.token(), "grada_short")
             popen.assert_called_once()
+            with patch("grad._login_cli._read_output", return_value=b"partial"):
+                popen.return_value.returncode = 74
+                self.assertEqual(login.token(), "grada_short")
+            popen.return_value.returncode = 6
             login._save(("grada_old", 300), time.monotonic() - 280)
             self.assertEqual(login.token(), "grada_old")
             login._save(("grada_old", 300), time.monotonic() - 298)

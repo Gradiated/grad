@@ -221,8 +221,10 @@ async fn read_grant(child: &mut Child) -> Option<Reply> {
         return Some(Reply::Unavailable);
     };
     if !status.success() {
-        return (status.code() == Some(6) && read.is_ok() && output.is_empty())
-            .then_some(Reply::Unavailable);
+        // EX_IOERR reports a failed write of a validated grant, possibly partial.
+        return (status.code() == Some(74)
+            || (status.code() == Some(6) && read.is_ok() && output.is_empty()))
+        .then_some(Reply::Unavailable);
     }
     if read.is_err() {
         return Some(Reply::Unavailable);
@@ -597,6 +599,27 @@ async fn timed_out_login_is_reaped_before_leaving_the_runtime() {
     assert_eq!(cache.usable(5).as_deref(), Some("cached"));
     assert!(child.id().is_none());
     assert!(!child.try_wait().unwrap().unwrap().success());
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn failed_output_delivery_preserves_grants_but_refusals_do_not() {
+    for (exit, temporary) in [(74, true), (6, false), (1, false)] {
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                &format!("cat >/dev/null; printf partial; exit {exit}"),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            matches!(read_grant(&mut child).await, Some(Reply::Unavailable)),
+            temporary
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

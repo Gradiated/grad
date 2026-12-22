@@ -298,17 +298,34 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
         {
             return Err(());
         }
-        let mut output = std::io::stdout().lock();
-        serde_json::to_writer(&mut output, &grant).map_err(|_| ())?;
-        output.flush().map_err(|_| ())?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(write_grant(std::io::stdout().lock(), &grant));
     }
     Err(())
+}
+
+// EX_IOERR is private to the helper protocol. A validated grant may be
+// partially written before the reader disappears. Never consume that prefix.
+fn write_grant(mut output: impl Write, grant: &Credential) -> ExitCode {
+    if serde_json::to_writer(&mut output, grant).is_err() || output.flush().is_err() {
+        return ExitCode::from(74);
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_grant_delivery_is_distinct_from_login_refusal() {
+        let grant = Credential {
+            access_token: "fixture".into(),
+            expires_in: 30,
+        };
+        let mut short = [0; 4];
+        assert_eq!(write_grant(&mut short[..], &grant), ExitCode::from(74));
+        assert_eq!(write_grant(Vec::new(), &grant), ExitCode::SUCCESS);
+    }
 
     #[tokio::test]
     async fn tls_validation_failures_are_not_outages() {

@@ -264,7 +264,8 @@ def exchange(args: list[str], session: str, startup_deadline: float, authorize: 
         output = _read_output(child, until)
         if child.returncode:
             # EXIT_UNAVAILABLE follows a second check of the saved session.
-            if child.returncode == 6 and not output:
+            # EX_IOERR may leave a partial grant. Never decode that output.
+            if child.returncode == 74 or (child.returncode == 6 and not output):
                 raise ConnectionError
             if child.returncode == 2:
                 raise UsageError

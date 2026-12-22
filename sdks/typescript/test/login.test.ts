@@ -196,7 +196,7 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
   }
 });
 
-it.each(["startup", "read", "timeout"])("keeps a usable grant after a local %s failure", async failure => {
+it.each(["startup", "read", "broken pipe", "timeout"])("keeps a usable grant after a local %s failure", async failure => {
   const first = fakeChild();
   const second = fakeChild();
   const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(first)
@@ -219,10 +219,10 @@ it.each(["startup", "read", "timeout"])("keeps a usable grant after a local %s f
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(4));
     if (failure === "startup") {
       spawn.mock.calls[3]?.[3](new Error("startup failed"), "");
-    } else if (failure === "read") {
+    } else if (failure === "read" || failure === "broken pipe") {
       second.stdout.write("+");
       second.stdout.emit("error", new Error("pipe failed"));
-      spawn.mock.calls[3]?.[3](null, "+");
+      spawn.mock.calls[3]?.[3](failure === "broken pipe" ? { code: 74 } : null, "+partial");
     } else {
       const timers = vi.spyOn(globalThis, "setTimeout");
       try {

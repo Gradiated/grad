@@ -344,7 +344,8 @@ func loginResult(out *loginOutput, err error) (string, time.Time, error) {
 		return "", time.Time{}, loginError()
 	}
 	if exit, ok := err.(*exec.ExitError); ok {
-		if exit.ExitCode() == 6 && out.complete && out.data.Len() == 0 {
+		// EX_IOERR may include a partial grant. Discard its bytes.
+		if exit.ExitCode() == 74 || (exit.ExitCode() == 6 && out.complete && out.data.Len() == 0) {
 			return "", time.Time{}, errTemporaryLogin
 		}
 		return "", time.Time{}, loginError()
