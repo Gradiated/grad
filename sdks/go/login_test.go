@@ -257,3 +257,22 @@ func TestLoginRenewsWithoutReadingDiscarded401(t *testing.T) {
 		t.Fatalf("expected the replay's 401 body, got %v", err)
 	}
 }
+
+func TestLoginRequiresKeyForInference(t *testing.T) {
+	transport, err := generated.NewTransport(generated.Config{
+		BaseURL: "https://training.example",
+		Login: func(context.Context, string) (string, error) {
+			t.Fatal("inference must not trigger training login")
+			return "", nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/v1/systemone", "/api/v1/credentials/current"} {
+		err := transport.DoJSON(context.Background(), generated.RequestSpec{Method: "POST", Path: path}, nil)
+		if err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") {
+			t.Fatal("missing API key guidance")
+		}
+	}
+}

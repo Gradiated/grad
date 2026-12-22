@@ -650,6 +650,9 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 	retrySafe := idempotent[method] || keyed
 	authed := spec.Upload == nil && !spec.Presigned
 	useLogin := authed && t.apiKey == "" && t.login != nil && !hasAuthorization(t.header, spec.Header, o.header)
+	if useLogin && (strings.HasPrefix(spec.Path, "/api/") || strings.HasPrefix(spec.Path, "/v1/systemone")) {
+		return nil, &GradError{Code: "api_key_required", Message: "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY."}
+	}
 	var rejected string
 
 	for try := 0; ; try++ {

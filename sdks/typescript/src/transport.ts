@@ -684,6 +684,9 @@ export class Transport implements TransportLike {
     const userSignal = options?.signal;
     const { headers, authed } = await this.headersFor(spec, options);
     const login = headers.has("Authorization") ? undefined : this.#login;
+    if (login && (spec.path.startsWith("/api/") || spec.path.startsWith("/v1/systemone"))) {
+      throw new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
+    }
     let rejected: string | undefined;
     const keyed = headers.has("Idempotency-Key");
     const idempotent = IDEMPOTENT.has(method) || keyed;

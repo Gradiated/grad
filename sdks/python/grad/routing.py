@@ -30,7 +30,7 @@ from ._errors import GradError
 from ._router_input import RouterFormat, RouterHistory, RouterObject, normalize_router_input
 from .contracts import Contract, ContractCheck, ContractMismatch, contract_from_version
 from .deployed import (
-    MAX_METADATA_IN_FLIGHT, ModelRef, Slots, Usage, cloud_identity, system_one_latency, system_one_request_id, timed_request,
+    MAX_METADATA_IN_FLIGHT, ModelRef, Slots, Usage, cloud_identity, inference_headers, system_one_latency, system_one_request_id, timed_request,
 )
 
 if TYPE_CHECKING:
@@ -474,17 +474,11 @@ class Router:
             raise TimeoutError("timed out")
         transport = self._client._transport
         payload = None if body is None else json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
-        headers = transport._headers(
-            accept="application/json",
-            content_type="application/json" if payload is not None else None,
-            extra=None,
-            auth=True,
-        )
-        # No transient retries. A stale login can renew once within the same deadline.
+        headers = inference_headers(self._client, payload)
         url = transport.url(path)
         resp, _ = timed_request(
             transport.http, method, url, headers=headers, content=payload, deadline=deadline,
-            slots=self._metadata_slots if method == "GET" else self._slots, login=transport._login_for(url, headers),
+            slots=self._metadata_slots if method == "GET" else self._slots,
         )
         return resp
 

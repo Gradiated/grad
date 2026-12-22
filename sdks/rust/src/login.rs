@@ -373,7 +373,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
         }
     };
     TokenRefresher {
-        reject: Some(Arc::new(reject)),
+        reject_sdk_grant: Some(Arc::new(reject)),
         refresh: Arc::new(move |force, current| {
             let (cache, args, session) = (cache.clone(), args.clone(), session.clone());
             Box::pin(async move {

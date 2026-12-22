@@ -162,7 +162,7 @@ impl ClientBuilder {
             refresh: Arc::new(move |force, current| {
                 Box::pin(refresher(force, current)) as Pin<Box<dyn Future<Output = _> + Send>>
             }),
-            reject: None,
+            reject_sdk_grant: None,
         });
         self
     }

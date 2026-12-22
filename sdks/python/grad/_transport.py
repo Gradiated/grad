@@ -39,6 +39,7 @@ from ._errors import (
     APITimeoutError,
     AuthenticationError,
     GradAPIError,
+    GradConfigError,
     InvalidResponseError,
     error_from_response,
     parse_retry_after,
@@ -262,6 +263,8 @@ class Transport:
     def _login_for(self, url: str, headers: Mapping[str, str]) -> CliLogin | None:
         if not url.startswith(self.base_url + "/") or any(name.lower() == "authorization" for name in headers):
             return None
+        if self._login and url.startswith((self.base_url + "/api/", self.base_url + "/v1/systemone")):
+            raise GradConfigError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.")
         return self._login
 
     def _execute(

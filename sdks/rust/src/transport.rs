@@ -154,7 +154,7 @@ pub(crate) type TokenRefreshFn = dyn Fn(bool, Option<String>) -> TokenRefreshFut
 #[derive(Clone)]
 pub(crate) struct TokenRefresher {
     pub refresh: Arc<TokenRefreshFn>,
-    pub reject: Option<Arc<TokenRejectFn>>,
+    pub reject_sdk_grant: Option<Arc<TokenRejectFn>>,
 }
 
 type TokenRejectFn = dyn Fn(&str) + Send + Sync;
@@ -333,6 +333,18 @@ impl Transport {
     pub fn url_for(&self, req: &Req) -> Result<Url> {
         if let Some(msg) = &self.deferred {
             return Err(Error::Config(msg.clone()));
+        }
+        if req.auth
+            && !req.absolute
+            && (req.path.starts_with("/api/") || req.path.starts_with("/v1/systemone"))
+            && self
+                .token_refresher
+                .as_ref()
+                .is_some_and(|r| r.reject_sdk_grant.is_some())
+        {
+            return Err(Error::Config(
+                "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.".into(),
+            ));
         }
         if req.auth
             && !req.absolute
@@ -646,7 +658,7 @@ impl Transport {
                         if let (Some(reject), Some(token)) = (
                             self.token_refresher
                                 .as_ref()
-                                .and_then(|r| r.reject.as_ref()),
+                                .and_then(|r| r.reject_sdk_grant.as_ref()),
                             sent_token.as_deref(),
                         ) {
                             reject(token);
@@ -980,6 +992,30 @@ fn is_cloud_bare_404(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn training_grants_are_never_sent_to_workspace_or_inference_routes() {
+        let mut client = crate::Client::builder()
+            .base_url("https://training.example")
+            .api_key("")
+            .build()
+            .unwrap();
+        client.transport.token_refresher = Some(TokenRefresher {
+            refresh: Arc::new(|_, _| panic!("must not renew")),
+            reject_sdk_grant: Some(Arc::new(|_| panic!("must not evict"))),
+        });
+        for path in ["/api/v1/credentials/current", "/v1/systemone"] {
+            let err = client
+                .t()
+                .url_for(&Req::new(Method::POST, path))
+                .unwrap_err();
+            assert!(err.to_string().contains("GRADIATED_API_KEY"));
+        }
+        assert!(client
+            .t()
+            .url_for(&Req::new(Method::GET, "/v1/runs"))
+            .is_ok());
+    }
 
     #[tokio::test]
     async fn replay_keeps_its_bearer_when_another_request_publishes_an_older_grant() {

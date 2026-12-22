@@ -24,8 +24,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ._errors import GradAPIError, GradConfigError
-from ._login import CliLogin
+from ._errors import GradAPIError
 from ._transport import RETRY_STATUSES
 from .contracts import Contract, ContractCheck, ContractMismatch, DeployedModelError, contract_from_version
 from .deploy import ModelVersion
@@ -161,9 +160,22 @@ class Slots:
             return self._used
 
 
+def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
+    # Check before contract discovery as well as on a warm handle. Neither
+    # inference nor its workspace metadata can use a training grant.
+    transport = client._transport
+    headers = transport._headers(
+        accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
+    )
+    if transport._login is not None and not any(name.lower() == "authorization" for name in headers):
+        raise DeployedModelError(
+            "Inference requires a workspace API key. Set GRADIATED_API_KEY.", code="api_key_required",
+        )
+    return headers
+
+
 def timed_request(
     http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots,
-    login: CliLogin | None = None,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
     the deadline adjusted for time spent waiting for an inference slot.
@@ -208,7 +220,7 @@ def timed_request(
             stream = resp.extensions.get("network_stream") if resp is not None else _pending_stream(http, extensions)
             _shutdown_stream(stream)
 
-    def send(request_headers: Mapping[str, str]) -> httpx.Response:
+    def send() -> httpx.Response:
         """Send the request; once more, at once, if a reused connection turns out to have been
         dropped before any answer."""
         for attempt in range(2):
@@ -224,7 +236,7 @@ def timed_request(
             if left <= 0 or state["killed"]:
                 raise TimeoutError("timed out")
             request = http.build_request(
-                method, url, headers=request_headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
+                method, url, headers=headers, content=content, timeout=httpx.Timeout(left), extensions={"trace": trace}
             )
             with lock:
                 state["extensions"] = request.extensions
@@ -236,33 +248,9 @@ def timed_request(
                     raise
         raise AssertionError("unreachable")
 
-    def authenticated_send() -> httpx.Response:
-        if login is None:
-            return send(headers)
-        # Keep grant renewal inside the worker so the caller's deadline holds.
-        rejected = None
-        while True:
-            if state["abandoned"] or time.monotonic() >= deadline:
-                raise TimeoutError("timed out")
-            token = login.token(rejected, deadline=deadline)
-            if state["abandoned"] or time.monotonic() >= deadline:
-                raise TimeoutError("timed out")
-            response = send({**headers, "Authorization": f"Bearer {token}"})
-            if response.status_code != 401:
-                return response
-            try:
-                login.reject(token)
-            except BaseException:
-                response.close()
-                raise
-            if rejected is not None:
-                return response
-            response.close()
-            rejected = token
-
     def run() -> None:
         try:
-            resp = authenticated_send()
+            resp = send()
             try:
                 with lock:
                     state["response"] = resp
@@ -712,13 +700,10 @@ class DeployedModel:
     def _request(
         self, method: str, path: str, deadline: float, payload: bytes | None = None, *, retries: bool = True,
     ) -> tuple[Any, httpx.Headers]:
-        """Metadata and inference share one deadline through login, headers and body reads."""
+        """Metadata and inference share one deadline through headers and body reads."""
         transport = self._client._transport
         url = transport.url(path)
-        headers = transport._headers(
-            accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
-        )
-        login = transport._login_for(url, headers)
+        headers = inference_headers(self._client, payload)
         attempt = 0
         while True:
             remaining = deadline - time.monotonic()
@@ -727,10 +712,8 @@ class DeployedModel:
             try:
                 resp, deadline = timed_request(
                     transport.http, method, url, headers=headers, content=payload, deadline=deadline,
-                    slots=self._metadata_slots if method == "GET" else self._slots, login=login,
+                    slots=self._metadata_slots if method == "GET" else self._slots,
                 )
-            except GradConfigError as exc:
-                raise DeployedModelError(str(exc), code="login_unavailable", cause=exc) from exc
             except (TimeoutError, httpx.TimeoutException) as exc:
                 raise DeadlineExceeded(f"{self.ref} didn't answer within the timeout.", code="timeout", cause=exc) from exc
             except httpx.TransportError as exc:

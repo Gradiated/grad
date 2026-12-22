@@ -726,3 +726,16 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+it("requires a workspace key before using inference or workspace routes", async () => {
+  const token = vi.fn();
+  const fetch = vi.fn();
+  const transport = new Transport({ baseURL: "https://training.example", login: { token }, fetch });
+  for (const path of ["/v1/systemone", "/api/v1/credentials/current"]) {
+    await expect(transport.json({ method: "POST", path })).rejects.toMatchObject({
+      code: "api_key_required", message: expect.stringContaining("GRADIATED_API_KEY"),
+    });
+  }
+  expect(token).not.toHaveBeenCalled();
+  expect(fetch).not.toHaveBeenCalled();
+});

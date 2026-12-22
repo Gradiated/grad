@@ -191,9 +191,9 @@ class DecisionModel(DeployedModel, Generic[T]):
         instance of your schema) is returned instead, with ``fallback=True`` and a logged warning,
         only when the deployed model can't answer (``ModelNotFound``, ``RateLimited``,
         ``Unavailable``, or ``InvalidInput`` from the server); ``ContractMismatch`` and invalid
-        arguments always raise, since a fallback would hide a bug. A timeout waiting for login
-        follows the same fallback rule as other timeouts. CLI login failures
-        raise :class:`grad.DeployedModelError` with code ``login_unavailable``, even with a default.
+        arguments always raise, since a fallback would hide a bug. Inference requires a workspace API key.
+        With only a CLI login this raises :class:`grad.DeployedModelError` with code
+        ``api_key_required``, even with a default.
         """
         state = _state(x)
         asked = self._asked(only)

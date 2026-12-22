@@ -24,7 +24,6 @@ from grad._config import resolve_config
 from grad import _login_cli
 from grad._login import CliLogin, _Renewal
 from grad._login_cli import _read_output, _windows_cli
-from grad.deployed import Slots, timed_request
 
 
 _CONFIRM = (
@@ -419,20 +418,15 @@ class HelperTests(unittest.TestCase):
     def test_interrupt_invalidating_login_closes_unauthorized_stream(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_old", 300), time.monotonic())
-        for deployed in (False, True):
-            response = httpx.Response(401, stream=httpx.ByteStream(b""))
-            transport = httpx.MockTransport(lambda request: response)
-            with self.subTest(deployed=deployed), patch.object(login, "reject", side_effect=KeyboardInterrupt):
-                with grad.Grad(api_key="grad_test", _http_transport=transport) as sdk, patch.object(
-                    sdk._transport, "_login_for", return_value=login
-                ):
-                    with self.assertRaises(KeyboardInterrupt):
-                        if deployed:
-                            timed_request(sdk._transport.http, "GET", "https://training.example", headers={},
-                                          content=None, deadline=time.monotonic() + 2, slots=Slots(1), login=login)
-                        else:
-                            sdk.models.list()
-                    self.assertTrue(response.is_closed)
+        response = httpx.Response(401, stream=httpx.ByteStream(b""))
+        transport = httpx.MockTransport(lambda request: response)
+        with patch.object(login, "reject", side_effect=KeyboardInterrupt):
+            with grad.Grad(api_key="grad_test", _http_transport=transport) as sdk, patch.object(
+                sdk._transport, "_login_for", return_value=login
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    sdk.models.list()
+                self.assertTrue(response.is_closed)
 
     def test_failed_renewal_cannot_restore_a_concurrently_rejected_grant(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -455,29 +449,6 @@ class HelperTests(unittest.TestCase):
         with patch.object(login, "_exchange", return_value=("grada_new", 300)):
             self.assertEqual(login.token(), "grada_new")
             login.reject("grada_old")
-            self.assertEqual(login.token(), "grada_new")
-
-    def test_late_unauthorized_response_invalidates_grant_before_replay(self):
-        login = CliLogin("https://training.example", "work", "fixture-session")
-        login._save(("grada_old", 300), time.monotonic())
-        release = threading.Event()
-        slots = Slots(1)
-
-        def respond(_request):
-            release.wait(5)
-            return httpx.Response(401)
-
-        with httpx.Client(transport=httpx.MockTransport(respond)) as http, patch.object(
-            login, "_exchange", return_value=("grada_new", 300)
-        ):
-            try:
-                with self.assertRaises(TimeoutError):
-                    timed_request(http, "GET", "https://training.example", headers={}, content=None,
-                                  deadline=time.monotonic() + 0.15, slots=slots, login=login)
-            finally:
-                release.set()
-            slots.acquire(time.monotonic() + 2)
-            slots.release()
             self.assertEqual(login.token(), "grada_new")
 
     def test_rejection_stops_reuse_during_background_renewal(self):
@@ -1175,25 +1146,10 @@ class HelperTests(unittest.TestCase):
             return "grada_fixture", 60
 
         with patch.object(login, "_exchange", side_effect=renew) as exchange:
-            slots = Slots(1)
-            released = threading.Event()
-            release = slots.release
-
-            def on_release():
-                release()
-                released.set()
-
             try:
-                with patch.object(slots, "release", on_release), httpx.Client(transport=httpx.MockTransport(
-                    lambda _: self.fail("no request should be sent")
-                )) as http:
-                    with self.assertRaises(TimeoutError):
-                        timed_request(http, "POST", "https://training.example", headers={}, content=None,
-                                      deadline=time.monotonic() + 0.2, slots=slots, login=login)
-                    self.assertTrue(released.wait(1), "renewal retained a request slot after timeout")
-                    self.assertEqual(slots.in_use, 0)
-                    self.assertTrue(started.wait(1))
-                    exchange.assert_called_once()
+                with self.assertRaises(TimeoutError):
+                    login.token(deadline=time.monotonic() + 0.2)
+                self.assertTrue(started.wait(1))
             finally:
                 finish.set()
             self.assertEqual(login.token(), "grada_fixture")
@@ -1447,15 +1403,21 @@ with login._lock, pending.helper_lock:
                 json.dumps({"default_profile": "work", "profiles": {"work": profile}})
             )
             transport = httpx.MockTransport(send)
-            # Start inside the five-second guard so both inference calls must
-            # wait for renewal and exercise the 401 replay deterministically.
-            (Path(home) / "exchange").write_text("guard")
             # A stale helper variable in the shell must not override the
             # selected profile. The fixture checks the session passed to it.
             env = {"GRAD_SDK_SESSION": "other", "GRADIATED_API_KEY": "ignored", "GRAD_API_KEY": "ignored"}
             with patch.dict(os.environ, env), grad.Grad(_env={"XDG_CONFIG_HOME": home}, _http_transport=transport) as client:
-                client.model("acme/model")._post("/v1/example", {}, time.monotonic() + 5)
-                client.router("acme/router")._send("POST", "/v1/example", time.monotonic() + 5, {})
+                for route in ("/v1/systemone", "/api/v1/credentials/current"):
+                    with self.assertRaisesRegex(grad.GradConfigError, "GRADIATED_API_KEY"):
+                        client._transport.request("POST", route)
+                with self.assertRaisesRegex(grad.DeployedModelError, "GRADIATED_API_KEY"):
+                    client.model("acme/model").versions()
+                self.assertFalse(seen)
+                self.assertFalse((Path(home) / "exchange").exists())
+                # Exercise a 401 replay during training within the expiry guard.
+                (Path(home) / "exchange").write_text("guard")
+                client.models.list()
+                client.models.list()
                 self.assertIsNone(client._transport._login_for("https://other.invalid/v1", {}))
                 self.assertIsNone(client._transport._login_for(url + "/v1", {"authorization": "Bearer override"}))
             self.assertEqual(seen, ["Bearer grada_short", "Bearer grada_rejected", "Bearer grada_current"])
@@ -1470,7 +1432,7 @@ with login._lock, pending.helper_lock:
                     client.models.list()
                 with self.assertRaises(grad.DeployedModelError) as failed:
                     client.model("acme/model")._post("/v1/example", {}, time.monotonic() + 5)
-                self.assertIsInstance(failed.exception.__cause__, grad.GradConfigError)
+                self.assertEqual(failed.exception.code, "api_key_required")
             with grad.Grad(api_key="grad_key", _http_transport=transport) as client:
                 client.models.list()
             with self.assertRaises(grad.GradConfigError):

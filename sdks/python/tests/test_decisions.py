@@ -130,56 +130,25 @@ def client(cloud: Cloud, **kwargs: Any) -> Grad:
 
 
 class DecideTests(unittest.TestCase):
-    def test_decisions_keep_using_a_valid_grant_during_slow_renewal(self) -> None:
-        login = CliLogin("https://api.test", "work", "fixture")
-        login._save(("grada_old", 300), time.monotonic() - 280)
-        release, started = threading.Event(), threading.Event()
-
-        def exchange(_: Any) -> tuple[str, int]:
-            started.set()
-            release.wait(5)
-            return "grada_renewed", 300
-
+    def test_training_login_cannot_be_used_for_inference(self) -> None:
         cloud = Cloud()
-        with client(cloud) as sdk, mock.patch.object(
-            sdk._transport, "_login_for", return_value=login
-        ), mock.patch.object(login, "_exchange", side_effect=exchange) as helper:
+        login = CliLogin("https://api.test", "work", "fixture")
+        login._save(("grada_old", 300), time.monotonic())
+        with Grad(api_key="", base_url="https://api.test", _http_transport=httpx.MockTransport(cloud), _env={}) as sdk:
+            sdk._transport._login = login
             triage = sdk.decision("support-triage", schema=TRIAGE)
-            try:
-                for _ in range(2):
-                    self.assertFalse(triage.decide(TICKET, timeout=0.3, default={}).fallback)
-                self.assertTrue(started.wait(1))
-                self.assertTrue(all(r.headers["authorization"] == "Bearer grada_old" for r in cloud.seen))
-            finally:
-                release.set()
-            self.assertEqual(login.token(), "grada_renewed")
-            helper.assert_called_once()
-
-    def test_versions_deadline_limits_login_even_after_unauthorized(self) -> None:
-        for rejected in (False, True):
-            release = threading.Event()
-            login = CliLogin("https://api.test", "work", "fixture")
-            cloud = mock.Mock(return_value=httpx.Response(401))
-
-            def exchange(_: Any) -> tuple[str, int]:
-                release.wait(5)
-                return "grada_renewed", 300
-
-            with self.subTest(rejected=rejected), client(cloud) as sdk, mock.patch.object(
-                sdk._transport, "_login_for", return_value=login
-            ), mock.patch.object(login, "_exchange", side_effect=exchange) as helper:
-                if rejected:
-                    login._save(("grada_old", 300), time.monotonic())
-                started = time.monotonic()
-                try:
-                    with self.assertRaises(DeadlineExceeded):
-                        sdk.model("support-triage").versions(timeout=0.2)
-                    self.assertLess(time.monotonic() - started, 2.0)
-                    self.assertEqual(cloud.call_count, int(rejected))
-                finally:
-                    release.set()
-                self.assertEqual(login.token(), "grada_renewed")
-                helper.assert_called_once()
+            with mock.patch.object(login, "_exchange") as helper:
+                with self.assertRaisesRegex(grad.DeployedModelError, "GRADIATED_API_KEY") as failed:
+                    triage.decide(TICKET, default={})
+                self.assertEqual(failed.exception.code, "api_key_required")
+                with self.assertRaisesRegex(grad.DeployedModelError, "workspace API key"):
+                    triage.versions()
+                router = sdk.router("acme/support-router", fallback="a", candidates=["a", "b"])
+                with self.assertRaisesRegex(grad.RouterError, "GRADIATED_API_KEY"):
+                    router.select([{"role": "user", "content": "hello"}], strict=True)
+                self.assertFalse(cloud.seen)
+                self.assertEqual(login.token(), "grada_old")
+                helper.assert_not_called()
 
     def test_versions_stops_waiting_for_a_slow_body(self) -> None:
         release = threading.Event()
@@ -220,38 +189,6 @@ class DecideTests(unittest.TestCase):
                 if status == 429:
                     self.assertEqual(caught.exception.retry_after, 5)
                 cloud.assert_called_once()
-
-    def test_slow_login_during_first_contract_load_respects_decision_deadline(self) -> None:
-        release = threading.Event()
-        login = mock.Mock()
-        login.token.side_effect = lambda *a, **kw: release.wait(5) and "grada_fixture"
-        with client(Cloud()) as sdk, mock.patch.object(sdk._transport, "_login_for", return_value=login):
-            triage = sdk.decision("support-triage", schema=TRIAGE)
-            started = time.monotonic()
-            try:
-                self.assertTrue(triage.decide(TICKET, timeout=0.2, default={}).fallback)
-                self.assertLess(time.monotonic() - started, 2.0)
-            finally:
-                release.set()
-            triage.contract()
-            login.token.assert_called()
-
-    def test_login_error_is_independent_of_contract_cache(self) -> None:
-        for cached in (False, True):
-            cloud = Cloud()
-            with self.subTest(cached=cached), client(cloud) as sdk:
-                triage = sdk.decision("support-triage", schema=TRIAGE)
-                if cached:
-                    triage.decide(TICKET)
-                cloud.seen.clear()
-                login = mock.Mock()
-                login.token.side_effect = grad.GradConfigError("Login unavailable")
-                with mock.patch.object(sdk._transport, "_login_for", return_value=login):
-                    with self.assertRaises(grad.DeployedModelError) as failed:
-                        triage.decide(TICKET, default={})
-                self.assertEqual(failed.exception.code, "login_unavailable")
-                self.assertIs(failed.exception.__cause__, login.token.side_effect)
-                self.assertFalse(cloud.seen)
 
     def test_boolean_threshold_does_not_change_score_or_request(self) -> None:
         def decision(_: httpx.Request) -> httpx.Response:
@@ -390,6 +327,7 @@ class DecideTests(unittest.TestCase):
         r = client(cloud).decision("support-triage", schema=TRIAGE).decide(TICKET, only=["escalate"])
         self.assertTrue(r.escalate)
         self.assertEqual(len(cloud.bodies()), 3)
+        self.assertEqual(len({r.headers["x-request-id"] for r in cloud.seen if r.url.path == "/v1/systemone"}), 1)
 
         calls = {"n": 0}
 

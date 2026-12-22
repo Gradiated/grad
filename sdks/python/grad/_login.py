@@ -15,7 +15,7 @@ from ._errors import GradConfigError
 ERROR = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login."
 _T = TypeVar("_T")
 _RENEW_EARLY = 30
-_EXPIRY_GUARD = 5  # Leave time for an inference request to reach the server.
+_EXPIRY_GUARD = 5  # Leave time for a request to reach the server.
 _PUBLISH_GRACE = 5  # Allow cleanup and publication after the CLI returns.
 
 
@@ -168,7 +168,7 @@ class CliLogin:
             if owner is not None and not owner.dispatched and not owner.done():
                 self._finish(owner)
 
-        # A proactive renewal must not consume a short inference deadline.
+        # A proactive renewal must not consume a short request deadline.
         # Recheck after dispatch in case another request received a 401.
         if deadline is not None and pending.previous is not None:
             current = self._current(deadline)
