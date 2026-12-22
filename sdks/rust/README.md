@@ -147,7 +147,7 @@ A CLI login gives the SDK read and write access to datasets, runs and artifacts.
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login.
 
-The HTTP timeout starts after CLI login renewal. To bound the entire call, including login and retries, wrap the SDK future in `tokio::time::timeout`. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry even if the operating system is still completing a filesystem lookup. A confirmed helper has a separate 65 seconds to save the renewed login. A shared renewal can finish after the caller times out.
+The HTTP timeout starts after CLI login renewal. To bound the entire call, including login and retries, wrap the SDK future in `tokio::time::timeout`. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry while the operating system finishes a stalled lookup. Each process can have up to 16 login workers, including stalled lookups. At capacity, requests can still use a valid cached grant. Requests that need a new grant fail until a worker finishes. A confirmed helper has a separate 65 seconds to save the renewed login. A shared renewal can finish after the caller times out.
 
 Requests default to a 60 s per-attempt timeout (downloads, uploads, and SSE streams use connect/idle timeouts) and retry twice with jittered backoff on `408`, `429`, and `5xx`, reusing one `Idempotency-Key` per `POST`. A `Retry-After` over 60 s or `429 queue_limit` returns immediately.
 

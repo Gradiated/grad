@@ -172,7 +172,7 @@ A CLI login gives the SDK read and write access to datasets, runs and artifacts.
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login.
 
-Use a context deadline to bound the entire call, including login. `grad.WithTimeout` applies to each HTTP attempt. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry even if the operating system is still completing a filesystem lookup. A confirmed helper has a separate 65 seconds to save the renewed login. Cancelling a request stops its wait while the shared helper finishes saving the login.
+Use a context deadline to bound the entire call, including login. `grad.WithTimeout` applies to each HTTP attempt. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry while the operating system finishes a stalled lookup. Each process can have up to 16 login workers, including stalled lookups. At capacity, requests can still use a valid cached grant. Requests that need a new grant fail until a worker finishes. A confirmed helper has a separate 65 seconds to save the renewed login. Cancelling a request stops its wait while the shared helper finishes saving the login.
 
 Requests retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After` (reusing one `Idempotency-Key` per `POST`). Redirects leaving the API origin are refused.
 

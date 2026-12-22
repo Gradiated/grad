@@ -10,7 +10,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{Child, Command},
-    sync::watch,
+    sync::{watch, Semaphore},
     time::{timeout, timeout_at},
 };
 
@@ -291,16 +291,22 @@ impl Cache {
     }
 }
 
-// The worker owns the only sender. A closed channel wakes every waiter.
+// A timed-out filesystem call may still occupy an OS thread. Bound all
+// live workers across clients and release capacity only after cleanup.
+static LOGIN_WORKERS: Semaphore = Semaphore::const_new(16);
+
 fn renew(
+    workers: &'static Semaphore,
     limit: Duration,
     launch: impl FnOnce(Instant) -> Option<Child> + Send + 'static,
 ) -> Option<Renewal> {
+    let permit = workers.try_acquire().ok()?;
     let deadline = Instant::now() + limit;
     let (send, receive) = watch::channel(None);
     // A cancelled caller may stop driving its runtime during rotation.
     std::thread::Builder::new()
         .spawn(move || {
+            let _permit = permit;
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -308,23 +314,39 @@ fn renew(
                 return;
             };
             runtime.block_on(async move {
-                // Only this task can confirm a launch. A late blocking lookup
-                // loses its receiver and any child it returns is killed on drop.
                 let startup = tokio::task::spawn_blocking(move || launch(deadline));
-                let Ok(Ok(Some(mut child))) = timeout_at(deadline.into(), startup).await else {
-                    let _ = send.send(Some(Reply::Unavailable));
-                    return;
-                };
-                exchange(&mut child, deadline, PHASE_TIMEOUT, move |grant| {
-                    let _ = send.send(grant);
-                })
-                .await;
+                supervise(startup, deadline, send).await;
             });
-            // Do not wait for an uninterruptible filesystem call on shutdown.
-            runtime.shutdown_background();
         })
         .ok()?;
     Some(receive)
+}
+
+async fn supervise(
+    mut startup: tokio::task::JoinHandle<Option<Child>>,
+    deadline: Instant,
+    send: watch::Sender<Option<Reply>>,
+) {
+    match timeout_at(deadline.into(), &mut startup).await {
+        Ok(Ok(Some(mut child))) => {
+            exchange(&mut child, deadline, PHASE_TIMEOUT, move |grant| {
+                let _ = send.send(grant);
+            })
+            .await;
+        }
+        outcome => {
+            let _ = send.send(Some(Reply::Unavailable));
+            drop(send);
+            // The caller can retry now. Keep ownership of any late helper
+            // until it has been stopped and reaped, without confirming it.
+            if outcome.is_err() {
+                if let Ok(Some(mut child)) = startup.await {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            }
+        }
+    }
 }
 
 async fn wait_for_grant(
@@ -384,7 +406,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
                         return Ok(Some(token));
                     }
                     if cached.pending.is_none() {
-                        cached.pending = renew(PHASE_TIMEOUT, move |deadline| {
+                        cached.pending = renew(&LOGIN_WORKERS, PHASE_TIMEOUT, move |deadline| {
                             start(args, session, deadline)
                         });
                     }
@@ -441,26 +463,79 @@ fn expired_replacement_preserves_usable_grant() {
 #[tokio::test]
 async fn stalled_discovery_releases_shared_renewal() {
     let (release, stalled) = std::sync::mpsc::channel();
-    let (done, finished) = tokio::sync::oneshot::channel();
-    let pending = renew(Duration::from_millis(50), move |deadline| {
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let startup = tokio::task::spawn_blocking(move || {
+        let _ = started.send(());
         let _ = stalled.recv();
-        let _ = done.send(Instant::now() >= deadline);
         None
-    })
-    .unwrap();
+    });
+    let (send, pending) = watch::channel(None);
     let cache = Mutex::new(Cache {
         pending: Some(pending.clone()),
         ..Cache::default()
     });
     timeout(Duration::from_secs(5), async {
+        entered.await.unwrap();
+        let owner = tokio::spawn(supervise(startup, Instant::now(), send));
         let (first, second) = tokio::join!(
             wait_for_grant(&cache, pending.clone(), None),
             wait_for_grant(&cache, pending, None)
         );
         assert!(first.is_err() && second.is_err());
         assert!(cache.lock().unwrap().pending.is_none());
+        assert!(!owner.is_finished());
         release.send(()).unwrap();
-        assert!(finished.await.unwrap());
+        owner.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn timed_out_worker_keeps_its_slot_until_cleanup() {
+    static WORKERS: Semaphore = Semaphore::const_new(1);
+    let (release, stalled) = std::sync::mpsc::channel();
+    let mut pending = renew(&WORKERS, Duration::ZERO, move |_| {
+        let _ = stalled.recv();
+        None
+    })
+    .unwrap();
+    timeout(Duration::from_secs(5), async {
+        pending.changed().await.unwrap();
+        assert!(matches!(*pending.borrow(), Some(Reply::Unavailable)));
+        assert!(renew(&WORKERS, PHASE_TIMEOUT, |_| panic!("over capacity")).is_none());
+        release.send(()).unwrap();
+        let _available = WORKERS.acquire().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn late_helper_is_reaped_without_confirmation() {
+    let (release, stalled) = std::sync::mpsc::channel();
+    let (pid, child_id) = tokio::sync::oneshot::channel();
+    let startup = tokio::task::spawn_blocking(move || {
+        stalled.recv().ok()?;
+        let child = Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        pid.send(child.id().unwrap()).unwrap();
+        Some(child)
+    });
+    let (send, mut pending) = watch::channel(None);
+    timeout(Duration::from_secs(5), async {
+        let owner = tokio::spawn(supervise(startup, Instant::now(), send));
+        pending.changed().await.unwrap();
+        assert!(matches!(*pending.borrow(), Some(Reply::Unavailable)));
+        release.send(()).unwrap();
+        let pid = child_id.await.unwrap();
+        owner.await.unwrap();
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
     })
     .await
     .unwrap();

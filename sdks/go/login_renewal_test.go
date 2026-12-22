@@ -160,7 +160,7 @@ func TestStalledLoginDiscovery(t *testing.T) {
 	var calls atomic.Int32
 	login, _ := cachedLogin(func() (string, time.Time, error) {
 		if calls.Add(1) == 1 {
-			_, err := runLoginWith("https://training.example", "work", "fixture-session", 25*time.Millisecond, func() (string, error) {
+			_, err := runLoginWith(loginWorkers, "https://training.example", "work", "fixture-session", 25*time.Millisecond, func() (string, error) {
 				<-release
 				return "", os.ErrNotExist
 			})
@@ -178,6 +178,40 @@ func TestStalledLoginDiscovery(t *testing.T) {
 	}
 	if got, err := login(ctx, ""); err != nil || got != "current" {
 		t.Fatal("retry joined the stalled discovery")
+	}
+}
+
+func TestLoginWorkerLimitSurvivesTimeout(t *testing.T) {
+	workers := make(chan struct{}, 1)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	_, err := runLoginWith(workers, "https://training.example", "work", "fixture-session", 0, func() (string, error) {
+		close(started)
+		<-release
+		return "", os.ErrNotExist
+	})
+	if err != context.DeadlineExceeded {
+		close(release)
+		t.Fatal("stalled lookup did not time out")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("lookup never started")
+	}
+	_, err = runLoginWith(workers, "https://training.example", "work", "fixture-session", time.Second, func() (string, error) {
+		return "", os.ErrNotExist
+	})
+	close(release)
+	if err != errTemporaryLogin {
+		t.Fatal("retry bypassed the occupied slot")
+	}
+	select {
+	case workers <- struct{}{}:
+		<-workers
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker never released its slot")
 	}
 }
 

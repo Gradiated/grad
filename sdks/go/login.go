@@ -246,13 +246,22 @@ func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, err
 	return "", exec.ErrNotFound
 }
 
+// Multiple clients can retry while the OS is still resolving an old PATH.
+// Bound live helpers and stalled lookups together across the process.
+var loginWorkers = make(chan struct{}, 16)
+
 func runLogin(baseURL, profile, session string) (*loginOutput, error) {
-	return runLoginWith(baseURL, profile, session, loginPhaseTimeout, func() (string, error) {
+	return runLoginWith(loginWorkers, baseURL, profile, session, loginPhaseTimeout, func() (string, error) {
 		return findLoginCLI(os.Getenv("PATH"), runtime.GOOS == "windows", os.Stat)
 	})
 }
 
-func runLoginWith(baseURL, profile, session string, limit time.Duration, lookup func() (string, error)) (*loginOutput, error) {
+func runLoginWith(workers chan struct{}, baseURL, profile, session string, limit time.Duration, lookup func() (string, error)) (*loginOutput, error) {
+	select {
+	case workers <- struct{}{}:
+	default:
+		return nil, errTemporaryLogin
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	expired := make(chan struct{})
@@ -265,6 +274,7 @@ func runLoginWith(baseURL, profile, session string, limit time.Duration, lookup 
 	// startup loses the right to confirm even if the worker returns later.
 	done := make(chan error, 1)
 	go func() {
+		defer func() { <-workers }()
 		done <- out.run(ctx, baseURL, profile, session, lookup)
 	}()
 	select {
