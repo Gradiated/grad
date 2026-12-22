@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.7.1
+  version: 0.8.0
   description: |
     On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
     bearer header containing a grad_ API key or a grada_ OAuth access token for
