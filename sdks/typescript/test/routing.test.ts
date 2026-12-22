@@ -141,6 +141,26 @@ describe("fail open", () => {
     await expect(router.select(MESSAGES, { strict: true })).rejects.toThrow(RouterError);
   });
 
+  it("applies fallback and strict mode when local credential resolution times out", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.useFakeTimers();
+    try {
+      for (const strict of [false, true]) {
+        const server = new FakeServer();
+        const { grad } = makeGrad(server);
+        const router = grad.router("support-router", { fallback: "openai/gpt-5.5" });
+        const selection = router.select(MESSAGES, { strict });
+        // Fire the preflight timer before the async profile lookup can complete.
+        vi.advanceTimersByTime(5_000);
+        if (strict) await expect(selection).rejects.toThrow(RouterError);
+        else expect(await selection).toMatchObject({ ...FALLBACK, fallbackReason: "timed out" });
+        expect(server.calls).toHaveLength(0);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("falls back on timeouts and connection errors", async () => {
     const hang = new FakeServer().on("POST", "/v1/systemone", () => new Promise<Response>(() => undefined));
     await check(hang, /timed out/, CANDIDATES, 20);

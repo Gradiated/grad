@@ -2,7 +2,7 @@ import { checkRouter, type Contract, type ContractCheck, ContractMismatch, contr
 import type { Core } from "./core.js";
 import { cloudIdentity, Drains, type ModelRef, parseModelRef, systemOneLatency, systemOneRequestId, type Usage, usageFrom } from "./deployed.js";
 import { routingState, type RouterInput, type RouterInputFormat } from "./routing-input.js";
-import { APIError, APITimeoutError, GradError, NotFoundError, workspaceKeyError } from "./transport.js";
+import { APIError, APITimeoutError, GradError, NotFoundError, WorkspaceKeyError } from "./transport.js";
 
 /** Milliseconds `select` waits for the router before falling back. */
 export const DEFAULT_ROUTER_TIMEOUT_MS = 3_000;
@@ -135,19 +135,18 @@ export class Router<M extends string = string> {
     const perCall = options.candidates !== undefined ? this.subset(options.candidates) : undefined;
     const budget = positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
     let chosen: string | undefined = options.fallback !== undefined || this.fallback !== undefined ? callFallback(options.fallback, this.fallback, perCall) : undefined;
-    // Resolve local credentials before a short selection timeout can hide a configuration error.
-    if (await withDeadline(this.#core.usesCliLogin(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS)) {
-      throw workspaceKeyError();
-    }
-    if (chosen === undefined && this.#info === undefined) {
-      // No fallback known yet: the first metadata load (the trained fallback) gets its own budget
-      // before selecting, so failing open never has nothing to fall back to.
-      await withDeadline(this.#refresh(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS).catch(() => undefined);
-    }
-    const deadline = Date.now() + budget;
     let usedInfo = false;
     let offered: readonly string[] | undefined = perCall ?? this.candidates;
     try {
+      // Check the credential mode before starting the selection budget.
+      if (await withDeadline(this.#core.usesCliLogin(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS)) {
+        throw new WorkspaceKeyError();
+      }
+      if (chosen === undefined && this.#info === undefined) {
+        // Load the trained fallback under its own budget when none was supplied.
+        await withDeadline(this.#refresh(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS).catch(() => undefined);
+      }
+      const deadline = Date.now() + budget;
       return await withDeadline(
         (async () => {
           let model = this.#direct();
@@ -167,6 +166,7 @@ export class Router<M extends string = string> {
         deadline,
       );
     } catch (error) {
+      if (error instanceof WorkspaceKeyError) throw error;
       if (usedInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
       if (options.strict && error instanceof ContractMismatch) throw error;
       const why = reason(error);

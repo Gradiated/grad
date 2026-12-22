@@ -63,8 +63,12 @@ export class GradError extends Error {
   }
 }
 
-export const workspaceKeyError = (): GradError =>
-  new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
+/** Local credential mismatch, distinct from an HTTP error with the same code. */
+export class WorkspaceKeyError extends GradError {
+  constructor() {
+    super("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
+  }
+}
 
 export interface APIErrorInit {
   status: number;
@@ -719,7 +723,7 @@ export class Transport implements TransportLike {
         const path = destination.pathname.startsWith(loginRoot) ? destination.pathname.slice(loginRoot.length) : "";
         if (spec.requiresWorkspaceKey || !path || path.startsWith("api/") || path.startsWith("v1/systemone")
           || (redirects > 0 && !allowsLoginRedirect(path))) {
-          throw workspaceKeyError();
+          throw new WorkspaceKeyError();
         }
       }
       if (timeoutMs <= 0) throw timeoutError();

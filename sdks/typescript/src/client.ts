@@ -294,11 +294,7 @@ export class Grad {
       upload: (url, headers, file, request) => this.#transport.upload(url, headers, file, request),
       presignedJson: (url, request) => this.#transport.presignedJson(url, request),
       baseURL: async () => (await this.#transport.resolve()).config.baseURL,
-      usesCliLogin: () => this.#transport.resolve().then(
-        ({ transport }) => transport.usesCliLogin(),
-        // The cached rejection still reaches the request's normal error handling.
-        () => false,
-      ),
+      usesCliLogin: async () => (await this.#transport.resolve()).transport.usesCliLogin(),
     };
     this.models = new ModelsResource(this.#core);
     this.datasets = new DatasetsResource(this.#core);
