@@ -57,6 +57,9 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3.8-27b": CatalogModel(
         "Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image"), "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
     ),
+    "thinkingmachines/inkling-2-mini": CatalogModel(
+        "thinkingmachines/Inkling-2-Mini", "causal_lm", "inkling2@1", revision="5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
+    ),
     # Pinned: the decision recipe's frozen backbone (recipes/decision.py), the BF16 commit (the
     # repo's ``bf16`` branch) its features are extracted with. The repo is gated: the trainer needs
     # an HF_TOKEN with access, or GRAD_MODEL_PATHS / GRAD_MODELS_MIRROR on self-hosted installs.

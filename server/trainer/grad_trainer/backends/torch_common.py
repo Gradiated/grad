@@ -112,6 +112,16 @@ def load_causal_lm(
     config = AutoConfig.from_pretrained(str(resolved.path), trust_remote_code=False)
     arch = next(iter(getattr(config, "architectures", None) or []), "")
     cls = getattr(transformers, arch, None) if arch.endswith("ForConditionalGeneration") else None
+    if arch == "Inkling2LoopForConditionalGeneration":
+        if quantization_config is not None:
+            raise RecipeConfigError("Inkling requires the original mixed precision checkpoint.")
+        model = cls.from_pretrained(
+            str(resolved.path), dtype=pick_dtype(device), device_map={"": device},
+            experts_implementation="grouped_mm", use_safetensors=True, trust_remote_code=False,
+            use_kernels=False,
+        )
+        model.config.use_cache = model.config.text_config.use_cache = False
+        return model
     impl = VARLEN_ATTENTION if packed and packable(config) and use_varlen(device) else "sdpa"
     placement = {} if quantization_config is None else {
         "quantization_config": quantization_config,
@@ -181,6 +191,8 @@ def packable(config: Any) -> bool:
     which varlen cuts at example boundaries. Linear-attention layers (Qwen3.5's Gated DeltaNet)
     carry a recurrent state and a causal conv across a packed row in transformers, so those
     models train on padded rows (one example each)."""
+    if getattr(config, "model_type", None) == "inkling2_loop":
+        return False  # The short convolutions carry state across example boundaries.
     types = set(getattr(config.get_text_config(), "layer_types", None) or ())
     return types <= {"full_attention", "sliding_attention"}
 
@@ -406,6 +418,14 @@ def apply_lora(model: Any, adapter: dict[str, Any], gradient_checkpointing: bool
     settings = lora_settings(adapter)
     decoder = language_model_prefix(model)
     present = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules() if name.startswith(decoder + ".")}
+    if getattr(model.config, "model_type", None) == "inkling2_loop":
+        targets = adapter.get("target_modules") or ["q_proj", "k_proj", "v_proj", "o_proj"]
+        allowed = {f"{p}_proj.linear" for p in "qkvo"}
+        settings["target_modules"] = [t if t in allowed else f"{t}.linear" for t in targets]
+        if set(settings["target_modules"]) - allowed or settings["train_multimodal_projector"]:
+            raise RecipeConfigError("Inkling supports text attention LoRA only.")
+        present = {".".join(name.split(".")[-2:])
+                   for name, _ in model.named_modules() if name.startswith(decoder + ".") and name.endswith(".linear")}
     missing = [t for t in settings["target_modules"] if t not in present]
     if missing:
         raise RecipeConfigError(f"LoRA target modules not found in the base model: {missing}.")

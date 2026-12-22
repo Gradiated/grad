@@ -46,7 +46,7 @@ CHATML_REVISIONS = ("qwen3@3", "systemone@1")
 # Qwen3.5+ (version 35, 36, 38) and Gemma 4 (large, E-series) templates.
 QWEN35_REVISIONS = {"qwen3.5@1": 35, "qwen3.6@1": 36, "qwen3.8@1": 38}
 GEMMA4_REVISIONS = {"gemma4@1": False, "gemma4-e@1": True}
-TEMPLATE_REVISIONS = (*CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
+TEMPLATE_REVISIONS = ("inkling2@1", *CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
 THINKING_MODES = ("auto", "on", "off")
 REASONING_EFFORTS = ("low", "medium", "xhigh")
 
@@ -294,7 +294,31 @@ def render_chat(
             raise RecipeDataError(f"Record '{record_id}' has a message with an invalid role: {msg!r}.")
     turns = _assistant_turns(messages, record_id, train_on, thinking)
     media_out: list[MediaItem] = []
-    if template_revision in QWEN35_REVISIONS:
+    if template_revision == "inkling2@1":
+        if tools or any(m["role"] == "tool" or m.get("tool_calls") or not isinstance(m.get("content"), str)
+                        for m in messages):
+            raise RecipeDataError("Inkling supports plain text messages only.")
+        effort = "0" if thinking == "off" else {"low": "0.2", "medium": "0.7", "xhigh": "0.99"}.get(reasoning_effort, "0.9")
+        prefix = Segment(f"<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>", False)
+        segs = []
+        emitted = False
+        for i, msg in enumerate(messages):
+            role = msg["role"]
+            if not emitted and role != "system":
+                segs.append(prefix)
+                emitted = True
+            if role != "assistant":
+                segs.append(Segment(f"<|message_{role}|><|content_text|>{msg['content']}<|end_message|>", False))
+                continue
+            reasoning, answer = _split_reasoning(msg)
+            header = "<|message_model|>" + (msg.get("name") or "")
+            body = f"{header}<|content_thinking|>{reasoning}<|end_message|>" if reasoning else ""
+            if answer or not reasoning:
+                body += f"{header}<|content_text|>{answer}<|end_message|>"
+            segs.append(Segment(body + "<|content_model_end_sampling|>", turns[i].trained))
+        if not emitted:
+            segs.append(prefix)
+    elif template_revision in QWEN35_REVISIONS:
         segs = _render_qwen35(
             messages, turns, record_id=record_id, tools=tools, version=QWEN35_REVISIONS[template_revision],
             preserve_thinking=preserve_thinking, reasoning_effort=reasoning_effort,

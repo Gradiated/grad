@@ -183,3 +183,14 @@ fn expected_output_is_not_a_preference_pair() {
         );
     }
 }
+
+#[test]
+fn inkling_masks_the_prompt_and_trains_the_stop_token() {
+    let messages = json!([{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]);
+    let pieces = spans(&json!({}), array(&messages), "inkling2@1").unwrap();
+    assert_eq!(
+        join(&pieces, Some(true)),
+        "<|message_model|><|content_text|>Hello<|end_message|><|content_model_end_sampling|>"
+    );
+    assert_eq!(join(&pieces,Some(false)),"<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>");
+}

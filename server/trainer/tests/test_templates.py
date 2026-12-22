@@ -620,5 +620,21 @@ class RenderParityFixtureTests(unittest.TestCase):
         self.assertIn("Reasoning effort is set to low.", tok.decode(cont_ids))
 
 
+class InklingTemplateTests(unittest.TestCase):
+    def test_mask_and_stop(self):
+        chat = render_chat(MULTI_TURN, template_revision="inkling2@1")
+        self.assertTrue(chat.text.startswith(
+            "<|message_system|><|content_text|>Be brief.<|end_message|>"
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+        ))
+        self.assertEqual(chat.trained_text,
+            "<|message_model|><|content_thinking|>plan 2<|end_message|>"
+            "<|message_model|><|content_text|>Second A<|end_message|><|content_model_end_sampling|>")
+
+    def test_no_silent_tool_loss(self):
+        with self.assertRaises(RecipeDataError):
+            render_chat(MULTI_TURN, tools=TOOLS, template_revision="inkling2@1")
+
+
 if __name__ == "__main__":
     unittest.main()

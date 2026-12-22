@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 # Exact pins; requirements-{gpu,cpu}.lock pin the full transitive set.
 dependencies = [
   "torch==2.15.0",
-  "transformers==5.23.0",
+  "transformers==5.25.1",
   "peft==0.21.3",
   "tokenizers==0.23.3",
   "safetensors==0.8.0",

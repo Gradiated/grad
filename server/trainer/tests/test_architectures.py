@@ -79,6 +79,13 @@ def resolved(name: str):
 
 
 class PackingTests(TorchCase):
+    def test_inkling_separates_sequences_even_with_softmax_attention(self):
+        from grad_trainer.backends.torch_common import packable
+
+        config = mock.Mock(model_type="inkling2_loop")
+        config.get_text_config.return_value.layer_types = ["full_attention"]
+        self.assertFalse(packable(config))
+
     def _alone_and_batched(self, name: str, varlen: bool) -> tuple[list[float], list[float], bool]:
         import torch
 

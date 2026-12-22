@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Fine-tune Inkling 2 Mini with text SFT and export attention LoRA adapters.
+
 - New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
 
 - Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.
