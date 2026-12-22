@@ -336,7 +336,11 @@ def proxy_cmd(argv: Sequence[str]) -> int:
         raise UsageError(f"--snapshot must be at least 1, got {args.snapshot}.")
 
     client = Grad()
+    from .trainers import Trainer
+
     trainer = client.trainers.get(args.trainer)
+    if not isinstance(trainer, Trainer):
+        raise UsageError("Chat endpoints require a language model trainer.")
     ep = trainer.endpoint(
         snapshot=args.snapshot,
         ttl_s=args.ttl_s,

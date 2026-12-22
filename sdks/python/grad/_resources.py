@@ -1179,7 +1179,10 @@ class Runs(_Resource):
         path = f"/v1/runs/{quote_path_param(run_id, 'id')}/events"
         while True:
             try:
-                resp = self._wire.list_run_events_stream(run_id, last_event_id=None if last_seq is None else str(last_seq), timeout=SSE_READ_TIMEOUT)
+                with self._client._transport.poll_deadline(deadline):
+                    resp = self._wire.list_run_events_stream(run_id, last_event_id=None if last_seq is None else str(last_seq), timeout=SSE_READ_TIMEOUT)
+            except PollExpired:
+                return
             except TRANSIENT as exc:
                 failures += 1
                 if not connected or failures > MAX_EVENT_RECONNECTS:
@@ -1229,7 +1232,10 @@ class Runs(_Resource):
         backoff = h.Backoff()
         while True:
             try:
-                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+                with self._client._transport.poll_deadline(deadline):
+                    page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            except PollExpired:
+                return
             except TRANSIENT:
                 page = None
             if page is not None:
@@ -1332,6 +1338,13 @@ class Runs(_Resource):
         run: Run | None = None
         last: tuple[str, str | None] | None = None
 
+        def timed_out() -> WaitTimeoutError:
+            return WaitTimeoutError(
+                f"Run {run_id} is still {run.status if run else 'unknown'} after {timeout if timeout is not None else DEFAULT_WAIT_TIMEOUT:g}s; it keeps running "
+                "server-side. Call wait() again, or cancel() it.",
+                resource=run,
+            )
+
         def status_changed(current: Run) -> None:
             nonlocal last
             key = (current.status, current.phase)
@@ -1347,7 +1360,8 @@ class Runs(_Resource):
             try:
                 if reporter is not None or on_status is not None:
                     try:
-                        start = self.get(run_id)
+                        with self._client._transport.poll_deadline(deadline):
+                            start = self.get(run_id)
                         status_changed(start)
                         if reporter is not None:
                             reporter.start(start)
@@ -1364,9 +1378,13 @@ class Runs(_Resource):
                         run = event.run
                     elif isinstance(event, PhaseEvent) and on_status is not None:
                         try:
-                            status_changed(self.get(run_id))
+                            with self._client._transport.poll_deadline(deadline):
+                                current = self.get(run_id)
+                            status_changed(current)
                         except TRANSIENT:
                             pass
+            except PollExpired as exc:
+                raise timed_out() from exc
             finally:
                 if reporter is not None:
                     reporter.close()
@@ -1375,7 +1393,10 @@ class Runs(_Resource):
         backoff = h.Backoff(poll_interval)
         while run is None or run.status not in TERMINAL_RUN_STATUSES:
             try:
-                run = self.get(run_id)
+                with self._client._transport.poll_deadline(deadline):
+                    run = self.get(run_id)
+            except PollExpired as exc:
+                raise timed_out() from exc
             except TRANSIENT:
                 pass
             if run is not None:
@@ -1383,11 +1404,7 @@ class Runs(_Resource):
             if run is not None and run.status in TERMINAL_RUN_STATUSES:
                 break
             if self._expired(deadline):
-                raise WaitTimeoutError(
-                    f"Run {run_id} is still {run.status if run else 'unknown'} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s; it keeps running "
-                    "server-side. Call wait() again, or cancel() it.",
-                    resource=run,
-                )
+                raise timed_out()
             self._sleep(backoff.next(), deadline)
         status_changed(run)
         return run
@@ -1892,9 +1909,13 @@ class Evals(_Resource):
         """Block until the eval completes, scoring local Python scorers when it awaits them."""
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
+        ev: Eval | None = None
         while True:
             try:
-                ev: Eval | None = self.get(eval_id)
+                with self._client._transport.poll_deadline(deadline):
+                    ev = self.get(eval_id)
+            except PollExpired:
+                break
             except TRANSIENT:
                 ev = None
             if ev is not None:
@@ -1908,8 +1929,9 @@ class Evals(_Resource):
                     ev._local_rubric = rubric
                     return ev
             if self._expired(deadline):
-                raise WaitTimeoutError(f"Eval {eval_id} is still {ev.status if ev else 'unknown'} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s.", resource=ev)
+                break
             self._sleep(backoff.next(), deadline)
+        raise WaitTimeoutError(f"Eval {eval_id} is still {ev.status if ev else 'unknown'} after {timeout if timeout is not None else DEFAULT_WAIT_TIMEOUT:g}s.", resource=ev)
 
 
 def _eval_kwargs(values: Mapping[str, Any]) -> dict[str, Any]:

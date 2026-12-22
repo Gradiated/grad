@@ -209,7 +209,7 @@ class WorkerProtocolTests(unittest.TestCase):
                 "lease_seconds": 180,
                 "kinds": ["train", "import", "trainer", "dataset"],
                 # Without them grad-server hands this worker no provider syncs or dataset jobs.
-                "capabilities": ["source_merge_sync", "export_include_raw", "dataset_provider_snapshots"],
+                "capabilities": ["source_merge_sync", "export_include_raw", "dataset_provider_snapshots", "encoder_trainer_v1"],
                 "recipes": ["sft"],
                 "device": "cpu",
             },

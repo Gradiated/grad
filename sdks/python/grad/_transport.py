@@ -186,7 +186,7 @@ class Transport:
         )
 
     @contextmanager
-    def poll_deadline(self, deadline: float) -> Iterator[None]:
+    def poll_deadline(self, deadline: float | None) -> Iterator[None]:
         """Scope a wait to this caller, including retries through the generated client."""
         token = self._poll_deadline.set(deadline)
         try:
@@ -341,11 +341,15 @@ class Transport:
         body: bytes | None = None,
         fileobj: IO[bytes] | None = None,
         auth: bool = True,
+        streaming: bool = False,
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
         deadline = self._poll_deadline.get() if method == "GET" else None
         if deadline == float("inf"):
             deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
+        login_deadline = deadline
+        if streaming:
+            deadline = None  # The event reader enforces its own deadline without buffering the stream.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         login = self._login_for(url, headers) if auth else None
@@ -354,10 +358,10 @@ class Transport:
         attempt = 0
         while True:
             if login:
-                if deadline is None:
+                if login_deadline is None:
                     token = login.token(rejected)
                 else:
-                    remaining = deadline - self.clock.monotonic()
+                    remaining = login_deadline - self.clock.monotonic()
                     if remaining <= 0:
                         raise PollExpired
                     try:
@@ -477,7 +481,7 @@ class Transport:
         """Open a streaming response (2xx only). The caller must read or close it."""
         url = self.url(path, query)
         hdrs = self._headers(accept=accept, content_type=None, extra=headers, auth=True)
-        return self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout)
+        return self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, streaming=True)
 
     def upload(
         self,

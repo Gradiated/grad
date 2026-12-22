@@ -231,6 +231,8 @@ DELETE /internal/v1/worker-tokens/lease-8c1f
 
 For rolling GPU upgrades, `GET /internal/v1/workers/active` also returns `ready_lease_ids`. These leases belong to the caller, are valid and reported GPU capacity for both training and interactive jobs within the past 15 seconds. Use a distinct lease ID for each host. Grad omits IDs shared by multiple live hosts. Wait for the replacement to report readiness across multiple polls. A missing or empty list cannot establish readiness.
 
+Upgrade all API replicas and at least one training worker before submitting embedding runs or creating interactive encoder sessions. Both require a worker advertising `encoder_trainer_v1`. Older workers can still claim other recipes and LoRA sessions during the rollout.
+
 To retire an idle training worker, send `POST /internal/v1/worker-tokens/{lease_id}/retire` with `{"host_id":"gpu-host-17"}`. Only release the host after `{"retired":true}`. A busy, mismatched or unknown lease returns `false`. Only host and lease pairs issued exclusively for `train` or `trainer` are eligible, including prior grants. Complete the API rollout on every replica before enabling retirement. A successful retirement prevents new claims, revokes all grants for that host and lease and can be retried after a lost response. Use a new lease ID for each replacement. Retirement permanently closes the host and lease pair. Ordinary token revocation still allows rotation. A job stays busy until it finishes or the scheduler clears its ownership, even if a heartbeat is late.
 
 Start leased trainers with `GRAD_WORKER_ID=<host_id>`. Drain a leased worker with SIGTERM before revoking its token so active jobs hand back as preemptions rather than failed attempts.

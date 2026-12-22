@@ -87,6 +87,24 @@ impl Poller {
         self.remaining().is_some_and(|r| r.is_zero())
     }
 
+    async fn read<T>(
+        &self,
+        what: &str,
+        id: &str,
+        status: &str,
+        request: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let Some(remaining) = self.remaining() else {
+            return request.await;
+        };
+        if remaining.is_zero() {
+            return Err(self.timeout_error(what, id, status));
+        }
+        tokio::time::timeout(remaining, request)
+            .await
+            .map_err(|_| self.timeout_error(what, id, status))?
+    }
+
     /// Handle a poll error: Ok(()) to retry later, Err to give up.
     fn on_error(&mut self, e: Error) -> Result<()> {
         if e.is_transient() && self.errors < self.opts.max_transient_errors {
@@ -734,7 +752,7 @@ impl Datasets<'_> {
     ) -> Result<Dataset> {
         let mut poll = Poller::new(opts);
         loop {
-            match self.get(name).await {
+            match poll.read("dataset", name, "pending", self.get(name)).await {
                 Ok(d) if d.ready_version >= version => return Ok(d),
                 Ok(_) => {}
                 Err(e) => poll.on_error(e)?,
@@ -780,15 +798,17 @@ impl Datasets<'_> {
                 return Err(poll.timeout_error("export", &export.id, export.status.as_str()));
             }
             poll.sleep().await;
-            match get(
+            let request = get(
                 self.c,
                 Req::get(format!(
                     "/v1/datasets/{}/exports/{}",
                     seg(name),
                     seg(&export.id)
                 )),
-            )
-            .await
+            );
+            match poll
+                .read("export", &export.id, export.status.as_str(), request)
+                .await
             {
                 Ok(e) => export = e,
                 Err(e) => poll.on_error(e)?,
@@ -1574,31 +1594,30 @@ impl Imports<'_> {
     /// Poll until the job completes; a failed job is [`Error::ImportFailed`].
     pub async fn wait(&self, id: &str, opts: &WaitOptions) -> Result<ImportJob> {
         let mut poll = Poller::new(opts);
+        let mut status = String::from("unknown");
         loop {
-            match self.get(id).await {
+            match poll.read("import", id, &status, self.get(id)).await {
                 Ok(job) => match job.status {
                     ImportStatus::Completed => {
                         // Its version is readable once the dataset's fold job has run.
                         if let Some(version) = job.dataset_version {
-                            Datasets { c: self.c }
-                                .wait_ready(&job.dataset, version, opts)
-                                .await?;
+                            let datasets = Datasets { c: self.c };
+                            poll.read(
+                                "import",
+                                id,
+                                "completed",
+                                datasets.wait_ready(&job.dataset, version, opts),
+                            )
+                            .await?;
                         }
                         return Ok(job);
                     }
                     ImportStatus::Failed => return Err(Error::ImportFailed(Box::new(job))),
                     _ => {
-                        if poll.expired() {
-                            return Err(poll.timeout_error("import", id, job.status.as_str()));
-                        }
+                        status = job.status.as_str().to_owned();
                     }
                 },
-                Err(e) => {
-                    poll.on_error(e)?;
-                    if poll.expired() {
-                        return Err(poll.timeout_error("import", id, "unknown"));
-                    }
-                }
+                Err(e) => poll.on_error(e)?,
             }
             poll.sleep().await;
         }
@@ -1815,20 +1834,9 @@ impl Runs<'_> {
         let poll = Poller::new(opts);
         let mut stream = self.events(id, true);
         loop {
-            let next = match poll.remaining() {
-                Some(r) => match tokio::time::timeout(r, stream.next()).await {
-                    Ok(n) => n,
-                    Err(_) => {
-                        let status = self.get(id).await.map(|r| r.status.as_str().to_string());
-                        return Err(poll.timeout_error(
-                            "run",
-                            id,
-                            &status.unwrap_or_else(|_| "unknown".into()),
-                        ));
-                    }
-                },
-                None => stream.next().await,
-            };
+            let next = poll
+                .read("run", id, "unknown", async { Ok(stream.next().await) })
+                .await?;
             match next {
                 Some(Ok(ev)) => {
                     on_event(&ev);
@@ -1837,7 +1845,7 @@ impl Runs<'_> {
                     }
                 }
                 Some(Err(e)) => return Err(e),
-                None => return finish_run(self.get(id).await?),
+                None => return finish_run(poll.read("run", id, "unknown", self.get(id)).await?),
             }
         }
     }
@@ -1846,20 +1854,14 @@ impl Runs<'_> {
     /// `stopped_budget` and `stopped_balance` return [`Error::RunFailed`] carrying the run.
     pub async fn wait(&self, id: &str, opts: &WaitOptions) -> Result<Run> {
         let mut poll = Poller::new(opts);
+        let mut status = String::from("unknown");
         loop {
-            match self.get(id).await {
+            match poll.read("run", id, &status, self.get(id)).await {
                 Ok(run) if run.status.is_terminal() => return finish_run(run),
                 Ok(run) => {
-                    if poll.expired() {
-                        return Err(poll.timeout_error("run", id, run.status.as_str()));
-                    }
+                    status = run.status.as_str().to_owned();
                 }
-                Err(e) => {
-                    poll.on_error(e)?;
-                    if poll.expired() {
-                        return Err(poll.timeout_error("run", id, "unknown"));
-                    }
-                }
+                Err(e) => poll.on_error(e)?,
             }
             poll.sleep().await;
         }
@@ -2071,31 +2073,26 @@ impl Artifacts<'_> {
     /// failure is [`Error::ArtifactImportFailed`].
     pub async fn wait_import(&self, id: &str, opts: &WaitOptions) -> Result<Artifact> {
         let mut poll = Poller::new(opts);
+        let mut status = String::from("unknown");
         loop {
-            match self.get_import(id).await {
+            match poll
+                .read("artifact import", id, &status, self.get_import(id))
+                .await
+            {
                 Ok(job) => match (&job.status, &job.artifact_id) {
                     (ArtifactImportStatus::Completed, Some(artifact)) => {
-                        return self.get(artifact).await
+                        return poll
+                            .read("artifact import", id, "completed", self.get(artifact))
+                            .await
                     }
                     (ArtifactImportStatus::Completed | ArtifactImportStatus::Failed, _) => {
                         return Err(Error::ArtifactImportFailed(Box::new(job)))
                     }
                     _ => {
-                        if poll.expired() {
-                            return Err(poll.timeout_error(
-                                "artifact import",
-                                id,
-                                job.status.as_str(),
-                            ));
-                        }
+                        status = job.status.as_str().to_owned();
                     }
                 },
-                Err(e) => {
-                    poll.on_error(e)?;
-                    if poll.expired() {
-                        return Err(poll.timeout_error("artifact import", id, "unknown"));
-                    }
-                }
+                Err(e) => poll.on_error(e)?,
             }
             poll.sleep().await;
         }
@@ -2486,8 +2483,9 @@ impl Evals<'_> {
         mut on_progress: impl FnMut(&EvalRun),
     ) -> Result<EvalRun> {
         let mut poll = Poller::new(opts);
+        let mut status = String::from("unknown");
         loop {
-            match self.get(id).await {
+            match poll.read("eval", id, &status, self.get(id)).await {
                 Ok(ev) => {
                     on_progress(&ev);
                     match ev.status {
@@ -2496,18 +2494,11 @@ impl Evals<'_> {
                             return Err(Error::EvalFailed(Box::new(ev)))
                         }
                         _ => {
-                            if poll.expired() {
-                                return Err(poll.timeout_error("eval", id, ev.status.as_str()));
-                            }
+                            status = ev.status.as_str().to_owned();
                         }
                     }
                 }
-                Err(e) => {
-                    poll.on_error(e)?;
-                    if poll.expired() {
-                        return Err(poll.timeout_error("eval", id, "unknown"));
-                    }
-                }
+                Err(e) => poll.on_error(e)?,
             }
             poll.sleep().await;
         }

@@ -559,6 +559,22 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(sender.sent), 2)
         self.assertEqual(client.runs.create({"name": "support"}, name="b", recipe={"kind": "sft"}).id, RUN_ID)
 
+    def test_poll_waits_bound_cli_renewal(self) -> None:
+        client, _, _ = make_client({})
+        login = mock.Mock()
+        login.token.side_effect = TimeoutError
+        with mock.patch.object(client._transport, "_login_for", return_value=login):
+            for wait in (
+                lambda: client.runs.wait(RUN_ID, timeout=1, progress=False),
+                lambda: client.runs.wait(RUN_ID, timeout=1, progress=False, on_event=lambda _: None),
+                lambda: client.evals.wait("eval_1", timeout=1),
+            ):
+                with self.assertRaises(grad.WaitTimeoutError):
+                    wait()
+                self.assertIn("deadline", login.token.call_args.kwargs)
+                self.assertIsNone(client._transport._poll_deadline.get())
+                login.reset_mock()
+
     def test_wait_polls_with_backoff_and_tolerates_transient_errors(self) -> None:
         running = with_status(RUN_Q, "running")
         client, sender, clock = make_client({f"GET /v1/runs/{RUN_ID}": [json_reply(RUN_Q), json_reply(running), problem(502, "bad"), refused(), json_reply(running), json_reply(RUN_C)]}, max_retries=0)

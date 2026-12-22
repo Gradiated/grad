@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
+
+- Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.
+
 ## [0.8.0] - 2026-12-20
 
 - Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. The TypeScript client reports `apiKeySource: "login"` when using the CLI. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).

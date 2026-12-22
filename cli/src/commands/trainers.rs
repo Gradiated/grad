@@ -109,17 +109,21 @@ fn trainer_kv_rows(t: &Trainer) -> Vec<(&'static str, String)> {
         ("model", t.model.clone()),
         (
             "adapter",
-            format!(
-                "{} rank {} alpha {}{}",
-                t.adapter.kind.as_str(),
-                t.adapter.rank,
-                t.adapter.alpha,
-                if t.adapter.train_multimodal_projector == Some(true) {
-                    " projector"
-                } else {
-                    ""
-                }
-            ),
+            if let (Some(rank), Some(alpha)) = (t.adapter.rank, t.adapter.alpha) {
+                format!(
+                    "{} rank {} alpha {}{}",
+                    t.adapter.kind.as_str(),
+                    rank,
+                    alpha,
+                    if t.adapter.train_multimodal_projector == Some(true) {
+                        " projector"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                t.adapter.kind.as_str().to_owned()
+            },
         ),
         ("from", from.unwrap_or_else(|| "-".into())),
         ("step", step),

@@ -10,6 +10,7 @@ use crate::output::{CliError, CliResult, EXIT_ERROR, EXIT_USAGE};
 pub(super) struct Smoke {
     state: Value,
     questions: Value,
+    dimensions: Option<u64>,
 }
 
 fn usage(message: impl Into<String>) -> CliError {
@@ -24,10 +25,12 @@ impl Smoke {
     pub(super) fn prepare(path: &Path, artifact: &Artifact) -> CliResult<Self> {
         if !matches!(
             artifact.format,
-            ArtifactFormat::DecisionBundle | ArtifactFormat::RouterBundle
+            ArtifactFormat::DecisionBundle
+                | ArtifactFormat::RouterBundle
+                | ArtifactFormat::EncoderSafetensors
         ) {
             return Err(usage(
-                "--smoke-state requires a decision or router artifact.",
+                "--smoke-state requires a decision, router or encoder artifact.",
             ));
         }
         let data = std::fs::read(path)
@@ -48,6 +51,24 @@ impl Smoke {
                 "The router smoke state must be a non-empty array of Chat Completions messages.",
             ));
         }
+        if artifact.format == ArtifactFormat::EncoderSafetensors {
+            if !state.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                return Err(usage(
+                    "Encoder smoke input must be a non-empty JSON string.",
+                ));
+            }
+            let dimensions = artifact
+                .manifest
+                .get("dimensions")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+                .ok_or_else(|| usage("Missing encoder dimensions."))?;
+            return Ok(Self {
+                state,
+                questions: Value::Null,
+                dimensions: Some(dimensions),
+            });
+        }
         let questions = examples::questions(artifact);
         if !questions.as_object().is_some_and(|questions| {
             !questions.is_empty() && questions.values().all(valid_question)
@@ -56,7 +77,11 @@ impl Smoke {
                 "The artifact doesn't contain the trained questions needed for a smoke check.",
             ));
         }
-        Ok(Self { state, questions })
+        Ok(Self {
+            state,
+            questions,
+            dimensions: None,
+        })
     }
 
     pub(super) async fn run(
@@ -76,8 +101,15 @@ impl Smoke {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| failed("Could not initialize the smoke HTTP client."))?;
-        let body = json!({"model": model, "state": self.state, "questions": self.questions});
-        let url = format!("{}/v1/systemone", base.trim_end_matches('/'));
+        let (endpoint, body) = if self.dimensions.is_some() {
+            ("embeddings", json!({"model":model,"input":self.state}))
+        } else {
+            (
+                "systemone",
+                json!({"model": model, "state": self.state, "questions": self.questions}),
+            )
+        };
+        let url = format!("{}/v1/{endpoint}", base.trim_end_matches('/'));
         let response = client
             .post(url)
             .timeout(remaining)
@@ -111,6 +143,22 @@ impl Smoke {
             return Err(failed(format!(
                 "Serving didn't report the requested version {model}."
             )));
+        }
+        if let Some(n) = self.dimensions {
+            let vector = result["data"][0]["embedding"]
+                .as_array()
+                .filter(|v| v.len() as u64 == n && v.iter().all(Value::is_number))
+                .ok_or_else(|| failed("Invalid embedding vector."))?;
+            let norm = vector
+                .iter()
+                .filter_map(Value::as_f64)
+                .map(|x| x * x)
+                .sum::<f64>()
+                .sqrt();
+            if (norm - 1.).abs() > 0.001 {
+                return Err(failed("Expected a unit vector."));
+            }
+            return Ok(json!({"model":model,"dimensions":n}));
         }
         let asked = body["questions"].as_object().expect("validated questions");
         let answers = result["answers"]

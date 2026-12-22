@@ -23,6 +23,30 @@ use crate::{
 
 type Result<T> = std::result::Result<T, StoreError>;
 
+/// Operation surface selected by the base model. The adapter describes which weights change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrainerTask {
+    Language,
+    Embedding,
+}
+
+impl TrainerTask {
+    pub fn from_trainer(trainer: &Value) -> Result<Self> {
+        match trainer["task"].as_str() {
+            Some("language") => Ok(Self::Language),
+            Some("embedding") => Ok(Self::Embedding),
+            _ => Err(StoreError::InvalidFilter),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Language => "language",
+            Self::Embedding => "embedding",
+        }
+    }
+}
+
 async fn lock(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<Value> {
     let row = tx
         .query_opt(
@@ -140,6 +164,7 @@ impl Store {
         &self,
         ws: &str,
         input: &Value,
+        task: TrainerTask,
         key: Option<&str>,
     ) -> Result<Value> {
         let mut client = self.db().await?;
@@ -155,15 +180,15 @@ impl Store {
                 &[&ws,&key,&digest]).await?.ok_or(StoreError::Conflict)?.try_get(0)?;
         } else {
             self.check_admission(&tx, ws, "trainer").await?;
-            tx.execute("INSERT INTO grad_trainers(id,name,model,mode,adapter,max_cost_usd,idle_timeout_s,
+            tx.execute("INSERT INTO grad_trainers(id,name,model,mode,task,adapter,max_cost_usd,idle_timeout_s,
                 autosave_every,max_seq_len,price_per_million_tokens,price_version,from_artifact_id,from_checkpoint_id,
                 state_checkpoint_id,step,total_steps,max_snapshots,snapshot_ttl_s,checkpoint_ttl_s)
-                SELECT $1,d->>'name',d->>'model',d->>'mode',d->'adapter',(d->>'max_cost_usd')::float8,
+                SELECT $1,d->>'name',d->>'model',d->>'mode',$3,d->'adapter',(d->>'max_cost_usd')::float8,
                   (d->>'idle_timeout_s')::int,(d->>'autosave_every')::int,(d->>'max_seq_len')::int,
                   (d->>'price_per_million_tokens')::float8,d->>'price_version',d->>'from_artifact',d->>'from_checkpoint',
                   d->>'from_checkpoint',(d->>'step')::int,(d->>'total_steps')::int,(d->>'max_snapshots')::int,
                   (d->>'snapshot_ttl_s')::int,(d->>'checkpoint_ttl_s')::int FROM (SELECT $2::jsonb AS d) p",
-                &[&id,input]).await?;
+                &[&id,input,&task.as_str()]).await?;
         }
         tx.commit().await?;
         drop(client);

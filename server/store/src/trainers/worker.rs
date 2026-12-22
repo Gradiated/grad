@@ -87,6 +87,13 @@ impl Store {
         let id = id.as_str();
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
         let job: Value = row.try_get(0)?;
+        // A downgraded worker retrying a held lease bypasses candidate selection.
+        // Roll back the renewal so the lease can expire normally.
+        if !request.capabilities.encoder_trainer
+            && TrainerTask::from_trainer(&job["trainer"])? == TrainerTask::Embedding
+        {
+            return Ok(None);
+        }
         if row.try_get::<_, bool>(1)? {
             done.add(
                 finish(

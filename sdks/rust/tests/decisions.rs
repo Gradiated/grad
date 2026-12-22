@@ -698,6 +698,36 @@ fn shared_contract_fixtures() {
             case["fingerprint"].as_str().unwrap()
         );
     }
+    let encoder = fps["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "embedding")
+        .unwrap();
+    let mut adapter = encoder["structure"].clone();
+    let base = adapter
+        .as_object_mut()
+        .unwrap()
+        .remove("base_model")
+        .unwrap();
+    adapter["format"] = json!("encoder_safetensors");
+    for version in [
+        json!({"base_model_id": base, "adapter": adapter}),
+        json!({"contract": {"kind": "embedding", "embedding": encoder["structure"]}}),
+    ] {
+        let c = grad::contracts::contract_from_version("e", "acme", &version, None).unwrap();
+        assert_eq!(c.kind, "embedding");
+        assert_eq!(c.input, "text");
+        assert_eq!(c.to_json()["embedding"], encoder["structure"]);
+        assert_eq!(c.fingerprint, encoder["fingerprint"]);
+    }
+    let partial = json!({"adapter": {"format": "encoder_safetensors", "normalize": false}});
+    let c = grad::contracts::contract_from_version("e", "acme", &partial, None).unwrap();
+    assert_eq!(c.base_model, None);
+    assert_eq!(
+        c.to_json()["embedding"],
+        json!({"base_model": null, "dimensions": null, "max_seq_length": null, "normalize": false, "pooling": null})
+    );
     let schemas: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join("schemas.json")).unwrap()).unwrap();
     for case in schemas["cases"].as_array().unwrap() {
@@ -853,12 +883,18 @@ async fn typed_routers_check_their_candidates() {
 }
 
 fn deploy_api(
+    format: &'static str,
     cloud: bool,
     pending: usize,
     busy: usize,
     outcome: &'static str,
     promote: u16,
 ) -> impl Fn(&Recorded) -> Reply + Send + Sync + 'static {
+    let base_model = if format == "encoder_safetensors" {
+        "baai/bge-small-en-v1.5"
+    } else {
+        "gradiated/linden-1"
+    };
     let publishes = Arc::new(AtomicUsize::new(0));
     let promotes = Arc::new(AtomicUsize::new(0));
     move |r: &Recorded| {
@@ -876,7 +912,7 @@ fn deploy_api(
             | ("GET", "/v1/artifacts/support-triage%402026-12-03-1") => Reply::json(
                 200,
                 json!({
-                "id": "support-triage@2026-12-03-1", "name": "support-triage", "version": "2026-12-03-1", "format": "decision_bundle", "base_model": "gradiated/linden-1",
+                "id": "support-triage@2026-12-03-1", "name": "support-triage", "version": "2026-12-03-1", "format": format, "base_model": base_model,
                 "run_id": null, "checkpoint_id": null, "size_bytes": 1, "sha256": "x", "manifest": {}, "created_at": "2026-12-03T10:00:00Z", "source": "run"}),
             ),
             ("GET", "/v1/runs/support-triage") => {
@@ -887,7 +923,7 @@ fn deploy_api(
                 let q = if n < pending { "pending" } else { outcome };
                 Reply::json(
                     if n == 0 { 201 } else { 200 },
-                    json!({"id": VERSION, "name": "2026-12-03-1", "task": "support-triage", "base_model_id": "gradiated/linden-1", "status": "available", "is_production": false, "created_at": "x", "adapter": {}, "qualification": {"outcome": q}}),
+                    json!({"id": VERSION, "name": "2026-12-03-1", "task": "support-triage", "base_model_id": base_model, "status": "available", "is_production": false, "created_at": "x", "adapter": {}, "qualification": {"outcome": q}}),
                 )
             }
             ("PUT", p) if p == format!("{task}/production") => {
@@ -913,7 +949,7 @@ async fn deploy_publishes_waits_and_promotes() {
         poll_interval: Duration::from_millis(1),
         ..Default::default()
     };
-    let srv = MockServer::start(deploy_api(true, 2, 1, "passed", 200));
+    let srv = MockServer::start(deploy_api("decision_bundle", true, 2, 1, "passed", 200));
     let dep = client(&srv)
         .deploy("support-triage@latest", fast())
         .await
@@ -933,7 +969,7 @@ async fn deploy_publishes_waits_and_promotes() {
     );
     assert_eq!(srv.count("POST", &format!("{}/versions", task())), 3);
 
-    let srv = MockServer::start(deploy_api(true, 0, 0, "passed", 200));
+    let srv = MockServer::start(deploy_api("encoder_safetensors", true, 0, 0, "passed", 200));
     let dep = client(&srv)
         .deploy(
             "support-triage",
@@ -946,6 +982,7 @@ async fn deploy_publishes_waits_and_promotes() {
         .await
         .unwrap();
     assert_eq!(dep.status, "available");
+    assert_eq!(dep.kind, "embedding");
     assert_eq!(
         srv.last("POST", &format!("{}/versions", task()))
             .unwrap()
@@ -953,7 +990,7 @@ async fn deploy_publishes_waits_and_promotes() {
         "v1"
     );
 
-    let srv = MockServer::start(deploy_api(true, 9, 9, "passed", 200));
+    let srv = MockServer::start(deploy_api("decision_bundle", true, 9, 9, "passed", 200));
     let dep = client(&srv)
         .deploy(
             "support-triage@latest",
@@ -974,7 +1011,14 @@ async fn deploy_publishes_waits_and_promotes() {
         (99, 0, "passed", 200, "deploy_timeout"),
         (0, 99, "passed", 200, "deploy_timeout"),
     ] {
-        let srv = MockServer::start(deploy_api(true, pending, busy, outcome, promote));
+        let srv = MockServer::start(deploy_api(
+            "decision_bundle",
+            true,
+            pending,
+            busy,
+            outcome,
+            promote,
+        ));
         let err = client(&srv)
             .deploy(
                 "support-triage@latest",
@@ -987,7 +1031,7 @@ async fn deploy_publishes_waits_and_promotes() {
             .unwrap_err();
         assert_eq!(err.code(), code, "{err}");
     }
-    let srv = MockServer::start(deploy_api(false, 0, 0, "passed", 200));
+    let srv = MockServer::start(deploy_api("decision_bundle", false, 0, 0, "passed", 200));
     assert_eq!(
         client(&srv)
             .deploy("support-triage@latest", fast())
