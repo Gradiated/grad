@@ -81,6 +81,7 @@ class _Spy:
         self.samples: list[tuple[list[list[int]], list[tuple[Any, ...]], dict[str, Any]]] = []
         self.forwards: list[tuple[list[Datum], str]] = []
         self.updates: list[list[Datum]] = []
+        self.outputs: list[list[list[dict[str, Any]]]] = []
 
     def patches(self) -> list[Any]:
         spy = self
@@ -88,7 +89,9 @@ class _Spy:
 
         def _sample(engine: LoraEngine, prompts: Any, **kw: Any) -> Any:
             spy.samples.append(([list(p) for p in prompts], list(kw.get("media") or [() for _ in prompts]), kw))
-            return sample(engine, prompts, **kw)
+            out = sample(engine, prompts, **kw)
+            spy.outputs.append(out)
+            return out
 
         def _forward(engine: LoraEngine, datums: Any, **kw: Any) -> Any:
             spy.forwards.append((list(datums), kw.get("weights", "current")))
@@ -265,6 +268,137 @@ class ImageGRPOTests(TorchCase):
         for _, media, _ in spy.samples:
             self.assertFalse(any(media))
         self.assertGreater(rec.metrics[0]["context_skipped"], 0.0)
+
+    def _shrinking_sampler(self, budget_for: Any, active: dict[str, bool] | None = None) -> list[Any]:
+        """Patches that shrink the active sampler context after GRPOTask.__init__ to
+        ``budget_for(task) + max_tokens`` (while ``active['on']``, when given)."""
+        real, orig_init = LoraEngine.sample_max_len, GRPOTask.__init__
+        shrink: dict[str, int] = {}
+
+        def _shrunk(engine: LoraEngine, *a: Any, **kw: Any) -> int:
+            full = real(engine, *a, **kw)
+            return shrink["to"] if "to" in shrink and (active is None or active["on"]) else full
+
+        def _init(task: GRPOTask, *a: Any, **kw: Any) -> None:
+            orig_init(task, *a, **kw)
+            shrink["to"] = budget_for(task) + task.settings.max_tokens
+
+        return [mock.patch.object(LoraEngine, "sample_max_len", _shrunk), mock.patch.object(GRPOTask, "__init__", _init)]
+
+    def _run_patched(self, records: list[dict[str, Any]], config: dict[str, Any], patches: list[Any], spy: _Spy | None = None):
+        for p in patches:
+            p.start()
+        try:
+            return self._run(records, config, spy)
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_training_uses_the_truncated_prompt_that_was_actually_sampled(self) -> None:
+        filler = " ".join(["red blue"] * 30)
+        records = [_text_record(0, text=f"Describe text 0 {filler}"), _text_record(1), _image_record(2, size=64), _image_record(3, size=64)]
+        seen: dict[str, Any] = {}
+
+        def budget(task: GRPOTask) -> int:
+            items = task.train_items
+            longest = max(len(it["prompt_ids"]) for it in items if not it["media"])
+            short = min(len(it["prompt_ids"]) for it in items if not it["media"])
+            image = min(len(it["prompt_ids"]) for it in items if it["media"])
+            self.assertLess(short, image)
+            self.assertGreater(longest, image)  # the long text prompt must really be cut
+            seen["budget"] = image - 1
+            seen["originals"] = {tuple(it["prompt_ids"]) for it in items if not it["media"]}
+            return image - 1
+
+        for kl in (0.0, 0.04):
+            with self.subTest(kl_coef=kl):
+                spy = _Spy()
+                calls = iter(range(10_000))
+                patches = self._shrinking_sampler(budget) + [
+                    mock.patch.object(GRPOTask, "_reward", lambda self, item, sample: float(next(calls) % 2))
+                ]
+                out, rec = self._run_patched(records, {**_config(kl_coef=kl, max_steps=1), "batch_size": 4}, patches, spy)
+                self.assertEqual(out.status, "completed")
+                m = rec.metrics[0]
+                self.assertEqual(m["context_skipped"], 2.0)  # both image prompts no longer fit
+                self.assertEqual(m["optimizer_step"], 1.0)
+
+                (prompts, media, _), = spy.samples
+                self.assertEqual(len(prompts), 2)
+                self.assertEqual(media, [(), ()])
+                self.assertTrue(all(len(p) <= seen["budget"] for p in prompts))
+                cut = [p for p in prompts if tuple(p) not in seen["originals"]]
+                self.assertEqual(len(cut), 1, "the long text prompt was sampled left-truncated")
+                # Policy and reference datums start with exactly the sampled prompt tokens.
+                policy = spy.updates[0]
+                refs = [d for d, w in spy.forwards if w == "initial"]
+                self.assertEqual(len(refs), 1 if kl else 0)
+                for d in policy:
+                    prompt = next(p for p in prompts if list(d.tokens[: len(p)]) == p)
+                    self.assertFalse(d.weights[: len(prompt)].any())
+                self.assertTrue(any(list(d.tokens[: len(cut[0])]) == cut[0] for d in policy))
+                if kl:
+                    for p_d, r_d in zip(policy, refs[0]):
+                        np.testing.assert_array_equal(p_d.tokens, r_d.tokens)
+                # Accounting uses the sampled (shortened) prompt lengths.
+                expected = sum(len(p) + len(s["tokens"]) for p, group in zip(prompts, spy.outputs[0]) for s in group)
+                expected += sum(len(d.tokens) for d in policy) * (2 if kl else 1)
+                self.assertEqual(m["tokens"], expected)
+
+    def test_a_batch_with_nothing_sampled_reports_a_skip_not_a_zero_reward(self) -> None:
+        records = [_image_record(i, size=64) for i in range(4)]
+        active = {"on": False}
+        orig_step = GRPOTask.train_step
+
+        def _step(task: GRPOTask, indices: list[int], lr: float) -> dict[str, float]:
+            active["on"] = task._attempted_steps >= 1  # the second batch no longer fits
+            return orig_step(task, indices, lr)
+
+        calls = iter(range(10_000))
+        spy = _Spy()
+        patches = self._shrinking_sampler(lambda task: min(len(it["prompt_ids"]) for it in task.train_items) - 1, active) + [
+            mock.patch.object(GRPOTask, "train_step", _step),
+            mock.patch.object(GRPOTask, "_reward", lambda self, item, sample: float(next(calls) % 2)),
+        ]
+        out, rec = self._run_patched(records, {**_config(max_steps=2), "batch_size": 2}, patches, spy)
+        self.assertEqual(out.status, "completed")
+        first, second = rec.metrics
+        self.assertIn("reward", first)
+        self.assertEqual(first["optimizer_step"], 1.0)
+        self.assertNotIn("reward", second)
+        self.assertNotIn("mean_tokens", second)
+        self.assertEqual(second["context_skipped"], 2.0)
+        self.assertEqual(second["optimizer_step"], 0.0)
+        self.assertEqual(second["grad_norm"], 0.0)
+        self.assertEqual(second["tokens"], first["tokens"])  # no tokens metered for the skipped batch
+        self.assertEqual(len(spy.samples), 1)  # nothing was sent to the sampler for batch two
+        self.assertEqual(len(spy.updates), 1)
+        report = out.eval_report
+        self.assertEqual(report["final_train_reward"], first["reward"])
+        self.assertEqual((report["attempted_steps"], report["optimizer_updates"]), (2, 1))
+        self.assertEqual(report["context_skipped_prompts"], 2)
+
+    def test_a_partly_skipped_batch_and_an_all_wrong_batch_report_real_rewards(self) -> None:
+        records = [_image_record(0, size=64), _image_record(1, size=64), _text_record(0), _text_record(1)]
+        calls = iter(range(10_000))
+        patches = self._shrinking_sampler(lambda task: min(len(it["prompt_ids"]) for it in task.train_items if it["media"]) - 1) + [
+            mock.patch.object(GRPOTask, "_reward", lambda self, item, sample: float(next(calls) % 2))
+        ]
+        _, rec = self._run_patched(records, {**_config(max_steps=1), "batch_size": 4}, patches)
+        m = rec.metrics[0]
+        self.assertEqual(m["context_skipped"], 2.0)
+        self.assertEqual(m["reward"], 0.5)
+        self.assertEqual(m["optimizer_step"], 1.0)
+
+        with mock.patch.object(GRPOTask, "_reward", lambda self, item, sample: 0.0):
+            out, rec = self._run([_image_record(i) for i in range(4)], {**_config(max_steps=1, skip_zero_var=True), "batch_size": 4})
+        m = rec.metrics[0]
+        self.assertEqual(m["reward"], 0.0)  # sampled and scored: a real zero
+        self.assertEqual(m["context_skipped"], 0.0)
+        self.assertEqual(m["zero_var_skipped"], 1.0)
+        self.assertEqual(m["optimizer_step"], 0.0)
+        self.assertEqual(out.eval_report["final_train_reward"], 0.0)
+        self.assertEqual((out.eval_report["attempted_steps"], out.eval_report["optimizer_updates"]), (1, 0))
 
     def test_engine_invariants_image_grpo_relies_on(self) -> None:
         """Sampler and forward agree before an update, sampling sees the update, the initial

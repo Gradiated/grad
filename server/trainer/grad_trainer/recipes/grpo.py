@@ -264,6 +264,9 @@ class GRPOTask(TorchTask):
         self._last_train_reward: float | None = None
         self._kl_ref_sum = 0.0
         self._kl_ref_steps = 0
+        self._attempted_steps = 0
+        self._optimizer_updates = 0
+        self._context_skipped_prompts = 0
 
     def _encode_items(self, records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         needs_ref = self.settings.validator not in PROMPT_ONLY_VALIDATORS
@@ -446,11 +449,15 @@ class GRPOTask(TorchTask):
                 out.append(ids[-budget:])
         return out
 
-    def _sample(self, items: Sequence[dict[str, Any]], **kwargs: Any) -> list[list[dict[str, Any]] | None]:
-        """Sample each item with its own images; an item that no longer fits gets ``None``."""
+    def _sample(
+        self, items: Sequence[dict[str, Any]], **kwargs: Any
+    ) -> list[tuple[list[int], list[dict[str, Any]]] | None]:
+        """Sample each item with its own images. Returns, per item, the prompt tokens actually
+        sampled from (possibly left-truncated text) with its group, or ``None`` when the item no
+        longer fits. Callers score and train on exactly those tokens."""
         prompts = self._rollout_prompts(items)
         keep = [i for i, p in enumerate(prompts) if p is not None]
-        out: list[list[dict[str, Any]] | None] = [None] * len(items)
+        out: list[tuple[list[int], list[dict[str, Any]]] | None] = [None] * len(items)
         if keep:
             groups = self.engine.sample(
                 [prompts[i] for i in keep],
@@ -458,7 +465,7 @@ class GRPOTask(TorchTask):
                 **kwargs,
             )
             for i, group in zip(keep, groups):
-                out[i] = group
+                out[i] = (prompts[i], group)
         return out
 
     def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
@@ -470,8 +477,22 @@ class GRPOTask(TorchTask):
             temperature=self.settings.temperature,
             top_p=1.0,
         )
-        items = [it for it, g in zip(all_items, sampled) if g is not None]
-        groups = [g for g in sampled if g is not None]
+        rollouts = [(it, s[0], s[1]) for it, s in zip(all_items, sampled) if s is not None]
+        context_skipped = len(all_items) - len(rollouts)
+        self._attempted_steps += 1
+        self._context_skipped_prompts += context_skipped
+        if not rollouts:
+            # Nothing fit the active sampler: no samples, no update. Leave the reward
+            # unobserved (no key) so the last real training reward stands.
+            return {
+                "loss": 0.0,
+                "kl_ref": 0.0,
+                "clip_fraction": 0.0,
+                "grad_norm": 0.0,
+                "context_skipped": float(context_skipped),
+                "optimizer_step": 0.0,
+                "metered_tokens": 0.0,
+            }
 
         datums: list[Datum] = []
         all_rewards: list[float] = []
@@ -479,8 +500,7 @@ class GRPOTask(TorchTask):
         skipped_groups = 0
         metered_tokens = 0
 
-        for item, group in zip(items, groups):
-            prompt_ids = item["prompt_ids"]
+        for item, prompt_ids, group in rollouts:
             rewards: list[float] = []
             for sample in group:
                 comp_tokens = sample["tokens"]
@@ -500,8 +520,7 @@ class GRPOTask(TorchTask):
                     continue
                 datums.append(self._build_datum(prompt_ids, comp_tokens, sample["logprobs"], adv, item["media"]))
 
-        self._total_groups += len(items)
-        context_skipped = len(all_items) - len(items)
+        self._total_groups += len(rollouts)
         self._skipped_groups += skipped_groups
         mean_reward = sum(all_rewards) / len(all_rewards) if all_rewards else 0.0
         mean_tokens = sum(all_lengths) / len(all_lengths) if all_lengths else 0.0
@@ -559,13 +578,15 @@ class GRPOTask(TorchTask):
             clip_fraction = float(fb.get("clip_fraction", 0.0))
             self._kl_ref_sum += kl_ref
             self._kl_ref_steps += 1
+            self._optimizer_updates += 1
 
         return {
             "loss": loss_val,
             "reward": mean_reward,
             "kl_ref": kl_ref,
-            "zero_var_skipped": skipped_groups / len(items) if items else 0.0,
+            "zero_var_skipped": skipped_groups / len(rollouts),
             "context_skipped": float(context_skipped),
+            "optimizer_step": 1.0 if datums else 0.0,
             "mean_tokens": mean_tokens,
             "clip_fraction": clip_fraction,
             "grad_norm": grad_norm,
@@ -584,12 +605,14 @@ class GRPOTask(TorchTask):
         )
         rewards: list[float] = []
         lengths: list[int] = []
-        for item, group in zip(self.eval_items, groups):
-            if group is None:  # did not fit the active sampler: scored as a failure
+        context_failures = 0
+        for item, rollout in zip(self.eval_items, groups):
+            if rollout is None:  # did not fit the active sampler: scored as a failure
                 rewards.append(0.0)
                 lengths.append(0)
+                context_failures += 1
                 continue
-            sample = group[0]
+            sample = rollout[1][0]
             rewards.append(self._reward(item, sample))
             lengths.append(len(sample["tokens"]))
         mean_reward = sum(rewards) / len(rewards)
@@ -600,6 +623,8 @@ class GRPOTask(TorchTask):
                 "eval_reward": mean_reward,
                 "eval_pass_at_1": pass_at_1,
                 "eval_mean_tokens": sum(lengths) / len(lengths),
+                # Prompts that no longer fit the active sampler: in the denominator, scored 0.
+                "eval_context_failures": float(context_failures),
             },
         )
 
@@ -680,6 +705,9 @@ class GRPOTask(TorchTask):
             "truncated": self.truncated,
             "skipped_media_over_context": self.skipped_media_over_context,
             "rollout_media_skips": self.rollout_media_skips,
+            "context_skipped_prompts": self._context_skipped_prompts,
+            "attempted_steps": self._attempted_steps,
+            "optimizer_updates": self._optimizer_updates,
             "warnings": warnings,
         }
 
