@@ -1180,7 +1180,7 @@ class Runs(_Resource):
         return self._event_pages(run_id)
 
     def _event_pages(
-        self, run_id: str, deadline: float | None = None, on_resume: Callable[[], None] | None = None,
+        self, run_id: str, deadline: float | None = None, on_resume: Callable[[], bool] | None = None,
     ) -> Generator[RunEvent, None, None]:
         trail = CursorTrail(f"GET /v1/runs/{run_id}/events")
         cursor: str | None = None
@@ -1196,10 +1196,14 @@ class Runs(_Resource):
                 if event is not None:
                     yield event
             if on_resume is not None and page.get("status") in ("queued", "running"):
-                # The run may have resumed before a new phase was recorded.
-                on_resume()
-                return
-            nxt = trail.follow(page.get("next_cursor"), data)
+                if not on_resume():
+                    return
+                # The run finished again during the refresh. Drain the remaining
+                # history, including events appended after the old last page.
+                on_resume = None
+                nxt: str | None = trail.follow(page.get("next_cursor"), data, allow_empty=True) or page.get("tail_cursor")
+            else:
+                nxt = trail.follow(page.get("next_cursor"), data)
             if nxt is None:
                 return
             cursor = nxt
@@ -1390,10 +1394,24 @@ class Runs(_Resource):
         def terminal() -> bool:
             return run is not None and run.status in TERMINAL_RUN_STATUSES
 
-        def refresh_resumed() -> None:
+        def refresh_status() -> None:
+            # Reserve time for live events even if the optional status read stalls.
+            now = self._clock.monotonic()
+            refresh_by = now + min(self._client._transport.timeout, (deadline - now) / 2)
+            try:
+                with self._client._transport.poll_deadline(refresh_by, retry=False):
+                    current = self.get(run_id)
+            except (*TRANSIENT, PollExpired):
+                return
+            status_changed(current)
+
+        def refresh_resumed() -> bool:
             nonlocal run
-            run = None  # The old stop is no longer authoritative, even if the GET times out.
-            status_changed(self._poll_read(lambda: self.get(run_id), deadline, h.Backoff(poll_interval)))
+            if run is not None and run.status in {"completed", "failed", "cancelled"}:
+                return True
+            run = None
+            refresh_status()
+            return terminal()
 
         def wait_events() -> Iterator[RunEvent]:
             # Switch from SSE to finite history as soon as a GET reports a
@@ -1460,12 +1478,7 @@ class Runs(_Resource):
                         and on_status is not None
                         and (run is None or run.status not in {"completed", "failed", "cancelled"})
                     ):
-                        try:
-                            with self._client._transport.poll_deadline(deadline):
-                                current = self.get(run_id)
-                            status_changed(current)
-                        except TRANSIENT:
-                            pass
+                        refresh_status()
             except PollExpired as exc:
                 if run is None or run.status not in TERMINAL_RUN_STATUSES:
                     raise timed_out() from exc

@@ -65,6 +65,7 @@ struct Poller {
     start: Instant,
     delay: Duration,
     errors: u32,
+    retry_after: Option<Duration>,
 }
 
 impl Poller {
@@ -74,6 +75,7 @@ impl Poller {
             start: Instant::now(),
             delay: opts.interval,
             errors: 0,
+            retry_after: None,
         }
     }
 
@@ -88,27 +90,30 @@ impl Poller {
     }
 
     async fn read<T>(
-        &self,
+        &mut self,
         what: &str,
         id: &str,
         status: &str,
         request: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
-        let Some(remaining) = self.remaining() else {
-            return request.await;
+        let result = match self.remaining() {
+            Some(remaining) if remaining.is_zero() => {
+                return Err(self.timeout_error(what, id, status))
+            }
+            Some(remaining) => tokio::time::timeout(remaining, request)
+                .await
+                .map_err(|_| self.timeout_error(what, id, status))??,
+            None => request.await?,
         };
-        if remaining.is_zero() {
-            return Err(self.timeout_error(what, id, status));
-        }
-        tokio::time::timeout(remaining, request)
-            .await
-            .map_err(|_| self.timeout_error(what, id, status))?
+        self.errors = 0;
+        Ok(result)
     }
 
     /// Handle a poll error: Ok(()) to retry later, Err to give up.
     fn on_error(&mut self, e: Error) -> Result<()> {
         if e.is_transient() && self.errors < self.opts.max_transient_errors {
             self.errors += 1;
+            self.retry_after = e.api().and_then(|body| body.retry_after);
             Ok(())
         } else {
             Err(e)
@@ -116,13 +121,16 @@ impl Poller {
     }
 
     async fn sleep(&mut self) {
-        let mut d = self.delay;
+        // Jitter only the local backoff, then enforce the server's floor and wait deadline.
+        let jitter = 0.9 + util::unit_random() * 0.2;
+        let mut d = self
+            .delay
+            .mul_f64(jitter)
+            .max(self.retry_after.take().unwrap_or_default());
         if let Some(r) = self.remaining() {
             d = d.min(r);
         }
-        // +/-10% jitter keeps many waiters from polling in lockstep.
-        let jitter = 0.9 + util::unit_random() * 0.2;
-        tokio::time::sleep(d.mul_f64(jitter)).await;
+        tokio::time::sleep(d).await;
         self.delay = (self.delay * 2).min(self.opts.max_interval);
     }
 
@@ -1843,7 +1851,7 @@ impl Runs<'_> {
         mut on_event: impl FnMut(&RunEvent),
     ) -> Result<Run> {
         check_path_param("run id", id)?;
-        let poll = Poller::new(opts);
+        let mut poll = Poller::new(opts);
         let mut stream = self.events(id, true);
         let mut status = String::from("unknown");
         loop {

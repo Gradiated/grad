@@ -172,7 +172,7 @@ class Transport:
         from .deployed import Slots
 
         self._poll_slots = Slots()
-        self._poll_deadline: ContextVar[float | None] = ContextVar("poll_deadline", default=None)
+        self._poll_deadline: ContextVar[tuple[float | None, bool] | None] = ContextVar("poll_deadline", default=None)
         self.config = config
         self._login = CliLogin(config.base_url, config.profile, config.login_session) if config.login_session else None
         self.base_url = config.base_url
@@ -190,9 +190,9 @@ class Transport:
         )
 
     @contextmanager
-    def poll_deadline(self, deadline: float | None) -> Iterator[None]:
+    def poll_deadline(self, deadline: float | None, *, retry: bool = True) -> Iterator[None]:
         """Scope a wait to this caller, including retries through the generated client."""
-        token = self._poll_deadline.set(deadline)
+        token = self._poll_deadline.set((deadline, retry))
         try:
             yield
         finally:
@@ -365,7 +365,8 @@ class Transport:
         streaming: bool = False,
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
-        deadline = self._poll_deadline.get() if fileobj is None else None
+        scope = self._poll_deadline.get() if fileobj is None else None
+        deadline, retry = scope or (None, True)
         if deadline == float("inf"):
             deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
@@ -402,7 +403,7 @@ class Transport:
                         method, url, headers, body, timeout, deadline, login, token, replayable and rejected is None, streaming,
                     )
             except httpx.TransportError as exc:
-                if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
+                if retry and replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
                     self._retry_sleep(self._backoff(attempt, None), deadline)
                     attempt += 1
                     continue
@@ -423,7 +424,8 @@ class Transport:
                 resp.close()
             retry_after = parse_retry_after(resp.headers.get("retry-after"))
             if (
-                replayable
+                retry
+                and replayable
                 and not (resp.status_code == 429 and _problem_code(data) == "queue_limit")
                 and self._retry_status(method, resp.status_code, attempt, keyed=keyed, retry_after=retry_after)
             ):
