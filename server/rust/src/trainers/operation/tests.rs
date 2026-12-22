@@ -228,3 +228,22 @@ fn encoder_admission_preserves_possible_prefix_boundaries_and_control_characters
     batch["data"][1]["positive"] = json!("food");
     assert!(prepare("forward_backward", &t, &mut batch).is_err());
 }
+
+#[test]
+fn inkling_endpoint_preserves_user_stop_budget_while_loading() {
+    let mut t = trainer();
+    t["model"] = "thinkingmachines/inkling-2-mini".into();
+    let stops: Vec<_> = (0..16).map(|i| format!("stop{i}")).collect();
+    let mut req = json!({"prompts":[{"tokens":tokens(3)}],"max_tokens":5,"stop":stops});
+    let mut defaults = json!({"prompts":[{"tokens":tokens(3)}],"max_tokens":5});
+    prepare_submission("sample", &t, &mut defaults, Submission::Endpoint).unwrap();
+    assert_eq!(defaults["include_native_stops"], true);
+    let mut endpoint = req.clone();
+    prepare_submission("sample", &t, &mut endpoint, Submission::Endpoint).unwrap();
+    assert_eq!(endpoint["include_native_stops"], true);
+    assert_eq!(endpoint["stop"], json!(stops));
+    prepare_submission("sample", &t, &mut req, Submission::Client("sample")).unwrap();
+    assert!(req.get("include_native_stops").is_none());
+    req["stop"].as_array_mut().unwrap().push(json!("extra"));
+    assert!(prepare_submission("sample", &t, &mut req, Submission::Endpoint).is_err());
+}

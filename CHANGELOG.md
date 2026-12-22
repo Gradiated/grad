@@ -9,13 +9,15 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## [0.8.0] - 2026-12-22
 
+- Fine-tune Inkling 2 Mini with text SFT and export attention LoRA adapters ([#291](https://github.com/Gradiated/grad/pull/291)).
+
 - Group runs and trainers with `grad projects`. Workspaces with one project select it automatically. For multiple projects, use `grad projects link lab-1`, `--project lab-1` or `Grad(project="lab-1")` ([#290](https://github.com/Gradiated/grad/pull/290)).
 
 - Project names are lowercase slugs unique within a workspace. Artifact provenance includes `project_id`. If a project creation response is lost, check `grad projects list` before retrying ([#293](https://github.com/Gradiated/grad/pull/293)).
 
 - **Self-hosted upgrades from 0.7.x.** Upgrade the server first. The migration job runs pending migrations in sequence. For workspaces without projects, the upgrade assigns existing runs and trainers to `default-project`. Schedule a maintenance window for large databases because the 0043 backfill can block run, trainer and artifact requests. Upgrade all writers before creating a second project.
 
-- **Intermediate builds and interrupted upgrades.** If the database is on 0043–0045, drain processes using the old project or artifact schema before starting or retrying the upgrade. Migration 0046 removes `grad_projects.idempotency_key` and renames `grad_artifacts.source_project_id` to `project_id`. Existing project IDs and memberships stay intact. Grad adds numeric suffixes to resolve slug collisions. Match projects by ID in `grad projects list` before updating `grad.toml` or `GRAD_PROJECT`.
+- **Intermediate builds and interrupted upgrades.** If the database is on 0043–0045, save the output of `grad projects list` for each workspace before upgrading. Drain processes using the old project or artifact schema before starting or retrying the upgrade. Migration 0046 removes `grad_projects.idempotency_key` and renames `grad_artifacts.source_project_id` to `project_id`. Existing project IDs and memberships stay intact. Grad adds numeric suffixes to resolve slug collisions. Match the saved IDs to the new slugs in `grad projects list` before updating `grad.toml` or `GRAD_PROJECT`.
 
 - Cloud integrations that publish interactive trainer exports need [`artifacts:pin`](https://github.com/Gradiated/grad/blob/v0.8.0/docs/CLOUD_MODE.md#the-internal-listener) to create a verified serving copy. With `artifacts:read` alone, Grad returns the original upload ([#292](https://github.com/Gradiated/grad/pull/292)).
 
