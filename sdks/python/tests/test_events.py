@@ -296,6 +296,19 @@ class WaitEventsTests(unittest.TestCase):
             run = client.runs.wait(RID, on_status=lambda _: None, on_event=lambda _: None, progress=False)
         self.assertEqual(run.status, "completed")
 
+    def test_active_history_without_a_phase_reopens_live_following(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, sender, _ = make_client({
+            status: [run_with(status="stopped_budget"), run_with(status="queued")],
+            f"{status}/events": [{"status": "queued", "data": []}, sse_reply(frame(EVENTS[-1]))],
+        })
+        seen: list[str] = []
+        with client:
+            run = client.runs.wait(RID, timeout=5, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(seen, ["stopped_budget", "queued", "completed"])
+        self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+
     def test_resumed_run_replaces_an_earlier_budget_stop_before_timeout(self) -> None:
         status = f"GET /v1/runs/{RID}"
         client, sender, _ = make_client({

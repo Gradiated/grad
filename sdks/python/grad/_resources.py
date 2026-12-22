@@ -1179,7 +1179,9 @@ class Runs(_Resource):
             return self._follow_events(run_id, self._deadline(timeout))
         return self._event_pages(run_id)
 
-    def _event_pages(self, run_id: str, deadline: float | None = None) -> Generator[RunEvent, None, None]:
+    def _event_pages(
+        self, run_id: str, deadline: float | None = None, on_resume: Callable[[], None] | None = None,
+    ) -> Generator[RunEvent, None, None]:
         trail = CursorTrail(f"GET /v1/runs/{run_id}/events")
         cursor: str | None = None
         while True:
@@ -1193,6 +1195,10 @@ class Runs(_Resource):
                 event = run_event_from_api(raw, self._client)
                 if event is not None:
                     yield event
+            if on_resume is not None and page.get("status") in ("queued", "running"):
+                # The run may have resumed before a new phase was recorded.
+                on_resume()
+                return
             nxt = trail.follow(page.get("next_cursor"), data)
             if nxt is None:
                 return
@@ -1384,6 +1390,11 @@ class Runs(_Resource):
         def terminal() -> bool:
             return run is not None and run.status in TERMINAL_RUN_STATUSES
 
+        def refresh_resumed() -> None:
+            nonlocal run
+            run = None  # The old stop is no longer authoritative, even if the GET times out.
+            status_changed(self._poll_read(lambda: self.get(run_id), deadline, h.Backoff(poll_interval)))
+
         def wait_events() -> Iterator[RunEvent]:
             # Switch from SSE to finite history as soon as a GET reports a
             # terminal run. A budget/balance stop can resume during replay.
@@ -1394,7 +1405,7 @@ class Runs(_Resource):
                     # Even a server that ignores Accept and keeps streaming
                     # must not hold a known result for the full wait budget.
                     end = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
-                    events = self._event_pages(run_id, end)
+                    events = self._event_pages(run_id, end, refresh_resumed)
                 else:
                     events = self._follow_events(run_id, deadline, last_seq)
                 try:
@@ -1410,6 +1421,8 @@ class Runs(_Resource):
                         if terminal() != replay:
                             break
                     else:
+                        if replay and not terminal():
+                            continue
                         return
                 except TRANSIENT:
                     if not terminal():

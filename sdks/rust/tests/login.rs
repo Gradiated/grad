@@ -27,6 +27,19 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
             assert_eq!(auth, "Bearer grada_retry");
             return Reply::json(200, json!({"id":"run_retry","status":"completed"}));
         }
+        if r.path() == "/v1/artifact-imports/imp_1" {
+            return Reply::json(
+                200,
+                json!({"id":"imp_1","status":"completed","artifact_id":"art_1"}),
+            );
+        }
+        if r.path() == "/v1/artifacts/art_1" {
+            if auth == "Bearer grada_retry" {
+                return Reply::problem(401, "unauthorized", "expired");
+            }
+            assert_eq!(auth, "Bearer grada_recovered");
+            return Reply::json(200, json!({"id":"art_1","name":"model","version":"1"}));
+        }
         record.lock().unwrap().push(auth.to_owned());
         Reply::json(
             if matches!(
@@ -256,7 +269,11 @@ if [ ! -f "$XDG_CONFIG_HOME/attempted" ]; then
     sleep 0.2
     exit 1
 fi
-echo '{"access_token":"grada_retry","expires_in":300}'
+if [ -f "$XDG_CONFIG_HOME/recover" ]; then
+    echo '{"access_token":"grada_recovered","expires_in":300}'
+else
+    echo '{"access_token":"grada_retry","expires_in":300}'
+fi
 "#,
     )
     .unwrap();
@@ -282,6 +299,17 @@ echo '{"access_token":"grada_retry","expires_in":300}'
     let run = polling.runs().wait("run_retry", &wait).await.unwrap();
     assert_eq!(run.id, "run_retry");
     assert_eq!(server.count("GET", "/v1/runs/run_retry"), 1);
+
+    fs::write(home.join("outage"), "").unwrap();
+    fs::write(home.join("recover"), "").unwrap();
+    let artifact = polling
+        .artifacts()
+        .wait_import("imp_1", &wait)
+        .await
+        .unwrap();
+    assert_eq!(artifact.id, "art_1");
+    assert_eq!(server.count("GET", "/v1/artifact-imports/imp_1"), 1);
+    assert_eq!(server.count("GET", "/v1/artifacts/art_1"), 2);
 
     fs::remove_dir_all(home).unwrap();
     assert_eq!(

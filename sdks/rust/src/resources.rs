@@ -2106,11 +2106,16 @@ impl Artifacts<'_> {
                 .await
             {
                 Ok(job) => match (&job.status, &job.artifact_id) {
-                    (ArtifactImportStatus::Completed, Some(artifact)) => {
-                        return poll
+                    (ArtifactImportStatus::Completed, Some(artifact)) => loop {
+                        match poll
                             .read("artifact import", id, "completed", self.get(artifact))
                             .await
-                    }
+                        {
+                            Ok(result) => return Ok(result),
+                            Err(e) => poll.on_error(e)?,
+                        }
+                        poll.sleep().await;
+                    },
                     (ArtifactImportStatus::Completed | ArtifactImportStatus::Failed, _) => {
                         return Err(Error::ArtifactImportFailed(Box::new(job)))
                     }
