@@ -199,7 +199,7 @@ fn could_match_grad(pattern: &str) -> bool {
         Some('?' | '*' | '{') => &literal[..literal.len().saturating_sub(1)],
         _ => &literal[..],
     };
-    pattern.contains(['|', '\\']) || literal.starts_with("grad_") || "grad_".starts_with(literal)
+    pattern.contains(['|', '\\']) || literal.contains("grad_") || "grad_".starts_with(literal)
 }
 
 /// Grafana's interval variables and what mimirtool fills in for them before it
@@ -582,6 +582,8 @@ fn unchecked_reads_fail() {
         r#"grad_x unless {__name__!~"kube_.*"}"#,
         "sum(instance:grad_requests:rate5m)",
         r#"{"job:grad_x:rate5m"}"#,
+        r#"{__name__="instance:grad_requests:rate5m"}"#,
+        r#"{__name__=~"job:grad_.*"}"#,
     ] {
         assert!(series(promql).is_err(), "{promql}");
     }
