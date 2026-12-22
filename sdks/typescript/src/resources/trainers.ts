@@ -519,7 +519,8 @@ const MAX_SAMPLE_STREAM_RECONNECTS = 10;
 /** A definite refusal: the server answered 4xx (not 408/429), so the op was not created and its seq is free. */
 const isDefinite = (error: unknown): boolean =>
   (error instanceof APIError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) ||
-  error instanceof GradUsageError;
+  // Login renewal can fail on a retry after the first POST landed.
+  (error instanceof GradUsageError && error.code !== "login_unavailable");
 
 /**
  * A LoRA on one GPU worker that you drive op by op. Every op method returns an OpFuture at

@@ -43,8 +43,8 @@ func TestRenewalFallback(t *testing.T) {
 			}))
 			err := c.poll(ctx, newWaitConfig(nil), "login", func(ctx context.Context) (string, bool, error) {
 				token, err := login(ctx, "")
-				if err != nil && !definite(err) {
-					t.Fatal("pre-send failure consumed a sequence")
+				if err != nil && definite(err) {
+					t.Fatal("login failure on retry cannot rule out a previous POST")
 				}
 				return "", token != "", err
 			})

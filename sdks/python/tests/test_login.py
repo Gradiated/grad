@@ -434,6 +434,19 @@ class HelperTests(unittest.TestCase):
             with self.assertRaises(grad.GradConfigError):
                 login.token(deadline=time.monotonic() + 1)
 
+    def test_login_helper_does_not_inherit_loader_settings(self):
+        with (
+            patch.dict(os.environ, LD_LIBRARY_PATH=".", LD_PRELOAD="fixture", DYLD_INSERT_LIBRARIES="fixture"),
+            patch("grad._login_cli._find_cli", return_value=sys.executable),
+            patch("grad._login_cli.subprocess.Popen", side_effect=OSError) as popen,
+            self.assertRaises(OSError),
+        ):
+            _login_cli.exchange([], "fixture-session", time.monotonic() + 10, time.monotonic)
+
+        env = popen.call_args.kwargs["env"]
+        self.assertEqual(env["GRAD_SDK_PENDING_SESSION"], "fixture-session")
+        self.assertFalse(any(k.startswith(("LD_", "DYLD_")) for k in env))
+
     def test_cli_unavailable_status_permits_bounded_fallback(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         with (

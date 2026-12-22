@@ -289,6 +289,28 @@ class WaitEventsTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
 
+    def test_cancelling_worker_still_receives_live_events(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        final = run_with(status="cancelled", phase=None)
+        client, sender, _ = make_client({
+            status: run_with(status="cancelled", phase="stopping", finished_at=None),
+            f"{status}/events": sse_reply(frame({**EVENTS[-1], "run": final})),
+        })
+        seen: list[grad.RunEvent] = []
+        with client:
+            run = client.runs.wait(RID, on_status=lambda _: None, on_event=seen.append, progress=False, raise_on_failure=False)
+        self.assertIsNone(run.phase)
+        self.assertIsInstance(seen[-1], grad.CompletedEvent)
+        self.assertEqual(sender.sent[-1].headers.get("accept"), "text/event-stream")
+
+    def test_expired_optional_snapshot_still_opens_stream(self) -> None:
+        from grad._transport import PollExpired
+
+        client, _, _ = make_client({f"GET /v1/runs/{RID}/events": sse_reply(frame(EVENTS[-1]))})
+        with client, mock.patch.object(client.runs, "get", side_effect=PollExpired):
+            run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+
     def test_corrupt_initial_status_does_not_abort_event_delivery(self) -> None:
         status = f"GET /v1/runs/{RID}"
         client, _, _ = make_client({

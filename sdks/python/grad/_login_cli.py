@@ -255,7 +255,8 @@ def exchange(args: list[str], session: str, startup_deadline: float, authorize: 
     child = None
     confirming = False
     until = startup_deadline + HELPER_TIMEOUT
-    env = {**os.environ, "GRAD_SDK_PENDING_SESSION": session}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("LD_", "DYLD_"))}
+    env["GRAD_SDK_PENDING_SESSION"] = session
     for key in ("GRAD_SDK_SESSION", "GRADIATED_API_KEY", "GRAD_API_KEY"):
         env.pop(key, None)
     try:

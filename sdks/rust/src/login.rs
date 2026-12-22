@@ -164,7 +164,14 @@ fn start(args: [String; 2], session: String, deadline: Instant) -> io::Result<Ch
         if Instant::now() >= deadline {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
-        Command::new(cli)
+        let mut command = Command::new(cli);
+        for (key, _) in std::env::vars_os() {
+            let name = key.as_encoded_bytes();
+            if name.starts_with(b"LD_") || name.starts_with(b"DYLD_") {
+                command.env_remove(key);
+            }
+        }
+        command
             .arg("__sdk-credential")
             .args(&args)
             .arg("--confirm")

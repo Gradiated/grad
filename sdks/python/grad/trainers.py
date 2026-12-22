@@ -44,6 +44,7 @@ import httpx
 from ._errors import (
     APIConnectionError,
     GradAPIError,
+    GradConfigError,
     GradError,
     InvalidResponseError,
     LoginUnavailable,
@@ -1775,7 +1776,8 @@ class TrainerSession(APIObject):
             payload = {"seq": seq, **body}
             try:
                 op = send(self.id, payload)
-            except (GradAPIError, APIConnectionError) as exc:
+            except (GradAPIError, APIConnectionError, GradConfigError) as exc:
+                # Login renewal can fail on a retry after the first POST landed.
                 if _definite(exc):  # refused: nothing was created and the seq is still free
                     if getattr(exc, "code", None) == "seq_conflict":
                         self._seq = None  # another sender (or a lost POST) moved next_seq: re-read it next time

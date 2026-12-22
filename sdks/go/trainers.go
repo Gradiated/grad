@@ -1564,16 +1564,13 @@ func (t *Trainer) send() {
 // definite reports a refusal the server answered (4xx other than 408/429): the op was not
 // created and its seq is still free.
 func definite(err error) bool {
-	// Renewal failed before sending the op, so its sequence is still free.
-	if errors.Is(err, errTemporaryLogin) {
-		return true
-	}
 	var api *APIError
 	if errors.As(err, &api) {
 		return api.Status >= 400 && api.Status < 500 && api.Status != http.StatusRequestTimeout && api.Status != http.StatusTooManyRequests
 	}
 	var gerr *GradError
-	return errors.As(err, &gerr) && gerr.Status == 0 && !isTransient(err) && gerr.Code != "aborted"
+	// Login renewal can fail on a retry after the first POST landed.
+	return errors.As(err, &gerr) && gerr.Status == 0 && !isTransient(err) && gerr.Code != "aborted" && gerr.Code != "login_unavailable"
 }
 
 func (t *Trainer) post(ctx context.Context, typ string, body func(seq int) (any, error), f settler) {

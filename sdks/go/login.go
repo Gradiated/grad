@@ -346,6 +346,9 @@ func (out *loginOutput) run(ctx context.Context, baseURL, profile, session strin
 	cmd.Env = []string{"GRAD_SDK_PENDING_SESSION=" + session}
 	for _, entry := range os.Environ() {
 		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "LD_") || strings.HasPrefix(key, "DYLD_") {
+			continue
+		}
 		switch strings.ToUpper(key) {
 		case EnvAPIKey, EnvAPIKeyAlt, "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION":
 			continue
