@@ -1,4 +1,8 @@
 //! Exercise the real metrics listener and KEDA queue projection over PostgreSQL.
+use promql_parser::{
+    label::MatchOp,
+    parser::{parse, Expr, VectorSelector},
+};
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
@@ -181,39 +185,10 @@ fn render(root: &Path, templates: &[&str]) -> Vec<Value> {
         .collect()
 }
 
-/// PromQL without its `#` comments, which run to the end of a line outside a
-/// string. Strings keep their text.
-fn without_comments(promql: &str) -> String {
-    let (mut out, mut quote, mut escaped, mut comment) = (String::new(), None, false, false);
-    for c in promql.chars() {
-        if comment {
-            comment = c != '\n';
-        } else if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' && q != '`' {
-                escaped = true;
-            } else if c == q {
-                quote = None;
-            }
-        } else if c == '#' {
-            comment = true;
-            continue;
-        } else if matches!(c, '"' | '\'' | '`') {
-            quote = Some(c);
-        }
-        if !comment {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Whether a `__name__` regex (quotes included) might match a `grad_` name.
-/// Prometheus anchors it, so one that starts with another literal can't, as
-/// long as it has no alternation.
-fn could_match_grad(quoted: &str) -> bool {
-    let pattern = &quoted[1..quoted.len() - 1];
+/// Whether a `__name__` regex might match a `grad_` name. Prometheus anchors
+/// it, so one that starts with another literal can't, as long as it has no
+/// alternation or escape.
+fn could_match_grad(pattern: &str) -> bool {
     let literal: String = pattern
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == ':')
@@ -224,139 +199,91 @@ fn could_match_grad(quoted: &str) -> bool {
         Some('?' | '*' | '{') => &literal[..literal.len().saturating_sub(1)],
         _ => &literal[..],
     };
-    // An escape could spell `|` or anything else, so it isn't screened.
     pattern.contains(['|', '\\']) || literal.starts_with("grad_") || "grad_".starts_with(literal)
 }
 
-/// The `grad_` series a PromQL query reads: every `grad_` name outside `#`
-/// comments, so a quoted `{"grad_x"}` and `__name__="grad_x"` count. Label
-/// matchers' values don't, nor a negative `__name__` matcher's, nor grad's API
-/// keys (`grad_` and 48 hex digits) and endpoint tokens (`grad_ep_` and 64).
-/// It's an error when a name can't be checked: a `__name__` regex that might
-/// match a `grad_` name, an escape in a quoted name, or a Grafana variable
-/// anywhere but a range or offset.
-fn series(promql: &str) -> Result<Vec<String>, &'static str> {
-    let promql = without_comments(promql);
-    let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
-    let strings = Regex::new(literal).unwrap();
-    // Patterns run on a copy with each string's contents blanked, so they match
-    // only outside strings; the text comes from the same span of the original.
-    let mask = |text: &str| {
-        let mut masked = text.to_owned();
-        for string in strings.find_iter(text) {
-            let inside = string.start() + 1..string.end() - 1;
-            masked.replace_range(inside.clone(), &" ".repeat(inside.len()));
+/// Grafana's interval variables and what mimirtool fills in for them before it
+/// parses a dashboard query (grafana/mimir, pkg/mimirtool/analyze/grafana.go).
+const GRAFANA_INTERVALS: &[(&str, &str)] = &[
+    ("$__rate_interval", "15s"),
+    ("$__interval", "5m"),
+    ("$__range", "1d"),
+    ("$__auto", "5m"),
+    ("$rate_interval", "15s"),
+    ("$interval", "5m"),
+    ("$resolution", "5s"),
+];
+
+/// Every selector in a parsed query.
+fn selectors<'a>(expr: &'a Expr, found: &mut Vec<&'a VectorSelector>) {
+    match expr {
+        Expr::Aggregate(e) => {
+            selectors(&e.expr, found);
+            if let Some(param) = &e.param {
+                selectors(param, found);
+            }
         }
-        masked
-    };
-    // A label name is an identifier or, in Prometheus 3, any string literal.
-    let label = format!(r"[A-Za-z_][A-Za-z0-9_]*|{literal}");
-    let matcher = Regex::new(&format!(r"({label})\s*(=~|!~|!=|=)\s*({literal})")).unwrap();
-    // A string literal without its delimiters.
-    let inside = |quoted: &str| quoted[1..quoted.len() - 1].to_owned();
-    // Prometheus 3 reads a quoted name whole (`{"grad_x.y"}`, `__name__="grad_x.y"`).
-    let quoted = |value: &str| {
-        let value = inside(value);
-        value.starts_with("grad_").then_some(value)
-    };
-    // Grafana fills in `$var`, `${var}` and `[[var]]` before Prometheus sees
-    // the query, so a series name built from one can't be checked.
-    let templated = "write a series name without template variables";
-    // Grafana's variable syntax, not a regex's `$` anchor.
+        Expr::Unary(e) => selectors(&e.expr, found),
+        Expr::Binary(e) => {
+            selectors(&e.lhs, found);
+            selectors(&e.rhs, found);
+        }
+        Expr::Paren(e) => selectors(&e.expr, found),
+        Expr::Subquery(e) => selectors(&e.expr, found),
+        Expr::VectorSelector(vs) => found.push(vs),
+        Expr::MatrixSelector(ms) => found.push(&ms.vs),
+        Expr::Call(call) => call.args.args.iter().for_each(|arg| selectors(arg, found)),
+        Expr::NumberLiteral(_) | Expr::StringLiteral(_) | Expr::Extension(_) => {}
+    }
+}
+
+/// The `grad_` series a PromQL query reads, parsed as Prometheus does. Grafana's
+/// interval variables get mimirtool's stand-in values first; any other
+/// variable fails to parse. A selector names its series by its metric or by
+/// `__name__="…"`, quoted Prometheus 3 names included. It's an error when that
+/// can't be checked: a selector that names none, a `__name__` regex that might
+/// match a `grad_` name, a variable in a name, or a series recorded from a grad
+/// metric (`job:grad_x:rate5m`), which depends on rules this check can't see.
+fn series(promql: &str) -> Result<Vec<String>, String> {
+    let mut query = promql.to_owned();
+    for (variable, value) in GRAFANA_INTERVALS {
+        query = query.replace(variable, value);
+    }
+    let expr = parse(&query).map_err(|e| format!("can't parse it as PromQL: {e}"))?;
+    let mut found = Vec::new();
+    selectors(&expr, &mut found);
     let variable = Regex::new(r"\$\{|\$[A-Za-z_]|\[\[[A-Za-z_]").unwrap();
-    let template = |name: &str| variable.is_match(name);
-    // An escape could spell any name, so a quoted name may not use one.
-    let escaped = "write a quoted series name without escapes";
-    let (mut names, mut code, mut last) = (Vec::new(), String::new(), 0);
-    // A selector reads the series it names: a metric before its braces, a
-    // quoted name inside, or a positive `__name__` matcher. One with none of
-    // these (`{job="x"}`, `{__name__!~"kube_.*"}`) reads every series.
-    let masked = mask(&promql);
-    let named = Regex::new(&format!(
-        r#"(^|[{{,])\s*({literal})\s*([,}}]|$)|(__name__|"__name__"|'__name__'|`__name__`)\s*=~?\s*["'`]"#
-    ))
-    .unwrap();
-    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&masked) {
-        let before = masked[..selector.start()].trim_end();
-        let variable = before.ends_with('$');
-        let metric = before.ends_with(|c: char| c.is_ascii_alphanumeric() || "_:".contains(c));
-        let inner = &promql[selector.start() + 1..selector.end() - 1];
-        if !variable && !metric && !named.is_match(inner) {
-            return Err("name the series a selector reads");
-        }
-    }
-    for found in matcher.captures_iter(&masked) {
-        let text = |i| &promql[found.get(i).unwrap().range()];
-        let (label, op, value) = (text(1), &found[2], text(3));
-        // An escape could spell `__name__`, so a quoted label name can't use one.
-        if label.contains('\\') {
-            return Err("write a quoted label name without escapes");
-        }
-        let quoted_label = label.starts_with(['"', '\'', '`']);
-        let name = if quoted_label {
-            inside(label)
-        } else {
-            label.to_owned()
-        } == "__name__";
-        match (name, op) {
-            // Grafana expands a variable in the regex before Prometheus sees it.
-            (true, "=~") if template(&inside(value)) => return Err(templated),
-            (true, "=~") if could_match_grad(value) => {
-                return Err("match a grad_ series by its exact __name__, not by regex")
+    let mut names = Vec::new();
+    for vs in found {
+        let mut named = vs.name.is_some();
+        names.extend(vs.name.clone());
+        let matchers = vs.matchers.matchers.iter();
+        let matchers = matchers.chain(vs.matchers.or_matchers.iter().flatten());
+        for matcher in matchers.filter(|m| m.name == "__name__") {
+            if variable.is_match(&matcher.value) {
+                return Err("write a series name without template variables".into());
             }
-            (true, "=") if value.contains('\\') => return Err(escaped),
-            (true, "=") if template(&inside(value)) => return Err(templated),
-            (true, "=") => names.extend(quoted(value)),
-            _ => {}
-        }
-        let all = found.get(0).unwrap();
-        code.push_str(&promql[last..all.start()]);
-        last = all.end();
-    }
-    code.push_str(&promql[last..]);
-    // With the matchers gone, a quoted string left in a selector's braces is
-    // its name, wherever it sits.
-    for selector in Regex::new(r"\{[^{}]*\}").unwrap().find_iter(&mask(&code)) {
-        for name in strings.find_iter(&code[selector.range()]) {
-            if name.as_str().contains('\\') {
-                return Err(escaped);
+            match &matcher.op {
+                MatchOp::Equal => {
+                    named = true;
+                    names.push(matcher.value.clone());
+                }
+                MatchOp::Re(_) if could_match_grad(&matcher.value) => {
+                    return Err("match a grad_ series by its exact __name__, not by regex".into());
+                }
+                MatchOp::Re(_) => named = true,
+                MatchOp::NotEqual | MatchOp::NotRe(_) => {}
             }
-            if template(&inside(name.as_str())) {
-                return Err(templated);
-            }
-            names.extend(quoted(name.as_str()));
+        }
+        // `{job="x"}` or `{__name__!~"kube_.*"}` reads every series.
+        if !named {
+            return Err("name the series a selector reads".into());
         }
     }
-    let code = strings.replace_all(&code, "\"\"");
-    // Label names in grouping clauses aren't series.
-    let grouping = r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)";
-    let code = Regex::new(grouping).unwrap().replace_all(&code, "$1()");
-    // A variable in a range (`[$__rate_interval]`) or an offset is fine.
-    // Anywhere else it could be or build a series name, which can't be checked.
-    let code = Regex::new(r"\[\[([A-Za-z0-9_:]+)\]\]")
-        .unwrap()
-        .replace_all(&code, "$$$1");
-    let code = Regex::new(r"\[[^\[\]]*\]")
-        .unwrap()
-        .replace_all(&code, "[]");
-    let offset = r"\boffset\s+-?\$\{?[A-Za-z0-9_:]+\}?";
-    let code = Regex::new(offset).unwrap().replace_all(&code, "offset");
-    if variable.is_match(&code) {
-        return Err(templated);
+    if names.iter().any(|name| name.contains(":grad_")) {
+        return Err("read grad-server's series, not one recorded from them".into());
     }
-    let credential = Regex::new(r"^grad_(?:[0-9a-f]{48}|ep_[0-9a-f]{64})$").unwrap();
-    // Whole identifiers, so `grad_` counts. A series recorded from a grad
-    // metric (`job:grad_x:rate5m`) depends on rules this check can't see.
-    let identifier = Regex::new(r"[A-Za-z_:][A-Za-z0-9_:]*").unwrap();
-    for name in identifier.find_iter(&code).map(|m| m.as_str()) {
-        if name.contains(":grad_") {
-            return Err("read grad-server's series, not one recorded from them");
-        }
-        if name.starts_with("grad_") {
-            names.push(name.to_owned());
-        }
-    }
-    names.retain(|name| !credential.is_match(name));
+    names.retain(|name| name.starts_with("grad_"));
     Ok(names)
 }
 
@@ -500,13 +427,29 @@ fn referenced() -> BTreeMap<String, BTreeSet<String>> {
             let query = &variable["query"];
             let query = query["query"].as_str().or(query.as_str());
             let query = query.unwrap_or_else(|| missing(&place));
-            // `metrics(regex)` lists series by a name regex, which can't be checked.
-            let listing = query.trim_start().starts_with("metrics(");
-            assert!(
-                !listing,
-                "{file} ({place}): name the series, not metrics(…)"
-            );
-            read(file, &place, query);
+            // Grafana's query functions, read as mimirtool reads them.
+            let query = query.trim();
+            let call = |name: &str| {
+                let args = query.strip_prefix(name)?.trim_start().strip_prefix('(')?;
+                args.strip_suffix(')')
+            };
+            if let Some(args) = call("label_values") {
+                // `label_values(label)` reads no series; `label_values(query, label)`
+                // reads its query.
+                if let Some((series, _label)) = args.rsplit_once(',') {
+                    read(file, &place, series);
+                }
+            } else if let Some(expr) = call("query_result") {
+                read(file, &place, expr);
+            } else {
+                // `metrics(regex)` lists series by a name regex, which can't be checked.
+                let listing = call("metrics").is_some();
+                assert!(
+                    !listing,
+                    "{file} ({place}): name the series, not metrics(…)"
+                );
+                read(file, &place, query);
+            }
         }
     }
     for annotation in dashboard["annotations"]["list"]
@@ -597,96 +540,57 @@ fn check_references(refs: &BTreeMap<String, BTreeSet<String>>, scrape: &str) {
 }
 
 #[test]
-fn every_grad_name_is_a_read_but_label_values_and_credentials() {
+fn series_are_read_from_selectors() {
     let read = |promql| series(promql).unwrap();
-    let quoted = r#"sum({"grad_jobs_open", kind="train"})"#;
-    assert_eq!(read(quoted), ["grad_jobs_open"]);
-    let by_name = r#"{__name__="grad_jobs"} or {__name__="up"} unless {__name__!="grad_old"}"#;
-    assert_eq!(read(by_name), ["grad_jobs"]);
-    let labels = r#"grad_jobs{job="grad_api", path=~"/v1/grad_jobs/.*", "app"!="grad_x"}"#;
-    assert_eq!(read(labels), ["grad_jobs"]);
-    let grouping =
-        r#"sum by (grad_pool) (grad_jobs{grad_ws="$grad_ws"}) / on(grad_pool) group_left(grad_x)"#;
-    assert_eq!(read(grouping), ["grad_jobs"]);
-    let key = r#"label_replace(grad_jobs, "key", "grad_0123456789abcdef0123456789abcdef0123456789abcdef", "", "")"#;
-    assert_eq!(read(key), ["grad_jobs"]);
-    assert!(series(r#"{__name__=~"gr.d_jobs_open"}"#).is_err());
-    assert!(series(r#"{__name__=~"kube_.*|grad_x"}"#).is_err());
-    assert!(series(r#"{__name__=~"kube_pod_info${extra:raw}"}"#).is_err());
-    assert_eq!(read("sum(grad_)"), ["grad_"]);
-    assert_eq!(read(r#"{__name__="grad_jobs_open$"}"#), ["grad_jobs_open$"]);
-    assert!(series("sum(instance:grad_requests:rate5m)").is_err());
-    assert_eq!(read(r#"{__name__=~"kube_.*$"}"#), Vec::<String>::new());
+    let structure = r#"sum by (grad_pool) (grad_jobs{grad_ws="grad_api"}) / on(grad_pool) group_left(grad_x) grad_y"#;
+    assert_eq!(read(structure), ["grad_jobs", "grad_y"]);
+    let quoted = r#"{"grad_jobs_open", kind="train"} or {kind="train", "grad_jobs.extra"}"#;
+    assert_eq!(read(quoted), ["grad_jobs_open", "grad_jobs.extra"]);
+    let by_name = r#"{__name__="grad_jobs"} or {__name__="up"} or {"__name__"="grad_q"}"#;
+    assert_eq!(read(by_name), ["grad_jobs", "grad_q"]);
+    let strings = r#"label_replace(grad_jobs, "grad_pool", "$1", "k", "(.*)")"#;
+    assert_eq!(read(strings), ["grad_jobs"]);
+    let intervals = "rate(grad_a[$__rate_interval]) + rate(grad_b[5m] offset -1h)";
+    assert_eq!(read(intervals), ["grad_a", "grad_b"]);
+    assert_eq!(
+        read("max(grad_a) # was grad_b\n+ grad_c"),
+        ["grad_a", "grad_c"]
+    );
+    assert_eq!(
+        read(r#"{__name__=~"kube_deployment_.*$"}"#),
+        Vec::<String>::new()
+    );
     assert_eq!(
         read(r#"{__name__=~"kube_[[:alpha:]]+_total"}"#),
         Vec::<String>::new()
     );
-    assert!(series(r#"count by (__name__) ({__name__!~"kube_.*"})"#).is_err());
-    assert!(series(r#"sum({namespace="x"})"#).is_err());
-    assert_eq!(
-        read(r#"{"grad_a", job="x"} + {job="x", __name__="grad_b"}"#),
-        ["grad_b", "grad_a"]
-    );
-    assert!(series(r#"{"__name__"=~"grad_jobs_open(a)"}"#).is_err());
-    assert!(series(r#"{__name__=~"up\x7cgrad_jobs_openn"}"#).is_err());
-    assert!(series(r#"{__name__="\x67rad_x"}"#).is_err());
-    assert!(series(r#"{"\x67rad_y"}"#).is_err());
-    assert!(series(r#"{"__n\x61me__"=~"grad_.*"}"#).is_err());
-    for templated in [
+}
+
+#[test]
+fn unchecked_reads_fail() {
+    for promql in [
+        r#"{__name__=~"gr.d_jobs_open"}"#,
+        r#"{"__name__"=~"grad_.*"}"#,
+        r#"{__name__=~"up\x7cgrad_jobs_openn"}"#,
+        r#"{__name__=~"kube_pod_info${extra:raw}"}"#,
         r#"{"grad_${kind}"}"#,
         "sum(grad_${kind})",
-        "rate(grad_$kind[5m])",
-        "sum(grad_[[kind]])",
         "sum(${prefix}_jobs_open)",
-        r#"{"${ns}_jobs_open"}"#,
         "sum([[metric]])",
+        r#"sum({namespace="x"})"#,
+        r#"grad_jobs or {job="x"}"#,
+        r#"grad_x unless {__name__!~"kube_.*"}"#,
+        "sum(instance:grad_requests:rate5m)",
+        r#"{"job:grad_x:rate5m"}"#,
     ] {
-        assert!(series(templated).is_err(), "{templated}");
+        assert!(series(promql).is_err(), "{promql}");
     }
-    let inner = r#"{"grad_jobs_open'team'='ops'"}"#;
-    assert_eq!(read(inner), ["grad_jobs_open'team'='ops'"]);
-    assert_eq!(
-        read(r#"grad_jobs_open{"'__name__'"="grad_queue"}"#),
-        ["grad_jobs_open"]
-    );
-    let quoted = r#"grad_jobs{'service.name'="grad_api", `__name__`!="grad_old"}"#;
-    assert_eq!(read(quoted), ["grad_jobs"]);
-    assert_eq!(
-        read(r#"sum({"grad_queue{legacy}"})"#),
-        ["grad_queue{legacy}"]
-    );
-    let ranges = "rate(grad_a[$__rate_interval]) + rate(grad_b[[[interval]]] offset $shift)";
-    assert_eq!(read(ranges), ["grad_a", "grad_b"]);
-    let json = r#"label_replace(grad_jobs, "j", '{"state":"grad_ready"}', "", "")"#;
-    assert_eq!(read(json), ["grad_jobs"]);
-    let later = r#"{kind="train", "grad_jobs_openn"} or {"grad_a", job="x", "grad_b"}"#;
-    assert_eq!(read(later), ["grad_jobs_openn", "grad_a", "grad_b"]);
-    let labels =
-        r#"sum by ("grad_pool") (label_replace(grad_jobs, "grad_pool", "$1", "k", "(.*)"))"#;
-    assert_eq!(read(labels), ["grad_jobs"]);
-    assert_eq!(read("sum(grad_jobs) by ([[grad_group]])"), ["grad_jobs"]);
-    let dotted = r#"{"grad_jobs_open.extra", kind="train"} or {__name__="grad_x.y"}"#;
-    assert_eq!(read(dotted), ["grad_x.y", "grad_jobs_open.extra"]);
-    assert!(series(r#"{__name__=~"g?kube_.*"}"#).is_err());
-    assert_eq!(
-        read(r#"{__name__=~"kube_deployment_.*"}"#),
-        Vec::<String>::new()
-    );
-    assert!(series(r#"{"__name__"=~"grad_.*"}"#).is_err());
 }
 
 #[test]
 fn a_summary_counts_by_sum_and_count() {
     let scrape = "# TYPE grad_x_seconds summary\ngrad_x_seconds_sum 1\ngrad_x_seconds_count 2\n";
     assert!(typed_without_samples(scrape).is_empty());
-}
-
-#[test]
-fn promql_comments_are_not_reads() {
-    let promql =
-        "max(grad_a) # was grad_b\nsum(grad_c{path=\"/#\"}) # grad_d\n`#` 'it\\'s #' # grad_e";
-    let kept = "max(grad_a) \nsum(grad_c{path=\"/#\"}) \n`#` 'it\\'s #' ";
-    assert_eq!(without_comments(promql), kept);
 }
 
 #[tokio::test]
