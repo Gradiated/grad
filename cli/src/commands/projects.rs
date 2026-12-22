@@ -5,7 +5,11 @@ use crate::{
     tui::inline::sanitize_inline_text,
 };
 use grad_sdk::projects::{Project, ProjectList};
-use std::{env, fs, io::Write, path::Path};
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::Path,
+};
 use toml_edit::DocumentMut;
 
 fn name(value: &str) -> CliResult<String> {
@@ -19,37 +23,45 @@ fn name(value: &str) -> CliResult<String> {
 }
 
 fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
-    if file.is_symlink() || (file.try_exists()? && !file.is_file()) {
-        return Err(CliError::usage("grad.toml must be a regular file."));
-    }
-    if !file.try_exists()? {
-        return Ok(None);
+    let meta = match file.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) if discover => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() || meta.len() > 65536 {
+        if discover {
+            return Ok(None);
+        }
+        return Err(CliError::usage(
+            "grad.toml must be a regular file up to 64 KiB.",
+        ));
     }
     let invalid = || {
-        if discover {
-            Ok(None)
-        } else {
-            Err(CliError::usage(format!(
-                "Invalid {}. Expected [project] with a name.",
-                file.display()
-            )))
-        }
+        CliError::usage(format!(
+            "Invalid {}. Expected TOML with an optional [project] table and a string name.",
+            file.display()
+        ))
     };
-    if file.metadata()?.len() > 65536 {
-        return invalid();
-    }
-    let Ok(doc) = fs::read_to_string(file)?.parse::<DocumentMut>() else {
-        return invalid();
+    let doc = match fs::read_to_string(file) {
+        Ok(text) => text.parse::<DocumentMut>(),
+        Err(_) if discover => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
-    if doc
-        .get("project")
-        .and_then(|p| p.get("name"))
-        .and_then(|v| v.as_str())
-        .is_none()
-    {
-        return invalid();
+    let doc = match doc {
+        Ok(doc) => doc,
+        Err(_) if discover => return Ok(None),
+        Err(_) => return Err(invalid()),
+    };
+    let project = doc.get("project");
+    if project.is_some_and(|p| !p.is_table_like()) {
+        return Err(invalid());
     }
-    Ok(Some(doc))
+    match project.and_then(|p| p.get("name")) {
+        Some(value) if !value.is_str() => Err(invalid()),
+        None if discover => Ok(None),
+        _ => Ok(Some(doc)),
+    }
 }
 
 pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Option<String>> {
@@ -85,17 +97,30 @@ fn link(project: &Project) -> CliResult {
     let existing = read(file, false)?;
     let replace = existing.is_some();
     let mut doc = existing.unwrap_or_default();
-    if !replace {
+    if !doc.contains_key("project") {
         doc["project"] = toml_edit::table();
     }
     doc["project"]["name"] = toml_edit::value(&project.name);
     let mut tmp = tempfile::NamedTempFile::new_in(".")?;
-    tmp.write_all(doc.to_string().as_bytes())?;
+    let contents = doc.to_string();
+    if contents.len() > 65536 {
+        return Err(CliError::usage("Linked grad.toml would exceed 64 KiB."));
+    }
+    tmp.write_all(contents.as_bytes())?;
     if replace {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = file.metadata()?.permissions().mode() & 0o777;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let original = file.metadata()?;
+            if tmp.as_file().metadata()?.gid() != original.gid() {
+                rustix::fs::fchown(
+                    &tmp,
+                    None,
+                    Some(rustix::process::Gid::from_raw(original.gid())),
+                )
+                .map_err(io::Error::from)?;
+            }
+            let mode = original.permissions().mode() & 0o777;
             tmp.as_file()
                 .set_permissions(fs::Permissions::from_mode(mode))?;
         }
@@ -107,13 +132,38 @@ fn link(project: &Project) -> CliResult {
 }
 
 pub fn resolve(index: &ProjectList, value: &str) -> CliResult<Project> {
-    let [project] = index.projects.as_slice() else {
-        return Err(CliError::usage(format!(
-            "Project '{}' not found in this workspace. Check grad projects list or use grad projects create.",
-            sanitize_inline_text(value)
-        )));
+    // Older servers can ignore the filter. Only trust server-side case
+    // matching when the response confirms which name was requested.
+    let project = match index.projects.as_slice() {
+        [project] if index.matched_name.as_deref() == Some(value.trim()) => Some(project),
+        _ => index.projects.iter().find(|p| p.name == value.trim()),
     };
-    Ok(project.clone())
+    project.cloned().ok_or_else(|| CliError::usage(format!(
+        "Project '{}' not found in this workspace. Check grad projects list or use grad projects create.",
+        sanitize_inline_text(value)
+    )))
+}
+
+pub async fn submission(
+    ctx: &Ctx,
+    client: &grad_sdk::Client,
+    explicit: Option<String>,
+    entry: Option<&Path>,
+) -> CliResult<Option<String>> {
+    let implicit = explicit.is_none();
+    let Some(value) = selection(explicit, entry)? else {
+        return Ok(None);
+    };
+    match client.projects().list_named(Some(&value)).await {
+        Ok(index) => Ok(Some(resolve(&index, &value)?.name)),
+        Err(e) if implicit && matches!(e.status(), 404 | 501) => {
+            ctx.out.warn("This server does not support projects. Ignoring the folder or environment selection.");
+            Ok(None)
+        }
+        // A write-only token cannot list projects. Let the server validate the name on submission.
+        Err(e) if e.status() == 403 => Ok(Some(value)),
+        Err(e) => Err(e.into()),
+    }
 }
 
 pub async fn execute(ctx: &Ctx, action: ProjectsCmd) -> CliResult {

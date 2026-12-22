@@ -424,7 +424,7 @@ CreateTrainerEndpointTokenRequest = TypedDict(
 CreateTrainerRequest = TypedDict(
     "CreateTrainerRequest",
     {
-        "project": "NotRequired[str]",
+        "project": "NotRequired[str | None]",
         "model": "NotRequired[str]",
         "mode": "NotRequired[TrainerMode]",
         "from_artifact": "NotRequired[str]",
@@ -1416,7 +1416,7 @@ PlanEvalResponse = TypedDict(
 PlanRunRequest = TypedDict(
     "PlanRunRequest",
     {
-        "project": "NotRequired[str]",
+        "project": "NotRequired[str | None]",
         "dataset": "str",
         "name": "str",
         "recipe": "RecipeSpec",
@@ -1557,6 +1557,7 @@ Project = TypedDict(
 ProjectList = TypedDict(
     "ProjectList",
     {
+        "matched_name": "NotRequired[str]",
         "projects": "list[Project]",
     },
 )
@@ -3418,7 +3419,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PpoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "Problem": frozenset({"code", "detail", "integrations", "request_id", "status", "title", "type", "used_by"}),
     "Project": frozenset({"id", "name"}),
-    "ProjectList": frozenset({"projects"}),
+    "ProjectList": frozenset({"matched_name", "projects"}),
     "PromoteCheckpointRequest": frozenset({"name"}),
     "PromoteModelVersion": frozenset({"version_id"}),
     "PublishModelVersion": frozenset({"artifact", "name"}),

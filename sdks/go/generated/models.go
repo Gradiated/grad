@@ -3591,7 +3591,9 @@ type Project struct {
 
 // ProjectList is generated from the OpenAPI schema.
 type ProjectList struct {
-	Projects []Project `json:"projects"`
+	// MatchedName The requested name when Grad applied the case-insensitive name filter.
+	MatchedName *string   `json:"matched_name,omitempty"`
+	Projects    []Project `json:"projects"`
 }
 
 // PromoteCheckpointRequest is generated from the OpenAPI schema.

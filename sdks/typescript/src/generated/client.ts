@@ -192,6 +192,7 @@ export const CODEC: CodecTable = {
   "PostEvalScoresRequest": { o: [["scores", "scores", { a: { o: [["outputId", "output_id", 0]] } }]] },
   "PostEvalScoresResponse": { o: [["pendingLocalScores", "pending_local_scores", 0]] },
   "PpoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
+  "ProjectList": { o: [["matchedName", "matched_name", 0]] },
   "PromoteModelVersion": { o: [["versionId", "version_id", 0]] },
   "PushDatasetRequest": { o: [["records", "records", { a: "DatasetRecord" }], ["uploadId", "upload_id", 0]] },
   "RecipeSpec": { o: [["adapter", "adapter", "AdapterSpec"], ["lrScale", "lr_scale", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["maxQualityDrop", "max_quality_drop", 0], ["scoreRange", "score_range", 0], ["contextText", "context_text", 0], ["numTokens", "num_tokens", 0], ["rollout", "rollout", "RolloutSpec"], ["optimizer", "optimizer", "OptimizerSpec"], ["evalEvery", "eval_every", 0], ["loss", "loss", "LossSpec"], ["matryoshkaDims", "matryoshka_dims", 0], ["queryPrefix", "query_prefix", 0], ["docPrefix", "doc_prefix", 0], ["maxSeqLen", "max_seq_len", 0], ["maxNewTokens", "max_new_tokens", 0], ["slotToken", "slot_token", 0], ["validatorPattern", "validator_pattern", 0], ["systemPrompt", "system_prompt", 0], ["groupSize", "group_size", 0], ["maxTokens", "max_tokens", 0], ["klCoef", "kl_coef", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0], ["skipZeroVar", "skip_zero_var", 0], ["maxSteps", "max_steps", 0], ["loggers", "loggers", { a: "LoggerSpec" }]] },
@@ -1317,7 +1318,7 @@ export class ApiClient {
    */
   async listProjects(params?: ListProjectsParams, options?: RequestOptions): Promise<ProjectList> {
     const data = await this.transport.json({ method: "GET", path: `/v1/projects`, query: [["name", params?.name]] }, options);
-    return data as ProjectList;
+    return convertKeys(CODEC, "ProjectList", data, "decode") as ProjectList;
   }
 
   /**

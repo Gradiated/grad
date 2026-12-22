@@ -2966,8 +2966,9 @@ class Trainers(_Resource):
         ):
             if value is not None:
                 body[field_name] = value
-        if self._client.project is not None:
-            body["project"] = self._client.project
+        project = self._client._submission_project()
+        if project is not None:
+            body["project"] = project
         return Trainer.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
 
     def get(self, trainer_id: str) -> Trainer:

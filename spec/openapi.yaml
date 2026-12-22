@@ -2871,6 +2871,9 @@ components:
     ProjectList:
       type: object
       properties:
+        matched_name:
+          type: string
+          description: The requested name when Grad applied the case-insensitive name filter.
         projects:
           type: array
           items:
@@ -2898,7 +2901,9 @@ components:
       type: object
       properties:
         project:
-          type: string
+          type:
+            - string
+            - "null"
           minLength: 1
           maxLength: 200
           description: Workspace project name. Required when several projects exist.
@@ -9403,7 +9408,9 @@ components:
       type: object
       properties:
         project:
-          type: string
+          type:
+            - string
+            - "null"
           minLength: 1
           maxLength: 200
           description: Workspace project name. Required when several projects exist.

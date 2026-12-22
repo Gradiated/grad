@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
 
@@ -10,6 +11,7 @@ import httpx
 
 from . import _resources as r
 from ._config import ResolvedConfig, resolve_config
+from ._errors import GradAPIError, GradConfigError
 from ._generated.client import GeneratedApiClient
 from ._models import Whoami
 from ._transport import Clock, RetryPolicy, Transport
@@ -66,7 +68,9 @@ class Grad:
         _clock: Clock | None = None,
         _env: Mapping[str, str] | None = None,
     ) -> None:
-        env_project = (os.environ if _env is None else _env).get("GRAD_PROJECT", "").strip()
+        env = os.environ if _env is None else _env
+        env_project = env.get("GRAD_PROJECT", "").strip()
+        self._explicit_project = project is not None or env.get("GRAD_PROJECT_EXPLICIT") == "1"
         self.project = project if project is not None else (env_project or None)
         self._config = resolve_config(api_key=api_key, base_url=base_url, profile=profile, config_path=config_path, env=_env)
         self._transport = Transport(
@@ -94,6 +98,25 @@ class Grad:
         self.sources = r.Sources(self)
         self.trainers = Trainers(self)
         self.usage = r.Usage(self)
+
+    def _submission_project(self) -> str | None:
+        if self.project is None:
+            return None
+
+        # Probe before creating a job. Never replay a submission without its project.
+        try:
+            self.wire.list_projects(name=self.project)
+        except GradAPIError as error:
+            if error.status == 403:
+                return self.project  # Write-only credentials can still submit by name.
+            if error.status not in (404, 501):
+                raise
+            if self._explicit_project:
+                raise GradConfigError("This server does not support projects.") from error
+            warnings.warn("This server does not support projects. Ignoring GRAD_PROJECT.", stacklevel=3)
+            return None
+
+        return self.project
 
     @property
     def base_url(self) -> str:

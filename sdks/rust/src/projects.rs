@@ -13,6 +13,7 @@ pub struct Project {
 #[derive(Debug, Deserialize)]
 pub struct ProjectList {
     pub projects: Vec<Project>,
+    pub matched_name: Option<String>,
 }
 
 pub struct Projects<'a>(&'a Client);

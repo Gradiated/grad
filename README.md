@@ -251,7 +251,7 @@ grad run train.py
 grad runs list
 ```
 
-Commit the generated `grad.toml` to share the selection. It contains only the project name. Each collaborator uses their own credentials and workspace.
+Commit the generated `grad.toml` to share the selection. Grad writes only the project name and preserves any other settings already in the file. Each collaborator uses their own credentials and workspace.
 
 ```toml
 [project]
@@ -267,7 +267,7 @@ grad runs list --all-projects
 grad projects move run_123 "Default project"
 ```
 
-Grad migrates existing runs to an ordinary project named **Default project**. It creates the same initial project when a workspace first uses projects. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. On older servers without project support, an implicit folder or environment selection produces a warning and lists all runs. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
+Grad migrates existing runs to an ordinary project named **Default project**. In an empty workspace, the first run without a selection creates **Default project**. If you create a named project first, that is the only project. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. On older servers without project support, the CLI warns and ignores an implicit folder or environment selection when planning, submitting or listing runs. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
 
 `grad run` passes the name through `GRAD_PROJECT`. Use a Python SDK with project support to apply it to Grad submissions. The launcher leaves ordinary Python training loops alone. An unknown project stops submission. The server assigns the project when it creates the run. Moving a run leaves existing model artifacts in the workspace with their original `provenance.source_project_id`.
 

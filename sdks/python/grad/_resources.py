@@ -1068,8 +1068,9 @@ class Runs(_Resource):
         ``run.warnings`` and are issued as Python warnings.
         """
         body = h.run_body(dataset=dataset, name=name, recipe=recipe, split=split, max_cost_usd=max_cost_usd)
-        if self._client.project is not None:
-            body["project"] = self._client.project
+        project = self._client._submission_project()
+        if project is not None:
+            body["project"] = project
         run = Run.from_api(self._wire.create_run(body, idempotency_key=idempotency_key), self._client)
         for message in run.warnings:
             warnings.warn(message, stacklevel=2)

@@ -84,7 +84,9 @@ pub fn run(ctx: &super::Ctx, project: Option<String>, file: &Path, args: &[Strin
     if let Some(profile) = &ctx.global.profile {
         cmd.env("GRADIATED_PROFILE", profile);
     }
+    let explicit = project.is_some();
     if let Some(name) = super::projects::selection(project, Some(&script))? {
+        cmd.env("GRAD_PROJECT_EXPLICIT", if explicit { "1" } else { "0" });
         cmd.env("GRAD_PROJECT", name);
     }
     cmd.arg(script).args(args);

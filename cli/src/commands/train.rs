@@ -626,10 +626,7 @@ async fn plan(ctx: &Ctx, spec: RunSpecArgs, project: Option<String>, from_flag: 
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, true)?;
     let c = ctx.client().await?;
-    if let Some(name) = super::projects::selection(project, spec.file.as_deref())? {
-        let matches = c.projects().list_named(Some(&name)).await?;
-        req.project = Some(super::projects::resolve(&matches, &name)?.name);
-    }
+    req.project = super::projects::submission(ctx, &c, project, spec.file.as_deref()).await?;
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
     }
@@ -681,7 +678,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
-    req.project = super::projects::selection(a.project, a.spec.file.as_deref())?;
+    req.project = super::projects::submission(ctx, &c, a.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
@@ -1986,7 +1983,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             let project_id = if let Some(name) = selected {
                 match c.projects().list_named(Some(&name)).await {
                     Ok(index) => Some(super::projects::resolve(&index, &name)?.id),
-                    Err(SdkError::NotFound(_) | SdkError::FeatureUnavailable(_)) if !explicit => {
+                    Err(e) if !explicit && matches!(e.status(), 404 | 501) => {
                         out.warn("This server does not support projects. Showing all runs.");
                         None
                     }

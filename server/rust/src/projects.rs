@@ -11,7 +11,10 @@ use serde_json::{json, Value};
 
 fn valid_name(name: &str) -> Result<&str> {
     let name = name.trim();
-    if !(1..=200).contains(&name.chars().count()) || name.chars().any(char::is_control) {
+    if !(1..=200).contains(&name.chars().count())
+        || name.chars().any(char::is_control)
+        || name.contains(['\u{2028}', '\u{2029}'])
+    {
         return Err(Problem::invalid(
             "Expected a project name of 1 to 200 characters.",
         ));
@@ -47,7 +50,11 @@ pub(super) async fn list(
     let ws = user.require("runs:read")?;
     let name = query.name.as_deref().map(valid_name).transpose()?;
     let projects = state.store.projects(ws, name).await?;
-    Ok(Json(json!({"projects": projects})))
+    let mut body = json!({"projects": projects});
+    if let Some(name) = name {
+        body["matched_name"] = name.into();
+    }
+    Ok(Json(body))
 }
 
 #[derive(Deserialize)]

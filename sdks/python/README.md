@@ -78,7 +78,7 @@ Bring externally trained weights into `grad` with `client.artifacts.upload("./my
 
 Use `grad projects link "Reasoning"` once in your repository and launch with `grad run train.py`. The CLI reads `grad.toml` and passes `GRAD_PROJECT` to the script. Existing `Grad()` clients pick it up automatically.
 
-When using Python directly, set `GRAD_PROJECT` or pass the name explicitly. The explicit name takes precedence. The SDK itself does not search the filesystem.
+When using Python directly, set `GRAD_PROJECT` or pass the name explicitly. The explicit name takes precedence. The SDK itself does not search the filesystem. On a server without project support, the SDK warns and ignores an implicit folder or environment selection. An explicit `Grad(project=...)` or `grad run --project` requires project support.
 
 ```python
 from grad import Grad

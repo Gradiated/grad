@@ -387,7 +387,7 @@ export interface CreateTrainerEndpointTokenRequest {
 
 export interface CreateTrainerRequest {
   /** Workspace project name. Required when several projects exist. */
-  project?: string | undefined;
+  project?: string | null | undefined;
   /** A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
   mode?: TrainerMode | undefined;
@@ -1600,7 +1600,7 @@ export interface PlanEvalResponse {
 
 export interface PlanRunRequest {
   /** Workspace project name. Required when several projects exist. */
-  project?: string | undefined;
+  project?: string | null | undefined;
   /** Dataset to train on. The run pins its current version. */
   dataset: string;
   /** Run name; the artifact it produces is released as `name@version`. */
@@ -1694,6 +1694,8 @@ export interface Project {
 }
 
 export interface ProjectList {
+  /** The requested name when Grad applied the case-insensitive name filter. */
+  matchedName?: string | undefined;
   projects: Array<Project>;
 }
 

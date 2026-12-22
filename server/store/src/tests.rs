@@ -4385,8 +4385,29 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
         )
         .await
         .is_err());
-    let (a, b) = tokio::join!(s.projects("new", None), s.projects("new", None));
-    assert_eq!(a.unwrap(), b.unwrap());
+    assert!(s.projects("new", None).await.unwrap().is_empty());
+    assert_eq!(
+        s.resolve_project("new", Some("Research")).await.unwrap(),
+        None
+    );
+    let research = s
+        .create_project("new", "Research", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.projects("new", None).await.unwrap(),
+        vec![research.clone()]
+    );
+    assert_eq!(
+        s.resolve_project("new", None).await.unwrap().as_deref(),
+        research["id"].as_str()
+    );
+    let (a, b) = tokio::join!(
+        s.resolve_project("empty", None),
+        s.resolve_project("empty", None)
+    );
+    assert_eq!(a.unwrap().unwrap(), b.unwrap().unwrap());
     drop(c);
     db.cleanup().await;
 }

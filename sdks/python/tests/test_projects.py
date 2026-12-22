@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 
 import grad
-from _fakes import FakeSender, fixture, json_reply
+from _fakes import FakeSender, fixture, json_reply, problem
 
 
 class ProjectTests(unittest.TestCase):
@@ -13,6 +13,7 @@ class ProjectTests(unittest.TestCase):
                                         ("explicit", {"GRAD_PROJECT":"linked"}, "explicit")]:
             with self.subTest(selected=selected, env=env):
                 sender = FakeSender({
+                    "GET /v1/projects": json_reply({"projects": [{"name": expected, "id": "p"}]}),
                     "POST /v1/runs": json_reply(fixture("python-run-queued.json"), 202),
                     "POST /v1/trainers": json_reply({"id":"trn_1","model":"qwen","status":"queued"}, 202),
                 })
@@ -22,7 +23,39 @@ class ProjectTests(unittest.TestCase):
                 ) as client:
                     client.runs.create("support", name="a", recipe={"kind": "sft"})
                     client.trainers.create("qwen", max_cost_usd=1)
-                self.assertEqual(len(sender.sent), 2)
-                for request in sender.sent:
+                submissions = [request for request in sender.sent if request.method == "POST"]
+                self.assertEqual(len(submissions), 2)
+                for request in submissions:
                     self.assertEqual(request.json.get("project"), expected)
                     self.assertEqual("project" in request.json, expected is not None)
+
+    def test_only_implicit_projects_can_fall_back_on_legacy_servers(self) -> None:
+        for status in (404, 501):
+            sender = FakeSender({
+                "GET /v1/projects": problem(status, "not_found"),
+                "POST /v1/runs": json_reply(fixture("python-run-queued.json"), 202),
+                "POST /v1/trainers": json_reply({"id":"trn_1","model":"qwen","status":"queued"}, 202),
+            })
+            env = {"GRAD_PROJECT": "linked"}
+            with grad.Grad(api_key="grad_test_key", _env=env, _http_transport=sender) as client:
+                with self.assertWarnsRegex(UserWarning, "Ignoring GRAD_PROJECT"):
+                    client.runs.create("support", name="a", recipe={"kind": "sft"})
+                with self.assertWarnsRegex(UserWarning, "Ignoring GRAD_PROJECT"):
+                    client.trainers.create("qwen", max_cost_usd=1)
+            for explicit, environment in [("explicit", env), (None, {**env, "GRAD_PROJECT_EXPLICIT": "1"})]:
+                with grad.Grad(api_key="grad_test_key", project=explicit, _env=environment, _http_transport=sender) as client:
+                    with self.assertRaises(grad.GradConfigError):
+                        client.runs.create("support", name="a", recipe={"kind": "sft"})
+            submissions = [request for request in sender.sent if request.method == "POST"]
+            self.assertEqual(len(submissions), 2)
+            for request in submissions:
+                self.assertNotIn("project", request.json)
+
+    def test_write_only_credentials_keep_the_selected_project(self) -> None:
+        sender = FakeSender({
+            "GET /v1/projects": problem(403, "forbidden"),
+            "POST /v1/runs": json_reply(fixture("python-run-queued.json"), 202),
+        })
+        with grad.Grad(api_key="grad_test_key", _env={"GRAD_PROJECT": "linked"}, _http_transport=sender) as client:
+            client.runs.create("support", name="a", recipe={"kind": "sft"})
+        self.assertEqual(sender.sent[-1].json["project"], "linked")

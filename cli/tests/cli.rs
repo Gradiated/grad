@@ -8416,6 +8416,34 @@ fn workspace_project_cli() {
         std::fs::read_to_string(&path).unwrap(),
         "[project]\nname = \"Exp A\"\n"
     );
+    std::fs::write(&path, "[tool]\nother=true\n").unwrap();
+    expect(&run(grad(), &["projects", "create", "Exp A", "--link"]), 0);
+    let linked = std::fs::read_to_string(&path).unwrap();
+    assert!(linked.contains("other=true"));
+    assert!(linked.contains("name = \"Exp A\""));
+    for existing in [
+        "[tool]\nother=true",
+        "[project]\ndescription='keep'",
+        "project = { description = 'keep' }",
+    ] {
+        std::fs::write(&path, existing).unwrap();
+        expect(&run(grad(), &["projects", "link", "Exp A"]), 0);
+        let doc = std::fs::read_to_string(&path)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["project"]["name"].as_str(), Some("Exp A"));
+        assert!(doc.contains_key("tool") || doc["project"]["description"].as_str() == Some("keep"));
+    }
+    for broken in ["not toml", "project = false", "[project]\nname = 1"] {
+        std::fs::write(&path, broken).unwrap();
+        assert_ne!(
+            run(grad(), &["projects", "create", "Exp A", "--link"]).code,
+            0
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+    assert_eq!(srv.count("POST", "/v1/projects"), 2);
     std::fs::write(&path, "[project]\nname = 'B'\ndescription = 'keep this'\n").unwrap();
     #[cfg(unix)]
     {
@@ -8492,7 +8520,7 @@ fn workspace_project_legacy_server() {
     let sb = Sandbox::new("projects-legacy");
     let srv = MockServer::start(|r| match r.path() {
         "/v1/projects" => Reply::problem(404, "not_found", "Old server"),
-        "/v1/runs" => Reply::json(
+        "/v1/runs" if r.method == "GET" => Reply::json(
             200,
             json!({"data":[run_obj("run_1","first","queued")],"next_cursor":null}),
         ),
@@ -8508,6 +8536,40 @@ fn workspace_project_legacy_server() {
         .contains("Showing all runs"));
     let explicit = run(grad(), &["runs", "list", "--project", "linked"]);
     assert_ne!(explicit.code, 0);
+    let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
+    for (flags, path) in [(&["--plan"][..], "/v1/runs/plan"), (&[][..], "/v1/runs")] {
+        let args = [&train[..], flags].concat();
+        let implicit = run(grad(), &args);
+        expect(&implicit, 0);
+        assert!(implicit.stderr.contains("does not support projects"));
+        assert!(srv
+            .last("POST", path)
+            .unwrap()
+            .json()
+            .get("project")
+            .is_none());
+        let explicit = run(grad(), &[&args[..], &["--project", "linked"]].concat());
+        assert_ne!(explicit.code, 0);
+        assert_eq!(srv.count("POST", path), 1);
+    }
+}
+
+#[test]
+fn workspace_project_server_name_matching() {
+    let sb = Sandbox::new("projects-filter");
+    let srv = MockServer::start(|r| {
+        let project = json!({"id":"p","name":"Exp A"});
+        if r.query().contains("name=exp+a") {
+            Reply::json(200, json!({"projects":[project], "matched_name":"exp a"}))
+        } else {
+            Reply::json(200, json!({"projects":[project]}))
+        }
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    assert_ne!(run(grad(), &["projects", "link", "Typo"]).code, 0);
+    assert!(!sb.path("grad.toml").exists());
+    expect(&run(grad(), &["projects", "link", "exp a"]), 0);
+    assert_eq!(run(grad(), &["projects", "current"]).stdout.trim(), "Exp A");
 }
 
 #[test]
@@ -8532,6 +8594,14 @@ fn workspace_project_discovery() {
         std::fs::write(nested.join("grad.toml"), text).unwrap();
         assert_eq!(current(), "repo");
     }
+    std::fs::write(nested.join("grad.toml"), "[project]\nname=123").unwrap();
+    let mut invalid = sb.grad(None);
+    invalid.current_dir(&nested);
+    assert_ne!(run(invalid, &["projects", "current"]).code, 0);
+    std::fs::remove_file(nested.join("grad.toml")).unwrap();
+    std::fs::create_dir(nested.join("grad.toml")).unwrap();
+    assert_eq!(current(), "repo");
+    std::fs::remove_dir(nested.join("grad.toml")).unwrap();
     std::fs::write(nested.join("grad.toml"), "[project]\nname='inner'").unwrap();
     assert_eq!(current(), "inner");
     std::fs::write(

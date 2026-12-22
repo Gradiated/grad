@@ -4,8 +4,6 @@ use serde_json::Value;
 impl Store {
     pub async fn projects(&self, ws: &str, name: Option<&str>) -> Result<Vec<Value>, StoreError> {
         let db = self.db().await?;
-        db.query_one("SELECT grad_ensure_project($1)", &[&ws])
-            .await?;
         let rows = db
             .query(
                 "SELECT jsonb_build_object('id',id,'name',name) FROM grad_projects
@@ -23,8 +21,6 @@ impl Store {
         key: Option<&str>,
     ) -> Result<Option<Value>, StoreError> {
         let db = self.db().await?;
-        db.query_one("SELECT grad_ensure_project($1)", &[&ws])
-            .await?;
         let row = db
             .query_opt(
                 "INSERT INTO grad_projects(workspace_id,name,idempotency_key) VALUES ($1,$2,$3)
@@ -60,8 +56,10 @@ impl Store {
         name: Option<&str>,
     ) -> Result<Option<String>, StoreError> {
         let db = self.db().await?;
-        db.query_one("SELECT grad_ensure_project($1)", &[&ws])
-            .await?;
+        if name.is_none() {
+            db.query_one("SELECT grad_ensure_project($1)", &[&ws])
+                .await?;
+        }
         let rows = db
             .query(
                 "SELECT id FROM grad_projects WHERE workspace_id=$1

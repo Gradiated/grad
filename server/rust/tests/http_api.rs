@@ -265,6 +265,12 @@ async fn exercise(url: String) {
         api.get("/v1/projects?name=unknown").await["projects"],
         json!([])
     );
+    api.post("/v1/projects", &json!({"name":"line\u{2028}break"}), 422)
+        .await;
+    assert_eq!(
+        api.get("/v1/projects?name=ABLATION").await["matched_name"],
+        "ABLATION"
+    );
     api.post("/v1/projects", &json!({"name":"ablation"}), 409)
         .await;
     api.post("/v1/runs", &request, 422).await;
@@ -321,10 +327,7 @@ async fn exercise(url: String) {
         client: api.client,
     };
     assert_eq!(other.get("/v1/runs").await["data"], json!([]));
-    assert_ne!(
-        other.get("/v1/projects").await["projects"][0]["id"],
-        seed["id"]
-    );
+    assert_eq!(other.get("/v1/projects").await["projects"], json!([]));
     other.post("/v1/projects", &json!({"name":"no"}), 403).await;
     data(other.request(Method::GET, &path), 404).await;
     data(other.request(Method::POST, &format!("{path}/cancel")), 403).await;
