@@ -12,6 +12,27 @@ class MathEquivalenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.v = validators.MathEquivalence()
 
+    def test_math_grades_only_answers_after_reasoning(self) -> None:
+        for opening in ("<think>", ""):
+            trace = opening + r"\boxed{7}</think>"
+            self.assertEqual(self.v(trace + "4", trace + "5"), 0.0)
+            self.assertEqual(self.v(trace + "4", trace + "4"), 1.0)
+            self.assertEqual(self.v("4", trace + "4"), 1.0)
+        self.assertEqual(self.v(r"<think>\boxed{7}</think>4", "4"), 1.0)
+        # Without a trace in the reference, a closing tag alone is literal.
+        self.assertEqual(self.v(r"\boxed{7}</think>4", "4"), 0.0)
+        self.assertEqual(self.v("<think>4", "4"), 0.0)
+        self.assertEqual(self.v("42", "\\boxed{42}\n</think>\n"), 0.0)
+        self.assertEqual(self.v("4", r"\boxed{4} occurrences of </think>"), 1.0)
+        self.assertEqual(self.v(r"\boxed{4}. The tag </think> closes reasoning.", "4"), 1.0)
+
+    def test_raw_math_completion_with_plain_reference(self) -> None:
+        for delimiter in ("\n</think>\n\n", "\r\n  </think>  \r\n"):
+            output = r"\boxed{7}" + delimiter + "4"
+            self.assertEqual(self.v(output, "4"), 1.0)
+            self.assertEqual(self.v(output, "7"), 0.0)
+            self.assertEqual(self.v(r"\boxed{7}" + delimiter, "7"), 0.0)
+
     def test_numbers_formatting_and_extraction(self) -> None:
         cases_match = [
             ("42", "42"),
