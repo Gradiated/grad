@@ -19,19 +19,19 @@ ALTER TABLE grad_jobs
     ADD CONSTRAINT grad_job_project_required CHECK (kind NOT IN ('train', 'trainer') OR project_id IS NOT NULL),
     ADD CONSTRAINT grad_job_project_fk FOREIGN KEY (workspace_id, project_id) REFERENCES grad_projects(workspace_id, id);
 
--- There is no workspace table in standalone Grad. Bootstrap on first use.
--- The seed is an ordinary project. Never prefer it in a multi-project workspace.
-CREATE FUNCTION grad_ensure_project(ws text) RETURNS void LANGUAGE sql AS $$
-    INSERT INTO grad_projects (workspace_id, name)
-    SELECT ws, 'Default project' WHERE NOT EXISTS (SELECT FROM grad_projects WHERE workspace_id = ws)
-    ON CONFLICT DO NOTHING
-$$;
-
--- Resolve omitted selections inside the job transaction, including inserts
--- from older writers during rolling upgrades. Failed jobs leave no seed.
+-- Seed inside the first job transaction. Pin the inserted ID immediately so a
+-- concurrent named project cannot make an already assigned job ambiguous.
 CREATE FUNCTION grad_seed_job_project() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    PERFORM grad_ensure_project(NEW.workspace_id);
+    INSERT INTO grad_projects (workspace_id, name)
+    SELECT NEW.workspace_id, 'Default project'
+    WHERE NOT EXISTS (SELECT FROM grad_projects WHERE workspace_id = NEW.workspace_id)
+    ON CONFLICT DO NOTHING RETURNING id INTO NEW.project_id;
+    IF FOUND THEN
+        RETURN NEW;
+    END IF;
+
+    -- Another first job may have won the insert. Older writers also omit the ID.
     SELECT min(id) INTO NEW.project_id FROM grad_projects
     WHERE workspace_id = NEW.workspace_id HAVING count(*) = 1;
     IF NEW.project_id IS NULL THEN

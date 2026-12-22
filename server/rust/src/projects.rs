@@ -43,9 +43,9 @@ pub(crate) async fn resolve(
             "Unknown project. Check grad projects list.",
         ));
     }
-    // With no selection the insert trigger chooses the sole project or seeds
-    // the first one atomically, after validation and billing checks.
-    Ok(selected.and(project))
+    // Pin the sole project before publishing labels. Only an empty workspace
+    // needs the insert trigger to assign a project.
+    Ok(project)
 }
 
 pub(super) async fn list(

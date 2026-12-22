@@ -279,6 +279,11 @@ async fn exercise(url: String) {
     );
     api.post("/v1/projects", &json!({"name":"ablation"}), 409)
         .await;
+    api.post("/v1/runs/plan", &request, 422).await;
+    scoped["project"] = Value::Null;
+    api.post("/v1/runs/plan", &scoped, 422).await;
+    scoped["project"] = json!("Ablation");
+    api.post("/v1/runs/plan", &scoped, 200).await;
     api.post("/v1/runs", &request, 422).await;
     api.post("/v1/trainers", &interactive, 422).await;
     let move_trainer = format!("/v1/run-projects/{}", trainer["id"].as_str().unwrap());

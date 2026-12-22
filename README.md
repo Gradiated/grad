@@ -258,7 +258,7 @@ Commit the generated `grad.toml` to share the selection. Grad writes only the pr
 name = "Reasoning"
 ```
 
-The CLI checks `--project`, then `GRAD_PROJECT`, then the nearest `grad.toml` up to the Git root. Discovery starts beside the Python script or training recipe file, or in the current directory for other commands. This lets several projects share a repository. `grad projects current` shows the directory selection offline.
+The CLI checks `--project`, then `GRAD_PROJECT`, then the nearest `grad.toml` up to the Git root. Discovery starts beside the Python script or training recipe file, or in the current directory for other commands. This lets several projects share a repository. If a parent configuration cannot be read, Grad warns and stops searching instead of inheriting a more distant selection. Set `GRAD_PROJECT` or pass `--project` to override discovery. `grad projects current` shows the directory selection offline.
 
 ```bash
 grad run --project "Ablations" reasoning/train.py

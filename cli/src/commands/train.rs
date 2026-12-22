@@ -665,7 +665,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         if request.max_cost_usd.is_some() {
             return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
         }
-        let project = super::projects::selection(a.project, a.spec.file.as_deref())?;
+        let project = super::projects::selection(ctx, a.project, a.spec.file.as_deref())?;
         return crate::direct::run(
             ctx,
             json!({"action":"train","project":project,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
@@ -1979,7 +1979,7 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             let selected = if all_projects {
                 None
             } else {
-                super::projects::selection(project, None)?
+                super::projects::selection(ctx, project, None)?
             };
             let project_id = if let Some(name) = selected {
                 match c.projects().list_named(Some(&name)).await {
@@ -2051,6 +2051,22 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                         ) => {}
                         Err(e) => return Err(e.into()),
                     }
+                }
+            }
+
+            if let Some(expected) = project_id {
+                let mut projects = runs_page
+                    .data
+                    .iter()
+                    .map(|run| run.project_id.as_deref())
+                    .chain(
+                        trainers_page
+                            .data
+                            .iter()
+                            .map(|trainer| trainer.project_id.as_deref()),
+                    );
+                if projects.any(|id| id != Some(expected)) {
+                    return Err(CliError::usage("The server did not honor the project filter. Retry after the upgrade or use --all-projects to list the workspace."));
                 }
             }
 

@@ -22,11 +22,23 @@ fn name(value: &str) -> CliResult<String> {
     Ok(value.into())
 }
 
+// Ignore unrelated broken TOML, but don't silently inherit a different
+// project if a local project declaration is malformed.
+fn declares_project(line: &str) -> bool {
+    let line = line.trim_start();
+    let key = line.strip_prefix('[').unwrap_or(line).trim_start();
+    ["project", "'project'", "\"project\""]
+        .iter()
+        .any(|prefix| {
+            key.strip_prefix(prefix)
+                .is_some_and(|rest| rest.trim_start().starts_with([']', '.', '=']))
+        })
+}
+
 fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
     let meta = match file.symlink_metadata() {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) if discover => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     if !meta.is_file() || meta.len() > 65536 {
@@ -46,7 +58,7 @@ fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
     let text = fs::read_to_string(file)?;
     let doc = match text.parse::<DocumentMut>() {
         Ok(doc) => doc,
-        Err(_) if discover && !text.contains("project") => return Ok(None),
+        Err(_) if discover && !text.lines().any(declares_project) => return Ok(None),
         Err(_) => return Err(invalid()),
     };
     let project = doc.get("project");
@@ -60,7 +72,11 @@ fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
     }
 }
 
-pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Option<String>> {
+pub fn selection(
+    ctx: &Ctx,
+    explicit: Option<String>,
+    entry: Option<&Path>,
+) -> CliResult<Option<String>> {
     if let Some(value) = explicit.or_else(|| {
         env::var("GRAD_PROJECT")
             .ok()
@@ -77,8 +93,16 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
         None => env::current_dir()?,
     };
     for dir in start.ancestors() {
-        if let Some(doc) = read(&dir.join("grad.toml"), true)? {
-            return name(doc["project"]["name"].as_str().unwrap()).map(Some);
+        let file = dir.join("grad.toml");
+        match read(&file, true) {
+            Ok(Some(doc)) => return name(doc["project"]["name"].as_str().unwrap()).map(Some),
+            Ok(None) => {}
+            Err(e) if dir != start && e.code == "io_error" => {
+                // Don't inherit a more distant selection through an unreadable file.
+                ctx.out.warn(format!("Cannot read {}. Stopping project discovery. Set GRAD_PROJECT to select a project.", sanitize_inline_text(&file.display().to_string())));
+                break;
+            }
+            Err(e) => return Err(e),
         }
         let git = dir.join(".git");
         if git.is_symlink() || git.try_exists()? {
@@ -148,7 +172,7 @@ pub async fn submission(
     planning: bool,
 ) -> CliResult<Option<String>> {
     let implicit = explicit.is_none();
-    let Some(value) = selection(explicit, entry)? else {
+    let Some(value) = selection(ctx, explicit, entry)? else {
         return Ok(None);
     };
     match client.projects().list_named(Some(&value)).await {
@@ -160,6 +184,7 @@ pub async fn submission(
         Err(e) if implicit && matches!(e.status(), 404 | 501) => {
             // A lookup can hit an older replica than the subsequent write.
             if !planning && env::var("GRAD_ALLOW_LEGACY_PROJECTS").as_deref() != Ok("1") {
+                ctx.out.warn("Project lookup is unavailable. Keeping the selected project on submission. Only for a server known to predate projects, set GRAD_ALLOW_LEGACY_PROJECTS=1.");
                 return Ok(Some(value));
             }
             ctx.out.warn("This server does not support projects. Ignoring the folder or environment selection.");
@@ -174,7 +199,7 @@ pub async fn submission(
 pub async fn execute(ctx: &Ctx, action: ProjectsCmd) -> CliResult {
     let out = &ctx.out;
     if matches!(action, ProjectsCmd::Current) {
-        let project = selection(None, None)?;
+        let project = selection(ctx, None, None)?;
         out.line(sanitize_inline_text(
             project.as_deref().unwrap_or("No project configured."),
         ));

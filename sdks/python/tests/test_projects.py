@@ -10,7 +10,6 @@ class ProjectTests(unittest.TestCase):
     def test_project_is_part_of_each_submission(self) -> None:
         for selected, env, expected in [(None, {}, None), (None, {"GRAD_PROJECT":"  "}, None),
                                         (None, {"GRAD_PROJECT":" linked "}, "linked"),
-                                        ("  ", {}, None),
                                         (" explicit ", {"GRAD_PROJECT":"linked"}, "explicit")]:
             with self.subTest(selected=selected, env=env):
                 sender = FakeSender({
@@ -30,6 +29,10 @@ class ProjectTests(unittest.TestCase):
                     self.assertEqual(request.json.get("project"), expected)
                     self.assertEqual("project" in request.json, expected is not None)
 
+    def test_rejects_an_explicit_blank_name(self) -> None:
+        with self.assertRaisesRegex(grad.GradConfigError, "non-empty project"):
+            grad.Grad(project="  ", _env={"GRAD_PROJECT": "linked"})
+
     def test_only_implicit_projects_can_fall_back_on_legacy_servers(self) -> None:
         for status in (404, 501):
             sender = FakeSender({
@@ -43,7 +46,11 @@ class ProjectTests(unittest.TestCase):
                     client.runs.create("support", name="a", recipe={"kind": "sft"})
                 with self.assertWarnsRegex(UserWarning, "Ignoring GRAD_PROJECT"):
                     client.trainers.create("qwen", max_cost_usd=1)
-            for explicit, environment in [("explicit", env), (None, {**env, "GRAD_PROJECT_EXPLICIT": "1"})]:
+            for explicit, environment in [
+                ("explicit", {}), ("explicit", env),
+                (None, {"GRAD_PROJECT": "linked", "GRAD_PROJECT_EXPLICIT": "1"}),
+                (None, {**env, "GRAD_PROJECT_EXPLICIT": "1"}),
+            ]:
                 with grad.Grad(api_key="grad_test_key", project=explicit, _env=environment, _http_transport=sender) as client:
                     with self.assertRaises(grad.GradConfigError):
                         client.runs.create("support", name="a", recipe={"kind": "sft"})
@@ -59,9 +66,11 @@ class ProjectTests(unittest.TestCase):
             "POST /v1/trainers": json_reply({"id":"trn_1","model":"qwen","status":"queued"}, 202),
         })
         with grad.Grad(api_key="grad_test_key", _env={"GRAD_PROJECT":"linked"}, _http_transport=sender) as client:
-            client.runs.create("support", name="a", recipe={"kind": "sft"})
-            client.trainers.create("qwen", max_cost_usd=1)
-        self.assertEqual([(r.method, r.json["project"]) for r in sender.sent], [("POST", "linked")] * 2)
+            with self.assertWarnsRegex(UserWarning, "GRAD_ALLOW_LEGACY_PROJECTS=1"):
+                client.runs.create("support", name="a", recipe={"kind": "sft"})
+            with self.assertWarnsRegex(UserWarning, "GRAD_ALLOW_LEGACY_PROJECTS=1"):
+                client.trainers.create("qwen", max_cost_usd=1)
+        self.assertEqual([r.json["project"] for r in sender.sent if r.method == "POST"], ["linked"] * 2)
 
     def test_write_only_credentials_keep_the_selected_project(self) -> None:
         sender = FakeSender({

@@ -8555,13 +8555,62 @@ fn workspace_project_legacy_server() {
         assert_eq!(srv.count("POST", path), 1);
         let mut mixed = grad();
         mixed.env_remove("GRAD_ALLOW_LEGACY_PROJECTS");
-        expect(&run(mixed, &args), 0);
+        let result = run(mixed, &args);
+        expect(&result, 0);
+        if flags.is_empty() {
+            assert!(result.stderr.contains("GRAD_ALLOW_LEGACY_PROJECTS=1"));
+        }
         let sent = srv.last("POST", path).unwrap().json();
         if flags.is_empty() {
             assert_eq!(sent["project"], "linked");
         } else {
             assert!(sent.get("project").is_none());
         }
+    }
+}
+
+#[test]
+fn workspace_project_unreadable_parent_stops_discovery() {
+    let sb = Sandbox::new("projects-parent");
+    let child = sb.path("parent/child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='outer'").unwrap();
+    std::fs::write(sb.path("parent/grad.toml"), [0xff]).unwrap();
+    let mut cmd = sb.grad(None);
+    cmd.current_dir(child).env_remove("GRAD_PROJECT");
+    let result = run(cmd, &["projects", "current"]);
+    expect(&result, 0);
+    assert!(result.stderr.contains("Stopping project discovery"));
+    assert_eq!(result.stdout.trim(), "No project configured.");
+}
+
+#[test]
+fn workspace_project_detects_unfiltered_pages() {
+    let sb = Sandbox::new("projects-filter-ignored");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp"}]})),
+        "/v1/runs" => Reply::json(
+            200,
+            json!({"data":[run_obj("run_1","first","queued")],"next_cursor":"bad"}),
+        ),
+        "/v1/trainers" => {
+            let mut trainer = trainer_obj("trn_1", "other", "ready");
+            trainer["project_id"] = "other".into();
+            Reply::json(200, json!({"data":[trainer],"next_cursor":null}))
+        }
+        _ => handler(r),
+    });
+    for kind in ["managed", "interactive"] {
+        let result = run(
+            sb.grad(Some(&srv.url)),
+            &["runs", "list", "--kind", kind, "--project", "Exp"],
+        );
+        assert_ne!(result.code, 0);
+        assert!(
+            result.stderr.contains("did not honor the project filter"),
+            "{}",
+            result.stderr
+        );
     }
 }
 
@@ -8634,11 +8683,21 @@ fn workspace_project_discovery() {
     let mut blank = sb.grad(None);
     blank.current_dir(&nested).env("GRAD_PROJECT", "  ");
     assert_eq!(run(blank, &["projects", "current"]).stdout.trim(), "repo");
-    for text in ["[tool]\nother=true", "[project]", "not toml"] {
+    for text in [
+        "[tool]\nother=true",
+        "[project]",
+        "not toml",
+        "# project settings\nnot toml",
+    ] {
         std::fs::write(nested.join("grad.toml"), text).unwrap();
         assert_eq!(current(), "repo");
     }
-    for text in ["[project]\nname=123", "[project]\nname='unfinished"] {
+    for text in [
+        "[project]\nname=123",
+        "[project]\nname='unfinished",
+        "[ 'project' ]\nname='unfinished",
+        "project.name='unfinished",
+    ] {
         std::fs::write(nested.join("grad.toml"), text).unwrap();
         let mut invalid = sb.grad(None);
         invalid.current_dir(&nested).env_remove("GRAD_PROJECT");
