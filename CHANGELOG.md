@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Group runs and trainers with `grad projects`. Workspaces with multiple projects require a selection for plans and submissions. In Python, omit `project` to use `GRAD_PROJECT` or pass a nonempty name ([#290](https://github.com/Gradiated/grad/pull/290)).
+
 - New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
 
 - Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.

@@ -28,7 +28,7 @@ pub(super) async fn list(
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    Ok(Resource::Run.json(state.store.runs(ws, &query.query()?).await?))
+    Ok(Resource::Run.json(state.store.runs(ws, &query.run_query()?).await?))
 }
 
 pub(super) async fn trainers(
@@ -37,7 +37,7 @@ pub(super) async fn trainers(
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    Ok(Resource::Trainer.json(state.store.trainers(ws, &query.query()?).await?))
+    Ok(Resource::Trainer.json(state.store.trainers(ws, &query.run_query()?).await?))
 }
 
 pub(super) async fn evals(
@@ -149,11 +149,24 @@ async fn resolve(
         .as_str()
         .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
     check_slug(name)?;
+    if !request["recipe"].is_object() {
+        return Err(Problem::invalid("A recipe is required."));
+    }
+    // Replays use the stored identity even if the workspace gained projects.
+    let project = if legacy.is_none() {
+        crate::projects::resolve(state, ws, request.get("project")).await?
+    } else {
+        None
+    };
     let dataset = state
         .store
         .dataset_records(ws, name, legacy.as_ref().map(|(version, _)| *version))
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
+    // Project selection is metadata, outside the executable recipe.
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("project");
+    }
     let budget = request["max_cost_usd"].as_f64();
     let recipe = request["recipe"]
         .as_object_mut()
@@ -220,6 +233,9 @@ async fn resolve(
             .ok_or_else(Problem::internal)?;
         warnings.insert(0, Value::from(notice.as_ref()));
     }
+    if let Some(project) = project {
+        plan["project_id"] = project.into();
+    }
     Ok((dataset, plan, labels))
 }
 
@@ -228,7 +244,8 @@ pub(super) async fn plan(
     Extension(user): Extension<Principal>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>> {
-    let (_, mut plan, _) = resolve(&state, user.require("runs:read")?, request, None).await?;
+    let ws = user.require("runs:read")?;
+    let (_, mut plan, _) = resolve(&state, ws, request, None).await?;
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
         .and_then(Value::as_array_mut)
@@ -239,9 +256,9 @@ pub(super) async fn plan(
             }
         }
     }
-    plan.as_object_mut()
-        .ok_or_else(Problem::internal)?
-        .remove("price_version");
+    let fields = plan.as_object_mut().ok_or_else(Problem::internal)?;
+    fields.remove("project_id");
+    fields.remove("price_version");
     Ok(Json(plan))
 }
 
@@ -312,6 +329,9 @@ async fn replay(
     // identity, without admitting another job or publishing label artifacts.
     let conflict = || Problem::from(StoreError::IdempotencyReused);
     let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
+    if !request["project"].is_null() {
+        return Err(conflict());
+    }
     let versions = state
         .store
         .legacy_run_versions(ws, key, &request)

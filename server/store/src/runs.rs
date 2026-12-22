@@ -16,6 +16,19 @@ const STATUSES: &[&str] = &[
 const RUN: &str = include_str!("run.sql");
 
 impl Store {
+    pub async fn move_run(
+        &self,
+        workspace: &str,
+        id: &str,
+        project: &str,
+    ) -> Result<bool, StoreError> {
+        let updated = self.db().await?.execute(
+            "UPDATE grad_jobs SET project_id=$3 WHERE workspace_id=$1 AND id=$2 AND kind IN ('train','trainer')",
+            &[&workspace, &id, &project],
+        ).await?;
+        Ok(updated == 1)
+    }
+
     pub async fn run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
         let sql = format!("{RUN} AND j.workspace_id=$1 AND j.id=$2");
         let row = self.db().await?.query_opt(&sql, &[&workspace, &id]).await?;

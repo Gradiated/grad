@@ -1516,6 +1516,7 @@ const decodeSessionTrajectory = (raw: TrainerSessionTrajectory): DecodedSessionT
 // ---------------------------------------------------------------- resource
 
 export interface TrainerOptions {
+  project?: string | undefined;
   /** A hard spend cap: an op that could pass it is refused before it runs. */
   maxCostUsd: number;
   /** `"train"` (default) or `"sample"` (sample-only session without optimizer/grad buffers). */
@@ -1538,7 +1539,7 @@ export interface TrainerOptions {
 }
 
 const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
-  const { maxCostUsd, mode, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, checkpointTtlS, totalSteps, name, ...rest } = options as TrainerOptions & Record<string, unknown>;
+  const { maxCostUsd, mode, adapter, idleTimeoutS, autosaveEvery, maxSnapshots, snapshotTtlS, checkpointTtlS, totalSteps, name, project, ...rest } = options as TrainerOptions & Record<string, unknown>;
   const unknown = Object.keys(rest).filter((k) => rest[k] !== undefined);
   if (unknown.length > 0) throw new GradUsageError(`trainers do not take ${unknown.map((k) => `'${k}'`).join(", ")}.`, "invalid_trainer");
   if (mode !== undefined && mode !== "train" && mode !== "sample") {
@@ -1571,6 +1572,7 @@ const trainerBody = (options: TrainerOptions, withAdapter: boolean) => {
     ...(snapshotTtlS !== undefined ? { snapshotTtlS } : {}),
     ...(checkpointTtlS !== undefined ? { checkpointTtlS } : {}),
     ...(totalSteps !== undefined ? { totalSteps } : {}),
+    ...(project !== undefined ? { project } : {}),
     ...(name !== undefined ? { name } : {}),
   };
 };

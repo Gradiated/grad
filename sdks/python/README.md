@@ -74,6 +74,20 @@ To extract a SHA-256-verified PEFT directory (`adapter_config.json` + `adapter_m
 
 Bring externally trained weights into `grad` with `client.artifacts.upload("./my-lora", base="qwen/qwen3-8b").wait()` or `client.artifacts.from_hf("hf://acme/support-lora@main", base="qwen/qwen3-8b").wait()`. Invalid weights fail with `grad.ArtifactImportFailedError` (`code="invalid_artifact"`, status `422`) naming the offending file.
 
+## Workspace projects
+
+Use `grad projects link "Reasoning"` once in your repository and launch with `grad run train.py`. The CLI reads `grad.toml` and passes `GRAD_PROJECT` to the script. Existing `Grad()` clients pick it up automatically.
+
+When using Python directly, set `GRAD_PROJECT` or pass the name explicitly. The explicit name takes precedence and must be nonempty. The SDK itself does not search the filesystem. Plans, runs and trainers carry the same selection, including during rolling upgrades. By default an environment selection needs no separate project lookup. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to warn and omit an implicit selection if project lookup returns 404 or 501. An explicit `Grad(project=...)` or `grad run --project` requires project support.
+
+```python
+from grad import Grad
+
+client = Grad(project="Reasoning")
+```
+
+Grad assigns the project when it creates the run or trainer. Local, self-hosted and Cloud servers select the only project automatically. With several projects, specify one by name. An unknown name stops submission. Use `grad projects move <id> "Reasoning"` to regroup an existing run. Previously created artifacts keep their source project.
+
 ## Integrations and sources
 
 Connect a provider once as an integration, then sync its traces into datasets (or use it for HF imports and training loggers). Credentials are write-only:

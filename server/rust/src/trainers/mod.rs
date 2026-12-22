@@ -171,6 +171,7 @@ async fn create(
         &body,
         &[
             "name",
+            "project",
             "model",
             "from_artifact",
             "from_checkpoint",
@@ -399,6 +400,34 @@ async fn create(
         )
         .into();
     }
+    let key = idempotency(&headers)?;
+    if let Some(key) = key {
+        if let Some(existing) = state.store.replay_trainer(ws, key, &body).await? {
+            return Ok((StatusCode::ACCEPTED, Json(enrich(&state, existing))));
+        }
+    }
+    match submit_trainer(&state, ws, &body, task, key).await {
+        Ok(trainer) => Ok((StatusCode::ACCEPTED, Json(enrich(&state, trainer)))),
+        Err(error) => {
+            // A concurrent submission can commit before project resolution or the insert trigger.
+            if let Some(key) = key {
+                if let Some(existing) = state.store.replay_trainer(ws, key, &body).await? {
+                    return Ok((StatusCode::ACCEPTED, Json(enrich(&state, existing))));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn submit_trainer(
+    state: &AppState,
+    ws: &str,
+    body: &Value,
+    task: TrainerTask,
+    key: Option<&str>,
+) -> Result<Value> {
+    let project = crate::projects::resolve(state, ws, body.get("project")).await?;
     state
         .billing
         .start_job(
@@ -408,11 +437,10 @@ async fn create(
                 .ok_or_else(Problem::internal)?,
         )
         .await?;
-    let trainer = state
+    Ok(state
         .store
-        .create_trainer(ws, &body, task, idempotency(&headers)?)
-        .await?;
-    Ok((StatusCode::ACCEPTED, Json(enrich(&state, trainer))))
+        .create_trainer(ws, body, task, key, project.as_deref())
+        .await?)
 }
 
 async fn metrics(

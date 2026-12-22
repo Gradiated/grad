@@ -35,6 +35,7 @@ mod events;
 mod jobs;
 mod migrations;
 mod page;
+mod projects;
 mod runs;
 
 pub use datasets::DatasetRecords;
@@ -66,6 +67,8 @@ pub enum StoreError {
     PendingMigrations,
     #[error("the pagination cursor is malformed")]
     InvalidCursor,
+    #[error("select a project before creating a run or trainer")]
+    ProjectRequired,
     #[error("invalid run list filter")]
     InvalidFilter,
     #[error("the requested resource does not exist")]
@@ -95,6 +98,7 @@ pub enum StoreError {
 impl From<tokio_postgres::Error> for StoreError {
     fn from(error: tokio_postgres::Error) -> Self {
         match error.code() {
+            Some(code) if code.code() == "GR001" => Self::ProjectRequired,
             Some(code) => Self::Query(code.code().to_owned()),
             None if error.is_closed() => Self::Unavailable,
             None => Self::InvalidRecord,
