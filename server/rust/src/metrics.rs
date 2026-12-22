@@ -462,11 +462,13 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
     let _ = writeln!(out, "# TYPE grad_worker_phase gauge");
     for (name, k) in &sample.data.kinds {
         let _ = writeln!(out, "grad_jobs_open{{kind=\"{name}\"}} {}", k.open);
-        let _ = writeln!(
-            out,
-            "grad_queued_gpu_memory_gb{{kind=\"{name}\"}} {}",
-            k.queued_gpu_gb
-        );
+        if matches!(name.as_str(), "train" | "trainer") {
+            let _ = writeln!(
+                out,
+                "grad_queued_gpu_memory_gb{{kind=\"{name}\"}} {}",
+                k.queued_gpu_gb
+            );
+        }
         for status in STATES {
             let _ = writeln!(
                 out,
