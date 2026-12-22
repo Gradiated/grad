@@ -196,38 +196,41 @@ class CursorTrail:
 
     def __init__(self, endpoint: str) -> None:
         self.endpoint = endpoint
-        self._owners: dict[str, int] = {}
+        self._seen: dict[str, None] = {}
         self._lock = Lock()
-        self._pages = 0
 
-    def register(self) -> int:
-        """A fresh id for a page in this walk."""
-        self._pages += 1
-        return self._pages
+    def __getstate__(self) -> dict[str, Any]:
+        with self._lock:
+            return {"endpoint": self.endpoint, "_seen": self._seen.copy()}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = Lock()
+
+    def _record(self, cursor: str) -> None:
+        if cursor in self._seen:
+            raise PaginationLoopError(self.endpoint, cursor)
+        self._seen[cursor] = None
 
     def _advance(self, depth: int, cursor: str) -> CursorTrail:
         """Extend this walk in place, copying only the common prefix when it branches."""
         with self._lock:
             trail = self
-            if depth == 0 or depth < len(self._owners):
+            if depth == 0 or depth < len(self._seen):
                 # The root never retains a completed walk. Revisiting a later page
                 # keeps its ancestors but discards cursors from the previous suffix.
                 trail = CursorTrail(self.endpoint)
-                trail._owners = dict(islice(self._owners.items(), depth))
-            if cursor in trail._owners:
-                raise PaginationLoopError(self.endpoint, cursor)
-            trail._owners[cursor] = 0
+                trail._seen = dict.fromkeys(islice(self._seen, depth))
+            trail._record(cursor)
             return trail
 
-    def follow(self, next_cursor: Any, data: Sequence[Any], *, page_id: int = 0, allow_empty: bool = False) -> str | None:
+    def follow(self, next_cursor: Any, data: Sequence[Any], *, allow_empty: bool = False) -> str | None:
         """The next cursor to request after a page with ``data`` and ``next_cursor``."""
         if not next_cursor or (not data and not allow_empty):
             return None
         cursor = str(next_cursor)
-        owner = self._owners.get(cursor)
-        if owner is not None and (page_id == 0 or owner != page_id):
-            raise PaginationLoopError(self.endpoint, cursor)
-        self._owners[cursor] = page_id
+        with self._lock:
+            self._record(cursor)
         return cursor
 
 
@@ -252,7 +255,7 @@ class Page(Generic[T]):
         self.next_cursor = next_cursor
         self._fetch_next = fetch_next
         self._trail = trail or CursorTrail("list")
-        self._depth = 0
+        self._depth = len(self._trail._seen)
 
     @property
     def has_more(self) -> bool:

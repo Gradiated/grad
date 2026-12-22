@@ -7,6 +7,7 @@ Regression for the round-3 host OOM, where a fake endpoint that always returned 
 from __future__ import annotations
 
 import copy
+import pickle
 import unittest
 from typing import Any
 
@@ -14,6 +15,7 @@ from _fakes import FakeSender, fixture, json_reply, make_client
 
 import grad
 from grad import PaginationLoopError
+from grad._models import CursorTrail
 
 RUNS_PAGE = fixture("python-runs-page.json")
 RECORDS_PAGE = fixture("python-dataset-records-page.json")
@@ -69,6 +71,18 @@ class SyncPaginationTests(unittest.TestCase):
         page = client.runs.list()
         self.assertIsNotNone(page.next_page())
         self.assertIsNotNone(page.next_page())  # asking the same page twice is not a loop
+
+    def test_standalone_pages_can_be_copied_and_pickled(self) -> None:
+        page = grad.Page([1], None)
+        for restored in (copy.deepcopy(page), pickle.loads(pickle.dumps(page))):
+            self.assertEqual(restored.to_list(), [1])
+
+    def test_existing_trail_is_respected(self) -> None:
+        trail = CursorTrail("runs")
+        trail.follow("a", [1])
+        page = grad.Page([2], "a", lambda _: grad.Page([3], None), trail=trail)
+        with self.assertRaises(PaginationLoopError):
+            page.next_page()
 
     def test_a_list_can_be_walked_again(self) -> None:
         pages = [with_cursor(RUNS_PAGE, "c1"), with_cursor(RUNS_PAGE, "c2"), with_cursor(RUNS_PAGE, None)]
