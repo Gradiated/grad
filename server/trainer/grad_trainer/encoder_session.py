@@ -20,7 +20,8 @@ class EncoderSession:
         source = resume.checkpoint_dir if resume else base.directory if base else None
         if source is not None:
             settings = json.loads((source / "grad_embedding.json").read_text())
-        params = {k: settings[k] for k in ("pooling", "query_prefix", "doc_prefix", "matryoshka_dims", "temp") if k in settings}
+        # A fresh session inherits encoding settings. Its loss comes from each backward call.
+        params = {k: settings[k] for k in ("pooling", "query_prefix", "doc_prefix", "matryoshka_dims") if k in settings}
         config = parse_train_spec("embedding", {
             "model": spec["model"], "adapter": spec["adapter"], "max_seq_len": min(settings.get("max_seq_length", spec["max_seq_len"]), spec["max_seq_len"]),
             "recipe_params": params, "seed": 0,

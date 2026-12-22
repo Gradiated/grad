@@ -117,9 +117,12 @@ class EmbeddingTests(TorchCase):
         self.assertIsNotNone(task.final_report()["mrr"])
         base = BaseArtifact("encoder", self.tmpdir())
         task.export(base.directory)
+        settings = base.directory / "grad_embedding.json"
+        settings.write_text(json.dumps({**json.loads(settings.read_text()), "temp": 5e-7}))
         spec = {"model": BERT_ID, "adapter": {"kind": "encoder_full", "pooling": "cls"}, "max_seq_len": 128}
         session = EncoderSession(spec, self.tmpdir(), base, None)
         engine = session.engine
+        self.assertEqual(engine.temp, 0.05)
         self.assertEqual((engine.pooling, engine.max_len, engine.query_prefix), ("mean", 32, "rotate "))
         inputs = [engine.tokenize("rotate key"), engine.tokenize("open settings key")]
         engine.model.eval()
@@ -283,6 +286,20 @@ class EmbeddingTests(TorchCase):
         )
         self.assertEqual(out.manifest["loss"]["temp"], 1e-6)
 
+    def test_legacy_plan_uses_safe_temperature_on_start_and_resume(self) -> None:
+        from grad_trainer.runner_types import ResumeState
+
+        config = {**EMBEDDING, "recipe_params": {"loss": {"kind": "infonce", "temp": 5e-7}}}
+        recorder = Recorder(self.tmpdir(), stop_after=1)
+        first = run_recipe("embedding", config, TRIPLETS, self.tmpdir(), recorder=recorder)
+        step, _, checkpoint, _ = recorder.checkpoints[-1]
+        resumed = run_recipe("embedding", config, TRIPLETS, self.tmpdir(), resume=ResumeState(step, checkpoint))
+        self.assertGreater(resumed.eval_report["final_step"], step)
+        for out in (first, resumed):
+            self.assertEqual(out.manifest["loss"]["temp"], 1e-6)
+            self.assertEqual(out.eval_report["temp"], 1e-6)
+            self.assertTrue(any("5e-07 to 1e-06" in warning for warning in out.eval_report["warnings"]))
+
     def test_cls_pooling_null_eval_and_errors(self) -> None:
         out = run_recipe(
             "embedding", {**EMBEDDING, "epochs": 1, "split": {"eval_fraction": 0.0}, "recipe_params": {"pool": {"kind": "cls"}, "temp": 0.03}},
@@ -295,7 +312,6 @@ class EmbeddingTests(TorchCase):
         for change, message in (
             ({"recipe_params": {"pool": "max"}}, "pooling"),
             ({"recipe_params": {"temp": 0}}, "temp"),
-            ({"recipe_params": {"loss": {"kind": "infonce", "temp": 1e-25}}}, "temp"),
             ({"recipe_params": {"temp": float("inf")}}, "temp"),
             ({"adapter": {"kind": "lora"}}, "encoder_full"),
             ({"model": QWEN_ID}, "encoder model"),

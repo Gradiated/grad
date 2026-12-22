@@ -18,6 +18,7 @@ from .models import describe_model
 from .runner_types import BaseArtifact
 
 POOLING = ("mean", "cls", "last_token")
+MIN_INFONCE_TEMP = 1e-6
 
 
 def pooling_name(params: dict[str, Any]) -> str:
@@ -89,8 +90,14 @@ class EncoderEngine(TorchEngine):
         params = spec.params
         loss = params.get("loss") if isinstance(params.get("loss"), dict) else {}
         self.temp = float(loss.get("temp", params.get("temp", 0.05)))
-        if not math.isfinite(self.temp) or self.temp < 1e-6:
-            raise RecipeConfigError("InfoNCE temp must be finite and at least 0.000001.")
+        if not math.isfinite(self.temp) or self.temp <= 0:
+            raise RecipeConfigError("InfoNCE temp must be finite and positive.")
+        # Queued and resumed runs reuse their saved plan without going through admission.
+        if self.temp < MIN_INFONCE_TEMP:
+            self.warnings.append(
+                f"Raised the saved InfoNCE temperature from {self.temp} to {MIN_INFONCE_TEMP} to avoid gradient overflow."
+            )
+            self.temp = MIN_INFONCE_TEMP
         self.pooling = pooling_name(params)
         self.query_prefix = str(params.get("query_prefix") or "")
         self.doc_prefix = str(params.get("doc_prefix") or "")
