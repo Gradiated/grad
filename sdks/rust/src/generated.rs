@@ -2472,7 +2472,7 @@ pub struct RecipeSpec {
     /// CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slot_token: Option<String>,
-    /// GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+    /// GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'; 'chartqa_relaxed' is a research adapter for ChartQA relaxed correctness).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub validator: Option<RecipeSpecValidator>,
     /// GRPORecipe: regular expression pattern used when validator is 'regex'.
@@ -2596,7 +2596,7 @@ string_enum! {
 }
 
 string_enum! {
-    /// GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+    /// GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'; 'chartqa_relaxed' is a research adapter for ChartQA relaxed correctness).
     RecipeSpecValidator {
         ExactMatch => "exact_match",
         Contains => "contains",
@@ -2608,6 +2608,7 @@ string_enum! {
         JsonValid => "json_valid",
         NonEmpty => "non_empty",
         Regex => "regex",
+        ChartqaRelaxed => "chartqa_relaxed",
     }
 }
 

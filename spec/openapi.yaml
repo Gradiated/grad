@@ -3188,8 +3188,10 @@ components:
             - json_valid
             - non_empty
             - regex
+            - chartqa_relaxed
           description: "GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases
-            'math_equivalence', 'json_valid' aliases 'json')."
+            'math_equivalence', 'json_valid' aliases 'json'; 'chartqa_relaxed' is a research adapter for ChartQA
+            relaxed correctness)."
         validator_pattern:
           type: string
           minLength: 1

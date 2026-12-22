@@ -3773,7 +3773,7 @@ type RecipeSpec struct {
 	MaxNewTokens *int `json:"max_new_tokens,omitempty"`
 	// SlotToken CartridgeRecipe: a reserved token that marks where the cartridge goes (default: the first reserved token that tokenizes atomically).
 	SlotToken *string `json:"slot_token,omitempty"`
-	// Validator GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+	// Validator GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'; 'chartqa_relaxed' is a research adapter for ChartQA relaxed correctness).
 	Validator *RecipeSpecValidator `json:"validator,omitempty"`
 	// ValidatorPattern GRPORecipe: regular expression pattern used when validator is 'regex'.
 	ValidatorPattern *string `json:"validator_pattern,omitempty"`
@@ -3879,7 +3879,7 @@ const (
 	RecipeSpecTrainOnAllAssistant RecipeSpecTrainOn = "all_assistant"
 )
 
-// RecipeSpecValidator GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json').
+// RecipeSpecValidator GRPORecipe: built-in deterministic reward validator (default 'exact_match'; 'math' aliases 'math_equivalence', 'json_valid' aliases 'json'; 'chartqa_relaxed' is a research adapter for ChartQA relaxed correctness).
 type RecipeSpecValidator string
 
 // Values of RecipeSpecValidator.
@@ -3894,6 +3894,7 @@ const (
 	RecipeSpecValidatorJSONValid       RecipeSpecValidator = "json_valid"
 	RecipeSpecValidatorNonEmpty        RecipeSpecValidator = "non_empty"
 	RecipeSpecValidatorRegex           RecipeSpecValidator = "regex"
+	RecipeSpecValidatorChartqaRelaxed  RecipeSpecValidator = "chartqa_relaxed"
 )
 
 // RenderDatasetRequest is generated from the OpenAPI schema.
