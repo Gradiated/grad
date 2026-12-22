@@ -149,7 +149,8 @@ impl Store {
                 "SELECT jsonb_build_object('model',base_model,'adapter',manifest->'adapter',
             'step',step,'from_artifact_id',manifest->'from_artifact_id'),
             expired_at IS NOT NULL OR coalesce(expires_at<=now(),false) FROM grad_artifacts
-            WHERE workspace_id=$1 AND id=$2 AND kind='checkpoint' AND trainer_id IS NOT NULL",
+            WHERE workspace_id=$1 AND id=$2 AND kind='checkpoint' AND (trainer_id IS NOT NULL OR (imported_state AND recipe_kind='trainer' AND manifest->>'format'='trainer_state') OR EXISTS(
+             SELECT 1 FROM grad_fork_grants WHERE workspace_id=$1 AND checkpoint_id=$2))",
                 &[&ws, &id],
             )
             .await?
@@ -200,6 +201,7 @@ impl Store {
                 &[&ws,&key,&digest]).await?.ok_or(StoreError::Conflict)?.try_get(0)?;
         } else {
             self.check_admission(&tx, ws, "trainer").await?;
+            crate::projects::record(&tx, &id, input).await?;
             tx.execute("INSERT INTO grad_trainers(id,name,model,mode,task,adapter,max_cost_usd,idle_timeout_s,
                 autosave_every,max_seq_len,price_per_million_tokens,price_version,from_artifact_id,from_checkpoint_id,
                 state_checkpoint_id,step,total_steps,max_snapshots,snapshot_ttl_s,checkpoint_ttl_s)

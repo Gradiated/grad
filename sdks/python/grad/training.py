@@ -12,6 +12,7 @@ from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 
 import grad
 from grad import losses, optim
+from grad._curve import branch_curve as branch_curve, observe as _observe
 from grad.specs import LossSpec
 
 T = TypeVar("T")
@@ -145,6 +146,8 @@ def group_ppo(
 
 def log(trainer: grad.Trainer, step: int, metrics: dict[str, float]) -> None:
     trainer.log_metrics(metrics, step=step)
+    if _observe(step, metrics):
+        return
     display = (
         "reward",
         "loss",

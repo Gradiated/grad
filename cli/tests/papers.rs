@@ -106,6 +106,65 @@ fn fixture(link: &str) -> tempfile::TempDir {
 }
 
 #[test]
+fn github_fork_resolves_a_tag_and_shared_inputs_without_checking_out_the_repo() {
+    let repo = fixture("../../datasets/math");
+    git(repo.path(), &["tag", "published"]);
+    let revision = git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(
+        repo.path().join("datasets/math/train.jsonl"),
+        "later revision",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "datasets"]);
+    commit(repo.path());
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let output = grad(root)
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.{}.insteadOf", repo.path().display()),
+        )
+        .env("GIT_CONFIG_VALUE_0", "https://github.com/org/research.git")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args([
+            "--json",
+            "fork",
+            "github.com/org/research",
+            "--path",
+            "papers/example",
+            "--ref",
+            "published",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["data"]["revision"], revision);
+    assert_eq!(
+        fs::read_to_string(root.join("example/data/train.jsonl")).unwrap(),
+        "original"
+    );
+    assert!(root.join("example/.grad/source.json").is_file());
+    assert!(!root.join("example/.git").exists());
+    assert!(!root.join("example/papers").exists());
+    assert_error(
+        root,
+        &["fork", "github.com/org/research", "--path", "../escape"],
+        "relative Git directory",
+    );
+    assert_error(
+        root,
+        &["fork", "github.com/org/research", "--ref", "--upload-pack"],
+        "unexpected argument",
+    );
+}
+
+#[test]
 fn public_list_uses_cached_names_without_git() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -346,5 +405,153 @@ fn run_honors_nested_interpreter_pin_with_real_uv() {
             String::from_utf8_lossy(&out.stderr).contains("3.76"),
             "{out:?}"
         );
+    }
+}
+
+#[test]
+fn projects_are_inspectable_across_git_revisions_without_login_or_execution() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    for slug in ["reasoning", "student"] {
+        let root = repo.join(slug);
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("grad.toml"),
+            format!("[project]\nname = \"{slug}\"\n"),
+        )
+        .unwrap();
+        fs::write(root.join("train.py"), "raise AssertionError()").unwrap();
+    }
+    let project = repo.join("reasoning");
+    let run_dir = project.join("runs/baseline");
+    fs::create_dir_all(&run_dir).unwrap();
+    for (name, reward) in [("before", 0.3), ("after", 0.7)] {
+        let line = serde_json::json!({"step":1,"metrics":{"reward":reward}}).to_string();
+        let digest = hex::encode(Sha256::digest(&line));
+        fs::write(run_dir.join("metrics.jsonl"), line).unwrap();
+        fs::write(
+            run_dir.join("run.json"),
+            serde_json::json!({
+                "version":1,"id":name,"name":"baseline","metrics_sha256":digest,"step":1,
+                "checkpoints":[], "status":"completed"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(repo, &["add", "."]);
+        commit(repo);
+        if name == "before" {
+            git(repo, &["branch", "prior"]);
+        }
+    }
+    assert_eq!(
+        run(repo, &["projects", "list", "--local"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        run(&project, &["runs", "list", "."])["data"][0]["id"],
+        "after"
+    );
+    let comparison = run(
+        &project,
+        &["runs", "compare", "prior:baseline", "HEAD:baseline"],
+    );
+    assert!(comparison.to_string().contains("before"));
+    assert_eq!(run(&project, &["status"])["runs"], 1);
+    fs::write(run_dir.join("metrics.jsonl"), "changed").unwrap();
+    // Discovery counts records without decoding their history.
+    assert_eq!(
+        run(&project, &["projects", "list", "--local"])["data"][0]["run_count"],
+        1
+    );
+    assert_error(&project, &["runs", "list", "."], "digest");
+    assert!(!project.join(".grad").exists());
+}
+
+#[test]
+fn fork_exported_source_and_state_offline_after_the_checkout_moves() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "-q", "-b", "main"]);
+    let record = root.join("runs/baseline");
+    fs::create_dir_all(record.join("source/src")).unwrap();
+    let original = "group_size = 4\nraise AssertionError()\n";
+    let metrics = r#"{"step":32,"metrics":{"reward":0.5}}"#;
+    let digest = |data: &str| hex::encode(Sha256::digest(data));
+    fs::write(record.join("source/src/train.py"), original).unwrap();
+    fs::write(record.join("source/private.txt"), "not recorded").unwrap();
+    fs::write(record.join("metrics.jsonl"), metrics).unwrap();
+    fs::write(record.join("run.json"), serde_json::json!({
+        "version":1,"id":"trn_parent","model":"tiny","metrics_sha256":digest(metrics),
+        "checkpoints":[{"step":32,"id":"ckpt_a","format":"trainer_state","cursor":38,
+             "capability":"reference","driver":"fixture","sha256":"a".repeat(64),"size_bytes":10}],
+        "launch":{"script":"src/train.py","revision":"b".repeat(40),"variant":"chosen",
+                  "files":{"src/train.py":digest(original)},"settings":{"steps":100}}
+    }).to_string()).unwrap();
+    git(root, &["add", "runs"]);
+    commit(root);
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/train.py"), "group_size = 8").unwrap();
+    git(root, &["add", "src"]);
+    commit(root);
+    let args = ["fork", ".", "--run", "baseline", "--out", "copy"];
+    run(root, &args);
+    assert_eq!(
+        fs::read_to_string(root.join("copy/src/train.py")).unwrap(),
+        original
+    );
+    assert!(!root.join("copy/.grad/fork.json").exists());
+    assert!(!root.join("copy/private.txt").exists());
+    assert_error(
+        root,
+        &[
+            "fork", ".", "--run", "baseline", "--step", "31", "--out", "child",
+        ],
+        "checkpoint",
+    );
+    run(
+        root,
+        &[
+            "fork",
+            ".",
+            "--run",
+            "trn_parent",
+            "--step",
+            "32",
+            "--out",
+            "child",
+        ],
+    );
+    let state: Value =
+        serde_json::from_slice(&fs::read(root.join("child/.grad/fork.json")).unwrap()).unwrap();
+    assert_eq!(state["parent_id"], "trn_parent");
+    assert_eq!(state["resource"]["id"], "ckpt_a");
+    assert_eq!(state["settings"]["model"], "tiny");
+    assert_eq!(state["cursor"], 38);
+    assert_eq!(state["variant"], "chosen");
+    assert!(!root.join("child/.grad/project.json").exists());
+    fs::write(record.join("source/src/train.py"), "changed").unwrap();
+    assert_error(
+        root,
+        &["fork", ".", "--run", "baseline", "--out", "bad"],
+        "digest",
+    );
+    assert!(!root.join("bad").exists());
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(record.join("source/src")).unwrap();
+        std::os::unix::fs::symlink(root.join("copy/src"), record.join("source/src")).unwrap();
+        assert_error(
+            root,
+            &["fork", ".", "--run", "baseline", "--out", "linked"],
+            "Linked",
+        );
+        assert!(!root.join("linked").exists());
     }
 }

@@ -192,9 +192,12 @@ async fn create(
     Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let ws = user.require("runs:write")?;
+    crate::projects::validate_launch(&body)?;
     fields(
         &body,
         &[
+            "project_id",
+            "launch",
             "name",
             "project",
             "model",
@@ -452,7 +455,7 @@ async fn submit_trainer(
     task: TrainerTask,
     key: Option<&str>,
 ) -> Result<Value> {
-    let project = crate::projects::resolve(state, ws, body.get("project")).await?;
+    let project = crate::projects::destination(state, ws, body).await?;
     state
         .billing
         .start_job(

@@ -81,11 +81,19 @@ pub fn run(ctx: &super::Ctx, project: Option<String>, file: &Path, args: &[Strin
     }
     let script = std::path::absolute(file)?;
     let mut cmd = python(&script)?;
+    let explicit = project.is_some();
+    let (root, selected) = super::projects::launch(project, &script)?;
+    if let Some(root) = root.as_ref() {
+        cmd.current_dir(root).env("GRAD_PROJECT_ROOT", root);
+    } else {
+        cmd.env_remove("GRAD_PROJECT_ROOT");
+    }
     if let Some(profile) = &ctx.global.profile {
         cmd.env("GRADIATED_PROFILE", profile);
     }
-    let explicit = project.is_some();
-    if let Some(name) = super::projects::selection(project, Some(&script))? {
+    cmd.env("GRAD_LAUNCH_SCRIPT", &script)
+        .env("GRAD_LAUNCH_ID", crate::oauth::random_base64url(16));
+    if let Some(name) = selected {
         cmd.env("GRAD_PROJECT_EXPLICIT", if explicit { "1" } else { "0" });
         cmd.env("GRAD_PROJECT", name);
     }

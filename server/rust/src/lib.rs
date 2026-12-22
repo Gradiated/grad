@@ -234,6 +234,15 @@ fn router(
         .merge(checkpoints::routes())
         .merge(sources::routes())
         .route("/trainers", get(runs::trainers))
+        .route(
+            "/publications",
+            get(projects::links).post(projects::publish),
+        )
+        .route("/publications/{id}/revoke", post(projects::revoke))
+        .route("/projects/{project}/forks", post(projects::import))
+        .route("/checkpoints/{id}/state", get(projects::export_state))
+        .route("/checkpoint-imports", post(projects::import_state))
+        .route("/projects/{project}/runs", get(projects::runs))
         .route("/runs", get(runs::list).post(runs::create))
         .route("/projects", get(projects::list).post(projects::create))
         .route("/run-projects/{id}", put(projects::move_run))
@@ -260,7 +269,15 @@ fn router(
         .merge(evals::internal())
         .layer(middleware::from_fn_with_state(state.clone(), auth::worker))
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
-    let api = api.merge(worker_api).merge(trainers::endpoints());
+    let api = api
+        .merge(worker_api)
+        .merge(trainers::endpoints())
+        .route("/publications/{id}", get(projects::read))
+        .route("/public-projects/{owner}", get(projects::catalog))
+        .route(
+            "/public-projects/{owner}/{project}",
+            get(projects::discover),
+        );
     let api = Router::new()
         .route("/uploads/{ticket}", put(uploads::receive))
         .nest("/v1", api);

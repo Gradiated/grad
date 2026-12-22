@@ -2869,9 +2869,39 @@ components:
         - max_seq_len
         - truncation_side
         - estimation_method
+    ProjectExecution:
+      type: object
+      required: [id, project_id, kind, name, status]
+      properties:
+        id: {type: string}
+        project_id: {type: string}
+        kind: {type: string}
+        name: {type: [string, "null"]}
+        status: {type: string}
+        model: {type: [string, "null"]}
+        step: {type: integer}
+        total_steps: {type: [integer, "null"]}
+        parent_artifact: {type: [string, "null"]}
+        evaluations: {type: array, items: {type: object, additionalProperties: true}}
+        parent_id: {type: [string, "null"]}
+        final_artifact: {type: [string, "null"]}
+        parent_publication: {type: [string, "null"]}
+        parent_project_id: {type: [string, "null"]}
+        parent_step: {type: [integer, "null"]}
+        parent_checkpoint: {type: [string, "null"]}
+        cost_usd: {type: number}
+        created_at: {type: string}
+        finished_at: {type: [string, "null"]}
+        launch: {type: [object, "null"], additionalProperties: true}
+        checkpoints: {type: array, items: {type: object, additionalProperties: true}}
+        metrics: {type: array, items: {type: object, additionalProperties: true}}
     Project:
       type: object
       properties:
+        origin: {type: string}
+        repository: {type: string}
+        directory: {type: string}
+        git_ref: {type: string}
         id:
           type: string
         name:
@@ -2897,6 +2927,10 @@ components:
     CreateProjectRequest:
       type: object
       properties:
+        origin: {type: string}
+        repository: {type: string}
+        directory: {type: string}
+        git_ref: {type: string}
         name:
           type: string
           minLength: 1
@@ -2925,6 +2959,13 @@ components:
           maxLength: 200
           pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
           description: Workspace project slug. Required when several projects exist.
+        project_id:
+          type: string
+          description: Stable workspace project ID, mutually exclusive with project.
+        launch:
+          type: object
+          description: Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
+          additionalProperties: true
         dataset:
           type: string
           minLength: 1
@@ -9470,6 +9511,13 @@ components:
           maxLength: 200
           pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
           description: Workspace project slug. Required when several projects exist.
+        project_id:
+          type: string
+          description: Stable workspace project ID, mutually exclusive with project.
+        launch:
+          type: object
+          description: Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
+          additionalProperties: true
         model:
           type: string
           minLength: 1
@@ -11818,6 +11866,216 @@ components:
       name: Idempotency-Key
       in: header
 paths:
+  /v1/checkpoints/{id}/state:
+    get:
+      operationId: exportCheckpointState
+      summary: Read a verified trainer state archive up to 20 MiB as a self-hosted administrator
+      tags: [Projects]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: State bytes encoded as base64 with model, step, adapter and SHA-256.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /v1/checkpoint-imports:
+    post:
+      operationId: importCheckpointState
+      summary: Import trusted trainer state into a self-hosted administrator's workspace
+      tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [format, sha256, data, model, step, adapter, parent_id, parent_checkpoint]
+              additionalProperties: true
+      responses:
+        "200":
+          description: A new local checkpoint ID.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /v1/projects/{project}/runs:
+    get:
+      operationId: listProjectRuns
+      summary: Inspect up to 100 recent executions and 500 metric points per execution
+      tags: [Projects]
+      parameters:
+        - name: project
+          in: path
+          required: true
+          schema: {type: string}
+        - name: run_id
+          in: query
+          description: Select one run by ID to include its private source snapshot.
+          schema: {type: string}
+      responses:
+        "200":
+          description: Workspace-owned interactive and managed training executions.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [project_id, data]
+                properties:
+                  project_id: {type: string}
+                  data: {type: array, items: {$ref: "#/components/schemas/ProjectExecution"}}
+  /v1/public-projects/{owner}:
+    get:
+      operationId: listPublicProjects
+      summary: Discover projects with listed publications
+      tags: [Projects]
+      security: []
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Public projects.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+  /v1/publications:
+    get:
+      operationId: listPublications
+      summary: List live links for workspace administrators
+      tags: [Projects]
+      responses:
+        "200":
+          description: Active workspace publication links.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+    post:
+      operationId: createPublication
+      summary: Share live metrics. Forks also grant perpetual copies of reviewed code and selected state.
+      tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [run_ids]
+              properties:
+                run_ids: {type: array, items: {type: string}, minItems: 1, maxItems: 8}
+                compare_parent: {type: boolean}
+                reviewed: {type: boolean}
+                listed: {type: boolean}
+                checkpoint_id: {type: string}
+                final_artifact: {type: string}
+      responses:
+        "200":
+          description: Publication result.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        "404":
+          description: Unavailable or revoked.
+  /v1/publications/{id}/revoke:
+    post:
+      operationId: revokePublication
+      summary: Block new views and copies without invalidating previously authorized copies
+      tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Publication result.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        "404":
+          description: Unavailable or revoked.
+  /v1/projects/{project}/forks:
+    post:
+      operationId: importPublication
+      summary: Copy authorized state into a project without starting training
+      tags: [Projects]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: project
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [publication_id]
+              properties:
+                publication_id: {type: string}
+      responses:
+        "200":
+          description: Publication result.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        "404":
+          description: Unavailable or revoked.
+  /v1/publications/{id}:
+    get:
+      operationId: getPublication
+      summary: Read an active chart or explicitly approved source
+      tags: [Projects]
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string}
+        - name: source
+          in: query
+          schema: {type: boolean}
+      responses:
+        "200":
+          description: Publication result.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        "404":
+          description: Unavailable or revoked.
+  /v1/public-projects/{owner}/{project}:
+    get:
+      operationId: listPublicRuns
+      summary: Discover listed publications in a public project
+      tags: [Projects]
+      security: []
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema: {type: string}
+        - name: project
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Publication result.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        "404":
+          description: Unavailable or revoked.
   /v1/base-models:
     get:
       operationId: listBaseModels

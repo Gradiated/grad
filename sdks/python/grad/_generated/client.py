@@ -394,6 +394,10 @@ CreateIntegrationRequest = TypedDict(
 CreateProjectRequest = TypedDict(
     "CreateProjectRequest",
     {
+        "origin": "NotRequired[str]",
+        "repository": "NotRequired[str]",
+        "directory": "NotRequired[str]",
+        "git_ref": "NotRequired[str]",
         "name": "str",
     },
 )
@@ -425,6 +429,8 @@ CreateTrainerRequest = TypedDict(
     "CreateTrainerRequest",
     {
         "project": "NotRequired[str | None]",
+        "project_id": "NotRequired[str]",
+        "launch": "NotRequired[dict[str, Any]]",
         "model": "NotRequired[str]",
         "task": "NotRequired[TrainerTask]",
         "mode": "NotRequired[TrainerMode]",
@@ -1439,6 +1445,8 @@ PlanRunRequest = TypedDict(
     "PlanRunRequest",
     {
         "project": "NotRequired[str | None]",
+        "project_id": "NotRequired[str]",
+        "launch": "NotRequired[dict[str, Any]]",
         "dataset": "str",
         "name": "str",
         "recipe": "RecipeSpec",
@@ -1571,8 +1579,40 @@ Problem = TypedDict(
 Project = TypedDict(
     "Project",
     {
+        "origin": "NotRequired[str]",
+        "repository": "NotRequired[str]",
+        "directory": "NotRequired[str]",
+        "git_ref": "NotRequired[str]",
         "id": "str",
         "name": "str",
+    },
+)
+
+ProjectExecution = TypedDict(
+    "ProjectExecution",
+    {
+        "id": "str",
+        "project_id": "str",
+        "kind": "str",
+        "name": "str | None",
+        "status": "str",
+        "model": "NotRequired[str | None]",
+        "step": "NotRequired[int]",
+        "total_steps": "NotRequired[int | None]",
+        "parent_artifact": "NotRequired[str | None]",
+        "evaluations": "NotRequired[list[dict[str, Any]]]",
+        "parent_id": "NotRequired[str | None]",
+        "final_artifact": "NotRequired[str | None]",
+        "parent_publication": "NotRequired[str | None]",
+        "parent_project_id": "NotRequired[str | None]",
+        "parent_step": "NotRequired[int | None]",
+        "parent_checkpoint": "NotRequired[str | None]",
+        "cost_usd": "NotRequired[float]",
+        "created_at": "NotRequired[str]",
+        "finished_at": "NotRequired[str | None]",
+        "launch": "NotRequired[dict[str, Any] | None]",
+        "checkpoints": "NotRequired[list[dict[str, Any]]]",
+        "metrics": "NotRequired[list[dict[str, Any]]]",
     },
 )
 
@@ -3270,6 +3310,14 @@ ListIntegrationsResponse = TypedDict(
     },
 )
 
+ListProjectRunsResponse = TypedDict(
+    "ListProjectRunsResponse",
+    {
+        "project_id": "str",
+        "data": "list[ProjectExecution]",
+    },
+)
+
 ListRunCheckpointsResponse = TypedDict(
     "ListRunCheckpointsResponse",
     {
@@ -3360,10 +3408,10 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "CreateEnvironmentRequest": frozenset({"bundle_tar_gz_b64", "default_spec", "format", "name", "upload_id", "version"}),
     "CreateImportRequest": frozenset({"connector", "source"}),
     "CreateIntegrationRequest": frozenset({"credentials", "host", "name", "provider"}),
-    "CreateProjectRequest": frozenset({"name"}),
+    "CreateProjectRequest": frozenset({"directory", "git_ref", "name", "origin", "repository"}),
     "CreateSourceRequest": frozenset({"max_records_per_day", "max_records_per_sync", "provider", "sample_rate", "schedule", "version_interval"}),
     "CreateTrainerEndpointTokenRequest": frozenset({"preserve_thinking", "reasoning_effort", "snapshot_seq", "thinking", "ttl_s"}),
-    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "max_cost_usd", "max_snapshots", "mode", "model", "name", "project", "snapshot_ttl_s", "task", "total_steps"}),
+    "CreateTrainerRequest": frozenset({"adapter", "autosave_every", "checkpoint_ttl_s", "from_artifact", "from_checkpoint", "idle_timeout_s", "launch", "max_cost_usd", "max_snapshots", "mode", "model", "name", "project", "project_id", "snapshot_ttl_s", "task", "total_steps"}),
     "CreateUploadRequest": frozenset({"filename", "purpose", "sha256", "size_bytes"}),
     "CreatedApiKey": frozenset({"key", "secret"}),
     "CrossEntropyLoss": frozenset({"scale", "type"}),
@@ -3433,7 +3481,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PlanCostBreakdown": frozenset({"eval_usd", "teacher_usd", "train_usd"}),
     "PlanEvalRequest": frozenset({"baseline", "baseline_eval", "dataset", "dataset_version", "env", "gate", "limit", "max_tokens", "models", "name", "pass_threshold", "rubric", "samples", "temperature"}),
     "PlanEvalResponse": frozenset({"dataset_version", "estimated_cost_usd", "estimated_judge_calls", "estimated_model_calls", "estimated_tasks", "judge_models", "local_scorers", "pass_threshold", "task_source_kind", "warnings"}),
-    "PlanRunRequest": frozenset({"dataset", "max_cost_usd", "name", "project", "recipe", "split"}),
+    "PlanRunRequest": frozenset({"dataset", "launch", "max_cost_usd", "name", "project", "project_id", "recipe", "split"}),
     "PlanRunResponse": frozenset({"cost_breakdown", "dataset_version", "estimated_cost_usd", "estimated_duration_s", "estimated_steps", "estimated_tokens", "labeling", "min_gpu_memory_gb", "price_per_million_tokens", "resolved_config", "router_summary", "teacher", "total_records", "trained_token_fraction", "usable_records", "warnings"}),
     "PoolingSpec": frozenset({"kind"}),
     "PostEvalOutputsRequest": frozenset({"outputs"}),
@@ -3446,7 +3494,8 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "PostTrainerEvalScoresResponse": frozenset({"accepted", "should_stop"}),
     "PpoLoss": frozenset({"clip_high", "clip_low", "scale", "type"}),
     "Problem": frozenset({"code", "detail", "integrations", "request_id", "status", "title", "type", "used_by"}),
-    "Project": frozenset({"id", "name"}),
+    "Project": frozenset({"directory", "git_ref", "id", "name", "origin", "repository"}),
+    "ProjectExecution": frozenset({"checkpoints", "cost_usd", "created_at", "evaluations", "final_artifact", "finished_at", "id", "kind", "launch", "metrics", "model", "name", "parent_artifact", "parent_checkpoint", "parent_id", "parent_project_id", "parent_publication", "parent_step", "project_id", "status", "step", "total_steps"}),
     "ProjectList": frozenset({"matched_name", "projects"}),
     "PromoteCheckpointRequest": frozenset({"name"}),
     "PromoteModelVersion": frozenset({"version_id"}),
@@ -3629,6 +3678,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "create_eval": ("POST", "/v1/evals"),
     "create_integration": ("POST", "/v1/integrations"),
     "create_project": ("POST", "/v1/projects"),
+    "create_publication": ("POST", "/v1/publications"),
     "create_run": ("POST", "/v1/runs"),
     "create_trainer": ("POST", "/v1/trainers"),
     "create_trainer_endpoint_token": ("POST", "/v1/trainers/{id}/endpoint-tokens"),
@@ -3639,6 +3689,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "delete_source": ("DELETE", "/v1/sources/{id}"),
     "delete_trainer_session": ("DELETE", "/v1/trainers/{id}/sessions/{session_id}"),
     "download_artifact": ("GET", "/v1/artifacts/{id}/download"),
+    "export_checkpoint_state": ("GET", "/v1/checkpoints/{id}/state"),
     "filter_dataset": ("POST", "/v1/datasets/{name}/filter"),
     "get_api_key": ("GET", "/v1/keys/{id}"),
     "get_artifact": ("GET", "/v1/artifacts/{id}"),
@@ -3655,12 +3706,15 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "get_import": ("GET", "/v1/imports/{id}"),
     "get_integration": ("GET", "/v1/integrations/{name}"),
     "get_media": ("GET", "/v1/media/{id}"),
+    "get_publication": ("GET", "/v1/publications/{id}"),
     "get_run": ("GET", "/v1/runs/{id}"),
     "get_source": ("GET", "/v1/sources/{id}"),
     "get_trainer": ("GET", "/v1/trainers/{id}"),
     "get_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}"),
     "get_trainer_session_trajectories": ("GET", "/v1/trainers/{id}/sessions/{session_id}/trajectories"),
     "get_usage_summary": ("GET", "/v1/usage/summary"),
+    "import_checkpoint_state": ("POST", "/v1/checkpoint-imports"),
+    "import_publication": ("POST", "/v1/projects/{project}/forks"),
     "list_api_keys": ("GET", "/v1/keys"),
     "list_artifact_imports": ("GET", "/v1/artifact-imports"),
     "list_artifacts": ("GET", "/v1/artifacts"),
@@ -3675,7 +3729,11 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "list_evals": ("GET", "/v1/evals"),
     "list_imports": ("GET", "/v1/imports"),
     "list_integrations": ("GET", "/v1/integrations"),
+    "list_project_runs": ("GET", "/v1/projects/{project}/runs"),
     "list_projects": ("GET", "/v1/projects"),
+    "list_public_projects": ("GET", "/v1/public-projects/{owner}"),
+    "list_public_runs": ("GET", "/v1/public-projects/{owner}/{project}"),
+    "list_publications": ("GET", "/v1/publications"),
     "list_run_checkpoints": ("GET", "/v1/runs/{id}/checkpoints"),
     "list_run_events": ("GET", "/v1/runs/{id}/events"),
     "list_run_examples": ("GET", "/v1/runs/{id}/examples"),
@@ -3701,6 +3759,7 @@ OPERATIONS: dict[str, tuple[str, str]] = {
     "render_dataset": ("POST", "/v1/datasets/{name}/render"),
     "resume_run": ("POST", "/v1/runs/{id}/resume"),
     "revoke_api_key": ("DELETE", "/v1/keys/{id}"),
+    "revoke_publication": ("POST", "/v1/publications/{id}/revoke"),
     "sample_trainer_snapshot": ("POST", "/v1/trainers/{id}/snapshots/{seq}/sample"),
     "score_dataset": ("POST", "/v1/datasets/{name}/score"),
     "stream_trainer_op": ("GET", "/v1/trainers/{id}/ops/{op_id}/stream"),
@@ -3823,6 +3882,10 @@ class GeneratedApiClient:
         """Create a project with a slug unique within this workspace."""
         return cast("Project", self._t.request("POST", "/v1/projects", json_body=body, timeout=timeout))
 
+    def create_publication(self, body: Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
+        """Share live metrics. Forks also grant perpetual copies of reviewed code and selected state.."""
+        return cast("dict[str, Any]", self._t.request("POST", "/v1/publications", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
     def create_run(self, body: PlanRunRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Run:
         """Create and enqueue a training run (pins the dataset version)."""
         return cast("Run", self._t.request("POST", "/v1/runs", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
@@ -3862,6 +3925,10 @@ class GeneratedApiClient:
     def download_artifact(self, id: str, *, timeout: float | None = None) -> Response:
         """Download an artifact bundle (.grad.tar.gz); verify X-Artifact-Sha256 (streams `application/octet-stream`; read or close the response)."""
         return self._t.stream("GET", f"/v1/artifacts/{quote_path_param(id, 'id')}/download", accept="application/octet-stream", timeout=timeout)
+
+    def export_checkpoint_state(self, id: str, *, timeout: float | None = None) -> dict[str, Any]:
+        """Read a verified trainer state archive up to 20 MiB as a self-hosted administrator."""
+        return cast("dict[str, Any]", self._t.request("GET", f"/v1/checkpoints/{quote_path_param(id, 'id')}/state", timeout=timeout))
 
     def filter_dataset(self, name: str, body: FilterDatasetRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Dataset:
         """Save a filtered view of a dataset version."""
@@ -3927,6 +3994,10 @@ class GeneratedApiClient:
         """Get metadata for an uploaded media blob."""
         return cast("MediaObject", self._t.request("GET", f"/v1/media/{quote_path_param(id, 'id')}", timeout=timeout))
 
+    def get_publication(self, id: str, *, source: bool | None = None, timeout: float | None = None) -> dict[str, Any]:
+        """Read an active chart or explicitly approved source."""
+        return cast("dict[str, Any]", self._t.request("GET", f"/v1/publications/{quote_path_param(id, 'id')}", query={"source": source}, timeout=timeout))
+
     def get_run(self, id: str, *, timeout: float | None = None) -> Run:
         """Get a training run."""
         return cast("Run", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}", timeout=timeout))
@@ -3950,6 +4021,14 @@ class GeneratedApiClient:
     def get_usage_summary(self, *, from_: str | None = None, to: str | None = None, group_by: Literal['day', 'week', 'month', 'model', 'recipe', 'kind'] | None = None, timeout: float | None = None) -> UsageSummary:
         """Total cost and tokens over a period (default: this UTC month), by kind, the top runs and evals, and optional groups."""
         return cast("UsageSummary", self._t.request("GET", "/v1/usage/summary", query={"from": from_, "to": to, "group_by": group_by}, timeout=timeout))
+
+    def import_checkpoint_state(self, body: Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
+        """Import trusted trainer state into a self-hosted administrator's workspace."""
+        return cast("dict[str, Any]", self._t.request("POST", "/v1/checkpoint-imports", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+
+    def import_publication(self, project: str, body: Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
+        """Copy authorized state into a project without starting training."""
+        return cast("dict[str, Any]", self._t.request("POST", f"/v1/projects/{quote_path_param(project, 'project')}/forks", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def list_api_keys(self, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListApiKeysResponse:
         """List workspace API keys."""
@@ -4007,9 +4086,25 @@ class GeneratedApiClient:
         """List integrations."""
         return cast("ListIntegrationsResponse", self._t.request("GET", "/v1/integrations", query={"limit": limit, "cursor": cursor, "provider": provider}, timeout=timeout))
 
+    def list_project_runs(self, project: str, *, run_id: str | None = None, timeout: float | None = None) -> ListProjectRunsResponse:
+        """Inspect up to 100 recent executions and 500 metric points per execution."""
+        return cast("ListProjectRunsResponse", self._t.request("GET", f"/v1/projects/{quote_path_param(project, 'project')}/runs", query={"run_id": run_id}, timeout=timeout))
+
     def list_projects(self, *, name: str | None = None, timeout: float | None = None) -> ProjectList:
         """List projects in this workspace."""
         return cast("ProjectList", self._t.request("GET", "/v1/projects", query={"name": name}, timeout=timeout))
+
+    def list_public_projects(self, owner: str, *, timeout: float | None = None) -> dict[str, Any]:
+        """Discover projects with listed publications."""
+        return cast("dict[str, Any]", self._t.request("GET", f"/v1/public-projects/{quote_path_param(owner, 'owner')}", timeout=timeout))
+
+    def list_public_runs(self, owner: str, project: str, *, timeout: float | None = None) -> dict[str, Any]:
+        """Discover listed publications in a public project."""
+        return cast("dict[str, Any]", self._t.request("GET", f"/v1/public-projects/{quote_path_param(owner, 'owner')}/{quote_path_param(project, 'project')}", timeout=timeout))
+
+    def list_publications(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """List live links for workspace administrators."""
+        return cast("dict[str, Any]", self._t.request("GET", "/v1/publications", timeout=timeout))
 
     def list_run_checkpoints(self, id: str, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListRunCheckpointsResponse:
         """List unexpired checkpoints of a run (best and final never expire)."""
@@ -4115,6 +4210,10 @@ class GeneratedApiClient:
     def revoke_api_key(self, id: str, *, timeout: float | None = None) -> ApiKey:
         """Revoke a workspace API key."""
         return cast("ApiKey", self._t.request("DELETE", f"/v1/keys/{quote_path_param(id, 'id')}", timeout=timeout))
+
+    def revoke_publication(self, id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
+        """Block new views and copies without invalidating previously authorized copies."""
+        return cast("dict[str, Any]", self._t.request("POST", f"/v1/publications/{quote_path_param(id, 'id')}/revoke", headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
     def sample_trainer_snapshot(self, id: str, seq: str, body: SnapshotSampleRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> TrainerOp:
         """Sample from a snapshot on the sample lane (no seq; runs between train ops)."""

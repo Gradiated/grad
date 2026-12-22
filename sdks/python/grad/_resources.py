@@ -1059,6 +1059,53 @@ class Imports(_Resource):
 _WARNED: dict[str, frozenset[str]] = {}
 
 
+class Projects(_Resource):
+    """Workspace projects containing both managed runs and interactive trainers."""
+
+    def create(self, name: str, *, origin: str | None = None, repository: str | None = None,
+               directory: str | None = None, git_ref: str | None = None) -> dict[str, Any]:
+        """Get or create by workspace name. A different source is a conflict."""
+        source = dict(origin=origin, repository=repository, directory=directory, git_ref=git_ref)
+        fields = {"name": name, **{k: v for k, v in source.items() if v is not None}}
+        try:
+            return dict(self._wire.create_project(fields))
+        except GradAPIError as error:
+            if error.status != 409:
+                raise
+            # Another launch may have created the same project concurrently.
+            existing = self._wire.list_projects(name=name)
+            if existing.get("matched_name") != name.strip() or len(existing["projects"]) != 1:
+                raise
+            row = existing["projects"][0]
+            if any(row.get(k) != v for k, v in source.items()):
+                raise
+            return dict(row)
+
+    def current(self, directory: str = ".") -> str:
+        """Link the directory if needed. Explicit GRAD_PROJECT takes precedence."""
+        from ._projects import current
+
+        return current(self._client, directory)
+
+    @staticmethod
+    def snapshot(paths: list[str], *, root: Path | None = None) -> dict[str, str]:
+        """Capture a bounded list of project source files. Review before publishing."""
+        from ._projects import snapshot
+
+        return snapshot(paths, root=root)
+
+    def fork(self, project: str, publication: str) -> dict[str, Any]:
+        """Import an authorized checkpoint, without starting a trainer."""
+        return self._wire.import_publication(project, {"publication_id": publication})
+
+    def runs(self, project: str, *, run_id: str | None = None) -> list[dict[str, Any]]:
+        """Recent executions. Request a single ID to include its private source files."""
+        return [dict(row) for row in self._wire.list_project_runs(project, run_id=run_id)["data"]]
+
+    def list(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._wire.list_projects()["projects"]]
+
+
 class Runs(_Resource):
     """``client.runs``: plan, launch, watch and manage training runs."""
 
@@ -1088,6 +1135,8 @@ class Runs(_Resource):
         recipe: Any,
         split: Any = None,
         max_cost_usd: float | None = None,
+        project_id: str | None = None,
+        launch: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> Run:
         """Create and enqueue a run (pins the dataset version). Chain ``.wait()``.
@@ -1099,9 +1148,13 @@ class Runs(_Resource):
         ``run.warnings`` and are issued as Python warnings.
         """
         body = h.run_body(dataset=dataset, name=name, recipe=recipe, split=split, max_cost_usd=max_cost_usd)
-        project = self._client._submission_project()
-        if project is not None:
-            body["project"] = project
+        if project_id is not None:
+            body["project_id"] = project_id
+        if launch is not None:
+            body["launch"] = dict(launch)
+        from ._projects import prepare
+
+        prepare(self._client, body)
         run = Run.from_api(self._wire.create_run(body, idempotency_key=idempotency_key), self._client)
         for message in run.warnings:
             warnings.warn(message, stacklevel=2)

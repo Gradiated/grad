@@ -4513,6 +4513,9 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
             .as_deref(),
         Some("long")
     );
+    c.batch_execute(include_str!("../../api/migrations/0047_run_inputs.sql"))
+        .await
+        .unwrap();
     assert!(s.create_project("a", "Invalid").await.is_err());
     let original = s.resolve_project("a", None).await.unwrap().unwrap();
     let other = s.resolve_project("b", None).await.unwrap().unwrap();
@@ -4525,7 +4528,13 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
             .unwrap(),
         Some(original.clone())
     );
-    let p = s.create_project("a", "two").await.unwrap().unwrap();
+    let p = s
+        .create_project_with_source("a", "two", &json!({"origin":"demo"}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(p["origin"], "demo");
+    assert_eq!(s.projects("a", Some("two")).await.unwrap(), vec![p.clone()]);
     assert!(s.create_project("a", "two").await.unwrap().is_none());
     let other_two = s.create_project("b", "two").await.unwrap().unwrap();
     assert_ne!(other_two["id"], p["id"]);

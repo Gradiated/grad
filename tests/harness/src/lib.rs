@@ -398,6 +398,7 @@ where
     let mut cloud = None;
     let stack = async {
         let inference = inference::start().await?;
+        let disposable = args.database_url.is_none();
         let resources = Services::start(
             scratch.path(),
             args.database_url.take(),
@@ -408,7 +409,7 @@ where
             cloud = Some(cloud::start(&resources.database, &inference, scratch.path()).await?);
         }
         let services = services.insert(resources);
-        let record = launch(
+        let mut record = launch(
             &args,
             scratch.path(),
             services,
@@ -417,6 +418,19 @@ where
             &mut processes,
         )
         .await?;
+        if disposable && !args.cloud && args.worker == "torch" {
+            let (db, connection) =
+                tokio_postgres::connect(&services.database, tokio_postgres::NoTls).await?;
+            tokio::spawn(connection);
+            let recipient = uuid::Uuid::new_v4().simple().to_string();
+            db.execute(
+                "INSERT INTO grad_api_keys(id,workspace_id,name,prefix,key_hash,scopes,created_at)
+                VALUES ('recipient','ws_recipient','recipient','test',$1,'[\"admin\"]',now())",
+                &[&hex::encode(Sha256::digest(&recipient))],
+            )
+            .await?;
+            record["recipient"] = recipient.into();
+        }
         run(record, services.database.clone()).await
     };
     let result = tokio::select! {

@@ -1962,12 +1962,35 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
         RunsCmd::Create(args) => return train(ctx, *args).await,
         _ => {}
     }
-    let c = ctx.client().await?;
+    let c = if matches!(
+        action,
+        RunsCmd::List {
+            records: Some(_),
+            ..
+        } | RunsCmd::Compare { .. }
+            | RunsCmd::Export { .. }
+    ) {
+        ctx.client_sync()?
+    } else {
+        ctx.client().await?
+    };
     let out = &ctx.out;
     match action {
+        RunsCmd::Export {
+            run,
+            project,
+            state_step,
+            include_source,
+        } => {
+            super::projects::repository::export(ctx, run, project, state_step, include_source).await
+        }
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
+        RunsCmd::Compare { runs, project, web } => {
+            super::projects::compare(ctx, runs, project, web).await
+        }
         RunsCmd::List {
             project,
+            records,
             all_projects,
             kind,
             samples,
@@ -1975,6 +1998,32 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             search,
             page: p,
         } => {
+            if let Some(target) = records {
+                if samples || p.cursor.is_some() {
+                    return Err(CliError::usage(
+                        "Omit the record source with --samples or --cursor.",
+                    ));
+                }
+                let mut data = super::projects::data(ctx, &target).await?;
+                data.retain(|r| {
+                    (match kind {
+                        RunListKind::All => true,
+                        RunListKind::Managed => r["kind"] == "train",
+                        RunListKind::Interactive => r["kind"] == "trainer",
+                    }) && (status.is_empty() || status.iter().any(|s| r["status"] == *s))
+                        && search.as_ref().is_none_or(|s| {
+                            ["id", "name", "model"].iter().any(|k| {
+                                r[*k]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_lowercase()
+                                    .contains(&s.to_lowercase())
+                            })
+                        })
+                });
+                data.truncate(p.limit.unwrap_or(100) as usize);
+                return super::projects::display(ctx, data);
+            }
             let explicit = project.is_some();
             let selected = if all_projects {
                 None

@@ -91,6 +91,7 @@ class Grad:
         self.datasets = r.Datasets(self)
         self.environments = r.Environments(self)
         self.imports = r.Imports(self)
+        self.projects = r.Projects(self)
         self.runs = r.Runs(self)
         self.checkpoints = r.Checkpoints(self)
         self.artifacts = r.Artifacts(self)

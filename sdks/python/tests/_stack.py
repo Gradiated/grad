@@ -101,4 +101,6 @@ class Stack:
                     self.proc.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
         self._log.close()

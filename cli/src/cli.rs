@@ -25,12 +25,18 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
         "Training",
         &[
             "run",
+            "projects",
+            "status",
+            "pull",
+            "push",
+            "diff",
+            "link",
+            "unlink",
             "fork",
             "papers",
             "train",
             "serve",
             "runs",
-            "projects",
             "models",
             "artifacts",
             "checkpoints",
@@ -385,13 +391,53 @@ Use grad runs to manage existing training runs.")]
         /// Python file followed by any script arguments
         command: Vec<String>,
     },
-    /// Organize training runs in workspace projects
+    /// Copy a project from a public workspace, publication URL or github.com/OWNER/REPO
+    Fork {
+        #[command(flatten)]
+        input: LibraryPull,
+        /// Extract this project directory from a GitHub repository
+        #[arg(long, conflicts_with_all = ["run", "step", "source"])]
+        path: Option<String>,
+        /// GitHub branch or tag (defaults to the repository's default branch)
+        #[arg(long = "ref", conflicts_with_all = ["run", "step", "source"])]
+        git_ref: Option<String>,
+        /// Run name or ID. Use "." as the project for an exported local run
+        #[arg(long)]
+        run: Option<String>,
+        /// Branch after this completed optimizer step
+        #[arg(long)]
+        step: Option<u32>,
+    },
+    /// Inspect project records and verify cached state offline
+    Status,
+    /// Fetch missing state from the configured artifact directory
+    Pull {
+        /// Optional RUN@STEP
+        checkpoint: Option<String>,
+    },
+    /// Copy one authorized checkpoint to the configured artifact directory
+    Push {
+        /// RUN@STEP to copy
+        checkpoint: String,
+    },
+    /// Show changed project files relative to a Git branch or commit
+    Diff {
+        /// Git reference
+        reference: String,
+    },
+    /// Browse projects
     Projects {
         #[command(subcommand)]
         action: ProjectsCmd,
     },
-    /// Copy an editable Python project from OpenFrontier (e.g. openfrontier/dr-grpo)
-    Fork(LibraryPull),
+    /// Associate this directory with a workspace project
+    Link {
+        /// Existing or new project name
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Remove only this directory's project association
+    Unlink,
 
     /// List or fork editable training examples from OpenFrontier
     Papers {
@@ -1553,7 +1599,11 @@ pub enum RunListKind {
 pub enum ProjectsCmd {
     /// List projects in the active workspace
     #[command(alias = "ls")]
-    List,
+    List {
+        /// Discover exported project records in this checkout without a login
+        #[arg(long)]
+        local: bool,
+    },
     /// Create a workspace project and optionally link this directory
     Create {
         /// New project slug (lowercase letters and digits separated by hyphens)
@@ -1580,6 +1630,32 @@ pub enum ProjectsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum RunsCmd {
+    /// Write a portable run record for review in Git
+    Export {
+        /// Stable run ID or unambiguous project run name
+        run: String,
+        /// Workspace project
+        #[arg(long)]
+        project: Option<String>,
+        /// Also cache a small self-hosted training archive at this step outside Git
+        #[arg(long)]
+        state_step: Option<u32>,
+        /// Include the reviewed captured source and training inputs
+        #[arg(long)]
+        include_source: bool,
+    },
+    /// Compare project runs, or the latest fork with its original
+    Compare {
+        /// Run IDs or unique names in baseline order
+        #[arg(num_args=0..=8)]
+        runs: Vec<String>,
+        #[arg(long)]
+        /// Override the linked project
+        project: Option<String>,
+        #[arg(long)]
+        /// Open the comparison in the workspace console
+        web: bool,
+    },
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
 Examples:
@@ -1605,11 +1681,14 @@ Examples:
   grad runs list --search support --limit 5"
     )]
     List {
+        /// Read portable records (.) or a public workspace/project
+        #[arg(conflicts_with_all=["project","all_projects"])]
+        records: Option<String>,
         /// Filter this page by workspace project name
         #[arg(long)]
         project: Option<String>,
         /// Ignore GRAD_PROJECT and grad.toml
-        #[arg(long, conflicts_with = "project")]
+        #[arg(long, alias = "all", conflicts_with = "project")]
         all_projects: bool,
         /// Which kinds to include: all, managed, interactive
         #[arg(long, value_enum, default_value_t = RunListKind::All)]

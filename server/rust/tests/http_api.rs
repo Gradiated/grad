@@ -306,6 +306,16 @@ async fn exercise(url: String) {
     api.post("/v1/runs/plan", &scoped, 422).await;
     scoped["project"] = json!("ablation-1");
     api.post("/v1/runs/plan", &scoped, 200).await;
+    let mut by_id = scoped.clone();
+    by_id["project_id"] = second["id"].clone();
+    api.post("/v1/runs/plan", &by_id, 422).await;
+    by_id.as_object_mut().unwrap().remove("project");
+    by_id["launch"] = json!({"files":{"train.py":"private"}});
+    let preview = api.post("/v1/runs/plan", &by_id, 200).await;
+    assert!(preview.get("launch").is_none());
+    assert!(preview.get("project_id").is_none());
+    by_id["launch"] = json!("invalid");
+    api.post("/v1/runs/plan", &by_id, 422).await;
     api.post("/v1/runs", &request, 422).await;
     api.post("/v1/trainers", &interactive, 422).await;
     for (id, code) in [

@@ -2969,6 +2969,8 @@ class Trainers(_Resource):
         checkpoint_ttl_s: int | None = None,
         total_steps: int | None = None,
         name: str | None = None,
+        project_id: str | None = None,
+        launch: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
         """Start a trainer on ``model``: a catalog id (a fresh LoRA), or an artifact
@@ -2983,6 +2985,10 @@ class Trainers(_Resource):
         a target step count for console/TUI progress bars.
         """
         body: dict[str, Any] = {**_start(model), "max_cost_usd": _check_max_cost_usd(max_cost_usd)}
+        if project_id is not None:
+            body["project_id"] = project_id
+        if launch is not None:
+            body["launch"] = dict(launch)
         if mode is not None:
             if mode not in ("train", "sample"):
                 raise ValueError(f"mode must be 'train' or 'sample', got {mode!r}.")
@@ -3008,12 +3014,18 @@ class Trainers(_Resource):
         checkpoint_ttl_s: int | None = None,
         total_steps: int | None = None,
         name: str | None = None,
+        project_id: str | None = None,
+        launch: Mapping[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> Trainer:
         """A new trainer from a trainer's saved state (weights, AdamW state, pending gradients,
         step): a ``save_state()`` result or future, or a checkpoint id such as a failed
         trainer's ``last_checkpoint``."""
         body: dict[str, Any] = {"from_checkpoint": _checkpoint_id(checkpoint), "max_cost_usd": _check_max_cost_usd(max_cost_usd)}
+        if project_id is not None:
+            body["project_id"] = project_id
+        if launch is not None:
+            body["launch"] = dict(launch)
         if mode is not None:
             if mode not in ("train", "sample"):
                 raise ValueError(f"mode must be 'train' or 'sample', got {mode!r}.")
@@ -3089,9 +3101,9 @@ class Trainers(_Resource):
         ):
             if value is not None:
                 body[field_name] = value
-        project = self._client._submission_project()
-        if project is not None:
-            body["project"] = project
+        from ._projects import prepare
+
+        prepare(self._client, body)
         handle = _TrainerRecord.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
         if not isinstance(handle, expected):
             raise ValueError(f"Expected {expected.__name__}, got {type(handle).__name__} ({handle.id}).")

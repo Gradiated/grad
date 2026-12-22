@@ -5,7 +5,7 @@ use crate::{
     cli::PapersCmd,
     output::{CliError, CliResult},
 };
-pub use checkout::{pull, Resource};
+pub use checkout::{github, pull, Resource};
 
 pub fn papers(ctx: &Ctx, cmd: PapersCmd) -> CliResult {
     match cmd {

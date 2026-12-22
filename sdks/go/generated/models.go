@@ -615,7 +615,21 @@ type CreateIntegrationRequest struct {
 
 // CreateProjectRequest is generated from the OpenAPI schema.
 type CreateProjectRequest struct {
-	Name string `json:"name"`
+	Origin     *string `json:"origin,omitempty"`
+	Repository *string `json:"repository,omitempty"`
+	Directory  *string `json:"directory,omitempty"`
+	GitRef     *string `json:"git_ref,omitempty"`
+	Name       string  `json:"name"`
+}
+
+// CreatePublicationRequest is generated from the OpenAPI schema.
+type CreatePublicationRequest struct {
+	RunIDs        []string `json:"run_ids"`
+	CompareParent *bool    `json:"compare_parent,omitempty"`
+	Reviewed      *bool    `json:"reviewed,omitempty"`
+	Listed        *bool    `json:"listed,omitempty"`
+	CheckpointID  *string  `json:"checkpoint_id,omitempty"`
+	FinalArtifact *string  `json:"final_artifact,omitempty"`
 }
 
 // CreateSourceRequest is generated from the OpenAPI schema.
@@ -660,6 +674,10 @@ const (
 type CreateTrainerRequest struct {
 	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
+	// ProjectID Stable workspace project ID, mutually exclusive with project.
+	ProjectID *string `json:"project_id,omitempty"`
+	// Launch Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
+	Launch map[string]any `json:"launch,omitempty"`
 	// Model A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
 	Model *string `json:"model,omitempty"`
 	// Task Require this task before creating or replaying a session.
@@ -2266,6 +2284,11 @@ type GetEnvironmentParams struct {
 	IncludeBundleURL *bool
 }
 
+// GetPublicationParams holds the query and header parameters of GetPublication.
+type GetPublicationParams struct {
+	Source *bool
+}
+
 // GetTrainerOpParams holds the query and header parameters of GetTrainerOp.
 type GetTrainerOpParams struct {
 	// Wait Seconds to wait for the op to finish (long-poll, at most 30); it answers as soon as it is done or failed.
@@ -2368,6 +2391,11 @@ const (
 	ImportJobConnectorBraintrust       ImportJobConnector = "braintrust"
 	ImportJobConnectorLangsmith        ImportJobConnector = "langsmith"
 )
+
+// ImportPublicationRequest is generated from the OpenAPI schema.
+type ImportPublicationRequest struct {
+	PublicationID string `json:"publication_id"`
+}
 
 // ImportSource is a union of object shapes; set the fields of exactly one variant.
 type ImportSource struct {
@@ -2873,6 +2901,18 @@ type ListIntegrationsResponse struct {
 	Data []Integration `json:"data"`
 	// NextCursor Pass back as `cursor` for the next page; null on the last page (every list endpoint).
 	NextCursor *string `json:"next_cursor"`
+}
+
+// ListProjectRunsParams holds the query and header parameters of ListProjectRuns.
+type ListProjectRunsParams struct {
+	// RunID Select one run by ID to include its private source snapshot.
+	RunID *string
+}
+
+// ListProjectRunsResponse is generated from the OpenAPI schema.
+type ListProjectRunsResponse struct {
+	ProjectID string             `json:"project_id"`
+	Data      []ProjectExecution `json:"data"`
 }
 
 // ListProjectsParams holds the query and header parameters of ListProjects.
@@ -3498,6 +3538,10 @@ const (
 type PlanRunRequest struct {
 	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
+	// ProjectID Stable workspace project ID, mutually exclusive with project.
+	ProjectID *string `json:"project_id,omitempty"`
+	// Launch Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
+	Launch map[string]any `json:"launch,omitempty"`
 	// Dataset Dataset to train on. The run pins its current version.
 	Dataset string `json:"dataset"`
 	// Name Run name; the artifact it produces is released as `name@version`.
@@ -3620,8 +3664,38 @@ const (
 
 // Project is generated from the OpenAPI schema.
 type Project struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	Origin     *string `json:"origin,omitempty"`
+	Repository *string `json:"repository,omitempty"`
+	Directory  *string `json:"directory,omitempty"`
+	GitRef     *string `json:"git_ref,omitempty"`
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+}
+
+// ProjectExecution is generated from the OpenAPI schema.
+type ProjectExecution struct {
+	ID                string           `json:"id"`
+	ProjectID         string           `json:"project_id"`
+	Kind              string           `json:"kind"`
+	Name              *string          `json:"name"`
+	Status            string           `json:"status"`
+	Model             *string          `json:"model,omitempty"`
+	Step              *int             `json:"step,omitempty"`
+	TotalSteps        *int             `json:"total_steps,omitempty"`
+	ParentArtifact    *string          `json:"parent_artifact,omitempty"`
+	Evaluations       []map[string]any `json:"evaluations,omitzero"`
+	ParentID          *string          `json:"parent_id,omitempty"`
+	FinalArtifact     *string          `json:"final_artifact,omitempty"`
+	ParentPublication *string          `json:"parent_publication,omitempty"`
+	ParentProjectID   *string          `json:"parent_project_id,omitempty"`
+	ParentStep        *int             `json:"parent_step,omitempty"`
+	ParentCheckpoint  *string          `json:"parent_checkpoint,omitempty"`
+	CostUSD           *float64         `json:"cost_usd,omitempty"`
+	CreatedAt         *string          `json:"created_at,omitempty"`
+	FinishedAt        *string          `json:"finished_at,omitempty"`
+	Launch            map[string]any   `json:"launch,omitempty"`
+	Checkpoints       []map[string]any `json:"checkpoints,omitzero"`
+	Metrics           []map[string]any `json:"metrics,omitzero"`
 }
 
 // ProjectList is generated from the OpenAPI schema.

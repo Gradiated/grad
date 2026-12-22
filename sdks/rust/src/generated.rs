@@ -2216,6 +2216,12 @@ pub struct PlanRunRequest {
     /// Workspace project slug. Required when several projects exist.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// Stable workspace project ID, mutually exclusive with project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<BTreeMap<String, Value>>,
     /// Dataset to train on. The run pins its current version.
     pub dataset: String,
     /// Run name; the artifact it produces is released as `name@version`.

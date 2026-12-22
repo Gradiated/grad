@@ -1073,6 +1073,15 @@
             "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
             "description": "Workspace project slug. Required when several projects exist."
           },
+          "project_id": {
+            "type": "string",
+            "description": "Stable workspace project ID, mutually exclusive with project."
+          },
+          "launch": {
+            "type": "object",
+            "description": "Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.",
+            "additionalProperties": true
+          },
           "dataset": {
             "type": "string",
             "minLength": 1,
@@ -2080,6 +2089,16 @@
         {
           "name": "project",
           "field": "project",
+          "location": "body"
+        },
+        {
+          "name": "project_id",
+          "field": "project_id",
+          "location": "body"
+        },
+        {
+          "name": "launch",
+          "field": "launch",
           "location": "body"
         },
         {
@@ -2142,6 +2161,15 @@
             "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
             "description": "Workspace project slug. Required when several projects exist."
           },
+          "project_id": {
+            "type": "string",
+            "description": "Stable workspace project ID, mutually exclusive with project."
+          },
+          "launch": {
+            "type": "object",
+            "description": "Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.",
+            "additionalProperties": true
+          },
           "dataset": {
             "type": "string",
             "minLength": 1,
@@ -3149,6 +3177,16 @@
         {
           "name": "project",
           "field": "project",
+          "location": "body"
+        },
+        {
+          "name": "project_id",
+          "field": "project_id",
+          "location": "body"
+        },
+        {
+          "name": "launch",
+          "field": "launch",
           "location": "body"
         },
         {

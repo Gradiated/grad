@@ -1,6 +1,9 @@
 """Public training helpers compose with the existing Trainer API."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -209,6 +212,66 @@ class TrainingTests(unittest.TestCase):
                 objective,
                 dynamic=True,
             )
+
+    def test_distillation_tracks_seed_and_logs_the_returned_step(self):
+        distiller = Mock()
+        distiller.step.side_effect = [
+            SimpleNamespace(optim_step=SimpleNamespace(step=i), metrics={"loss": 1 / i})
+            for i in [33, 34]
+        ]
+        tr.distill(self.trainer, self.tasks, 2, tr.Sampling(group_size=8, seed=43), distiller)
+        first, second = distiller.step.call_args_list
+        self.assertEqual(first.args[0], ["Name a color"])
+        self.assertEqual(first.kwargs["sample"]["num_samples"], 8)
+        self.assertEqual([call.kwargs["sample"]["seed"] for call in (first, second)], [43, 44])
+        self.trainer.log_metrics.assert_called_with({"loss": 1 / 34}, step=34)
+
+    def test_revisited_tied_groups_never_advance_the_optimizer(self):
+        with self.assertRaisesRegex(ValueError, "No trainable groups"):
+            tr.rl(self.trainer, self.env, [grad.Task(prompt=str(i)) for i in range(5)],
+                  2, self.sampling, tr.group_ppo, revisit=True)
+        first, second = self.env.rollout_groups.call_args_list
+        self.assertEqual(first.kwargs["tasks"], second.kwargs["tasks"])
+        self.assertNotEqual(first.kwargs["seed"], second.kwargs["seed"])
+        self.trainer.optim_step.assert_not_called()
+        self.trainer.log_metrics.assert_not_called()
+
+    def test_harbor_demonstrations_replay_recorded_actions_as_data(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tools = [{"function": {"name": name}} for name in ("bash", "other")]
+        self.env.tools.return_value = tools
+        task = grad.Task(id="test", prompt="Inspect the project")
+        root = Path(tmp.name)
+        self.env.harbor_tasks = {"test": SimpleNamespace(path=root)}
+        solution = root / "solution"
+        solution.mkdir()
+        traces = solution / "traces.json"
+        trace = {"passed": True, "turns": [
+            ["inspect", "ls", "train.py"], ["read", "cat train.py", "private observation"]
+        ]}
+        traces.write_text(json.dumps([trace]))
+        [(example, record)] = tr.demonstrations(self.env, [task])
+        result = tr.tool_chat(self.env, example, record, explain=False, last_only=True)
+        self.assertEqual(result["tools"], tools[:1])
+        self.assertEqual(result["train_on"], "last")
+        action, reply, final = result["messages"][-3:]
+        self.assertEqual(action["tool_calls"][0]["id"], reply["tool_call_id"])
+        self.assertEqual(reply["content"], "train.py")
+        self.assertEqual(final["content"], "")
+        self.assertEqual(json.loads(final["tool_calls"][0]["function"]["arguments"]), {"command": "cat train.py"})
+        self.assertNotIn("private observation", str(result))
+        traces.write_text(json.dumps([{**trace, "passed": "false"}]))
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            list(tr.demonstrations(self.env, [task]))
+        with self.assertRaisesRegex(ValueError, "No Harbor package"):
+            list(tr.demonstrations(self.env, self.tasks))
+        for turns in ([], [["note", " ", "output"]]):
+            with self.assertRaises(ValueError):
+                tr.tool_chat(self.env, task, {"turns": turns})
+        self.env.tools.return_value = []
+        with self.assertRaisesRegex(ValueError, "bash tool"):
+            tr.tool_chat(self.env, task, trace)
 
     def test_self_training_excludes_truncations(self):
         tr.self_train(self.trainer, self.env, self.tasks, 1, self.sampling, lambda g: g)

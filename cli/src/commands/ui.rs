@@ -192,7 +192,7 @@ fn opener() -> (String, Vec<String>) {
     }
 }
 
-fn open_browser(url: &str) -> Result<(), String> {
+pub(super) fn open_browser(url: &str) -> Result<(), String> {
     let (cmd, args) = opener();
     let status = std::process::Command::new(&cmd)
         .args(&args)

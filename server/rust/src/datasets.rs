@@ -88,7 +88,7 @@ pub(super) async fn create(
     ))
 }
 
-fn replay_headers(replayed: bool) -> HeaderMap {
+pub(super) fn replay_headers(replayed: bool) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if replayed {
         headers.insert(

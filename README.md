@@ -37,6 +37,8 @@ A small model (100M-27B parameters) trained on the right context outperforms Ast
 
 You can run it locally (`grad local`), self-host on Kubernetes, or use [Gradiated](https://gradiated.com). You keep your data and own your models, you can serve them yourself or let us serve them for you.
 
+[Git projects, portable run records and checkpoint forks](docs/PROJECTS.md)
+
 > **Beta:** `grad` is in active development and currently in beta. APIs, CLI flags, and recipes may change between releases. If you hit a bug or have feedback, please [open an issue](https://github.com/Gradiated/grad/issues).
 
 ## Quickstart

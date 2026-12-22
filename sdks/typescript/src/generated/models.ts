@@ -356,6 +356,10 @@ export interface CreateIntegrationRequest {
 }
 
 export interface CreateProjectRequest {
+  origin?: string | undefined;
+  repository?: string | undefined;
+  directory?: string | undefined;
+  gitRef?: string | undefined;
   name: string;
 }
 
@@ -389,6 +393,10 @@ export interface CreateTrainerEndpointTokenRequest {
 export interface CreateTrainerRequest {
   /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
+  /** Stable workspace project ID, mutually exclusive with project. */
+  projectId?: string | undefined;
+  /** Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB. */
+  launch?: Record<string, unknown> | undefined;
   /** A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
   /** Require this task before creating or replaying a session. */
@@ -1626,6 +1634,10 @@ export interface PlanEvalResponse {
 export interface PlanRunRequest {
   /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
+  /** Stable workspace project ID, mutually exclusive with project. */
+  projectId?: string | undefined;
+  /** Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB. */
+  launch?: Record<string, unknown> | undefined;
   /** Dataset to train on. The run pins its current version. */
   dataset: string;
   /** Run name; the artifact it produces is released as `name@version`. */
@@ -1714,8 +1726,37 @@ export interface PpoLoss {
 }
 
 export interface Project {
+  origin?: string | undefined;
+  repository?: string | undefined;
+  directory?: string | undefined;
+  gitRef?: string | undefined;
   id: string;
   name: string;
+}
+
+export interface ProjectExecution {
+  id: string;
+  projectId: string;
+  kind: string;
+  name: string | null;
+  status: string;
+  model?: string | null | undefined;
+  step?: number | undefined;
+  totalSteps?: number | null | undefined;
+  parentArtifact?: string | null | undefined;
+  evaluations?: Array<Record<string, unknown>> | undefined;
+  parentId?: string | null | undefined;
+  finalArtifact?: string | null | undefined;
+  parentPublication?: string | null | undefined;
+  parentProjectId?: string | null | undefined;
+  parentStep?: number | null | undefined;
+  parentCheckpoint?: string | null | undefined;
+  costUsd?: number | undefined;
+  createdAt?: string | undefined;
+  finishedAt?: string | null | undefined;
+  launch?: Record<string, unknown> | null | undefined;
+  checkpoints?: Array<Record<string, unknown>> | undefined;
+  metrics?: Array<Record<string, unknown>> | undefined;
 }
 
 export interface ProjectList {

@@ -152,9 +152,10 @@ async fn resolve(
     if !request["recipe"].is_object() {
         return Err(Problem::invalid("A recipe is required."));
     }
+    crate::projects::validate_launch(&request)?;
     // Replays use the stored identity even if the workspace gained projects.
     let project = if legacy.is_none() {
-        crate::projects::resolve(state, ws, request.get("project")).await?
+        crate::projects::destination(state, ws, &request).await?
     } else {
         None
     };
@@ -163,9 +164,11 @@ async fn resolve(
         .dataset_records(ws, name, legacy.as_ref().map(|(version, _)| *version))
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
+    let launch = request.as_object_mut().and_then(|o| o.remove("launch"));
     // Project selection is metadata, outside the executable recipe.
     if let Some(fields) = request.as_object_mut() {
         fields.remove("project");
+        fields.remove("project_id");
     }
     let budget = request["max_cost_usd"].as_f64();
     let recipe = request["recipe"]
@@ -236,6 +239,9 @@ async fn resolve(
     if let Some(project) = project {
         plan["project_id"] = project.into();
     }
+    if let Some(launch) = launch {
+        plan["launch"] = launch;
+    }
     Ok((dataset, plan, labels))
 }
 
@@ -258,6 +264,7 @@ pub(super) async fn plan(
     }
     let fields = plan.as_object_mut().ok_or_else(Problem::internal)?;
     fields.remove("project_id");
+    fields.remove("launch");
     fields.remove("price_version");
     Ok(Json(plan))
 }
@@ -329,7 +336,10 @@ async fn replay(
     // identity, without admitting another job or publishing label artifacts.
     let conflict = || Problem::from(StoreError::IdempotencyReused);
     let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
-    if !request["project"].is_null() {
+    if !request["project"].is_null()
+        || request.get("project_id").is_some()
+        || request.get("launch").is_some()
+    {
         return Err(conflict());
     }
     let versions = state
