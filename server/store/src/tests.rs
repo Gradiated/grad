@@ -2035,7 +2035,8 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         .await
         .unwrap()
         .unwrap();
-    let config = plan("first");
+    let mut config = plan("first");
+    config["min_gpu_memory_gb"] = json!(120);
     let run = s
         .create_run("a", &ds, &config, None, Some("stable"))
         .await
@@ -2083,6 +2084,10 @@ async fn queue_admission_and_fair_claims_across_replicas() {
     let claimed: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0]["id"], run["id"]);
+    assert_eq!(
+        s.metrics_snapshot(false).await.unwrap().kinds["train"].queued_gpu_gb,
+        0.
+    );
     let mut holder = replica.client().await.unwrap();
     let tx = holder.transaction().await.unwrap();
     tx.query_one(
@@ -2105,6 +2110,7 @@ async fn queue_admission_and_fair_claims_across_replicas() {
         .await
         .unwrap();
     let snapshot = s.metrics_snapshot(false).await.unwrap();
+    assert_eq!(snapshot.kinds["train"].queued_gpu_gb, 120.);
     assert_eq!(snapshot.kinds["train"].open, 1);
     assert_eq!(snapshot.kinds["train"].over_limit, 1);
     let retry = replica.claim_training(&claim).await.unwrap().unwrap();

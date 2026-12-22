@@ -274,6 +274,7 @@ pub struct Kind {
     pub oldest_seconds: Option<f64>,
     pub fair_share_wait: Option<f64>,
     pub over_limit: i64,
+    pub queued_gpu_gb: f64,
     pub workers: i64,
     pub worker_phases: BTreeMap<String, u64>,
     pub tokens_per_second: f64,
@@ -440,7 +441,7 @@ impl Store {
                    WHEN j.status='queued' AND j.kind='eval'
                      AND (j.payload->>'eval_retry_at')::timestamptz>now() THEN 'rate_limited'
                    WHEN j.status='queued' AND p.phase='waiting_for_compute' THEN 'waiting_for_compute' ELSE j.status END AS state,
-              j.workspace_id, CASE WHEN j.kind='eval' AND j.status='queued'
+              j.min_gpu_memory_gb, j.workspace_id, CASE WHEN j.kind='eval' AND j.status='queued'
                   THEN greatest(j.updated_at,(j.payload->>'eval_retry_at')::timestamptz)
                   ELSE j.updated_at END AS updated_at,
               j.worker_id IS NOT NULL AND j.lease_expires_at>now() AS leased
@@ -455,20 +456,22 @@ impl Store {
             FROM jobs GROUP BY 1,2,3,4
         ), demand AS (
             SELECT pool, workspace_id, min(updated_at) FILTER(WHERE state IN ('queued','waiting_for_compute')) AS oldest,
+                max(min_gpu_memory_gb) FILTER(WHERE state IN ('queued','waiting_for_compute')) AS gpu_gb,
                 count(*) FILTER(WHERE state IN ('queued','waiting_for_compute')) AS q,
                 count(*) FILTER(WHERE state='running' AND leased) AS r, coalesce(($1::jsonb->>pool)::int,8) AS cap
             FROM jobs GROUP BY 1,2
         )
-        SELECT kind,state,CASE WHEN $2 THEN workspace_id END,sum(n)::bigint,sum(open)::bigint,max(age)::float8,NULL::text[]
+        SELECT kind,state,CASE WHEN $2 THEN workspace_id END,sum(n)::bigint,sum(open)::bigint,max(age)::float8,NULL::text[],NULL::float8
             FROM grouped GROUP BY 1,2,3
         UNION ALL
         SELECT pool,'cap',NULL,sum(greatest(0,q-greatest(0,cap-r)))::bigint,0,
-            (max(EXTRACT(epoch FROM now()-oldest)) FILTER(WHERE q>0 AND r<cap))::float8,NULL::text[]
+            (max(EXTRACT(epoch FROM now()-oldest)) FILTER(WHERE q>0 AND r<cap))::float8,NULL::text[],
+            coalesce(max(gpu_gb) FILTER(WHERE r<cap),0)
             FROM demand GROUP BY pool
         UNION ALL
         SELECT kind,'worker',NULL,count(DISTINCT worker_id),0,
             (max(EXTRACT(epoch FROM now()-coalesce(billed_at,updated_at))) FILTER (WHERE status='running'))::float8,
-            array_agg(id || ':' || attempt)
+            array_agg(id || ':' || attempt),NULL::float8
             FROM grad_jobs WHERE worker_id IS NOT NULL AND lease_expires_at>now() GROUP BY kind",
             &[(&self.limits.running(),Type::JSONB),(&by_workspace,Type::BOOL)])).await?;
         let mut leased = BTreeMap::new();
@@ -488,6 +491,7 @@ impl Store {
                 }
                 "cap" => {
                     entry.over_limit = n;
+                    entry.queued_gpu_gb = row.try_get(7)?;
                     entry.fair_share_wait = age;
                 }
                 _ => {
