@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -114,6 +115,10 @@ _PICKLES = (".bin", ".pt", ".pth", ".pkl", ".ckpt")
 _DECODERS = ("qwen3", "qwen2", "llama", "mistral")
 _ATTENTION = ("q_proj", "k_proj", "v_proj", "o_proj")
 _DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
+_INKLING_TENSOR = re.compile(
+    r"base_model\.model\.model\.language_model\.layers\.(0|[1-9]\d*)\."
+    r"(self_attn)\.([qkvo]_proj\.linear)\.lora_(A|B)(?:\.default)?\.weight"
+)
 _LORA_TENSOR = re.compile(r"base_model\.model\.model\.layers\.(\d+)\.(self_attn|mlp)\.(\w+)\.lora_(A|B)(?:\.default)?\.weight")
 
 
@@ -327,6 +332,17 @@ def safetensors(root: Path, name: str) -> dict[str, Any]:
 def decoder_modules(base: ResolvedModel, config: dict[str, Any]) -> dict[str, tuple[int, int]]:
     """``{module: (in_features, out_features)}`` of a decoder's per-layer linear layers."""
     model_type = str(config.get("model_type", ""))
+    if model_type == "inkling2_loop":
+        text = config["text_config"]
+        hidden = int(text["hidden_size"])
+        query = int(text["num_attention_heads"]) * int(text["head_dim"])
+        kv = int(text["num_key_value_heads"]) * int(text["head_dim"])
+        return {
+            "q_proj.linear": (hidden, query),
+            "k_proj.linear": (hidden, kv),
+            "v_proj.linear": (hidden, kv),
+            "o_proj.linear": (query, hidden),
+        }
     if model_type not in _DECODERS:
         raise InvalidArtifact(
             "config.json",
@@ -384,7 +400,11 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
     for target in targets:
         if target not in modules:
             raise InvalidArtifact(name, f"target module {target!r} is not a linear layer of {base.model_id} ({', '.join(modules)})")
-    layers = int(config["num_hidden_layers"])
+    inkling = config.get("model_type") == "inkling2_loop"
+    if inkling and (rank > 32 or cfg.get("fan_in_fan_out")):
+        raise InvalidArtifact(name, "Inkling requires standard attention LoRA with rank at most 32")
+    text = config["text_config"] if inkling else config
+    layers = int(text["num_hidden_layers"])
 
     weights = "adapter_model.safetensors"
     header = safetensors(root, weights)
@@ -392,13 +412,13 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
     for tensor, info in header.items():
         if tensor == "__metadata__":
             continue
-        match = _LORA_TENSOR.fullmatch(tensor)
+        match = (_INKLING_TENSOR if inkling else _LORA_TENSOR).fullmatch(tensor)
         if not match:
-            raise InvalidArtifact(weights, f"unexpected tensor {tensor!r} (a LoRA holds base_model.model.model.layers.<i>.<module>.lora_A/lora_B.weight only)")
+            raise InvalidArtifact(weights, f"unexpected tensor {tensor!r}")
         layer, group, module, side = int(match[1]), match[2], match[3], match[4]
         if layer >= layers:
             raise InvalidArtifact(weights, f"{tensor} is for layer {layer}, but {base.model_id} has {layers} layers")
-        if module not in targets or group != ("self_attn" if module in _ATTENTION else "mlp"):
+        if module not in targets or group != ("self_attn" if inkling or module in _ATTENTION else "mlp"):
             raise InvalidArtifact(weights, f"{tensor} is not one of the target modules {targets}")
         if info["dtype"] not in ("F32", "F16", "BF16"):
             raise InvalidArtifact(weights, f"{tensor} has dtype {info['dtype']}; LoRA weights are F32, F16 or BF16")
@@ -407,8 +427,10 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
         if list(info["shape"]) != expected:
             raise InvalidArtifact(
                 weights,
-                f"{tensor} has shape {list(info['shape'])}, expected {expected} (r={rank}; {base.model_id} hidden_size={config['hidden_size']})",
+                f"{tensor} has shape {list(info['shape'])}, expected {expected} (r={rank}; {base.model_id} hidden_size={text['hidden_size']})",
             )
+        if inkling and (layer, module, side) in seen:
+            raise InvalidArtifact(weights, f"Duplicate Inkling tensor {tensor}")
         seen.add((layer, module, side))
     if not seen:
         raise InvalidArtifact(weights, "holds no LoRA tensors")
@@ -416,6 +438,23 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
         if (layer, module, "B" if side == "A" else "A") not in seen:
             raise InvalidArtifact(weights, f"layer {layer} {module} has lora_{side} but no lora_{'B' if side == 'A' else 'A'}")
 
+    if inkling and len(seen) != layers * len(set(targets)) * 2:
+        raise InvalidArtifact(weights, "Incomplete Inkling projection coverage")
+    if inkling and any(key.endswith(".default.weight") for key in header):
+        # PEFT inserts the active adapter name on load. Canonicalize the validated
+        # keys before bundling, retaining metadata and the exact tensor bytes.
+        canonical = {key.replace(".default.weight", ".weight"): value for key, value in header.items()}
+        encoded = json.dumps(canonical, separators=(",", ":")).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        path = root / weights
+        with tempfile.TemporaryDirectory(dir=root) as work:
+            temporary = Path(work) / weights
+            with path.open("rb") as source, temporary.open("xb") as target:
+                source.seek(int.from_bytes(source.read(8), "little"), 1)
+                target.write(len(encoded).to_bytes(8, "little"))
+                target.write(encoded)
+                shutil.copyfileobj(source, target)
+            temporary.replace(path)
     cfg.update(base_model_name_or_path=base.repo, revision=base.revision)
     (root / name).write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
     return {"kind": "lora", "rank": rank, "alpha": alpha, "target_modules": sorted(targets)}

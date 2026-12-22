@@ -141,7 +141,7 @@ fn stopping_does_not_lock_a_resumed_snapshot_in_a_terminal_state() {
         ..Run::default()
     };
     for (phase, expected) in [
-        (RunPhase::Stopping, RunStatus::Running),
+        (RunPhase::Stopping, RunStatus::Cancelled),
         (RunPhase::Queued, RunStatus::Queued),
         (RunPhase::Starting, RunStatus::Running),
     ] {
@@ -152,6 +152,109 @@ fn stopping_does_not_lock_a_resumed_snapshot_in_a_terminal_state() {
         .apply(&mut run);
         assert_eq!(run.phase, Some(phase));
         assert_eq!(run.status, expected);
+    }
+}
+
+#[test]
+fn draining_worker_cannot_reopen_a_cancelled_run() {
+    let mut run = Run::default();
+    let phase = |attempt, phase| {
+        RunEvent::Phase(PhaseEvent {
+            meta: EventMeta {
+                attempt,
+                ..EventMeta::default()
+            },
+            phase,
+            ..PhaseEvent::default()
+        })
+    };
+    phase(2, RunPhase::Stopping).apply(&mut run);
+    for attempt in [1, 2] {
+        phase(attempt, RunPhase::Checkpointing).apply(&mut run);
+        assert_eq!(run.status, RunStatus::Cancelled);
+        assert_eq!(run.phase, Some(RunPhase::Stopping));
+        assert_eq!(run.attempt, 2);
+    }
+    phase(2, RunPhase::WaitingForCompute).apply(&mut run);
+    assert_eq!(run.status, RunStatus::Queued);
+    assert_eq!(run.phase, Some(RunPhase::WaitingForCompute));
+    phase(3, RunPhase::Starting).apply(&mut run);
+    assert_eq!(run.status, RunStatus::Running);
+}
+
+#[test]
+fn stopping_from_a_cursor_reports_cancellation_and_final_snapshots_stay_final() {
+    let mut run = Run::default();
+    let stopping = RunEvent::Phase(PhaseEvent {
+        phase: RunPhase::Stopping,
+        ..PhaseEvent::default()
+    });
+    stopping.apply(&mut run);
+    assert_eq!(run.status, RunStatus::Cancelled);
+
+    let cancelled = Run {
+        status: RunStatus::Cancelled,
+        finished_at: Some("2026-01-01T00:00:00Z".into()),
+        ..Run::default()
+    };
+    RunEvent::Completed(Box::new(CompletedEvent {
+        status: RunStatus::Cancelled,
+        run: cancelled.clone(),
+        ..CompletedEvent::default()
+    }))
+    .apply(&mut run);
+    stopping.apply(&mut run);
+    RunEvent::Phase(PhaseEvent {
+        phase: RunPhase::Queued,
+        ..PhaseEvent::default()
+    })
+    .apply(&mut run);
+    assert_eq!(run, cancelled);
+}
+
+#[test]
+fn only_a_new_worker_attempt_reopens_a_finished_snapshot() {
+    let phase = |attempt, phase| {
+        RunEvent::Phase(PhaseEvent {
+            meta: EventMeta {
+                attempt,
+                timestamp: "2026-01-02T00:00:00Z".into(),
+                ..EventMeta::default()
+            },
+            phase,
+            ..PhaseEvent::default()
+        })
+    };
+    for status in [
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::StoppedBudget,
+        RunStatus::StoppedBalance,
+        RunStatus::Completed,
+    ] {
+        let original = Run {
+            status,
+            attempt: 1,
+            finished_at: Some("2026-01-01T00:00:00Z".into()),
+            error: Some("previous attempt".into()),
+            ..Run::default()
+        };
+        let mut run = original.clone();
+        phase(1, RunPhase::Starting).apply(&mut run);
+        assert_eq!(run, original);
+        phase(2, RunPhase::Starting).apply(&mut run);
+        if original.status == RunStatus::Completed {
+            assert_eq!(run, original);
+            continue;
+        }
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.attempt, 2);
+        assert_eq!(run.phase, Some(RunPhase::Starting));
+        assert_eq!(run.phase_since.as_deref(), Some("2026-01-02T00:00:00Z"));
+        assert!(run.finished_at.is_none() && run.error.is_none());
+        phase(2, RunPhase::Training).apply(&mut run);
+        phase(1, RunPhase::Stopping).apply(&mut run);
+        assert_eq!(run.phase, Some(RunPhase::Training));
     }
 }
 

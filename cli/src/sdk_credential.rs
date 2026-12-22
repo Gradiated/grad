@@ -90,24 +90,27 @@ async fn invalid_token(response: reqwest::Response) -> bool {
         .is_ok_and(|body| body["error"] == "invalid_token" || body["code"] == "invalid_token")
 }
 
-fn read_byte(input: &mut impl Read) -> Result<u8, ()> {
+fn read_byte(input: &mut impl Read) -> Result<u8, Failure> {
     let mut byte = [0];
-    input.read_exact(&mut byte).map_err(|_| ())?;
+    input.read_exact(&mut byte).map_err(|_| Unavailable)?;
     Ok(byte[0])
 }
 
 // Start the CLI timer before replying. The SDK starts its longer timer
 // after seeing the reply, then confirms that this launch is still current.
 // Neither process needs to know the other's clock or when it was spawned.
-fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, ()> {
+fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, Failure> {
     if read_byte(&mut input)? != b'?' {
-        return Err(());
+        return Err(Refused);
     }
     let deadline = Instant::now() + Duration::from_secs(60);
-    output.write_all(b"+").map_err(|_| ())?;
-    output.flush().map_err(|_| ())?;
-    if read_byte(&mut input)? != b'!' || Instant::now() >= deadline {
-        return Err(());
+    output.write_all(b"+").map_err(|_| Unavailable)?;
+    output.flush().map_err(|_| Unavailable)?;
+    if read_byte(&mut input)? != b'!' {
+        return Err(Refused);
+    }
+    if Instant::now() >= deadline {
+        return Err(Unavailable);
     }
     Ok(deadline)
 }
@@ -135,8 +138,10 @@ async fn confirm_launch(
     input: impl Read + Send + 'static,
     output: impl Write + Send + 'static,
     limit: Duration,
-) -> Result<Instant, ()> {
-    wait_for_io(limit, move || handshake(input, output)).await?
+) -> Result<Instant, Failure> {
+    wait_for_io(limit, move || handshake(input, output))
+        .await
+        .map_err(|_| Unavailable)?
 }
 
 enum Failure {
@@ -192,9 +197,7 @@ async fn exchange(global: Global, confirm: bool) -> Result<ExitCode, Failure> {
     if input.is_terminal() || std::env::var_os("GRAD_SDK_SESSION").is_some() {
         return Err(Refused);
     }
-    let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70))
-        .await
-        .map_err(|_| Refused)?;
+    let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70)).await?;
 
     // This one-shot helper can share the caller's terminal. Once rotation
     // starts, let the bounded exchange save the replacement even if the
@@ -381,8 +384,11 @@ mod tests {
 
     #[test]
     fn only_a_confirmed_handshake_can_authorize_refresh() {
-        for request in [b"".as_slice(), b"!", b"?", b"?x", b"1"] {
-            assert!(handshake(request, Vec::new()).is_err());
+        for request in [b"".as_slice(), b"?"] {
+            assert!(matches!(handshake(request, Vec::new()), Err(Unavailable)));
+        }
+        for request in [b"!".as_slice(), b"?x", b"1"] {
+            assert!(matches!(handshake(request, Vec::new()), Err(Refused)));
         }
         let mut reply = Vec::new();
         assert!(handshake(b"?!".as_slice(), &mut reply).is_ok());
@@ -414,11 +420,10 @@ mod tests {
         for prefix in [b"".as_slice(), b"?"] {
             let (reader, mut writer) = std::io::pipe().unwrap();
             writer.write_all(prefix).unwrap();
-            assert!(
-                confirm_launch(reader, Vec::new(), Duration::from_millis(25))
-                    .await
-                    .is_err()
-            );
+            assert!(matches!(
+                confirm_launch(reader, Vec::new(), Duration::from_millis(25)).await,
+                Err(Failure::Unavailable)
+            ));
             drop(writer);
         }
     }

@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from _fakes import json_reply, make_client
 from grad import training
 from grad._errors import GradConfigError
-from grad._projects import current, prepare, snapshot
+from grad._projects import current, prepare, project_name, snapshot
 from grad.project import branch, checkpoint, destination, restore
 
 
@@ -36,6 +36,16 @@ class ProjectTests(unittest.TestCase):
         self.client._submission_project.return_value = None
         self.client.projects.list.return_value = []
         self.client.projects.create.return_value = {"id": "prj_1", "name": "one"}
+
+    def test_directory_names_become_project_slugs(self):
+        for folder, slug in [("Reasoning__Experiments 2", "reasoning-experiments-2"),
+                             ("---", "training"), ("a" * 199 + " extra", "a" * 199)]:
+            root = self.root / folder
+            root.mkdir()
+            self.assertEqual(project_name(root), slug)
+            (root / "grad.toml").write_text('[project]\nname = "Bad Name"\n')
+            with self.assertRaises(GradConfigError):
+                project_name(root)
 
     def test_managed_and_interactive_runs_share_the_explicit_project_and_launch(self):
         os.environ["GRAD_PROJECT"] = "other"
@@ -119,7 +129,7 @@ class ProjectTests(unittest.TestCase):
             links = list(pool.map(lambda _: current(self.client, str(folder)), range(2)))
         self.assertEqual(links, ["prj_1", "prj_1"])
         saved = json.loads((folder / ".grad/project.json").read_text())
-        self.assertEqual(saved["name"], "project-reserved")
+        self.assertEqual(saved["name"], "prj-reserved")
         self.assertEqual(saved["project_id"], "prj_1")
         self.assertEqual(current(self.client, str(folder)), "prj_1")
         self.assertEqual(self.client.projects.create.call_count, 2)

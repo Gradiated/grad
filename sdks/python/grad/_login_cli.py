@@ -199,7 +199,7 @@ def _wait_for_ready(child: subprocess.Popen[bytes], until: float) -> None:
     reply = _read_pipe(child, until, 1)
     if reply == b"+":
         return
-    if not reply and child.wait(timeout=max(0.0, until - time.monotonic())) == 2:
+    if not reply and child.wait(timeout=max(0.0, until - time.monotonic())) in (1, 2):
         raise UsageError
     # The helper cannot inspect the session before confirmation.
     raise ConnectionError

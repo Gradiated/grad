@@ -681,7 +681,9 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 	if idemKey == "" && spec.Idempotent && o.header.Get("Idempotency-Key") == "" {
 		idemKey = NewIdempotencyKey()
 	}
-	keyed := idemKey != "" || o.header.Get("Idempotency-Key") != ""
+	// Project creation uses workspace-unique names. A key cannot make it replayable.
+	createProject := method == http.MethodPost && spec.Path == "/v1/projects"
+	keyed := !createProject && (idemKey != "" || o.header.Get("Idempotency-Key") != "")
 	retrySafe := idempotent[method] || keyed
 	authed := spec.Upload == nil && !spec.Presigned
 	useLogin := authed && t.apiKey == "" && t.login != nil && !hasAuthorization(t.header, spec.Header, o.header)
@@ -757,7 +759,9 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 		for k, vs := range o.header {
 			req.Header[http.CanonicalHeaderKey(k)] = vs
 		}
-		if idemKey != "" {
+		if createProject {
+			req.Header.Del("Idempotency-Key")
+		} else if idemKey != "" {
 			req.Header.Set("Idempotency-Key", idemKey)
 		}
 

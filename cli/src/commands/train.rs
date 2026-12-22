@@ -15,7 +15,7 @@ use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 use super::{
-    cmp_created_newest_first, in_range, more_hint_with_flag, on_interrupt, page, positive,
+    cmp_created_newest_first, in_range, more_hint_with_args, on_interrupt, page, positive,
     resolve_run, resolve_run_or_trainer, resolve_run_or_trainer_to_change, resolve_run_to_change,
     Ctx, ResolvedTarget,
 };
@@ -2126,37 +2126,35 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             let items = merge_unified_items(runs_page.data, visible_trainers, limit);
 
             // Keep the effective scope even if discovery fell back to the workspace.
-            let project_flag = match (selected.as_deref(), project_id) {
-                (Some(name), Some(_)) => Some(format!("--project={name}")),
-                _ if all_projects || selected.is_some() => Some("--all-projects".to_owned()),
-                _ => None,
+            let project_args: &[&str] = match (selected.as_deref(), project_id) {
+                (Some(name), Some(_)) => &["--project", name],
+                _ if all_projects || selected.is_some() => &["--all-projects"],
+                _ => &[],
             };
             let (next_cursor, trainers_next_cursor) = if fetched_trainers_primary {
-                more_hint_with_flag(
+                more_hint_with_args(
                     out,
                     "/v1/trainers",
                     &p,
                     raw_trainers_len,
                     trainers_page.next_cursor.as_deref(),
-                    project_flag.as_deref(),
+                    project_args,
                 )?;
                 (trainers_page.next_cursor, None)
             } else {
                 if fetched_runs {
-                    more_hint_with_flag(
+                    more_hint_with_args(
                         out,
                         "/v1/runs",
                         &p,
                         raw_runs_len,
                         runs_page.next_cursor.as_deref(),
-                        project_flag.as_deref(),
+                        project_args,
                     )?;
                 }
                 if let Some(tc) = &trainers_page.next_cursor {
                     let mut args = vec!["runs", "list", "--kind", "interactive", "--cursor", tc];
-                    if let Some(flag) = &project_flag {
-                        args.push(flag);
-                    }
+                    args.extend_from_slice(project_args);
                     out.note(format!(
                         "more interactive sessions: {}",
                         grad_command(&ctx.global, &args)

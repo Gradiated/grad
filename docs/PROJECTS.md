@@ -152,11 +152,13 @@ Revoking a link stops new views, source requests and imports. Copies already
 granted remain usable. Revocation of the parent also hides a comparison that
 explicitly depends on that public link. A private child grants no parent rights.
 
-For a self-hosted upgrade, apply migrations 0043–0046 using the normal server
+For a self-hosted upgrade, apply migrations 0043–0048 using the normal server
 migrator before using the new clients. Plan for the historical jobs update and
 constraint validation on large installations. Migrations 0043 and 0044 provide
-workspace membership and its index. Migrations 0045 and 0046 add launch inputs
-and publication grants. Upgrade all writers before adding a second project. Roll back clients and server
-first, retain the additive tables and trigger, and keep published object data.
+workspace membership and its index. Migration 0045 indexes release digests.
+Migration 0046 converts project names to slugs and renames the artifact project
+column. Migrations 0047 and 0048 add launch inputs and publication grants.
+Upgrade all writers before adding a second project. For rollback, retain the
+tables, trigger and published objects, and use a server compatible with 0046.
 Revoke outstanding links before removing public routes. Do not drop project
 or grant data during a rolling rollback.

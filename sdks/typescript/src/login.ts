@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { TemporaryLoginError } from "./polling.js";
 import { GradUsageError } from "./errors.js";
 import { libraryPaths, searchPath } from "./cli-lookup.js";
 import { lookupProgram } from "./lookup-program.js";
@@ -21,10 +22,24 @@ const stopChild = (child: ChildProcess) => {
 
 const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
 
+const temporaryStartupFailure = (error: unknown) => {
+  if (!error || typeof error !== "object") return false;
+
+  const { code, killed, signal } = error as { code?: unknown; killed?: boolean; signal?: string | null };
+  if (killed || (signal && ["SIGKILL", "SIGTERM", "SIGINT", "SIGHUP"].includes(signal))) return true;
+
+  return typeof code === "string" &&
+    ["EAGAIN", "EINTR", "EMFILE", "ENFILE", "ENOMEM", "ETIMEDOUT", "EIO", "EBUSY"].includes(code);
+};
+
+// Background exchanges can finish with no waiter. Fulfill with the error
+// so only an active waiter throws it.
+type ExchangeResult = string | TemporaryLoginError | undefined;
+
 /** Only the CLI can rotate a login. Concurrent requests share one exchange. */
 export class CliLogin {
   #grant: { token: string; expiresAt: number } | undefined;
-  #pending: Promise<string | undefined> | undefined;
+  #pending: Promise<ExchangeResult> | undefined;
   readonly #rejected = new Map<string, number>();
   #timer: NodeJS.Timeout | undefined;
   readonly #waiters = new Set<symbol>();
@@ -77,10 +92,11 @@ export class CliLogin {
       let fresh = await this.#pending;
       // A concurrent 401 can replace the grant before this waiter resumes.
       // Join at most one existing exchange, without launching another.
-      if (fresh && this.#rejected.has(fresh) && !signal?.aborted) {
+      if (typeof fresh === "string" && this.#rejected.has(fresh) && !signal?.aborted) {
         fresh = await this.#pending;
       }
 
+      if (fresh instanceof TemporaryLoginError) throw fresh;
       if (fresh && this.#grant?.token === fresh && performance.now() < this.#grant.expiresAt) return fresh;
       throw loginError();
     } finally {
@@ -89,9 +105,9 @@ export class CliLogin {
     }
   }
 
-  private armTimer(stop: () => void): void {
+  private armTimer(stop: () => void, delay = LOGIN_PHASE_MS): void {
     clearTimeout(this.#timer);
-    this.#timer = setTimeout(stop, LOGIN_PHASE_MS);
+    this.#timer = setTimeout(stop, delay);
     if (!this.#waiters.size) this.#timer.unref();
   }
 
@@ -103,13 +119,14 @@ export class CliLogin {
 
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { cwd, env, windowsHide: true }, (error, path) => {
-        if (error || !path || performance.now() >= deadline) reject(loginError());
+        if (performance.now() >= deadline || temporaryStartupFailure(error)) reject(new TemporaryLoginError());
+        else if (error || !path) reject(loginError());
         else resolve(path);
       });
       const deadline = performance.now() + LOGIN_PHASE_MS;
       const stop = () => {
         stopChild(child);
-        reject(loginError());
+        reject(new TemporaryLoginError());
       };
       this.armTimer(stop);
       unref(child);
@@ -118,7 +135,7 @@ export class CliLogin {
     });
   }
 
-  private async exchange(): Promise<string | undefined> {
+  private async exchange(): Promise<ExchangeResult> {
     let confirmedAt: number | undefined;
     try {
       const { execFile } = await import("node:child_process");
@@ -126,7 +143,7 @@ export class CliLogin {
       const cwd = process.cwd();
       const env = { ...process.env };
       const libraries = await new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
-        this.armTimer(() => reject(loginError()));
+        this.armTimer(() => reject(new TemporaryLoginError()));
         void libraryPaths(cwd, env).then(resolve, reject);
       });
       const cli = await this.discoverCli(cwd, libraries);
@@ -142,15 +159,22 @@ export class CliLogin {
 
       const output = await new Promise<string | undefined>((resolve, reject) => {
         let readFailed = false;
+        let probing = true;
         const child = execFile(cli, this.#args, { cwd, env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
+          probing = false;
+          // CLI startup can fail before the readiness byte. Never accept partial grant output.
+          const unavailable = error?.code === 6 && !readFailed &&
+            (stdout === "+" || (confirmedAt === undefined && stdout === ""));
+
           // EX_IOERR means the CLI validated the grant but could not deliver it.
-          if (error?.code === 74 || (error?.code === 6 && stdout === "+" && !readFailed)) resolve(undefined);
+          if ((confirmedAt === undefined && temporaryStartupFailure(error)) || error?.code === 74 || unavailable) resolve(undefined);
           else if (error) reject(loginError()); // Explicit refusal or invalid output.
           else if (readFailed || confirmedAt === undefined) resolve(undefined);
           else resolve(stdout.slice(1));
         });
 
         const stop = () => {
+          probing = false;
           // A local timer expiring says nothing about the saved session.
           resolve(undefined);
           stopChild(child);
@@ -159,14 +183,26 @@ export class CliLogin {
         const startupDeadline = performance.now() + LOGIN_PHASE_MS;
         this.armTimer(stop);
         unref(child);
+        // Allow a usage error to arrive after EPIPE, but don't wait a full
+        // phase for a launcher whose descendants inherited its output pipes.
         child.stdin?.on("error", () => {
-          if (confirmedAt === undefined) stop();
+          if (!probing) return;
+
+          probing = false;
+          this.armTimer(stop, Math.min(1_000, startupDeadline - performance.now()));
         });
         // Let the helper finish persisting any rotation even if our pipe fails.
         child.stdout?.on("error", () => { readFailed = true; });
         child.stdout?.once("data", (chunk: string | Buffer) => {
+          if (!probing) return;
+
+          probing = false;
           // A busy event loop can dispatch stdout before an overdue timer.
-          if (child.killed || performance.now() >= startupDeadline || chunk.toString() !== "+") return stop();
+          if (child.killed || performance.now() >= startupDeadline) return stop();
+          if (chunk.toString() !== "+") {
+            reject(loginError());
+            return stopChild(child);
+          }
 
           // The CLI's 60-second timer is running. Give it a fresh window
           // to finish and persist rotation before confirming this launch.
@@ -176,7 +212,7 @@ export class CliLogin {
         });
         child.stdin?.write("?");
       });
-      if (output === undefined) return undefined; // Keep any still-usable grant.
+      if (output === undefined) return new TemporaryLoginError(); // Keep any still-usable grant.
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
       if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= MAX_GRANT_SECONDS) {
         const now = performance.now();
@@ -185,9 +221,10 @@ export class CliLogin {
         this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
         return token;
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof TemporaryLoginError) return error;
       // Before confirmation the helper has not checked the saved session.
-      if (confirmedAt === undefined) return undefined;
+      if (confirmedAt === undefined) return temporaryStartupFailure(error) ? new TemporaryLoginError() : undefined;
       // Subprocess diagnostics may contain credentials.
     }
     // Background renewals may have no waiter. Record refusal without an unhandled rejection.

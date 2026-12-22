@@ -138,10 +138,16 @@ export const validateBaseURL = (baseURL: string): void => {
 };
 
 /** Suggest only credential sources available in this runtime. */
-export const missingKeyMessage = (baseURL: string, cliAvailable: boolean): string =>
-  !cliAvailable
-    ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires a recognized standalone Node.js executable such as \`node\` or \`nodejs\`. Use an API key in packaged apps or with a custom executable name. For a local Grad stack, pass its loopback URL as \`baseURL\`.`
-    : `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
+export const missingKeyMessage = (baseURL: string, cliAvailable: boolean): string => {
+  if (cliAvailable) {
+    return `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
+  }
+  const local = "For a local Grad stack, pass its loopback URL as `baseURL`.";
+  if (!isNode() || process.versions.bun || process.versions.deno) {
+    return `No API key for ${baseURL}. Set \`apiKey\` in server-side code. ${local}`;
+  }
+  return `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires a recognized standalone Node.js executable such as \`node\` or \`nodejs\`. Use an API key in packaged apps or with a custom executable name. ${local}`;
+};
 
 /** True when the URL points at this machine (local stacks often run without auth). */
 export const isLoopback = (baseURL: string): boolean => {

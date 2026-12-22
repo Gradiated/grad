@@ -620,5 +620,175 @@ class RenderParityFixtureTests(unittest.TestCase):
         self.assertIn("Reasoning effort is set to low.", tok.decode(cont_ids))
 
 
+class InklingTemplateTests(unittest.TestCase):
+    def test_inkling_filtered_names_keep_exact_multiturn_prefix(self):
+        from grad_trainer.templates import parse_sample, render_continuation
+
+        revision = "inkling2@1"
+        stop = "<|content_model_end_sampling|>"
+
+        class Tokenizer:
+            def __call__(self, text, **kwargs):
+                return {"input_ids": list(map(ord, text.replace(stop, "\x01")))}
+
+            def decode(self, tokens, **kwargs):
+                return "".join(map(chr, tokens)).replace("\x01", stop)
+
+        tok = Tokenizer()
+        messages = [{"role": "user", "content": "Hi"}]
+        prompt = render_chat(messages, template_revision=revision, add_generation_prompt=True).text
+        tokens = tok(prompt)["input_ids"]
+        for name in ("José", "Ada Lovelace"):
+            msg = {"role": "assistant", "name": name, "content": "Hello", "reasoning_content": "plan"}
+            raw = render_chat([messages[-1], msg], template_revision=revision).trained_text
+            visible, parsed = parse_sample(raw, revision, None, messages)
+            self.assertTrue(parsed)
+            self.assertNotIn("name", visible)
+            prefix = tokens + tok(raw)["input_ids"]
+            messages.extend([visible, {"role": "user", "content": "Next"}])
+            tokens, reset = render_continuation(tok, prefix, messages, template_revision=revision)
+            self.assertFalse(reset)
+            self.assertEqual(tokens[:len(prefix)], prefix)
+            self.assertEqual(tok.decode(tokens[len(prefix):]), "<|message_user|><|content_text|>Next<|end_message|>")
+            for change in ({"content": "changed"}, {"name": "other"}, {"reasoning_content": "different"}):
+                edited = [*messages[:-2], dict(visible, **change), messages[-1]]
+                self.assertTrue(render_continuation(tok, prefix, edited, template_revision=revision)[1])
+
+        from grad_trainer.templates import inkling_prompt_assistants
+
+        # The same system message with and without a name renders identically.
+        # Token and message sampling must therefore deliver the same reply.
+        user = {"role": "user", "content": "Next"}
+        for role in ("system", "assistant"):
+            context = [{"role": role, "name": name, "content": "Hi"}, user]
+            prompt = render_chat(context, template_revision=revision, add_generation_prompt=True).text
+            delivered, parsed = parse_sample(raw, revision, None, inkling_prompt_assistants(prompt))
+            self.assertTrue(parsed)
+            self.assertEqual(parse_sample(raw, revision, None, context), (delivered, True))
+            self.assertEqual("name" in delivered, role == "assistant")
+            prefix = tok(prompt + raw)["input_ids"]
+            continuation = [*context, delivered, user]
+            continued, reset = render_continuation(tok, prefix, continuation, template_revision=revision)
+            self.assertFalse(reset)
+            self.assertEqual(continued[:len(prefix)], prefix)
+            extra = [*continuation, {"role": "assistant", "content": "extra"}, user]
+            extended, reset = render_continuation(tok, prefix, extra, template_revision=revision)
+            self.assertFalse(reset)
+            self.assertEqual(extended[:len(prefix)], prefix)
+            rendered = render_chat(extra, template_revision=revision, add_generation_prompt=True).text
+            prior = render_chat([*context, delivered], template_revision=revision).text
+            self.assertEqual(tok.decode(extended[len(prefix):]), rendered[len(prior):])
+            edited = dict(delivered, content=delivered["content"] + "<|end_message|>" + stop + "more")
+            self.assertTrue(render_continuation(tok, prefix, [*context, edited, user], template_revision=revision)[1])
+            if role == "assistant":
+                del delivered["name"]
+                self.assertTrue(render_continuation(tok, prefix, continuation, template_revision=revision)[1])
+
+    def test_only_a_native_token_can_resume_an_inkling_sample(self):
+        from unittest.mock import Mock
+        from grad_trainer.templates import decode_inkling_sample, parse_assistant
+
+        tokenizer = Mock()
+        text = "<|message_model|><|content_text|>Hi"
+        tokenizer.decode.return_value = text
+        for literal in ("<eos>", "<|endoftext|>"):
+            self.assertEqual(parse_assistant(text + literal, "inkling2@1"),
+                             ({"role": "assistant", "content": "Hi" + literal}, True))
+        generic, native = decode_inkling_sample(tokenizer, [2, 9], [4], [4, 9])
+        self.assertFalse(native)
+        self.assertEqual(tokenizer.decode.call_args.args[0], [2])
+        self.assertFalse(parse_assistant(generic, "inkling2@1")[1])
+        self.assertEqual(decode_inkling_sample(tokenizer, [2, 9], [4], []), (text, False))
+        self.assertEqual(decode_inkling_sample(tokenizer, [2, 7], [4], [4, 9]), (text, False))
+        tokenizer.decode.return_value = text + "<|end_message|><|content_model_end_sampling|>"
+        self.assertTrue(decode_inkling_sample(tokenizer, [2, 4], [4], [4, 9])[1])
+
+    def test_native_sampling_and_text_parts(self):
+        from grad_trainer.templates import parse_assistant, end_of_turn_texts
+
+        revision = "inkling2@1"
+        user = {"role": "user", "content": [{"type": "text", "text": "Hi"}]}
+        prompt = render_chat([user], template_revision=revision, add_generation_prompt=True, enable_thinking=False)
+        self.assertEqual(prompt.text, "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+                         "<|message_user|><|content_text|>Hi<|end_message|>")
+        stop, = end_of_turn_texts(revision)
+        self.assertEqual(stop, "<|content_model_end_sampling|>")
+        raw = ("<|message_model|><|content_thinking|>plan<|end_message|>"
+               "<|message_model|><|content_text|>Hello<|end_message|>" + stop)
+        message, parsed = parse_assistant(raw, revision)
+        self.assertTrue(parsed)
+        self.assertEqual(message, {"role": "assistant", "content": "Hello", "reasoning_content": "plan"})
+        self.assertEqual(render_chat([user, message], template_revision=revision).trained_text, raw)
+        self.assertEqual(parse_assistant(raw.split("Hello")[0] + "Hel", revision),
+                         (dict(message, content="Hel"), True))
+        self.assertEqual(parse_assistant(raw.split("plan")[0] + "pl", revision),
+                         (dict(message, content="", reasoning_content="pl"), True))
+        self.assertEqual(parse_assistant("<|message_model|>", revision),
+                         ({"role": "assistant", "content": ""}, True))
+        self.assertEqual(parse_assistant(raw.split("<|content_text|>")[0], revision),
+                         (dict(message, content=""), True))
+        only = dict(message, content=None)
+        self.assertEqual(render_chat([user, only], template_revision=revision).trained_text,
+                         raw.split("<|message_model|><|content_text|>")[0] + stop)
+        literal = "Explain <|end_header_id|> and <|content_example|>"
+        self.assertEqual(parse_assistant(raw.replace("Hello", literal), revision),
+                         (dict(message, content=literal), True))
+        self.assertFalse(parse_assistant(raw.replace("plan", ""), revision)[1])
+        self.assertFalse(parse_assistant(raw.replace("Hello", ""), revision)[1])
+        for invalid in ("private generated text", "x" * 65, "Ada\n"):
+            self.assertFalse(parse_assistant("<|message_model|>" + invalid, revision)[1])
+        from grad_trainer.templates import inkling_prompt_assistants, parse_sample
+
+        for name in ("José", "Ada Lovelace", "x" * 65, "Zoë O’Neil", "می\u200cرزا", "👩\u200d💻 Helper"):
+            rendered = render_chat([user, dict(message, name=name)], template_revision=revision)
+            self.assertEqual(rendered.trained_text, raw.replace("<|message_model|>", "<|message_model|>" + name))
+            self.assertEqual(parse_assistant(rendered.trained_text, revision), (dict(message, name=name), True))
+            history = [user, dict(message, name=name), user]
+            for supplied in (history, inkling_prompt_assistants(rendered.text)):
+                self.assertEqual(parse_sample(rendered.trained_text, revision, None, supplied),
+                                 (dict(message, name=name), True))
+            self.assertEqual(inkling_prompt_assistants(rendered.text.removesuffix(stop)), [])
+        for name in ("private generated text", "x" * 65):
+            unsolicited = raw.replace("<|message_model|>", "<|message_model|>" + name)
+            self.assertEqual(parse_sample(unsolicited, revision, None, [user]), (message, True))
+        for invalid in ("Ada\n", "Ada<|content_text|>", "x</s>", "</think>", "<tool_call|>",
+                        " Ada", "Ada ", " ", "Ada\u202e", "A\u200bda", "A\u2028da", "A\u2029da"):
+            self.assertFalse(parse_assistant(raw.replace("<|message_model|>", "<|message_model|>" + invalid), revision)[1])
+            with self.assertRaisesRegex(RecipeDataError, "assistant name"):
+                render_chat([user, dict(message, name=invalid)], template_revision=revision)
+        self.assertEqual(parse_assistant("<|message_model|>Ada", revision),
+                         (dict(role="assistant", name="Ada", content=""), True))
+        named = raw.replace("<|message_model|>", "<|message_model|>Ada")
+        self.assertEqual(parse_assistant(named.split("<|content_text|>")[0][:-1], revision),
+                         (dict(message, name="Ada", content=""), True))
+        quoted = "<|message_model|><|content_text|>Quote </think> here<|end_message|>" + stop
+        for sample, expected in (
+            (named, dict(message, name="Ada")),
+            (quoted, dict(role="assistant", content="Quote </think> here", reasoning_content="")),
+        ):
+            self.assertEqual(parse_assistant(sample, revision), (expected, True))
+            self.assertEqual(render_chat([user, expected], template_revision=revision).trained_text, sample)
+        for malformed in (raw[:30], raw.replace("<|end_message|>", "", 1),
+                          raw.replace("Hello<|end_message|>", "Hello"),
+                          raw.split("plan")[0] + "plan<|message_model|><|content_text|>Hi"):
+            self.assertFalse(parse_assistant(malformed, revision)[1])
+        with self.assertRaises(RecipeDataError):
+            render_chat([dict(user, content=[{"type": "image_url"}])], template_revision=revision)
+
+    def test_mask_and_stop(self):
+        chat = render_chat(MULTI_TURN, template_revision="inkling2@1")
+        self.assertTrue(chat.text.startswith(
+            "<|message_system|><|content_text|>Be brief.<|end_message|>"
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+        ))
+        self.assertEqual(chat.trained_text,
+            "<|message_model|><|content_thinking|>plan 2<|end_message|>"
+            "<|message_model|><|content_text|>Second A<|end_message|><|content_model_end_sampling|>")
+
+    def test_no_silent_tool_loss(self):
+        with self.assertRaises(RecipeDataError):
+            render_chat(MULTI_TURN, tools=TOOLS, template_revision="inkling2@1")
+
+
 if __name__ == "__main__":
     unittest.main()

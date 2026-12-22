@@ -424,6 +424,18 @@ async fn redirects_same_origin_get_only() {
 }
 
 #[tokio::test]
+async fn expired_wait_does_not_start_a_status_request() {
+    let srv = MockServer::start(|_| Reply::json(200, run_json("r", "completed")));
+    let c = client(&srv.url);
+    let opts = fast_wait().timeout(Duration::ZERO);
+    assert!(matches!(
+        c.runs().wait("r", &opts).await,
+        Err(Error::WaitTimeout { .. })
+    ));
+    assert!(srv.requests().is_empty());
+}
+
+#[tokio::test]
 async fn poll_timeouts_include_pending_login() {
     let c = Client::builder()
         .ignore_env(true)
@@ -1675,6 +1687,50 @@ async fn artifact_upload_tars_a_directory_and_waits_for_the_artifact() {
         .await;
     assert!(missing.is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn artifact_import_resets_errors_after_successful_status() {
+    let calls = AtomicUsize::new(0);
+    let srv = MockServer::start(
+        move |r| match (r.path(), calls.fetch_add(1, Ordering::SeqCst)) {
+            ("/v1/artifact-imports/imp_1", 0) | ("/v1/artifacts/art_1", 2) => {
+                Reply::problem(503, "busy", "try again")
+            }
+            ("/v1/artifact-imports/imp_1", 1) => Reply::json(
+                200,
+                artifact_import("completed", json!({"artifact_id":"art_1"})),
+            ),
+            ("/v1/artifacts/art_1", 3) => {
+                Reply::json(200, json!({"id":"art_1","name":"model","version":"1"}))
+            }
+            _ => Reply::problem(404, "unexpected", r.path()),
+        },
+    );
+    let c = client(&srv.url).with_max_retries(0);
+    let opts = WaitOptions {
+        max_transient_errors: 1,
+        ..fast_wait()
+    };
+    let art = c.artifacts().wait_import("imp_1", &opts).await.unwrap();
+    assert_eq!(art.id, "art_1");
+    assert_eq!(srv.count("GET", "/v1/artifacts/art_1"), 2);
+}
+
+#[tokio::test]
+async fn artifact_import_respects_retry_after_within_wait_deadline() {
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/artifact-imports/imp_1" => Reply::json(
+            200,
+            artifact_import("completed", json!({"artifact_id":"art_1"})),
+        ),
+        _ => Reply::problem(503, "busy", "try again").with_header("Retry-After", "30"),
+    });
+    let c = client(&srv.url).with_max_retries(0);
+    let opts = fast_wait().timeout(Duration::from_millis(300));
+    let err = c.artifacts().wait_import("imp_1", &opts).await.unwrap_err();
+    assert!(matches!(err, Error::WaitTimeout { .. }), "{err:?}");
+    assert_eq!(srv.count("GET", "/v1/artifacts/art_1"), 1);
 }
 
 #[tokio::test]

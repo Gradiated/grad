@@ -16,7 +16,7 @@ from unittest import mock
 
 import httpx
 
-from _fakes import Reply, fixture, json_reply, make_client, refused
+from _fakes import Reply, fixture, json_reply, make_client, problem, refused
 
 import grad
 from grad import _progress
@@ -289,6 +289,46 @@ class WaitEventsTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
 
+    def test_corrupt_initial_status_does_not_abort_event_delivery(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, _, _ = make_client({
+            status: httpx.DecodingError("bad gzip"),
+            f"{status}/events": sse_reply(frame(EVENTS[-1])),
+        }, max_retries=0)
+        seen: list[grad.RunEvent] = []
+        with client:
+            run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=seen.append, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertIsInstance(seen[-1], grad.CompletedEvent)
+
+    def test_corrupt_history_surfaces_after_retries_even_for_a_terminal_run(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        history = f"{status}/events"
+        client, sender, _ = make_client({status: FINAL_RUN, history: httpx.DecodingError("bad gzip")}, max_retries=1)
+        with client, self.assertRaisesRegex(grad.InvalidResponseError, "Could not decode") as error:
+            client.runs.wait(RID, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertIsInstance(error.exception.__cause__, httpx.DecodingError)
+        self.assertEqual(sender.paths(), [status, history, history])
+
+    def test_live_json_fallback_retries_one_corrupt_page_without_transport_retries(self) -> None:
+        history = f"GET /v1/runs/{RID}/events"
+        corrupt = Reply(body=b"broken", headers={"content-encoding": "gzip"})
+        client, sender, _ = make_client({history: [json_reply(PAGE), corrupt, json_reply(PAGE)]}, max_retries=0)
+        seen: list[grad.RunEvent] = []
+        with client:
+            run = client.runs.wait(RID, timeout=30, on_event=seen.append, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual([event.seq for event in seen], [event["seq"] for event in EVENTS])
+        self.assertEqual(sender.paths(), [history] * 3)
+
+    def test_corrupt_history_surfaces_when_proxy_strips_sse(self) -> None:
+        history = f"GET /v1/runs/{RID}/events"
+        corrupt = Reply(body=b"broken", headers={"content-encoding": "gzip"})
+        client, sender, _ = make_client({history: [json_reply(PAGE), corrupt, corrupt]}, max_retries=1)
+        with client, self.assertRaisesRegex(grad.InvalidResponseError, "Could not decode"):
+            client.runs.wait(RID, timeout=30, on_event=lambda _: None, progress=False)
+        self.assertEqual(sender.paths(), [history] * 3)
+
     def test_terminal_status_survives_unavailable_event_history(self) -> None:
         status = f"GET /v1/runs/{RID}"
         client, _, _ = make_client({status: FINAL_RUN, f"{status}/events": refused()}, max_retries=0)
@@ -298,16 +338,129 @@ class WaitEventsTests(unittest.TestCase):
 
     def test_active_history_without_a_phase_reopens_live_following(self) -> None:
         status = f"GET /v1/runs/{RID}"
+        for previous in ("stopped_budget", "stopped_balance", "failed", "cancelled"):
+            with self.subTest(previous=previous):
+                client, sender, _ = make_client({
+                    status: [run_with(status=previous), run_with(status="queued")],
+                    f"{status}/events": [{"status": "queued", "data": []}, sse_reply(frame(EVENTS[-1]))],
+                })
+                seen: list[str] = []
+                with client:
+                    run = client.runs.wait(RID, timeout=5, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+                self.assertEqual(run.status, "completed")
+                self.assertEqual(seen, [previous, "queued", "completed"])
+                self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+
+    def test_retry_after_limits_status_reads_without_delaying_events(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        phases = [e for e in EVENTS if e["type"] == "phase"][:2]
+        for code in (429, 503):
+            with self.subTest(code=code):
+                client, sender, clock = make_client({
+                    status: [run_with(status="stopped_budget"), problem(code, "busy", **{"retry-after": "10"})],
+                    f"{status}/events": [{"status": "running", "data": phases}, sse_reply(frame(EVENTS[-1]))],
+                })
+                seen: list[grad.RunEvent] = []
+                with client:
+                    run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=seen.append, progress=False)
+                self.assertEqual(run.status, "completed")
+                self.assertEqual([e.seq for e in seen], [e["seq"] for e in phases + [EVENTS[-1]]])
+                self.assertEqual(sender.paths().count(status), 2)
+                self.assertEqual(clock.sleeps, [])
+
+    def test_poll_after_stream_honors_remaining_status_delay(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        done = {**EVENTS[-1], "run": None}
+        client, sender, clock = make_client({
+            status: [run_with(status="running"), problem(429, "busy", **{"retry-after": "4"}), FINAL_RUN],
+            f"{status}/events": sse_reply(frame(EVENTS[0]) + frame(done)),
+        })
+        with client:
+            run = client.runs.wait(RID, timeout=10, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(clock.sleeps, [4])
+        self.assertEqual(sender.paths().count(status), 3)
+
+    def test_status_delay_cannot_extend_wait_deadline(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        done = {**EVENTS[-1], "run": None}
+        client, sender, clock = make_client({
+            status: problem(503, "busy", **{"retry-after": "10"}),
+            f"{status}/events": sse_reply(frame(done)),
+        })
+        with client, self.assertRaises(grad.WaitTimeoutError):
+            client.runs.wait(RID, timeout=3, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertEqual(clock.sleeps, [3])
+        self.assertEqual(sender.paths(), [status, f"{status}/events"])
+
+    def test_resumed_run_finishes_during_history_replay(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        metric = next(event for event in EVENTS if event["type"] == "metric")
+        for cursor, first in (("next_cursor", [metric]), ("tail_cursor", [EVENTS[0], metric])):
+            with self.subTest(cursor=cursor):
+                client, sender, _ = make_client({
+                    status: [run_with(status="stopped_budget"), FINAL_RUN],
+                    f"{status}/events": [
+                        {"status": "running", "data": first, cursor: "after"},
+                        {**PAGE, "data": EVENTS[-2:]},
+                    ],
+                })
+                seen: list[grad.RunEvent] = []
+                with client:
+                    run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=seen.append, progress=False)
+                self.assertEqual(run.status, "completed")
+                self.assertEqual([e.seq for e in seen], [e["seq"] for e in first + EVENTS[-2:]])
+                self.assertEqual(sender.paths().count(status), 2)
+                self.assertEqual(sender.sent[-1].query["cursor"], ["after"])
+
+    def test_history_detects_a_second_resume(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        metric = next(event for event in EVENTS if event["type"] == "metric")
         client, sender, _ = make_client({
-            status: [run_with(status="stopped_budget"), run_with(status="queued")],
+            status: [run_with(status="stopped_budget"), run_with(status="stopped_balance"), run_with(status="running")],
+            f"{status}/events": [
+                {"status": "running", "data": [metric], "next_cursor": "more"},
+                {"status": "queued", "data": []},
+                sse_reply(frame(EVENTS[-1])),
+            ],
+        })
+        with client:
+            run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(sender.sent[-1].headers.get("last-event-id"), str(metric["seq"]))
+
+    def test_history_page_timeout_restarts_after_callback(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, _, clock = make_client({
+            status: FINAL_RUN,
+            f"{status}/events": [
+                {"data": EVENTS[:1], "next_cursor": "more"},
+                {**PAGE, "data": EVENTS[-1:]},
+            ],
+        }, timeout=1)
+        seen: list[grad.RunEvent] = []
+
+        def receive(event: grad.RunEvent) -> None:
+            seen.append(event)
+            clock.now += 1.5
+
+        with client:
+            client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=receive, progress=False)
+        self.assertEqual([event.seq for event in seen], [EVENTS[0]["seq"], EVENTS[-1]["seq"]])
+
+    def test_resumed_history_keeps_following_when_refresh_is_busy(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, sender, clock = make_client({
+            status: [run_with(status="stopped_balance"), problem(503, "busy", **{"retry-after": "10"})],
             f"{status}/events": [{"status": "queued", "data": []}, sse_reply(frame(EVENTS[-1]))],
         })
         seen: list[str] = []
         with client:
-            run = client.runs.wait(RID, timeout=5, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+            run = client.runs.wait(RID, timeout=5, on_status=lambda r: seen.append(r.status), on_event=lambda _: None, progress=False)
         self.assertEqual(run.status, "completed")
-        self.assertEqual(seen, ["stopped_budget", "queued", "completed"])
+        self.assertEqual(seen, ["stopped_balance", "completed"])
         self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+        self.assertEqual(clock.sleeps, [])
 
     def test_resumed_run_replaces_an_earlier_budget_stop_before_timeout(self) -> None:
         status = f"GET /v1/runs/{RID}"

@@ -1,6 +1,23 @@
-//! Dataset records use the same schema as the Python trainer.
+//! Validation shared by the CLI and server.
 use serde_json::Value;
 use std::sync::LazyLock;
+
+/// A workspace project name can be passed directly as a CLI argument.
+pub fn validate_project_slug(name: &str) -> Result<&str, &'static str> {
+    if name.len() > 200
+        || !name.split('-').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+    {
+        return Err(
+            "Use up to 200 lowercase letters (a-z) and digits, with single hyphens between words.",
+        );
+    }
+    Ok(name)
+}
 
 static RECORD: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
     let schema = serde_json::from_str(include_str!("../data/record.schema.json"))

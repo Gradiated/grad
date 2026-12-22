@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
+import { canReconnect, pollUntil } from "../src/polling.js";
 import { CliLogin } from "../src/login.js";
 import { createLookup, libraryPaths, searchPath } from "../src/cli-lookup.js";
 import { lookupProgram } from "../src/lookup-program.js";
@@ -212,6 +213,68 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
     Object.defineProperty(process, "platform", { value: platform });
     vi.doUnmock("node:child_process");
     vi.doUnmock("node:fs/promises");
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["lookup", { signal: "SIGKILL" }, true],
+  ["lookup", { code: "ENOENT" }, false],
+  ["helper", { code: "EAGAIN" }, true],
+  ["helper", { code: "EMFILE" }, true],
+  ["helper", { code: 2 }, false],
+  ["helper", { code: 6 }, true],
+  ["helper", { signal: "SIGSEGV" }, false],
+  ["helper", { signal: "SIGTERM" }, true],
+  ["helper", { signal: "SIGINT" }, true],
+  ["helper", { signal: "SIGHUP" }, true],
+] as const)("classifies %s startup failure %j for polling", async (stage, error, retry) => {
+  const helper = fakeChild();
+  const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(helper);
+
+  try {
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    const login = new CliLogin("https://training.example", "work", "fixture-session");
+    const result = login.token().catch((err: unknown) => err);
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+
+    if (stage === "helper") {
+      spawn.mock.calls[0]?.[3](null, "/bin/grad");
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+      helper.stdin.emit("error", Object.assign(new Error(), { code: "EPIPE" }));
+    }
+    spawn.mock.calls.at(-1)?.[3](error, "");
+
+    expect(canReconnect(await result, false)).toBe(retry);
+  } finally {
+    vi.doUnmock("node:child_process");
+  }
+});
+
+it("bounds a broken probe pipe without authorizing a late helper", async () => {
+  const helper = fakeChild();
+  const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(helper);
+
+  vi.useFakeTimers();
+  try {
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    const login = new CliLogin("https://training.example", "work", "fixture-session");
+    const result = login.token().catch((err: unknown) => err);
+
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    spawn.mock.calls[0]?.[3](null, "/bin/grad");
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+
+    helper.stdin.emit("error", Object.assign(new Error(), { code: "EPIPE" }));
+    helper.stdout.write("+");
+    expect(helper.stdin.read().toString()).toBe("?");
+    expect(helper.kill).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(helper.kill).toHaveBeenCalledWith("SIGKILL");
+    expect(canReconnect(await result, false)).toBe(true);
+  } finally {
+    vi.doUnmock("node:child_process");
     vi.useRealTimers();
   }
 });
@@ -676,6 +739,35 @@ it.skipIf(process.platform === "win32")("serves short requests while one proacti
   } finally {
     timers.mockRestore();
     writeFileSync(state + ".continue", "");
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform === "win32")("retries temporary renewal outages during polling and initial stream opens", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-poll-"));
+  const state = join(home, "exchange");
+  const url = "https://training.example";
+  try {
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", url);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    for (const failure of ["outage", "broken-pipe", "invalid", "denied"]) {
+      const login = new CliLogin(url, "work", "fixture-session");
+      writeFileSync(state, failure);
+      const retry = failure === "outage" || failure === "broken-pipe";
+      const error = await login.token().catch((err: unknown) => err);
+      expect(error).toMatchObject({ code: "login_unavailable" });
+      expect(canReconnect(error, false)).toBe(retry);
+      expect(canReconnect(error, true)).toBe(retry);
+
+      const sleep = vi.fn(async () => { writeFileSync(state, "early"); });
+      const wait = pollUntil("grant", () => login.token(), () => true, { timeoutMs: 2000 }, { sleep, now: Date.now });
+      if (retry) await expect(wait).resolves.toBe("grada_near");
+      else await expect(wait).rejects.toMatchObject({ code: "login_unavailable" });
+      expect(sleep).toHaveBeenCalledTimes(retry ? 1 : 0);
+    }
+  } finally {
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
   }

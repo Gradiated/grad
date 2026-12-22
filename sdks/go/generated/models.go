@@ -196,8 +196,8 @@ const (
 
 // ArtifactProvenance is generated from the OpenAPI schema.
 type ArtifactProvenance struct {
-	// SourceProjectID Project of the producing run or trainer at artifact creation. Unset for external models.
-	SourceProjectID *string `json:"source_project_id,omitempty"`
+	// ProjectID Project of the producing run or trainer at artifact creation. Unset for external models.
+	ProjectID *string `json:"project_id,omitempty"`
 	// Source run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
 	Source ArtifactProvenanceSource `json:"source"`
 	// RunID source=run: the run that trained it.
@@ -672,7 +672,7 @@ const (
 
 // CreateTrainerRequest Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding.
 type CreateTrainerRequest struct {
-	// Project Workspace project name. Required when several projects exist.
+	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
 	// ProjectID Stable workspace project ID, mutually exclusive with project.
 	ProjectID *string `json:"project_id,omitempty"`
@@ -2917,7 +2917,7 @@ type ListProjectRunsResponse struct {
 
 // ListProjectsParams holds the query and header parameters of ListProjects.
 type ListProjectsParams struct {
-	// Name Match a project name using workspace name comparison rules.
+	// Name Match this exact project slug in the workspace. Legacy names that are not slugs match no projects.
 	Name *string
 }
 
@@ -3536,7 +3536,7 @@ const (
 
 // PlanRunRequest is generated from the OpenAPI schema.
 type PlanRunRequest struct {
-	// Project Workspace project name. Required when several projects exist.
+	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
 	// ProjectID Stable workspace project ID, mutually exclusive with project.
 	ProjectID *string `json:"project_id,omitempty"`
@@ -3700,7 +3700,7 @@ type ProjectExecution struct {
 
 // ProjectList is generated from the OpenAPI schema.
 type ProjectList struct {
-	// MatchedName The requested name when Grad applied the case-insensitive name filter.
+	// MatchedName The requested slug when Grad applied the name filter.
 	MatchedName *string   `json:"matched_name,omitempty"`
 	Projects    []Project `json:"projects"`
 }
@@ -5008,7 +5008,7 @@ const (
 	RunStatusStoppedBalance RunStatus = "stopped_balance"
 )
 
-// SampleContinuation The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens.
+// SampleContinuation The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). Inkling compares complete assistant turns, ignoring display names filtered from the response. A prefix ending inside an edited turn resets even if its text matches. Later complete turns can follow the matched history. `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens.
 type SampleContinuation struct {
 	Tokens   Tensor                      `json:"tokens"`
 	Messages []ChatMessage               `json:"messages"`
@@ -5645,9 +5645,10 @@ type Trainer struct {
 
 // TrainerAdapter Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings.
 type TrainerAdapter struct {
-	Kind  *TrainerAdapterKind `json:"kind,omitempty"`
-	Rank  *int                `json:"rank,omitempty"`
-	Alpha *int                `json:"alpha,omitempty"`
+	Kind *TrainerAdapterKind `json:"kind,omitempty"`
+	// Rank LoRA rank. Inkling 2 Mini supports ranks up to 32.
+	Rank  *int `json:"rank,omitempty"`
+	Alpha *int `json:"alpha,omitempty"`
 	// TrainMultimodalProjector Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).
 	TrainMultimodalProjector *bool `json:"train_multimodal_projector,omitempty"`
 }

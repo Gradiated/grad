@@ -228,12 +228,29 @@ fn role_scopes(role: &str, requested: Option<Vec<String>>, limit: Limit) -> Resu
         Ok(member.into_iter().map(String::from).collect())
     }
 }
+
+/// Return the first authorized scope so callers can distinguish pinning from a read.
+fn service_scope(scopes: &[&'static str], allowed: impl Fn(&str) -> bool) -> Result<&'static str> {
+    scopes
+        .iter()
+        .copied()
+        .find(|scope| allowed(scope))
+        .ok_or_else(|| {
+            Problem::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Forbidden",
+                "Missing service scope.",
+            )
+        })
+}
+
 pub(crate) async fn service(
     state: &AppState,
     headers: &HeaderMap,
     workspace: &str,
-    scopes: &[&str],
-) -> Result<String> {
+    scopes: &[&'static str],
+) -> Result<&'static str> {
     let cloud = state.cloud.as_ref().ok_or_else(unauthorized)?;
     let raw = token(headers)?;
     if raw.kind == TokenKind::Unknown && cloud.legacy_services {
@@ -247,19 +264,11 @@ pub(crate) async fn service(
         {
             return Err(unauthorized());
         }
-        if !c
-            .scopes
-            .as_ref()
-            .is_some_and(|got| got.iter().any(|s| scopes.contains(&s.as_str())))
-        {
-            return Err(Problem::new(
-                StatusCode::FORBIDDEN,
-                "forbidden",
-                "Forbidden",
-                "Missing service scope.",
-            ));
-        }
-        return Ok(c.sub);
+        return service_scope(scopes, |scope| {
+            c.scopes
+                .as_ref()
+                .is_some_and(|got| got.iter().any(|s| s == scope))
+        });
     }
     if raw.kind != TokenKind::Access {
         return Err(unauthorized());
@@ -268,15 +277,7 @@ pub(crate) async fn service(
     if !matches!(p.subject, Subject::Service(_)) || p.act.is_some() {
         return Err(unauthorized());
     }
-    if !scopes.iter().any(|s| p.has_scope(s)) {
-        return Err(Problem::new(
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "Forbidden",
-            "Missing service scope.",
-        ));
-    }
-    Ok(p.subject.sub())
+    service_scope(scopes, |scope| p.has_scope(scope))
 }
 
 mod deployments;
@@ -292,6 +293,17 @@ pub(crate) fn is_session(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_service_cannot_pin_releases() {
+        let scopes = &["artifacts:pin", "artifacts:read"];
+        assert_eq!(
+            service_scope(scopes, |s| s == "artifacts:read").unwrap(),
+            "artifacts:read"
+        );
+        assert_eq!(service_scope(scopes, |_| true).unwrap(), "artifacts:pin");
+        assert!(service_scope(scopes, |_| false).is_err());
+    }
 
     #[tokio::test]
     async fn signed_bare_user_jwt_is_rejected_even_with_retired_flag() {

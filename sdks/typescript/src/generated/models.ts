@@ -126,7 +126,7 @@ export const ArtifactImportStatusValues = ["queued", "running", "completed", "fa
 
 export interface ArtifactProvenance {
   /** Project of the producing run or trainer at artifact creation. Unset for external models. */
-  sourceProjectId?: string | null | undefined;
+  projectId?: string | null | undefined;
   /** run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */
   source: "run" | "trainer" | "upload" | "import";
   /** source=run: the run that trained it. */
@@ -391,7 +391,7 @@ export interface CreateTrainerEndpointTokenRequest {
 
 /** Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding. */
 export interface CreateTrainerRequest {
-  /** Workspace project name. Required when several projects exist. */
+  /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
   /** Stable workspace project ID, mutually exclusive with project. */
   projectId?: string | undefined;
@@ -1632,7 +1632,7 @@ export interface PlanEvalResponse {
 }
 
 export interface PlanRunRequest {
-  /** Workspace project name. Required when several projects exist. */
+  /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
   /** Stable workspace project ID, mutually exclusive with project. */
   projectId?: string | undefined;
@@ -1760,7 +1760,7 @@ export interface ProjectExecution {
 }
 
 export interface ProjectList {
-  /** The requested name when Grad applied the case-insensitive name filter. */
+  /** The requested slug when Grad applied the name filter. */
   matchedName?: string | undefined;
   projects: Array<Project>;
 }
@@ -2371,7 +2371,7 @@ export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancell
 
 export const RunStatusValues = ["queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance"] as const;
 
-/** The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens. */
+/** The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). Inkling compares complete assistant turns, ignoring display names filtered from the response. A prefix ending inside an edited turn resets even if its text matches. Later complete turns can follow the matched history. `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens. */
 export interface SampleContinuation {
   tokens: Tensor;
   messages: Array<ChatMessage>;
@@ -2790,6 +2790,7 @@ export interface Trainer {
 /** Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings. */
 export interface TrainerAdapter {
   kind?: "lora" | "encoder_full" | undefined;
+  /** LoRA rank. Inkling 2 Mini supports ranks up to 32. */
   rank?: number | undefined;
   alpha?: number | undefined;
   /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */

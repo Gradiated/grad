@@ -82,11 +82,7 @@ async fn scoped(ctx: &Ctx, v: &Value) -> CliResult {
     Ok(())
 }
 async fn record_selection(ctx: &Ctx, project: Option<String>, offline: bool) -> CliResult<String> {
-    if let Some(target) = project.or_else(|| {
-        std::env::var("GRAD_PROJECT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    }) {
+    if let Some(target) = project.or_else(workspace::environment_project) {
         return workspace::name(&target);
     }
     if let Some(link) = read("project.json")? {
@@ -108,6 +104,21 @@ async fn record_selection(ctx: &Ctx, project: Option<String>, offline: bool) -> 
         _ => Err(CliError::usage("Select a project with --project NAME.")),
     }
 }
+fn directory_slug(dir: &Path) -> String {
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let mut slug = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+        .to_ascii_lowercase();
+    slug.truncate(200);
+    if slug.is_empty() {
+        return "training".into();
+    }
+    slug.trim_end_matches('-').into()
+}
+
 pub async fn link(ctx: &Ctx, project: Option<String>) -> CliResult {
     if read("project.json")?.is_some() {
         return Err(CliError::usage("Already linked. Use grad unlink first."));
@@ -115,15 +126,10 @@ pub async fn link(ctx: &Ctx, project: Option<String>) -> CliResult {
     let c = ctx.client().await?;
     let ws = c.whoami().await?.workspace_id;
     let dir = repository::here()?;
-    let slug = project
-        .or_else(|| std::env::var("GRAD_PROJECT").ok())
-        .or(repository::name()?)
-        .unwrap_or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|d| d.file_name().map(|s| s.to_string_lossy().to_lowercase()))
-                .unwrap_or_default()
-        });
+    let slug = match project.or_else(workspace::environment_project) {
+        Some(value) => workspace::name(&value)?,
+        None => repository::name()?.unwrap_or_else(|| directory_slug(&dir)),
+    };
     let index = c.projects().list_named(Some(&slug)).await?;
     let p = if index.projects.is_empty() {
         c.projects().create(&slug).await?
@@ -467,6 +473,17 @@ pub async fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn directory_names_become_project_slugs() {
+        assert_eq!(
+            directory_slug(Path::new("Reasoning__Experiments 2")),
+            "reasoning-experiments-2"
+        );
+        assert_eq!(directory_slug(Path::new("---")), "training");
+        let long = format!("{} extra", "a".repeat(199));
+        assert_eq!(directory_slug(Path::new(&long)), "a".repeat(199));
+    }
+
     #[test]
     fn only_explicit_project_files() {
         for name in [

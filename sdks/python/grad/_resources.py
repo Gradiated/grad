@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import typing
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -93,6 +94,8 @@ _T = typing.TypeVar("_T")
 
 TRANSIENT = (APIConnectionError, ServerError, RateLimitError, LoginUnavailable)
 SSE_READ_TIMEOUT = 45.0
+# Leave headroom for platforms that convert a relative sleep to an absolute deadline.
+_MAX_SLEEP = threading.TIMEOUT_MAX / 2
 #: Dropped or refused event streams in a row before ``events(follow=True)`` gives up.
 #: A temporary CLI renewal failure also uses this budget before the stream opens.
 #: Other initial connection failures surface after the usual request retries.
@@ -124,12 +127,19 @@ class _Resource:
     def _sleep(self, seconds: float, deadline: float | None) -> None:
         if deadline is not None:
             seconds = max(0.0, min(seconds, deadline - self._clock.monotonic()))
+        if not math.isfinite(seconds):
+            raise ValueError("Polling delay must be finite")
+        if seconds > _MAX_SLEEP:
+            wake_at = self._clock.monotonic() + seconds
+            while seconds > _MAX_SLEEP:
+                self._clock.sleep(_MAX_SLEEP)
+                seconds = max(0.0, wake_at - self._clock.monotonic())
         self._clock.sleep(seconds)
 
     def _poll_read(self, fetch: Callable[[], _T], deadline: float, backoff: h.Backoff) -> _T:
         while not self._expired(deadline):
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     return fetch()
             except TRANSIENT as exc:
                 delay = backoff.next()
@@ -1011,7 +1021,7 @@ class Imports(_Resource):
         while not self._expired(deadline):
             retry_after = 0.0
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     job = self.get(import_id)
                     if job.status == "failed":
                         raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
@@ -1233,12 +1243,17 @@ class Runs(_Resource):
         return self._event_pages(run_id)
 
     def _event_pages(
-        self, run_id: str, deadline: float | None = None, on_resume: Callable[[], None] | None = None,
+        self, run_id: str, deadline: float | None = None, on_resume: Callable[[], bool] | None = None,
     ) -> Generator[RunEvent, None, None]:
         trail = CursorTrail(f"GET /v1/runs/{run_id}/events")
         cursor: str | None = None
         while True:
-            with self._client._transport.poll_deadline(deadline):
+            # A stalled page must not hold a known result for the full wait.
+            # Callbacks and earlier pages only count against the overall deadline.
+            page_deadline = deadline
+            if deadline is not None:
+                page_deadline = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
+            with self._client._transport.poll_deadline(page_deadline):
                 page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
             if deadline is not None and not isinstance(page, dict):
                 # A proxy can return an SSE body even for a JSON replay.
@@ -1249,10 +1264,17 @@ class Runs(_Resource):
                 if event is not None:
                     yield event
             if on_resume is not None and page.get("status") in ("queued", "running"):
-                # The run may have resumed before a new phase was recorded.
-                on_resume()
-                return
-            nxt = trail.follow(page.get("next_cursor"), data)
+                if not on_resume():
+                    return
+                # The run finished again during the refresh. Drain the remaining
+                # history, including events appended after the old last page.
+                # A second stop can itself be resumed on a later page.
+                after = page.get("next_cursor") or page.get("tail_cursor")
+                if not page.get("next_cursor") and after == cursor:
+                    return
+                nxt: str | None = trail.follow(after, data, allow_empty=True)
+            else:
+                nxt = trail.follow(page.get("next_cursor"), data)
             if nxt is None:
                 return
             cursor = nxt
@@ -1318,7 +1340,7 @@ class Runs(_Resource):
         backoff = h.Backoff()
         while True:
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
             except PollExpired:
                 return
@@ -1443,22 +1465,53 @@ class Runs(_Resource):
         def terminal() -> bool:
             return run is not None and run.status in TERMINAL_RUN_STATUSES
 
-        def refresh_resumed() -> None:
+        # A rate limit on the status endpoint must not delay event delivery.
+        next_status_at = self._clock.monotonic()
+
+        def read_status(until: float, *, retry: bool) -> Run | None:
+            nonlocal next_status_at
+            try:
+                with self._client._transport.poll_deadline(until, retry=retry, live_poll=True):
+                    return self.get(run_id)
+            except InvalidResponseError as exc:
+                # An optional snapshot must not interrupt a working event stream.
+                if not retry and isinstance(exc.__cause__, httpx.DecodingError):
+                    return None
+                raise
+            except TRANSIENT as exc:
+                if isinstance(exc, GradAPIError):
+                    next_status_at = self._clock.monotonic() + (exc.retry_after or 0.0)
+                return None
+
+        def refresh_status() -> None:
+            # Reserve time for live events even if the optional status read stalls.
+            now = self._clock.monotonic()
+            if now < next_status_at:
+                return
+            refresh_by = now + min(self._client._transport.timeout, (deadline - now) / 2)
+            try:
+                current = read_status(refresh_by, retry=False)
+            except PollExpired:
+                return
+            if current is not None:
+                status_changed(current)
+
+        def refresh_resumed() -> bool:
             nonlocal run
-            run = None  # The old stop is no longer authoritative, even if the GET times out.
-            status_changed(self._poll_read(lambda: self.get(run_id), deadline, h.Backoff(poll_interval)))
+            if run is not None and run.status == "completed":
+                return True
+            run = None
+            refresh_status()
+            return terminal()
 
         def wait_events() -> Iterator[RunEvent]:
             # Switch from SSE to finite history as soon as a GET reports a
-            # terminal run. A budget/balance stop can resume during replay.
+            # terminal run. Any outcome except completion can resume during replay.
             last_seq: int | None = None
             while True:
                 replay = terminal()
                 if replay:
-                    # Even a server that ignores Accept and keeps streaming
-                    # must not hold a known result for the full wait budget.
-                    end = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
-                    events = self._event_pages(run_id, end, refresh_resumed)
+                    events = self._event_pages(run_id, deadline, refresh_resumed)
                 else:
                     events = self._follow_events(run_id, deadline, last_seq)
                 try:
@@ -1490,14 +1543,11 @@ class Runs(_Resource):
         if on_event is not None or on_metric is not None or reporter is not None:
             try:
                 if reporter is not None or on_status is not None:
-                    try:
-                        with self._client._transport.poll_deadline(deadline):
-                            start = self.get(run_id)
+                    start = read_status(deadline, retry=False)
+                    if start is not None:
                         status_changed(start)
                         if reporter is not None:
                             reporter.start(start)
-                    except TRANSIENT:
-                        pass
                 for event in wait_events():
                     if reporter is not None:
                         reporter.event(event)
@@ -1513,12 +1563,7 @@ class Runs(_Resource):
                         and on_status is not None
                         and (run is None or run.status not in {"completed", "failed", "cancelled"})
                     ):
-                        try:
-                            with self._client._transport.poll_deadline(deadline):
-                                current = self.get(run_id)
-                            status_changed(current)
-                        except TRANSIENT:
-                            pass
+                        refresh_status()
             except PollExpired as exc:
                 if run is None or run.status not in TERMINAL_RUN_STATUSES:
                     raise timed_out() from exc
@@ -1526,21 +1571,23 @@ class Runs(_Resource):
                 if reporter is not None:
                     reporter.close()
         backoff = h.Backoff(poll_interval)
+        delay = 0.0
         while run is None or run.status not in TERMINAL_RUN_STATUSES:
-            try:
-                with self._client._transport.poll_deadline(deadline):
-                    run = self.get(run_id)
-            except PollExpired as exc:
-                raise timed_out() from exc
-            except TRANSIENT:
-                pass
-            if run is not None:
-                status_changed(run)
-            if run is not None and run.status in TERMINAL_RUN_STATUSES:
-                break
+            delay = max(delay, next_status_at - self._clock.monotonic())
+            if delay > 0:
+                self._sleep(delay, deadline)
             if self._expired(deadline):
                 raise timed_out()
-            self._sleep(backoff.next(), deadline)
+            try:
+                current = read_status(deadline, retry=True)
+            except PollExpired as exc:
+                raise timed_out() from exc
+            if current is not None:
+                run = current
+                status_changed(current)
+                if terminal():
+                    break
+            delay = backoff.next()
         status_changed(run)
         return run
 
@@ -1690,6 +1737,12 @@ class Artifacts(_Resource):
             return self._poll_read(lambda: self.get(artifact_id), deadline, backoff)
         except PollExpired:
             budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+            if job is not None and job.status == "completed" and job.artifact_id:
+                raise WaitTimeoutError(
+                    f"Artifact import {import_id} completed, but fetching artifact {job.artifact_id} "
+                    f"exceeded the {budget:g}s wait budget. Call client.artifacts.get() to retrieve it.",
+                    resource=job,
+                ) from None
             status = job.status if job else "unknown"
             raise WaitTimeoutError(
                 f"Timed out waiting for artifact import {import_id} after {budget:g}s (last status: {status}).",
@@ -2060,7 +2113,7 @@ class Evals(_Resource):
         ev: Eval | None = None
         while True:
             try:
-                with self._client._transport.poll_deadline(deadline):
+                with self._client._transport.poll_deadline(deadline, live_poll=True):
                     ev = self.get(eval_id)
             except PollExpired:
                 break

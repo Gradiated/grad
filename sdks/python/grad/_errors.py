@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import email.utils
 import json
+import math
 import re
 import time
 import urllib.parse
@@ -132,9 +133,9 @@ class APITimeoutError(APIConnectionError, TimeoutError):
 
 
 class InvalidResponseError(GradError):
-    """A 2xx response whose body is not the JSON the endpoint promises (e.g. a proxy's HTML page)."""
+    """A response with an unreadable body or invalid JSON (e.g. a proxy's HTML page)."""
 
-    def __init__(self, message: str, *, method: str, url: str, status: int, request_id: str | None) -> None:
+    def __init__(self, message: str, *, method: str, url: str, status: int | None, request_id: str | None) -> None:
         super().__init__(message, status=status, code="invalid_response", request_id=request_id)
         self.method = method
         self.url = url
@@ -479,7 +480,8 @@ def parse_retry_after(value: str | None, *, now: float | None = None) -> float |
         return None
     value = value.strip()
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     except ValueError:
         pass
     try:

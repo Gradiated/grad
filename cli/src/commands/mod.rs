@@ -175,21 +175,21 @@ pub fn more_hint(
     items: usize,
     next: Option<&str>,
 ) -> CliResult<()> {
-    more_hint_with_flag(out, path, p, items, next, None)
+    more_hint_with_args(out, path, p, items, next, &[])
 }
 
-fn more_hint_with_flag(
+fn more_hint_with_args(
     out: &Out,
     path: &str,
     p: &PageArgs,
     items: usize,
     next: Option<&str>,
-    flag: Option<&str>,
+    args: &[&str],
 ) -> CliResult<()> {
     let mut trail = CursorTrail::new(path);
     if let Some(n) = trail.advance(p.cursor.as_deref(), items, next)? {
         let mut hint = format!("more: --cursor {}", deploy::shell_quote(&n));
-        if let Some(flag) = flag {
+        for flag in args {
             hint.push(' ');
             hint.push_str(&deploy::shell_quote(flag));
         }

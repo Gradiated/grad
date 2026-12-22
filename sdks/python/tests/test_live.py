@@ -159,8 +159,8 @@ class SelfHostedLiveTests(_LiveCase):
         example("grad.Benchmark(")
         example("client.evals.resume(")
         project_scope: dict[str, Any] = {}
-        exec(compile(example('Grad(project="Reasoning")'), "README.md", "exec"), project_scope)
-        self.assertEqual(project_scope["client"].project, "Reasoning")
+        exec(compile(example('Grad(project="reasoning")'), "README.md", "exec"), project_scope)
+        self.assertEqual(project_scope["client"].project, "reasoning")
         code = example('client.datasets.push("sql-quickstart"')
         events = example("run.events(follow=True)")
         self.assertFalse(blocks, "Classify each new README Python example and check how it runs")

@@ -20,6 +20,31 @@ pub(super) fn count(tensor: &Value) -> Result<usize> {
     Ok(bytes(tensor)?.len() / 4)
 }
 
+fn matches_inkling_replay((stored, sent): (&Value, &Value)) -> bool {
+    if stored == sent {
+        return true;
+    }
+    if stored["role"] != "assistant" || sent["role"] != "assistant" {
+        return false;
+    }
+    // Clients can omit the display name and the empty channel used to
+    // disambiguate literal </think> text. Never infer nonempty reasoning.
+    let mut replay = sent.clone();
+    if replay.get("name").is_none() && stored["name"].is_string() {
+        replay["name"] = stored["name"].clone();
+    }
+    if replay["reasoning_content"].is_null() && stored["reasoning_content"] == "" {
+        replay["reasoning_content"] = json!("");
+    }
+    if replay == *stored {
+        return true;
+    }
+    // Older rows can predate the empty literal-answer marker.
+    let mut prior = stored.clone();
+    protocol::normalize_inkling_literal(&mut prior);
+    replay == prior
+}
+
 impl History {
     pub fn from_rows(rows: Vec<Value>) -> Self {
         Self {
@@ -27,20 +52,62 @@ impl History {
             ..Default::default()
         }
     }
-    pub fn prepare(&mut self, turn: &Turn, explicit: bool) -> Value {
-        let matched = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r["tools"] == turn.tools
-                    && r["messages"].as_array().is_some_and(|m| {
-                        turn.messages.len() > m.len() && turn.messages.starts_with(m)
-                    })
-            })
-            .max_by_key(|(_, r)| r["messages"].as_array().map(Vec::len))
-            .map(|(i, _)| i);
-        self.head = matched.or((explicit && !self.rows.is_empty()).then_some(0));
+    pub fn prepare(&mut self, turn: &mut Turn, explicit: bool) -> Value {
+        // Prefer the longest matching history, then an exact match at that
+        // length. Never infer an omitted name from equally plausible choices.
+        let mut matched = None;
+        let mut best = (0, false);
+        let mut ambiguous = false;
+        for (i, row) in self.rows.iter().enumerate() {
+            let Some(prior) = row["messages"].as_array() else {
+                continue;
+            };
+            if row["tools"] != turn.tools
+                || prior.len() >= turn.messages.len()
+                || prior.len() < best.0
+            {
+                continue;
+            }
+            let exact = turn.messages.starts_with(prior);
+            if !(exact
+                || turn.inkling && prior.iter().zip(&turn.messages).all(matches_inkling_replay))
+            {
+                continue;
+            }
+            let rank = (prior.len(), exact);
+            if rank > best || (rank == best && exact) {
+                matched = Some(i);
+                best = rank;
+                ambiguous = false;
+            } else if rank == best {
+                ambiguous = true;
+                matched = None;
+            }
+        }
+        if ambiguous {
+            // An exact completed prefix is safe even if later choices differ
+            // only in metadata the client omitted. Do not copy either name.
+            matched = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    let prior = row["messages"].as_array()?;
+                    (row["tools"] == turn.tools
+                        && row["finish_reason"] == "done"
+                        && prior.len() < best.0
+                        && turn.messages.starts_with(prior))
+                    .then_some((prior.len(), i))
+                })
+                .max()
+                .map(|(_, i)| i);
+        } else if let Some(i) = matched.filter(|_| !best.1) {
+            let prior = self.rows[i]["messages"].as_array().unwrap();
+            for (sent, stored) in turn.messages.iter_mut().zip(prior) {
+                sent.clone_from(stored);
+                protocol::normalize_inkling_literal(sent);
+            }
+        }
         let mut prompt = json!({"messages":turn.messages,"thinking":turn.thinking});
         if let Some(effort) = &turn.reasoning_effort {
             prompt["reasoning_effort"] = json!(effort);
@@ -52,6 +119,11 @@ impl History {
         if let Some(row) = matched
             .map(|i| &self.rows[i])
             .filter(|r| r["finish_reason"] == "done")
+            .filter(|_| {
+                turn.messages
+                    .last()
+                    .is_some_and(|m| matches!(m["role"].as_str(), Some("user" | "tool")))
+            })
         {
             if let Some(segment) = row["segments"].as_array().and_then(|a| a.last()) {
                 prompt["tokens"] = segment["tokens"].clone();
@@ -60,6 +132,13 @@ impl History {
                 self.continuing = true;
             }
         }
+        // An ambiguous replay borrows the exact prefix only for continuation.
+        // A fresh prompt must record a new rollout instead of replacing it.
+        self.head = if ambiguous {
+            matched.filter(|_| self.continuing)
+        } else {
+            matched.or((explicit && !self.rows.is_empty()).then_some(0))
+        };
         let mut request = turn.request.clone();
         request["prompts"] = json!([prompt]);
         request
@@ -92,7 +171,11 @@ impl History {
             );
             row["messages"] = Value::Array(messages);
             row["turns"] = (step + 1).into();
-            row["finish_reason"] = if sample["finish_reason"] == "stop" {
+            row["finish_reason"] = if sample["finish_reason"] == "stop"
+                // Only the tokenizer can distinguish an actual native turn end
+                // from a matched stop string or a generic end-of-text token.
+                && (!turn.inkling || (sample["parsed"] == true && sample["native_turn_end"] == true))
+            {
                 "done".into()
             } else {
                 sample["finish_reason"].clone()

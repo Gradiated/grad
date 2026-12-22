@@ -22,7 +22,7 @@ import {
   Trajectory,
   ValidationError,
 } from "../src/index.js";
-import { defaultConfigPath } from "../src/config.js";
+import { defaultConfigPath, missingKeyMessage } from "../src/config.js";
 import { BASE, FakeServer, json, makeGrad, problemFixture, repoRoot, wire } from "./helpers.js";
 
 const scratch = () => mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "grad-ts-"));
@@ -189,6 +189,17 @@ describe("configuration", () => {
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
+  it("suggests server-side credentials and a local URL outside Node", () => {
+    vi.stubGlobal("process", undefined);
+    try {
+      const hint = missingKeyMessage("https://api.test", false);
+      expect(hint).toContain("loopback URL");
+      expect(hint).not.toContain("Node.js");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(["electron", "bun", "deno", "nw", "pkg", "sea", "embedded", "renamed", "non-sea", "non-sea-alias", "legacy-sea", "legacy-alias", "early-sea"])("avoids launching the %s host as Node for CLI login", async (host) => {
     for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) delete process.env[key];
     const root = scratch();
@@ -219,7 +230,7 @@ describe("configuration", () => {
       const client = new Grad({ fetch });
       expect((await client.config()).apiKeySource).toBe("none");
       await expect(client.models.list()).rejects.toMatchObject({
-        code: "missing_api_key", message: expect.stringContaining(host === "renamed" ? "custom executable name" : "standalone Node.js"),
+        code: "missing_api_key", message: expect.stringContaining(host === "renamed" ? "custom executable name" : host === "bun" || host === "deno" ? "loopback URL" : "standalone Node.js"),
       });
       expect(fetch).not.toHaveBeenCalled();
       writeFileSync(file, JSON.stringify({ profiles: { default: { ...profile, api_key: "grad_test" } } }));

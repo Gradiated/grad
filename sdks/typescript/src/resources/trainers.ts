@@ -23,7 +23,7 @@ import type { Core } from "../core.js";
 import { GradUsageError, WaitTimeoutError } from "../errors.js";
 import { extractMedia } from "../media.js";
 import { Paginator } from "../pagination.js";
-import { isTransient } from "../polling.js";
+import { canReconnect, isTransient } from "../polling.js";
 import { type losses, type optim } from "../recipes.js";
 import { Artifact, artifactRef, type ArtifactRef } from "./artifacts.js";
 import { Checkpoint } from "./runs.js";
@@ -761,7 +761,7 @@ export class Trainer {
           }
         } catch (error) {
           if (error instanceof TrainerOpError) throw error;
-          if (signal?.aborted || !connected || !isTransient(error)) throw error;
+          if (signal?.aborted || !canReconnect(error, connected)) throw error;
           lastError = error;
         }
         failures += 1;

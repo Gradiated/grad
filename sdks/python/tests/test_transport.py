@@ -173,6 +173,7 @@ class ErrorMappingTests(unittest.TestCase):
         self.assertEqual(parse_retry_after("-1"), 0.0)
         self.assertIsNone(parse_retry_after(None))
         self.assertIsNone(parse_retry_after("soon"))
+        self.assertIsNone(parse_retry_after("1e999"))
         self.assertAlmostEqual(parse_retry_after("Wed, 21 Oct 2015 07:28:10 GMT", now=1445412480.0) or 0, 10.0, places=3)
         err = error_from_response(status=429, headers={"retry-after": "7"}, body=b"{}", method="GET", url="u")
         assert isinstance(err, grad.RateLimitError)

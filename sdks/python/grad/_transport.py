@@ -172,7 +172,7 @@ class Transport:
         from .deployed import Slots
 
         self._poll_slots = Slots()
-        self._poll_deadline: ContextVar[float | None] = ContextVar("poll_deadline", default=None)
+        self._poll_deadline: ContextVar[tuple[float | None, bool, bool] | None] = ContextVar("poll_deadline", default=None)
         self.config = config
         self._login = CliLogin(config.base_url, config.profile, config.login_session) if config.login_session else None
         self.base_url = config.base_url
@@ -190,9 +190,9 @@ class Transport:
         )
 
     @contextmanager
-    def poll_deadline(self, deadline: float | None) -> Iterator[None]:
+    def poll_deadline(self, deadline: float | None, *, retry: bool = True, live_poll: bool = False) -> Iterator[None]:
         """Scope a wait to this caller, including retries through the generated client."""
-        token = self._poll_deadline.set(deadline)
+        token = self._poll_deadline.set((deadline, retry, live_poll))
         try:
             yield
         finally:
@@ -249,7 +249,7 @@ class Transport:
             return False
         return keyed or method in IDEMPOTENT_METHODS or status == 429
 
-    def _retry_failure(self, method: str, exc: httpx.TransportError, attempt: int, *, keyed: bool) -> bool:
+    def _retry_failure(self, method: str, exc: httpx.TransportError | httpx.DecodingError, attempt: int, *, keyed: bool) -> bool:
         if attempt >= self.retry.max_retries:
             return False
         return isinstance(exc, NOT_SENT) or keyed or method in IDEMPOTENT_METHODS
@@ -365,7 +365,8 @@ class Transport:
         streaming: bool = False,
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
-        deadline = self._poll_deadline.get() if fileobj is None else None
+        scope = self._poll_deadline.get() if fileobj is None else None
+        deadline, retry, live_poll = scope or (None, True, False)
         if deadline == float("inf"):
             deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
@@ -401,11 +402,17 @@ class Transport:
                     resp = self._poll_request(
                         method, url, headers, body, timeout, deadline, login, token, replayable and rejected is None, streaming,
                     )
-            except httpx.TransportError as exc:
-                if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
+            except (httpx.TransportError, httpx.DecodingError) as exc:
+                # Retry the first corrupt live status or event poll even with
+                # zero transport retries. Never restart this budget in the wait loop.
+                recover_poll = live_poll and method == "GET" and attempt == 0 and isinstance(exc, httpx.DecodingError)
+                if retry and replayable and (recover_poll or self._retry_failure(method, exc, attempt, keyed=keyed)):
                     self._retry_sleep(self._backoff(attempt, None), deadline)
                     attempt += 1
                     continue
+                if isinstance(exc, httpx.DecodingError):
+                    message = f"Could not decode the response to {method} {url}."
+                    raise InvalidResponseError(message, method=method, url=url, status=None, request_id=None) from exc
                 raise self.connection_error(method, url, exc) from exc
             if resp.is_success:
                 return resp
@@ -417,13 +424,14 @@ class Transport:
                         rejected = token
                         continue
                 data = resp.read()
-            except httpx.TransportError:
+            except (httpx.TransportError, httpx.DecodingError):
                 data = b""
             finally:
                 resp.close()
             retry_after = parse_retry_after(resp.headers.get("retry-after"))
             if (
-                replayable
+                retry
+                and replayable
                 and not (resp.status_code == 429 and _problem_code(data) == "queue_limit")
                 and self._retry_status(method, resp.status_code, attempt, keyed=keyed, retry_after=retry_after)
             ):

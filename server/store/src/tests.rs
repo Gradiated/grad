@@ -3243,6 +3243,104 @@ async fn cancelled_training_can_report_usage_once_without_extending_its_lease() 
 }
 
 #[tokio::test]
+async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
+    use sha2::{Digest, Sha256};
+
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let objects = s.objects().unwrap();
+    let bytes = b"exported encoder";
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let sha = hex::encode(digest);
+    let source = queue::job_blob("w", "trainer", 1, &sha);
+    let dest = format!("artifacts/w/{sha}");
+    let client = s.client().await.unwrap();
+    client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
+        VALUES ('export','w','release','model','embedding',$1,$2,$3,'search','1','encoder_safetensors',now())",
+        &[&source, &sha, &(bytes.len() as i64)]).await.unwrap();
+    drop(client);
+
+    let size = bytes.len() as u64;
+    let limit = 4 * 1024 * 1024 * 1024u64;
+    let target = |key: &str, len| artifacts::serving_copy_key("w", key, &sha, len);
+    assert_eq!(target(&source, limit), Some(dest.clone()));
+    assert_eq!(target(&source, limit + 1), None);
+    assert_eq!(target(&format!("legacy/{sha}.grad.tar.gz"), size), None);
+    assert_eq!(target(&dest, size), None);
+
+    let pin = || s.verified_release_key("w", "export", &digest, size, true);
+    assert!(pin().await.is_err());
+    objects.put(&source, bytes.to_vec()).await.unwrap();
+    assert_eq!(
+        s.verified_release_key("w", "export", &digest, size, false)
+            .await
+            .unwrap(),
+        source
+    );
+    assert!(s
+        .verified_release_key("other", "export", &digest, size, true)
+        .await
+        .is_err());
+    assert!(s
+        .verified_release_key("w", "export", &[0; 32], size, true)
+        .await
+        .is_err());
+    assert!(s
+        .verified_release_key("w", "other", &digest, size, true)
+        .await
+        .is_err());
+    assert!(objects.head(&dest).await.is_err());
+
+    let (a, b) = tokio::join!(pin(), pin());
+    assert_eq!(a.unwrap(), dest);
+    assert_eq!(b.unwrap(), dest);
+    assert_eq!(
+        s.artifact_key("w", "export").await.unwrap().unwrap(),
+        source
+    );
+    assert_eq!(pin().await.unwrap(), dest);
+    // A same-size corrupt object must never be signed. Repair only from
+    // a verified release and check the new copy.
+    objects.put(&dest, vec![0; bytes.len()]).await.unwrap();
+    objects.put(&source, vec![1; bytes.len()]).await.unwrap();
+    assert!(matches!(pin().await, Err(StoreError::Conflict)));
+    objects.put(&source, bytes.to_vec()).await.unwrap();
+    assert_eq!(pin().await.unwrap(), dest);
+    assert_eq!(objects.get(&dest).await.unwrap(), bytes);
+
+    // Simulate a sweep long after the worker lease and orphan grace period.
+    let foreign = format!("artifacts/other/{sha}");
+    objects.put(&foreign, bytes.to_vec()).await.unwrap();
+    for key in [&source, &dest, &foreign] {
+        std::fs::File::open(db.blobs.path().join(key))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert_eq!(objects.get(&source).await.unwrap(), bytes);
+    assert_eq!(objects.get(&dest).await.unwrap(), bytes);
+    assert!(matches!(
+        objects.head(&foreign).await,
+        Err(StoreError::NotFound)
+    ));
+    s.client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE id='export'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(pin().await, Err(StoreError::NotFound)));
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn collection_reclaims_expired_and_orphaned_objects_but_preserves_shared_bytes() {
     let Some(db) = Database::new().await else {
         return;
@@ -4390,28 +4488,56 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     ))
     .await
     .unwrap();
-    c.batch_execute(include_str!("../../api/migrations/0045_run_inputs.sql"))
+    c.batch_execute("INSERT INTO grad_projects(id,workspace_id,name) VALUES
+        ('canonical','legacy','test-1'),('old','legacy','Test 1'),('other','elsewhere','Test 1'),
+        ('empty-name','legacy','!!!'),('long','legacy',repeat('a',198)||' A'),('lower','legacy',repeat('a',198)||'-a')")
+        .await.unwrap();
+    c.batch_execute(include_str!("../../api/migrations/0046_project_slugs.sql"))
         .await
         .unwrap();
+    for (ws, slug, id) in [
+        ("legacy", "test-1", "canonical"),
+        ("legacy", "test-1-2", "old"),
+        ("elsewhere", "test-1", "other"),
+        ("legacy", "project", "empty-name"),
+    ] {
+        assert_eq!(
+            s.resolve_project(ws, Some(slug)).await.unwrap().as_deref(),
+            Some(id)
+        );
+    }
+    assert_eq!(
+        s.resolve_project("legacy", Some(&format!("{}-2", "a".repeat(198))))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("long")
+    );
+    c.batch_execute(include_str!("../../api/migrations/0047_run_inputs.sql"))
+        .await
+        .unwrap();
+    assert!(s.create_project("a", "Invalid").await.is_err());
     let original = s.resolve_project("a", None).await.unwrap().unwrap();
     let other = s.resolve_project("b", None).await.unwrap().unwrap();
     assert_ne!(original, other);
     assert!(s.move_run("a", "r", &other).await.is_err());
     assert!(!s.move_run("b", "r", &other).await.unwrap());
-    let (p, replayed) = s
-        .create_project("a", "Two", Some("key"))
+    assert_eq!(
+        s.resolve_project("a", Some("default-project"))
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    let p = s
+        .create_project_with_source("a", "two", &json!({"origin":"demo"}))
         .await
         .unwrap()
         .unwrap();
-    assert!(!replayed);
-    assert_eq!(
-        s.create_project("a", "Two", Some("key")).await.unwrap(),
-        Some((p.clone(), true))
-    );
-    assert!(matches!(
-        s.create_project("a", "Three", Some("key")).await,
-        Err(StoreError::IdempotencyReused)
-    ));
+    assert_eq!(p["origin"], "demo");
+    assert_eq!(s.projects("a", Some("two")).await.unwrap(), vec![p.clone()]);
+    assert!(s.create_project("a", "two").await.unwrap().is_none());
+    let other_two = s.create_project("b", "two").await.unwrap().unwrap();
+    assert_ne!(other_two["id"], p["id"]);
     assert!(matches!(
         s.resolve_project("a", None).await,
         Err(StoreError::ProjectRequired)
@@ -4428,7 +4554,7 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     .unwrap();
     let origins: Value = c
         .query_one(
-            "SELECT jsonb_object_agg(id,source_project_id) FROM grad_artifacts",
+            "SELECT jsonb_object_agg(id,project_id) FROM grad_artifacts",
             &[],
         )
         .await
@@ -4452,15 +4578,10 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     assert_eq!(ambiguous.code().unwrap().code(), "GR001");
     assert!(s.projects("new", None).await.unwrap().is_empty());
     assert_eq!(
-        s.resolve_project("new", Some("Research")).await.unwrap(),
+        s.resolve_project("new", Some("research")).await.unwrap(),
         None
     );
-    let (research, replayed) = s
-        .create_project("new", "Research", None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!replayed);
+    let research = s.create_project("new", "research").await.unwrap().unwrap();
     assert_eq!(
         s.projects("new", None).await.unwrap(),
         vec![research.clone()]

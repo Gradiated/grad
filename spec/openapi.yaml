@@ -2906,13 +2906,19 @@ components:
           type: string
         name:
           type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
       required: [id, name]
     ProjectList:
       type: object
       properties:
         matched_name:
           type: string
-          description: The requested name when Grad applied the case-insensitive name filter.
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: The requested slug when Grad applied the name filter.
         projects:
           type: array
           items:
@@ -2929,6 +2935,7 @@ components:
           type: string
           minLength: 1
           maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
       required: [name]
       additionalProperties: false
     RunProject:
@@ -2938,6 +2945,7 @@ components:
           type: string
           minLength: 1
           maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
       required: [project]
       additionalProperties: false
     PlanRunRequest:
@@ -2949,7 +2957,8 @@ components:
             - "null"
           minLength: 1
           maxLength: 200
-          description: Workspace project name. Required when several projects exist.
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: Workspace project slug. Required when several projects exist.
         project_id:
           type: string
           description: Stable workspace project ID, mutually exclusive with project.
@@ -5847,7 +5856,7 @@ components:
     ArtifactProvenance:
       type: object
       properties:
-        source_project_id:
+        project_id:
           type:
             - string
             - "null"
@@ -9500,7 +9509,8 @@ components:
             - "null"
           minLength: 1
           maxLength: 200
-          description: Workspace project name. Required when several projects exist.
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: Workspace project slug. Required when several projects exist.
         project_id:
           type: string
           description: Stable workspace project ID, mutually exclusive with project.
@@ -9591,6 +9601,7 @@ components:
           default: lora
         rank:
           type: integer
+          description: LoRA rank. Inkling 2 Mini supports ranks up to 32.
           minimum: 1
           maximum: 256
           default: 32
@@ -10945,7 +10956,9 @@ components:
         ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the
         environment's new messages. The worker renders the conversation with the pinned template; when it starts with
         `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the
-        template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits
+        template rewrote history and the prompt is a fresh render (`reset: true`). Inkling compares complete assistant
+        turns, ignoring display names filtered from the response. A prefix ending inside an edited turn resets even
+        if its text matches. Later complete turns can follow the matched history. `max_tokens` is clamped to what fits
         `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens."
     SaveStateRequest:
       type: object
@@ -14649,10 +14662,8 @@ paths:
       parameters:
         - schema:
             type: string
-            minLength: 1
-            maxLength: 200
           required: false
-          description: Match a project name using workspace name comparison rules.
+          description: Match this exact project slug in the workspace. Legacy names that are not slugs match no projects.
           name: name
           in: query
       responses:
@@ -14712,10 +14723,8 @@ paths:
                 $ref: "#/components/schemas/Problem"
     post:
       operationId: createProject
-      summary: Create a workspace project
+      summary: Create a project with a slug unique within this workspace
       tags: *a3
-      parameters:
-        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:

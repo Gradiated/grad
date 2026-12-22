@@ -255,39 +255,47 @@ async fn exercise(url: String) {
     let trainer = data(submit_trainer(), 202).await;
     assert_eq!(trainer["project_id"], run["project_id"]);
     let seed = api.get("/v1/projects").await["projects"][0].clone();
-    assert_eq!(seed["name"], "Default project");
+    assert_eq!(seed["name"], "default-project");
     assert_eq!(run["project_id"], seed["id"]);
     let mut invalid = request.clone();
     invalid["project"] = json!(17);
     api.post("/v1/runs", &invalid, 422).await;
-    let create = || {
-        api.request(Method::POST, "/v1/projects")
-            .header("idempotency-key", "create-ablation")
-            .json(&json!({"name":"Ablation"}))
-    };
-    let created = create().send().await.unwrap();
-    assert_eq!(created.status(), 201);
-    assert!(!created.headers().contains_key("idempotent-replayed"));
-    let second = created.json::<Value>().await.unwrap();
-    let replay = create().send().await.unwrap();
-    assert_eq!(replay.status(), 201);
-    assert_eq!(replay.headers()["idempotent-replayed"], "true");
-    assert_eq!(replay.json::<Value>().await.unwrap(), second);
+    for name in [
+        "",
+        "Ablation",
+        "two words",
+        "a_b",
+        "foo-",
+        "-foo",
+        "a--b",
+        "á",
+        " x ",
+        &"a".repeat(201),
+    ] {
+        api.post("/v1/projects", &json!({"name":name}), 422).await;
+    }
+    let second = api
+        .post("/v1/projects", &json!({"name":"ablation-1"}), 201)
+        .await;
     assert_eq!(
-        api.get("/v1/projects?name=ABLATION").await["projects"],
+        api.get("/v1/projects?name=ablation-1").await["projects"],
         json!([second])
     );
     assert_eq!(
         api.get("/v1/projects?name=unknown").await["projects"],
         json!([])
     );
+    assert_eq!(
+        api.get("/v1/projects?name=Default%20project").await,
+        json!({"projects":[]})
+    );
     api.post("/v1/projects", &json!({"name":"line\u{2028}break"}), 422)
         .await;
     assert_eq!(
-        api.get("/v1/projects?name=ABLATION").await["matched_name"],
-        "ABLATION"
+        api.get("/v1/projects?name=ablation-1").await["matched_name"],
+        "ablation-1"
     );
-    api.post("/v1/projects", &json!({"name":"ablation"}), 409)
+    api.post("/v1/projects", &json!({"name":"ablation-1"}), 409)
         .await;
     let missing = api.post("/v1/runs/plan", &request, 422).await;
     assert!(missing["detail"]
@@ -296,7 +304,7 @@ async fn exercise(url: String) {
         .contains("project field"));
     scoped["project"] = Value::Null;
     api.post("/v1/runs/plan", &scoped, 422).await;
-    scoped["project"] = json!("Ablation");
+    scoped["project"] = json!("ablation-1");
     api.post("/v1/runs/plan", &scoped, 200).await;
     let mut by_id = scoped.clone();
     by_id["project_id"] = second["id"].clone();
@@ -316,7 +324,7 @@ async fn exercise(url: String) {
     ] {
         let error = data(
             api.request(Method::PUT, &format!("/v1/run-projects/{id}"))
-                .json(&json!({"project":"Ablation"})),
+                .json(&json!({"project":"ablation-1"})),
             404,
         )
         .await;
@@ -345,11 +353,11 @@ async fn exercise(url: String) {
     let moved = data(
         writer
             .request(Method::PUT, &move_trainer)
-            .json(&json!({"project":format!("{}aBLation", " ".repeat(200))})),
+            .json(&json!({"project":"ablation-1"})),
         200,
     )
     .await;
-    assert_eq!(moved["project"], "Ablation");
+    assert_eq!(moved["project"], "ablation-1");
     let first_id = seed["id"].as_str().unwrap();
     let second_id = second["id"].as_str().unwrap();
     assert_eq!(
@@ -366,7 +374,7 @@ async fn exercise(url: String) {
     assert_eq!(replayed["id"], trainer["id"]);
     assert_eq!(replayed["project_id"], second["id"]);
     let mut named = request.clone();
-    named["project"] = "ablation".into();
+    named["project"] = "ablation-1".into();
     let named_run = api.post("/v1/runs", &named, 202).await;
     assert_eq!(named_run["project_id"], second["id"]);
     let filtered = api
@@ -383,7 +391,7 @@ async fn exercise(url: String) {
     let target = format!("/v1/run-projects/{}", run["id"].as_str().unwrap());
     data(
         api.request(Method::PUT, &target)
-            .json(&json!({"project":"Ablation"})),
+            .json(&json!({"project":"ablation-1"})),
         200,
     )
     .await;
@@ -733,10 +741,7 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
     assert_eq!(api.get(&path).await["status"], "completed");
     let artifact = api.get("/v1/artifacts/smoke@latest").await;
     assert!(run["project_id"].is_string());
-    assert_eq!(
-        artifact["provenance"]["source_project_id"],
-        run["project_id"]
-    );
+    assert_eq!(artifact["provenance"]["project_id"], run["project_id"]);
     let mut continuation = request.clone();
     continuation["recipe"]["model"] = "smoke@latest".into();
     reject_managed_nf4(api, &continuation).await;

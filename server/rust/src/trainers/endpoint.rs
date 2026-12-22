@@ -350,7 +350,7 @@ async fn run(
         .try_acquire_owned()
         .map_err(|_| busy())?;
     let mut history = History::from_rows(rows);
-    let request = history.prepare(&turn, session.is_some());
+    let request = history.prepare(&mut turn, session.is_some());
     let (_, Json(op)) = operation::enqueue(
         &state,
         &grant.ws,

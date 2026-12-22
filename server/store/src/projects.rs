@@ -7,58 +7,32 @@ impl Store {
         let rows = db
             .query(
                 "SELECT source || jsonb_build_object('id',id,'name',name) FROM grad_projects
-             WHERE workspace_id=$1 AND ($2::text IS NULL OR lower(name)=lower($2)) ORDER BY lower(name)",
+             WHERE workspace_id=$1 AND ($2::text IS NULL OR name=$2) ORDER BY name",
                 &[&ws, &name],
             )
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
-    pub async fn create_project(
-        &self,
-        ws: &str,
-        name: &str,
-        key: Option<&str>,
-    ) -> Result<Option<(Value, bool)>, StoreError> {
-        self.create_project_with_source(ws, name, key, &json!({}))
-            .await
+    pub async fn create_project(&self, ws: &str, name: &str) -> Result<Option<Value>, StoreError> {
+        self.create_project_with_source(ws, name, &json!({})).await
     }
 
     pub async fn create_project_with_source(
         &self,
         ws: &str,
         name: &str,
-        key: Option<&str>,
         source: &Value,
-    ) -> Result<Option<(Value, bool)>, StoreError> {
+    ) -> Result<Option<Value>, StoreError> {
         let db = self.db().await?;
         let row = db
             .query_opt(
-                "INSERT INTO grad_projects(workspace_id,name,idempotency_key,source) VALUES ($1,$2,$3,$4)
-             ON CONFLICT DO NOTHING RETURNING source || jsonb_build_object('id',id,'name',name)",
-                &[&ws, &name, &key, source],
+                "INSERT INTO grad_projects(workspace_id,name,source) VALUES ($1,$2,$3)
+             ON CONFLICT (workspace_id,name) DO NOTHING RETURNING source || jsonb_build_object('id',id,'name',name)",
+                &[&ws, &name, source],
             )
             .await?;
-        if let Some(row) = row {
-            return Ok(Some((row.get(0), false)));
-        }
-        if let Some(key) = key {
-            if let Some(row) = db
-                .query_opt(
-                    "SELECT source || jsonb_build_object('id',id,'name',name), source FROM grad_projects
-                 WHERE workspace_id=$1 AND idempotency_key=$2",
-                    &[&ws, &key],
-                )
-                .await?
-            {
-                let prior: Value = row.get(0);
-                if prior["name"] != name || row.get::<_, Value>(1) != *source {
-                    return Err(StoreError::IdempotencyReused);
-                }
-                return Ok(Some((prior, true)));
-            }
-        }
-        Ok(None)
+        Ok(row.map(|row| row.get(0)))
     }
 
     pub async fn resolve_project(
@@ -70,7 +44,7 @@ impl Store {
         let rows = db
             .query(
                 "SELECT id FROM grad_projects WHERE workspace_id=$1
-             AND ($2::text IS NULL OR lower(name)=lower($2)) LIMIT 2",
+             AND ($2::text IS NULL OR name=$2) LIMIT 2",
                 &[&ws, &name],
             )
             .await?;
@@ -90,7 +64,7 @@ impl Store {
             .db()
             .await?
             .query_opt(
-                "SELECT id FROM grad_projects WHERE workspace_id=$1 AND CASE WHEN left($2,4)='prj_' THEN id=$2 ELSE lower(name)=lower($2) END",
+                "SELECT id FROM grad_projects WHERE workspace_id=$1 AND CASE WHEN left($2,4)='prj_' THEN id=$2 ELSE name=$2 END",
                 &[&ws, &reference],
             )
             .await?

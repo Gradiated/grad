@@ -100,7 +100,7 @@ ArtifactImportStatus: TypeAlias = "Literal['queued', 'running', 'completed', 'fa
 ArtifactProvenance = TypedDict(
     "ArtifactProvenance",
     {
-        "source_project_id": "NotRequired[str | None]",
+        "project_id": "NotRequired[str | None]",
         "source": "Literal['run', 'trainer', 'upload', 'import']",
         "run_id": "str | None",
         "trainer_id": "str | None",
@@ -3385,7 +3385,7 @@ SCHEMA_FIELDS: dict[str, frozenset[str]] = {
     "Artifact": frozenset({"base_model", "checkpoint_id", "console_url", "created_at", "eval_report", "format", "id", "manifest", "name", "provenance", "recipe_kind", "run_id", "sha256", "size_bytes", "version", "workspace_id"}),
     "ArtifactDownloadUrl": frozenset({"expires_at", "filename", "sha256", "size_bytes", "url"}),
     "ArtifactImport": frozenset({"artifact_id", "attempt", "base_model", "created_at", "error", "error_code", "format", "id", "name", "source", "status", "updated_at", "workspace_id"}),
-    "ArtifactProvenance": frozenset({"run_id", "source", "source_project_id", "trainer_id", "uploader", "uri"}),
+    "ArtifactProvenance": frozenset({"project_id", "run_id", "source", "trainer_id", "uploader", "uri"}),
     "AttemptEvent": frozenset({"attempt", "event", "max_attempts", "message", "reason", "resume_step", "run_id", "seq", "step", "timestamp", "type"}),
     "BaseArtifact": frozenset({"format", "id", "recipe_kind", "sha256"}),
     "ChatMessage": frozenset({"content", "name", "reasoning_content", "role", "tool_call_id", "tool_calls", "train"}),
@@ -3878,9 +3878,9 @@ class GeneratedApiClient:
         """Connect a provider (credentials are write-only)."""
         return cast("Integration", self._t.request("POST", "/v1/integrations", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
 
-    def create_project(self, body: CreateProjectRequest | Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> Project:
-        """Create a workspace project."""
-        return cast("Project", self._t.request("POST", "/v1/projects", json_body=body, headers={"Idempotency-Key": idempotency_key or new_idempotency_key()}, timeout=timeout))
+    def create_project(self, body: CreateProjectRequest | Mapping[str, Any], *, timeout: float | None = None) -> Project:
+        """Create a project with a slug unique within this workspace."""
+        return cast("Project", self._t.request("POST", "/v1/projects", json_body=body, timeout=timeout))
 
     def create_publication(self, body: Mapping[str, Any], *, idempotency_key: str | None = None, timeout: float | None = None) -> dict[str, Any]:
         """Share live metrics. Forks also grant perpetual copies of reviewed code and selected state.."""

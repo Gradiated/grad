@@ -598,7 +598,7 @@ class HelperTests(unittest.TestCase):
             login._save(("grada_old", 25), time.monotonic())
             with self.subTest(status=status), patch("grad._login_cli._find_cli", return_value=sys.executable):
                 self.assertEqual(_renew_and_wait(login), "grada_old")
-                with self.assertRaises(grad.GradConfigError):
+                with self.assertRaisesRegex(grad.GradConfigError, "grad --version"):
                     login.token(rejected="grada_old")
 
     def test_older_cli_failure_explains_how_to_upgrade(self):

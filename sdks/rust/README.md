@@ -139,7 +139,7 @@ let pick = router.select(&messages, grad::SelectOptions::default()).await?;     
 
 Run `grad login` once and keep `grad` on your PATH. `Client::new()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
 
-If login keeps failing, check `grad --version`. SDK login requires Grad CLI 0.8.0 or later. Upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
+The Grad CLI shipped in v0.8.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
 
 Install `grad` (`grad.exe` on Windows) in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`.
 
@@ -150,6 +150,8 @@ A CLI login gives the SDK read and write access to datasets, runs and artifacts.
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login.
 
 The HTTP timeout starts after CLI login renewal. To bound the entire call, including login and retries, wrap the SDK future in `tokio::time::timeout`. CLI discovery and startup share a 65-second limit. After a timeout, another request can retry while the operating system finishes a stalled lookup. Each process can have up to 16 login workers, including stalled lookups. At capacity, requests can still use a valid cached grant. Requests that need a new grant fail until a worker finishes. A confirmed helper has a separate 65 seconds to save the renewed login. A shared renewal can finish after the caller times out.
+
+Polling waits use one deadline for login, status requests, backoff and any final artifact fetch. A zero timeout returns `Error::WaitTimeout` before the first request. Use `get` for a single status check. If an import finishes at the deadline, you can fetch its artifact separately.
 
 Requests default to a 60 s per-attempt timeout (downloads, uploads, and SSE streams use connect/idle timeouts) and retry twice with jittered backoff on `408`, `429`, and `5xx`, reusing one `Idempotency-Key` per `POST`. A `Retry-After` over 60 s or `429 queue_limit` returns immediately.
 

@@ -13,7 +13,7 @@ import httpx
 from _fakes import FakeClock, Reply, make_client, problem, timed_out
 
 from grad._login import CliLogin
-from grad import AuthenticationError, Grad, GradConfigError, ImportFailedError, WaitTimeoutError
+from grad import AuthenticationError, Grad, GradConfigError, ImportFailedError, InvalidResponseError, NotFoundError, WaitTimeoutError
 
 STATUS = "GET /v1/imports/imp_1"
 RUNNING = {"id": "imp_1", "dataset": "logs", "status": "running"}
@@ -54,6 +54,54 @@ class ResourceWaitTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [120])
                 self.assertEqual(sender.paths(), [path, path])
 
+    def test_corrupt_poll_response_is_retried(self) -> None:
+        path = "GET /v1/datasets/logs"
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        for retries in (0, 1):
+            client, sender, _ = make_client({path: [httpx.DecodingError("bad gzip"), ready]}, max_retries=retries)
+            with self.subTest(retries=retries), client:
+                self.assertEqual(client.datasets.wait_ready("logs", timeout=10).ready_version, 2)
+            self.assertEqual(sender.paths(), [path, path])
+
+    def test_persistent_corrupt_status_has_a_bounded_retry_budget(self) -> None:
+        path = "GET /v1/datasets/logs"
+        for retries in (0, 1, 2):
+            client, sender, _ = make_client({path: Reply(body=b"broken", headers={"content-encoding": "gzip"})}, max_retries=retries)
+            with self.subTest(retries=retries), client, self.assertRaises(InvalidResponseError) as error:
+                client.datasets.wait_ready("logs", timeout=30)
+            self.assertIsInstance(error.exception.__cause__, httpx.DecodingError)
+            self.assertEqual(sender.paths(), [path] * (1 + max(1, retries)))
+
+    def test_corrupt_error_body_preserves_status(self) -> None:
+        path = "GET /v1/datasets/logs"
+        for timeout in (30, float("inf")):
+            client, sender, _ = make_client({path: Reply(status=404, body=b"broken", headers={"content-encoding": "gzip"})})
+            with self.subTest(timeout=timeout), client, self.assertRaises(NotFoundError):
+                client.datasets.wait_ready("logs", timeout=timeout)
+            self.assertEqual(sender.paths(), [path])
+
+    def test_infinite_poll_delay_requires_a_finite_deadline(self) -> None:
+        client, _, clock = make_client({STATUS: RUNNING})
+        with client, patch.object(clock, "sleep", side_effect=AssertionError("unbounded sleep")), self.assertRaises(ValueError):
+            client.imports.wait("imp_1", timeout=float("inf"), poll_interval=float("inf"))
+
+        client, _, clock = make_client({STATUS: RUNNING})
+        with client, self.assertRaises(WaitTimeoutError):
+            client.imports.wait("imp_1", timeout=3, poll_interval=float("inf"))
+        self.assertEqual(clock.sleeps, [3])
+
+    def test_unbounded_wait_splits_large_retry_after_without_polling_early(self) -> None:
+        path = "GET /v1/datasets/logs"
+        delay = int(threading.TIMEOUT_MAX) + 123
+        busy = problem(503, "busy", **{"retry-after": str(delay)})
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        client, sender, clock = make_client({path: [busy, ready]})
+        with client:
+            self.assertEqual(client.datasets.wait_ready("logs", timeout=float("inf")).ready_version, 2)
+        self.assertLess(max(clock.sleeps), threading.TIMEOUT_MAX)
+        self.assertEqual(sum(clock.sleeps), delay)
+        self.assertEqual(sender.paths(), [path, path])
+
     def test_final_artifact_retry_after_cannot_outlive_wait(self) -> None:
         job = "GET /v1/artifact-imports/imp_1"
         artifact = "GET /v1/artifacts/art_1"
@@ -93,6 +141,7 @@ class ResourceWaitTests(unittest.TestCase):
             with self.assertRaises(WaitTimeoutError) as ctx:
                 client.artifacts.wait_import("imp_1", timeout=1)
         self.assertEqual(ctx.exception.resource.status, "completed")
+        self.assertIn("fetching artifact art_1", str(ctx.exception))
         self.assertEqual(sender.paths(), [path])
 
 

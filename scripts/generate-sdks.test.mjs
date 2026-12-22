@@ -221,7 +221,8 @@ test("Idempotency-Key is transport policy and page-size maxima become constants"
   const keyed = real.ir.operations.filter((o) => o.idempotent).map((o) => o.id);
   assert.ok(keyed.includes("createRun") && keyed.includes("cancelEval"));
   assert.ok(real.ir.operations.filter((o) => o.idempotent).every((o) => o.method === "POST" && !o.internal));
-  assert.ok(real.ir.operations.filter((o) => o.method === "POST" && !o.internal).every((o) => o.idempotent), "every public POST takes a key");
+  const unkeyed = real.ir.operations.filter((o) => o.method === "POST" && !o.internal && !o.idempotent);
+  assert.deepEqual(unkeyed.map((o) => o.id), ["createProject"]);
 });
 
 test("naming helpers sanitize any parameter name", () => {

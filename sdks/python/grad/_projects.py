@@ -71,9 +71,7 @@ def project_name(root: Path) -> str:
     if file.is_symlink():
         raise GradConfigError("Expected a regular grad.toml")
     if not file.exists():
-        name = re.sub("[^a-z0-9_-]+", "-", root.name.lower()).strip("-_")[:64] or "training"
-        if name.startswith("prj_"):
-            name = "project-" + name[4:60]
+        name = re.sub("[^a-z0-9]+", "-", root.name.lower()).strip("-")[:200].rstrip("-") or "training"
         with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as tmp:
             tmp.write(f'[project]\nname = "{name}"\n')
         try:
@@ -84,7 +82,7 @@ def project_name(root: Path) -> str:
             Path(tmp.name).unlink(missing_ok=True)
     with file.open("rb") as stream:
         name = tomllib.load(stream).get("project", {}).get("name")
-    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 200 or not name.strip().isprintable():
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 200 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name.strip()):
         raise GradConfigError("Expected a valid [project] name in grad.toml.")
     return name.strip()
 

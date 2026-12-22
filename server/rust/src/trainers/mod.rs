@@ -111,6 +111,31 @@ fn number(input: &Value, key: &str, min: i32, max: i32, default: Option<i32>) ->
         })
 }
 
+fn trainer_rank(entry: &Value, adapter: &Value) -> Result<i32> {
+    let max = if entry["template_revision"] == "inkling2@1" {
+        32
+    } else {
+        256
+    };
+    number(adapter, "rank", 1, max, Some(32))
+}
+
+#[test]
+fn inkling_trainer_rank_is_checked_before_queueing() {
+    let inkling = json!({"template_revision":"inkling2@1"});
+    assert_eq!(trainer_rank(&inkling, &Value::Null).unwrap(), 32);
+    assert_eq!(trainer_rank(&inkling, &json!({"rank":32})).unwrap(), 32);
+    assert!(trainer_rank(&inkling, &json!({"rank":64})).is_err());
+    assert_eq!(
+        trainer_rank(
+            &json!({"template_revision":"qwen3@3"}),
+            &json!({"rank":256})
+        )
+        .unwrap(),
+        256
+    );
+}
+
 fn fields(input: &Value, allowed: &[&str]) -> Result<()> {
     let object = input
         .as_object()
@@ -363,7 +388,7 @@ async fn create(
                 "Expected a LoRA adapter with a boolean projector setting.",
             ));
         }
-        let mut config = json!({"kind":"lora","rank":number(adapter,"rank",1,256,Some(32))?,"alpha":number(adapter,"alpha",1,512,Some(32))?});
+        let mut config = json!({"kind":"lora","rank":trainer_rank(entry, adapter)?,"alpha":number(adapter,"alpha",1,512,Some(32))?});
         if adapter["train_multimodal_projector"] == true {
             if entry["modalities"] == json!(["text"]) {
                 return Err(invalid(

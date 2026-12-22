@@ -22,6 +22,22 @@ def live(eng):
 
 
 class EngineSnapshotTests(TorchCase):
+    def test_endpoint_stops_are_additive_only_for_flagged_requests(self):
+        from unittest.mock import Mock
+        from grad_trainer.engine import LoraEngine
+        from grad_trainer.session import _generation_key, _sample_stops
+
+        loaded = Mock()
+        loaded.stop_ids.return_value = [4, 9]
+        loaded.resolve_stops.side_effect = lambda stops: LoraEngine.resolve_stops(loaded, stops)
+        strings = [f"stop{i}" for i in range(16)]
+        native = {"stop": strings, "max_tokens": 10}
+        endpoint = dict(native, include_native_stops=True)
+        self.assertNotEqual(_generation_key(native), _generation_key(endpoint))
+        self.assertEqual(_sample_stops(loaded, native), ([], strings))
+        self.assertEqual(_sample_stops(loaded, endpoint), ([4, 9], strings))
+        self.assertEqual(_sample_stops(loaded, dict(endpoint, stop=[4, 7])), ([4, 7, 9], []))
+
     def test_a_snapshot_samples_and_scores_as_the_weights_did_when_it_was_taken(self) -> None:
         """Sampling snapshot:s after three more steps equals sampling at s (seeded, bitwise on
         CPU), forward too; the live weights and the pending gradient are bitwise unchanged."""
@@ -200,7 +216,9 @@ class SampleBatchTests(TorchCase):
         seeded_b = {**req_b, "seed": 19, "temperature": 1.0, "stop": []}
         solo_a = session.sample_batch(1, [seeded_a])[0].result["results"][0]["samples"]
         solo_b = session.sample_batch(1, [seeded_b])[0].result["results"][0]["samples"]
-        hf_batched = session.sample_batch(1, [seeded_a, seeded_b, req_a])
+        with self.assertRaisesRegex(RecipeDataError, "mixes generation configs"):
+            session.sample_batch(1, [dict(req_a, stop=[]), req_a])
+        hf_batched = session.sample_batch(1, [seeded_a, seeded_b, dict(req_a, stop=[])])
         self.assertEqual(len(hf_batched), 3)
         self.assertEqual(hf_batched[0].result["results"][0]["samples"][0]["tokens"], solo_a[0]["tokens"])
         self.assertEqual(hf_batched[1].result["results"][0]["samples"][0]["tokens"], solo_b[0]["tokens"])

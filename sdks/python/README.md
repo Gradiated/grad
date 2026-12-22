@@ -76,17 +76,17 @@ Bring externally trained weights into `grad` with `client.artifacts.upload("./my
 
 ## Workspace projects
 
-Use `grad projects link "Reasoning"` once in your repository and launch with `grad run train.py`. The CLI reads `grad.toml` and passes `GRAD_PROJECT` to the script. Existing `Grad()` clients pick it up automatically.
+Use `grad projects link reasoning` once in your repository and launch with `grad run train.py`. The CLI reads `grad.toml` and passes `GRAD_PROJECT` to the script. Existing `Grad()` clients pick it up automatically.
 
-When using Python directly, set `GRAD_PROJECT` or pass the name explicitly. The explicit name takes precedence and must be nonempty. The SDK itself does not search the filesystem. Plans, runs and trainers carry the same selection, including during rolling upgrades. By default an environment selection needs no separate project lookup. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to warn and omit an implicit selection if project lookup returns 404 or 501. An explicit `Grad(project=...)` or `grad run --project` requires project support.
+When using Python directly, set `GRAD_PROJECT` or pass the name explicitly. The explicit slug takes precedence. Use 1–200 lowercase ASCII letters and digits with single hyphens between words. The SDK itself does not search the filesystem. Plans, runs and trainers carry the same selection, including during rolling upgrades. By default an environment selection needs no separate project lookup. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to warn and omit an implicit selection if project lookup returns 404 or 501. An explicit `Grad(project=...)` or `grad run --project` requires project support.
 
 ```python
 from grad import Grad
 
-client = Grad(project="Reasoning")
+client = Grad(project="reasoning")
 ```
 
-Grad assigns the project when it creates the run or trainer. Local, self-hosted and Cloud servers select the only project automatically. With several projects, specify one by name. An unknown name stops submission. Use `grad projects move <id> "Reasoning"` to regroup an existing run. Previously created artifacts keep their source project.
+Grad assigns the project when it creates the run or trainer. Local, self-hosted and Cloud servers select the only project automatically. With several projects, specify one by name. An unknown name stops submission. Use `grad projects move <id> reasoning` to regroup an existing run. Previously created artifacts keep their source project.
 
 ## Integrations and sources
 
@@ -250,7 +250,7 @@ Explicit API keys, environment keys and saved profile keys take precedence over 
 
 The HTTP options are `timeout=` (default 60 seconds per connect or read) and `max_retries=` (default 2). The SDK renews grants in the background during their last 30 seconds. Requests can keep using the current grant until five seconds before expiry. Without a usable grant, ordinary requests wait for CLI login. Deployed models, version discovery and router selection require a workspace API key. Set `GRADIATED_API_KEY` before creating the client. A training login alone cannot authorize inference. Use the matching Grad CLI for login. Python confirms each launch before the CLI can refresh your login. If process creation stalls for 70 seconds, another request can retry. The original caller can remain blocked in the operating system, but its late helper cannot refresh the login.
 
-SDK login requires the Grad CLI from 0.8.0 or later. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. Signing in again with an older CLI cannot enable SDK login. If you build from source, use the same revision for the SDK and CLI. Earlier development builds used an incompatible login handshake.
+The Grad CLI shipped in v0.8.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
 
 Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file.
 
@@ -263,6 +263,8 @@ If the client has only a training login, `router.select()` raises `RouterError` 
 When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
 
 `client.imports.wait(id, timeout=seconds)` shares one deadline across status requests, dataset readiness checks, retries and polling delays. A zero or negative timeout now raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check. On timeout, `error.resource` holds the last known import job, or `None` if no status arrived.
+
+Run, eval, dataset and artifact import waits also check the deadline before starting a status request. A completed artifact import still needs a final artifact read within the same budget. If that times out, check the last import status on `error.resource` and fetch the artifact separately with `client.artifacts.get(artifact_id)`.
 
 ## Errors
 
