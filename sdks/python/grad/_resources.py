@@ -127,6 +127,8 @@ class _Resource:
     def _sleep(self, seconds: float, deadline: float | None) -> None:
         if deadline is not None:
             seconds = max(0.0, min(seconds, deadline - self._clock.monotonic()))
+        if not math.isfinite(seconds):
+            raise ValueError("Polling delay must be finite")
         if seconds > _MAX_SLEEP:
             wake_at = self._clock.monotonic() + seconds
             while seconds > _MAX_SLEEP:
@@ -1402,20 +1404,35 @@ class Runs(_Resource):
         def terminal() -> bool:
             return run is not None and run.status in TERMINAL_RUN_STATUSES
 
+        # A rate limit on the status endpoint must not delay event delivery.
+        next_status_at = self._clock.monotonic()
+
+        def read_status(until: float, *, retry: bool) -> Run | None:
+            nonlocal next_status_at
+            try:
+                with self._client._transport.poll_deadline(until, retry=retry):
+                    return self.get(run_id)
+            except TRANSIENT as exc:
+                if isinstance(exc, GradAPIError):
+                    next_status_at = self._clock.monotonic() + (exc.retry_after or 0.0)
+                return None
+
         def refresh_status() -> None:
             # Reserve time for live events even if the optional status read stalls.
             now = self._clock.monotonic()
+            if now < next_status_at:
+                return
             refresh_by = now + min(self._client._transport.timeout, (deadline - now) / 2)
             try:
-                with self._client._transport.poll_deadline(refresh_by, retry=False):
-                    current = self.get(run_id)
-            except (*TRANSIENT, PollExpired):
+                current = read_status(refresh_by, retry=False)
+            except PollExpired:
                 return
-            status_changed(current)
+            if current is not None:
+                status_changed(current)
 
         def refresh_resumed() -> bool:
             nonlocal run
-            if run is not None and run.status in {"completed", "failed", "cancelled"}:
+            if run is not None and run.status == "completed":
                 return True
             run = None
             refresh_status()
@@ -1423,7 +1440,7 @@ class Runs(_Resource):
 
         def wait_events() -> Iterator[RunEvent]:
             # Switch from SSE to finite history as soon as a GET reports a
-            # terminal run. A budget/balance stop can resume during replay.
+            # terminal run. Any outcome except completion can resume during replay.
             last_seq: int | None = None
             while True:
                 replay = terminal()
@@ -1463,14 +1480,11 @@ class Runs(_Resource):
         if on_event is not None or on_metric is not None or reporter is not None:
             try:
                 if reporter is not None or on_status is not None:
-                    try:
-                        with self._client._transport.poll_deadline(deadline):
-                            start = self.get(run_id)
+                    start = read_status(deadline, retry=False)
+                    if start is not None:
                         status_changed(start)
                         if reporter is not None:
                             reporter.start(start)
-                    except TRANSIENT:
-                        pass
                 for event in wait_events():
                     if reporter is not None:
                         reporter.event(event)
@@ -1494,21 +1508,23 @@ class Runs(_Resource):
                 if reporter is not None:
                     reporter.close()
         backoff = h.Backoff(poll_interval)
+        delay = 0.0
         while run is None or run.status not in TERMINAL_RUN_STATUSES:
-            try:
-                with self._client._transport.poll_deadline(deadline):
-                    run = self.get(run_id)
-            except PollExpired as exc:
-                raise timed_out() from exc
-            except TRANSIENT:
-                pass
-            if run is not None:
-                status_changed(run)
-            if run is not None and run.status in TERMINAL_RUN_STATUSES:
-                break
+            delay = max(delay, next_status_at - self._clock.monotonic())
+            if delay > 0:
+                self._sleep(delay, deadline)
             if self._expired(deadline):
                 raise timed_out()
-            self._sleep(backoff.next(), deadline)
+            try:
+                current = read_status(deadline, retry=True)
+            except PollExpired as exc:
+                raise timed_out() from exc
+            if current is not None:
+                run = current
+                status_changed(current)
+                if terminal():
+                    break
+            delay = backoff.next()
         status_changed(run)
         return run
 

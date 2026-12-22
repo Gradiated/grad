@@ -54,6 +54,16 @@ class ResourceWaitTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [120])
                 self.assertEqual(sender.paths(), [path, path])
 
+    def test_infinite_poll_delay_requires_a_finite_deadline(self) -> None:
+        client, _, clock = make_client({STATUS: RUNNING})
+        with client, patch.object(clock, "sleep", side_effect=AssertionError("unbounded sleep")), self.assertRaises(ValueError):
+            client.imports.wait("imp_1", timeout=float("inf"), poll_interval=float("inf"))
+
+        client, _, clock = make_client({STATUS: RUNNING})
+        with client, self.assertRaises(WaitTimeoutError):
+            client.imports.wait("imp_1", timeout=3, poll_interval=float("inf"))
+        self.assertEqual(clock.sleeps, [3])
+
     def test_unbounded_wait_splits_large_retry_after_without_polling_early(self) -> None:
         path = "GET /v1/datasets/logs"
         delay = int(threading.TIMEOUT_MAX) + 123

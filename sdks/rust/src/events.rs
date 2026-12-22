@@ -201,12 +201,25 @@ impl RunEvent {
                 // Stopping reports cancellation while the worker drains, before a final snapshot.
                 let stopping =
                     run.status == RunStatus::Cancelled && run.phase == Some(RunPhase::Stopping);
-                if run.finished_at.is_some() || (run.status.is_terminal() && !stopping) {
+                let status = p.run_status();
+                if p.meta.attempt < run.attempt || run.status == RunStatus::Completed {
                     return;
+                }
+                if run.finished_at.is_some() || (run.status.is_terminal() && !stopping) {
+                    // Queued events can carry attempt 1 even before the first claim.
+                    // Only a newer worker attempt proves that the run resumed.
+                    if p.meta.attempt <= run.attempt || status != RunStatus::Running {
+                        return;
+                    }
+                    run.finished_at = None;
+                    run.error = None;
+                }
+                if status == RunStatus::Running {
+                    run.attempt = p.meta.attempt;
                 }
                 run.phase = Some(p.phase.clone());
                 run.phase_since = Some(p.meta.timestamp.clone());
-                run.status = p.run_status();
+                run.status = status;
             }
             RunEvent::Attempt(a) if a.event == AttemptKind::Interrupted => {
                 if let Some(reason) = &a.reason {

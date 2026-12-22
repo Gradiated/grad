@@ -298,16 +298,60 @@ class WaitEventsTests(unittest.TestCase):
 
     def test_active_history_without_a_phase_reopens_live_following(self) -> None:
         status = f"GET /v1/runs/{RID}"
-        client, sender, _ = make_client({
-            status: [run_with(status="stopped_budget"), run_with(status="queued")],
-            f"{status}/events": [{"status": "queued", "data": []}, sse_reply(frame(EVENTS[-1]))],
+        for previous in ("stopped_budget", "stopped_balance", "failed", "cancelled"):
+            with self.subTest(previous=previous):
+                client, sender, _ = make_client({
+                    status: [run_with(status=previous), run_with(status="queued")],
+                    f"{status}/events": [{"status": "queued", "data": []}, sse_reply(frame(EVENTS[-1]))],
+                })
+                seen: list[str] = []
+                with client:
+                    run = client.runs.wait(RID, timeout=5, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+                self.assertEqual(run.status, "completed")
+                self.assertEqual(seen, [previous, "queued", "completed"])
+                self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+
+    def test_retry_after_limits_status_reads_without_delaying_events(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        phases = [e for e in EVENTS if e["type"] == "phase"][:2]
+        for code in (429, 503):
+            with self.subTest(code=code):
+                client, sender, clock = make_client({
+                    status: [run_with(status="stopped_budget"), problem(code, "busy", **{"retry-after": "10"})],
+                    f"{status}/events": [{"status": "running", "data": phases}, sse_reply(frame(EVENTS[-1]))],
+                })
+                seen: list[grad.RunEvent] = []
+                with client:
+                    run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=seen.append, progress=False)
+                self.assertEqual(run.status, "completed")
+                self.assertEqual([e.seq for e in seen], [e["seq"] for e in phases + [EVENTS[-1]]])
+                self.assertEqual(sender.paths().count(status), 2)
+                self.assertEqual(clock.sleeps, [])
+
+    def test_poll_after_stream_honors_remaining_status_delay(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        done = {**EVENTS[-1], "run": None}
+        client, sender, clock = make_client({
+            status: [run_with(status="running"), problem(429, "busy", **{"retry-after": "4"}), FINAL_RUN],
+            f"{status}/events": sse_reply(frame(EVENTS[0]) + frame(done)),
         })
-        seen: list[str] = []
         with client:
-            run = client.runs.wait(RID, timeout=5, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+            run = client.runs.wait(RID, timeout=10, on_status=lambda _: None, on_event=lambda _: None, progress=False)
         self.assertEqual(run.status, "completed")
-        self.assertEqual(seen, ["stopped_budget", "queued", "completed"])
-        self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+        self.assertEqual(clock.sleeps, [4])
+        self.assertEqual(sender.paths().count(status), 3)
+
+    def test_status_delay_cannot_extend_wait_deadline(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        done = {**EVENTS[-1], "run": None}
+        client, sender, clock = make_client({
+            status: problem(503, "busy", **{"retry-after": "10"}),
+            f"{status}/events": sse_reply(frame(done)),
+        })
+        with client, self.assertRaises(grad.WaitTimeoutError):
+            client.runs.wait(RID, timeout=3, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertEqual(clock.sleeps, [3])
+        self.assertEqual(sender.paths(), [status, f"{status}/events"])
 
     def test_resumed_run_finishes_during_history_replay(self) -> None:
         status = f"GET /v1/runs/{RID}"

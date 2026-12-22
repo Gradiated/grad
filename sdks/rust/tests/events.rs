@@ -185,6 +185,52 @@ fn stopping_from_a_cursor_reports_cancellation_and_final_snapshots_stay_final() 
     assert_eq!(run, cancelled);
 }
 
+#[test]
+fn only_a_new_worker_attempt_reopens_a_finished_snapshot() {
+    let phase = |attempt, phase| {
+        RunEvent::Phase(PhaseEvent {
+            meta: EventMeta {
+                attempt,
+                timestamp: "2026-01-02T00:00:00Z".into(),
+                ..EventMeta::default()
+            },
+            phase,
+            ..PhaseEvent::default()
+        })
+    };
+    for status in [
+        RunStatus::Failed,
+        RunStatus::Cancelled,
+        RunStatus::StoppedBudget,
+        RunStatus::StoppedBalance,
+        RunStatus::Completed,
+    ] {
+        let original = Run {
+            status,
+            attempt: 1,
+            finished_at: Some("2026-01-01T00:00:00Z".into()),
+            error: Some("previous attempt".into()),
+            ..Run::default()
+        };
+        let mut run = original.clone();
+        phase(1, RunPhase::Starting).apply(&mut run);
+        assert_eq!(run, original);
+        phase(2, RunPhase::Starting).apply(&mut run);
+        if original.status == RunStatus::Completed {
+            assert_eq!(run, original);
+            continue;
+        }
+        assert_eq!(run.status, RunStatus::Running);
+        assert_eq!(run.attempt, 2);
+        assert_eq!(run.phase, Some(RunPhase::Starting));
+        assert_eq!(run.phase_since.as_deref(), Some("2026-01-02T00:00:00Z"));
+        assert!(run.finished_at.is_none() && run.error.is_none());
+        phase(2, RunPhase::Training).apply(&mut run);
+        phase(1, RunPhase::Stopping).apply(&mut run);
+        assert_eq!(run.phase, Some(RunPhase::Training));
+    }
+}
+
 #[tokio::test]
 async fn stale_completion_snapshot_falls_back_to_polling() {
     let mut done = page()["data"].as_array().unwrap().last().unwrap().clone();
