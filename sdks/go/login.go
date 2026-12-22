@@ -385,7 +385,7 @@ func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) 
 func loginResult(out *loginOutput, err error) (string, time.Time, error) {
 	if out == nil || out.confirmedAt.IsZero() {
 		var exit *exec.ExitError
-		if (out != nil && out.badProbe) || (errors.As(err, &exit) && exit.ExitCode() == 2) ||
+		if (out != nil && out.badProbe) || (errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 2)) ||
 			errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 			return "", time.Time{}, errLoginSetup
 		}

@@ -217,6 +217,35 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
   }
 });
 
+it.each([
+  ["lookup", { signal: "SIGKILL" }, true],
+  ["lookup", { code: "ENOENT" }, false],
+  ["helper", { code: "EAGAIN" }, true],
+  ["helper", { code: "EMFILE" }, true],
+  ["helper", { code: 2 }, false],
+] as const)("classifies %s startup failure %j for polling", async (stage, error, retry) => {
+  const helper = fakeChild();
+  const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(helper);
+
+  try {
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    const login = new CliLogin("https://training.example", "work", "fixture-session");
+    const result = login.token().catch((err: unknown) => err);
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+
+    if (stage === "helper") {
+      spawn.mock.calls[0]?.[3](null, "/bin/grad");
+      await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+      helper.stdin.emit("error", Object.assign(new Error(), { code: "EPIPE" }));
+    }
+    spawn.mock.calls.at(-1)?.[3](error, "");
+
+    expect(canReconnect(await result, false)).toBe(retry);
+  } finally {
+    vi.doUnmock("node:child_process");
+  }
+});
+
 it.each(["startup", "read", "broken pipe", "timeout"])("keeps a usable grant after a local %s failure", async failure => {
   const first = fakeChild();
   const second = fakeChild();

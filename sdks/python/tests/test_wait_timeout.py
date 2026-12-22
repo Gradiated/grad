@@ -54,6 +54,14 @@ class ResourceWaitTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [120])
                 self.assertEqual(sender.paths(), [path, path])
 
+    def test_corrupt_poll_response_is_retried(self) -> None:
+        path = "GET /v1/datasets/logs"
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        client, sender, _ = make_client({path: [httpx.DecodingError("bad gzip"), ready]})
+        with client:
+            self.assertEqual(client.datasets.wait_ready("logs", timeout=10).ready_version, 2)
+        self.assertEqual(sender.paths(), [path, path])
+
     def test_infinite_poll_delay_requires_a_finite_deadline(self) -> None:
         client, _, clock = make_client({STATUS: RUNNING})
         with client, patch.object(clock, "sleep", side_effect=AssertionError("unbounded sleep")), self.assertRaises(ValueError):

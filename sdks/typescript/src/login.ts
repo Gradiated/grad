@@ -22,6 +22,14 @@ const stopChild = (child: ChildProcess) => {
 
 const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
 
+const temporaryStartupFailure = (error: unknown) => {
+  if (!error || typeof error !== "object") return false;
+
+  const { code, killed, signal } = error as { code?: unknown; killed?: boolean; signal?: string | null };
+  return killed || !!signal || (typeof code === "string" &&
+    ["EAGAIN", "EINTR", "EMFILE", "ENFILE", "ENOMEM", "ETIMEDOUT", "EIO", "EBUSY"].includes(code));
+};
+
 // Background exchanges can finish with no waiter. Fulfill with the error
 // so only an active waiter throws it.
 type ExchangeResult = string | TemporaryLoginError | undefined;
@@ -109,7 +117,7 @@ export class CliLogin {
 
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { cwd, env, windowsHide: true }, (error, path) => {
-        if (performance.now() >= deadline) reject(new TemporaryLoginError());
+        if (performance.now() >= deadline || temporaryStartupFailure(error)) reject(new TemporaryLoginError());
         else if (error || !path) reject(loginError());
         else resolve(path);
       });
@@ -151,7 +159,7 @@ export class CliLogin {
         let readFailed = false;
         const child = execFile(cli, this.#args, { cwd, env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
           // EX_IOERR means the CLI validated the grant but could not deliver it.
-          if (error?.code === 74 || (error?.code === 6 && stdout === "+" && !readFailed)) resolve(undefined);
+          if ((confirmedAt === undefined && temporaryStartupFailure(error)) || error?.code === 74 || (error?.code === 6 && stdout === "+" && !readFailed)) resolve(undefined);
           else if (error) reject(loginError()); // Explicit refusal or invalid output.
           else if (readFailed || confirmedAt === undefined) resolve(undefined);
           else resolve(stdout.slice(1));
@@ -166,9 +174,9 @@ export class CliLogin {
         const startupDeadline = performance.now() + LOGIN_PHASE_MS;
         this.armTimer(stop);
         unref(child);
-        child.stdin?.on("error", () => {
-          if (confirmedAt === undefined) stop();
-        });
+        // EPIPE can precede a usage error from an incompatible CLI. Let the
+        // exit callback classify it, with the phase timer bounding a hang.
+        child.stdin?.on("error", () => {});
         // Let the helper finish persisting any rotation even if our pipe fails.
         child.stdout?.on("error", () => { readFailed = true; });
         child.stdout?.once("data", (chunk: string | Buffer) => {
@@ -199,7 +207,7 @@ export class CliLogin {
     } catch (error) {
       if (error instanceof TemporaryLoginError) return error;
       // Before confirmation the helper has not checked the saved session.
-      if (confirmedAt === undefined) return undefined;
+      if (confirmedAt === undefined) return temporaryStartupFailure(error) ? new TemporaryLoginError() : undefined;
       // Subprocess diagnostics may contain credentials.
     }
     // Background renewals may have no waiter. Record refusal without an unhandled rejection.

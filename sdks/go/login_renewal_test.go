@@ -241,6 +241,9 @@ func TestLoginBeforeConfirmation(t *testing.T) {
 	if _, _, err := loginResult(nil, exec.ErrNotFound); err != errLoginSetup {
 		t.Fatal("missing CLI should not be retried")
 	}
+	if _, _, err := loginResult(nil, exec.Command("sh", "-c", "exit 1").Run()); err != errLoginSetup {
+		t.Fatal("a shim rejecting the command should not be retried")
+	}
 	root := t.TempDir()
 	checkout := filepath.Join(root, "checkout")
 	for _, dir := range []string{checkout, filepath.Join(checkout, "bin"), root} {

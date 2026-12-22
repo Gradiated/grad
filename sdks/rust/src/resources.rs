@@ -1853,6 +1853,7 @@ impl Runs<'_> {
         check_path_param("run id", id)?;
         let mut poll = Poller::new(opts);
         let mut stream = self.events(id, true);
+        let mut snapshot = Run::default();
         let mut status = String::from("unknown");
         loop {
             let next = poll
@@ -1862,7 +1863,10 @@ impl Runs<'_> {
                 Some(Ok(ev)) => {
                     on_event(&ev);
                     match ev {
-                        RunEvent::Phase(phase) => status = phase.run_status().as_str().to_owned(),
+                        RunEvent::Phase(_) => {
+                            ev.apply(&mut snapshot);
+                            status = snapshot.status.as_str().to_owned();
+                        }
                         RunEvent::Completed(done) if done.run.status.is_terminal() => {
                             return finish_run(done.run)
                         }

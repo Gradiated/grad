@@ -61,9 +61,10 @@ pub struct PhaseEvent {
 }
 
 impl PhaseEvent {
-    pub(crate) fn run_status(&self) -> RunStatus {
+    fn run_status(&self) -> RunStatus {
         match self.phase {
             RunPhase::Queued | RunPhase::WaitingForCompute => RunStatus::Queued,
+            // The wire contract reserves stopping for cancellation with a live lease.
             RunPhase::Stopping => RunStatus::Cancelled,
             _ => RunStatus::Running,
         }
@@ -205,6 +206,10 @@ impl RunEvent {
                 if p.meta.attempt < run.attempt || run.status == RunStatus::Completed {
                     return;
                 }
+                // Workers may still report drain phases after cancellation.
+                if stopping && p.meta.attempt == run.attempt && p.phase != RunPhase::Queued {
+                    return;
+                }
                 if run.finished_at.is_some() || (run.status.is_terminal() && !stopping) {
                     // Queued events can carry attempt 1 even before the first claim.
                     // Only a newer worker attempt proves that the run resumed.
@@ -214,7 +219,7 @@ impl RunEvent {
                     run.finished_at = None;
                     run.error = None;
                 }
-                if status == RunStatus::Running {
+                if status == RunStatus::Running || p.phase == RunPhase::Stopping {
                     run.attempt = p.meta.attempt;
                 }
                 run.phase = Some(p.phase.clone());

@@ -156,6 +156,30 @@ fn stopping_does_not_lock_a_resumed_snapshot_in_a_terminal_state() {
 }
 
 #[test]
+fn draining_worker_cannot_reopen_a_cancelled_run() {
+    let mut run = Run::default();
+    let phase = |attempt, phase| {
+        RunEvent::Phase(PhaseEvent {
+            meta: EventMeta {
+                attempt,
+                ..EventMeta::default()
+            },
+            phase,
+            ..PhaseEvent::default()
+        })
+    };
+    phase(2, RunPhase::Stopping).apply(&mut run);
+    for attempt in [1, 2] {
+        phase(attempt, RunPhase::Checkpointing).apply(&mut run);
+        assert_eq!(run.status, RunStatus::Cancelled);
+        assert_eq!(run.phase, Some(RunPhase::Stopping));
+        assert_eq!(run.attempt, 2);
+    }
+    phase(3, RunPhase::Starting).apply(&mut run);
+    assert_eq!(run.status, RunStatus::Running);
+}
+
+#[test]
 fn stopping_from_a_cursor_reports_cancellation_and_final_snapshots_stay_final() {
     let mut run = Run::default();
     let stopping = RunEvent::Phase(PhaseEvent {

@@ -349,6 +349,8 @@ class Transport:
                 raise PollWriteResponseError("Lost the response to an acknowledged write.", method=method, url=url, cause=exc) from exc
             if isinstance(exc, TimeoutError):
                 raise httpx.TimeoutException(str(exc)) from exc
+            if isinstance(exc, httpx.DecodingError):
+                raise httpx.TransportError("Could not decode the poll response.") from exc
             raise
         return response
 
