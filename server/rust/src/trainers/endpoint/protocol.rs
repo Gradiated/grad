@@ -91,7 +91,7 @@ impl Turn {
         name: &str,
         snapshot: Option<i32>,
     ) -> Result<Self> {
-        let messages = messages(protocol, body)?;
+        let mut messages = messages(protocol, body)?;
         let tools = tools(body)?;
         let model = body
             .get("model")
@@ -164,6 +164,21 @@ impl Turn {
         // final parsed message can separate reasoning from answer text.
         let inkling = trainer["template_revision"] == "inkling2@1"
             || trainer["model"] == "thinkingmachines/inkling-2-mini";
+        // Messages omits empty thinking blocks. Restore the marker that keeps
+        // literal closing tags in an Inkling answer when replaying the reply.
+        if inkling && protocol == Protocol::Messages {
+            for message in &mut messages {
+                if message["role"] == "assistant"
+                    && message["reasoning_content"].is_null()
+                    && message["reasoning"].is_null()
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("</think>"))
+                {
+                    message["reasoning_content"] = json!("");
+                }
+            }
+        }
         let defer = inkling
             || starts_in_think
             || request["stop"]

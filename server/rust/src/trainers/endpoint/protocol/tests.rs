@@ -295,6 +295,38 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
 }
 
 #[test]
+fn inkling_messages_replay_matches_literal_answer_branch() {
+    let user = json!({"role":"user","content":"Hi"});
+    let mut t =
+        turn_with_template(Protocol::Messages, json!({"messages":[user]}), "inkling2@1").unwrap();
+    let group = answer(
+        json!({"content":"use </think> tags","reasoning_content":""}),
+        "stop",
+    );
+    let reply = t.finish(&group).unwrap();
+    let mut next = turn_with_template(
+        Protocol::Messages,
+        json!({"messages":[user,
+        {"role":"assistant","content":reply["content"]},{"role":"user","content":"next"}]}),
+        "inkling2@1",
+    )
+    .unwrap();
+    assert_eq!(next.messages[1], t.answers[0]);
+    let row = |msg: Value, id: u32| {
+        json!({"messages":[user,msg],"tools":t.tools,
+        "finish_reason":"done","segments":[{"tokens":[id]}]})
+    };
+    let mut history = History::from_rows(vec![
+        row(t.answers[0].clone(), 1),
+        row(json!({"role":"assistant","content":"other"}), 2),
+    ]);
+    assert_eq!(
+        history.prepare(&mut next, true)["prompts"][0]["continue"]["tokens"],
+        json!([1])
+    );
+}
+
+#[test]
 fn inkling_named_reply_survives_history() {
     let mut t = turn_with_template(
         Protocol::Chat,
