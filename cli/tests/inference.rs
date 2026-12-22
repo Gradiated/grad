@@ -464,15 +464,7 @@ test -n "$GRAD_SESSION_TOKEN" && test -z "$GRAD_API_KEY" && test -z "$GRADIATED_
         .env("GRADIATED_API_KEY", "fixture")
         .env("GRAD_LLAMA_SERVER", &worker);
     assert!(launch
-        .args([
-            "launch",
-            "codex",
-            "--local",
-            "--model",
-            &private,
-            "--context",
-            "8192"
-        ])
+        .args(["launch", "codex", "--local", "--model", &private,])
         .status()
         .unwrap()
         .success());

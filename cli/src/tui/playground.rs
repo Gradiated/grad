@@ -2428,7 +2428,11 @@ pub async fn run_session(
                         if model.active.as_ref().is_some_and(|a| a.id == id) {
                             active_task = None;
                             model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
-                            if let Some(session)=&session { session.save(&model.transcript(true))?; }
+                            if let Some(session)=&session {
+                                if let Err(e)=session.save(&model.transcript(true)){
+                                    model.push_notice(Tone::Bad,format!("Chat not saved. {}",e.message));
+                                }
+                            }
                         }
                     }
                     StreamEvent::Failed { id, error } => {

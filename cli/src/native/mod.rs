@@ -173,12 +173,25 @@ enum Control {
     },
 }
 async fn control(op: Control) -> CliResult<Value> {
-    let response = client()?
-        .post(format!("{BASE}/control"))
-        .json(&op)
-        .send()
-        .await
-        .map_err(err)?;
+    let http = client()?;
+    let send = || http.post(format!("{BASE}/control")).json(&op).send();
+    // An idle manager may exit between the socket probe and the first request.
+    // Retry transport failures only, never a response from the manager or a generation.
+    let response = match send().await {
+        Ok(response) => response,
+        Err(e) if e.is_connect() || e.is_request() => {
+            match op {
+                Control::Load { .. } => start().await?,
+                Control::List => {}
+                _ => return Err(err(e)),
+            }
+            match send().await {
+                Err(e) if e.is_connect() && matches!(op, Control::List) => return Ok(json!([])),
+                other => other.map_err(err)?,
+            }
+        }
+        Err(e) => return Err(err(e)),
+    };
     let v: Value = response.json().await.map_err(err)?;
     if let Some(error) = v["error"].as_str() {
         return Err(err(error));

@@ -32,7 +32,7 @@ pub async fn serve(
         return Err(CliError::usage("Specify a nonzero port"));
     }
     let model = model_ref(&path.to_string_lossy())?;
-    let spec = assets::prepare(ctx, &model, &download).await?;
+    let spec = assets::prepare(ctx, &model, &download, assets::Usage::Text).await?;
     let owner = (!detach).then(std::process::id);
     let _lease = owner.map(|_| native::Lease(model.clone()));
     native::load(spec.clone(), Some(port), owner).await?;
@@ -56,10 +56,10 @@ pub(super) async fn complete(
     token: Option<&str>,
     body: Value,
 ) -> CliResult<Value> {
-    let mut request = http.post(format!("{base}/v1/chat/completions")).json(&body);
     if let Some(key) = token {
-        request = request.bearer_auth(key)
+        return cloud::chat(&http, base, key, body).await;
     }
+    let request = http.post(format!("{base}/v1/chat/completions")).json(&body);
     let response = request.send().await.map_err(native::err)?;
     if !response.status().is_success() {
         return Err(native::err(format!(
@@ -75,6 +75,7 @@ async fn connect(
     target: Target,
     model: &str,
     opts: &DownloadArgs,
+    usage: assets::Usage,
 ) -> CliResult<(reqwest::Client, &'static str, Option<cloud::Credentials>)> {
     if target == Target::Cloud {
         if std::path::Path::new(model).is_absolute()
@@ -88,17 +89,10 @@ async fn connect(
             ));
         }
         let auth = cloud::credentials(ctx, &grad_sdk::ConfigFile::load(&auth::config_path()?)?)?;
-        Ok((
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(native::err)?,
-            DEFAULT_BASE_URL,
-            Some(auth),
-        ))
+        Ok((cloud::client()?, DEFAULT_BASE_URL, Some(auth)))
     } else {
         native::load(
-            assets::prepare(ctx, model, opts).await?,
+            assets::prepare(ctx, model, opts, usage).await?,
             None,
             Some(std::process::id()),
         )
@@ -112,7 +106,7 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
     }
     let target = target::current(ctx, &args.target)?.generation()?;
     let mut session = if let Some(id) = args.resume {
-        let session = Session::load(&id)?;
+        let session = Session::load(&id, target.name())?;
         if session.target != target.name() {
             return Err(CliError::usage(format!(
                 "Resume this chat with --{} to keep its messages on the original target.",
@@ -140,7 +134,7 @@ pub async fn chat(ctx: &Ctx, args: ChatArgs) -> CliResult {
     };
     let id = session.model.clone();
     let _lease = (target == Target::Local).then(|| native::Lease(id.clone()));
-    let (http, base, auth) = connect(ctx, target, &id, &args.download).await?;
+    let (http, base, auth) = connect(ctx, target, &id, &args.download, assets::Usage::Text).await?;
     let (key, oauth) = match auth {
         Some(cloud::Credentials::Login(session)) => (None, Some(session)),
         Some(cloud::Credentials::ApiKey(key)) => (Some(key), None),
@@ -202,11 +196,8 @@ pub async fn launch(
     let model = model_ref(&model)?;
     let target = target::current(ctx, &target)?.generation()?;
     let _lease = (target == Target::Local).then(|| native::Lease(model.clone()));
-    let mut download = download;
-    if target == Target::Local && download.context.is_none() {
-        download.context = Some(32768);
-    }
-    let (http, base, credentials) = connect(ctx, target, &model, &download).await?;
+    let (http, base, credentials) =
+        connect(ctx, target, &model, &download, assets::Usage::Agent).await?;
     let connection = native::bridge(
         http,
         base,
@@ -257,4 +248,32 @@ pub async fn launch(
         return Err(CliError::silent_exit(status.code().unwrap_or(1)));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn piped_cloud_chat_uses_standard_options_and_auth_errors() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+                axum::http::StatusCode::FORBIDDEN
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let err = complete(
+            cloud::client().unwrap(),
+            &base,
+            Some("fixture"),
+            json!({"model":"fixture","messages":[]}),
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        assert_eq!(err.code, "inference_auth");
+    }
 }

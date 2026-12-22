@@ -33,15 +33,15 @@ impl Session {
             messages: vec![],
         })
     }
-    pub fn load(id: &str) -> CliResult<Self> {
-        Self::read(&db()?, id)
+    pub fn load(id: &str, target: &str) -> CliResult<Self> {
+        Self::read(&db()?, id, target)
     }
-    fn read(conn: &Connection, id: &str) -> CliResult<Self> {
+    fn read(conn: &Connection, id: &str, target: &str) -> CliResult<Self> {
         let (revision, id, model, target, raw): (i64, String, String, String, String) = conn
             .query_row(
                 "SELECT rowid,id,model,target,messages FROM chats
-             WHERE ?1='latest' OR id=?1 ORDER BY rowid DESC LIMIT 1",
-                [id],
+             WHERE (?1='latest' AND target=?2) OR id=?1 ORDER BY rowid DESC LIMIT 1",
+                [id, target],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
@@ -103,12 +103,14 @@ fn stale_writers_cannot_clobber_the_latest_chat() {
     let a = Session::new("one".into(), "local").unwrap();
     let b = Session::new("two".into(), "local").unwrap();
     a.write(&c, &[]).unwrap();
-    let stale = Session::read(&c, &a.id).unwrap();
+    let stale = Session::read(&c, &a.id, "local").unwrap();
     b.write(&c, &[]).unwrap();
     a.write(&c, &[json!({"role":"assistant","content":"new"})])
         .unwrap();
     assert!(stale.write(&c, &[]).is_err());
-    let latest = Session::read(&c, "latest").unwrap();
+    let cloud = Session::new("remote".into(), "cloud").unwrap();
+    cloud.write(&c, &[]).unwrap();
+    let latest = Session::read(&c, "latest", "local").unwrap();
     assert_eq!(latest.id, a.id);
     assert_eq!(latest.messages[0]["content"], "new");
 }

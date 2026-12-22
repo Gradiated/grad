@@ -47,25 +47,22 @@ pub(super) async fn generate(ctx: &Ctx, request: &Generation) -> CliResult<Answe
     complete(DEFAULT_BASE_URL, &token, request).await
 }
 
-async fn complete(endpoint: &str, token: &str, request: &Generation) -> CliResult<Answer> {
-    let Generation {
-        model,
-        prompt,
-        max_tokens: max,
-        temperature: temp,
-    } = request;
-    let http = reqwest::Client::builder()
+pub(super) fn client() -> CliResult<reqwest::Client> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(std::time::Duration::from_secs(180))
         .build()
-        .map_err(|_| CliError::general("cloud_client", "Cannot initialize inference client"))?;
-    let payload = json!({
-        "model": model,
-        "messages": [{"role":"user","content":prompt}],
-        "temperature":temp, "max_tokens":max, "stream":false,
-        "chat_template_kwargs":{"enable_thinking":false}
-    });
+        .map_err(|_| CliError::general("cloud_client", "Cannot initialize inference client"))
+}
+
+pub(super) async fn chat(
+    http: &reqwest::Client,
+    endpoint: &str,
+    token: &str,
+    mut payload: Value,
+) -> CliResult<Value> {
+    payload["chat_template_kwargs"] = json!({"enable_thinking":false});
     let resp = http
         .post(format!("{endpoint}/v1/chat/completions"))
         .bearer_auth(token)
@@ -88,7 +85,23 @@ async fn complete(endpoint: &str, token: &str, request: &Generation) -> CliResul
         ));
     }
     let invalid = || CliError::general("inference_response", "Invalid Cloud chat response");
-    let result: Value = resp.json().await.map_err(|_| invalid())?;
+    resp.json().await.map_err(|_| invalid())
+}
+
+async fn complete(endpoint: &str, token: &str, request: &Generation) -> CliResult<Answer> {
+    let Generation {
+        model,
+        prompt,
+        max_tokens: max,
+        temperature: temp,
+    } = request;
+    let payload = json!({
+        "model": model,
+        "messages": [{"role":"user","content":prompt}],
+        "temperature":temp, "max_tokens":max, "stream":false,
+    });
+    let result = chat(&client()?, endpoint, token, payload).await?;
+    let invalid = || CliError::general("inference_response", "Invalid Cloud chat response");
     let first = &result["choices"][0];
     let text = first["message"]["content"].as_str().ok_or_else(invalid)?;
     Ok(Answer {
@@ -124,6 +137,7 @@ mod tests {
                         assert_eq!(v["messages"][0]["content"], "Hello");
                         assert_eq!(v["max_tokens"], 32);
                         assert_eq!(v["stream"], false);
+                        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], false);
                         break;
                     }
                 }

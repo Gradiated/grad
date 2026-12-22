@@ -94,7 +94,13 @@ pub(super) async fn generate(
     if legacy(&request.model, &download)? {
         return call(ctx, Operation::Infer(request), Some(download)).await;
     }
-    let spec = crate::native::assets::prepare(ctx, &request.model, &download).await?;
+    let spec = crate::native::assets::prepare(
+        ctx,
+        &request.model,
+        &download,
+        crate::native::assets::Usage::Text,
+    )
+    .await?;
     crate::native::load(spec, None, None).await?;
     let payload = serde_json::json!({"model":request.model,"messages":[{"role":"user","content":request.prompt}],"temperature":request.temperature,"max_tokens":request.max_tokens,"stream":false});
     let result =
@@ -123,7 +129,9 @@ pub(super) async fn pull(ctx: &Ctx, model: String, download: DownloadArgs) -> Cl
     if legacy(&model, &download)? {
         return call(ctx, Operation::Pull { model }, Some(download)).await;
     }
-    let spec = crate::native::assets::prepare(ctx, &model, &download).await?;
+    let spec =
+        crate::native::assets::prepare(ctx, &model, &download, crate::native::assets::Usage::Text)
+            .await?;
     let summary = format!(
         "{} ({}) ready at {}",
         spec.model,
@@ -175,8 +183,24 @@ pub(super) async fn recommend(_ctx: &Ctx) -> CliResult<Report> {
     })
 }
 pub(super) async fn cleanup(ctx: &Ctx, model: Option<String>, yes: bool) -> CliResult<Report> {
+    let root = cache_root()?;
+    let legacy = model
+        .as_ref()
+        .map_or_else(|| root.is_dir(), |id| root.join(id).is_dir());
+    let report = if legacy {
+        let op = match &model {
+            Some(id) => Operation::Remove {
+                model: id.clone(),
+                yes,
+            },
+            None => Operation::Prune { yes },
+        };
+        Some(call::<Report>(ctx, op, None).await?)
+    } else {
+        None
+    };
     let paths = crate::native::assets::cleanup(model.as_deref(), yes)?;
-    if !cache_root()?.is_dir() {
+    let Some(mut report) = report else {
         return Ok(Report {
             summary: format!(
                 "{} {} local files",
@@ -192,12 +216,7 @@ pub(super) async fn cleanup(ctx: &Ctx, model: Option<String>, yes: bool) -> CliR
                 ("applied".into(), yes.into()),
             ]),
         });
-    }
-    let op = match model {
-        Some(model) => Operation::Remove { model, yes },
-        None => Operation::Prune { yes },
     };
-    let mut report: Report = call(ctx, op, None).await?;
     if let Some(existing) = report
         .details
         .get_mut("paths")

@@ -405,12 +405,16 @@ async fn install(mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
 fn signature(_: &Path) -> CliResult<String> {
     Err(unsupported())
 }
+pub enum Usage {
+    Text,
+    Agent,
+}
 #[cfg(not(unix))]
-pub async fn prepare(_: &Ctx, _: &str, _: &DownloadArgs) -> CliResult<Spec> {
+pub async fn prepare(_: &Ctx, _: &str, _: &DownloadArgs, _: Usage) -> CliResult<Spec> {
     Err(unsupported())
 }
 #[cfg(unix)]
-pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs) -> CliResult<Spec> {
+pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs, usage: Usage) -> CliResult<Spec> {
     if opts
         .max_download_gb
         .is_some_and(|v| !v.is_finite() || v < 0.)
@@ -422,7 +426,10 @@ pub async fn prepare(ctx: &Ctx, id: &str, opts: &DownloadArgs) -> CliResult<Spec
     let context = opts
         .context
         .or_else(|| active["context"].as_u64().map(|n| n as u32))
-        .unwrap_or(8192);
+        .unwrap_or(match usage {
+            Usage::Text => 8192,
+            Usage::Agent => 32768,
+        });
     let preferred = match (opts.quantization, active["quantization"].as_str()) {
         (None | Some(Quantization::Auto), Some("q4")) => Quantization::Q4,
         (None | Some(Quantization::Auto), Some("q8")) => Quantization::Q8,
@@ -494,8 +501,8 @@ pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
         if owner != model {
             continue;
         }
-        let _guard = lock(&p)?;
         if yes {
+            let _guard = lock(&p)?;
             fs::remove_file(&p)?;
             let _ = fs::remove_file(p.with_extension("verified"));
         }

@@ -372,10 +372,10 @@ pub(super) async fn run() -> CliResult {
             }
         }
     }
+    let _ = fs::remove_file(path);
     let mut m = state.lock().await;
     m.workers.clear();
     m.close_unused();
-    let _ = fs::remove_file(path);
     Ok(())
 }
 use std::future::IntoFuture;
