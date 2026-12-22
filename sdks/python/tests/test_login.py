@@ -1416,6 +1416,8 @@ with login._lock, pending.helper_lock:
                         client._transport.request("POST", route)
                 with self.assertRaisesRegex(grad.DeployedModelError, "GRADIATED_API_KEY"):
                     client.model("acme/model").versions()
+                with self.assertRaisesRegex(grad.DeployError, "GRADIATED_API_KEY"):
+                    client.deploy("fixture")
                 self.assertFalse(seen)
                 self.assertFalse((Path(home) / "exchange").exists())
                 # Exercise a 401 replay during training within the expiry guard.

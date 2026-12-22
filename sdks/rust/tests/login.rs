@@ -2,6 +2,7 @@
 mod support;
 use grad::Client;
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
@@ -14,7 +15,13 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     // This test binary has one test because it owns the process environment.
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
+    let redirect = Arc::new(AtomicBool::new(false));
+    let redirect_next = redirect.clone();
     let server = MockServer::start(move |r| {
+        if redirect_next.swap(false, Ordering::Relaxed) {
+            return Reply::json(302, json!({}))
+                .with_header("Location", "/api/v1/credentials/current");
+        }
         let auth = r.header("authorization").unwrap_or_default();
         record.lock().unwrap().push(auth.to_owned());
         Reply::json(
@@ -62,11 +69,20 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     assert_eq!(seen.lock().unwrap().pop().as_deref(), Some(""));
     assert!(!home.join("exchange").exists());
     let state = home.join("exchange");
-    fs::write(&state, "guard").unwrap();
     let client = Client::new();
+    let model = client.model("acme/model").unwrap();
+    let err = model.versions().await.unwrap_err();
+    assert!(err.to_string().contains("GRADIATED_API_KEY"));
+    assert!(!state.exists());
+    assert!(seen.lock().unwrap().is_empty());
+    fs::write(&state, "guard").unwrap();
     for _ in 0..3 {
         client.models().list().await.unwrap();
     }
+    redirect.store(true, Ordering::Relaxed);
+    let err = client.models().list().await.unwrap_err();
+    assert!(err.to_string().contains("GRADIATED_API_KEY"));
+    assert_eq!(server.count("GET", "/api/v1/credentials/current"), 0);
     Client::new()
         .with_api_key("grad_key")
         .models()

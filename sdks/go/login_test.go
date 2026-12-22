@@ -70,6 +70,16 @@ func TestCLILogin(t *testing.T) {
 		}
 		return ""
 	}))
+	model, err := c.Model("acme/model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := model.Versions(context.Background()); err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") {
+		t.Fatal("model discovery should require a workspace key")
+	}
+	if stateBytes, err := os.ReadFile(state); err != nil || string(stateBytes) != "guard" || len(seen) != 0 {
+		t.Fatal("model discovery started login or sent a request")
+	}
 	for _, client := range []*grad.Client{c, c, c, grad.NewClient(grad.WithAPIKey("grad_key"))} {
 		if _, err := client.Models.List(context.Background()); err != nil {
 			t.Fatal(err)
@@ -274,5 +284,42 @@ func TestLoginRequiresKeyForInference(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") {
 			t.Fatal("missing API key guidance")
 		}
+	}
+}
+
+func TestLoginRechecksRedirectScope(t *testing.T) {
+	for _, location := range []string{"/api/v1/credentials/current", "/team/api/v1/workspaces", "/team/v1/systemone", "/team/v1/runs"} {
+		t.Run(location, func(t *testing.T) {
+			logins := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/team/v1/models" {
+					http.Redirect(w, r, location, http.StatusFound)
+					return
+				}
+				if location != "/team/v1/runs" {
+					t.Error("followed a workspace redirect with a training grant")
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+			transport, err := generated.NewTransport(generated.Config{
+				BaseURL: server.URL + "/team",
+				Login: func(context.Context, string) (string, error) {
+					logins++
+					return "grada_fixture", nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = transport.DoJSON(context.Background(), generated.RequestSpec{Method: "GET", Path: "/v1/models"}, nil)
+			if location == "/team/v1/runs" {
+				if err != nil || logins != 2 {
+					t.Fatal("training redirect refused")
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "GRADIATED_API_KEY") || logins != 1 {
+				t.Fatal("workspace redirect should stop before a second login")
+			}
+		})
 	}
 }

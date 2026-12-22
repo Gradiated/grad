@@ -418,6 +418,8 @@ export interface SSEOptions extends StreamOptions {
 }
 
 export interface RequestSpec {
+  /** Workspace operations can start with a shared endpoint such as /v1/whoami. */
+  requiresWorkspaceKey?: boolean;
   method: string;
   path: string;
   query?: Array<[string, unknown]> | undefined;
@@ -684,9 +686,7 @@ export class Transport implements TransportLike {
     const userSignal = options?.signal;
     const { headers, authed } = await this.headersFor(spec, options);
     const login = headers.has("Authorization") ? undefined : this.#login;
-    if (login && (spec.path.startsWith("/api/") || spec.path.startsWith("/v1/systemone"))) {
-      throw new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
-    }
+    const loginRoot = login ? new URL(this.baseURL + "/").pathname : "";
     let rejected: string | undefined;
     const keyed = headers.has("Idempotency-Key");
     const idempotent = IDEMPOTENT.has(method) || keyed;
@@ -701,8 +701,17 @@ export class Transport implements TransportLike {
 
     for (let attempt = 0; ; attempt += 1) {
       if (userSignal?.aborted) throw this.abortError(method, url, userSignal.reason);
-      if (login && new URL(url).origin !== this.origin) {
-        throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
+      if (login) {
+        const destination = new URL(url);
+        if (destination.origin !== this.origin) {
+          throw new GradError("Grad login requires the configured origin.", { code: "login_origin" });
+        }
+        // Re-evaluate the resolved URL before every grant lookup, including redirects.
+        const path = destination.pathname.startsWith(loginRoot) ? destination.pathname.slice(loginRoot.length - 1) : "";
+        if (spec.requiresWorkspaceKey || !path || path.startsWith("/api/") || path.startsWith("/v1/systemone")
+          || (redirects > 0 && (!path.startsWith("/v1/") || path.includes("%")))) {
+          throw new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
+        }
       }
       if (timeoutMs <= 0) throw timeoutError();
 

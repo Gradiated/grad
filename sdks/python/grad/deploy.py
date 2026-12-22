@@ -133,6 +133,8 @@ def deploy(
     poll_interval: float = DEFAULT_POLL_INTERVAL,
 ) -> Deployment:
     """See :meth:`grad.Grad.deploy`."""
+    if client._transport.uses_training_login():
+        raise DeployError("Deployment requires a workspace API key. Set GRADIATED_API_KEY.", code="api_key_required")
     clock = client._transport.clock
     whoami = client.whoami()
     if whoami.deployment_mode != "cloud":

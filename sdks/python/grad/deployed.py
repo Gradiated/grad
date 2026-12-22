@@ -167,7 +167,7 @@ def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
     headers = transport._headers(
         accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
     )
-    if transport._login is not None and not any(name.lower() == "authorization" for name in headers):
+    if transport.uses_training_login(headers):
         raise DeployedModelError(
             "Inference requires a workspace API key. Set GRADIATED_API_KEY.", code="api_key_required",
         )

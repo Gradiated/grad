@@ -260,10 +260,14 @@ class Transport:
             hint = "No API key was sent: set GRADIATED_API_KEY or pass Grad(api_key=...)."
         return error_from_response(status=resp.status_code, headers=resp.headers, body=body, method=method, url=url, hint=hint)
 
+    def uses_training_login(self, headers: Mapping[str, str] | None = None) -> bool:
+        effective = self._default_headers if headers is None else headers
+        return self._login is not None and not any(name.lower() == "authorization" for name in effective)
+
     def _login_for(self, url: str, headers: Mapping[str, str]) -> CliLogin | None:
-        if not url.startswith(self.base_url + "/") or any(name.lower() == "authorization" for name in headers):
+        if not url.startswith(self.base_url + "/") or not self.uses_training_login(headers):
             return None
-        if self._login and url.startswith((self.base_url + "/api/", self.base_url + "/v1/systemone")):
+        if url.startswith((self.base_url + "/api/", self.base_url + "/v1/systemone")):
             raise GradConfigError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.")
         return self._login
 

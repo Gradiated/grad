@@ -361,6 +361,7 @@ type Config struct {
 // Operations that accept an Idempotency-Key send one (reused by every retry) and retry like GETs.
 type Transport struct {
 	baseURL     string
+	loginRoot   string
 	origin      string
 	apiKey      string
 	login       func(context.Context, string) (string, error)
@@ -396,6 +397,7 @@ func NewResolvedTransport(cfg Config) (*Transport, error) {
 	client.Timeout = 0
 	t := &Transport{
 		baseURL:     cfg.BaseURL,
+		loginRoot:   parsed.EscapedPath() + "/",
 		origin:      parsed.Scheme + "://" + parsed.Host,
 		apiKey:      cfg.APIKey,
 		login:       cfg.Login,
@@ -465,6 +467,7 @@ type ResponseInfo struct {
 }
 
 type requestOptions struct {
+	workspaceKey   bool
 	timeout        time.Duration
 	idleTimeout    time.Duration
 	maxRetries     *int
@@ -489,6 +492,12 @@ func WithIdleTimeout(d time.Duration) RequestOption {
 // WithRetries overrides the retry budget for one call.
 func WithRetries(n int) RequestOption {
 	return func(o *requestOptions) { o.maxRetries = &n }
+}
+
+// RequireWorkspaceKey prevents discovery calls such as /v1/whoami from
+// starting a training login for an operation that needs a workspace key.
+func RequireWorkspaceKey() RequestOption {
+	return func(o *requestOptions) { o.workspaceKey = true }
 }
 
 // WithHeader adds a header to one call.
@@ -650,9 +659,6 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 	retrySafe := idempotent[method] || keyed
 	authed := spec.Upload == nil && !spec.Presigned
 	useLogin := authed && t.apiKey == "" && t.login != nil && !hasAuthorization(t.header, spec.Header, o.header)
-	if useLogin && (strings.HasPrefix(spec.Path, "/api/") || strings.HasPrefix(spec.Path, "/v1/systemone")) {
-		return nil, &GradError{Code: "api_key_required", Message: "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY."}
-	}
 	var rejected string
 
 	for try := 0; ; try++ {
@@ -661,8 +667,15 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 		}
 		key := t.apiKey
 		if useLogin {
-			if originOf(target) != t.origin {
+			destination, err := url.Parse(target)
+			if err != nil || destination.Scheme+"://"+destination.Host != t.origin {
 				return nil, &GradError{Code: "login_origin", Message: "Grad login requires the configured origin."}
+			}
+			// A redirect can stay on the origin but leave the training API.
+			route, underRoot := strings.CutPrefix(destination.EscapedPath(), t.loginRoot)
+			if o.workspaceKey || !underRoot || strings.HasPrefix(route, "api/") || strings.HasPrefix(route, "v1/systemone") ||
+				(redirects > 0 && (!strings.HasPrefix(route, "v1/") || strings.Contains(route, "%"))) {
+				return nil, &GradError{Code: "api_key_required", Message: "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY."}
 			}
 			fresh, err := t.login(ctx, rejected)
 			if err != nil {

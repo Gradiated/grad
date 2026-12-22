@@ -330,21 +330,46 @@ impl Transport {
         }
     }
 
-    pub fn url_for(&self, req: &Req) -> Result<Url> {
-        if let Some(msg) = &self.deferred {
-            return Err(Error::Config(msg.clone()));
-        }
-        if req.auth
-            && !req.absolute
-            && (req.path.starts_with("/api/") || req.path.starts_with("/v1/systemone"))
-            && self
-                .token_refresher
-                .as_ref()
-                .is_some_and(|r| r.reject_sdk_grant.is_some())
+    pub(crate) fn require_workspace_key(&self) -> Result<()> {
+        if self
+            .token_refresher
+            .as_ref()
+            .is_some_and(|r| r.reject_sdk_grant.is_some())
         {
             return Err(Error::Config(
                 "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn check_grant_destination(&self, req: &Req, url: &Url, redirected: bool) -> Result<()> {
+        if !req.auth || req.absolute || self.token_refresher.is_none() {
+            return Ok(());
+        }
+        // Check the resolved route under the configured root on every hop.
+        let root = match self.base.as_ref().map(Url::path) {
+            Some("/") if !self.base_url.ends_with('/') => "",
+            Some(path) => path,
+            None => return self.require_workspace_key(),
+        };
+        let route = url
+            .path()
+            .strip_prefix(root)
+            .and_then(|tail| tail.strip_prefix('/'));
+        if route.is_none_or(|path| {
+            path.starts_with("api/")
+                || path.starts_with("v1/systemone")
+                || (redirected && (!path.starts_with("v1/") || path.contains('%')))
+        }) {
+            self.require_workspace_key()?;
+        }
+        Ok(())
+    }
+
+    pub fn url_for(&self, req: &Req) -> Result<Url> {
+        if let Some(msg) = &self.deferred {
+            return Err(Error::Config(msg.clone()));
         }
         if req.auth
             && !req.absolute
@@ -385,6 +410,7 @@ impl Transport {
                 pairs.append_pair(k, v);
             }
         }
+        self.check_grant_destination(req, &url, false)?;
         Ok(url)
     }
 
@@ -711,6 +737,7 @@ impl Transport {
                         if redirects > MAX_REDIRECTS {
                             return Err(refuse("too many redirects"));
                         }
+                        self.check_grant_destination(req, &target, true)?;
                         url = target;
                         continue;
                     }

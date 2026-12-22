@@ -72,7 +72,7 @@ const KINDS: Record<string, string> = { decision_bundle: "decision", router_bund
 
 /** `grad deploy` as an SDK call: publish (idempotent), wait for the serving check, promote. Gradiated Cloud only. */
 export const deploy = async (core: Core, ref: string | ArtifactLike | RunLike, options: DeployOptions = {}): Promise<Deployment> => {
-  const whoami = (await core.transport.json({ method: "GET", path: "/v1/whoami" })) as { deployment_mode?: string };
+  const whoami = (await core.transport.json({ method: "GET", path: "/v1/whoami", requiresWorkspaceKey: true })) as { deployment_mode?: string };
   if (whoami.deployment_mode !== "cloud") {
     throw new DeployError(
       `deploy is Gradiated Cloud only: ${await core.baseURL()} is a ${whoami.deployment_mode ?? "self-hosted"} grad server, which trains models but doesn't serve them. Download the artifact and serve it yourself: docs/ARTIFACT_FORMATS.md has a reference loader for every format.`,

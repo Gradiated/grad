@@ -554,7 +554,7 @@ func (r *RouterHandle[M]) do(ctx context.Context, spec generated.RequestSpec, ou
 	if err != nil {
 		return err
 	}
-	opts = append(opts, generated.WithRetries(0))
+	opts = append(opts, generated.RequireWorkspaceKey(), generated.WithRetries(0))
 	if deadline, ok := ctx.Deadline(); ok {
 		opts = append(opts, generated.WithRequestTimeout(time.Until(deadline)))
 	}

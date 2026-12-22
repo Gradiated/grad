@@ -713,6 +713,9 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
     writeFileSync(join(home, "exchange"), "guard");
     const client = new Grad({ fetch, maxRetries: 0 });
     expect((await client.config()).apiKeySource).toBe("login");
+    await expect(client.model("acme/model").versions()).rejects.toMatchObject({ code: "api_key_required" });
+    expect(seen).toEqual([]);
+    expect(readFileSync(join(home, "exchange"), "utf8")).toBe("guard");
     const other = new Grad({ fetch, baseURL: url.toLowerCase() });
     expect((await other.config()).apiKeySource).toBe("none");
     for (let i = 0; i < 3; i++) await client.models.list();
@@ -739,3 +742,18 @@ it("requires a workspace key before using inference or workspace routes", async 
   expect(token).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
 });
+
+it.each(["/api/v1/credentials/current", "/team/api/v1/workspaces", "/team/v1/systemone", "/team/v1/runs"])(
+  "checks the grant scope before following a redirect to %s", async location => {
+    const token = vi.fn(async () => "grada_fixture");
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 302, headers: { location } }))
+      .mockResolvedValueOnce(Response.json({ data: [] }));
+    const transport = new Transport({ baseURL: "https://training.example/team", login: { token }, fetch });
+    const request = transport.json({ method: "GET", path: "/v1/models" });
+    const allowed = location === "/team/v1/runs";
+    if (allowed) await expect(request).resolves.toEqual({ data: [] });
+    else await expect(request).rejects.toMatchObject({ code: "api_key_required" });
+    expect(token).toHaveBeenCalledTimes(allowed ? 2 : 1);
+    expect(fetch).toHaveBeenCalledTimes(allowed ? 2 : 1);
+  },
+);

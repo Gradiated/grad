@@ -678,6 +678,7 @@ impl<M: Candidate> Router<M> {
     }
 
     async fn get(&self, path: &str) -> Result<Value> {
+        self.transport.require_workspace_key()?;
         self.transport.json(Req::get(path)).await
     }
 

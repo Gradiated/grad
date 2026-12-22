@@ -341,7 +341,7 @@ export class DeployedModel {
   protected getter(): Getter {
     return async (path, deadline) => {
       try {
-        return record(await this.core.transport.json({ method: "GET", path }, { timeoutMs: remaining(deadline) }));
+        return record(await this.core.transport.json({ method: "GET", path, requiresWorkspaceKey: true }, { timeoutMs: remaining(deadline) }));
       } catch (error) {
         throw typedError(error, refString(this.ref));
       }

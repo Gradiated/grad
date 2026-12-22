@@ -307,7 +307,7 @@ export class Router<M extends string = string> {
 
   async #fetchInfo(deadline: number): Promise<RouterInfo> {
     const get = async (path: string, until: number): Promise<Record<string, unknown>> =>
-      record(await this.#core.transport.json({ method: "GET", path }, remaining(until)));
+      record(await this.#core.transport.json({ method: "GET", path, requiresWorkspaceKey: true }, remaining(until)));
     const identity = await cloudIdentity(this.#core, get, deadline);
     if (this.ref.org !== undefined && this.ref.org !== identity.org) throw new RouterError(`router ${this.name} belongs to another organization than this API key (${identity.org})`);
     const base = `/api/v1/workspaces/${encodeURIComponent(identity.workspaceId)}/tasks/${encodeURIComponent(this.ref.model)}`;
