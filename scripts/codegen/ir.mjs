@@ -50,8 +50,16 @@ export const loginRedirectRules = (operations) => {
   // adjacent rules of the same kind so each SDK needs just a few regexes.
   const overlaps = (a, b) => a.length === b.length
     && a.every((part, i) => part.length > 1 || b[i].length > 1 || part[0] === b[i][0]);
-  const segmentPattern = part => part.map((text, i) =>
-    i % 2 ? "[A-Za-z0-9._~-]+" : text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
+  const id = "[A-Za-z0-9._~-]+";
+  const segmentPattern = (part, index, parts) => {
+    // Artifact and environment references accept name@version. Only permit
+    // the encoded @ delimiter, never arbitrary escapes or path separators.
+    if (index === 2 && ["artifacts", "environments"].includes(parts[1][0])
+        && part.length === 3 && !part[0] && part[1] === "id" && !part[2]) {
+      return id + "((@|%40)" + id + ")?";
+    }
+    return part.map((text, i) => i % 2 ? id : text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("");
+  };
   const groups = [];
   for (const [index, { parts, allow }] of routes.entries()) {
     if (!allow && !routes.some((other, i) => i > index && other.allow && overlaps(parts, other.parts))) continue;

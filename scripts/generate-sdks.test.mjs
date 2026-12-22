@@ -108,12 +108,14 @@ test("CLI login redirects are limited to public training reads", async () => {
   const ir = buildIR(await parseSpecFile(specPath));
   const allow = redirectMatcher(publicIR(ir).loginRedirects);
   for (const route of [
+    "v1/artifacts/model@latest", "v1/artifacts/model%40latest", "v1/environments/math%403",
     "v1/whoami", "v1/base-models", "v1/runs/run-1/metrics", "v1/runs/plan-1",
     "v1/evals/planned", "v1/trainers/t1/ops/wait-1", "v1/trainers/t1/ops/op1/stream",
   ]) {
     assert.ok(allow(route), route);
   }
   for (const route of [
+    "v1/artifacts/a%2Fb@latest", "v1/artifacts/a%2540latest", "v1/runs/a%40latest",
     "v1/runs/plan", "v1/evals/plan", "v1/trainers/t1/ops/wait",
     "v1/keys", "v1/keys/k1", "v1/deployments/identity", "v1/integrations", "v1/sources",
     "v1/trainer-jobs/j1/dataset", "v1/runs/r1/cancel", "v1/trainers/t1/ops/x%2Fy", "v1/runs//metrics",

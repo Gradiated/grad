@@ -137,12 +137,13 @@ class DecideTests(unittest.TestCase):
         with Grad(api_key="", base_url="https://api.test", _http_transport=httpx.MockTransport(cloud), _env={}) as sdk:
             sdk._transport._login = login
             triage = sdk.decision("support-triage", schema=TRIAGE)
-            with mock.patch.object(login, "_exchange") as helper:
+            with mock.patch.object(login, "_exchange") as helper, mock.patch("grad.deployed.executor") as pool:
                 with self.assertRaisesRegex(grad.DeployedModelError, "GRADIATED_API_KEY") as failed:
                     triage.decide(TICKET, default={})
                 self.assertEqual(failed.exception.code, "api_key_required")
                 with self.assertRaisesRegex(grad.DeployedModelError, "workspace API key"):
                     triage.versions()
+                pool.assert_not_called()
                 router = sdk.router("acme/support-router", fallback="a", candidates=["a", "b"])
                 with self.assertRaisesRegex(grad.RouterError, "GRADIATED_API_KEY"):
                     router.select([{"role": "user", "content": "hello"}], strict=True)

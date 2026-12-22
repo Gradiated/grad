@@ -160,18 +160,18 @@ class Slots:
             return self._used
 
 
-def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
-    # Check before contract discovery as well as on a warm handle. Neither
-    # inference nor its workspace metadata can use a training grant.
-    transport = client._transport
-    headers = transport._headers(
-        accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
-    )
-    if transport.uses_training_login(headers):
+def _require_inference_key(client: Grad) -> None:
+    if client._transport.uses_training_login():
         raise DeployedModelError(
             "Inference requires a workspace API key. Set GRADIATED_API_KEY.", code="api_key_required",
         )
-    return headers
+
+
+def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
+    _require_inference_key(client)
+    return client._transport._headers(
+        accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
+    )
 
 
 def timed_request(
@@ -550,6 +550,7 @@ class DeployedModel:
     def versions(self, *, timeout: float | None = None) -> list[ModelVersion]:
         """The model's versions, newest first."""
         deadline = self._deadline(timeout)
+        _require_inference_key(self._client)
         # Each network request has its own cutoff. The outer wait also
         # covers JSON decoding and conversion of a large version history.
         pending = executor(versions=True).submit(self._load_versions, deadline)
@@ -612,6 +613,8 @@ class DeployedModel:
         return contract
 
     def _current_contract(self, deadline: float) -> Contract:
+        # A busy worker pool must never turn a credential error into a decision fallback.
+        _require_inference_key(self._client)
         with self._lock:
             cached = self._contract
             if cached is not None and time.monotonic() - cached[1] < CONTRACT_TTL:

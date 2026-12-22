@@ -34,6 +34,18 @@ export const defaultConfigPath = async (forLogin = false): Promise<string | unde
   return home ? `${home.replace(/[\\/]+$/, "")}/.config/gradiated/config.json` : undefined;
 };
 
+/** An explicit path may spell the CLI file differently, especially on Windows. */
+export const isCliConfig = async (path: string | undefined, cliPath: string | undefined): Promise<boolean> => {
+  if (!path || !cliPath) return false;
+  if (path === cliPath) return true;
+  const { realpath } = await import("node:fs/promises");
+  try {
+    return await realpath(path) === await realpath(cliPath);
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Reads one profile from the CLI config file. Missing file -> undefined; a
  * malformed file is an error (so a typo never silently drops credentials).

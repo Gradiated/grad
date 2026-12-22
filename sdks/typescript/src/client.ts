@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_BASE_URL,
   defaultConfigPath,
+  isCliConfig,
   isLoopback,
   loadProfile,
   missingKeyMessage,
@@ -137,7 +138,7 @@ const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
     );
   }
   let missingKey: string | undefined;
-  const login = apiKey === undefined && sameOwner && profile?.login && path === cliPath
+  const login = apiKey === undefined && sameOwner && profile?.login && await isCliConfig(path, cliPath)
     ? new CliLogin(baseURL, profile.login.profile, profile.login.session)
     : undefined;
   if (login) apiKeySource = "login";

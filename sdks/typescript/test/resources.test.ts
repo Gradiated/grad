@@ -189,6 +189,24 @@ describe("configuration", () => {
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
+  it("recognizes the CLI config with equivalent separators but rejects a separate copy", async () => {
+    delete process.env.GRADIATED_API_KEY;
+    delete process.env.GRAD_API_KEY;
+    delete process.env.GRADIATED_PROFILE;
+    delete process.env.GRADIATED_BASE_URL;
+    const root = scratch();
+    process.env.XDG_CONFIG_HOME = root;
+    const dir = path.join(root, "gradiated");
+    mkdirSync(dir);
+    const profile = JSON.stringify({ profiles: { default: { oauth_session_id: "fixture" } } });
+    writeFileSync(path.join(dir, "config.json"), profile);
+    const copy = path.join(root, "config.json");
+    writeFileSync(copy, profile);
+    const configPath = dir + path.sep + "." + path.sep + "config.json";
+    expect((await new Grad({ configPath }).config()).apiKeySource).toBe("login");
+    expect((await new Grad({ configPath: copy }).config()).apiKeySource).toBe("none");
+  });
+
   it("keeps USERPROFILE keys but disables CLI fallback when HOME is empty", async () => {
     delete process.env.XDG_CONFIG_HOME;
     process.env.USERPROFILE = scratch();

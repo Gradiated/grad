@@ -209,6 +209,18 @@ func isLoopback(baseURL string) bool {
 // the config file the grad CLI writes. Pass nil to use the process environment.
 // A custom getter cannot distinguish an empty HOME from an unset one.
 func DefaultConfigPath(getenv func(string) string) string {
+	path := cliConfigPath(getenv)
+	if path == "" && getenv == nil {
+		// On Windows, UserHomeDir can still find saved keys in USERPROFILE
+		// when an explicitly empty HOME disables CLI login.
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, ".config", "gradiated", "config.json")
+		}
+	}
+	return path
+}
+
+func cliConfigPath(getenv func(string) string) string {
 	processEnv := getenv == nil
 	if processEnv {
 		getenv = os.Getenv
@@ -383,7 +395,7 @@ func NewClient(opts ...Option) *Client {
 	var rejectLogin func(string)
 	session, _ := fileProf.Session.(string)
 	session = strings.TrimSpace(session)
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && path == DefaultConfigPath(nil) {
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && path == cliConfigPath(nil) {
 		login, rejectLogin = cliLogin(baseURL, fileProf.Name, session)
 	}
 	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {
