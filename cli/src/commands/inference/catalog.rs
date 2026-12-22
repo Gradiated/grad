@@ -77,7 +77,9 @@ pub(super) async fn inspect(
         } else {
             m["max_context_tokens"].as_u64().unwrap_or_default()
         };
-        let cached = installed.as_ref().map(|ids| ids.contains(name));
+        let cached = installed
+            .as_ref()
+            .map(|ids| ids.contains(name) || crate::native::assets::cached(name));
         let suffix = if cached == Some(true) { "  cached" } else { "" };
         ctx.out.line(format!(
             "{name}  {}  context {limit}{suffix}",
@@ -85,7 +87,8 @@ pub(super) async fn inspect(
         ));
         rows.push(serde_json::json!({
             "id":name,"target":target,"max_context_tokens":limit,"cached_locally":cached,
-            "operations":["infer"],"streaming":false,"modalities":["text"],
+            "operations":if target==Target::Local{vec!["infer","chat","serve","launch"]}else{vec!["infer","chat","launch"]},"streaming":true,
+            "quantizations":(target==Target::Local).then(||crate::native::assets::variants(name)),"modalities":["text"],
             "estimated_weights_gb":size(name)?.weights_gb
         }));
     }

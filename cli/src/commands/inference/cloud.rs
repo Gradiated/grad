@@ -10,12 +10,12 @@ fn login_required() -> CliError {
     .hint("Run grad login or set GRADIATED_API_KEY")
 }
 
-enum Credentials {
+pub(super) enum Credentials {
     Login(std::sync::Arc<crate::oauth::InferenceSession>),
     ApiKey(String),
 }
 
-fn credentials(ctx: &Ctx, file: &ConfigFile) -> CliResult<Credentials> {
+pub(super) fn credentials(ctx: &Ctx, file: &ConfigFile) -> CliResult<Credentials> {
     let cloud = super::target::cloud_context(ctx, file);
     let (client, login) = cloud.client_with_login()?;
     if client.base_url().trim_end_matches('/') != DEFAULT_BASE_URL {

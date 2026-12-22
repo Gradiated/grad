@@ -8,6 +8,7 @@ mod direct;
 mod docs;
 mod download;
 mod local;
+mod native;
 mod oauth;
 mod output;
 mod telemetry;
@@ -51,10 +52,45 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             action: cli::BenchmarksCmd::Pull(a),
         } => library::pull(ctx, library::Resource::Benchmark, a),
         Command::Envs { action } => envs::envs(ctx, action).await,
-        Command::Serve { bundle, port } => {
+        Command::Chat(a) => inference::chat(ctx, a).await,
+        Command::Launch {
+            agent,
+            model,
+            target,
+            download,
+            args,
+        } => inference::launch(ctx, agent, model, target, download, args).await,
+        Command::Ps => native::status(ctx, None).await,
+        Command::Stop { model, .. } => native::status(ctx, Some(model.unwrap_or_default())).await,
+        Command::Logs { model } => native::logs(ctx, model),
+        Command::Serve {
+            bundle,
+            port,
+            detach,
+            download,
+        } => {
+            if !bundle.to_string_lossy().ends_with(".tar.gz")
+                || (bundle.is_file()
+                    && bundle.to_string_lossy().ends_with(".grad.tar.gz")
+                    && (detach
+                        || download.context.is_some()
+                        || download.quantization.is_some()
+                        || native::bundle::supported()))
+            {
+                return inference::serve(ctx, bundle, port, detach, download).await;
+            }
+            if detach
+                || download.quantization.is_some()
+                || download.context.is_some()
+                || download.max_download_gb.is_some()
+            {
+                return Err(CliError::usage(
+                    "These options require a catalog model or GGUF file",
+                ));
+            }
             direct::run(
                 ctx,
-                serde_json::json!({"action":"serve","bundle":bundle,"port":port}),
+                serde_json::json!({"action":"serve","bundle":bundle,"port":port,"offline":download.offline}),
             )
             .await
         }
@@ -100,6 +136,9 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.len() == 2 && argv[1] == "__inference_manager" {
+        return native::daemon();
+    }
     if argv.len() == 2 && argv[1] == "__telemetry-send" {
         telemetry::close_inherited_fds();
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -244,6 +283,9 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     let download_command = matches!(
         cli.command,
         Command::Infer(_)
+            | Command::Chat(_)
+            | Command::Launch { .. }
+            | Command::Serve { .. }
             | Command::Models {
                 action: cli::ModelsCmd::Pull { .. }
             }

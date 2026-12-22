@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Run local models with llama.cpp, resume chats with `grad chat`, serve a shared loopback API with `grad serve --detach`, and connect coding agents using `grad launch`.
+
 - `grad login` keeps your saved local inference target.
 
 - Run a prompt with `grad infer`, switch between local and Cloud with `grad target`, and manage resumable local model downloads with `grad models`.

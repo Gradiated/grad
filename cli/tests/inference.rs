@@ -350,3 +350,116 @@ fn cloud_v1_profile_keeps_its_own_credentials() {
     let selected = result(&mut grad(&h), &["target", "cloud"]);
     assert_eq!(selected["data"]["target"], "cloud");
 }
+
+#[test]
+fn native_catalog_is_readable_without_python() {
+    let h = TempDir::new().unwrap();
+    let data = result(grad(&h).env("PATH", ""), &["models", "recommend"]);
+    let models = data["data"]["models"].as_array().unwrap();
+    assert!(!models.is_empty());
+    for row in models {
+        let id = row["model"].as_str().unwrap();
+        let catalog = result(&mut grad(&h), &["models", "get", id, "--local"]);
+        for q in ["q4", "q8"] {
+            assert!(
+                catalog["data"]["quantizations"][q]["bytes"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        }
+    }
+}
+
+#[test]
+fn native_manager_isolates_private_workers_and_resumes_history() {
+    use std::{fs, io::Write, os::unix::fs::PermissionsExt, process::Stdio};
+    let home = TempDir::new().unwrap();
+    let worker = home.path().join("llama-server");
+    fs::write(&worker,r#"#!/usr/bin/env python3
+import sys,socketserver,http.server,json
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  self.send_response(200)
+  self.end_headers()
+ def do_POST(self):
+  req=json.loads(self.rfile.read(int(self.headers['content-length'])))
+  self.send_response(200)
+  self.end_headers()
+  msg={'role':'assistant','content':str(len(req['messages']))}
+  self.wfile.write(json.dumps({'model':req['model'],'object':'chat.completion','id':'chatcmpl-fixture','created':1,'choices':[{'index':0,'message':msg,'finish_reason':'stop'}],'usage':{'prompt_tokens':3,'completion_tokens':1,'total_tokens':4}}).encode())
+ def log_message(self,*args): pass
+socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serve_forever()
+"#).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let model = home.path().join("a.gguf");
+    let other = home.path().join("b.gguf");
+    fs::write(&model, "fixture").unwrap();
+    fs::write(&other, "fixture").unwrap();
+    let id = model.canonicalize().unwrap().display().to_string();
+    let private = other.canonicalize().unwrap().display().to_string();
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let chat = |args: &[&str]| {
+        let mut child = grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .arg("chat")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"unique phrase")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let first = chat(&[&private, "--offline"]);
+    assert_eq!(first["text"], "1");
+    assert_eq!(chat(&["--resume", "latest"])["text"], "3");
+    assert!(chat(&[&private, "--ephemeral"])["id"].is_null());
+    assert_eq!(
+        run(&["chat", "--list", "--search", "unique"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(run(&["chat", "--resume", "latest", "--cloud"])["ok"], false);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let args = ["serve", &id, "--port", &port, "--detach", "--offline"];
+    assert_eq!(run(&args)["ok"], true);
+    let ps = run(&["ps"]);
+    assert_eq!(ps["data"].as_array().unwrap().len(), 2);
+    assert_eq!(run(&args)["ok"], true);
+    assert_eq!(ps, run(&["ps"]));
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let c=reqwest::Client::builder().no_proxy().build().unwrap();
+        let base=format!("http://127.0.0.1:{port}");
+        let models=c.get(format!("{base}/v1/models")).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(models["data"].as_array().unwrap().len(),1);
+        assert_eq!(models["data"][0]["id"],id);
+        assert_eq!(c.post(format!("{base}/control")).send().await.unwrap().status(),404);
+        assert_eq!(c.get(format!("{base}/health")).header("origin","https://example.com").send().await.unwrap().status(),403);
+        for path in ["messages","chat/completions","responses"]{
+            let mut body=serde_json::json!({"model":id,"max_tokens":8,"messages":[{"role":"user","content":"test"}]});
+            if path=="responses"{body=serde_json::json!({"model":id,"input":"test"})}
+            let url=format!("{base}/v1/{path}");
+            assert_eq!(c.post(&url).json(&body).send().await.unwrap().status(),200);
+            body["model"]=private.clone().into();
+            assert_eq!(c.post(&url).json(&body).send().await.unwrap().status(),404);
+        }
+    });
+    assert_eq!(run(&["stop", &id])["ok"], true);
+    assert_eq!(run(&["stop", "--all"])["data"], serde_json::json!([]));
+    assert!(!run(&["logs"]).to_string().contains("unique phrase"));
+}

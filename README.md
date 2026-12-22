@@ -321,11 +321,41 @@ grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local
 echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --json
 ```
 
-A fresh install runs locally. The first call prepares the existing Python runtime and downloads verified weights. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+A fresh install runs locally. The first local call downloads a pinned llama.cpp build and verified GGUF weights. Apple Silicon uses Metal. The managed Linux x86-64 and arm64 builds use CPU. Set `GRAD_LLAMA_SERVER` to an installed `llama-server` for other builds. No Python environment is needed for catalog inference on a fresh install. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
 
 `cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
 
 `grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+
+### Chat, serve and launch coding agents
+
+```sh
+MODEL=qwen/qwen3.5-0.8b
+grad chat "$MODEL" --local
+grad chat --list --search hello
+grad chat --resume --local
+grad serve "$MODEL" --detach
+grad ps
+grad logs "$MODEL"
+grad stop "$MODEL"
+grad launch codex --model "$MODEL" --local
+```
+
+`grad chat` saves completed turns in a private local SQLite database. Use `--ephemeral` to skip history. Pipe a single turn to stdin for scripts and use `--resume ID` to continue one conversation. The target must match the original chat. `grad launch` also accepts `claude` and `opencode`. Install the client first. Grad sets up a temporary authenticated connection for the child process. The client controls its own history, tool permissions and network access. Select `--cloud` for hosted chat or coding sessions.
+
+Local inference reuses one private worker per model and unloads idle workers after five minutes. Open chats and coding clients keep their workers loaded. Default contexts are 8,192 tokens for text and 32,768 for coding agents. Set `--context` to override. Use `--quantization q4` to reduce weight size or `--quantization q8` for higher precision. Stop an active worker before changing settings. Memory estimates are approximate. A local `.gguf` file also works in place of a model ID.
+
+`grad serve` shares one unauthenticated loopback port (default 8000) across explicitly served models. Other processes on the same host can access it. Omit `--detach` to serve until Ctrl+C. Use `grad stop --all` to unload every model. For Cloud serving use `grad deploy`.
+
+```sh
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen/qwen3.5-0.8b","messages":[{"role":"user","content":"Hi"}],"stream":true}'
+```
+
+The API supports `GET /health`, `GET /v1/models` and streaming or nonstreaming text and tool requests at `POST /v1/chat/completions`, `POST /v1/responses` and `POST /v1/messages`. Send the full conversation each time. Server-side response storage, background responses and media inputs are unsupported. Tool quality depends on the model.
+
+For final `.grad.tar.gz` adapters and merged artifacts, install `convert_hf_to_gguf.py` on PATH with its Python dependencies. Grad uses the training runtime to merge adapters and the llama.cpp quantizer to cache a converted copy. Conversion can require the original full-precision weights, substantial RAM and temporary disk space. Without the converter, basic foreground bundle serving still uses the training runtime.
 
 ## Train locally
 

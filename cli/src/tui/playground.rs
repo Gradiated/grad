@@ -2258,9 +2258,40 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
         .build()
         .map_err(|e| CliError::general("http_client_error", e.to_string()))?;
 
+    run_session(cfg, oauth, http, None).await
+}
+
+pub async fn run_session(
+    cfg: PlaygroundConfig,
+    oauth: Option<ChatLogin>,
+    http: reqwest::Client,
+    session: Option<crate::native::history::Session>,
+) -> CliResult {
     let mut term = Term::enter()?;
     let _paste_guard = BracketedPasteGuard::enter();
     let mut model = Model::new(cfg);
+    if let Some(history) = &session {
+        for message in &history.messages {
+            let content = message["content"].as_str().unwrap_or_default().to_owned();
+            let role = match message["role"].as_str() {
+                Some("user") => Role::User,
+                Some("assistant") => Role::Assistant,
+                Some("system") => {
+                    model.system_prompt = Some(content);
+                    continue;
+                }
+                _ => continue,
+            };
+            model.messages.push(ChatMessage {
+                role,
+                content,
+                reasoning: String::new(),
+                streaming: false,
+                stats: None,
+                tone: Tone::Plain,
+            });
+        }
+    }
 
     let (ev_tx, mut ev_rx) = unbounded_channel::<Event>();
     let (stream_tx, mut stream_rx) = unbounded_channel::<StreamEvent>();
@@ -2385,6 +2416,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                             active_task = None;
                         }
                         model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
+                        if let Some(session)=&session { session.save(&model.api_messages())?; }
                     }
                     StreamEvent::Failed { id, error } => {
                         if model.active.as_ref().is_some_and(|a| a.id == id) {

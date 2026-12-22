@@ -1,0 +1,259 @@
+//! Only the per-user manager owns worker processes. Control routes never bind TCP.
+pub mod assets;
+mod bridge;
+pub use bridge::{bridge, Token};
+pub mod bundle;
+pub mod history;
+mod manager;
+mod protocol;
+use crate::{
+    commands::Ctx,
+    output::{CliError, CliResult},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Spec {
+    pub binary: PathBuf,
+    pub model: String,
+    pub path: PathBuf,
+    pub quant: String,
+    pub context: u32,
+}
+pub(crate) fn err(e: impl std::fmt::Display) -> CliError {
+    CliError::general("native_runtime", e.to_string())
+}
+pub fn root() -> CliResult<PathBuf> {
+    let p = crate::local::data_dir()?.join("inference-v2");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&p)?;
+    use std::os::unix::fs::PermissionsExt;
+    if p.symlink_metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err(err("Local inference directory must be private (0700)"));
+    }
+    Ok(p)
+}
+fn socket() -> CliResult<PathBuf> {
+    // Keep the socket name short even for long macOS home directories.
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(root()?.as_os_str().as_encoded_bytes()));
+    let dir = Path::new("/tmp").join(format!(
+        "grad-{}-{}",
+        rustix::process::getuid().as_raw(),
+        &hash[..20]
+    ));
+    match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    use std::os::unix::fs::MetadataExt;
+    let m = dir.symlink_metadata()?;
+    if !m.is_dir() || m.uid() != rustix::process::getuid().as_raw() || m.mode() & 0o077 != 0 {
+        return Err(err("Insecure runtime socket directory"));
+    }
+    Ok(dir.join("manager.sock"))
+}
+fn client_at(path: &Path) -> CliResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .unix_socket(path.to_owned())
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(err)
+}
+pub fn client() -> CliResult<reqwest::Client> {
+    client_at(&socket()?)
+}
+pub const BASE: &str = "http://localhost";
+pub fn daemon() -> std::process::ExitCode {
+    match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(manager::run())
+    {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(_) => std::process::ExitCode::FAILURE,
+    }
+}
+async fn start() -> CliResult {
+    let path = socket()?;
+    if tokio::net::UnixStream::connect(&path).await.is_ok() {
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    use std::os::unix::process::CommandExt;
+    cmd.arg("__inference_manager")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.env_clear();
+    for k in [
+        "PATH",
+        "HOME",
+        "XDG_DATA_HOME",
+        "TMPDIR",
+        "CUDA_VISIBLE_DEVICES",
+    ] {
+        if let Some(v) = std::env::var_os(k) {
+            cmd.env(k, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    for _ in 0..100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if tokio::net::UnixStream::connect(&path).await.is_ok() {
+            std::thread::spawn(move || child.wait());
+            return Ok(());
+        }
+        if child.try_wait()?.is_some_and(|s| !s.success()) {
+            break;
+        }
+    }
+    Err(err("Could not start the local model manager"))
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Control {
+    Load {
+        spec: Spec,
+        port: Option<u16>,
+        owner: Option<u32>,
+    },
+    List,
+    Stop {
+        model: String,
+    },
+    Release {
+        model: String,
+        owner: u32,
+    },
+}
+async fn control(op: Control) -> CliResult<Value> {
+    let response = client()?
+        .post(format!("{BASE}/control"))
+        .json(&op)
+        .send()
+        .await
+        .map_err(err)?;
+    let v: Value = response.json().await.map_err(err)?;
+    if let Some(error) = v["error"].as_str() {
+        return Err(err(error));
+    }
+    Ok(v)
+}
+pub async fn load(spec: Spec, port: Option<u16>, owner: Option<u32>) -> CliResult {
+    start().await?;
+    control(Control::Load { spec, port, owner }).await?;
+    Ok(())
+}
+pub struct Lease(pub String);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let model = self.0.clone();
+        let owner = std::process::id();
+        let _ = std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let _ = rt.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        control(Control::Release { model, owner }),
+                    )
+                    .await
+                });
+            }
+        })
+        .join();
+    }
+}
+pub(super) async fn active_settings(id: &str) -> Option<Value> {
+    control(Control::List)
+        .await
+        .ok()?
+        .as_array()?
+        .iter()
+        .find(|row| row["model"] == id)
+        .cloned()
+}
+fn lookup_id(model: String) -> String {
+    if model.ends_with(".gguf") || model.ends_with(".grad.tar.gz") {
+        return Path::new(&model)
+            .canonicalize()
+            .map(|p| p.display().to_string())
+            .unwrap_or(model);
+    }
+    model.trim().to_ascii_lowercase()
+}
+pub async fn status(ctx: &Ctx, stop: Option<String>) -> CliResult {
+    let v = if tokio::net::UnixStream::connect(socket()?).await.is_err() {
+        json!([])
+    } else {
+        control(match stop {
+            Some(model) => Control::Stop {
+                model: lookup_id(model),
+            },
+            None => Control::List,
+        })
+        .await?
+    };
+    if let Some(rows) = v.as_array() {
+        if rows.is_empty() {
+            ctx.out.line("No local models running")
+        }
+        for r in rows {
+            ctx.out.line(format!(
+                "{}  {}  context {}  pid {}  {}",
+                r["model"].as_str().unwrap_or_default(),
+                r["quantization"].as_str().unwrap_or_default(),
+                r["context"],
+                r["pid"],
+                r["endpoint"].as_str().unwrap_or("private")
+            ))
+        }
+    }
+    ctx.out.done(&v)
+}
+pub fn logs(ctx: &Ctx, model: Option<String>) -> CliResult {
+    let model = model.map(lookup_id);
+    let path = root()?.join("events.jsonl");
+    let bytes = if path.exists() {
+        fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    let rows: Vec<Value> = bytes
+        .lines()
+        .rev()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| model.as_ref().is_none_or(|m| v["model"] == m.as_str()))
+        .take(100)
+        .collect();
+    for row in rows.iter().rev() {
+        ctx.out.line(row.to_string())
+    }
+    ctx.out.done(&rows)
+}
+
+pub async fn running(id: &str) -> CliResult<bool> {
+    let rows = control(Control::List).await?;
+    Ok(rows.as_array().is_some_and(|v| {
+        v.iter()
+            .any(|r| r["model"] == id && r["endpoint"].is_string())
+    }))
+}
