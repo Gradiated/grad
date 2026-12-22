@@ -54,6 +54,18 @@ class ResourceWaitTests(unittest.TestCase):
                 self.assertEqual(clock.sleeps, [120])
                 self.assertEqual(sender.paths(), [path, path])
 
+    def test_unbounded_wait_splits_large_retry_after_without_polling_early(self) -> None:
+        path = "GET /v1/datasets/logs"
+        delay = int(threading.TIMEOUT_MAX) + 123
+        busy = problem(503, "busy", **{"retry-after": str(delay)})
+        ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
+        client, sender, clock = make_client({path: [busy, ready]})
+        with client:
+            self.assertEqual(client.datasets.wait_ready("logs", timeout=float("inf")).ready_version, 2)
+        self.assertLess(max(clock.sleeps), threading.TIMEOUT_MAX)
+        self.assertEqual(sum(clock.sleeps), delay)
+        self.assertEqual(sender.paths(), [path, path])
+
     def test_final_artifact_retry_after_cannot_outlive_wait(self) -> None:
         job = "GET /v1/artifact-imports/imp_1"
         artifact = "GET /v1/artifacts/art_1"

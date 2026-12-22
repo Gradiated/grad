@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import typing
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
@@ -93,6 +94,8 @@ _T = typing.TypeVar("_T")
 
 TRANSIENT = (APIConnectionError, ServerError, RateLimitError, LoginUnavailable)
 SSE_READ_TIMEOUT = 45.0
+# Leave headroom for platforms that convert a relative sleep to an absolute deadline.
+_MAX_SLEEP = threading.TIMEOUT_MAX / 2
 #: Dropped or refused event streams in a row before ``events(follow=True)`` gives up.
 #: A temporary CLI renewal failure also uses this budget before the stream opens.
 #: Other initial connection failures surface after the usual request retries.
@@ -124,6 +127,11 @@ class _Resource:
     def _sleep(self, seconds: float, deadline: float | None) -> None:
         if deadline is not None:
             seconds = max(0.0, min(seconds, deadline - self._clock.monotonic()))
+        if seconds > _MAX_SLEEP:
+            wake_at = self._clock.monotonic() + seconds
+            while seconds > _MAX_SLEEP:
+                self._clock.sleep(_MAX_SLEEP)
+                seconds = max(0.0, wake_at - self._clock.monotonic())
         self._clock.sleep(seconds)
 
     def _poll_read(self, fetch: Callable[[], _T], deadline: float, backoff: h.Backoff) -> _T:

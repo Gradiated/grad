@@ -198,14 +198,15 @@ impl RunEvent {
         match self {
             RunEvent::Completed(done) => *run = done.run.clone(),
             RunEvent::Phase(p) => {
+                // Stopping reports cancellation while the worker drains, before a final snapshot.
+                let stopping =
+                    run.status == RunStatus::Cancelled && run.phase == Some(RunPhase::Stopping);
+                if run.finished_at.is_some() || (run.status.is_terminal() && !stopping) {
+                    return;
+                }
                 run.phase = Some(p.phase.clone());
                 run.phase_since = Some(p.meta.timestamp.clone());
-                // Only a completion snapshot can finalize the run. A stopping
-                // phase can be followed by a requeue in the same history.
-                let status = p.run_status();
-                if !run.status.is_terminal() && !status.is_terminal() {
-                    run.status = status;
-                }
+                run.status = p.run_status();
             }
             RunEvent::Attempt(a) if a.event == AttemptKind::Interrupted => {
                 if let Some(reason) = &a.reason {

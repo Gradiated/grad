@@ -141,7 +141,7 @@ fn stopping_does_not_lock_a_resumed_snapshot_in_a_terminal_state() {
         ..Run::default()
     };
     for (phase, expected) in [
-        (RunPhase::Stopping, RunStatus::Running),
+        (RunPhase::Stopping, RunStatus::Cancelled),
         (RunPhase::Queued, RunStatus::Queued),
         (RunPhase::Starting, RunStatus::Running),
     ] {
@@ -153,6 +153,36 @@ fn stopping_does_not_lock_a_resumed_snapshot_in_a_terminal_state() {
         assert_eq!(run.phase, Some(phase));
         assert_eq!(run.status, expected);
     }
+}
+
+#[test]
+fn stopping_from_a_cursor_reports_cancellation_and_final_snapshots_stay_final() {
+    let mut run = Run::default();
+    let stopping = RunEvent::Phase(PhaseEvent {
+        phase: RunPhase::Stopping,
+        ..PhaseEvent::default()
+    });
+    stopping.apply(&mut run);
+    assert_eq!(run.status, RunStatus::Cancelled);
+
+    let cancelled = Run {
+        status: RunStatus::Cancelled,
+        finished_at: Some("2026-01-01T00:00:00Z".into()),
+        ..Run::default()
+    };
+    RunEvent::Completed(Box::new(CompletedEvent {
+        status: RunStatus::Cancelled,
+        run: cancelled.clone(),
+        ..CompletedEvent::default()
+    }))
+    .apply(&mut run);
+    stopping.apply(&mut run);
+    RunEvent::Phase(PhaseEvent {
+        phase: RunPhase::Queued,
+        ..PhaseEvent::default()
+    })
+    .apply(&mut run);
+    assert_eq!(run, cancelled);
 }
 
 #[tokio::test]
