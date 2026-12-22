@@ -8,7 +8,9 @@ use crate::{
     new_id,
     outcomes::{self, Failure, Finished},
     queue::job_blob,
-    text, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    Store, StoreError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -664,12 +666,20 @@ impl Store {
         };
         let row = tx
             .query_one(
-                "UPDATE grad_jobs SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
+                &format!(
+                    "UPDATE grad_jobs SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
                    lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
-                 WHERE id=$4 RETURNING workspace_id,attempt,to_jsonb(lease_expires_at),payload",
+                 WHERE id=$4 RETURNING workspace_id,attempt,to_jsonb(lease_expires_at),payload,{}",
+                    timing::columns("grad_jobs")
+                ),
                 &[&worker, &key, &lease, &id, &replay],
             )
             .await?;
+        let timed = if replay {
+            Timed::default()
+        } else {
+            Timed::claim(&row)?
+        };
         let ws: String = row.try_get(0)?;
         let attempt: i32 = row.try_get(1)?;
         let deadline: Value = row.try_get(2)?;
@@ -694,6 +704,7 @@ impl Store {
                 let Some(mut input) = self.fold_input(&tx, &dataset).await? else {
                     done.add(finish(&tx, &id, "completed", None, Failure::JobError).await?);
                     outcomes::commit(tx, done).await?;
+                    timed.record();
                     return Ok(None);
                 };
                 let (mode, bits) = fold_plan(&input, &SETTINGS);
@@ -709,6 +720,7 @@ impl Store {
             }
         };
         outcomes::commit(tx, done).await?;
+        timed.record();
         let (mode, bits) = (input.mode.as_str(), input.bucket_bits);
         let base = input.base.as_ref();
         let spec = json!({

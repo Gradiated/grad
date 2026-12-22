@@ -1,6 +1,6 @@
 //! Aggregates for metrics and autoscaling. A single query classifies queue
 //! entries, counts leased workers and enforces per-workspace demand limits.
-//! Job outcomes and queries are counted in this process, per replica.
+//! Job outcomes, claims and queries are counted in this process, per replica.
 use crate::{db::Client, Store, StoreError};
 use deadpool_postgres::tokio_postgres::{types::Type, Error as PgError};
 use futures_util::future::join;
@@ -67,6 +67,12 @@ pub const REACHABLE_OUTCOMES: [(&str, &[&str], &[&str]); 6] = [
 /// grad_job_duration_seconds buckets, from minutes of setup to two days.
 pub const JOB_DURATION_BUCKETS: &[f64] = &[
     10., 30., 60., 300., 600., 1800., 3600., 7200., 14400., 28800., 86400., 172800.,
+];
+
+/// grad_job_claim_latency_seconds buckets: from a job becoming claimable to
+/// its first claim, waiting for a worker.
+pub const CLAIM_LATENCY_BUCKETS: &[f64] = &[
+    1., 5., 15., 30., 60., 120., 300., 600., 1800., 3600., 7200., 21600., 86400.,
 ];
 
 /// A Prometheus histogram: observations per bucket (not cumulative), with
@@ -152,6 +158,20 @@ pub fn queries() -> Queries {
         .clone()
 }
 
+/// Every grad_checkpoints_total `reason`.
+pub const CHECKPOINT_REASONS: [&str; 2] = ["periodic", "emergency"];
+
+static CHECKPOINTS: Mutex<BTreeMap<(String, &str), u64>> = Mutex::new(BTreeMap::new());
+
+/// Checkpoints this process registered since it started, by
+/// (recipe_kind, reason).
+pub fn checkpoints() -> BTreeMap<(String, &'static str), u64> {
+    CHECKPOINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 pub(crate) fn record_query(elapsed: Duration, failed: bool) {
     let mut queries = QUERIES.lock().unwrap_or_else(PoisonError::into_inner);
     queries.duration.observe(elapsed.as_secs_f64());
@@ -190,6 +210,50 @@ pub(crate) async fn recorded<T>(work: impl Future<Output = T>) -> ((u64, u64, u6
     let out = work.await;
     let (after_n, after_e, after_c) = RECORDED.get();
     ((after_n - n, after_e - e, after_c - c), out)
+}
+
+/// The TypeScript server's rule (`observeCheckpoint` in
+/// `server/api/src/telemetry/metrics.ts` at `c5de13fb^`). The worker sends
+/// `reason: "emergency"` for a save made before its compute goes away.
+pub(crate) fn checkpoint_reason(metadata: &serde_json::Value) -> &'static str {
+    if metadata["emergency"] == true || metadata["reason"] == "emergency" {
+        "emergency"
+    } else {
+        "periodic"
+    }
+}
+
+/// Count a new checkpoint. Call this only after its transaction committed.
+pub(crate) fn count_checkpoint(recipe_kind: &str, reason: &'static str) {
+    *CHECKPOINTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry((recipe_kind.to_owned(), reason))
+        .or_default() += 1;
+}
+
+/// Claims by kind: attempts, and first claims' waits.
+#[derive(Clone, Debug, Default)]
+pub struct JobTimings {
+    pub attempts: BTreeMap<String, u64>,
+    pub claim_latency: BTreeMap<String, Histogram>,
+}
+
+static TIMINGS: Mutex<JobTimings> = Mutex::new(JobTimings {
+    attempts: BTreeMap::new(),
+    claim_latency: BTreeMap::new(),
+});
+
+/// The claims this process has counted since it started.
+pub fn job_timings() -> JobTimings {
+    TIMINGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+pub(crate) fn time(f: impl FnOnce(&mut JobTimings)) {
+    f(&mut TIMINGS.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
@@ -648,5 +712,24 @@ mod tests {
         session.pool_on_drop();
         drop(session);
         assert_ne!(backend_pid(&store.db().await.unwrap()).await, stalled);
+    }
+    #[test]
+    fn only_a_marked_save_is_an_emergency_checkpoint() {
+        for (metadata, reason) in [
+            (serde_json::json!({"emergency": true}), "emergency"),
+            (serde_json::json!({"reason": "emergency"}), "emergency"),
+            (
+                serde_json::json!({"emergency": "true", "upload_seconds": 1.5}),
+                "periodic",
+            ),
+            (
+                serde_json::json!({"emergency": false, "reason": "periodic"}),
+                "periodic",
+            ),
+            (serde_json::json!({}), "periodic"),
+            (serde_json::json!(null), "periodic"),
+        ] {
+            assert_eq!(checkpoint_reason(&metadata), reason, "{metadata}");
+        }
     }
 }

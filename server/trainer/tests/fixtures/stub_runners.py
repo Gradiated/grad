@@ -52,6 +52,9 @@ class StubRunner:
         status: str = "completed",
         manifest: dict[str, Any] | None = None,
         examples: list[dict[str, Any]] | None = None,
+        late_writer: bool = False,
+        send_reason: bool = True,
+        checkpoint_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.examples = examples or []
         self.steps = steps
@@ -60,6 +63,15 @@ class StubRunner:
             self.checkpoint_steps: tuple[int, ...] = (checkpoint_at,)
         else:
             self.checkpoint_steps = () if checkpoint_at is None or isinstance(checkpoint_at, str) else tuple(checkpoint_at)
+        # Hand each periodic checkpoint over only after the next step's on_step, as the
+        # loop's background writer can when it is still busy.
+        if late_writer and not self.checkpoint_steps:
+            raise ValueError("late_writer delays periodic checkpoints: set checkpoint_at to their steps")
+        self.late_writer = late_writer
+        # False: the emergency and late checkpoints leave metadata["reason"] out, as a runner
+        # other than the training loop may.
+        self.send_reason = send_reason
+        self.checkpoint_metadata = checkpoint_metadata or {}  # merged into every checkpoint
         self.oom_runs = oom_runs  # the first N calls run out of GPU memory at step 1
         self.step_sleep = step_sleep
         self.status = status
@@ -89,29 +101,42 @@ class StubRunner:
         status = self.status
         if callbacks.on_phase:
             callbacks.on_phase("training", start - 1)
+        pending: tuple[Any, ...] | None = None  # a periodic checkpoint not yet handed over
         for step in range(start, start + self.steps):
             time.sleep(self.step_sleep)
             tokens += 100
             stop = callbacks.on_step(
                 {"step": step, "loss": 1.0 / step, "tokens": tokens, "cost_usd": 0.0}
             )
+            if pending is not None:
+                callbacks.on_checkpoint(*pending)
+                pending = None
             if stop == "checkpoint" or (stop and self.checkpoint_at == "on_stop"):
                 if callbacks.on_phase:
                     callbacks.on_phase("checkpointing", step)
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
-                callbacks.on_checkpoint(
-                    step, None, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
-                )
+                metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, **self.checkpoint_metadata}
+                if self.send_reason:
+                    metadata.setdefault("reason", "emergency" if stop == "checkpoint" else "periodic")
+                callbacks.on_checkpoint(step, None, ckpt, metadata)
             if stop:
                 status = "cancelled"
                 break
             if step in self.checkpoint_steps:
                 ckpt = Path(workdir) / f"ckpt-{step}"
                 write_lora(ckpt)
-                callbacks.on_checkpoint(
-                    step, 0.5, ckpt, {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST}
-                )
+                metadata = {"artifact_format": "peft_lora", "manifest": STUB_MANIFEST, **self.checkpoint_metadata}
+                if self.late_writer:
+                    # Like the real loop, the deferred checkpoint carries its reason. The
+                    # immediate path leaves it out to exercise the worker's fallback.
+                    if self.send_reason:
+                        metadata.setdefault("reason", "periodic")
+                    pending = (step, 0.5, ckpt, metadata)
+                else:
+                    callbacks.on_checkpoint(step, 0.5, ckpt, metadata)
+        if pending is not None:
+            callbacks.on_checkpoint(*pending)
         self.exports += 1
         out = Path(workdir) / "artifact"
         write_lora(out)

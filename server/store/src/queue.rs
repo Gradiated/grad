@@ -5,7 +5,9 @@ use crate::{
     new_id,
     objects::workspace_key,
     outcomes::{self, Failure, Finished},
-    text, Claim, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    Claim, Store, StoreError,
 };
 use serde_json::{json, Value};
 
@@ -20,6 +22,11 @@ fn integer(body: &Value, field: &str) -> Result<i32, StoreError> {
         .filter(|n| *n >= 0)
         .ok_or(StoreError::InvalidRecord)
 }
+
+/// claim.sql, taking the claim's timing columns in its lease `UPDATE`.
+static CLAIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("claim.sql").replace("{claim_columns}", &timing::columns("grad_jobs"))
+});
 
 const LEASE: &str =
     "j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now()";
@@ -130,12 +137,14 @@ impl Store {
             }
         };
         let row = tx
-            .query_one(
-                include_str!("claim.sql"),
-                &[&worker, &key, &seconds, &id, &replay],
-            )
+            .query_one(CLAIM.as_str(), &[&worker, &key, &seconds, &id, &replay])
             .await?;
         let mut job: Value = row.try_get(0)?;
+        let timed = if replay {
+            Timed::default()
+        } else {
+            Timed::claim(&row)?
+        };
         // Validate the immutable base against the same snapshot as the lease,
         // including on a replay. A broken pin cannot be repaired by retrying.
         let base = &job["run"]["resolved_config"]["base_artifact"];
@@ -154,6 +163,7 @@ impl Store {
                     .await?;
                 done.add(Finished::read(&failed, Failure::JobError)?);
                 outcomes::commit(tx, done).await?;
+                timed.record();
                 return Ok(None);
             };
             let ws = text(&job["run"], "workspace_id")?;
@@ -190,6 +200,7 @@ impl Store {
         )
         .await?;
         outcomes::commit(tx, done).await?;
+        timed.record();
         Ok(Some(job))
     }
 
@@ -367,8 +378,9 @@ impl Store {
                 return Err(StoreError::Conflict);
             }
             tx.execute("UPDATE grad_runs SET max_cost_usd=$2,billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&id,&cap]).await?;
-            tx.execute("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
-                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now() WHERE id=$1",&[&id]).await?;
+            tx.execute(&format!("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
+                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now(),payload=payload||{} WHERE id=$1",
+                timing::CLAIMABLE),&[&id]).await?;
             self.check_admission(&tx, ws, "train").await?;
         }
         tx.commit().await?;
@@ -391,18 +403,23 @@ impl Store {
             .unwrap_or(30)
             .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
+        let id = new_id("ckpt");
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
+        let recipe = text(&claim.config, "recipe_kind")?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
             storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now()+make_interval(days => $14))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
               WHERE grad_artifacts.sha256=excluded.sha256 RETURNING id",
-            &[&claim.workspace_id,&new_id("ckpt"),&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
-               &text(&claim.config,"recipe_kind")?,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
+            &[&claim.workspace_id,&id,&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
+               &recipe,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
         let ckpt: &str = row.get(0);
-        crate::checkpoints::trim(&tx, &claim.id).await?;
+        // A retried registration returns the checkpoint already there. Retention can expire
+        // a new one at once (below a resumed run's newer ones); the worker then gets a 409.
+        let expired = crate::checkpoints::trim(&tx, &claim.id).await?;
+        let counted = ckpt == id && !expired.iter().any(|e| e == ckpt);
         event(
             &tx,
             &claim.id,
@@ -415,6 +432,9 @@ impl Store {
         .await?;
         tx.commit().await?;
         drop(client);
+        if counted {
+            crate::metrics::count_checkpoint(recipe, crate::metrics::checkpoint_reason(&metadata));
+        }
         self.checkpoint(&claim.workspace_id, ckpt, None).await
     }
 
@@ -562,4 +582,15 @@ async fn interrupt(
         .await?;
     }
     Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_train_claim_takes_the_timing_columns() {
+        let template = include_str!("claim.sql");
+        assert_eq!(template.matches("{claim_columns}").count(), 1);
+        assert!(!super::CLAIM.contains(['{', '}']));
+        assert!(super::CLAIM.contains(" AS claim_wait"));
+    }
 }

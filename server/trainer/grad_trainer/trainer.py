@@ -241,8 +241,11 @@ class TrainingLoop:
         if self.callbacks.on_phase:
             self.callbacks.on_phase(phase, self.step)
 
-    def _write_checkpoint(self) -> None:
+    def _write_checkpoint(self, reason: str = "periodic") -> None:
         """Snapshot the run state now; write, hand over (``on_checkpoint``) and delete it in the background.
+
+        ``reason`` goes in the metadata: ``emergency`` for the save before the worker's compute
+        goes away. It is fixed here, as the background hand-over may run after a later notice.
 
         The training thread pauses only for ``task.snapshot()`` (an in-memory copy of the
         trainable weights and optimizer state) and a hard-linked copy of ``best/``. A task
@@ -274,6 +277,7 @@ class TrainingLoop:
         metadata = {
             **self.checkpoint_metadata,
             "step": step,
+            "reason": reason,
             "tokens_total": self.tokens_total,
             "metric_name": self.task.metric_name,
             "metric_mode": self.task.metric_mode,
@@ -453,7 +457,7 @@ class TrainingLoop:
                 # Emergency stop: save this step now; no eval, nothing after it.
                 status, emergency = "cancelled", True
                 if self.last_checkpoint_step != self.step:
-                    self._write_checkpoint()
+                    self._write_checkpoint("emergency")
                 break
             if stop:
                 status = "cancelled"

@@ -7,14 +7,14 @@ use serde_json::Value;
 pub(super) async fn settle(tx: &Transaction<'_>, id: &str) -> Result<Finished> {
     crate::checkpoints::record_eval(tx, id).await?;
     let runs = tx.query(
-        &format!("UPDATE grad_jobs run SET waiting_on=NULL, updated_at=now(),
+        &format!("UPDATE grad_jobs run SET waiting_on=NULL, updated_at=now(), payload=run.payload||{},
             status=CASE WHEN e.status='completed' THEN run.status ELSE 'cancelled' END,
             finished_at=CASE WHEN e.status<>'completed' THEN now() END,
             last_error=CASE WHEN e.status<>'completed' THEN
               'Cancelled because labeling eval '||e.id||' ended '||e.status||coalesce(': '||e.last_error,'') END
          FROM grad_jobs e WHERE e.id=$1 AND e.kind='eval' AND run.waiting_on=e.id
            AND run.workspace_id=e.workspace_id AND run.status='queued' AND run.kind='train'
-         RETURNING {}", outcomes::columns("run")),
+         RETURNING {}", crate::timing::CLAIMABLE, outcomes::columns("run")),
         &[&id]).await?;
     Finished::read(&runs, Failure::JobError)
 }

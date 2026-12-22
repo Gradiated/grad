@@ -1,5 +1,8 @@
 use super::{Guard, Lease, Result, Store, StoreError};
-use crate::outcomes::{self, Failure, Finished};
+use crate::{
+    outcomes::{self, Failure, Finished},
+    timing,
+};
 use serde_json::{json, Value};
 
 impl Store {
@@ -55,12 +58,14 @@ impl Store {
         };
         // A running candidate lost its lease. Account for it once, as part
         // of the new claim. Queued handoffs have already spent their budget.
-        let row=tx.query_one("UPDATE grad_jobs SET status='running',attempt=attempt+1,billed_through=0,billed_cost=0,worker_id=$1,worker_key=$2,
+        let row=tx.query_one(&format!("UPDATE grad_jobs SET status='running',attempt=attempt+1,billed_through=0,billed_cost=0,worker_id=$1,worker_key=$2,
             failed_attempts=failed_attempts+(status='running')::int,payload=payload-'abandoned_by'-'eval_retry_at',
             lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
-            WHERE id=$4 RETURNING attempt",&[&worker,&key,&seconds,&id]).await?;
+            WHERE id=$4 RETURNING attempt,{}",timing::columns("grad_jobs")),&[&worker,&key,&seconds,&id]).await?;
         let attempt = row.try_get(0)?;
+        let timed = timing::Timed::claim(&row)?;
         outcomes::commit(tx, done).await?;
+        timed.record();
         drop(client);
         self.eval_for_worker(
             &id,

@@ -13,8 +13,9 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, Queries, Snapshot, JOB_DURATION_BUCKETS, JOB_ERROR_CODES,
-        REACHABLE_OUTCOMES, STATES,
+        Histogram, JobOutcomes, JobTimings, Queries, Snapshot, CHECKPOINT_REASONS,
+        CLAIM_LATENCY_BUCKETS, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, KINDS, REACHABLE_OUTCOMES,
+        STATES,
     },
     Store,
 };
@@ -456,6 +457,9 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
     let age = |seconds: Option<f64>| seconds.map_or(0., |s| (s + late).max(0.));
     let mut out = process_metrics(requests);
     let _ = writeln!(out, "# TYPE grad_jobs gauge\n# TYPE grad_jobs_open gauge");
+    // Written with no samples too, so tests/metrics.rs sees every family the
+    // alerts and dashboard read. The source families below are too.
+    let _ = writeln!(out, "# TYPE grad_worker_phase gauge");
     for (name, k) in &sample.data.kinds {
         let _ = writeln!(out, "grad_jobs_open{{kind=\"{name}\"}} {}", k.open);
         for status in STATES {
@@ -513,6 +517,14 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
             label(ws)
         );
     }
+    for name in [
+        "grad_sources",
+        "grad_sources_paused",
+        "grad_source_consecutive_failures",
+        "grad_source_sync_lag_seconds",
+    ] {
+        let _ = writeln!(out, "# TYPE {name} gauge");
+    }
     for source in &sample.data.sources {
         let tag = label(&source.provider);
         let _ = writeln!(out, "grad_sources{{provider=\"{tag}\"}} {}", source.count);
@@ -542,7 +554,15 @@ fn format_metrics(sample: &Sample, requests: &Requests, now: Instant) -> String 
 }
 
 fn gauge(body: &mut String, name: &str, value: impl std::fmt::Display) {
-    let _ = writeln!(body, "# TYPE {name} gauge\n{name} {value}");
+    maybe_gauge(body, name, Some(value));
+}
+
+/// A gauge's `# TYPE` line on every scrape, and its sample when it has one.
+fn maybe_gauge(body: &mut String, name: &str, value: Option<impl std::fmt::Display>) {
+    let _ = writeln!(body, "# TYPE {name} gauge");
+    if let Some(value) = value {
+        let _ = writeln!(body, "{name} {value}");
+    }
 }
 
 /// A family's `# HELP` and `# TYPE`, written even before its first sample.
@@ -753,6 +773,28 @@ fn rejection_metrics(body: &mut String, counts: &BTreeMap<&str, u64>) {
     }
 }
 
+/// Registered checkpoints, every recipe and reason from 0.
+fn checkpoint_metrics(body: &mut String, mut counts: BTreeMap<(String, &str), u64>) {
+    for recipe in grad_core::RECIPE_KINDS {
+        for reason in CHECKPOINT_REASONS {
+            counts.entry((recipe.into(), reason)).or_default();
+        }
+    }
+    family(
+        body,
+        "grad_checkpoints_total",
+        "counter",
+        "Checkpoints registered, by recipe and reason (periodic, emergency).",
+    );
+    for ((recipe, reason), count) in &counts {
+        let _ = writeln!(
+            body,
+            "grad_checkpoints_total{{recipe_kind=\"{}\",reason=\"{reason}\"}} {count}",
+            label(recipe)
+        );
+    }
+}
+
 fn query_metrics(body: &mut String, queries: &Queries) {
     family(
         body,
@@ -784,6 +826,45 @@ fn query_metrics(body: &mut String, queries: &Queries) {
         "grad_db_queries_cancelled_total {}",
         queries.cancelled
     );
+}
+
+/// Every kind starts at 0, so a replica exports grad_job_attempts_total
+/// before its first claim and `rate()` sees it.
+fn with_zero_timings(mut timings: JobTimings) -> JobTimings {
+    for kind in KINDS {
+        timings.attempts.entry(kind.into()).or_default();
+        timings
+            .claim_latency
+            .entry(kind.into())
+            .or_insert_with(|| Histogram::new(CLAIM_LATENCY_BUCKETS));
+    }
+    timings
+}
+
+fn timing_metrics(body: &mut String, timings: &JobTimings) {
+    family(
+        body,
+        "grad_job_claim_latency_seconds",
+        "histogram",
+        "Time from a job becoming claimable (created, or unblocked or resumed before any claim) to its first claim.",
+    );
+    for (kind, latency) in &timings.claim_latency {
+        let labels = format!("kind=\"{}\"", label(kind));
+        histogram(body, "grad_job_claim_latency_seconds", &labels, latency);
+    }
+    family(
+        body,
+        "grad_job_attempts_total",
+        "counter",
+        "Job attempts started (claims).",
+    );
+    for (kind, count) in &timings.attempts {
+        let _ = writeln!(
+            body,
+            "grad_job_attempts_total{{kind=\"{}\"}} {count}",
+            label(kind)
+        );
+    }
 }
 
 fn price_metrics(body: &mut String, age: Option<Duration>) {
@@ -842,6 +923,11 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
     token_review_metrics(&mut body, &crate::internal::token_reviews());
     query_metrics(&mut body, &grad_store::metrics::queries());
     rejection_metrics(&mut body, &state.store.queue_rejections());
+    checkpoint_metrics(&mut body, grad_store::metrics::checkpoints());
+    timing_metrics(
+        &mut body,
+        &with_zero_timings(grad_store::metrics::job_timings()),
+    );
     let health = &state.health;
     gauge(
         &mut body,
@@ -872,15 +958,22 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
             "grad_usage_backlog_sample_complete",
             u8::from(backlog.is_some_and(UsageBacklog::complete)),
         );
-        if let Some(usage) = backlog {
-            gauge(
-                &mut body,
-                "grad_usage_export_lag_seconds",
-                usage.oldest_seconds,
-            );
-            gauge(&mut body, "grad_usage_export_pending_rows", usage.pending);
-            gauge(&mut body, "grad_usage_parked_rows", usage.parked);
-        }
+        // A failed sample omits these samples, not their families.
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_lag_seconds",
+            backlog.map(|u| u.oldest_seconds),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_export_pending_rows",
+            backlog.map(|u| u.pending),
+        );
+        maybe_gauge(
+            &mut body,
+            "grad_usage_parked_rows",
+            backlog.map(|u| u.parked),
+        );
     }
     if let Some(up) = valkey {
         gauge(
@@ -1135,6 +1228,33 @@ mod tests {
     }
 
     #[test]
+    fn timings_start_at_zero_with_the_typescript_help() {
+        let mut body = String::new();
+        timing_metrics(&mut body, &with_zero_timings(JobTimings::default()));
+        // Per kind: 13 bounds, +Inf, _sum and _count, then the counter. Each
+        // family: HELP and TYPE.
+        assert_eq!(body.lines().count(), 6 * 17 + 2 * 2);
+        for kind in KINDS {
+            let line = format!(r#"grad_job_attempts_total{{kind="{kind}"}} 0"#);
+            assert!(body.lines().any(|l| l == line), "{line} missing");
+        }
+        for line in [
+            r#"grad_job_claim_latency_seconds_bucket{kind="sync",le="86400"} 0"#,
+            // The TypeScript server timed this from creation, which counted a
+            // run blocked on a label eval or sitting cancelled as waiting.
+            "# HELP grad_job_claim_latency_seconds Time from a job becoming claimable \
+             (created, or unblocked or resumed before any claim) to its first claim.",
+            // The TypeScript server's help, word for word.
+            "# HELP grad_job_attempts_total Job attempts started (claims).",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
     fn a_scrape_waits_within_its_scrapers_timeout() {
         let budget = |value: &str| {
             let mut headers = HeaderMap::new();
@@ -1151,6 +1271,31 @@ mod tests {
         assert_eq!(budget("60"), SNAPSHOT_BUDGET);
         for invalid in ["0", "-1", "NaN", "inf", "1e400", "ten"] {
             assert_eq!(budget(invalid), SNAPSHOT_BUDGET, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn checkpoints_start_at_zero_for_every_recipe_and_reason() {
+        let mut body = String::new();
+        checkpoint_metrics(&mut body, [(("sft".into(), "emergency"), 2)].into());
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(
+            lines[..2],
+            [
+                "# HELP grad_checkpoints_total Checkpoints registered, by recipe and reason (periodic, emergency).",
+                "# TYPE grad_checkpoints_total counter",
+            ]
+        );
+        assert_eq!(
+            lines.len(),
+            2 + grad_core::RECIPE_KINDS.len() * CHECKPOINT_REASONS.len()
+        );
+        for line in [
+            r#"grad_checkpoints_total{recipe_kind="sft",reason="emergency"} 2"#,
+            r#"grad_checkpoints_total{recipe_kind="sft",reason="periodic"} 0"#,
+            r#"grad_checkpoints_total{recipe_kind="grpo",reason="emergency"} 0"#,
+        ] {
+            assert!(lines.contains(&line), "{line} missing from {body}");
         }
     }
 
@@ -1212,7 +1357,21 @@ mod tests {
                 ..Snapshot::default()
             },
         };
-        let text = format_metrics(&sample, &Requests::default(), sample.data.taken);
+        let requests = Requests::default();
+        let tags = ("GET".into(), "/health/ready".into(), "2xx".into());
+        requests.totals.lock().unwrap().insert(tags, (1, 0.01));
+        let text = format_metrics(&sample, &requests, sample.data.taken);
+        // A `# TYPE` line that drifted from its samples' name would hide a
+        // dropped metric from tests/metrics.rs.
+        for family in text.lines().filter_map(|l| l.strip_prefix("# TYPE ")) {
+            let name = family.split_once(' ').unwrap().0;
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with(&format!("{name}{{"))
+                        || l.starts_with(&format!("{name} "))),
+                "{name} has no samples in {text}"
+            );
+        }
         assert!(text.contains(r#"workspace="a\"b\nc""#));
         assert!(text.contains(r#"grad_worker_phase{kind="train",phase="training"} 1"#));
         assert!(text.contains(r#"grad_worker_tokens_per_second{kind="train"} 18"#));

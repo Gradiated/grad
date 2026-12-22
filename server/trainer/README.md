@@ -62,6 +62,12 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   artifact files plus `trainer_state/` and is valid only during the call. Bundle it with
   `bundles.bundle_directory(checkpoint_dir, out, manifest={**metadata["manifest"], "kind": "checkpoint", "step": step})`. To resume,
   `bundles.extract_bundle(downloaded, dir)` and pass `ResumeState(step, dir)`.
+  `metadata["reason"]` is `"emergency"` for the save a `"checkpoint"` stop asked for and
+  `"periodic"` otherwise (`metadata["emergency"] = True` also marks an emergency). The
+  checkpoint a reclaimed run is handed back on, the first at or after the step the reclaim
+  stopped on, counts as the emergency one. A checkpoint whose registration the worker had
+  already started when the notice landed keeps its periodic label, and the run is still
+  handed back on it.
 - The final artifact is `bundles.bundle_directory(out.artifact_dir, path, manifest=out.manifest, eval_report=out.eval_report)`.
   `bundle_directory` stamps `format_version` and `created_by`, and raises `ValueError` when the
   manifest or the format's config file breaks its schema; the worker then fails the job.
