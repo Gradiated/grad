@@ -63,6 +63,9 @@ enum Filter {
     QualityLost,
     Wrong,
     LowConfidence,
+    Improved,
+    Regressed,
+    Unchanged,
 }
 
 #[derive(Default, Deserialize)]
@@ -133,6 +136,25 @@ impl Examples {
         }
         match self.filter {
             None => true,
+            Some(Filter::Improved | Filter::Regressed | Filter::Unchanged) => {
+                let embedding = &e["embedding"];
+                match (
+                    embedding["rank"].as_u64(),
+                    embedding["baseline_rank"].as_u64(),
+                ) {
+                    (Some(a), Some(b)) => {
+                        self.filter
+                            == Some(if a < b {
+                                Filter::Improved
+                            } else if a > b {
+                                Filter::Regressed
+                            } else {
+                                Filter::Unchanged
+                            })
+                    }
+                    _ => false,
+                }
+            }
             _ if r.is_null() => false,
             Some(Filter::Disagree) => !r["oracle"].is_null() && r["pick"] != r["oracle"],
             Some(Filter::Cheap) => fallback.is_some_and(|v| r["pick"] != v),

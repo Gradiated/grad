@@ -1,6 +1,6 @@
 SELECT jsonb_build_object(
     'id',j.id, 'project_id',j.project_id, 'name',t.name, 'model',t.model, 'modalities',jsonb_build_array('text'),
-    'mode',t.mode, 'adapter',t.adapter,
+    'mode',t.mode, 'task',t.task, 'adapter',t.adapter,
     'status', CASE j.status
         WHEN 'running' THEN CASE WHEN t.ready_attempt=j.attempt THEN 'ready' ELSE 'loading' END
         WHEN 'parked' THEN 'parked'

@@ -20,8 +20,8 @@ __all__ = [
     "fingerprint",
 ]
 
-KINDS = {"decision_bundle": "decision", "router_bundle": "router"}
-INPUTS = {"decision": "state", "router": "messages", "chat": "messages"}
+KINDS = {"decision_bundle": "decision", "router_bundle": "router", "encoder_safetensors": "embedding"}
+INPUTS = {"decision": "state", "router": "messages", "chat": "messages", "embedding": "text"}
 
 
 def canonical_json(value: Any) -> str:
@@ -74,9 +74,11 @@ class Contract:
     served_as: str = ""
     """The gateway model id of this version: ``org/model/version``."""
 
+    embedding: Mapping[str, Any] | None = None
+
     def structure(self) -> Any:
         """What the fingerprint covers: the shape's structure, never its wording."""
-        return structure(self.kind, self.questions, self.candidates, self.fallback, self.base_model)
+        return structure(self.kind, self.questions, self.candidates, self.fallback, self.base_model, self.embedding)
 
     def to_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -102,6 +104,8 @@ class Contract:
             }
         elif self.kind == "router":
             out["router"] = {"candidates": list(self.candidates), "fallback": self.fallback}
+        elif self.kind == "embedding":
+            out["embedding"] = dict(self.embedding or {})
         elif self.kind == "chat":
             out["chat"] = {"base_model": self.base_model}
         return out
@@ -113,12 +117,19 @@ def structure(
     candidates: Sequence[str] = (),
     fallback: str | None = None,
     base_model: str | None = None,
+    embedding: Mapping[str, Any] | None = None,
 ) -> Any:
     if kind == "decision":
         return {q.name: {"type": q.type, "options": list(q.options)} for q in (questions or {}).values()}
     if kind == "router":
         return {"candidates": sorted(candidates), "fallback": fallback}
+    if kind == "embedding":
+        return embedding
     return {"base_model": base_model}
+
+
+def _embedding(base_model: str | None, fields: Mapping[str, Any]) -> dict[str, Any]:
+    return {"base_model": base_model, **{k: fields.get(k) for k in ("dimensions", "max_seq_length", "normalize", "pooling")}}
 
 
 def contract_from_version(
@@ -155,17 +166,19 @@ def contract_from_version(
         candidates = tuple(str(c) for c in raw_candidates)
         fallback = str(adapter.get("fallback_model") or "") or None
     base_model = str(version.get("base_model_id") or "") or None
+    embedding = _embedding(base_model, adapter) if kind == "embedding" else None
     return Contract(
         kind=kind,
         model=model,
         version=name,
         version_id=version_id,
-        fingerprint=fingerprint(kind, structure(kind, questions, candidates, fallback, base_model)),
+        fingerprint=fingerprint(kind, structure(kind, questions, candidates, fallback, base_model, embedding)),
         input=INPUTS.get(kind, "messages"),
         questions=questions,
         candidates=candidates,
         fallback=fallback,
         base_model=base_model,
+        embedding=embedding,
         artifact=artifact,
         served_as=served_as,
     )
@@ -186,6 +199,7 @@ def _parse(
     candidates: tuple[str, ...] = ()
     fallback = None
     base_model = None
+    embedding = None
     if kind == "decision":
         block = sent.get("decision") if isinstance(sent.get("decision"), Mapping) else {}
         raw = block.get("questions") if isinstance(block, Mapping) else None
@@ -196,11 +210,14 @@ def _parse(
         assert isinstance(block, Mapping)
         candidates = tuple(str(c) for c in block.get("candidates") or ())
         fallback = block.get("fallback") if isinstance(block.get("fallback"), str) else None
-    elif kind == "chat":
-        block = sent.get("chat") if isinstance(sent.get("chat"), Mapping) else {}
+    elif kind in ("chat", "embedding"):
+        block = sent.get(kind) if isinstance(sent.get(kind), Mapping) else {}
         assert isinstance(block, Mapping)
         base_model = block.get("base_model") if isinstance(block.get("base_model"), str) else None
-    computed = fingerprint(kind, structure(kind, questions, candidates, fallback, base_model))
+        if kind == "embedding":
+            base_model = base_model or None
+            embedding = _embedding(base_model, block)
+    computed = fingerprint(kind, structure(kind, questions, candidates, fallback, base_model, embedding))
     return Contract(
         kind=kind,
         model=model,
@@ -212,6 +229,7 @@ def _parse(
         candidates=candidates,
         fallback=fallback,
         base_model=base_model,
+        embedding=embedding,
         artifact=artifact,
         served_as=served_as,
     )

@@ -124,7 +124,7 @@ func (c Context) apply(spec *RecipeSpec) error {
 // weight decay 0, grad clip 1; grad.Float(0) disables clipping); LR, when set, is the recipe's learning rate.
 type AdamW struct {
 	LR float64
-	// AutoLR requests the base model's calibrated learning rate for Objective ("sft", "rl", or "dpo"; default "sft").
+	// AutoLR requests the calibrated rate for Objective. Leave Objective empty for the embedding rate on encoders or SFT on language models.
 	AutoLR      bool
 	Objective   string
 	Betas       [2]float64

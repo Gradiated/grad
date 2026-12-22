@@ -621,12 +621,12 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
         .join(", ")
 }
 
-async fn plan(ctx: &Ctx, spec: RunSpecArgs, project: Option<String>, from_flag: bool) -> CliResult {
+async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
     let mut req = build_request(&spec)?;
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, true)?;
     let c = ctx.client().await?;
-    req.project = super::projects::submission(ctx, &c, project, spec.file.as_deref()).await?;
+    req.project = super::projects::submission(ctx, &c, spec.project, spec.file.as_deref()).await?;
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
     }
@@ -665,20 +665,21 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         if request.max_cost_usd.is_some() {
             return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
         }
-        let project = super::projects::selection(a.project, a.spec.file.as_deref())?;
+        let project = super::projects::selection(a.spec.project, a.spec.file.as_deref())?;
         return crate::direct::run(
             ctx,
             json!({"action":"train","project":project,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
         ).await;
     }
     if a.plan {
-        return plan(ctx, a.spec, a.project, true).await;
+        return plan(ctx, a.spec, true).await;
     }
     let mut req = build_request(&a.spec)?;
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
-    req.project = super::projects::submission(ctx, &c, a.project, a.spec.file.as_deref()).await?;
+    req.project =
+        super::projects::submission(ctx, &c, a.spec.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
@@ -1957,7 +1958,7 @@ const METRIC_HEADERS: [&str; 7] = [
 
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
-        RunsCmd::Plan(spec) => return plan(ctx, *spec, None, false).await,
+        RunsCmd::Plan(spec) => return plan(ctx, *spec, false).await,
         RunsCmd::Create(args) => return train(ctx, *args).await,
         _ => {}
     }
@@ -2116,8 +2117,10 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                 }
                 if let Some(tc) = &trainers_page.next_cursor {
                     let mut args = vec!["runs", "list", "--kind", "interactive", "--cursor", tc];
+                    let project_flag;
                     if let Some(name) = selected.as_deref().filter(|_| project_id.is_some()) {
-                        args.extend(["--project", name]);
+                        project_flag = format!("--project={name}");
+                        args.push(&project_flag);
                     } else if all_projects || selected.is_some() {
                         args.push("--all-projects");
                     }

@@ -875,7 +875,7 @@ pub struct AdamW {
     pub lr: f64,
     /// When true, sends `lr: "auto"` to resolve from the base model's calibrated learning rate.
     pub auto_lr: bool,
-    /// Training objective used to resolve `auto_lr` (`"sft"`, `"rl"`, or `"dpo"`; default `"sft"`).
+    /// Omit for the calibrated embedding rate on encoders or the SFT rate on language models.
     pub objective: Option<String>,
     pub beta1: f64,
     pub beta2: f64,
@@ -899,7 +899,7 @@ impl AdamW {
     }
 
     /// Resolve the learning rate from the base model's calibrated table for `objective`
-    /// (`Some("rl")`, `Some("sft")`, `Some("dpo")`; `None` defaults to `"sft"`).
+    /// (`Some("rl")`, `Some("sft")`, `Some("dpo")`). Pass `None` for the trainer default.
     pub fn auto(objective: Option<&str>) -> Self {
         AdamW {
             lr: 0.0,

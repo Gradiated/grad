@@ -8379,6 +8379,9 @@ fn workspace_project_cli() {
                 200,
                 json!({"projects":[{"id":"d","name":"Default project"}]}),
             ),
+            ("GET", "/v1/projects") if r.query().contains("name=-archive") => {
+                Reply::json(200, json!({"projects":[{"id":"a","name":"-archive"}]}))
+            }
             ("GET", "/v1/projects") if r.query().contains("name=Exp+A") => {
                 Reply::json(200, json!({"projects":[project]}))
             }
@@ -8396,6 +8399,8 @@ fn workspace_project_cli() {
                 second["project_id"] = "d".into();
                 let rows = if r.query().contains("project_id=p") {
                     vec![first]
+                } else if r.query().contains("project_id=a") {
+                    vec![]
                 } else if r.query().contains("project_id=d") {
                     vec![second]
                 } else {
@@ -8467,13 +8472,28 @@ fn workspace_project_cli() {
             &[&train[..], &["--plan", "--project", project]].concat(),
         )
     };
+    expect(
+        &run(
+            grad(),
+            &[
+                &["runs", "plan", "--project", "Default project"][..],
+                &train[1..],
+            ]
+            .concat(),
+        ),
+        0,
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/runs/plan").unwrap().json()["project"],
+        "Default project"
+    );
     expect(&planned("Default project"), 0);
     assert_eq!(
         srv.last("POST", "/v1/runs/plan").unwrap().json()["project"],
         "Default project"
     );
     assert!(planned("Unknown").stderr.contains("not found"));
-    assert_eq!(srv.count("POST", "/v1/runs/plan"), 1);
+    assert_eq!(srv.count("POST", "/v1/runs/plan"), 2);
     expect(&run(grad(), &train), 0);
     assert_eq!(
         srv.last("POST", "/v1/runs").unwrap().json()["project"],
@@ -8486,7 +8506,8 @@ fn workspace_project_cli() {
         json!({"project":"Exp A"})
     );
     for (flags, hint) in [
-        (vec!["--project", "Exp A"], "--project 'Exp A'"),
+        (vec!["--project", "Exp A"], "'--project=Exp A'"),
+        (vec!["--project=-archive"], "'--project=-archive'"),
         (vec!["--all-projects"], "--all-projects"),
     ] {
         let listing = run(grad(), &[vec!["runs", "list"], flags].concat());

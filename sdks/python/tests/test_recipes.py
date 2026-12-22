@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -253,8 +254,12 @@ class RecipeTests(unittest.TestCase):
             EmbeddingRecipe(loss=losses.DPO())
         with self.assertRaises(ValueError):
             EmbeddingRecipe(loss=losses.InfoNCE(temp=0.03), temp=0.05)
-        with self.assertRaises(ValueError):
-            EmbeddingRecipe(temp=0)
+        for temp in (0, 1e-25, 5e-7, math.inf, math.nan):
+            with self.assertRaisesRegex(ValueError, "InfoNCE temp"):
+                EmbeddingRecipe(temp=temp)
+            with self.assertRaisesRegex(ValueError, "InfoNCE temp"):
+                losses.InfoNCE(temp=temp)
+        self.assertEqual(EmbeddingRecipe(loss=losses.InfoNCE(temp=1e-6)).to_spec()["temp"], 1e-6)
         for bad in (
             lambda: EmbeddingRecipe(matryoshka_dims=[]),
             lambda: EmbeddingRecipe(matryoshka_dims=[64, 64]),

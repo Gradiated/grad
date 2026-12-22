@@ -21,7 +21,7 @@ from ._errors import NotAvailableInV0Error
 from ._generated.client import SCHEMA_FIELDS
 from .records import Context
 from .rubrics import StatefulScorer, coerce_rubric, model_ref
-from .specs import AdamWSpec, AdapterSpec, LoggerSpec, LossSpec, PoolingSpec, SplitSpec, adapters
+from .specs import AdamWSpec, AdapterSpec, LoggerSpec, LossSpec, PoolingSpec, SplitSpec, _infonce_temp, adapters
 
 __all__ = [
     "CartridgeRecipe",
@@ -500,11 +500,10 @@ class CartridgeRecipe(Recipe):
 class EmbeddingRecipe(Recipe):
     """Contrastive fine-tuning of a full embedding encoder on query/positive(/negatives) records.
 
-    Requires a self-hosted encoder model configured via ``GRAD_EXTRA_MODELS_JSON``
-    (no built-in encoder default is configured on a stock server).
+    Defaults to BGE-small with CLS pooling.
 
     Attributes:
-        model: Explicit encoder model id registered on the server.
+        model: Encoder model id, e.g. ``baai/bge-base-en-v1.5``.
         pool: ``pooling.CLS()``, ``pooling.Mean()``, or ``pooling.LastToken()`` (default: the
             model's native pooling from the catalog).
         loss: ``losses.InfoNCE(temp=0.05)``.
@@ -542,8 +541,8 @@ class EmbeddingRecipe(Recipe):
                 if self.temp is not None and self.temp != loss["temp"]:
                     raise ValueError("EmbeddingRecipe: temp= conflicts with loss=losses.InfoNCE(temp=...).")
                 self.temp = float(loss["temp"])
-        if self.temp is not None and self.temp <= 0:
-            raise ValueError(f"InfoNCE temp must be positive, got {self.temp}.")
+        if self.temp is not None:
+            _infonce_temp(self.temp)
         if self.matryoshka_dims is not None:
             dims = list(self.matryoshka_dims)
             if not dims or len(dims) > 16:

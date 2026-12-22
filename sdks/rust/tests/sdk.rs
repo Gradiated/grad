@@ -1807,7 +1807,7 @@ async fn trainers_list_get_ops_and_close() {
         )
         .await
         .unwrap();
-    assert_eq!(page.data[0].adapter.rank, 32);
+    assert_eq!(page.data[0].adapter.rank, Some(32));
     assert_eq!(page.data[0].usage.cost_usd, 0.43);
     assert_eq!(
         srv.last("GET", "/v1/trainers").unwrap().query(),

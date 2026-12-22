@@ -2655,6 +2655,66 @@ async fn check_worker_presence(s: &Store, other_api: &Store) {
 }
 
 #[tokio::test]
+async fn managed_embedding_claims_require_an_upgraded_worker() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "pairs", &json!({})).await.unwrap();
+    s.append_records(
+        "a",
+        "pairs",
+        &[json!({"query":"one","positive":"two"})],
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records("a", "pairs", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut config = plan("embedding");
+    config["resolved_config"]["recipe_kind"] = json!("embedding");
+    config["resolved_config"]["model"] = json!("baai/bge-base-en-v1.5");
+    config["min_gpu_memory_gb"] = json!(6);
+    let run = s.create_run("a", &ds, &config, None, None).await.unwrap();
+    let old =
+        json!({"worker_id":"gpu","worker_key":"key","gpu":{"memory_gb":6},"recipes":["embedding"]});
+    let mut new = old.clone();
+    new["capabilities"] = json!(["encoder_trainer_v1"]);
+    let old = s.worker_claim(&old).unwrap();
+    let new = s.worker_claim(&new).unwrap();
+    assert!(s.claim_training(&old).await.unwrap().is_none());
+    assert_eq!(
+        s.claim_training(&new).await.unwrap().unwrap()["id"],
+        run["id"]
+    );
+    assert!(s.claim_training(&old).await.unwrap().is_none());
+    assert_eq!(s.claim_training(&new).await.unwrap().unwrap()["attempt"], 1);
+    s.cancel_run("a", run["id"].as_str().unwrap())
+        .await
+        .unwrap();
+
+    // An idle old GPU must not suppress CPU fallback for a small encoder.
+    config["resolved_config"]["model"] = json!("baai/bge-small-en-v1.5");
+    config["min_gpu_memory_gb"] = json!(4);
+    let small = s.create_run("a", &ds, &config, None, None).await.unwrap();
+    let cpu = json!({"worker_id":"cpu","worker_key":"cpu","device":"cpu",
+        "capabilities":["local_cpu_fallback","encoder_trainer_v1"]});
+    let cpu = s.worker_claim(&cpu).unwrap();
+    s.observe_worker(&new, &["train".into()]).await;
+    assert!(s.claim_training(&cpu).await.unwrap().is_none());
+    s.observe_worker(&old, &["train".into()]).await;
+    assert_eq!(
+        s.claim_training(&cpu).await.unwrap().unwrap()["id"],
+        small["id"]
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn accelerator_claims_follow_memory_and_recipe_filters_independent_of_backend() {
     let Some(db) = Database::new().await else {
         return;
@@ -2674,7 +2734,7 @@ async fn accelerator_claims_follow_memory_and_recipe_filters_independent_of_back
     // here deliberately fall outside the old portable worker allowlist.
     for backend in ["mps", "rocm", "xpu", "cuda"] {
         let request = json!({"worker_id":backend, "worker_key":"test-key","device":"gpu",
-            "capabilities":[format!("backend_{backend}"),"dataset_provider_snapshots"],
+            "capabilities":[format!("backend_{backend}"),"dataset_provider_snapshots","encoder_trainer_v1"],
             "gpu":{"memory_gb":16}});
         let worker = s.worker_claim(&request).unwrap();
         assert!(worker.capabilities.interactive);
@@ -4326,7 +4386,7 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
           '{\"provenance\":{\"source\":\"trainer\",\"trainer_id\":\"t\"}}'),('upload','a',null,null,null,null);
     ").await.unwrap();
     c.batch_execute(include_str!(
-        "../../api/migrations/0042_project_membership.sql"
+        "../../api/migrations/0043_project_membership.sql"
     ))
     .await
     .unwrap();

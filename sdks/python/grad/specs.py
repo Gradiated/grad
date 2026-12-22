@@ -141,6 +141,12 @@ def _scale(scale: float | None) -> float | None:
     return None if scale is None else float(scale)
 
 
+def _infonce_temp(temp: float) -> float:
+    if isinstance(temp, bool) or not math.isfinite(temp) or temp < 1e-6:
+        raise ValueError(f"InfoNCE temp must be finite and at least 0.000001, got {temp!r}.")
+    return temp
+
+
 class losses:
     """Losses. Each recipe documents which ones it accepts; defaults are chosen for you."""
 
@@ -191,10 +197,8 @@ class losses:
 
     @staticmethod
     def InfoNCE(temp: float = 0.05) -> LossSpec:
-        """Contrastive InfoNCE for embeddings. Lower ``temp`` sharpens rankings."""
-        if temp <= 0:
-            raise ValueError(f"InfoNCE temp must be positive, got {temp}.")
-        return LossSpec(kind="infonce", temp=temp)
+        """Contrastive InfoNCE for embeddings. Lower ``temp`` sharpens rankings. The minimum is ``1e-6``."""
+        return LossSpec(kind="infonce", temp=_infonce_temp(temp))
 
     @staticmethod
     def TopKKLDistill(top_k: int = 32) -> LossSpec:
@@ -407,8 +411,9 @@ class optim:
         """AdamW with ``betas=(0.9, 0.95)``, ``weight_decay=0.0``, ``grad_clip=1.0`` and ``eps=1e-8`` by default.
 
         ``grad_clip`` clips the global gradient norm. On trainers, ``lr="auto"`` resolves from
-        the base model's calibrated learning rate for ``objective`` (``"sft"``, ``"rl"``,
-        ``"dpo"`` or ``"distill"``, default ``"sft"``), failing with ``422 uncalibrated_model`` if uncalibrated.
+        the base model's calibrated learning rate for ``objective``, failing with ``422 uncalibrated_model``
+        if uncalibrated. Omit the objective for encoders to use the embedding rate. Language models
+        default to ``"sft"`` and also accept ``"rl"``, ``"dpo"`` or ``"distill"``.
         """
         if param_groups is not None or weight_anchor is not None:
             raise NotAvailableInV0Error(

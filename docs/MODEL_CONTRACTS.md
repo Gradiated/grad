@@ -6,9 +6,10 @@ Every model deployed on Gradiated Cloud is a **model** with **versions**. Each v
 |---|---|---|---|---|
 | `decision` | `decision_bundle` | `client.decision(name, schema=Triage)` | `decide(x)` | your own schema type: a Pydantic model, a Zod or Standard Schema object, a Go struct with `json`/`jsonschema` tags, a serde + schemars Rust type |
 | `router` | `router_bundle` | `client.router(name, candidates=...)` | [`select(request)`](ROUTER_PROVIDER_INPUTS.md) | optional candidates: model IDs or a native enum; fails open by default |
+| `embedding` | `encoder_safetensors` | the OpenAI SDK with a Grad base URL and `org/name/version` | `embeddings.create` | — |
 | `chat` | `peft_lora` and other LLM fine-tunes | the OpenAI or Anthropic SDK (`base_url` + `org/name`) | `chat.completions.create` | — |
 
-Planned shapes follow the same rules ([Adding a model shape](#adding-a-model-shape)): `classifier` (`client.classifier(name, Labels).classify(x)`), `embedding` (`client.embedder(name).embed(texts)`) and `reward` (`client.reward_model(name).score(prompt, response)`).
+Planned shapes follow the same rules ([Adding a model shape](#adding-a-model-shape)): `classifier` (`client.classifier(name, Labels).classify(x)`) and `reward` (`client.reward_model(name).score(prompt, response)`).
 
 `client.model(name)` returns an untyped handle for discovery: its `kind`, `contract`, `versions()`, and `typed(...)`, which returns the right factory's handle. `client.deploy(artifact_or_run)` and `grad deploy` deploy any deployable shape.
 
@@ -60,10 +61,11 @@ Deployed models are Gradiated Cloud only. On a self-hosted server every handle r
 }
 ```
 
-- `kind`: the shape. `input`: `state` (text, a JSON object or an array) for `decision`, `messages` (chat messages) for `router` and `chat`.
+- `kind`: the shape. `input`: `state` (text, a JSON object or an array) for `decision`, `messages` (chat messages) for `router` and `chat`, and `text` for `embedding`.
 - **`decision`**: `questions` in trained order, each with its SystemOne `type`, `options` in trained order (`noul`: `["true", "false"]`; `score`: `"0"`…`"K-1"`), and the trained `instructions` and `criteria` (the wording `decide` sends).
   - **`levels`** (optional, `score` only): each level's native value in level order, as the schema the model was trained with gives them: `[1, 2, 3, 4, 5]` for a bounded int, `["low", "mid", "high"]` for ordinal strings. Present when the model was trained with `DecisionModelRecipe(schema=...)`. Training labels and `decide` answers map to levels **by value** (label `3` is the level whose value is 3, whatever its description), and the check compares them in order. Without `levels`, a score's values are its level names (`criteria`). `levels` has one entry per option; a contract whose `levels` don't (or that sets them on a non-score question) is malformed and fails to load rather than skipping the check. `levels` isn't part of the fingerprint.
 - **`router`**: `{"candidates": [...], "fallback": "..."}`, candidates in trained order.
+- **`embedding`** records the base model, vector dimensions, maximum sequence length, pooling method and whether output vectors are normalized. For example, BGE-small returns 384 dimensions and accepts up to 512 tokens.
 - **`chat`**: `{"base_model": "..."}`.
 
 Gradiated Cloud returns it as the `contract` field of a model version (`GET /api/v1/workspaces/{ws}/tasks/{model}/versions/{version}`). Until a server sends it, the SDKs derive it from the same response: `adapter.format` gives the kind, `adapter.questions` the decision questions' types and options, `adapter.candidates` and `adapter.fallback_model` the router's, and the decision wording comes from the source artifact's manifest (`GET /v1/artifacts/{adapter.source.artifact_id}`).
@@ -77,6 +79,9 @@ The fingerprint is the lowercase hex SHA-256 of the canonical JSON of the shape'
 | `decision` | `{name: {"type": type, "options": options}}` over the trained questions (options in trained order) |
 | `router` | `{"candidates": sorted(candidates), "fallback": fallback}` |
 | `chat` | `{"base_model": base_model}` |
+| `embedding` | `{"base_model": base_model, "dimensions": dimensions, "max_seq_length": max_seq_length, "normalize": normalize, "pooling": pooling}` |
+
+Two fine-tunes can share an embedding fingerprint and still place the same text at different points in vector space. Pin the full version name for both indexing and search. When you change versions, rebuild the index with the new encoder before switching queries to it.
 
 Canonical JSON: object keys sorted by Unicode code point, no whitespace, strings UTF-8 with only `"`, `\` and control characters escaped (`\b \f \n \r \t`, others `\u00XX` lowercase), which is what `JSON.stringify` and Python's `json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)` produce. `decision_bundle` v3's `questions` block gives the same value, so the fingerprint of a trained artifact equals its deployed version's. `tests/fixtures/contracts/fingerprints.json` pins examples every SDK checks.
 
@@ -220,7 +225,7 @@ Run `cargo test --locked -p grad-cli --test cli deploy_` to execute both generat
 
 ## Adding a model shape
 
-A new shape (classifier, embedding, reward, …) follows these rules, so every shape feels the same in every SDK:
+A new shape (classifier, reward, …) follows these rules, so every shape feels the same in every SDK:
 
 1. **One factory named for the thing, one verb.** `client.classifier(name, Labels).classify(x)`, not a generic `invoke`. Add `_many` and async forms of the verb through the base.
 2. **Typing comes from the developer's own types**: a schema class, literal types or a validator they already use. No codegen.

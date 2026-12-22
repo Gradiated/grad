@@ -277,7 +277,7 @@ export const formatSecs = (s: number | null | undefined): string => {
 
 const formatTtl = (s: number): string => (s % 60 === 0 && s >= 60 ? `${s / 60} min` : `${int(s)} s`);
 
-const adapterOf = (t: Trainer): string => `LoRA r${t.adapter.rank} α${t.adapter.alpha}`;
+const adapterOf = (t: Trainer): string => t.adapter.kind === "encoder_full" ? "Full encoder" : `LoRA r${t.adapter.rank} α${t.adapter.alpha}`;
 
 /** An op's run time: most take well under a second, so "0.18s" below 10 s. */
 const took = (ms: number): string => (ms >= 0 && ms < 10_000 ? `${(ms / 1000).toFixed(2)}s` : duration(ms));

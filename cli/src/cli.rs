@@ -1357,6 +1357,9 @@ pub struct RenderArgs {
 #[derive(Args, Debug, Default, Clone)]
 #[command(allow_negative_numbers = true)]
 pub struct RunSpecArgs {
+    /// Workspace project name, overriding GRAD_PROJECT and grad.toml
+    #[arg(long)]
+    pub project: Option<String>,
     /// Run config YAML (as written by `grad runs get RUN --yaml`)
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub file: Option<PathBuf>,
@@ -1486,9 +1489,6 @@ pub struct RunSpecArgs {
 #[derive(Args, Debug, Default)]
 #[command(allow_negative_numbers = true)]
 pub struct TrainArgs {
-    /// Workspace project name, overriding GRAD_PROJECT and grad.toml
-    #[arg(long)]
-    pub project: Option<String>,
     /// Train synchronously on a local JSONL file or hf:// dataset without a server
     #[arg(long, visible_alias = "local", conflicts_with_all = ["idempotency_key", "progress_jsonl", "max_cost_usd", "timeout", "cloud"])]
     pub direct: bool,
@@ -1798,8 +1798,8 @@ pub struct RunExamplesArgs {
     /// Case-insensitive text in a message or the dataset record id
     #[arg(long, value_name = "TEXT")]
     pub search: Option<String>,
-    /// Router verdict or decision accuracy filter
-    #[arg(long, value_parser = ["all", "disagree", "cheap", "strong", "quality_lost", "wrong", "low_confidence"], long_help = "Router: disagree (pick differs from oracle), cheap (offloaded), strong (sent to fallback), quality_lost. Decision: wrong, low_confidence (below 60%).")]
+    /// Router verdict, decision accuracy, or embedding rank filter
+    #[arg(long, value_parser = ["all", "disagree", "cheap", "strong", "quality_lost", "wrong", "low_confidence", "improved", "regressed", "unchanged"], long_help = "Router: disagree (pick differs from oracle), cheap (offloaded), strong (sent to fallback), quality_lost. Decision: wrong, low_confidence (below 60%). Embedding: improved, regressed, unchanged (best relevant rank compared with baseline).")]
     pub filter: Option<String>,
     /// Router pick: keep only examples sent to this model
     #[arg(long, value_name = "MODEL")]

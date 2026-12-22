@@ -6,7 +6,9 @@ WITH active AS (
 )
 SELECT j.id
 FROM grad_jobs j LEFT JOIN active a USING (workspace_id)
-WHERE j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
+LEFT JOIN grad_trainers t ON j.kind='trainer' AND t.id=j.id
+WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
+  AND j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
   AND (j.status='queued' OR (
       j.status='running' AND j.lease_expires_at<=now() AND j.kind<>'trainer'
       AND (j.kind<>'train' OR $5::bool)
@@ -33,16 +35,20 @@ WHERE j.kind=$1 AND j.waiting_on IS NULL AND coalesce(a.n,0)<$2::int
   AND ($4::float8 IS NULL OR j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=$4)
   AND (j.kind<>'train' OR EXISTS (
       SELECT FROM grad_runs r WHERE r.id=j.id AND ($3::text[] IS NULL OR r.recipe_kind=ANY($3))
+      -- Pre-upgrade workers list the embedding recipe but retain the whole batch's activations.
+      AND ($5 OR $8 OR r.recipe_kind<>'embedding')
       AND ($6::text[] IS NULL OR r.resolved_config->>'model'=ANY($6))))
   -- Only known CPU-sized jobs can bypass a compatible but busy local GPU.
   AND NOT EXISTS (
-      SELECT FROM jsonb_to_recordset($7::jsonb) AS gpu(worker text, memory float8, recipes text[], models text[])
-      WHERE (j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=gpu.memory)
+      SELECT FROM jsonb_to_recordset($7::jsonb) AS gpu(worker text, memory float8, recipes text[], models text[], encoder_trainer bool)
+      WHERE (gpu.encoder_trainer OR t.task IS DISTINCT FROM 'embedding')
+        AND (j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=gpu.memory)
         AND (j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb>4 OR NOT EXISTS (
             SELECT FROM grad_jobs busy WHERE busy.worker_id=gpu.worker
               AND busy.status='running' AND busy.lease_expires_at>now()))
         AND (j.kind='trainer' OR EXISTS (
             SELECT FROM grad_runs r WHERE r.id=j.id
+              AND (gpu.encoder_trainer OR r.recipe_kind<>'embedding')
               AND (gpu.recipes IS NULL OR r.recipe_kind=ANY(gpu.recipes))
               AND (gpu.models IS NULL OR r.resolved_config->>'model'=ANY(gpu.models)))))
 ORDER BY coalesce(a.n,0), j.created_at, j.id COLLATE "C"

@@ -656,14 +656,16 @@ const (
 	CreateTrainerEndpointTokenRequestThinkingOff  CreateTrainerEndpointTokenRequestThinking = "off"
 )
 
-// CreateTrainerRequest is generated from the OpenAPI schema.
+// CreateTrainerRequest Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding.
 type CreateTrainerRequest struct {
 	// Project Workspace project name. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
-	// Model A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.
-	Model *string      `json:"model,omitempty"`
-	Mode  *TrainerMode `json:"mode,omitempty"`
-	// FromArtifact Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition.
+	// Model A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
+	Model *string `json:"model,omitempty"`
+	// Task Require this task before creating or replaying a session.
+	Task *TrainerTask `json:"task,omitempty"`
+	Mode *TrainerMode `json:"mode,omitempty"`
+	// FromArtifact Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer.
 	FromArtifact *string `json:"from_artifact,omitempty"`
 	// FromCheckpoint Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step.
 	FromCheckpoint *string         `json:"from_checkpoint,omitempty"`
@@ -906,12 +908,16 @@ const (
 
 // Datum is a union of object shapes; set the fields of exactly one variant.
 type Datum struct {
-	Tokens           *Tensor `json:"tokens,omitempty"`
-	Weights          *Tensor `json:"weights,omitempty"`
-	Coefficients     *Tensor `json:"coefficients,omitempty"`
-	SamplingLogprobs *Tensor `json:"sampling_logprobs,omitempty"`
-	Advantages       *Tensor `json:"advantages,omitempty"`
-	RefLogprobs      *Tensor `json:"ref_logprobs,omitempty"`
+	Document         *string  `json:"document,omitempty"`
+	Query            *string  `json:"query,omitempty"`
+	Positive         *string  `json:"positive,omitempty"`
+	Negatives        []string `json:"negatives,omitzero"`
+	Tokens           *Tensor  `json:"tokens,omitempty"`
+	Weights          *Tensor  `json:"weights,omitempty"`
+	Coefficients     *Tensor  `json:"coefficients,omitempty"`
+	SamplingLogprobs *Tensor  `json:"sampling_logprobs,omitempty"`
+	Advantages       *Tensor  `json:"advantages,omitempty"`
+	RefLogprobs      *Tensor  `json:"ref_logprobs,omitempty"`
 	// Media Multimodal payloads aligned in left-to-right appearance order with expanded media placeholder tokens in `tokens`.
 	Media           []MediaItem      `json:"media,omitzero"`
 	Messages        []ChatMessage    `json:"messages,omitzero"`
@@ -1562,6 +1568,17 @@ type DroLossType string
 const (
 	DroLossTypeDro DroLossType = "dro"
 )
+
+// EmbeddingExample is generated from the OpenAPI schema.
+type EmbeddingExample struct {
+	Positive string `json:"positive"`
+	// BaselinePositive The highest-ranked relevant document before training.
+	BaselinePositive *string  `json:"baseline_positive,omitempty"`
+	BaselineRank     int      `json:"baseline_rank"`
+	Rank             int      `json:"rank"`
+	BaselineResults  []string `json:"baseline_results"`
+	Results          []string `json:"results"`
+}
 
 // Environment is generated from the OpenAPI schema.
 type Environment struct {
@@ -2220,12 +2237,13 @@ type ForwardRequest struct {
 
 // ForwardResult `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null.
 type ForwardResult struct {
-	Type      ForwardResultType   `json:"type"`
-	Logprobs  []Tensor            `json:"logprobs"`
-	Loss      *float64            `json:"loss"`
-	LossSum   *float64            `json:"loss_sum"`
-	WeightSum *float64            `json:"weight_sum"`
-	Metrics   *TrainerLossMetrics `json:"metrics"`
+	Type       ForwardResultType   `json:"type"`
+	Embeddings [][]float64         `json:"embeddings,omitzero"`
+	Logprobs   []Tensor            `json:"logprobs"`
+	Loss       *float64            `json:"loss"`
+	LossSum    *float64            `json:"loss_sum"`
+	WeightSum  *float64            `json:"weight_sum"`
+	Metrics    *TrainerLossMetrics `json:"metrics"`
 }
 
 // ForwardResultType is an enumeration of allowed values.
@@ -2452,6 +2470,20 @@ type ImportanceSamplingLossType string
 // Values of ImportanceSamplingLossType.
 const (
 	ImportanceSamplingLossTypeImportanceSampling ImportanceSamplingLossType = "importance_sampling"
+)
+
+// InfoNceLoss is generated from the OpenAPI schema.
+type InfoNceLoss struct {
+	Type InfoNceLossType `json:"type"`
+	Temp float64         `json:"temp"`
+}
+
+// InfoNceLossType is an enumeration of allowed values.
+type InfoNceLossType string
+
+// Values of InfoNceLossType.
+const (
+	InfoNceLossTypeInfonce InfoNceLossType = "infonce"
 )
 
 // Integration A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only.
@@ -2901,6 +2933,9 @@ const (
 	ListRunExamplesParamsFilterQualityLost   ListRunExamplesParamsFilter = "quality_lost"
 	ListRunExamplesParamsFilterWrong         ListRunExamplesParamsFilter = "wrong"
 	ListRunExamplesParamsFilterLowConfidence ListRunExamplesParamsFilter = "low_confidence"
+	ListRunExamplesParamsFilterImproved      ListRunExamplesParamsFilter = "improved"
+	ListRunExamplesParamsFilterRegressed     ListRunExamplesParamsFilter = "regressed"
+	ListRunExamplesParamsFilterUnchanged     ListRunExamplesParamsFilter = "unchanged"
 )
 
 // ListRunExamplesParamsFold Only the tuning (selection) or final evaluation (report) fold.
@@ -3291,7 +3326,7 @@ const (
 	NpoLossTypeNpo NpoLossType = "npo"
 )
 
-// OptimStepObjective Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).
+// OptimStepObjective Training objective used to resolve `lr: "auto"` (omit for encoders to use the embedding rate, defaults to `sft` for language models).
 type OptimStepObjective string
 
 // Values of OptimStepObjective.
@@ -4801,7 +4836,7 @@ type RunEventsPage struct {
 	TailCursor string `json:"tail_cursor"`
 }
 
-// RunExample One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened.
+// RunExample One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened.
 type RunExample struct {
 	ID        string           `json:"id"`
 	RecordID  *string          `json:"record_id"`
@@ -4809,9 +4844,10 @@ type RunExample struct {
 	Fold      RunExampleFold   `json:"fold"`
 	Messages  []ExampleMessage `json:"messages"`
 	// Truncated Messages were dropped or shortened to fit the bounds.
-	Truncated *bool            `json:"truncated,omitempty"`
-	Router    *RouterExample   `json:"router,omitempty"`
-	Decision  *DecisionExample `json:"decision,omitempty"`
+	Truncated *bool             `json:"truncated,omitempty"`
+	Embedding *EmbeddingExample `json:"embedding,omitempty"`
+	Router    *RouterExample    `json:"router,omitempty"`
+	Decision  *DecisionExample  `json:"decision,omitempty"`
 }
 
 // RunExampleFold is an enumeration of allowed values.
@@ -5482,6 +5518,7 @@ type Trainer struct {
 	// Modalities Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
 	Modalities []Modality         `json:"modalities"`
 	Mode       TrainerMode        `json:"mode"`
+	Task       *TrainerTask       `json:"task,omitempty"`
 	Adapter    TrainerAdapterType `json:"adapter"`
 	Status     TrainerStatus      `json:"status"`
 	// Step Optimizer steps taken.
@@ -5532,7 +5569,7 @@ type Trainer struct {
 	ConsoleURL *string `json:"console_url,omitempty"`
 }
 
-// TrainerAdapter The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings.
+// TrainerAdapter Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings.
 type TrainerAdapter struct {
 	Kind  *TrainerAdapterKind `json:"kind,omitempty"`
 	Rank  *int                `json:"rank,omitempty"`
@@ -5546,15 +5583,17 @@ type TrainerAdapterKind string
 
 // Values of TrainerAdapterKind.
 const (
-	TrainerAdapterKindLora TrainerAdapterKind = "lora"
+	TrainerAdapterKindLora        TrainerAdapterKind = "lora"
+	TrainerAdapterKindEncoderFull TrainerAdapterKind = "encoder_full"
 )
 
 // TrainerAdapterType is generated from the OpenAPI schema.
 type TrainerAdapterType struct {
 	Kind                     TrainerAdapterTypeKind `json:"kind"`
-	Rank                     int                    `json:"rank"`
-	Alpha                    int                    `json:"alpha"`
+	Rank                     *int                   `json:"rank,omitempty"`
+	Alpha                    *int                   `json:"alpha,omitempty"`
 	TrainMultimodalProjector *bool                  `json:"train_multimodal_projector,omitempty"`
+	Pooling                  *string                `json:"pooling,omitempty"`
 }
 
 // TrainerAdapterTypeKind is an enumeration of allowed values.
@@ -5562,7 +5601,8 @@ type TrainerAdapterTypeKind string
 
 // Values of TrainerAdapterTypeKind.
 const (
-	TrainerAdapterTypeKindLora TrainerAdapterTypeKind = "lora"
+	TrainerAdapterTypeKindLora        TrainerAdapterTypeKind = "lora"
+	TrainerAdapterTypeKindEncoderFull TrainerAdapterTypeKind = "encoder_full"
 )
 
 // TrainerEndpointTokenResponse is generated from the OpenAPI schema.
@@ -5589,6 +5629,7 @@ type TrainerExportRequest struct {
 // TrainerLoss is a union of object shapes; set the fields of exactly one variant.
 type TrainerLoss struct {
 	Type TrainerLossType `json:"type"`
+	Temp *float64        `json:"temp,omitempty"`
 	// Scale Multiplies `sum(weights * -logprobs)`. Default `1 / sum(weights)` of this call (the mean over trained tokens, SFTRecipe's per_token). Splitting one batch across calls: pass `1 / sum(weights)` of the whole batch.
 	Scale             *float64         `json:"scale,omitempty"`
 	ClipLow           *float64         `json:"clip_low,omitempty"`
@@ -5601,13 +5642,13 @@ type TrainerLoss struct {
 	Mode              *TrainerLossMode `json:"mode,omitempty"`
 }
 
-// TrainerLossMetrics Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
+// TrainerLossMetrics Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
 type TrainerLossMetrics struct {
 	Tokens int `json:"tokens"`
 	// TrainedTokens Tokens the loss reads (nonzero weight or coefficient).
-	TrainedTokens int     `json:"trained_tokens"`
-	TokenAccuracy float64 `json:"token_accuracy"`
-	Truncated     *int    `json:"truncated,omitempty"`
+	TrainedTokens int      `json:"trained_tokens"`
+	TokenAccuracy *float64 `json:"token_accuracy,omitempty"`
+	Truncated     *int     `json:"truncated,omitempty"`
 	// KLSampleTrain RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).
 	KLSampleTrain *float64 `json:"kl_sample_train,omitempty"`
 	// KLSampleTrainV2 RL losses: 0.5 * mean((sampling_logprob - logprob)^2).
@@ -5652,6 +5693,7 @@ type TrainerLossType string
 
 // Values of TrainerLossType.
 const (
+	TrainerLossTypeInfonce            TrainerLossType = "infonce"
 	TrainerLossTypeCrossEntropy       TrainerLossType = "cross_entropy"
 	TrainerLossTypeLinear             TrainerLossType = "linear"
 	TrainerLossTypeImportanceSampling TrainerLossType = "importance_sampling"
@@ -5673,7 +5715,7 @@ type TrainerMetricPoint struct {
 	Timestamp string             `json:"timestamp"`
 }
 
-// TrainerMode `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
+// TrainerMode `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
 type TrainerMode string
 
 // Values of TrainerMode.
@@ -5761,11 +5803,12 @@ type TrainerOpResult struct {
 	// LossSum `sum(w * term)` before scale.
 	LossSum *float64 `json:"loss_sum,omitempty"`
 	// WeightSum `sum(w)`: the weights (or coefficients) the loss read.
-	WeightSum *float64            `json:"weight_sum,omitempty"`
-	Metrics   *TrainerLossMetrics `json:"metrics,omitempty"`
-	Logprobs  []Tensor            `json:"logprobs,omitzero"`
-	Step      *int                `json:"step,omitempty"`
-	GradNorm  *float64            `json:"grad_norm,omitempty"`
+	WeightSum  *float64            `json:"weight_sum,omitempty"`
+	Metrics    *TrainerLossMetrics `json:"metrics,omitempty"`
+	Embeddings [][]float64         `json:"embeddings,omitzero"`
+	Logprobs   []Tensor            `json:"logprobs,omitzero"`
+	Step       *int                `json:"step,omitempty"`
+	GradNorm   *float64            `json:"grad_norm,omitempty"`
 	// Skipped No gradients were pending: nothing changed.
 	Skipped *bool `json:"skipped,omitempty"`
 	// LR The numeric learning rate applied (resolved when `lr: "auto"` was requested).
@@ -5955,6 +5998,15 @@ const (
 	TrainerStatusParked  TrainerStatus = "parked"
 	TrainerStatusClosed  TrainerStatus = "closed"
 	TrainerStatusFailed  TrainerStatus = "failed"
+)
+
+// TrainerTask The model operations available in this session, determined by the base model.
+type TrainerTask string
+
+// Values of TrainerTask.
+const (
+	TrainerTaskLanguage  TrainerTask = "language"
+	TrainerTaskEmbedding TrainerTask = "embedding"
 )
 
 // TrainerTokenizer is generated from the OpenAPI schema.

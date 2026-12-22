@@ -263,7 +263,7 @@ class RecipeBundleTests(TorchCase):
                 texts = [p["positive_text"] for p in task.held_out] + ["a much longer text " * 40]
                 task.model.eval()
                 with torch.no_grad():
-                    expected = task.encode([task._tok(t) for t in texts], grad=False)
+                    expected = task.encode([task.tokenize(t) for t in texts], grad=False)
                 self.assertClose(encoder.embed(texts), expected)
 
     def test_cartridge(self) -> None:

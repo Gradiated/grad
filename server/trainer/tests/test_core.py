@@ -260,6 +260,8 @@ class ModelResolutionTests(TempDirCase):
                 "qwen/qwen3.5-9b",
                 "qwen/qwen3.8-27b",
                 "gradiated/linden-1",
+                "baai/bge-small-en-v1.5",
+                "baai/bge-base-en-v1.5",
             ],
         )
         mirror = self.tmpdir()

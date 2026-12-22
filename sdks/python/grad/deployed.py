@@ -592,6 +592,8 @@ class DeployedModel:
             return self._client.decision(name, schema=typing, **options)
         if contract.kind == "router":
             return self._client.router(name, candidates=typing, **options)
+        if contract.kind == "embedding":
+            raise TypeError(f"Use the OpenAI SDK's embeddings.create with model={contract.served_as!r}.")
         raise TypeError(
             f"{name} is a {contract.kind} model: call it through the OpenAI or Anthropic SDK with model={contract.served_as!r}."
         )

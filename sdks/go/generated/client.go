@@ -386,7 +386,7 @@ func (c *Client) CreateRun(ctx context.Context, body *PlanRunRequest, opts ...Re
 
 // CreateTrainer calls POST /v1/trainers.
 //
-// Start a trainer: a LoRA on one GPU that you drive op by op.
+// Start an interactive language model or embedding trainer.
 func (c *Client) CreateTrainer(ctx context.Context, body *CreateTrainerRequest, opts ...RequestOption) (*Trainer, error) {
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "CreateTrainer: body is required"}

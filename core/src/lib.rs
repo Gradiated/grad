@@ -13,7 +13,7 @@ mod schedule;
 mod validation;
 
 use request::Request;
-pub use request::RECIPE_KINDS;
+pub use request::{MIN_INFONCE_TEMP, RECIPE_KINDS};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 pub use validation::validate_record;
