@@ -269,6 +269,8 @@ class GRPOTask(TorchTask):
                 self.skipped_records += 1
                 continue
             ref = extract_reference_text(rec)
+            if ref and self.settings.validator in ANSWER_VALIDATORS:
+                ref = answer_reference(ref)
             if needs_ref and (not ref or not ref.strip()):
                 self.skipped_records += 1
                 continue
@@ -284,11 +286,6 @@ class GRPOTask(TorchTask):
                 self.engine.close()
                 raise RecipeDataError("GRPO currently supports text-only records.")
             in_reasoning = rendered.segments[-1].text.endswith("<think>\n")
-            if ref and self.settings.validator in ANSWER_VALIDATORS:
-                ref = answer_reference(ref, prompt_opened=in_reasoning)
-                if not ref or not ref.strip():
-                    self.skipped_records += 1
-                    continue
             prompt_ids = self.tokenize(rendered, None).input_ids.tolist()
             if len(prompt_ids) > budget:
                 prompt_ids = prompt_ids[-budget:]

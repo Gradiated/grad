@@ -604,13 +604,13 @@ class GRPOTorchTests(TorchCase):
             with self.assertRaises(RecipeDataError):
                 run_recipe("grpo", {**BASE_CONFIG, "recipe_params": {"validator": "choice"}},
                            [{"prompt": "question", "expected_output": ref}], self.tmpdir())
-        # A prompt-supplied opener makes this a reasoning-only target.
+        # Explicit reasoning with no final number is unusable, even on a thinking template.
         with mock.patch.object(GRPOTask, "template_revision", return_value="qwen3.5@1"):
             with self.assertRaises(RecipeDataError):
                 run_recipe(
                     "grpo",
-                    {**BASE_CONFIG, "recipe_params": {"validator": "final_number"}},
-                    [{"prompt": "question", "expected_output": "I considered 42</think>"}],
+                    {**BASE_CONFIG, "recipe_params": {**BASE_CONFIG["recipe_params"], "validator": "final_number"}},
+                    [{"prompt": "question", "expected_output": "<think>I considered 42</think>"}],
                     self.tmpdir(),
                 )
         # Multimodal rejected.
@@ -622,6 +622,24 @@ class GRPOTorchTests(TorchCase):
         ]
         with self.assertRaises(RecipeDataError):
             run_recipe("grpo", BASE_CONFIG, mm_rec, self.tmpdir())
+        # A gold reference is independent of the rollout template. Skip unusable
+        # records before rendering their prompts, including unsupported media.
+        with mock.patch.object(GRPOTask, "template_revision", return_value="qwen3.5@1"):
+            out = run_recipe(
+                "grpo",
+                {
+                    **BASE_CONFIG,
+                    "split": {"eval_fraction": 0.0, "seed": 1},
+                    "recipe_params": {**BASE_CONFIG["recipe_params"], "validator": "final_number", "max_steps": 1},
+                },
+                [
+                    {**mm_rec[0], "id": "skip", "expected_output": "<think>work</think>"},
+                    {"id": "literal", "prompt": "count the tags", "expected_output": "4 occurrences of </think>"},
+                    {"id": "plain", "prompt": "two plus two", "expected_output": "4"},
+                ],
+                self.tmpdir(),
+            )
+        self.assertEqual(out.eval_report["skipped_records"], 1)
         # Prompt truncation + skipped records reported in warnings.
         long_records = [
             {"id": "skip1", "prompt": "missing target"},

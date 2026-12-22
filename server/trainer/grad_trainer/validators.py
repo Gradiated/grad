@@ -83,12 +83,14 @@ def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
         in_reasoning = False
 
 
-def answer_reference(ref: str, *, prompt_opened: bool = False) -> str | None:
-    """Choice and numeric targets may include a trace whose opener was in the prompt."""
-    # Imported traces may use another template. With no prompt opener, a
-    # trailing literal delimiter alone is insufficient evidence of a trace.
-    _, boundary, suffix = ref.partition("</think>")
-    partial = bool(boundary and (prompt_opened or suffix.strip())) and not ref.lstrip().startswith("<think>")
+def answer_reference(ref: str) -> str | None:
+    """Extract the answer from a written target or a raw score-mode completion.
+
+    The rollout template does not tell us how an independent target was written.
+    Without an opening tag, require an answer after the delimiter: a final
+    literal tag in "4 occurrences of </think>" must not erase the number.
+    """
+    partial = bool(ref.partition("</think>")[2].strip()) and not ref.lstrip().startswith("<think>")
     return answer_text(ref, in_reasoning=partial)
 
 
