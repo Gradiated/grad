@@ -899,6 +899,20 @@ impl Objects {
                         eprintln!("S3 PUT {key}: {path} changed after it was hashed ({status})");
                         return Err(blame(true, store_failed, reached));
                     }
+                    // A failed read, or a body short of or past its signed
+                    // size, is the file's failure whatever the store answered
+                    // to it, and is retried like the file's failures below.
+                    let cause = noted(&source).local_failure(size);
+                    if let Some(cause) = cause {
+                        if !last {
+                            continue;
+                        }
+                        let path = file.display();
+                        eprintln!(
+                            "S3 PUT {key}: reading {path} failed: {cause} ({status}: {body})"
+                        );
+                        return Err(blame(true, store_failed, reached));
+                    }
                     store_failed = true;
                     let retryable = status.is_server_error()
                         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -1335,7 +1349,7 @@ mod tests {
         replies: Vec<&'static str>,
         before: impl Fn(usize) + Send + 'static,
     ) -> Objects {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1344,7 +1358,7 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
-                let _ = socket.read(&mut [0; 64 * 1024]).await;
+                read_request(&mut socket).await;
                 before(n);
                 if let Some(reply) = replies.get(n) {
                     let _ = socket.write_all(reply.as_bytes()).await;
@@ -1360,6 +1374,30 @@ mod tests {
             .with_allow_http(true)
             .with_endpoint(format!("http://{addr}"));
         Objects::s3(direct(builder), None).unwrap()
+    }
+
+    /// Reads a request through its body, or until the client stops sending.
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut got = Vec::new();
+        let mut buf = [0; 64 * 1024];
+        loop {
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|length| length.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if got.len() >= end + 4 + length {
+                    return;
+                }
+            }
+            match socket.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => got.extend_from_slice(&buf[..read]),
+            }
+        }
     }
 
     async fn upload(
@@ -1399,6 +1437,30 @@ mod tests {
         let result = upload(&objects, &file, b"bytes").await;
         assert!(
             matches!(result, Err(Failure::Store(_))),
+            "{}",
+            kind(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_whose_file_failed_before_the_store_answered_is_the_file_s_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("part");
+        // Longer than signed: the client sends the signed bytes, and the store
+        // answers a request the file had already failed.
+        std::fs::write(&file, b"bytes and more").unwrap();
+        // Then the file is gone for the retry. An attempt the store failed
+        // would have made that the store's failure.
+        let gone = file.clone();
+        let objects = fake_store(vec![UNAVAILABLE], move |n| {
+            if n == 0 {
+                let _ = std::fs::remove_file(&gone);
+            }
+        })
+        .await;
+        let result = upload(&objects, &file, b"bytes").await;
+        assert!(
+            matches!(result, Err(Failure::Reached(_))),
             "{}",
             kind(&result)
         );
