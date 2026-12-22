@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -47,7 +48,7 @@ CHATML_REVISIONS = ("qwen3@3", "systemone@1")
 # Qwen3.5+ (version 35, 36, 38) and Gemma 4 (large, E-series) templates.
 QWEN35_REVISIONS = {"qwen3.5@1": 35, "qwen3.6@1": 36, "qwen3.8@1": 38}
 GEMMA4_REVISIONS = {"gemma4@1": False, "gemma4-e@1": True}
-_INKLING_GENERATED_NAME = re.compile(r"[A-Za-z0-9_-]{0,64}")
+_INKLING_PARTIAL_NAME = re.compile(r"[A-Za-z0-9_-]{0,64}")
 TEMPLATE_REVISIONS = ("inkling2@1", *CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
 THINKING_MODES = ("auto", "on", "off")
 REASONING_EFFORTS = ("low", "medium", "xhigh")
@@ -327,9 +328,7 @@ def render_chat(
                 continue
             reasoning, answer = _split_reasoning(msg)
             name = "" if msg.get("name") is None else msg["name"]
-            # Caller-supplied display names may contain spaces and Unicode.
-            # Keep generated headers stricter to avoid echoing stray model text.
-            if not isinstance(name, str) or "<|" in name or re.search(r"[\x00-\x1f\x7f-\x9f]", name):
+            if not _valid_inkling_name(name):
                 raise RecipeDataError("Invalid Inkling assistant name.")
             header = "<|message_model|>" + name
             body = f"{header}<|content_thinking|>{reasoning}<|end_message|>" if reasoning else ""
@@ -1317,15 +1316,24 @@ def _parse_gemma4(text: str) -> tuple[dict[str, Any], bool]:
     return _message(rest.strip(), reasoning, calls), True
 
 
+def _valid_inkling_name(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and name == name.strip()
+        and not any(c in "<>" or unicodedata.category(c) in {"Cc", "Cf", "Zl", "Zp"} for c in name)
+    )
+
+
 def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool]:
     reasoning = ""
     answer = ""
     remaining = body
     prefix = "<|message_model|>"
     name, marker, _ = body.removeprefix(prefix).partition("<|content_")
-    if not body.startswith(prefix) or not _INKLING_GENERATED_NAME.fullmatch(name):
+    if not body.startswith(prefix) or not _valid_inkling_name(name):
         return _message(body), False
-    if not terminated and not marker:
+    # Without a channel boundary, avoid echoing arbitrary generated prose as a name.
+    if not terminated and not marker and _INKLING_PARTIAL_NAME.fullmatch(name):
         return {**_message(""), **({"name": name} if name else {})}, True
     if not marker:
         return _message(body), False

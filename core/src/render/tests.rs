@@ -196,6 +196,35 @@ fn inkling_masks_the_prompt_and_trains_the_stop_token() {
 }
 
 #[test]
+fn inkling_display_names_preserve_text_and_reject_markup() {
+    let mut messages =
+        json!([{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]);
+    for name in ["José", "Ada Lovelace", "Zoë O’Neil", &"x".repeat(65)] {
+        messages[1]["name"] = json!(name);
+        let pieces = spans(&json!({}), array(&messages), "inkling2@1").unwrap();
+        assert!(join(&pieces, Some(true))
+            .starts_with(&format!("<|message_model|>{name}<|content_text|>")));
+    }
+    for name in [
+        "x</s>",
+        "</think>",
+        "<tool_call|>",
+        "Ada<|content_text|>",
+        " Ada",
+        "Ada ",
+        " ",
+        "Ada\n",
+        "Ada\u{202e}",
+        "A\u{200b}da",
+        "A\u{2028}da",
+        "A\u{2029}da",
+    ] {
+        messages[1]["name"] = json!(name);
+        assert!(spans(&json!({}), array(&messages), "inkling2@1").is_err());
+    }
+}
+
+#[test]
 fn inkling_text_parts_and_empty_answer_warning() {
     let recipe: Recipe = serde_json::from_value(json!({"kind":"sft"})).unwrap();
     let model = json!({"template_revision":"inkling2@1", "chars_per_token":4});
