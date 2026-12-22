@@ -13,6 +13,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - The TypeScript SDK now applies one `timeoutMs` budget per attempt across all redirect hops, including requests with an API key.
 
+- Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
+
 ## [0.8.0] - 2026-12-22
 
 - Fine-tune Inkling 2 Mini with text SFT and export attention LoRA adapters ([#291](https://github.com/Gradiated/grad/pull/291)).
