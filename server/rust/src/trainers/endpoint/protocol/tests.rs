@@ -15,7 +15,7 @@ fn turn_with_template(protocol: Protocol, body: Value, revision: &str) -> Result
     };
     Turn::new(
         protocol,
-        &json!({"model":"example","step":12,"template_revision":revision}),
+        &json!({"model":"example","step":12,"template_revision":revision,"stop_token_ids":[42]}),
         &grant,
         &body,
         "demo",
@@ -258,6 +258,19 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
     assert_eq!(message["content"], "answer");
     assert_eq!(message["reasoning_content"], "plan");
     assert_eq!(t.end(&reply).len(), 2);
-    group["samples"][0]["parsed"] = json!(false);
-    assert!(t.finish(&group).is_err());
+    let mut batch = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"n":2,"stop":"custom"}),
+        "inkling2@1",
+    )
+    .unwrap();
+    assert_eq!(batch.request["stop"], json!(["custom", 42]));
+    let mut bad = group["samples"][0].clone();
+    bad["parsed"] = json!(false);
+    bad["text"] = json!("private");
+    group["samples"].as_array_mut().unwrap().push(bad);
+    let result = batch.finish(&group).unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], "answer");
+    assert_eq!(result["choices"][1]["message"]["content"], "");
+    assert_eq!(batch.answers.len(), 2);
 }

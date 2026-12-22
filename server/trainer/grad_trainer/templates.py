@@ -1305,9 +1305,9 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
     answer = ""
     remaining = body
     prefix = "<|message_model|>"
-    if not terminated and body == prefix:
-        return _message(""), True
     name, marker, _ = body.removeprefix(prefix).partition("<|content_")
+    if not terminated and body.startswith(prefix) and not marker and "<|" not in name:
+        return {**_message(""), **({"name": name} if name else {})}, True
     if not body.startswith(prefix) or not marker or "<|" in name:
         return _message(body), False
     for channel in ("thinking", "text"):
@@ -1320,13 +1320,13 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
                     "<|content_text|>", "<|content_thinking|>", "<|content_model_end_sampling|>")
         if (terminated and not end) or any(tag in value for tag in controls):
             return _message(body), False
-        if end and not value and (channel == "thinking" or reasoning):
+        if end and not value and channel == "thinking":
             return _message(body), False
         if channel == "thinking":
             reasoning = value
         else:
             answer = value
-    if remaining and not (not terminated and reasoning and remaining == prefix + name):
+    if remaining and not (not terminated and reasoning and (prefix + name).startswith(remaining)):
         return _message(body), False
     message = _message(answer, reasoning)
     if name:

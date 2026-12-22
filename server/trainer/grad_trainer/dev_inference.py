@@ -259,6 +259,7 @@ def generate(
     tok = loaded.tokenizer
     ids = tok.encode(rendered.text, add_special_tokens=False)
     if loaded.context_tokens is None:
+        max_tokens = min(max_tokens, CONTEXT_TOKENS - 1)
         ids = ids[-(CONTEXT_TOKENS - max_tokens) :]
     else:
         remaining = loaded.context_tokens - len(ids)
@@ -271,25 +272,27 @@ def generate(
     input_ids = torch.tensor([ids], dtype=torch.long, device=getattr(loaded.model, "device", None))
     sampling = {"do_sample": True, "temperature": temperature, "top_k": 0, "top_p": 1.0} if temperature > 0 else {"do_sample": False}
     inkling = loaded.template_revision == "inkling2@1"
-    stops = end_of_turn_ids(tok, loaded.template_revision) if inkling else []
+    native = end_of_turn_ids(tok, loaded.template_revision) if inkling else []
+    stops = list(dict.fromkeys(i for i in [*native, tok.eos_token_id] if i is not None))
     torch.manual_seed(seed)
     with torch.no_grad():
         out = loaded.model.generate(
             input_ids=input_ids,
             attention_mask=torch.ones_like(input_ids),
             max_new_tokens=max_tokens,
-            eos_token_id=stops or tok.eos_token_id,
+            eos_token_id=(stops or None) if inkling else tok.eos_token_id,
             pad_token_id=tok.pad_token_id,
             **sampling,
         )
     new = out[0, len(ids) :].tolist()
-    stop_at = next((i for i, token in enumerate(new) if token in (stops or [tok.eos_token_id])), None)
+    stop_at = next((i for i, token in enumerate(new) if token in stops), None)
     if stop_at is not None:
         new = new[:stop_at + 1]
     if inkling:
-        message, parsed = parse_assistant(decode_raw(tok, new), loaded.template_revision)
+        visible = new[:-1] if new and new[-1] == tok.eos_token_id and new[-1] not in native else new
+        message, parsed = parse_assistant(decode_raw(tok, visible), loaded.template_revision)
         if not parsed:
-            raise InferenceRequestError(502, "invalid_model_output", "Could not separate Inkling response channels.")
+            message = {"role": "assistant", "content": ""}
     else:
         text = tok.decode(new[:stop_at], skip_special_tokens=True)
         message = {"role": "assistant", "content": text}

@@ -652,8 +652,12 @@ class InklingTemplateTests(unittest.TestCase):
         self.assertEqual(parse_assistant(raw.replace("Hello", literal), revision),
                          (dict(message, content=literal), True))
         self.assertFalse(parse_assistant(raw.replace("plan", ""), revision)[1])
-        self.assertFalse(parse_assistant(raw.replace("Hello", ""), revision)[1])
+        self.assertEqual(parse_assistant(raw.replace("Hello", ""), revision), (dict(message, content=""), True))
+        self.assertEqual(parse_assistant("<|message_model|>Ada", revision),
+                         (dict(role="assistant", name="Ada", content=""), True))
         named = raw.replace("<|message_model|>", "<|message_model|>Ada")
+        self.assertEqual(parse_assistant(named.split("<|content_text|>")[0][:-1], revision),
+                         (dict(message, name="Ada", content=""), True))
         quoted = "<|message_model|><|content_text|>Quote </think> here<|end_message|>" + stop
         for sample, expected in (
             (named, dict(message, name="Ada")),

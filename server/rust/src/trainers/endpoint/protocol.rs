@@ -164,6 +164,18 @@ impl Turn {
         // final parsed message can separate reasoning from answer text.
         let inkling = trainer["template_revision"] == "inkling2@1"
             || trainer["model"] == "thinkingmachines/inkling-2-mini";
+        if inkling {
+            if let (Some(stops), Some(native)) = (
+                request.get_mut("stop").and_then(Value::as_array_mut),
+                trainer["stop_token_ids"].as_array(),
+            ) {
+                for id in native {
+                    if !stops.contains(id) {
+                        stops.push(id.clone());
+                    }
+                }
+            }
+        }
         let defer = inkling
             || starts_in_think
             || request["stop"]
@@ -209,15 +221,14 @@ impl Turn {
             .enumerate()
         {
             outputs += trajectory::count(&sample["tokens"])?;
-            if self.inkling && (sample["parsed"] == false || !sample["message"].is_object()) {
-                return Err(Problem::new(
-                    StatusCode::BAD_GATEWAY,
-                    "invalid_model_output",
-                    "Invalid model output",
-                    "Could not separate Inkling response channels.",
-                ));
-            }
-            let answer = answer::normalize(self, sample);
+            // Marker-free fallback text can contain private reasoning. Preserve
+            // the other choices and trajectory without echoing that raw text.
+            let answer =
+                if self.inkling && (sample["parsed"] == false || !sample["message"].is_object()) {
+                    json!({"role":"assistant","content":""})
+                } else {
+                    answer::normalize(self, sample)
+                };
             let reason = if answer["tool_calls"]
                 .as_array()
                 .is_some_and(|tools| !tools.is_empty())

@@ -187,7 +187,15 @@ class ServiceTests(TorchCase):
         self.assertEqual(reply["choices"][0]["message"],
                          {"role": "assistant", "content": "answer", "reasoning_content": "plan"})
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
-        self.assertEqual(model.generate.call_args.kwargs["eos_token_id"], [4])
+        self.assertEqual(model.generate.call_args.kwargs["eos_token_id"], [4, 9])
+        tokenizer.encode.side_effect = [[1], [4]]
+        model.generate.return_value = torch.tensor([[1, 2, 9, 3]])
+        tokenizer.decode.return_value = "<|message_model|><|content_text|>Hi<|end_message|>"
+        reply = dev_inference.Service(store, local=True).chat(
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}]}, None)
+        self.assertEqual(tokenizer.decode.call_args.args[0], [2])
+        self.assertEqual(reply["usage"]["completion_tokens"], 2)
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
 
     def test_local_generation_uses_the_exported_effort(self) -> None:
         from unittest.mock import Mock
