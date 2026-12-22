@@ -126,7 +126,7 @@ export const ArtifactImportStatusValues = ["queued", "running", "completed", "fa
 
 export interface ArtifactProvenance {
   /** Project of the producing run or trainer at artifact creation. Unset for external models. */
-  sourceProjectId?: string | null | undefined;
+  projectId?: string | null | undefined;
   /** run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */
   source: "run" | "trainer" | "upload" | "import";
   /** source=run: the run that trained it. */
@@ -387,7 +387,7 @@ export interface CreateTrainerEndpointTokenRequest {
 
 /** Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding. */
 export interface CreateTrainerRequest {
-  /** Workspace project name. Required when several projects exist. */
+  /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
   /** A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
@@ -1624,7 +1624,7 @@ export interface PlanEvalResponse {
 }
 
 export interface PlanRunRequest {
-  /** Workspace project name. Required when several projects exist. */
+  /** Workspace project slug. Required when several projects exist. */
   project?: string | null | undefined;
   /** Dataset to train on. The run pins its current version. */
   dataset: string;
@@ -1719,7 +1719,7 @@ export interface Project {
 }
 
 export interface ProjectList {
-  /** The requested name when Grad applied the case-insensitive name filter. */
+  /** The requested slug when Grad applied the name filter. */
   matchedName?: string | undefined;
   projects: Array<Project>;
 }
