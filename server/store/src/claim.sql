@@ -5,7 +5,7 @@ WITH claimed AS (
       billed_through=CASE WHEN $5 THEN billed_through ELSE 0 END,
       billed_at=CASE WHEN $5 THEN billed_at END,
       billed_cost=CASE WHEN $5 THEN billed_cost ELSE 0 END
-    WHERE id=$4 RETURNING *
+    WHERE id=$4 RETURNING *,{claim_columns}
 ), run AS (
     UPDATE grad_runs r SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0,
        current_step=coalesce((SELECT max(step) FROM grad_artifacts WHERE kind='checkpoint' AND run_id=r.id
@@ -28,7 +28,8 @@ SELECT jsonb_build_object(
         WHERE run_id=r.id AND kind='checkpoint' AND expired_at IS NULL AND (expires_at IS NULL OR expires_at>now())
         ORDER BY step DESC,attempt DESC LIMIT 1),
     'price_per_million_tokens',r.price_per_million_tokens,'max_cost_usd',CASE WHEN r.max_cost_usd IS NOT NULL THEN
-        greatest(0,r.max_cost_usd-r.billed_tokens*r.price_per_million_tokens/1000000) END,'import',NULL,'eval',NULL), j.max_attempts, a.storage_key
+        greatest(0,r.max_cost_usd-r.billed_tokens*r.price_per_million_tokens/1000000) END,'import',NULL,'eval',NULL), j.max_attempts, a.storage_key,
+    j.claim_kind, j.claim_attempt, j.claim_wait
 FROM claimed j JOIN snapshot r USING(id)
 LEFT JOIN grad_artifacts a ON a.workspace_id=j.workspace_id AND a.kind='release'
     AND a.id=r.resolved_config->'base_artifact'->>'id'

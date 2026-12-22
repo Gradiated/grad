@@ -222,7 +222,9 @@ impl Store {
                 &[&id,&report["summary"],&report["gate"],&report["total_cost_usd"].as_f64().unwrap_or(0.),&scored_version]).await?;
         }
         let finished = tx.query(&format!("UPDATE grad_jobs SET status=$2,last_error=$3,worker_id=NULL,lease_expires_at=NULL,updated_at=now(),
-            finished_at=CASE WHEN $2 IN ('completed','failed','cancelled') THEN now() END WHERE id=$1{}", outcomes::returning()),
+            payload=CASE WHEN $2='queued' THEN payload||{} ELSE payload END,
+            finished_at=CASE WHEN $2 IN ('completed','failed','cancelled') THEN now() END WHERE id=$1{}",
+            crate::timing::CLAIMABLE, outcomes::returning()),
             &[&id,&status,&error]).await?;
         let mut done = Finished::read(&finished, Failure::JobError)?;
         if matches!(status, "completed" | "failed" | "cancelled") {

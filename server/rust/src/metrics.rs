@@ -13,8 +13,9 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use grad_store::{
     billing::UsageBacklog,
     metrics::{
-        Histogram, JobOutcomes, Queries, Snapshot, CHECKPOINT_REASONS, JOB_DURATION_BUCKETS,
-        JOB_ERROR_CODES, REACHABLE_OUTCOMES, STATES,
+        Histogram, JobOutcomes, JobTimings, Queries, Snapshot, CHECKPOINT_REASONS,
+        CLAIM_LATENCY_BUCKETS, JOB_DURATION_BUCKETS, JOB_ERROR_CODES, KINDS, REACHABLE_OUTCOMES,
+        STATES,
     },
     Store,
 };
@@ -827,6 +828,45 @@ fn query_metrics(body: &mut String, queries: &Queries) {
     );
 }
 
+/// Every kind starts at 0, so a replica exports grad_job_attempts_total
+/// before its first claim and `rate()` sees it.
+fn with_zero_timings(mut timings: JobTimings) -> JobTimings {
+    for kind in KINDS {
+        timings.attempts.entry(kind.into()).or_default();
+        timings
+            .claim_latency
+            .entry(kind.into())
+            .or_insert_with(|| Histogram::new(CLAIM_LATENCY_BUCKETS));
+    }
+    timings
+}
+
+fn timing_metrics(body: &mut String, timings: &JobTimings) {
+    family(
+        body,
+        "grad_job_claim_latency_seconds",
+        "histogram",
+        "Time from a job becoming claimable (created, or unblocked or resumed before any claim) to its first claim.",
+    );
+    for (kind, latency) in &timings.claim_latency {
+        let labels = format!("kind=\"{}\"", label(kind));
+        histogram(body, "grad_job_claim_latency_seconds", &labels, latency);
+    }
+    family(
+        body,
+        "grad_job_attempts_total",
+        "counter",
+        "Job attempts started (claims).",
+    );
+    for (kind, count) in &timings.attempts {
+        let _ = writeln!(
+            body,
+            "grad_job_attempts_total{{kind=\"{}\"}} {count}",
+            label(kind)
+        );
+    }
+}
+
 fn price_metrics(body: &mut String, age: Option<Duration>) {
     gauge(body, "grad_price_list_confirmed", u8::from(age.is_some()));
     // A replica that cannot price work must never look freshest in max(age).
@@ -884,6 +924,10 @@ async fn scrape(State(state): State<Arc<Metrics>>, headers: HeaderMap) -> Respon
     query_metrics(&mut body, &grad_store::metrics::queries());
     rejection_metrics(&mut body, &state.store.queue_rejections());
     checkpoint_metrics(&mut body, grad_store::metrics::checkpoints());
+    timing_metrics(
+        &mut body,
+        &with_zero_timings(grad_store::metrics::job_timings()),
+    );
     let health = &state.health;
     gauge(
         &mut body,
@@ -1175,6 +1219,33 @@ mod tests {
             "grad_db_query_errors_total 2",
             "# TYPE grad_db_queries_cancelled_total counter",
             "grad_db_queries_cancelled_total 4",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "{line} missing from {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn timings_start_at_zero_with_the_typescript_help() {
+        let mut body = String::new();
+        timing_metrics(&mut body, &with_zero_timings(JobTimings::default()));
+        // Per kind: 13 bounds, +Inf, _sum and _count, then the counter. Each
+        // family: HELP and TYPE.
+        assert_eq!(body.lines().count(), 6 * 17 + 2 * 2);
+        for kind in KINDS {
+            let line = format!(r#"grad_job_attempts_total{{kind="{kind}"}} 0"#);
+            assert!(body.lines().any(|l| l == line), "{line} missing");
+        }
+        for line in [
+            r#"grad_job_claim_latency_seconds_bucket{kind="sync",le="86400"} 0"#,
+            // The TypeScript server timed this from creation, which counted a
+            // run blocked on a label eval or sitting cancelled as waiting.
+            "# HELP grad_job_claim_latency_seconds Time from a job becoming claimable \
+             (created, or unblocked or resumed before any claim) to its first claim.",
+            // The TypeScript server's help, word for word.
+            "# HELP grad_job_attempts_total Job attempts started (claims).",
         ] {
             assert!(
                 body.lines().any(|l| l == line),

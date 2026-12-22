@@ -6,7 +6,9 @@ use crate::{
     outcomes::{self, Failure, Finished},
     page::Filter,
     queue::job_blob,
-    text, workspace_key, RunQuery, Store, StoreError,
+    text,
+    timing::{self, Timed},
+    workspace_key, RunQuery, Store, StoreError,
 };
 use serde_json::{json, Value};
 
@@ -309,14 +311,20 @@ impl Store {
         }
         // Pin the readable version per attempt, including retries. Keep it
         // outside the public source descriptor and any continuation job.
-        let row=tx.query_one("UPDATE grad_jobs j SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
+        let row=tx.query_one(&format!("UPDATE grad_jobs j SET status='running',attempt=attempt+(NOT $5::bool)::int,worker_id=$1,worker_key=$2,
               payload=CASE WHEN NOT $5 AND payload->'source'->>'kind'='provider' THEN payload||jsonb_build_object(
                 'source_version',$6::int)
                 ELSE payload END,
               lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
-             WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload",
+             WHERE id=$4 RETURNING id,workspace_id,attempt,to_jsonb(lease_expires_at),payload,{}",timing::columns("j")),
              &[&worker,&key,&lease,&id,&replay,&pin]).await?;
+        let timed = if replay {
+            Timed::default()
+        } else {
+            Timed::claim(&row)?
+        };
         outcomes::commit(tx, done).await?;
+        timed.record();
         let id: &str = row.try_get(0)?;
         let ws: &str = row.try_get(1)?;
         let attempt: i32 = row.try_get(2)?;
