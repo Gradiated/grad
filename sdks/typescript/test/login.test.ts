@@ -1,6 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { PassThrough } from "node:stream";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
@@ -118,28 +119,31 @@ const fakeChild = () => ({
   unref: vi.fn(), kill: vi.fn(), stdio: [], stdin: new PassThrough(), stdout: new PassThrough(),
 });
 
-it("keeps the packaged lookup independent of application transpiler helpers", async () => {
+it("keeps the packaged lookup independent of application transpiler helpers", { timeout: 120_000 }, async () => {
   const ts = await import("typescript");
   const root = mkdtempSync(join(tmpdir(), "grad-transpile-"));
-  const dist = join(root, "dist");
   try {
-    mkdirSync(dist);
-    writeFileSync(join(root, "package.json"), JSON.stringify({ type: "module" }));
-    copyFileSync(new URL("../embed-lookup-program.mjs", import.meta.url), join(root, "embed-lookup-program.mjs"));
-    for (const name of ["cli-lookup", "lookup-program"]) {
-      const source = readFileSync(new URL(`../src/${name}.ts`, import.meta.url), "utf8");
-      writeFileSync(join(dist, name + ".js"), ts.transpileModule(source, {
-        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    // Pack from clean sources so a previous build cannot mask a broken prepack.
+    const sdk = fileURLToPath(new URL("../", import.meta.url));
+    for (const name of ["package.json", "tsconfig.json", "tsconfig.build.json", "src", "embed-lookup-program.mjs"]) {
+      cpSync(join(sdk, name), join(root, name), { recursive: true });
+    }
+    symlinkSync(join(sdk, "node_modules"), join(root, "node_modules"), "junction");
+    execSync("npm pack --offline --ignore-scripts=false --silent", { cwd: root, timeout: 90_000 });
+    const archive = readdirSync(root).find(name => name.endsWith(".tgz"));
+    if (!archive) throw new Error("npm pack produced no SDK archive");
+    execFileSync("tar", ["-xf", archive], { cwd: root });
+
+    // A loader may lower async functions to calls to a module-scoped __awaiter.
+    const dist = join(root, "package", "dist");
+    for (const name of ["cli-lookup.js", "lookup-program.js"]) {
+      const file = join(dist, name);
+      writeFileSync(file, ts.transpileModule(readFileSync(file, "utf8"), {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2016 },
       }).outputText);
     }
-    execFileSync(process.execPath, ["embed-lookup-program.mjs"], { cwd: root });
-    const packaged = readFileSync(join(dist, "lookup-program.js"), "utf8");
-    // A loader may lower async functions to calls to a module-scoped __awaiter.
-    const transformed = ts.transpileModule(packaged, {
-      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2016 },
-    }).outputText;
     const program = execFileSync(process.execPath, ["--input-type=module", "-"], {
-      cwd: root, input: transformed + "\nprocess.stdout.write(lookupProgram);",
+      cwd: dist, input: 'import { lookupProgram } from "./lookup-program.js"; process.stdout.write(lookupProgram);',
     });
     const cwd = join(root, "checkout");
     const bin = join(root, "installed");
