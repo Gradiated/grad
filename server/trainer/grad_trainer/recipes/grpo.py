@@ -174,6 +174,15 @@ def _apply_system_prompt(messages: list[dict[str, Any]], system_prompt: str | No
     return [{"role": "system", "content": system_prompt}] + messages
 
 
+def answer_text(reply: str, *, in_reasoning: bool) -> str:
+    """The answer in a sampled reply: what follows ``</think>``, or nothing when the reply ran
+    out of tokens while reasoning. ``in_reasoning``: the prompt already opened ``<think>``, as
+    Qwen3.5+ templates do, so the reply has no opening tag."""
+    if not in_reasoning and not reply.lstrip().startswith("<think>"):
+        return reply
+    return reply.partition("</think>")[2].lstrip()
+
+
 class GRPOTask(TorchTask):
     kind = "grpo"
     artifact_format = "peft_lora"
@@ -270,8 +279,17 @@ class GRPOTask(TorchTask):
             if len(prompt_ids) > budget:
                 prompt_ids = prompt_ids[-budget:]
                 self.truncated += 1
-            out.append({"prompt_ids": prompt_ids, "reference": ref})
+            in_reasoning = rendered.segments[-1].text.endswith("<think>\n")
+            out.append({"prompt_ids": prompt_ids, "reference": ref, "in_reasoning": in_reasoning})
         return out
+
+    def _reward(self, item: dict[str, Any], reply: str) -> float:
+        """Scores the answer alone, as evals do; a reference with its own ``<think>`` is compared
+        to the whole reply."""
+        ref = item["reference"]
+        if ref is None or "<think>" not in ref:
+            reply = answer_text(reply, in_reasoning=item["in_reasoning"])
+        return float(self.score_fn(reply, ref))
 
     # -- loop protocol ----------------------------------------------------------------------
     def num_train_items(self) -> int:
@@ -348,13 +366,12 @@ class GRPOTask(TorchTask):
         metered_tokens = 0
 
         for item, prompt_ids, group in zip(items, prompts, groups):
-            ref = item["reference"]
             rewards: list[float] = []
             for sample in group:
                 comp_tokens = sample["tokens"]
                 all_lengths.append(len(comp_tokens))
                 metered_tokens += len(prompt_ids) + len(comp_tokens)
-                r = float(self.score_fn(sample["text"], ref))
+                r = self._reward(item, sample["text"])
                 rewards.append(r)
                 all_rewards.append(r)
 
@@ -452,7 +469,7 @@ class GRPOTask(TorchTask):
         lengths: list[int] = []
         for item, group in zip(self.eval_items, groups):
             sample = group[0]
-            rewards.append(float(self.score_fn(sample["text"], item["reference"])))
+            rewards.append(self._reward(item, sample["text"]))
             lengths.append(len(sample["tokens"]))
         mean_reward = sum(rewards) / len(rewards)
         pass_at_1 = sum(1 for r in rewards if r >= 1.0 - 1e-9) / len(rewards)
