@@ -101,7 +101,8 @@ the pool instead of being torn down: a new connection's TCP and TLS handshakes c
 than a whole router deadline, so tearing one down could make every later call time out too."""
 
 MAX_DRAINING = 8
-"""Requests per pool that may run past their deadline at once. The rest stop at it."""
+"""Requests per slot group that may drain past their deadline. Each handle has separate
+inference and metadata groups, so up to 2 * MAX_DRAINING requests can drain per handle."""
 
 STALE_CONNECTION_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)
 """What a request on a pooled connection the server already closed fails with (it answers

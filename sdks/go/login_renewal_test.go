@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -303,9 +304,34 @@ func TestExpiredReplacementKeepsUsableGrant(t *testing.T) {
 	}
 }
 
+func TestLoginConfigAlias(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	path := DefaultConfigPath(nil)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(home, "alias")
+	if err := os.Symlink(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	if isCLIConfig(alias) {
+		t.Fatal("broken link accepted")
+	}
+	copy := filepath.Join(home, "copy")
+	for _, file := range []string{path, copy} {
+		if err := os.WriteFile(file, []byte("{}"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !isCLIConfig(alias) || isCLIConfig(copy) {
+		t.Fatal("only aliases of the CLI file should qualify for login")
+	}
+}
+
 func TestLoginLocalFailuresAfterConfirmation(t *testing.T) {
 	out := &loginOutput{confirmedAt: time.Now()}
-	for _, err := range []error{context.DeadlineExceeded, io.ErrClosedPipe} {
+	for _, err := range []error{context.DeadlineExceeded, io.ErrClosedPipe, exec.ErrWaitDelay} {
 		if _, _, got := loginResult(out, err); got != errTemporaryLogin {
 			t.Fatal("local failures should preserve a usable grant")
 		}

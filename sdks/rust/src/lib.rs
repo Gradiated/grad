@@ -233,8 +233,7 @@ impl ClientBuilder {
         if !self.login_token {
             config::refuse_login_tokens(resolved.api_key.as_deref())?;
         }
-        // Parse with the same separator as the request, including after dot segments.
-        let base = config::validate_base_url(&format!("{}/", resolved.base_url))?;
+        let base = config::request_base_url(&resolved.base_url)?;
         let http = transport::build_http(
             self.connect_timeout.unwrap_or(Duration::from_secs(10)),
             self.read_timeout.unwrap_or(Duration::from_secs(120)),
@@ -332,7 +331,7 @@ impl Client {
     /// Use this base URL.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         let url = config::normalize_base_url(&url.into());
-        match config::validate_base_url(&format!("{url}/")) {
+        match config::request_base_url(&url) {
             Ok(base) => {
                 // A profile key or CLI login token/refresher stays bound to the server it was configured for.
                 if url != self.resolved.base_url {
@@ -551,6 +550,17 @@ mod tests {
         let dbg = format!("{:?} {:?}", c, c.resolved_config());
         assert!(!dbg.contains("grad_super_secret"), "{}", dbg);
         assert!(dbg.contains("REDACTED"));
+    }
+
+    #[test]
+    fn invalid_base_url_reports_the_input_without_a_request_separator() {
+        for url in ["localhost:8080", "https://example.test?query"] {
+            let client = Client::builder().ignore_env(true).ignore_config_file(true);
+            let error = client.base_url(url).build().unwrap_err().to_string();
+            assert!(error.contains(&format!("'{url}'")), "{error}");
+            let updated = Client::new().with_base_url(url);
+            assert_eq!(updated.transport.deferred.as_deref(), Some(error.as_str()));
+        }
     }
 
     #[test]

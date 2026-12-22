@@ -245,6 +245,22 @@ func cliConfigPath(getenv func(string) string) string {
 	return filepath.Join(home, ".config", "gradiated", "config.json")
 }
 
+func isCLIConfig(path string) bool {
+	cli := cliConfigPath(nil)
+	if cli == "" || path == "" {
+		return false
+	}
+	if path == cli {
+		return true
+	}
+	file, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	other, err := os.Stat(cli)
+	return err == nil && os.SameFile(file, other)
+}
+
 func readProfile(path, profile string, explicitFile, explicitProfile bool) (configProfile, error) {
 	if path == "" {
 		return configProfile{}, nil
@@ -395,7 +411,7 @@ func NewClient(opts ...Option) *Client {
 	var rejectLogin func(string)
 	session, _ := fileProf.Session.(string)
 	session = strings.TrimSpace(session)
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && path == cliConfigPath(nil) {
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && isCLIConfig(path) {
 		login, rejectLogin = cliLogin(baseURL, fileProf.Name, session)
 	}
 	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {

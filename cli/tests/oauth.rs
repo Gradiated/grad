@@ -1993,6 +1993,23 @@ fn sdk_credential_matches_the_once_normalized_profile_path() {
 }
 
 #[test]
+fn sdk_credential_distinguishes_config_io_from_missing_or_invalid_profiles() {
+    let sb = Sandbox::new("sdk-profile-io");
+    let path = sb.config_path();
+    let issue = || {
+        let out = sdk_grant(&sb, "session-a", "https://training.example");
+        assert!(out.stdout.is_empty());
+        out.status.code()
+    };
+    assert_eq!(issue(), Some(1));
+    std::fs::create_dir_all(&path).unwrap();
+    assert_eq!(issue(), Some(6));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    assert_eq!(issue(), Some(1));
+}
+
+#[test]
 fn sdk_credential_distinguishes_outages_from_refusals() {
     #[track_caller]
     fn check(reply: impl Fn() -> Reply + Send + Sync + 'static, replace: bool, exit: i32) {

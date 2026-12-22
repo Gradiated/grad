@@ -223,6 +223,16 @@ class HelperTests(unittest.TestCase):
             custom = resolve_config(env={"XDG_CONFIG_HOME": other}, require_key=False)
             self.assertIsNone(custom.login_session)
 
+    @unittest.skipUnless(os.name == "posix", "requires symlinks")
+    def test_login_accepts_an_alias_of_the_cli_config(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"XDG_CONFIG_HOME": home}, clear=True):
+            path = Path(home) / "gradiated/config.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps({"profiles": {"default": {"oauth_session_id": "fixture-session"}}}))
+            alias = Path(home) / "alias.json"
+            alias.symlink_to(path)
+            self.assertEqual(resolve_config(config_path=alias).login_session, "fixture-session")
+
     def test_passwd_home_is_only_a_fallback_for_saved_keys(self):
         with (
             tempfile.TemporaryDirectory() as home,

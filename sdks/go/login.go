@@ -378,7 +378,7 @@ func loginResult(out *loginOutput, err error) (string, time.Time, error) {
 		}
 		return "", time.Time{}, loginError()
 	}
-	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
+	if err != nil {
 		// Local wait, read or timeout failure. No CLI refusal was received.
 		return "", time.Time{}, errTemporaryLogin
 	}
@@ -386,7 +386,7 @@ func loginResult(out *loginOutput, err error) (string, time.Time, error) {
 		Token string `json:"access_token"`
 		TTL   int    `json:"expires_in"`
 	}
-	if err != nil || json.Unmarshal(out.data.Bytes(), &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > maxLoginTTL {
+	if json.Unmarshal(out.data.Bytes(), &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > maxLoginTTL {
 		return "", time.Time{}, loginError()
 	}
 	return grant.Token, out.confirmedAt.Add(time.Duration(grant.TTL) * time.Second), nil

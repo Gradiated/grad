@@ -639,6 +639,18 @@ func hasAuthorization(headers ...http.Header) bool {
 	return false
 }
 
+func workspaceKeyError() error {
+	return &GradError{Code: "api_key_required", Message: "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY."}
+}
+
+// CheckWorkspaceKey reports a training-only login before inference fallback handling.
+func (t *Transport) CheckWorkspaceKey() error {
+	if t.login != nil && t.apiKey == "" && !hasAuthorization(t.header) {
+		return workspaceKeyError()
+	}
+	return nil
+}
+
 // send performs retries and same-origin redirects. On success the caller owns a.resp.Body and must call a.cancel.
 // When streaming, the per-attempt timer stops once headers arrive.
 func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOptions, streaming bool) (*attempt, error) {
@@ -689,7 +701,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			route, underRoot := strings.CutPrefix(destination.EscapedPath(), t.loginRoot)
 			if o.workspaceKey || !underRoot || strings.HasPrefix(route, "api/") || strings.HasPrefix(route, "v1/systemone") ||
 				(redirects > 0 && !allowsLoginRedirect(route)) {
-				return nil, &GradError{Code: "api_key_required", Message: "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY."}
+				return nil, workspaceKeyError()
 			}
 			fresh, err := t.login(ctx, rejected)
 			if err != nil {

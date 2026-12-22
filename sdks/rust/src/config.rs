@@ -545,8 +545,17 @@ pub fn is_loopback(base_url: &str) -> bool {
 
 /// Validate a base URL: absolute `http`/`https` with a host.
 pub fn validate_base_url(url: &str) -> Result<reqwest::Url> {
-    let trimmed = url.trim();
-    let parsed = reqwest::Url::parse(trimmed).map_err(|e| {
+    parse_base_url(url.trim(), url.trim())
+}
+
+// Parse the same separator used by requests (including after dot segments),
+// but quote the user's base URL in errors and suggestions.
+pub(crate) fn request_base_url(url: &str) -> Result<reqwest::Url> {
+    parse_base_url(&format!("{url}/"), url)
+}
+
+fn parse_base_url(input: &str, trimmed: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(input).map_err(|e| {
         let hint = if !trimmed.contains("://") {
             format!(" (did you mean http://{}?)", trimmed)
         } else {
@@ -577,6 +586,13 @@ pub fn validate_base_url(url: &str) -> Result<reqwest::Url> {
 /// Resolve the configuration from arguments, environment and config file.
 pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
     Ok(resolve_with_login(inputs)?.0)
+}
+
+fn is_cli_config(path: &Path) -> bool {
+    let Some(cli) = ConfigFile::default_path() else {
+        return false;
+    };
+    path == cli || matches!((path.canonicalize(), cli.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 pub(crate) fn resolve_with_login(
@@ -679,7 +695,7 @@ pub(crate) fn resolve_with_login(
     // Only the CLI's own config can designate a login. Never borrow a
     // session across servers or override an explicitly anonymous client.
     let login = if api_key_source == Source::Unset
-        && config_path == ConfigFile::default_path()
+        && config_path.as_deref().is_some_and(is_cli_config)
         && normalize_base_url(profile_url.as_deref().unwrap_or(DEFAULT_BASE_URL)) == base_url
     {
         profile.and_then(|p| {

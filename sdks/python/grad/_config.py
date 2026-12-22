@@ -40,6 +40,16 @@ def _cli_config_path(env: Mapping[str, str]) -> Path | None:
     return Path(home) / ".config" / "gradiated" / "config.json" if home else None
 
 
+def _is_cli_config(path: Path) -> bool:
+    cli_path = _cli_config_path(os.environ)
+    if cli_path is None:
+        return False
+    try:
+        return path == cli_path or path.samefile(cli_path)
+    except OSError:
+        return False
+
+
 def default_config_path(env: Mapping[str, str] | None = None) -> Path:
     """Location of the grad config file for this environment."""
     env = os.environ if env is None else env
@@ -243,7 +253,7 @@ def resolve_config(
     # The CLI inherits the process environment, even when the SDK was given
     # a custom mapping. Only select a session the helper can actually read.
     session = None
-    if same_owner and resolved_key is None and path == _cli_config_path(os.environ):
+    if same_owner and resolved_key is None and _is_cli_config(path):
         session = _opt_str(entry, "oauth_session_id")
     if not resolved_key:
         if not session and require_key and resolved_key is None and not is_loopback(normalized):

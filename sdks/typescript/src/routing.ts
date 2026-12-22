@@ -125,7 +125,8 @@ export class Router<M extends string = string> {
 
   /**
    * Choose a model for your provider request or message list. Invalid input throws
-   * `RouterInputError`. Router failures fall back with `fallback: true` unless `strict`.
+   * `RouterInputError`. A training-only login raises `api_key_required`.
+   * Router failures fall back with `fallback: true` unless `strict`.
    */
   async select<Input extends RouterInput>(input: Input, options?: RouterSelectOptions<M>): Promise<RouterSelection<M>>;
   async select(input: object, options: RouterSelectOptions<M> & { format: "gemini" }): Promise<RouterSelection<M>>;
@@ -162,6 +163,7 @@ export class Router<M extends string = string> {
         deadline,
       );
     } catch (error) {
+      if (error instanceof GradError && error.code === "api_key_required") throw error;
       if (usedInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
       if (options.strict && error instanceof ContractMismatch) throw error;
       const why = reason(error);
@@ -240,6 +242,8 @@ export class Router<M extends string = string> {
           return info;
         },
         (error: unknown) => {
+          // A cached service failure would hide the credential error on later calls.
+          if (error instanceof GradError && error.code === "api_key_required") throw error;
           this.#failed = { reason: reason(error), at: Date.now() };
           throw error;
         },

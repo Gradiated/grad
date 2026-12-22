@@ -70,6 +70,19 @@ func TestCLILogin(t *testing.T) {
 		}
 		return ""
 	}))
+	for _, router := range []*grad.RouterHandle[string]{
+		c.Router("acme/model", grad.RouterOptions{Fallback: "a", Candidates: []string{"a", "b"}}),
+		c.Router("model", grad.RouterOptions{Fallback: "a"}),
+		c.Router("model", grad.RouterOptions{}),
+	} {
+		for _, strict := range []bool{false, true} {
+			pick, err := router.Select(context.Background(), routerMessages, &grad.SelectOptions{Strict: strict})
+			var failure *grad.GradError
+			if pick != nil || !errors.As(err, &failure) || failure.Code != "api_key_required" {
+				t.Fatalf("router masked missing workspace key: pick=%v err=%v", pick, err)
+			}
+		}
+	}
 	model, err := c.Model("acme/model")
 	if err != nil {
 		t.Fatal(err)

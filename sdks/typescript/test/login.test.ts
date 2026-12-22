@@ -736,6 +736,16 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
     writeFileSync(join(home, "exchange"), "guard");
     const client = new Grad({ fetch, maxRetries: 0 });
     expect((await client.config()).apiKeySource).toBe("login");
+    for (const router of [
+      client.router("acme/model", { fallback: "a", candidates: ["a", "b"] }),
+      client.router("model", { fallback: "a" }),
+      client.router("model"),
+    ]) {
+      for (const strict of [false, true]) {
+        await expect(router.select([{ role: "user", content: "hello" }], { strict }))
+          .rejects.toMatchObject({ code: "api_key_required" });
+      }
+    }
     await expect(client.model("acme/model").versions()).rejects.toMatchObject({ code: "api_key_required" });
     expect(seen).toEqual([]);
     expect(readFileSync(join(home, "exchange"), "utf8")).toBe("guard");

@@ -139,36 +139,62 @@ async fn confirm_launch(
     wait_for_io(limit, move || handshake(input, output)).await?
 }
 
+enum Failure {
+    Refused,
+    Unavailable,
+}
+use Failure::{Refused, Unavailable};
+
+// Missing profiles and invalid config are definitive. A local read failure
+// doesn't establish that the saved login changed.
+fn profile_failure(err: crate::output::CliError) -> Failure {
+    if err.code == "io_error" {
+        Unavailable
+    } else {
+        Refused
+    }
+}
+
 // Rotation changes the access token without changing the login. Check both
 // sides of the network exchange so logout or profile replacement wins.
 fn saved_access(
     path: &std::path::Path,
     binding: &oauth::LoginSessionBinding,
-) -> Result<String, ()> {
+) -> Result<String, Failure> {
     let (saved, current) = oauth::saved_login(path, &binding.profile_name)
-        .map_err(|_| ())?
-        .ok_or(())?;
+        .map_err(profile_failure)?
+        .ok_or(Refused)?;
     if current.session_id != binding.session_id
         || current.base_url != binding.base_url
         || current.identity != binding.identity
     {
-        return Err(());
+        return Err(Refused);
     }
     Ok(saved)
 }
 
-pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
+pub async fn issue(global: Global, confirm: bool) -> ExitCode {
+    match exchange(global, confirm).await {
+        Ok(code) => code,
+        Err(Refused) => ExitCode::FAILURE,
+        Err(Unavailable) => ExitCode::from(crate::output::EXIT_UNAVAILABLE as u8),
+    }
+}
+
+async fn exchange(global: Global, confirm: bool) -> Result<ExitCode, Failure> {
     if !confirm || std::io::stdout().is_terminal() || oauth::has_api_key(&global) {
-        return Err(());
+        return Err(Refused);
     }
     // Require a live caller before accessing the profile. A session hint
     // from an abandoned launch cannot authorize a refresh on its own.
-    let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| ())?;
+    let id = std::env::var("GRAD_SDK_PENDING_SESSION").map_err(|_| Unavailable)?;
     let input = std::io::stdin();
     if input.is_terminal() || std::env::var_os("GRAD_SDK_SESSION").is_some() {
-        return Err(());
+        return Err(Refused);
     }
-    let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70)).await?;
+    let deadline = confirm_launch(input, std::io::stdout(), Duration::from_secs(70))
+        .await
+        .map_err(|_| Refused)?;
 
     // This one-shot helper can share the caller's terminal. Once rotation
     // starts, let the bounded exchange save the replacement even if the
@@ -177,41 +203,41 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
     let _signals = {
         use tokio::signal::unix::{signal, SignalKind};
         [
-            signal(SignalKind::interrupt()).map_err(|_| ())?,
-            signal(SignalKind::terminate()).map_err(|_| ())?,
+            signal(SignalKind::interrupt()).map_err(|_| Unavailable)?,
+            signal(SignalKind::terminate()).map_err(|_| Unavailable)?,
         ]
     };
     #[cfg(windows)]
     let _signals = (
-        tokio::signal::windows::ctrl_c().map_err(|_| ())?,
-        tokio::signal::windows::ctrl_break().map_err(|_| ())?,
+        tokio::signal::windows::ctrl_c().map_err(|_| Unavailable)?,
+        tokio::signal::windows::ctrl_break().map_err(|_| Unavailable)?,
     );
 
     // The SDK already resolved the target. An inherited URL must neither
     // replace the profile owner nor change the path by normalizing it again.
-    let requested = global.base_url.as_deref().ok_or(())?;
+    let requested = global.base_url.as_deref().ok_or(Refused)?;
     let profile = global
         .profile
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .ok_or(())?;
-    let path = grad_sdk::ConfigFile::default_path().ok_or(())?;
+        .ok_or(Refused)?;
+    let path = grad_sdk::ConfigFile::default_path().ok_or(Unavailable)?;
     let (mut token, mut binding) = oauth::saved_login(&path, profile)
-        .map_err(|_| ())?
-        .ok_or(())?;
-    let (scheme, address) = requested.split_once(':').ok_or(())?;
-    let (owner_scheme, owner_address) = binding.base_url.split_once(':').ok_or(())?;
+        .map_err(profile_failure)?
+        .ok_or(Refused)?;
+    let (scheme, address) = requested.split_once(':').ok_or(Refused)?;
+    let (owner_scheme, owner_address) = binding.base_url.split_once(':').ok_or(Refused)?;
     if id.is_empty()
         || binding.session_id.as_deref() != Some(&id)
         || !scheme.eq_ignore_ascii_case(owner_scheme)
         || address != owner_address
     {
-        return Err(());
+        return Err(Refused);
     }
-    let url = grad_sdk::config::validate_base_url(&binding.base_url).map_err(|_| ())?;
+    let url = grad_sdk::config::validate_base_url(&binding.base_url).map_err(|_| Refused)?;
     if url.scheme() != "https" && !grad_sdk::config::is_loopback(&binding.base_url) {
-        return Err(());
+        return Err(Refused);
     }
     let endpoint = format!("{}/api/auth/grad/sdk-token", binding.base_url);
     binding.refresh_deadline = Some(deadline);
@@ -222,12 +248,12 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
     let http = oauth::http_builder(grant_timeout)
         .http1_only()
         .build()
-        .map_err(|_| ())?;
+        .map_err(|_| Unavailable)?;
     // EXIT_UNAVAILABLE lets the SDK keep an unexpired grant. A logout or
     // profile switch during the request must still be a definitive refusal.
     let unavailable = || {
         saved_access(&path, &binding)?;
-        Ok(ExitCode::from(crate::output::EXIT_UNAVAILABLE as u8))
+        Err(Unavailable)
     };
     for force in [false, true] {
         match oauth::refresh_login_token(
@@ -252,8 +278,10 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
                         err.exit,
                         crate::output::EXIT_ERROR | crate::output::EXIT_UNAVAILABLE
                     ) => {}
-            Err(err) if err.exit == crate::output::EXIT_UNAVAILABLE => return unavailable(),
-            _ => return Err(()),
+            Err(err) if err.exit == crate::output::EXIT_UNAVAILABLE || err.code == "io_error" => {
+                return unavailable()
+            }
+            _ => return Err(Refused),
         }
         // A concurrent refresh can replace the bearer. Use the latest
         // saved one only while it belongs to the original login.
@@ -271,7 +299,7 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
         {
             Ok(response) => response,
             Err(err) if interrupted(&err) => return unavailable(),
-            Err(_) => return Err(()),
+            Err(_) => return Err(Refused),
         };
         if temporary_status(response.status()) {
             return unavailable();
@@ -280,15 +308,15 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
             if invalid_token(response).await {
                 continue;
             }
-            return Err(());
+            return Err(Refused);
         }
         if response.status() != reqwest::StatusCode::OK {
-            return Err(());
+            return Err(Refused);
         }
         let grant = match response.json::<Credential>().await {
             Ok(grant) => grant,
             Err(err) if interrupted(&err) => return unavailable(),
-            Err(_) => return Err(()),
+            Err(_) => return Err(Refused),
         };
         if !(1..=300).contains(&grant.expires_in)
             || !grant.access_token.starts_with("grada_")
@@ -296,11 +324,11 @@ pub async fn issue(global: Global, confirm: bool) -> Result<ExitCode, ()> {
             || grant.access_token == saved_access(&path, &binding)?
             || grant.access_token.chars().any(char::is_whitespace)
         {
-            return Err(());
+            return Err(Refused);
         }
         return Ok(write_grant(std::io::stdout().lock(), &grant));
     }
-    Err(())
+    Err(Refused)
 }
 
 // EX_IOERR is private to the helper protocol. A validated grant may be

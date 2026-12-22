@@ -144,7 +144,7 @@ type infoLoad struct {
 //	func (Model) Values() []Model { return []Model{Mini, Full} }
 //
 //	router := grad.Router[Model](client, "support-router", grad.RouterOptions{Fallback: string(Full)})
-//	pick, _ := router.Select(ctx, messages, nil) // pick.Model is a Model; never fails unless Strict
+//	pick, err := router.Select(ctx, messages, nil) // pick.Model is a Model
 func Router[M ~string](c *Client, name string, opts RouterOptions) *RouterHandle[M] {
 	name = strings.TrimSpace(name)
 	ref, err := ParseModelRef(name)
@@ -177,7 +177,7 @@ func (c *Client) Router(name string, opts RouterOptions) *RouterHandle[string] {
 // a native provider request, or RouterInput to select the format explicitly. On any
 // router failure, or when the candidates don't match the deployed router's, it returns the
 // fallback with Fallback set and logs a warning; with Strict it returns the error instead.
-// Invalid arguments are always an error.
+// Invalid arguments and training-only CLI credentials always return an error.
 func (r *RouterHandle[M]) Select(ctx context.Context, input any, opts *SelectOptions) (*RouterSelection[M], error) {
 	if opts == nil {
 		opts = &SelectOptions{}
@@ -204,6 +204,11 @@ func (r *RouterHandle[M]) Select(ctx context.Context, input any, opts *SelectOpt
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = r.Timeout
+	}
+	if r.c.API != nil {
+		if err := r.c.API.T.CheckWorkspaceKey(); err != nil {
+			return nil, err
+		}
 	}
 	if opts.Fallback == "" && r.Fallback == "" {
 		// No fallback known yet: the first metadata load (the trained fallback) gets its own
