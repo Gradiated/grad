@@ -1045,6 +1045,9 @@ class Runs(_Resource):
     ) -> Plan:
         """Dry-run a recipe at $0: resolved defaults, warnings, tokens and cost (``print(plan)``)."""
         body = h.run_body(dataset=dataset, name=name, recipe=recipe, split=split, max_cost_usd=max_cost_usd)
+        project = self._client._submission_project()
+        if project is not None:
+            body["project"] = project
         plan = Plan.from_api(self._wire.plan_run(body), self._client)
         plan.max_cost_usd = max_cost_usd
         return plan

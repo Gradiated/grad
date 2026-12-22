@@ -26,12 +26,13 @@ fn name(value: &str) -> CliResult<String> {
 // project if a local project declaration is malformed.
 fn declares_project(line: &str) -> bool {
     let line = line.trim_start();
-    let key = line.strip_prefix('[').unwrap_or(line).trim_start();
+    let key = line.trim_start_matches('[').trim_start();
     ["project", "'project'", "\"project\""]
         .iter()
         .any(|prefix| {
-            key.strip_prefix(prefix)
-                .is_some_and(|rest| rest.trim_start().starts_with([']', '.', '=']))
+            key.strip_prefix(prefix).is_some_and(|rest| {
+                rest.trim().is_empty() || rest.trim_start().starts_with([']', '.', '=', '#'])
+            })
         })
 }
 
@@ -41,10 +42,10 @@ fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    if discover && !meta.is_file() {
+        return Ok(None);
+    }
     if !meta.is_file() || meta.len() > 65536 {
-        if discover {
-            return Ok(None);
-        }
         return Err(CliError::usage(
             "grad.toml must be a regular file up to 64 KiB.",
         ));
@@ -72,11 +73,7 @@ fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
     }
 }
 
-pub fn selection(
-    ctx: &Ctx,
-    explicit: Option<String>,
-    entry: Option<&Path>,
-) -> CliResult<Option<String>> {
+pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Option<String>> {
     if let Some(value) = explicit.or_else(|| {
         env::var("GRAD_PROJECT")
             .ok()
@@ -97,10 +94,14 @@ pub fn selection(
         match read(&file, true) {
             Ok(Some(doc)) => return name(doc["project"]["name"].as_str().unwrap()).map(Some),
             Ok(None) => {}
-            Err(e) if dir != start && e.code == "io_error" => {
-                // Don't inherit a more distant selection through an unreadable file.
-                ctx.out.warn(format!("Cannot read {}. Stopping project discovery. Set GRAD_PROJECT to select a project.", sanitize_inline_text(&file.display().to_string())));
-                break;
+            Err(e) if e.code == "io_error" => {
+                return Err(CliError::general(
+                    "project_read_error",
+                    format!(
+                        "Cannot read {}. Set GRAD_PROJECT or pass --project to override discovery.",
+                        sanitize_inline_text(&file.display().to_string())
+                    ),
+                ));
             }
             Err(e) => return Err(e),
         }
@@ -112,6 +113,17 @@ pub fn selection(
     Ok(None)
 }
 
+pub fn listing_selection(ctx: &Ctx, explicit: Option<String>) -> CliResult<Option<String>> {
+    match selection(explicit, None) {
+        Err(e) if e.code == "project_read_error" => {
+            ctx.out
+                .warn(format!("{} Stopping project discovery.", e.message));
+            Ok(None)
+        }
+        result => result,
+    }
+}
+
 fn link(project: &Project) -> CliResult {
     let file = Path::new("grad.toml");
     let existing = read(file, false)?;
@@ -121,7 +133,14 @@ fn link(project: &Project) -> CliResult {
         doc["project"] = toml_edit::table();
     }
     doc["project"]["name"] = toml_edit::value(&project.name);
-    let mut tmp = tempfile::NamedTempFile::new_in(".")?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    if !replace {
+        use std::os::unix::fs::PermissionsExt;
+        // New links are shared like other checkout files, subject to umask.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut tmp = builder.tempfile_in(".")?;
     let contents = doc.to_string();
     if contents.len() > 65536 {
         return Err(CliError::usage("Linked grad.toml would exceed 64 KiB."));
@@ -169,10 +188,9 @@ pub async fn submission(
     client: &grad_sdk::Client,
     explicit: Option<String>,
     entry: Option<&Path>,
-    planning: bool,
 ) -> CliResult<Option<String>> {
     let implicit = explicit.is_none();
-    let Some(value) = selection(ctx, explicit, entry)? else {
+    let Some(value) = selection(explicit, entry)? else {
         return Ok(None);
     };
     match client.projects().list_named(Some(&value)).await {
@@ -183,7 +201,7 @@ pub async fn submission(
         }
         Err(e) if implicit && matches!(e.status(), 404 | 501) => {
             // A lookup can hit an older replica than the subsequent write.
-            if !planning && env::var("GRAD_ALLOW_LEGACY_PROJECTS").as_deref() != Ok("1") {
+            if env::var("GRAD_ALLOW_LEGACY_PROJECTS").as_deref() != Ok("1") {
                 ctx.out.warn("Project lookup is unavailable. Keeping the selected project on submission. Only for a server known to predate projects, set GRAD_ALLOW_LEGACY_PROJECTS=1.");
                 return Ok(Some(value));
             }
@@ -199,7 +217,7 @@ pub async fn submission(
 pub async fn execute(ctx: &Ctx, action: ProjectsCmd) -> CliResult {
     let out = &ctx.out;
     if matches!(action, ProjectsCmd::Current) {
-        let project = selection(ctx, None, None)?;
+        let project = listing_selection(ctx, None)?;
         out.line(sanitize_inline_text(
             project.as_deref().unwrap_or("No project configured."),
         ));

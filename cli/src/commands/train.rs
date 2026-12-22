@@ -626,7 +626,7 @@ async fn plan(ctx: &Ctx, spec: RunSpecArgs, project: Option<String>, from_flag: 
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, true)?;
     let c = ctx.client().await?;
-    req.project = super::projects::submission(ctx, &c, project, spec.file.as_deref(), true).await?;
+    req.project = super::projects::submission(ctx, &c, project, spec.file.as_deref()).await?;
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
     }
@@ -665,7 +665,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         if request.max_cost_usd.is_some() {
             return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
         }
-        let project = super::projects::selection(ctx, a.project, a.spec.file.as_deref())?;
+        let project = super::projects::selection(a.project, a.spec.file.as_deref())?;
         return crate::direct::run(
             ctx,
             json!({"action":"train","project":project,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
@@ -678,8 +678,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
-    req.project =
-        super::projects::submission(ctx, &c, a.project, a.spec.file.as_deref(), false).await?;
+    req.project = super::projects::submission(ctx, &c, a.project, a.spec.file.as_deref()).await?;
     let pushed = file.is_some();
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
@@ -1979,16 +1978,16 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             let selected = if all_projects {
                 None
             } else {
-                super::projects::selection(ctx, project, None)?
+                super::projects::listing_selection(ctx, project)?
             };
-            let project_id = if let Some(name) = selected {
-                match c.projects().list_named(Some(&name)).await {
-                    Ok(index) => match super::projects::resolve(&index, &name) {
+            let project_id = if let Some(name) = &selected {
+                match c.projects().list_named(Some(name)).await {
+                    Ok(index) => match super::projects::resolve(&index, name) {
                         Ok(project) => Some(project.id),
                         Err(_) if !explicit => {
                             out.warn(format!(
                                 "Project '{}' not found in this workspace. Showing all runs.",
-                                sanitize_inline_text(&name)
+                                sanitize_inline_text(name)
                             ));
                             None
                         }
@@ -2003,73 +2002,88 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             } else {
                 None
             };
-            let project_id = project_id.as_deref();
-            let mut runs_page: Page<Run> = Page::default();
-            let mut trainers_page: Page<Trainer> = Page::default();
-            let mut fetched_runs = false;
-            let mut fetched_trainers_primary = false;
+            let mut project_id = project_id.as_deref();
+            let (runs_page, trainers_page, fetched_runs, fetched_trainers_primary) = loop {
+                let mut runs_page: Page<Run> = Page::default();
+                let mut trainers_page: Page<Trainer> = Page::default();
+                let mut fetched_runs = false;
+                let mut fetched_trainers_primary = false;
 
-            if matches!(kind, RunListKind::All | RunListKind::Managed) {
-                if let Some(managed_statuses) = managed_status_filters(&status) {
-                    let filter = RunFilter {
-                        status: managed_statuses,
-                        search: search.clone(),
-                    };
-                    runs_page = c
-                        .runs()
-                        .list_in_project(&filter, &page(&p), project_id)
-                        .await?;
-                    fetched_runs = true;
-                }
-            }
-
-            if matches!(kind, RunListKind::All | RunListKind::Interactive)
-                && statuses_could_match_trainer(&status)
-            {
-                let primary = kind == RunListKind::Interactive || !fetched_runs;
-                if primary {
-                    trainers_page = c
-                        .trainers()
-                        .list_in_project(search.as_deref(), &page(&p), project_id)
-                        .await?;
-                    fetched_trainers_primary = true;
-                } else if p.cursor.is_none() {
-                    let tp = ListParams {
-                        limit: p.limit,
-                        cursor: None,
-                    };
-                    match c
-                        .trainers()
-                        .list_in_project(search.as_deref(), &tp, project_id)
-                        .await
-                    {
-                        Ok(pg) => trainers_page = pg,
-                        Err(
-                            SdkError::NotFound(_)
-                            | SdkError::PermissionDenied(_)
-                            | SdkError::FeatureUnavailable(_),
-                        ) => {}
-                        Err(e) => return Err(e.into()),
+                if matches!(kind, RunListKind::All | RunListKind::Managed) {
+                    if let Some(managed_statuses) = managed_status_filters(&status) {
+                        let filter = RunFilter {
+                            status: managed_statuses,
+                            search: search.clone(),
+                        };
+                        runs_page = c
+                            .runs()
+                            .list_in_project(&filter, &page(&p), project_id)
+                            .await?;
+                        fetched_runs = true;
                     }
                 }
-            }
 
-            if let Some(expected) = project_id {
-                let mut projects = runs_page
-                    .data
-                    .iter()
-                    .map(|run| run.project_id.as_deref())
-                    .chain(
-                        trainers_page
-                            .data
-                            .iter()
-                            .map(|trainer| trainer.project_id.as_deref()),
-                    );
-                if projects.any(|id| id != Some(expected)) {
-                    return Err(CliError::usage("The server did not honor the project filter. Retry after the upgrade or use --all-projects to list the workspace."));
+                if matches!(kind, RunListKind::All | RunListKind::Interactive)
+                    && statuses_could_match_trainer(&status)
+                {
+                    let primary = kind == RunListKind::Interactive || !fetched_runs;
+                    if primary {
+                        trainers_page = c
+                            .trainers()
+                            .list_in_project(search.as_deref(), &page(&p), project_id)
+                            .await?;
+                        fetched_trainers_primary = true;
+                    } else if p.cursor.is_none() {
+                        let tp = ListParams {
+                            limit: p.limit,
+                            cursor: None,
+                        };
+                        match c
+                            .trainers()
+                            .list_in_project(search.as_deref(), &tp, project_id)
+                            .await
+                        {
+                            Ok(pg) => trainers_page = pg,
+                            Err(
+                                SdkError::NotFound(_)
+                                | SdkError::PermissionDenied(_)
+                                | SdkError::FeatureUnavailable(_),
+                            ) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                 }
-            }
 
+                if let Some(expected) = project_id {
+                    let mut projects = runs_page
+                        .data
+                        .iter()
+                        .map(|run| run.project_id.as_deref())
+                        .chain(
+                            trainers_page
+                                .data
+                                .iter()
+                                .map(|trainer| trainer.project_id.as_deref()),
+                        );
+                    if projects.any(|id| id != Some(expected)) {
+                        if explicit {
+                            return Err(CliError::general("project_filter_unsupported", "The server did not honor the project filter. Retry after the upgrade or use --all-projects to list the workspace."));
+                        }
+                        out.warn("The server did not honor the project filter. Showing all runs.");
+                        // Either endpoint can be on an older replica. Refetch both
+                        // pages so a filtered page is never mixed with an unfiltered one.
+                        project_id = None;
+                        continue;
+                    }
+                }
+
+                break (
+                    runs_page,
+                    trainers_page,
+                    fetched_runs,
+                    fetched_trainers_primary,
+                );
+            };
             let raw_runs_len = runs_page.data.len();
             let raw_trainers_len = trainers_page.data.len();
             let (visible_trainers, hidden_samples) =
@@ -2101,9 +2115,15 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                     )?;
                 }
                 if let Some(tc) = &trainers_page.next_cursor {
+                    let mut args = vec!["runs", "list", "--kind", "interactive", "--cursor", tc];
+                    if let Some(name) = selected.as_deref().filter(|_| project_id.is_some()) {
+                        args.extend(["--project", name]);
+                    } else if all_projects || selected.is_some() {
+                        args.push("--all-projects");
+                    }
                     out.note(format!(
-                        "more interactive sessions: grad runs list --kind interactive --cursor {}",
-                        tc
+                        "more interactive sessions: {}",
+                        grad_command(&ctx.global, &args)
                     ));
                 }
                 (runs_page.next_cursor, trainers_page.next_cursor)

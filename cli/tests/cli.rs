@@ -8388,6 +8388,7 @@ fn workspace_project_cli() {
             ),
             ("POST", "/v1/projects") => Reply::json(201, project),
             ("PUT", "/v1/run-projects/run_1") => Reply::json(200, json!({"project":"Exp A"})),
+            ("GET", "/v1/trainers") => Reply::json(200, json!({"data":[], "next_cursor":"tc"})),
             ("GET", "/v1/runs") => {
                 let mut first = run_obj("run_1", "first", "queued");
                 first["project_id"] = "p".into();
@@ -8484,6 +8485,18 @@ fn workspace_project_cli() {
         srv.last("PUT", "/v1/run-projects/run_1").unwrap().json(),
         json!({"project":"Exp A"})
     );
+    for (flags, hint) in [
+        (vec!["--project", "Exp A"], "--project 'Exp A'"),
+        (vec!["--all-projects"], "--all-projects"),
+    ] {
+        let listing = run(grad(), &[vec!["runs", "list"], flags].concat());
+        expect(&listing, 0);
+        assert!(
+            listing.stderr.contains(&format!("--cursor tc {hint}")),
+            "{}",
+            listing.stderr
+        );
+    }
     let page = run(grad(), &["--json", "runs", "list", "--kind", "managed"]);
     expect(&page, 0);
     assert_eq!(page.json()["data"]["data"].as_array().unwrap().len(), 1);
@@ -8557,15 +8570,8 @@ fn workspace_project_legacy_server() {
         mixed.env_remove("GRAD_ALLOW_LEGACY_PROJECTS");
         let result = run(mixed, &args);
         expect(&result, 0);
-        if flags.is_empty() {
-            assert!(result.stderr.contains("GRAD_ALLOW_LEGACY_PROJECTS=1"));
-        }
-        let sent = srv.last("POST", path).unwrap().json();
-        if flags.is_empty() {
-            assert_eq!(sent["project"], "linked");
-        } else {
-            assert!(sent.get("project").is_none());
-        }
+        assert!(result.stderr.contains("GRAD_ALLOW_LEGACY_PROJECTS=1"));
+        assert_eq!(srv.last("POST", path).unwrap().json()["project"], "linked");
     }
 }
 
@@ -8577,11 +8583,30 @@ fn workspace_project_unreadable_parent_stops_discovery() {
     std::fs::write(sb.path("grad.toml"), "[project]\nname='outer'").unwrap();
     std::fs::write(sb.path("parent/grad.toml"), [0xff]).unwrap();
     let mut cmd = sb.grad(None);
-    cmd.current_dir(child).env_remove("GRAD_PROJECT");
+    cmd.current_dir(&child).env_remove("GRAD_PROJECT");
     let result = run(cmd, &["projects", "current"]);
     expect(&result, 0);
     assert!(result.stderr.contains("Stopping project discovery"));
     assert_eq!(result.stdout.trim(), "No project configured.");
+    let srv = MockServer::start(handler);
+    std::fs::write(child.join("train.py"), "print('unexpected execution')").unwrap();
+    let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
+    for args in [
+        train.to_vec(),
+        [&train[..], &["--plan"]].concat(),
+        vec!["run", "train.py"],
+    ] {
+        let mut cmd = sb.grad(Some(&srv.url));
+        cmd.current_dir(&child).env_remove("GRAD_PROJECT");
+        let result = run(cmd, &args);
+        assert_ne!(result.code, 0);
+        assert!(result.stderr.contains("Cannot read"), "{}", result.stderr);
+    }
+    assert_eq!(srv.count("POST", "/v1/runs"), 0);
+    assert_eq!(srv.count("POST", "/v1/runs/plan"), 0);
+    let mut cmd = sb.grad(None);
+    cmd.current_dir(&child).env("GRAD_PROJECT", "override");
+    assert_eq!(run(cmd, &["projects", "current"]).stdout.trim(), "override");
 }
 
 #[test]
@@ -8611,6 +8636,21 @@ fn workspace_project_detects_unfiltered_pages() {
             "{}",
             result.stderr
         );
+        let mut linked = sb.grad(Some(&srv.url));
+        linked.env("GRAD_PROJECT", "Exp");
+        let result = run(linked, &["runs", "list", "--kind", kind]);
+        expect(&result, 0);
+        assert!(result.stderr.contains("Showing all runs"));
+        let path = if kind == "managed" {
+            "/v1/runs"
+        } else {
+            "/v1/trainers"
+        };
+        assert!(!srv
+            .last("GET", path)
+            .unwrap()
+            .query()
+            .contains("project_id"));
     }
 }
 
@@ -8693,6 +8733,8 @@ fn workspace_project_discovery() {
         assert_eq!(current(), "repo");
     }
     for text in [
+        "[project",
+        "[[project]]\nname=invalid",
         "[project]\nname=123",
         "[project]\nname='unfinished",
         "[ 'project' ]\nname='unfinished",

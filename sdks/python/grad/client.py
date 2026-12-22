@@ -47,7 +47,7 @@ class Grad:
             event streams use their own longer read timeouts.
         max_retries: Retries for transient failures (see ``grad._transport``).
         default_headers: Extra headers sent with every request.
-        project: Project for new runs and trainers (defaults to GRAD_PROJECT).
+        project: Project for plans, runs and trainers (defaults to GRAD_PROJECT).
         config_path: Override the config file location.
 
     Use it as a context manager (or call :meth:`close`) to release pooled connections.
@@ -106,7 +106,10 @@ class Grad:
         if self.project is None:
             return None
 
-        # Even with legacy compatibility enabled, never retry a write unscoped.
+        # Normal environment selections travel directly with the request.
+        # Only probe when the response can change how we handle a legacy server.
+        if not self._explicit_project and not self._allow_legacy_projects:
+            return self.project
         try:
             self.wire.list_projects(name=self.project)
         except GradAPIError as error:
@@ -116,13 +119,6 @@ class Grad:
                 raise
             if self._explicit_project:
                 raise GradConfigError("This server does not support projects.") from error
-            if not self._allow_legacy_projects:
-                warnings.warn(
-                    "Project lookup is unavailable. Keeping GRAD_PROJECT on submission. "
-                    "Only for a server known to predate projects, set GRAD_ALLOW_LEGACY_PROJECTS=1.",
-                    stacklevel=3,
-                )
-                return self.project
             warnings.warn("This server does not support projects. Ignoring GRAD_PROJECT.", stacklevel=3)
             return None
 

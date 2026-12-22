@@ -144,20 +144,29 @@ async fn resolve(
     mut request: Value,
     legacy: Option<(u64, String)>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
-    // A project groups runs and is not part of the executable recipe.
-    if let Some(fields) = request.as_object_mut() {
-        fields.remove("project");
-    }
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
         .as_str()
         .ok_or_else(|| Problem::invalid("A dataset name is required."))?;
     check_slug(name)?;
+    if !request["recipe"].is_object() {
+        return Err(Problem::invalid("A recipe is required."));
+    }
+    // Replays use the stored identity even if the workspace gained projects.
+    let project = if legacy.is_none() {
+        crate::projects::resolve(state, ws, request.get("project")).await?
+    } else {
+        None
+    };
     let dataset = state
         .store
         .dataset_records(ws, name, legacy.as_ref().map(|(version, _)| *version))
         .await?
         .ok_or_else(|| Problem::missing("dataset", "dataset_not_found", name))?;
+    // Project selection is metadata, outside the executable recipe.
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("project");
+    }
     let budget = request["max_cost_usd"].as_f64();
     let recipe = request["recipe"]
         .as_object_mut()
@@ -224,6 +233,9 @@ async fn resolve(
             .ok_or_else(Problem::internal)?;
         warnings.insert(0, Value::from(notice.as_ref()));
     }
+    if let Some(project) = project {
+        plan["project_id"] = project.into();
+    }
     Ok((dataset, plan, labels))
 }
 
@@ -233,7 +245,6 @@ pub(super) async fn plan(
     Json(request): Json<Value>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    crate::projects::resolve(&state, ws, request.get("project")).await?;
     let (_, mut plan, _) = resolve(&state, ws, request, None).await?;
     if let Some(loggers) = plan["resolved_config"]
         .get_mut("loggers")
@@ -245,9 +256,9 @@ pub(super) async fn plan(
             }
         }
     }
-    plan.as_object_mut()
-        .ok_or_else(Problem::internal)?
-        .remove("price_version");
+    let fields = plan.as_object_mut().ok_or_else(Problem::internal)?;
+    fields.remove("project_id");
+    fields.remove("price_version");
     Ok(Json(plan))
 }
 
@@ -354,11 +365,7 @@ async fn submit(
     identity: (Option<&str>, Option<&str>),
 ) -> Result<(Value, bool)> {
     let budget = request["max_cost_usd"].as_f64();
-    let project = crate::projects::resolve(state, ws, request.get("project")).await?;
-    let (dataset, mut plan, labels) = resolve(state, ws, request, None).await?;
-    if let Some(project) = project {
-        plan["project_id"] = project.into();
-    }
+    let (dataset, plan, labels) = resolve(state, ws, request, None).await?;
     let eval = plan["cost_breakdown"]["eval_usd"]
         .as_f64()
         .unwrap_or_default();
