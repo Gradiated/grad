@@ -223,6 +223,7 @@ it.each([
   ["helper", { code: "EAGAIN" }, true],
   ["helper", { code: "EMFILE" }, true],
   ["helper", { code: 2 }, false],
+  ["helper", { code: 6 }, true],
   ["helper", { signal: "SIGSEGV" }, false],
   ["helper", { signal: "SIGTERM" }, true],
   ["helper", { signal: "SIGINT" }, true],

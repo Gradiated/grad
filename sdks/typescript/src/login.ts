@@ -162,8 +162,12 @@ export class CliLogin {
         let probing = true;
         const child = execFile(cli, this.#args, { cwd, env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
           probing = false;
+          // CLI startup can fail before the readiness byte. Never accept partial grant output.
+          const unavailable = error?.code === 6 && !readFailed &&
+            (stdout === "+" || (confirmedAt === undefined && stdout === ""));
+
           // EX_IOERR means the CLI validated the grant but could not deliver it.
-          if ((confirmedAt === undefined && temporaryStartupFailure(error)) || error?.code === 74 || (error?.code === 6 && stdout === "+" && !readFailed)) resolve(undefined);
+          if ((confirmedAt === undefined && temporaryStartupFailure(error)) || error?.code === 74 || unavailable) resolve(undefined);
           else if (error) reject(loginError()); // Explicit refusal or invalid output.
           else if (readFailed || confirmedAt === undefined) resolve(undefined);
           else resolve(stdout.slice(1));
