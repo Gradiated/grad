@@ -19,7 +19,7 @@ from grad_trainer.errors import RecipeConfigError, RecipeDataError
 from grad_trainer.losses import GRPOKL, Datum
 from grad_trainer.recipes.grpo import (
     GRPOTask,
-    _hidden_tags,
+    _reasoning_tokens,
     compute_group_advantages,
     extract_reference_text,
     resolve_grpo_settings,
@@ -254,6 +254,7 @@ class GRPOUnitTests(unittest.TestCase):
     def test_special_reasoning_tokens_and_explicit_references(self) -> None:
         class Tokenizer:
             vocab = ["<think>", "</think>", "x", "4", "<eos>"]
+            all_special_ids = [0, 1, 4]
 
             def encode(self, text, **kwargs):
                 return [self.vocab.index(text)]
@@ -263,13 +264,24 @@ class GRPOUnitTests(unittest.TestCase):
 
         task = object.__new__(GRPOTask)
         task.tokenizer = Tokenizer()
-        task._tags = _hidden_tags(task.tokenizer)
+        task._tags, task._controls = _reasoning_tokens(task.tokenizer)
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "exact_match"})
         sample = {"tokens": [0, 2, 1, 3, 4], "text": "x4"}
         self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, sample), 1.0)
         item = {"reference": "<think>\nx</think>4", "in_reasoning": True}
         sample = {"tokens": [2, 1, 3, 4], "text": "x4"}
         self.assertEqual(task._reward(item, sample), 1.0)
+        self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
+        stray = {"tokens": [1, 3, 4], "text": "4"}
+        self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, stray), 1.0)
+        task.settings, task.score_fn = resolve_grpo_settings({"validator": "contains"})
+        self.assertEqual(task._reward({"reference": "<think>", "in_reasoning": True}, sample), 0.0)
+        task.settings, task.score_fn = resolve_grpo_settings({"validator": "choice"})
+        trace = {"reference": "<think>Answer: B</think>C", "in_reasoning": False}
+        self.assertEqual(task._reward(trace, {"tokens": [], "text": "<think>Answer: A</think>C"}), 1.0)
+        for validator in ("math", "final_number"):
+            task.settings, task.score_fn = resolve_grpo_settings({"validator": validator})
+            self.assertEqual(task._reward(item, {"tokens": [], "text": "4</think>wrong"}), 0.0)
         for validator in ("json", "regex", "non_empty"):
             params = {"validator": validator}
             if validator == "regex":

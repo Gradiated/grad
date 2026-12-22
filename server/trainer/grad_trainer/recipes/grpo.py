@@ -175,14 +175,16 @@ def _apply_system_prompt(messages: list[dict[str, Any]], system_prompt: str | No
     return [{"role": "system", "content": system_prompt}] + messages
 
 
-def _hidden_tags(tokenizer: Any) -> dict[int, str]:
-    """Find reasoning delimiters omitted by the sampler's skip_special_tokens decode."""
+def _reasoning_tokens(tokenizer: Any) -> tuple[dict[int, str], set[int]]:
+    """Identify special reasoning delimiters and the other control tokens to omit."""
+    special = set(getattr(tokenizer, "all_special_ids", ()))
+    special.update(i for i, t in getattr(tokenizer, "added_tokens_decoder", {}).items() if t.special)
     tags = {}
     for tag in ("<think>", "</think>"):
         ids = tokenizer.encode(tag, add_special_tokens=False)
         if len(ids) == 1 and decode_raw(tokenizer, ids) == tag and not tokenizer.decode(ids, skip_special_tokens=True):
             tags[ids[0]] = tag
-    return tags
+    return tags, special.difference(tags)
 
 
 def answer_text(reply: str, *, in_reasoning: bool) -> str | None:
@@ -237,7 +239,11 @@ class GRPOTask(TorchTask):
             work_dir=workdir / "engine",
         )
         self.tokenizer = self.engine.tokenizer
-        self._tags = _hidden_tags(self.tokenizer)
+        try:
+            self._tags, self._controls = _reasoning_tokens(self.tokenizer)
+        except Exception:
+            self.engine.close()
+            raise
         self.model, self.lm, self.lora = self.engine.model, self.engine.lm, self.engine.lora
         self.params, self.optimizer = self.engine.params, self.engine.optimizer
         self.micro_batch_tokens = self.engine.micro_batch_tokens
@@ -311,29 +317,34 @@ class GRPOTask(TorchTask):
         tokens = sample["tokens"]
         if not self._tags or self._tags.keys().isdisjoint(tokens):
             return sample["text"]
-        parts = []
-        start = 0
-        for i, token in enumerate(tokens):
-            if token in self._tags:
-                parts.append(self.tokenizer.decode(tokens[start:i], skip_special_tokens=True))
-                parts.append(self._tags[token])
-                start = i + 1
-        parts.append(self.tokenizer.decode(tokens[start:], skip_special_tokens=True))
-        return "".join(parts)
+        return decode_raw(self.tokenizer, [t for t in tokens if t not in self._controls])
 
     def _reward(self, item: dict[str, Any], sample: dict[str, Any]) -> float:
-        """Score the answer unless the validator compares against an explicit reasoning trace."""
+        """Only literal text validators can target a complete reasoning trace."""
         ref = item["reference"]
+        opened = item["in_reasoning"]
         reply = self._reply_text(sample)
-        if self.settings.validator not in PROMPT_ONLY_VALIDATORS and ref and "<think>" in ref:
-            if item["in_reasoning"]:
-                reply = "<think>\n" + reply
+        if self.settings.validator not in PROMPT_ONLY_VALIDATORS and ref and "</think>" in ref:
+            full_trace = ref.lstrip().startswith("<think>")
+            partial_trace = opened and "<think>" not in ref
+            if full_trace or partial_trace:
+                if self.settings.validator in ("exact_match", "contains"):
+                    if opened and full_trace:
+                        reply = "<think>\n" + reply
+                    return float(self.score_fn(reply, ref))
+                ref = answer_text(ref, in_reasoning=partial_trace)
+
+        answer = answer_text(reply, in_reasoning=opened)
+        if answer is None:
+            return 0.0
+        # The sampler normally hides these control tokens. Restore them only
+        # for boundary detection, never as part of an answer-only score.
+        if not opened and not reply.lstrip().startswith("<think>"):
+            answer = sample["text"]
         else:
-            answer = answer_text(reply, in_reasoning=item["in_reasoning"])
-            if answer is None:
-                return 0.0
-            reply = answer
-        return float(self.score_fn(reply, ref))
+            for tag in self._tags.values():
+                answer = answer.replace(tag, "")
+        return float(self.score_fn(answer, ref))
 
     # -- loop protocol ----------------------------------------------------------------------
     def num_train_items(self) -> int:
