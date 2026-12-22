@@ -29,6 +29,8 @@ fn install(cache: &Path) -> io::Result<PathBuf> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
+    /// Standard library only, using the same interpreter as a model pull.
+    Cache,
     Preview,
     Probe,
     Standard,
@@ -206,7 +208,7 @@ pub fn command_with_offline(
         // exercise PyTorch and its optimizer before advertising GPU support.
         metal_preview = runtime == Runtime::Preview && lock == "mps";
         let cpu_probe = matches!(runtime, Runtime::Preview | Runtime::Probe) && device == "cpu";
-        if !metal_preview && !cpu_probe {
+        if runtime != Runtime::Cache && !metal_preview && !cpu_probe {
             uv.arg("--with-requirements")
                 .arg(trainer.join(format!("requirements-{lock}.lock")));
         }

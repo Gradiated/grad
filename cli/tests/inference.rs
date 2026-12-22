@@ -90,7 +90,7 @@ fn login_respects_saved_local_across_sessions() {
         assert_eq!(target["data"]["target"], "local");
         assert_eq!(target["data"]["source"], "saved");
         assert_eq!(
-            result(&mut grad(&h), &["models", "list"])["data"][0]["target"],
+            result(&mut grad(&h), &["models", "list", "--local"])["data"][0]["target"],
             "local"
         );
         assert_eq!(result(&mut grad(&h), &["logout"])["ok"], true);
@@ -126,7 +126,7 @@ fn rejected_inputs_do_not_start_runtime() {
 #[test]
 fn fresh_catalog_and_cached_profile_override() {
     let h = TempDir::new().unwrap();
-    let local = result(&mut grad(&h), &["models", "list"]);
+    let local = result(&mut grad(&h), &["models", "list", "--local"]);
     let cloud = result(&mut grad(&h), &["models", "list", "--cloud"]);
     let ids = |response: Value| {
         response["data"]
@@ -139,7 +139,7 @@ fn fresh_catalog_and_cached_profile_override() {
     assert_eq!(local["data"].as_array().unwrap().len(), 5);
     assert_eq!(ids(local), ids(cloud));
     let model = "qwen/qwen3.5-0.8b";
-    let info = result(&mut grad(&h), &["models", "get", model]);
+    let info = result(&mut grad(&h), &["models", "get", model, "--local"]);
     assert_eq!(info["data"]["target"], "local");
     assert_eq!(result(&mut grad(&h), &["target", "local"])["ok"], true);
     let status = result(
@@ -188,11 +188,11 @@ fn saved_queue_does_not_redirect_direct_model_inspection() {
         "local"
     );
     assert_eq!(
-        result(&mut grad(&h), &["models", "list"])["data"][0]["target"],
+        result(&mut grad(&h), &["models", "list", "--local"])["data"][0]["target"],
         "local"
     );
     assert_eq!(
-        result(&mut grad(&h), &["models", "get", "unknown"])["error"]["code"],
+        result(&mut grad(&h), &["models", "get", "unknown", "--local"])["error"]["code"],
         "unknown_model"
     );
     let cloud = result(
@@ -256,5 +256,87 @@ fn search_target_overrides_are_mutually_exclusive_and_temporary() {
             &["models", "search", "qwen", "--local", "--cloud"]
         )["ok"],
         false
+    );
+}
+
+#[test]
+fn saved_local_wins_over_cloud_environment_and_profile() {
+    let h = TempDir::new().unwrap();
+    let login = result(
+        &mut grad(&h),
+        &["login", "--no-verify", "--api-key", "fixture"],
+    );
+    assert_eq!(login["ok"], true);
+    for (name, value) in [
+        ("GRADIATED_PROFILE", "default"),
+        ("GRADIATED_BASE_URL", "https://api.gradiated.com"),
+    ] {
+        let local = result(grad(&h).env(name, value), &["target", "local"]);
+        assert_eq!(local["data"]["target"], "local");
+        let models = result(grad(&h).env(name, value), &["capabilities"]);
+        assert_eq!(models["data"][0]["target"], "local");
+        let cloud = result(grad(&h).env(name, value), &["capabilities", "--cloud"]);
+        assert_eq!(cloud["data"][0]["target"], "cloud");
+    }
+}
+
+#[test]
+fn training_only_login_does_not_select_paid_inference() {
+    let h = TempDir::new().unwrap();
+    let dir = h.path().join(".config/gradiated");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"profiles":{"default":{"access_token":"fixture"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result(&mut grad(&h), &["target"])["data"]["target"],
+        "local"
+    );
+}
+
+#[test]
+fn scoped_recipe_filters_follow_training_aliases() {
+    let h = TempDir::new().unwrap();
+    for flag in ["--local", "--cloud"] {
+        let list =
+            |recipe: &str| result(&mut grad(&h), &["models", "list", flag, "--recipe", recipe]);
+        let reward = list("reward");
+        assert!(!reward["data"].as_array().unwrap().is_empty());
+        assert_eq!(list("Reward-Model"), reward);
+        assert_eq!(list("nonsense")["ok"], false);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn noninteractive_failure_is_json_lines_without_json_flag() {
+    let h = TempDir::new().unwrap();
+    let out = Command::new(assert_cmd::cargo::cargo_bin!("grad"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", h.path())
+        .env("GRAD_TELEMETRY_DISABLED", "1")
+        .env("GRAD_TRAINER_PYTHON", "python3")
+        .args([
+            "models",
+            "pull",
+            "qwen/qwen3.5-0.8b",
+            "--offline",
+            "--non-interactive",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let events: Vec<Value> = String::from_utf8(out.stderr)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events[0]["event"], "download.failed");
+    assert_eq!(
+        events.last().unwrap()["error"]["code"],
+        "offline_cache_miss"
     );
 }

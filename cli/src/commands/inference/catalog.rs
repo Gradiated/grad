@@ -41,6 +41,12 @@ pub(super) async fn inspect(
     recipe: Option<String>,
 ) -> CliResult {
     let id = id.as_deref().map(canonical).transpose()?;
+    let recipe = recipe
+        .map(|r| {
+            grad_sdk::recipes::parse_kind(&r)
+                .ok_or_else(|| CliError::usage(format!("Unknown recipe '{r}'")))
+        })
+        .transpose()?;
     let installed = if target == Target::Local {
         Some(local::installed(ctx).await?)
     } else {

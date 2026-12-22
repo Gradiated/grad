@@ -1258,6 +1258,16 @@ pub fn extract_token_identity(token: &str) -> Option<TokenIdentity> {
 pub const INFERENCE_SESSION_KEY: &str = "oauth_inference_session_id";
 pub const OAUTH_SESSION_ID_KEY: &str = "oauth_session_id";
 
+pub(crate) fn has_inference_grant(profile: &Profile) -> bool {
+    profile_session_id(profile).is_some_and(|id| {
+        profile
+            .extra
+            .get(INFERENCE_SESSION_KEY)
+            .and_then(|v| v.as_str())
+            == Some(id)
+    })
+}
+
 fn profile_session_id(profile: &Profile) -> Option<&str> {
     profile
         .extra
@@ -1337,13 +1347,7 @@ impl LoginSessionBinding {
         Self {
             base_url,
             profile_name,
-            request_inference: profile_session_id(profile).is_some_and(|id| {
-                profile
-                    .extra
-                    .get(INFERENCE_SESSION_KEY)
-                    .and_then(|v| v.as_str())
-                    == Some(id)
-            }),
+            request_inference: has_inference_grant(profile),
             session_id: profile_session_id(profile).map(str::to_string),
             identity: extract_token_identity(token),
             expected_refresh_token: std::sync::Mutex::new(

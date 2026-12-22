@@ -62,6 +62,9 @@ class ModelCacheTest(unittest.TestCase):
         with patch.object(cache, "emit") as emit:
             self.assertEqual(cache.prepare(dict(self.args, offline=True), self.root), self.folder)
             self.assertEqual(emit.call_args.args[0]["event"], "download.cached")
+            path.write_bytes(b"ghijkl")
+            with self.assertRaisesRegex(cache.SetupError, "grad models pull"):
+                cache.prepare(dict(self.args, offline=True), self.root)
             path.unlink()
             with self.assertRaisesRegex(cache.SetupError, "grad models pull"):
                 cache.prepare(dict(self.args, offline=True), self.root)

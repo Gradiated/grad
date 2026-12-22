@@ -117,7 +117,6 @@ pub(crate) async fn invoke_runtime(
     }
     if progress.is_some() {
         cmd.stderr(Stdio::piped())
-            .env("UV_QUIET", "1")
             .env("HF_HUB_DISABLE_TELEMETRY", "1");
     }
     let foreground = request["action"] == "serve";
@@ -189,9 +188,17 @@ pub(crate) async fn invoke_runtime(
         result
     };
     if let Some(task) = events {
-        let _ = task.await;
+        let diagnostic = task.await.unwrap_or_default();
         if !result.status.success() {
-            return Err(CliError::general("runtime_failed","Local model runtime unavailable. Check Python dependencies with grad doctor or retry without --offline."));
+            let reason = diagnostic.unwrap_or(if request["offline"] == true {
+                "Check installed dependencies or retry without --offline."
+            } else {
+                "Check Python dependencies with grad doctor."
+            });
+            return Err(CliError::general(
+                "runtime_failed",
+                format!("Local runtime failed ({}). {reason}", result.status),
+            ));
         }
     }
     if !result.status.success() {

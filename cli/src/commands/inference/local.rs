@@ -22,7 +22,6 @@ struct Request {
     cache: std::path::PathBuf,
     offline: bool,
     max_download_gb: Option<f64>,
-    device: Option<&'static str>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     estimates: BTreeMap<String, f64>,
 }
@@ -64,10 +63,9 @@ async fn call<T: DeserializeOwned>(
         cache: cache_root()?,
         max_download_gb,
         estimates,
-        device: lightweight.then_some("cpu"),
     };
     let mode = if lightweight {
-        grad_runtime::Runtime::Preview
+        grad_runtime::Runtime::Cache
     } else {
         grad_runtime::Runtime::Standard
     };

@@ -262,7 +262,8 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !e.silent {
-                if download_command && json_errors {
+                if download_command && (json_errors || download::mode(&ctx) == download::Mode::Json)
+                {
                     eprintln!("{}", e.envelope());
                 } else {
                     print_error_styled(e, json_errors, plain);

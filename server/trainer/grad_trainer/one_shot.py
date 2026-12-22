@@ -10,9 +10,24 @@ from .models import BUILTIN_MODELS, _resolved
 from .placement import resolve_device
 
 
-def available(device):
-    if device.memory_gib is not None:
-        return int(device.memory_gib * 2**30)
+def inference_capacity(device):
+    # Training discovery scales FP32 capacity to a BF16 budget. Use physical
+    # bytes and the loader's actual dtype for inference instead.
+    if device.id == "cpu":
+        return available(), 4
+    import torch
+
+    from .backends import torch_common as tc
+
+    target = tc.pick_device()
+    width = torch.empty((), dtype=tc.pick_dtype(target)).element_size()
+    if target.type == "mps":
+        return torch.mps.recommended_max_memory(), width
+    runtime = getattr(torch, target.type)
+    return runtime.get_device_properties(target).total_memory, width
+
+
+def available():
     try:
         memory = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
         limit = Path("/sys/fs/cgroup/memory.max")
@@ -44,13 +59,7 @@ def run(args):
         return with_weights(args)
     device = resolve_device(os.environ.get("GRAD_TRAINER_DEVICE") or "auto")
     device.activate()
-    memory = available(device)
-    width = 4
-    if device.id.startswith("cuda:"):
-        import torch
-
-        if torch.cuda.is_bf16_supported():
-            width = 2
+    memory, width = inference_capacity(device)
     # Reserve 15% for activations plus a fixed runtime allowance.
     estimates = {name: round(billions * 1e9 * width * 1.15 + 512e6) for name, billions in args["estimates"].items()}
     if action == "recommend":
@@ -73,7 +82,7 @@ def run(args):
 def with_weights(args):
     model = args["model"]
     root = Path(args["cache"]) / model
-    with cache.locked(root):
+    with cache.locked(root, wait=True):
         try:
             path = cache.prepare(args, root)
         except (KeyboardInterrupt, SystemExit):

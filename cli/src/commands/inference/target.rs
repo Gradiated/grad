@@ -57,7 +57,12 @@ pub(super) fn cloud_context(ctx: &Ctx, file: &ConfigFile) -> Ctx {
     // and endpoint overrides ahead of any saved Cloud login.
     if global.profile.is_none()
         && !explicit_endpoint(ctx)
-        && file.default_profile.as_deref() == Some("local")
+        && file
+            .default_profile
+            .as_deref()
+            .and_then(|name| file.profiles.get(name))
+            .and_then(|p| p.base_url.as_deref())
+            .is_some_and(|url| endpoint(url) == Target::Server)
     {
         if key_present(ctx) {
             global.base_url = Some(DEFAULT_BASE_URL.into());
@@ -84,14 +89,6 @@ fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selecti
     if args.cloud {
         return selected(Target::Cloud, "flag");
     }
-    if ctx.global.profile.is_some() || explicit_endpoint(ctx) {
-        let source = if ctx.global.profile.is_some() {
-            "profile"
-        } else {
-            "endpoint"
-        };
-        return selected(endpoint(ctx.client_sync()?.base_url()), source);
-    }
     match file.extra.get(SETTING).and_then(|v| v.as_str()) {
         Some("local") => return selected(Target::Local, "saved"),
         Some("cloud") => return selected(Target::Cloud, "saved"),
@@ -102,11 +99,27 @@ fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selecti
         }
         None => {}
     }
+    if ctx.global.profile.is_some() || explicit_endpoint(ctx) {
+        let source = if ctx.global.profile.is_some() {
+            "profile"
+        } else {
+            "endpoint"
+        };
+        let (client, login) = ctx.client_with_login()?;
+        let target = endpoint(client.base_url());
+        if target == Target::Cloud
+            && client.resolved_config().api_key.is_none()
+            && !login.is_some_and(|binding| binding.request_inference)
+        {
+            return selected(Target::Local, "default");
+        }
+        return selected(target, source);
+    }
     let default = file.default_profile.as_deref().unwrap_or(DEFAULT_PROFILE);
     if default != "local" {
         if let Some(p) = file.profiles.get(default) {
             let t = endpoint(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
-            if t == Target::Server || p.has_credentials() {
+            if t == Target::Server || inference_access(p) {
                 return selected(t, "login");
             }
         }
@@ -125,13 +138,24 @@ fn save(file: &mut ConfigFile, target: Target) {
     file.extra.insert(SETTING.into(), target.name().into());
 }
 
-pub(crate) fn login(file: &mut ConfigFile, name: &str, url: &str) {
-    if name == DEFAULT_PROFILE
-        && endpoint(url) == Target::Cloud
-        && !file.extra.contains_key(SETTING)
+fn inference_access(profile: &grad_sdk::config::Profile) -> bool {
+    profile
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+        || (profile.has_credentials() && crate::oauth::has_inference_grant(profile))
+}
+
+pub(crate) fn login(file: &mut ConfigFile, name: &str, url: &str) -> bool {
+    if name != DEFAULT_PROFILE
+        || endpoint(url) != Target::Cloud
+        || file.extra.contains_key(SETTING)
+        || !file.profiles.get(name).is_some_and(inference_access)
     {
-        save(file, Target::Cloud);
+        return false;
     }
+    save(file, Target::Cloud);
+    true
 }
 
 pub(crate) fn logout(file: &mut ConfigFile, name: &str) {

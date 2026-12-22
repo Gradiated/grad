@@ -52,10 +52,12 @@ struct Event {
     destination: Option<String>,
 }
 
-pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) {
+pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&'static str> {
+    let mut diagnostic = None;
     let mut lines = BufReader::new(stderr).lines();
     let mut bar = false;
     let mut phase = "runtime";
+    let mut announced = None;
     loop {
         let line = match tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
             .await
@@ -68,13 +70,15 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) {
                         "{}",
                         serde_json::json!({"event":"runtime.heartbeat","phase":phase})
                     );
-                } else if !bar {
+                } else if !bar && announced != Some(phase) {
+                    announced = Some(phase);
                     eprintln!("Waiting for {phase}…");
                 }
                 continue;
             }
         };
         let Some(payload) = line.strip_prefix("GRAD_EVENT ") else {
+            diagnostic = runtime_diagnostic(&line).or(diagnostic);
             continue;
         };
         let Ok(event) = serde_json::from_str::<Event>(payload) else {
@@ -145,5 +149,30 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) {
     }
     if bar {
         eprintln!()
+    }
+    diagnostic
+}
+
+fn runtime_diagnostic(line: &str) -> Option<&'static str> {
+    // Never forward raw subprocess output. It can contain prompts or credentials.
+    let line = line.to_ascii_lowercase();
+    match () {
+        _ if line.contains("out of memory") || line.contains("memoryerror") => {
+            Some("Out of memory. Try a smaller model or free device memory.")
+        }
+        _ if line.contains("no space left") => Some("Insufficient disk space for the runtime."),
+        _ if line.contains("modulenotfounderror") || line.contains("importerror") => {
+            Some("Python dependency missing or incompatible. Check GRAD_TRAINER_PYTHON.")
+        }
+        _ if line.contains("no solution found") || line.contains("failed to resolve") => {
+            Some("uv could not resolve the runtime dependencies.")
+        }
+        _ if line.contains("failed to download") || line.contains("failed to fetch") => {
+            Some("Runtime download failed. Check connectivity and available disk space.")
+        }
+        _ if line.contains("permission denied") => {
+            Some("Permission denied accessing runtime files.")
+        }
+        _ => None,
     }
 }

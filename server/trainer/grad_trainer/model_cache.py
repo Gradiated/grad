@@ -54,11 +54,11 @@ class Transfer:
 
 
 @contextmanager
-def locked(root):
+def locked(root, *, wait=False):
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             raise SetupError("model_busy", "Model is in use. Retry after the active operation finishes.") from None
         yield
@@ -130,7 +130,9 @@ def fetch(client, url, dest, meta, progress):
 def cached_bytes(root, spec):
     """The same readiness predicate for inspection, pull and offline generation."""
     try:
-        saved = json.loads((root / "current.json").read_text())
+        marker = root / "current.json"
+        verified_at = marker.stat().st_ctime_ns
+        saved = json.loads(marker.read_text())
         if saved["revision"] != spec.revision:
             return None
         files = saved["files"]
@@ -140,6 +142,10 @@ def cached_bytes(root, spec):
         for name, meta in files.items():
             path = root / spec.revision / name
             if Path(name).name != name or not path.is_file() or path.stat().st_size != meta["size"]:
+                return None
+            # A marker is published only after verifying all files. Rehash replacements
+            # and in-place edits, including edits that preserve size and mtime.
+            if path.stat().st_ctime_ns >= verified_at and not valid(path, meta):
                 return None
             total += meta["size"]
         return total

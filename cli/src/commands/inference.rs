@@ -37,21 +37,17 @@ pub async fn capabilities(ctx: &Ctx, args: &TargetArgs, model: Option<String>) -
 pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
     let report = match action {
         ModelsCmd::List { target, recipe } => {
-            // A recipe query asks for the training catalog unless explicitly scoped.
-            if recipe.is_some() && !target.cloud && !target.local {
+            if !target.local && !target.cloud {
                 return data::list_models(ctx, recipe).await;
             }
             let resolved = target::current(ctx, &target)?;
-            if resolved == Target::Server {
-                return data::list_models(ctx, recipe).await;
-            }
             return catalog::inspect(ctx, resolved, None, None, recipe).await;
         }
         ModelsCmd::Get { target, model } => {
-            let resolved = target::current(ctx, &target)?;
-            if resolved == Target::Server {
-                return data::get_model(ctx, model.to_ascii_lowercase()).await;
+            if !target.local && !target.cloud {
+                return data::get_model(ctx, model).await;
             }
+            let resolved = target::current(ctx, &target)?;
             return catalog::inspect(ctx, resolved, Some(model), None, None).await;
         }
         ModelsCmd::Search { target, query } => {
@@ -88,9 +84,18 @@ pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
             ))
         }
         None => {
-            let mut p = String::new();
-            std::io::stdin().take(4_194_305).read_to_string(&mut p)?;
-            p
+            // Tokio waits for blocking tasks on shutdown, even if stdin never closes.
+            let (send, receive) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new().spawn(move || {
+                let mut prompt = Vec::new();
+                let result = std::io::stdin().take(4_194_305).read_to_end(&mut prompt);
+                let _ = send.send(result.map(|_| prompt));
+            })?;
+            let bytes = receive.await.map_err(std::io::Error::other)??;
+            if bytes.len() > 4_194_304 {
+                return Err(CliError::usage("Provide a non-empty prompt up to 4 MiB"));
+            }
+            String::from_utf8(bytes).map_err(|_| CliError::usage("Provide a UTF-8 prompt"))?
         }
     };
     if prompt.trim().is_empty() || prompt.len() > 4_194_304 {
