@@ -30,11 +30,25 @@ use crate::error::{ApiErrorBody, Error, Result};
 use crate::util;
 
 const MAX_REDIRECTS: usize = 5;
-static LOGIN_REDIRECT: LazyLock<regex_lite::Regex> = LazyLock::new(|| {
-    regex_lite::Regex::new(crate::generated::LOGIN_REDIRECT_PATTERN)
-        .expect("generated redirect pattern")
-});
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+fn allows_login_redirect(path: &str) -> bool {
+    static RULES: LazyLock<Vec<(bool, regex_lite::Regex)>> = LazyLock::new(|| {
+        crate::generated::LOGIN_REDIRECTS
+            .iter()
+            .map(|&(allow, pattern)| {
+                (
+                    allow,
+                    regex_lite::Regex::new(pattern).expect("generated redirect pattern"),
+                )
+            })
+            .collect()
+    });
+    RULES
+        .iter()
+        .find(|(_, pattern)| pattern.is_match(path))
+        .is_some_and(|(allow, _)| *allow)
+}
 
 /// Request body.
 pub(crate) enum Body {
@@ -359,7 +373,7 @@ impl Transport {
         if route.is_none_or(|path| {
             path.starts_with("api/")
                 || path.starts_with("v1/systemone")
-                || (redirected && !LOGIN_REDIRECT.is_match(path))
+                || (redirected && !allows_login_redirect(path))
         }) {
             self.require_workspace_key()?;
         }
@@ -1062,6 +1076,11 @@ mod tests {
             ("/team/v1/runs/run-1/metrics", true),
             ("/team/v1/keys", false),
             ("/team/v1/deployments/identity", false),
+            ("/team/v1/runs/plan", false),
+            ("/team/v1/evals/plan", false),
+            ("/team/v1/trainers/t1/ops/wait", false),
+            ("/team/v1/runs/plan-1", true),
+            ("/team/v1/trainers/t1/ops/wait-1", true),
             ("/team/v1/runs/x/unlisted", false),
             ("/team/v1/runs/a%2Fb", false),
             ("/team-other/v1/runs", false),

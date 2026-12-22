@@ -19,7 +19,7 @@ import {
   toSnake,
 } from "./generate-sdks.mjs";
 import { goName, goParamIdent } from "./codegen/go.mjs";
-import { loginRedirectPattern } from "./codegen/ir.mjs";
+import { loginRedirectRules } from "./codegen/ir.mjs";
 import { RUST_MODELS, rsIdent } from "./codegen/rust.mjs";
 import { tsParamIdent, tsTypeName } from "./codegen/typescript.mjs";
 
@@ -102,18 +102,36 @@ test("every public operation is generated for Python, typed; x-internal ops are 
   assert.ok(py.includes("def get_run(self, id: str, *, timeout: float | None = None) -> Run:"));
 });
 
+const redirectMatcher = rules => route => rules.find(rule => new RegExp(rule.pattern).test(route))?.allow ?? false;
+
 test("CLI login redirects are limited to public training reads", async () => {
   const ir = buildIR(await parseSpecFile(specPath));
-  const allow = new RegExp(loginRedirectPattern(ir));
-  for (const route of ["v1/whoami", "v1/base-models", "v1/runs/run-1/metrics", "v1/trainers/t1/ops/op1/stream"]) {
-    assert.ok(allow.test(route), route);
+  const allow = redirectMatcher(publicIR(ir).loginRedirects);
+  for (const route of [
+    "v1/whoami", "v1/base-models", "v1/runs/run-1/metrics", "v1/runs/plan-1",
+    "v1/evals/planned", "v1/trainers/t1/ops/wait-1", "v1/trainers/t1/ops/op1/stream",
+  ]) {
+    assert.ok(allow(route), route);
   }
   for (const route of [
+    "v1/runs/plan", "v1/evals/plan", "v1/trainers/t1/ops/wait",
     "v1/keys", "v1/keys/k1", "v1/deployments/identity", "v1/integrations", "v1/sources",
     "v1/trainer-jobs/j1/dataset", "v1/runs/r1/cancel", "v1/trainers/t1/ops/x%2Fy", "v1/runs//metrics",
   ]) {
-    assert.ok(!allow.test(route), route);
+    assert.ok(!allow(route), route);
   }
+});
+
+test("internal routes still reserve paths, with a more specific public read taking precedence", () => {
+  const operation = { tags: ["Runs"], method: "GET", internal: false };
+  const allow = redirectMatcher(loginRedirectRules([
+    { ...operation, path: "/v1/runs/{id}/{part}" },
+    { ...operation, path: "/v1/runs/private/{part}", internal: true },
+    { ...operation, path: "/v1/runs/private/summary" },
+  ]));
+  assert.ok(allow("v1/runs/other/metrics"));
+  assert.ok(!allow("v1/runs/private/metrics"));
+  assert.ok(allow("v1/runs/private/summary"));
 });
 
 test("generated files on disk match the spec (no drift)", async () => {

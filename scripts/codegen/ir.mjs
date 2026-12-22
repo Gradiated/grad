@@ -16,20 +16,41 @@ const IDEMPOTENCY_HEADER = "idempotency-key";
 const OPERATION_ID_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const TEMPLATE_PARAM_RE = /\{([^}]+)\}/g;
 
-// A redirect is server-selected. Only follow public training reads with
-// a CLI grant. Require whole path segments and unescaped URL parameters.
-export const loginRedirectPattern = ({ operations }) => {
+// Match paths before methods. A literal like /runs/plan must win over
+// /runs/{id} even when the literal has no public GET operation.
+export const loginRedirectRules = (operations) => {
   const training = new Set(["Artifacts", "Checkpoints", "Datasets", "Environments", "Evals", "Media", "Runs", "Trainers", "Usage"]);
-  const paths = operations
-    .filter(op => !op.internal && op.method === "GET" && op.path.startsWith("/v1/"))
-    .filter(op => op.id === "whoami" || op.id === "listBaseModels" || training.has(op.tags[0]))
-    .map(op => op.path.slice(1).split("/").map(segment => {
-      if (/^\{[^{}]+\}$/.test(segment)) return "[A-Za-z0-9._~-]+";
-      if (!/^[A-Za-z0-9_-]+$/.test(segment)) throw new Error("Unsupported login redirect path: " + op.path);
+  const paths = new Map();
+  for (const op of operations) {
+    if (!op.path.startsWith("/v1/")) continue;
+    const read = !op.internal && op.method === "GET"
+      && (op.id === "whoami" || op.id === "listBaseModels" || training.has(op.tags[0]));
+    paths.set(op.path, read || paths.get(op.path) === true);
+  }
+
+  const routes = [...paths].map(([path, allow]) => {
+    const parts = path.slice(1).split("/").map(segment => {
+      if (/^\{[^{}]+\}$/.test(segment)) return null;
+      if (!/^[A-Za-z0-9_-]+$/.test(segment)) throw new Error("Unsupported login redirect path: " + path);
       return segment;
-    }).join("/"))
-    .sort(compareStrings);
-  return paths.length ? "^(" + paths.join("|") + ")$" : "a^";
+    });
+    // At the first differing segment, a literal precedes a parameter.
+    const priority = parts.map(part => part === null ? "1" : "0").join("");
+    return { path, parts, priority, allow };
+  });
+  routes.sort((a, b) => compareStrings(a.priority, b.priority) || compareStrings(a.path, b.path));
+
+  // Keep a denial only if a broader read could otherwise accept it. Combine
+  // adjacent rules of the same kind so each SDK needs just a few regexes.
+  const overlaps = (a, b) => a.length === b.length
+    && a.every((part, i) => part === null || b[i] === null || part === b[i]);
+  const groups = [];
+  for (const [index, { parts, allow }] of routes.entries()) {
+    if (!allow && !routes.some((other, i) => i > index && other.allow && overlaps(parts, other.parts))) continue;
+    if (groups.at(-1)?.allow !== allow) groups.push({ allow, patterns: [] });
+    groups.at(-1).patterns.push(parts.map(part => part ?? "[A-Za-z0-9._~-]+").join("/"));
+  }
+  return groups.map(({ allow, patterns }) => ({ allow, pattern: "^(" + patterns.join("|") + ")$" }));
 };
 
 /** Locale-independent, byte-stable string comparison (never `localeCompare`). */
@@ -516,7 +537,7 @@ export const publicIR = (ir) => {
   const operations = ir.operations.filter((op) => !op.internal);
   const keep = reachableSchemas(ir.schemas, operations);
   const schemas = Object.fromEntries(Object.entries(ir.schemas).filter(([name]) => keep.has(name)));
-  return { ...ir, operations, schemas };
+  return { ...ir, operations, schemas, loginRedirects: loginRedirectRules(ir.operations) };
 };
 
 /** Integer query parameters with a documented `maximum` (page sizes), per operation. */

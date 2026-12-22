@@ -4,7 +4,7 @@
  * that stop at the response headers for streams, SSE parsing, request ids,
  * and the camelCase <-> wire key codec. Browser-safe: no Node imports. */
 
-import { loginRedirect } from "./generated/login-redirects.js";
+import { allowsLoginRedirect } from "./generated/login-redirects.js";
 
 /** The problem's `used_by` (the same shape as the generated `IntegrationUsage`; this runtime
  * does not depend on specific generated models). */
@@ -711,7 +711,7 @@ export class Transport implements TransportLike {
         // Re-evaluate the resolved URL before every grant lookup, including redirects.
         const path = destination.pathname.startsWith(loginRoot) ? destination.pathname.slice(loginRoot.length) : "";
         if (spec.requiresWorkspaceKey || !path || path.startsWith("api/") || path.startsWith("v1/systemone")
-          || (redirects > 0 && !loginRedirect.test(path))) {
+          || (redirects > 0 && !allowsLoginRedirect(path))) {
           throw new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
         }
       }

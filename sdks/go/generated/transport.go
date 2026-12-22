@@ -25,7 +25,19 @@ import (
 	"time"
 )
 
-var loginRedirect = regexp.MustCompile(loginRedirectPattern)
+type loginRedirectRule struct {
+	allow   bool
+	pattern *regexp.Regexp
+}
+
+func allowsLoginRedirect(path string) bool {
+	for _, rule := range loginRedirects {
+		if rule.pattern.MatchString(path) {
+			return rule.allow
+		}
+	}
+	return false
+}
 
 // SDKVersion is the version reported in the User-Agent header.
 const SDKVersion = "0.8.0"
@@ -676,7 +688,7 @@ func (t *Transport) send(ctx context.Context, spec RequestSpec, o *requestOption
 			// A redirect can stay on the origin but leave the training API.
 			route, underRoot := strings.CutPrefix(destination.EscapedPath(), t.loginRoot)
 			if o.workspaceKey || !underRoot || strings.HasPrefix(route, "api/") || strings.HasPrefix(route, "v1/systemone") ||
-				(redirects > 0 && !loginRedirect.MatchString(route)) {
+				(redirects > 0 && !allowsLoginRedirect(route)) {
 				return nil, &GradError{Code: "api_key_required", Message: "Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY."}
 			}
 			fresh, err := t.login(ctx, rejected)
