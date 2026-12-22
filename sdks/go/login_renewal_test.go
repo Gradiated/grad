@@ -158,6 +158,14 @@ func TestLoginFromHomeAndRoot(t *testing.T) {
 		}
 	}
 	check(bin)
+	alias := filepath.Join(home, "root-alias")
+	if err := os.Symlink("/", alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, pwd := range []string{"//", alias} {
+		t.Setenv("PWD", pwd)
+		check(bin)
+	}
 	t.Chdir(home)
 	check(".:" + home + ":" + bin)
 	if err := os.Mkdir(".git", 0700); err != nil {

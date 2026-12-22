@@ -175,6 +175,11 @@ func allowsNestedInstall(cwd os.FileInfo) bool {
 	if err != nil {
 		return false
 	}
+	// Getwd can preserve a logical PWD such as // or a symlink to root.
+	dir, err = resolveLoginPath(dir)
+	if err != nil {
+		return false
+	}
 	if filepath.Dir(dir) != dir || strings.HasPrefix(filepath.VolumeName(dir), `\`) {
 		home, err := os.UserHomeDir()
 		if err != nil || !filepath.IsAbs(home) {

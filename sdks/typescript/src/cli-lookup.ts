@@ -8,6 +8,7 @@ export const createLookup = async (
   cwd: string,
   fs: typeof import("node:fs/promises"),
   { dirname, isAbsolute, join, parse, relative, resolve, sep }: typeof import("node:path"),
+  purpose: "executable" | "library",
 ) => {
   const { realpath, stat } = fs;
   const identity = await stat(cwd, { bigint: true });
@@ -37,7 +38,7 @@ export const createLookup = async (
       try {
         const current = await stat(ancestor, { bigint: true });
         if (current.dev === identity.dev && current.ino === identity.ino) {
-          return ancestor !== dir && allowsNestedInstall();
+          return purpose === "executable" && ancestor !== dir && allowsNestedInstall();
         }
       } catch (error) {
         // Restricted processes may read an installation but not its parents.
@@ -92,7 +93,7 @@ export const libraryPaths = async (cwd: string, env: NodeJS.ProcessEnv): Promise
   if (process.platform === "win32" || !keys.some(key => env[key])) return safe;
 
   const fs = await import("node:fs/promises");
-  const { externalDirectory } = await createLookup(cwd, fs, await import("node:path"));
+  const { externalDirectory } = await createLookup(cwd, fs, await import("node:path"), "library");
   for (const key of keys) {
     const dirs = new Set<string>();
     for (const entry of env[key]?.split(key === "LD_LIBRARY_PATH" ? /[:;]/ : ":") ?? []) {

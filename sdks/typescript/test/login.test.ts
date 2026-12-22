@@ -7,12 +7,12 @@ import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
 import { CliLogin } from "../src/login.js";
-import { createLookup, searchPath } from "../src/cli-lookup.js";
+import { createLookup, libraryPaths, searchPath } from "../src/cli-lookup.js";
 import { lookupProgram } from "../src/lookup-program.js";
 import { Transport } from "../src/transport.js";
 
 const windowsCli = async (env: NodeJS.ProcessEnv) => {
-  const lookup = await createLookup(process.cwd(), await import("node:fs/promises"), await import("node:path"));
+  const lookup = await createLookup(process.cwd(), await import("node:fs/promises"), await import("node:path"), "executable");
   return lookup.resolveCli(searchPath(env), true);
 };
 
@@ -534,8 +534,11 @@ it.skipIf(process.platform === "win32").each(["linux", "darwin"])(
       Object.defineProperty(process, "platform", { value: platform });
       vi.doMock("node:child_process", () => ({ execFile: spawn }));
       const entries = ["", ".", "lib", cwd, nested, alias, join(cwd, "out"), join(root, "ambiguous"), external, ""];
+      // A CLI can be installed beneath HOME. Loader paths must still be external.
+      vi.stubEnv("HOME", cwd);
       vi.stubEnv(name, entries.join(platform === "linux" ? ";" : ":"));
-      vi.stubEnv("DYLD_FALLBACK_LIBRARY_PATH", ".:");
+      vi.stubEnv("DYLD_FALLBACK_LIBRARY_PATH", nested);
+      await expect(libraryPaths("/", process.env)).resolves.toEqual({});
       vi.stubEnv("NODE_OPTIONS", "--no-warnings");
       vi.stubEnv("GRAD_SDK_PENDING_SESSION", "fixture-session");
 
