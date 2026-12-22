@@ -1200,8 +1200,14 @@ class Runs(_Resource):
             page_deadline = deadline
             if deadline is not None:
                 page_deadline = min(deadline, self._clock.monotonic() + self._client._transport.timeout)
-            with self._client._transport.poll_deadline(page_deadline):
-                page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            try:
+                with self._client._transport.poll_deadline(page_deadline):
+                    page = self._wire.list_run_events(run_id, cursor=cursor, limit=EVENTS_PAGE_LIMIT)
+            except APIConnectionError as exc:
+                # A terminal snapshot cannot replace a corrupt page of requested events.
+                if not isinstance(exc.cause, httpx.DecodingError):
+                    raise
+                raise InvalidResponseError(str(exc), method=exc.method, url=exc.url, status=None, request_id=None) from exc.cause
             if deadline is not None and not isinstance(page, dict):
                 # A proxy can return an SSE body even for a JSON replay.
                 return

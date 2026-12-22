@@ -408,12 +408,12 @@ class Transport:
                     attempt += 1
                     continue
                 if isinstance(exc, httpx.DecodingError):
-                    # An unreadable history page must not be suppressed as an
-                    # unavailable connection after a terminal run snapshot.
-                    raise InvalidResponseError(
-                        f"Could not decode the response to {method} {url}.",
-                        method=method, url=url, status=None, request_id=None,
-                    ) from exc
+                    message = f"Could not decode the response to {method} {url}."
+                    if scope is not None and method == "GET":
+                        # Status polls can recover on the next read even if
+                        # this attempt deliberately skipped transport retries.
+                        raise APIConnectionError(message, method=method, url=url, cause=exc) from exc
+                    raise InvalidResponseError(message, method=method, url=url, status=None, request_id=None) from exc
                 raise self.connection_error(method, url, exc) from exc
             if resp.is_success:
                 return resp

@@ -289,6 +289,18 @@ class WaitEventsTests(unittest.TestCase):
         self.assertEqual(clock.sleeps, [])
         self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
 
+    def test_corrupt_initial_status_does_not_abort_event_delivery(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, _, _ = make_client({
+            status: httpx.DecodingError("bad gzip"),
+            f"{status}/events": sse_reply(frame(EVENTS[-1])),
+        }, max_retries=0)
+        seen: list[grad.RunEvent] = []
+        with client:
+            run = client.runs.wait(RID, timeout=5, on_status=lambda _: None, on_event=seen.append, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertIsInstance(seen[-1], grad.CompletedEvent)
+
     def test_corrupt_history_surfaces_after_retries_even_for_a_terminal_run(self) -> None:
         status = f"GET /v1/runs/{RID}"
         history = f"{status}/events"

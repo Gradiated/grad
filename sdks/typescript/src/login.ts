@@ -26,8 +26,10 @@ const temporaryStartupFailure = (error: unknown) => {
   if (!error || typeof error !== "object") return false;
 
   const { code, killed, signal } = error as { code?: unknown; killed?: boolean; signal?: string | null };
-  return killed || signal === "SIGKILL" || signal === "SIGTERM" || (typeof code === "string" &&
-    ["EAGAIN", "EINTR", "EMFILE", "ENFILE", "ENOMEM", "ETIMEDOUT", "EIO", "EBUSY"].includes(code));
+  if (killed || (signal && ["SIGKILL", "SIGTERM", "SIGINT", "SIGHUP"].includes(signal))) return true;
+
+  return typeof code === "string" &&
+    ["EAGAIN", "EINTR", "EMFILE", "ENFILE", "ENOMEM", "ETIMEDOUT", "EIO", "EBUSY"].includes(code);
 };
 
 // Background exchanges can finish with no waiter. Fulfill with the error

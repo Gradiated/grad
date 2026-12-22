@@ -90,24 +90,27 @@ async fn invalid_token(response: reqwest::Response) -> bool {
         .is_ok_and(|body| body["error"] == "invalid_token" || body["code"] == "invalid_token")
 }
 
-fn read_byte(input: &mut impl Read) -> Result<u8, ()> {
+fn read_byte(input: &mut impl Read) -> Result<u8, Failure> {
     let mut byte = [0];
-    input.read_exact(&mut byte).map_err(|_| ())?;
+    input.read_exact(&mut byte).map_err(|_| Unavailable)?;
     Ok(byte[0])
 }
 
 // Start the CLI timer before replying. The SDK starts its longer timer
 // after seeing the reply, then confirms that this launch is still current.
 // Neither process needs to know the other's clock or when it was spawned.
-fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, ()> {
+fn handshake(mut input: impl Read, mut output: impl Write) -> Result<Instant, Failure> {
     if read_byte(&mut input)? != b'?' {
-        return Err(());
+        return Err(Refused);
     }
     let deadline = Instant::now() + Duration::from_secs(60);
-    output.write_all(b"+").map_err(|_| ())?;
-    output.flush().map_err(|_| ())?;
-    if read_byte(&mut input)? != b'!' || Instant::now() >= deadline {
-        return Err(());
+    output.write_all(b"+").map_err(|_| Unavailable)?;
+    output.flush().map_err(|_| Unavailable)?;
+    if read_byte(&mut input)? != b'!' {
+        return Err(Refused);
+    }
+    if Instant::now() >= deadline {
+        return Err(Unavailable);
     }
     Ok(deadline)
 }
@@ -139,7 +142,6 @@ async fn confirm_launch(
     wait_for_io(limit, move || handshake(input, output))
         .await
         .map_err(|_| Unavailable)?
-        .map_err(|_| Refused)
 }
 
 enum Failure {
@@ -382,8 +384,11 @@ mod tests {
 
     #[test]
     fn only_a_confirmed_handshake_can_authorize_refresh() {
-        for request in [b"".as_slice(), b"!", b"?", b"?x", b"1"] {
-            assert!(handshake(request, Vec::new()).is_err());
+        for request in [b"".as_slice(), b"?"] {
+            assert!(matches!(handshake(request, Vec::new()), Err(Unavailable)));
+        }
+        for request in [b"!".as_slice(), b"?x", b"1"] {
+            assert!(matches!(handshake(request, Vec::new()), Err(Refused)));
         }
         let mut reply = Vec::new();
         assert!(handshake(b"?!".as_slice(), &mut reply).is_ok());

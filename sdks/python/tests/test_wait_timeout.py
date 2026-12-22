@@ -57,10 +57,11 @@ class ResourceWaitTests(unittest.TestCase):
     def test_corrupt_poll_response_is_retried(self) -> None:
         path = "GET /v1/datasets/logs"
         ready = {"id": "ds", "name": "logs", "version": 2, "ready_version": 2}
-        client, sender, _ = make_client({path: [httpx.DecodingError("bad gzip"), ready]})
-        with client:
-            self.assertEqual(client.datasets.wait_ready("logs", timeout=10).ready_version, 2)
-        self.assertEqual(sender.paths(), [path, path])
+        for retries in (0, 1):
+            client, sender, _ = make_client({path: [httpx.DecodingError("bad gzip"), ready]}, max_retries=retries)
+            with self.subTest(retries=retries), client:
+                self.assertEqual(client.datasets.wait_ready("logs", timeout=10).ready_version, 2)
+            self.assertEqual(sender.paths(), [path, path])
 
     def test_infinite_poll_delay_requires_a_finite_deadline(self) -> None:
         client, _, clock = make_client({STATUS: RUNNING})

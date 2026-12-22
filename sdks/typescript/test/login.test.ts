@@ -225,6 +225,8 @@ it.each([
   ["helper", { code: 2 }, false],
   ["helper", { signal: "SIGSEGV" }, false],
   ["helper", { signal: "SIGTERM" }, true],
+  ["helper", { signal: "SIGINT" }, true],
+  ["helper", { signal: "SIGHUP" }, true],
 ] as const)("classifies %s startup failure %j for polling", async (stage, error, retry) => {
   const helper = fakeChild();
   const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockReturnValueOnce(helper);
