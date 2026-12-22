@@ -25,6 +25,8 @@ pub fn mode(ctx: &crate::commands::Ctx) -> Mode {
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 enum State {
+    #[serde(rename = "download.waiting")]
+    Waiting,
     #[serde(rename = "download.started")]
     Started,
     #[serde(rename = "download.progress")]
@@ -78,9 +80,7 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&
             }
         };
         let Some(payload) = line.strip_prefix("GRAD_EVENT ") else {
-            if !line.trim().is_empty() {
-                diagnostic = runtime_diagnostic(&line);
-            }
+            diagnostic = update_diagnostic(diagnostic, &line);
             continue;
         };
         let Ok(event) = serde_json::from_str::<Event>(payload) else {
@@ -89,6 +89,7 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&
         diagnostic = None;
         let state = event.event;
         phase = match state {
+            State::Waiting => "model lock",
             State::Completed | State::Cached => "model",
             State::Verifying => "verification",
             _ => "download",
@@ -106,6 +107,7 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&
             bar = false;
         }
         match state {
+            State::Waiting => eprintln!("Waiting for another operation on {model}…"),
             State::Started => {
                 let destination = event.destination.as_deref().unwrap_or_default();
                 let remaining = total - done;
@@ -178,4 +180,33 @@ fn runtime_diagnostic(line: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+fn update_diagnostic(previous: Option<&'static str>, line: &str) -> Option<&'static str> {
+    let line = line.trim();
+    if line.starts_with("Traceback (") || line.starts_with("error:") {
+        return runtime_diagnostic(line);
+    }
+    if line.to_ascii_lowercase().contains("warning:") {
+        return previous;
+    }
+    runtime_diagnostic(line).or(previous)
+}
+
+#[test]
+fn diagnostic_survives_causes_but_not_an_unrelated_traceback() {
+    let reason = update_diagnostic(None, "error: Failed to fetch");
+    assert!(reason.is_some());
+    assert_eq!(
+        update_diagnostic(reason, "  Caused by: unexpected EOF"),
+        reason
+    );
+    assert_eq!(
+        update_diagnostic(reason, "Traceback (most recent call last):"),
+        None
+    );
+    assert_eq!(
+        update_diagnostic(None, "Warning: optional ImportError"),
+        None
+    );
 }

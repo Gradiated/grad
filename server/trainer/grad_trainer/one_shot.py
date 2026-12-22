@@ -82,7 +82,7 @@ def run(args):
 def with_weights(args):
     model = args["model"]
     root = Path(args["cache"]) / model
-    with cache.locked(root, wait=True):
+    with cache.locked(root, wait_for=model):
         try:
             path = cache.prepare(args, root)
         except (KeyboardInterrupt, SystemExit):

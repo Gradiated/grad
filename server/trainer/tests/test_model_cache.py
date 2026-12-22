@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -86,19 +87,59 @@ class ModelCacheTest(unittest.TestCase):
         self.assertFalse(self.folder.exists())
         self.assertTrue(user.exists())
 
-    def test_metadata_change_only_rehashes_once(self):
+    def seed_marker(self):
         path = self.folder / "model.safetensors"
         path.write_bytes(b"abcdef")
-        meta = dict(self.meta, verified=cache.fingerprint(path))
-        cache.publish(self.root / "current.json", {"revision": self.folder.name, "files": {path.name: meta}})
-        with patch.object(cache, "valid", wraps=cache.valid) as verify:
+        marker = self.root / "current.json"
+        cache.publish(marker, {"revision": self.folder.name, "files": {path.name: self.meta.copy()}})
+        return path, marker
+
+    def test_listing_neither_locks_nor_hashes_legacy_entries(self):
+        path, _ = self.seed_marker()
+        with patch.object(cache, "valid") as verify, patch.object(cache, "locked") as lock:
             self.assertEqual(cache.installed(Path(self.args["cache"])), [self.model])
-            verify.assert_not_called()
-            replacement = self.folder / "replacement"
-            replacement.write_bytes(b"abcdef")
-            replacement.replace(path)
-            self.assertEqual(cache.installed(Path(self.args["cache"])), [self.model])
-            self.assertEqual(cache.installed(Path(self.args["cache"])), [self.model])
-            verify.assert_called_once()
-            path.write_bytes(b"broken")
+            path.unlink()
             self.assertEqual(cache.installed(Path(self.args["cache"])), [])
+            verify.assert_not_called()
+            lock.assert_not_called()
+
+    def test_refresh_failure_does_not_invalidate_verified_weights(self):
+        self.seed_marker()
+        with patch.object(cache, "publish", side_effect=PermissionError), patch.object(cache, "emit"):
+            self.assertEqual(cache.prepare(dict(self.args, offline=True), self.root), self.folder)
+
+    def test_stable_metadata_reuses_digest_after_refresh(self):
+        path, marker = self.seed_marker()
+        spec = cache.INFERENCE_MODELS[self.model]
+        with patch.object(cache, "valid", wraps=cache.valid) as verify:
+            self.assertEqual(cache.cached_bytes(self.root, spec), 6)
+            # Simulate publication on a later filesystem tick.
+            later = path.stat().st_ctime_ns + 2_000_000_000
+            os.utime(marker, ns=(later, later))
+            self.assertEqual(cache.cached_bytes(self.root, spec), 6)
+            verify.assert_called_once()
+            replacement = self.folder / "replacement"
+            replacement.write_bytes(b"broken")
+            replacement.replace(path)
+            self.assertIsNone(cache.cached_bytes(self.root, spec))
+
+    def test_same_tick_middle_edit_requires_full_digest(self):
+        path, marker = self.seed_marker()
+        original = b"a" * 16384
+        path.write_bytes(original)
+        identity = cache.fingerprint(path)
+        meta = dict(size=len(original), digest=hashlib.sha256(original).hexdigest(), verified=identity)
+        cache.publish(marker, {"revision": self.folder.name, "files": {path.name: meta}})
+        tick = identity[-1]
+        os.utime(marker, ns=(tick, tick))
+        with path.open("r+b") as stream:
+            stream.seek(8192)
+            stream.write(b"b")
+        with patch.object(cache, "fingerprint", return_value=identity):
+            self.assertIsNone(cache.cached_bytes(self.root, cache.INFERENCE_MODELS[self.model]))
+
+    def test_contention_announces_wait_then_blocks_until_lock_available(self):
+        with patch.object(cache.fcntl, "flock", side_effect=[BlockingIOError, None]) as lock:
+            with patch.object(cache, "emit") as emit, cache.locked(self.root, wait_for=self.model):
+                emit.assert_called_once_with({"event": "download.waiting", "model": self.model})
+                self.assertEqual(lock.call_args.args[1], cache.fcntl.LOCK_EX)

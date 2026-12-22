@@ -201,7 +201,12 @@ pub async fn list_models(ctx: &Ctx, recipe: Option<String>) -> CliResult {
 
 pub async fn get_model(ctx: &Ctx, model: String) -> CliResult {
     let c = ctx.client().await?;
-    let m = c.models().get(&model).await?;
+    let m = match c.models().get(&model).await {
+        Err(grad_sdk::Error::NotFound(_)) if model != model.to_ascii_lowercase() => {
+            c.models().get(&model.to_ascii_lowercase()).await?
+        }
+        result => result?,
+    };
     let mods = if m.modalities.is_empty() {
         "text".to_string()
     } else {
