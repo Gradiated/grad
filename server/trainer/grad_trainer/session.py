@@ -117,13 +117,15 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
         None if top_k is None else int(top_k),
         int(request.get("top_logprobs", 0) or 0),
         bool(request.get("prompt_logprobs", False)),
-        None if not stop else tuple(stop),
+        # An explicit empty list disables the native stops for direct sampling.
+        None if stop is None else tuple(stop),
         bool(request.get("include_native_stops", False)),
     )
 
 
 def _sample_stops(engine: LoraEngine, request: dict[str, Any]) -> tuple[list[int], list[str]]:
     ids, strings = engine.resolve_stops(request.get("stop"))
+    # resolve_stops(None) already includes all defaults.
     if request.get("include_native_stops") and request.get("stop") is not None:
         ids = sorted(set(ids).union(engine.stop_ids()))
     return ids, strings
@@ -691,15 +693,19 @@ class Session:
                 groups[i] = samples
         results = []
         inkling = e.template_revision == "inkling2@1"
+        turn_ids: list[int] = []
+        eos_ids: list[int] = []
         if inkling:
             with self.renderer._lock:
                 turn_ids = end_of_turn_ids(e.tokenizer, e.template_revision)
-                eos_ids = e.stop_ids()
+                eos_ids = sorted(set(stop_ids).intersection(e.stop_ids()))
         for p, (prompt, reset, _media), samples in zip(wire, prompts, groups):
             tools = (p.get("continue") or p).get("tools")
             with self.renderer._lock:
                 decoded = [
-                    decode_inkling_sample(e.tokenizer, s["tokens"], turn_ids, eos_ids)
+                    decode_inkling_sample(
+                        e.tokenizer, s["tokens"], turn_ids, eos_ids if s["finish_reason"] == "stop" else []
+                    )
                     if inkling else (decode_raw(e.tokenizer, s["tokens"]), False)
                     for s in samples
                 ]

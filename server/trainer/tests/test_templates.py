@@ -632,6 +632,7 @@ class InklingTemplateTests(unittest.TestCase):
         self.assertFalse(native)
         self.assertEqual(tokenizer.decode.call_args.args[0], [2])
         self.assertFalse(parse_assistant(generic, "inkling2@1")[1])
+        self.assertEqual(decode_inkling_sample(tokenizer, [2, 9], [4], []), (text, False))
         self.assertEqual(decode_inkling_sample(tokenizer, [2, 7], [4], [4, 9]), (text, False))
         tokenizer.decode.return_value = text + "<|end_message|><|content_model_end_sampling|>"
         self.assertTrue(decode_inkling_sample(tokenizer, [2, 4], [4], [4, 9])[1])
@@ -671,7 +672,11 @@ class InklingTemplateTests(unittest.TestCase):
         for invalid in ("private generated text", "x" * 65, "Ada\n"):
             self.assertFalse(parse_assistant("<|message_model|>" + invalid, revision)[1])
             self.assertFalse(parse_assistant(raw.replace("<|message_model|>", "<|message_model|>" + invalid), revision)[1])
-            with self.assertRaisesRegex(ValueError, "assistant name"):
+        for name in ("José", "Ada Lovelace", "x" * 65):
+            rendered = render_chat([user, dict(message, name=name)], template_revision=revision)
+            self.assertEqual(rendered.trained_text, raw.replace("<|message_model|>", "<|message_model|>" + name))
+        for invalid in ("Ada\n", "Ada<|content_text|>"):
+            with self.assertRaisesRegex(RecipeDataError, "assistant name"):
                 render_chat([user, dict(message, name=invalid)], template_revision=revision)
         self.assertEqual(parse_assistant("<|message_model|>Ada", revision),
                          (dict(role="assistant", name="Ada", content=""), True))

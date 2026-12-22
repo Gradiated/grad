@@ -216,7 +216,9 @@ class SampleBatchTests(TorchCase):
         seeded_b = {**req_b, "seed": 19, "temperature": 1.0, "stop": []}
         solo_a = session.sample_batch(1, [seeded_a])[0].result["results"][0]["samples"]
         solo_b = session.sample_batch(1, [seeded_b])[0].result["results"][0]["samples"]
-        hf_batched = session.sample_batch(1, [seeded_a, seeded_b, req_a])
+        with self.assertRaisesRegex(RecipeDataError, "mixes generation configs"):
+            session.sample_batch(1, [dict(req_a, stop=[]), req_a])
+        hf_batched = session.sample_batch(1, [seeded_a, seeded_b, dict(req_a, stop=[])])
         self.assertEqual(len(hf_batched), 3)
         self.assertEqual(hf_batched[0].result["results"][0]["samples"][0]["tokens"], solo_a[0]["tokens"])
         self.assertEqual(hf_batched[1].result["results"][0]["samples"][0]["tokens"], solo_b[0]["tokens"])

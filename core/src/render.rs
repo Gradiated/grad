@@ -377,10 +377,8 @@ impl<'a> Renderer<'a> {
             tokens.empty_answer |= train && !has_reason && answer.trim().is_empty();
             let name = m["name"].as_str().unwrap_or_default();
             if (!m["name"].is_null() && !m["name"].is_string())
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                || name.contains("<|")
+                || name.chars().any(char::is_control)
             {
                 return Err(invalid("Invalid Inkling assistant name"));
             }
