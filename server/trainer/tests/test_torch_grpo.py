@@ -444,6 +444,15 @@ class GRPOTorchTests(TorchCase):
                     m = self._run_with_replies(template, {"validator": validator}, [reply, reply])
                     self.assertEqual(m["reward"], 0.0)
 
+    def test_only_the_answer_after_all_reasoning_is_scored(self) -> None:
+        replies = ["first</think>  <think>second</think> 4", "first</think> <think>4"]
+        m = self._run_with_replies("qwen3.5@1", {"validator": "exact_match"}, replies)
+        self.assertEqual(m["reward"], 0.5)
+        # A regex that accepts empty text must not reward a truncated reasoning block.
+        params = {"validator": "regex", "validator_pattern": "^$"}
+        m = self._run_with_replies("qwen3@3", params, ["<think>unfinished", "4"])
+        self.assertEqual(m["reward"], 0.0)
+
     def test_replies_without_reasoning_are_scored_whole(self) -> None:
         m = self._run_with_replies("qwen3.5@1", {"validator": "contains"}, ["4 </think> 5", "5"], thinking="off")
         self.assertEqual(m["reward"], 0.5)

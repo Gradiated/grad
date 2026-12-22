@@ -174,13 +174,24 @@ def _apply_system_prompt(messages: list[dict[str, Any]], system_prompt: str | No
     return [{"role": "system", "content": system_prompt}] + messages
 
 
-def answer_text(reply: str, *, in_reasoning: bool) -> str:
-    """The answer in a sampled reply: what follows ``</think>``, or nothing when the reply ran
-    out of tokens while reasoning. ``in_reasoning``: the prompt already opened ``<think>``, as
-    Qwen3.5+ templates do, so the reply has no opening tag."""
-    if not in_reasoning and not reply.lstrip().startswith("<think>"):
-        return reply
-    return reply.partition("</think>")[2].lstrip()
+def answer_text(reply: str, *, in_reasoning: bool) -> str | None:
+    """Skip leading reasoning blocks, returning None if generation stopped inside one.
+
+    Qwen3.5+ can open the first block in the prompt. Scan by offset to avoid
+    repeatedly copying the tail of a reply containing many short blocks.
+    """
+    start = 0
+    while True:
+        after_block = start > 0
+        while start < len(reply) and reply[start].isspace():
+            start += 1
+        if not in_reasoning and not reply.startswith("<think>", start):
+            return reply[start:] if after_block else reply
+        end = reply.find("</think>", start)
+        if end == -1:
+            return None
+        start = end + len("</think>")
+        in_reasoning = False
 
 
 class GRPOTask(TorchTask):
@@ -288,7 +299,10 @@ class GRPOTask(TorchTask):
         to the whole reply."""
         ref = item["reference"]
         if ref is None or "<think>" not in ref:
-            reply = answer_text(reply, in_reasoning=item["in_reasoning"])
+            answer = answer_text(reply, in_reasoning=item["in_reasoning"])
+            if answer is None:
+                return 0.0
+            reply = answer
         return float(self.score_fn(reply, ref))
 
     # -- loop protocol ----------------------------------------------------------------------
