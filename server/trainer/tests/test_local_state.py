@@ -131,10 +131,21 @@ class LocalRunTest(unittest.TestCase):
                     self.resume()
                 self.assertFalse((self.root / "next").exists())
 
-    def test_resume_without_a_records_hash_still_reports_changed_settings(self):
+    def test_resume_without_a_readable_records_hash_is_rejected(self):
         self.save(self.run, 1)
-        (self.run.directory / "records.sha256").unlink()
-        self.plan["resolved_config"]["lr"] = 0.002
-        with self.assertRaisesRegex(ValueError, "Changed resolved settings: lr\\. The original run has no records hash"):
-            self.resume()
-        self.assertFalse((self.root / "next").exists())
+        digest = self.run.directory / "records.sha256"
+        for broken, changed_settings in (("missing", False), ("missing", True), ("directory", False)):
+            with self.subTest(broken=broken, changed_settings=changed_settings):
+                digest.unlink(missing_ok=True)
+                if broken == "directory":
+                    digest.mkdir()
+                self.plan["resolved_config"]["lr"] = 0.002 if changed_settings else 0.001
+                with self.assertRaises(ValueError) as caught:
+                    self.resume()
+                message = str(caught.exception)
+                self.assertIn("no readable records hash", message)
+                self.assertNotIn("Training records changed", message)
+                self.assertEqual("Changed resolved settings: lr." in message, changed_settings)
+                self.assertFalse((self.root / "next").exists())
+                if broken == "directory":
+                    digest.rmdir()

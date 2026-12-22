@@ -34,17 +34,17 @@ class LocalRun:
             changed = sorted(key for key in before.keys() | after.keys()
                              if key not in before or key not in after or before[key] != after[key])
             try:
-                records = "changed" if (prior / "records.sha256").read_text() != digest else None
-            except FileNotFoundError:
-                records = "unverifiable"
-            if changed or records:
+                records_status = "changed" if (prior / "records.sha256").read_text() != digest else None
+            except (OSError, UnicodeDecodeError):
+                records_status = "unverifiable"
+            if changed or records_status:
                 details = []
                 if changed:
                     details.append(f"Changed resolved settings: {', '.join(changed)}.")
-                if records == "changed":
+                if records_status == "changed":
                     details.append("Training records changed (content or order).")
-                elif records:
-                    details.append("The original run has no records hash to check the training records against.")
+                elif records_status:
+                    details.append("The original run has no readable records hash to check the training records against.")
                 raise ValueError("Resume requires the original training configuration and records. " + " ".join(details))
             try:
                 suffix = (prior / "latest").read_text().strip()
