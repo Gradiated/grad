@@ -11,17 +11,17 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 - Group runs and trainers with `grad projects`. Workspaces with one project select it automatically. For multiple projects, use `grad projects link lab-1`, `--project lab-1` or `Grad(project="lab-1")` ([#290](https://github.com/Gradiated/grad/pull/290)).
 
-- Project names are lowercase slugs unique within a workspace. Existing runs keep their project IDs. Run `grad projects list` after upgrading and update old names in `grad.toml` or `GRAD_PROJECT`. Project creation no longer uses idempotency keys. Check the list before retrying a lost response ([#293](https://github.com/Gradiated/grad/pull/293)).
+- Project names are lowercase slugs unique within a workspace. The migration assigns existing runs to `default-project`. Artifact provenance includes `project_id`. If a project creation response is lost, check `grad projects list` before retrying ([#293](https://github.com/Gradiated/grad/pull/293)).
 
-- **Self-hosted upgrades from 0.7.x.** Upgrade the server first. The upgrade applies all pending migrations together. Schedule a maintenance window for large databases because the 0043 backfill can block run, trainer and artifact requests. Upgrade all writers before creating a second project.
+- **Self-hosted upgrades from 0.7.x.** Upgrade the server first. One migration job runs the pending migrations in sequence. Schedule a maintenance window for large databases because the 0043 backfill can block run, trainer and artifact requests. Upgrade all writers before creating a second project.
 
-- **Development builds only.** If your database is already on 0043–0045, drain the old API replicas before starting the Helm upgrade or running migrations. Migration 0046 drops a column those builds use and renames artifact provenance from `source_project_id` to `project_id`.
+- **Intermediate builds and interrupted upgrades.** If the database is on 0043–0045, drain processes using the old project or artifact schema before starting or retrying the upgrade. Migration 0046 removes `grad_projects.idempotency_key` and renames `grad_artifacts.source_project_id` to `project_id`. Check `grad projects list` and update old names in `grad.toml` or `GRAD_PROJECT`.
 
-- Cloud integrations that publish interactive trainer exports need [`artifacts:pin`](docs/CLOUD_MODE.md#internal-api) to create a verified serving copy. With `artifacts:read` alone, Grad returns the original upload ([#292](https://github.com/Gradiated/grad/pull/292)).
+- Cloud integrations that publish interactive trainer exports need [`artifacts:pin`](https://github.com/Gradiated/grad/blob/v0.8.0/docs/CLOUD_MODE.md#the-internal-listener) to create a verified serving copy. With `artifacts:read` alone, Grad returns the original upload ([#292](https://github.com/Gradiated/grad/pull/292)).
 
 - In Python, `client.imports.wait(id, timeout=0)` raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check ([#275](https://github.com/Gradiated/grad/pull/275)).
 
-- Grad server reports `grad_job_duration_seconds` and `grad_job_failures_total` again ([#263](https://github.com/Gradiated/grad/pull/263)).
+- Users upgrading from 0.7.0 also get the fix that restores `grad_job_duration_seconds` and `grad_job_failures_total` ([#263](https://github.com/Gradiated/grad/pull/263)).
 
 - New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
 
