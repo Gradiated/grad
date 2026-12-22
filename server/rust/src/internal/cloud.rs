@@ -6,7 +6,7 @@ use axum::{
     routing::post,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::StreamExt;
+use grad_store::StoreError;
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
@@ -82,39 +82,29 @@ async fn resolve(
     }
     // A name can be moved to another release. Resolve the storage object by immutable ID.
     let release_id = artifact["id"].as_str().ok_or_else(Problem::internal)?;
+    let mut sha = [0; 32];
+    hex::decode_to_slice(
+        artifact["sha256"].as_str().ok_or_else(Problem::internal)?,
+        &mut sha,
+    )
+    .map_err(|_| Problem::internal())?;
+    let bytes = artifact["size_bytes"]
+        .as_u64()
+        .ok_or_else(Problem::internal)?;
     let key = s
         .store
-        .artifact_key(&ws, release_id)
-        .await?
-        .ok_or_else(missing)?;
+        .verified_release_key(&ws, release_id, &sha, bytes, scope == "artifacts:pin")
+        .await
+        .map_err(|e| match e {
+            StoreError::Conflict | StoreError::NotFound => Problem::new(
+                StatusCode::CONFLICT,
+                "artifact_checksum_mismatch",
+                "Artifact checksum unavailable",
+                "The stored bundle does not match the recorded SHA-256.",
+            ),
+            e => e.into(),
+        })?;
     let objects = s.store.objects()?;
-    let mismatch = || {
-        Problem::new(
-            StatusCode::CONFLICT,
-            "artifact_checksum_mismatch",
-            "Artifact checksum unavailable",
-            "The stored bundle does not match the recorded SHA-256.",
-        )
-    };
-    let mut stream = objects.stream(&key).await.map_err(|_| mismatch())?;
-    let mut digest = Sha256::new();
-    let mut bytes = 0u64;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| mismatch())?;
-        bytes += chunk.len() as u64;
-        digest.update(chunk);
-    }
-    let sha: [u8; 32] = digest.finalize().into();
-    if artifact["sha256"] != hex::encode(sha) {
-        return Err(mismatch());
-    }
-    let key = if scope == "artifacts:pin" {
-        s.store
-            .pin_serving_release(&ws, release_id, &key, &sha, bytes)
-            .await?
-    } else {
-        key
-    };
     let url = match objects.signed_get_for(&key, 900).await? {
         Some(url) => url,
         None => crate::uploads::get_url(&s, &key).await?,

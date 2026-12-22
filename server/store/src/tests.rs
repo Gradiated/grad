@@ -3264,44 +3264,36 @@ async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
     drop(client);
 
     let size = bytes.len() as u64;
-    let legacy = format!("legacy/{sha}.grad.tar.gz");
-    for (key, len) in [
-        (&legacy, size),
-        (&dest, size),
-        (&source, 5 * 1024 * 1024 * 1024 + 1),
-    ] {
-        assert_eq!(
-            s.pin_serving_release("w", "export", key, &digest, len)
-                .await
-                .unwrap(),
-            *key
-        );
-    }
-    // A failed copy must leave the export downloadable at its original key.
-    assert!(s
-        .pin_serving_release("w", "export", &source, &digest, size)
-        .await
-        .is_err());
+    let limit = 4 * 1024 * 1024 * 1024u64;
+    let target = |key: &str, len| artifacts::serving_copy_key("w", key, &sha, len);
+    assert_eq!(target(&source, limit), Some(dest.clone()));
+    assert_eq!(target(&source, limit + 1), None);
+    assert_eq!(target(&format!("legacy/{sha}.grad.tar.gz"), size), None);
+    assert_eq!(target(&dest, size), None);
+
+    let pin = || s.verified_release_key("w", "export", &digest, size, true);
+    assert!(pin().await.is_err());
+    objects.put(&source, bytes.to_vec()).await.unwrap();
     assert_eq!(
-        s.artifact_key("w", "export").await.unwrap().unwrap(),
+        s.verified_release_key("w", "export", &digest, size, false)
+            .await
+            .unwrap(),
         source
     );
-    objects.put(&source, bytes.to_vec()).await.unwrap();
     assert!(s
-        .pin_serving_release("other", "export", &source, &digest, size)
+        .verified_release_key("other", "export", &digest, size, true)
         .await
         .is_err());
     assert!(s
-        .pin_serving_release("w", "export", &source, &[0; 32], size)
+        .verified_release_key("w", "export", &[0; 32], size, true)
         .await
         .is_err());
     assert!(s
-        .pin_serving_release("w", "other", &source, &digest, size)
+        .verified_release_key("w", "other", &digest, size, true)
         .await
         .is_err());
     assert!(objects.head(&dest).await.is_err());
 
-    let pin = || s.pin_serving_release("w", "export", &source, &digest, size);
     let (a, b) = tokio::join!(pin(), pin());
     assert_eq!(a.unwrap(), dest);
     assert_eq!(b.unwrap(), dest);
@@ -3310,6 +3302,15 @@ async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
         source
     );
     assert_eq!(pin().await.unwrap(), dest);
+    // A same-size corrupt object must never be signed. Repair only from
+    // a verified release and check the new copy.
+    objects.put(&dest, vec![0; bytes.len()]).await.unwrap();
+    objects.put(&source, vec![1; bytes.len()]).await.unwrap();
+    assert!(matches!(pin().await, Err(StoreError::Conflict)));
+    objects.put(&source, bytes.to_vec()).await.unwrap();
+    assert_eq!(pin().await.unwrap(), dest);
+    assert_eq!(objects.get(&dest).await.unwrap(), bytes);
+
     // Simulate a sweep long after the worker lease and orphan grace period.
     let foreign = format!("artifacts/other/{sha}");
     objects.put(&foreign, bytes.to_vec()).await.unwrap();
@@ -3326,6 +3327,16 @@ async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
         objects.head(&foreign).await,
         Err(StoreError::NotFound)
     ));
+    s.client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE id='export'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(pin().await, Err(StoreError::NotFound)));
     db.cleanup().await;
 }
 
