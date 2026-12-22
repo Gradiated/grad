@@ -1638,9 +1638,10 @@ class ExactMatch(Validator):
 
 def _math_answer(text: str, *, partial: bool) -> str:
     """Match the server grader for full and prompt-opened reasoning traces."""
-    suffix = text.partition("</think>")[2].lstrip()
-    if partial and suffix and not text.lstrip().startswith("<think>"):
-        text = suffix
+    prefix, delimiter, suffix = text.partition("</think>")
+    standalone = not prefix.rpartition("\n")[2].strip()
+    if partial and delimiter and (standalone or suffix.strip()) and not text.lstrip().startswith("<think>"):
+        text = suffix.lstrip()
     answer = _strip_leading_think(text).strip()
     return "" if answer.startswith("<think>") else answer
 

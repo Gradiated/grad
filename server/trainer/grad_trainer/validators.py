@@ -87,10 +87,12 @@ def answer_reference(ref: str) -> str | None:
     """Extract the answer from a written target or a raw score-mode completion.
 
     The rollout template does not tell us how an independent target was written.
-    Without an opening tag, require an answer after the delimiter: a final
-    literal tag in "4 occurrences of </think>" must not erase the number.
+    A standalone closing line ends a trace even if no answer follows it.
+    An inline mention like "4 occurrences of </think>" keeps its number.
     """
-    partial = bool(ref.partition("</think>")[2].strip()) and not ref.lstrip().startswith("<think>")
+    prefix, delimiter, suffix = ref.partition("</think>")
+    standalone = not prefix.rpartition("\n")[2].strip()
+    partial = bool(delimiter and (standalone or suffix.strip())) and not ref.lstrip().startswith("<think>")
     return answer_text(ref, in_reasoning=partial)
 
 

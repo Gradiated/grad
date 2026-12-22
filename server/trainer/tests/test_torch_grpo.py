@@ -303,6 +303,8 @@ class GRPOUnitTests(unittest.TestCase):
         mixed = {"tokens": [9, 0, 10], "text": "<think>x</think>Answer: C"}
         self.assertIsNone(task._answer(mixed, False))
         self.assertEqual(answer_reference("4 occurrences of </think>"), "4 occurrences of </think>")
+        self.assertEqual(answer_reference("I considered 42\n</think>\n"), "")
+        self.assertEqual(answer_reference("42\r\n  </think>  \r\n"), "")
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "contains"})
         self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
         self.assertEqual(task._reward({"reference": "<think>", "in_reasoning": True}, sample), 0.0)
@@ -634,12 +636,13 @@ class GRPOTorchTests(TorchCase):
                 },
                 [
                     {**mm_rec[0], "id": "skip", "expected_output": "<think>work</think>"},
+                    {"id": "no-answer", "prompt": "question", "expected_output": "I considered 42\n</think>\n"},
                     {"id": "literal", "prompt": "count the tags", "expected_output": "4 occurrences of </think>"},
                     {"id": "plain", "prompt": "two plus two", "expected_output": "4"},
                 ],
                 self.tmpdir(),
             )
-        self.assertEqual(out.eval_report["skipped_records"], 1)
+        self.assertEqual(out.eval_report["skipped_records"], 2)
         # Prompt truncation + skipped records reported in warnings.
         long_records = [
             {"id": "skip1", "prompt": "missing target"},

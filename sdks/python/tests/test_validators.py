@@ -22,6 +22,8 @@ class MathEquivalenceTests(unittest.TestCase):
         # Without a trace in the reference, a closing tag alone is literal.
         self.assertEqual(self.v(r"\boxed{7}</think>4", "4"), 0.0)
         self.assertEqual(self.v("<think>4", "4"), 0.0)
+        self.assertEqual(self.v("42", "\\boxed{42}\n</think>\n"), 0.0)
+        self.assertEqual(self.v("4", r"\boxed{4} occurrences of </think>"), 1.0)
         self.assertEqual(self.v(r"\boxed{4}. The tag </think> closes reasoning.", "4"), 1.0)
 
     def test_numbers_formatting_and_extraction(self) -> None:
