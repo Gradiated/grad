@@ -42,7 +42,7 @@ impl Projects<'_> {
     }
 
     pub async fn create(&self, name: &str) -> Result<Project> {
-        let req = Req::post("/v1/projects");
+        let req = Req::new(Method::POST, "/v1/projects");
         self.0.t().json(req.json(json!({"name":name}))).await
     }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
@@ -69,12 +70,14 @@ class Grad:
         _env: Mapping[str, str] | None = None,
     ) -> None:
         env = os.environ if _env is None else _env
-        env_project = env.get("GRAD_PROJECT", "").strip()
-        if project is not None and not project.strip():
-            raise GradConfigError("Expected a non-empty project name.")
+        env_project = env.get("GRAD_PROJECT", "")
+        self.project = project if project is not None else (env_project if env_project.strip() else None)
+        if self.project is not None and (
+            len(self.project) > 200 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", self.project)
+        ):
+            raise GradConfigError("Use a project slug of up to 200 lowercase letters and digits with single hyphens between words.")
         self._explicit_project = project is not None or env.get("GRAD_PROJECT_EXPLICIT") == "1"
         self._allow_legacy_projects = env.get("GRAD_ALLOW_LEGACY_PROJECTS") == "1"
-        self.project = (project.strip() if project is not None else env_project) or None
         self._config = resolve_config(api_key=api_key, base_url=base_url, profile=profile, config_path=config_path, env=_env)
         self._transport = Transport(
             self._config,

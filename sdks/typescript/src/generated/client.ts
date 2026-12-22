@@ -112,7 +112,7 @@ export const CODEC: CodecTable = {
   "ArtifactDownloadUrl": { o: [["expiresAt", "expires_at", 0], ["sizeBytes", "size_bytes", 0]] },
   "ArtifactImport": { o: [["workspaceId", "workspace_id", 0], ["baseModel", "base_model", 0], ["source", "source", { o: [["uploadId", "upload_id", 0]] }], ["artifactId", "artifact_id", 0], ["errorCode", "error_code", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "ArtifactImportSource": { u: { o: { o: [["uploadId", "upload_id", 0]] } } },
-  "ArtifactProvenance": { o: [["sourceProjectId", "source_project_id", 0], ["runId", "run_id", 0], ["trainerId", "trainer_id", 0]] },
+  "ArtifactProvenance": { o: [["projectId", "project_id", 0], ["runId", "run_id", 0], ["trainerId", "trainer_id", 0]] },
   "AttemptEvent": { o: [["runId", "run_id", 0], ["resumeStep", "resume_step", 0], ["maxAttempts", "max_attempts", 0]] },
   "BaseArtifact": { o: [["recipeKind", "recipe_kind", 0]] },
   "ChatMessage": { o: [["reasoningContent", "reasoning_content", 0], ["toolCalls", "tool_calls", 0], ["toolCallId", "tool_call_id", 0]] },
@@ -484,7 +484,7 @@ export type ListIntegrationsResponse = {
 };
 
 export interface ListProjectsParams {
-  /** Match a project name using workspace name comparison rules. */
+  /** Match this exact project slug in the workspace. */
   name?: string | undefined;
 }
 
@@ -847,12 +847,12 @@ export class ApiClient {
   }
 
   /**
-   * Create a workspace project
+   * Create a project with a slug unique within this workspace
    *
    * `POST /v1/projects`
    */
   async createProject(body: CreateProjectRequest, options?: RequestOptions): Promise<Project> {
-    const data = await this.transport.json({ method: "POST", path: `/v1/projects`, json: body, idempotent: true }, options);
+    const data = await this.transport.json({ method: "POST", path: `/v1/projects`, json: body }, options);
     return data as Project;
   }
 

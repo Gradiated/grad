@@ -196,8 +196,8 @@ const (
 
 // ArtifactProvenance is generated from the OpenAPI schema.
 type ArtifactProvenance struct {
-	// SourceProjectID Project of the producing run or trainer at artifact creation. Unset for external models.
-	SourceProjectID *string `json:"source_project_id,omitempty"`
+	// ProjectID Project of the producing run or trainer at artifact creation. Unset for external models.
+	ProjectID *string `json:"project_id,omitempty"`
 	// Source run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
 	Source ArtifactProvenanceSource `json:"source"`
 	// RunID source=run: the run that trained it.
@@ -658,7 +658,7 @@ const (
 
 // CreateTrainerRequest Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding.
 type CreateTrainerRequest struct {
-	// Project Workspace project name. Required when several projects exist.
+	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
 	// Model A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
 	Model *string `json:"model,omitempty"`
@@ -2877,7 +2877,7 @@ type ListIntegrationsResponse struct {
 
 // ListProjectsParams holds the query and header parameters of ListProjects.
 type ListProjectsParams struct {
-	// Name Match a project name using workspace name comparison rules.
+	// Name Match this exact project slug in the workspace.
 	Name *string
 }
 
@@ -3496,7 +3496,7 @@ const (
 
 // PlanRunRequest is generated from the OpenAPI schema.
 type PlanRunRequest struct {
-	// Project Workspace project name. Required when several projects exist.
+	// Project Workspace project slug. Required when several projects exist.
 	Project *string `json:"project,omitempty"`
 	// Dataset Dataset to train on. The run pins its current version.
 	Dataset string `json:"dataset"`
@@ -3626,7 +3626,7 @@ type Project struct {
 
 // ProjectList is generated from the OpenAPI schema.
 type ProjectList struct {
-	// MatchedName The requested name when Grad applied the case-insensitive name filter.
+	// MatchedName The requested slug when Grad applied the name filter.
 	MatchedName *string   `json:"matched_name,omitempty"`
 	Projects    []Project `json:"projects"`
 }

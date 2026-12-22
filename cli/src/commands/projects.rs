@@ -13,17 +13,9 @@ use std::{
 use toml_edit::DocumentMut;
 
 fn name(value: &str) -> CliResult<String> {
-    let value = value.trim();
-    if value.is_empty()
-        || value.chars().count() > 200
-        || value.chars().any(char::is_control)
-        || value.contains(['\u{2028}', '\u{2029}'])
-    {
-        return Err(CliError::usage(
-            "Expected a project name of 1–200 characters.",
-        ));
-    }
-    Ok(value.into())
+    grad_core::validate_project_slug(value)
+        .map(str::to_owned)
+        .map_err(CliError::usage)
 }
 
 // Ignore unrelated broken TOML, but don't silently inherit a different
@@ -215,12 +207,7 @@ fn link(project: &Project) -> CliResult {
 }
 
 pub fn resolve(index: &ProjectList, value: &str) -> CliResult<Project> {
-    // Older servers can ignore the filter. Only trust server-side case
-    // matching when the response confirms which name was requested.
-    let project = match index.projects.as_slice() {
-        [project] if index.matched_name.as_deref() == Some(value.trim()) => Some(project),
-        _ => index.projects.iter().find(|p| p.name == value.trim()),
-    };
+    let project = index.projects.iter().find(|p| p.name == value);
     project.cloned().ok_or_else(|| CliError::usage(format!(
         "Project '{}' not found in this workspace. Check grad projects list or use grad projects create.",
         sanitize_inline_text(value)

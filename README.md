@@ -240,12 +240,14 @@ print(run.eval_report)
 
 ## Workspace projects
 
+Project names are unique within each workspace. Use 1–200 lowercase ASCII letters and digits with single hyphens between words, for example `reasoning-v2`. Creating a duplicate returns HTTP 409.
+
 Grad stores projects in the workspace on your local, self-hosted or Cloud server. Each managed run and interactive trainer belongs to one project. In a directory you want to share, choose a project in the active workspace.
 
 ```bash
 grad projects list
-grad projects create "Reasoning" --link
-# For an existing project, use grad projects link "Reasoning"
+grad projects create reasoning --link
+# For an existing project, use grad projects link reasoning
 grad projects current
 grad run train.py
 grad runs list
@@ -255,27 +257,27 @@ Commit the generated `grad.toml` to share the selection. Grad writes only the pr
 
 ```toml
 [project]
-name = "Reasoning"
+name = "reasoning"
 ```
 
 The CLI checks `--project`, then `GRAD_PROJECT`, then the nearest `grad.toml` up to the Git root or your home directory. On Unix, discovery stops before a world-writable parent such as `/tmp`. Discovery starts beside the Python script or training recipe file, or in the current directory for other commands. This lets several projects share a repository. Discovery skips symlinks and other non-regular files. Files larger than 64 KiB are rejected. An unreadable configuration stops planning, submission and script execution. Listing and `grad projects current` warn and stop searching. Set `GRAD_PROJECT` or pass `--project` to override discovery. `grad projects current` shows the directory selection offline.
 
 ```bash
-grad run --project "Ablations" reasoning/train.py
-grad train -f reasoning/recipe.yaml --project "Ablations"
+grad run --project ablations reasoning/train.py
+grad train -f reasoning/recipe.yaml --project ablations
 grad runs list --all-projects
-grad projects move run_123 "Default project"
+grad projects move run_123 default-project
 ```
 
 `grad runs counts` counts managed runs across all projects in the workspace, even in a linked directory. Use `--search` to narrow the counts by name or ID.
 
 Moving a run requires `runs:write`. Grad resolves the destination name during the move without a separate lookup. With `--json`, the result includes the stored name in `data.project`.
 
-Grad migrates existing runs to an ordinary project named **Default project**. In an empty workspace, the first run without a selection creates **Default project**. If you create a named project first, that is the only project. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. If the folder or environment names a project missing from this workspace, listing warns and shows all runs. Explicit filters and submissions still require a matching project. If the server cannot filter an implicit selection, listing warns and shows all runs. Plans and submissions preserve that selection during rolling upgrades. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to allow plans and submissions without the implicit project if the lookup returns 404 or 501. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
+Grad migrates existing runs to an ordinary project named **default-project**. In an empty workspace, the first run without a selection creates **default-project**. If you create a named project first, that is the only project. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. If the folder or environment names a project missing from this workspace, listing warns and shows all runs. Explicit filters and submissions still require a matching project. If the server cannot filter an implicit selection, listing warns and shows all runs. Plans and submissions preserve that selection during rolling upgrades. Only for a server known to predate projects, set `GRAD_ALLOW_LEGACY_PROJECTS=1` to allow plans and submissions without the implicit project if the lookup returns 404 or 501. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
 
-For rolling upgrades, schedule migration 0043 during low traffic. It locks the jobs and artifacts tables while backfilling existing rows. Migration 0044 builds the jobs index online. Upgrade every API writer before exposing project creation. Older writers can only submit to single-project workspaces. Once a workspace has multiple projects, keep all writers on a project-aware version.
+For rolling upgrades, schedule migration 0043 during low traffic. It locks the jobs and artifacts tables while backfilling existing rows. Migration 0044 builds the jobs index online. Migration 0046 converts existing names to slugs and preserves project IDs. Existing slugs take precedence, with collisions suffixed `-2`, `-3`, etc. Check `grad projects list` and update older links. Drain servers running migrations 0043–0045 before applying 0046 because it renames the artifact column and removes project creation keys. Upgrade every API writer before exposing project creation. Older writers can only submit to single-project workspaces. Once a workspace has multiple projects, keep all writers on a project-aware version.
 
-`grad run` passes the name through `GRAD_PROJECT`. Use a Python SDK with project support to apply it to Grad submissions. The launcher leaves ordinary Python training loops alone. An unknown project stops submission. The server assigns the project when it creates the run. Moving a run leaves existing model artifacts in the workspace with their original `provenance.source_project_id`.
+`grad run` passes the name through `GRAD_PROJECT`. Use a Python SDK with project support to apply it to Grad submissions. The launcher leaves ordinary Python training loops alone. An unknown project stops submission. The server assigns the project when it creates the run. Moving a run leaves existing model artifacts in the workspace with their original `provenance.project_id`.
 
 ## Interactive trainers and RL
 
