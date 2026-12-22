@@ -160,6 +160,47 @@ class HelperTests(unittest.TestCase):
             os.environ["GRADIATED_API_KEY"] = "grad_env"
             self.assertEqual(resolve_config().api_key, "grad_env")
 
+    def test_renewal_does_not_restore_rejected_grants(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 300), time.monotonic())
+
+        def reissue(_pending):
+            login.reject("grada_older")
+            return "grada_old", 300
+
+        with patch.object(login, "_exchange", side_effect=reissue) as helper:
+            with self.assertRaises(grad.GradConfigError):
+                login.token(rejected="grada_old")
+            self.assertIsNone(helper.call_args.args[0].result(timeout=0))
+            with self.assertRaises(grad.GradConfigError):
+                login.token()
+        with patch.object(login, "_exchange", return_value=("grada_replacement", 300)):
+            self.assertEqual(login.token(), "grada_replacement")
+
+    def test_exchange_cannot_publish_an_already_expired_grant(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+
+        def slow(pending):
+            pending.started -= 2
+            return "grada_expired", 1
+
+        with patch.object(login, "_exchange", side_effect=slow) as helper:
+            with self.assertRaises(grad.GradConfigError):
+                login.token()
+            self.assertIsNone(helper.call_args.args[0].result(timeout=0))
+
+    def test_delayed_waiter_rechecks_success_after_rejection_or_expiry(self):
+        for rejected in (True, False):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            with self.subTest(rejected=rejected), patch.object(login, "_exchange", return_value=("grada_short", 1)) as helper:
+                self.assertEqual(login.token(), "grada_short")
+                pending = helper.call_args.args[0]
+                if rejected:
+                    login.reject("grada_short")
+                now = pending.started + (0.5 if rejected else 1)
+                with patch("grad._login.time.monotonic", return_value=now), self.assertRaises(grad.GradConfigError):
+                    login._wait(pending, None)
+
     def test_failed_proactive_renewal_preserves_only_a_usable_grant(self):
         for age, rejected in ((280, None), (296, None), (280, "grada_old")):
             login = CliLogin("https://training.example", "work", "fixture-session")
@@ -475,6 +516,7 @@ class HelperTests(unittest.TestCase):
                     with patch.object(condition, "wait", side_effect=entered):
                         follower = pool.submit(login.token, deadline=deadline)
                         self.assertTrue(waiting.wait(2))
+                    login._save(("grada_fixture", 60), time.monotonic())
                     # Interrupt after marking the result complete, before waking waiters.
                     with patch.object(condition, "notify_all", side_effect=KeyboardInterrupt):
                         with self.assertRaises(KeyboardInterrupt):
@@ -816,6 +858,7 @@ class HelperTests(unittest.TestCase):
                 pending.until += _login_cli.HELPER_TIMEOUT
                 now += timeout + 0.01
                 raise TimeoutError
+            login._save(("grada_new", 60), now)
             return "grada_new"
 
         with (
@@ -1054,8 +1097,9 @@ with login._lock, pending.helper_lock:
         signal.alarm(3)
         assert not login._lock._is_owned() and login._pending is None
         assert login.token() == "grada_cached"
-        assert login._cached(time.monotonic(), "grada_cached") is None
-        assert login._cached(time.monotonic() + 61, None) is None
+        assert login._usable(login._grant, 61) is None
+        login.reject("grada_cached")
+        assert login._grant is None
         os._exit(0)
     assert os.waitpid(pid, 0)[1] == 0
     assert login._pending is pending

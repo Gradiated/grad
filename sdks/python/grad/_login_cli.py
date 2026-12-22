@@ -16,6 +16,7 @@ USAGE_ERROR = (
 if os.name == "nt":
     USAGE_ERROR += " The SDK ignores the current directory and relative PATH entries on Windows."
 HELPER_TIMEOUT = 65
+MAX_GRANT_SECONDS = 300
 
 
 class UsageError(Exception):
@@ -223,7 +224,7 @@ def exchange(args: list[str], session: str, startup_deadline: float, authorize: 
         or not token.startswith("grada_")
         or any(c.isspace() for c in token)
         or type(ttl) is not int
-        or not 0 < ttl <= 300
+        or not 0 < ttl <= MAX_GRANT_SECONDS
     ):
         raise ValueError
     return token, ttl

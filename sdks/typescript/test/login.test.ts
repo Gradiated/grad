@@ -48,6 +48,52 @@ it("rejects a Windows PATH junction inside the checkout even when it points outs
   }
 });
 
+it("bounds a stalled Windows lookup and ignores its result after the startup deadline", async () => {
+  const platform = process.platform;
+  const spawn = vi.fn();
+  let release!: () => void;
+  const stalled = new Promise<void>((resolve) => { release = resolve; });
+  const realpath = vi.fn(async (path: string) => {
+    await stalled;
+    return path;
+  });
+  vi.useFakeTimers();
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.stubEnv("PATH", "C:\\installed");
+    vi.doMock("node:path", () => win32);
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    vi.doMock("node:fs/promises", () => ({
+      realpath,
+      stat: async () => ({ dev: 1n, ino: 1n }),
+    }));
+    const baseURL = "https://training.example";
+    const login = new CliLogin(baseURL, "work", "fixture-session");
+    const transport = new Transport({ baseURL, login, maxRetries: 0, timeoutMs: 2000 });
+    const request = transport.json({ method: "GET", path: "/v1/models" });
+    const timedOut = expect(request).rejects.toMatchObject({ code: "timeout" });
+    await vi.waitFor(() => expect(realpath).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(2000);
+    await timedOut;
+
+    const shared = expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
+    await vi.advanceTimersByTimeAsync(65_000);
+    await shared;
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(realpath).toHaveBeenCalledTimes(1);
+    expect(spawn).not.toHaveBeenCalled();
+  } finally {
+    release();
+    Object.defineProperty(process, "platform", { value: platform });
+    vi.doUnmock("node:child_process");
+    vi.doUnmock("node:fs/promises");
+    vi.doUnmock("node:path");
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  }
+});
+
 it("checks Windows share aliases by identity even when checkout canonicalization is denied", async () => {
   const cwd = win32.normalize("//server/research/checkout");
   const alias = win32.normalize("//server/other/alias");
@@ -58,14 +104,12 @@ it("checks Windows share aliases by identity even when checkout canonicalization
   try {
     vi.spyOn(process, "cwd").mockReturnValue(cwd);
     vi.doMock("node:path", () => win32);
-    vi.doMock("node:fs", () => ({
-      realpathSync: {
-        native: (path: string) => {
-          if (path === cwd && denyCheckoutName) throw new Error("Cannot normalize checkout");
-          return path;
-        },
+    vi.doMock("node:fs/promises", () => ({
+      realpath: async (path: string) => {
+        if (path === cwd && denyCheckoutName) throw new Error("Cannot normalize checkout");
+        return path;
       },
-      statSync: (path: string) => {
+      stat: async (path: string) => {
         if (path === alias && denyAliasMetadata) throw Object.assign(new Error(), { code: "EACCES" });
         return { dev: 1n, ino: path === cwd || path === alias ? 1n : 2n, isFile: () => path.endsWith(".exe") };
       },
@@ -76,7 +120,7 @@ it("checks Windows share aliases by identity even when checkout canonicalization
     denyCheckoutName = true;
     await expect(windowsCli({ PATH: external })).resolves.toBe(win32.join(external, "grad.exe"));
   } finally {
-    vi.doUnmock("node:fs");
+    vi.doUnmock("node:fs/promises");
     vi.doUnmock("node:path");
     vi.restoreAllMocks();
   }
@@ -93,19 +137,19 @@ it("finds a Windows helper without reading unrelated parent metadata", async () 
     const executable = realpathSync.native(join(bin, "grad.exe"));
     const denied = realpathSync.native(join(root, "installed"));
     vi.spyOn(process, "cwd").mockReturnValue(cwd);
-    vi.doMock("node:fs", async () => {
-      const fs = await vi.importActual<typeof import("node:fs")>("node:fs");
+    vi.doMock("node:fs/promises", async () => {
+      const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
       return {
         ...fs,
-        statSync: (path: string, options?: { bigint: true }) => {
+        stat: async (path: string, options?: { bigint: true }) => {
           if (path === denied) throw Object.assign(new Error(), { code: "ERR_ACCESS_DENIED" });
-          return fs.statSync(path, options);
+          return fs.stat(path, options);
         },
       };
     });
-    await expect(windowsCli({ PATH: bin })).resolves.toBe(executable);
+    await expect(windowsCli({ PATH: realpathSync.native(bin) })).resolves.toBe(executable);
   } finally {
-    vi.doUnmock("node:fs");
+    vi.doUnmock("node:fs/promises");
     vi.restoreAllMocks();
     rmSync(root, { recursive: true, force: true });
   }

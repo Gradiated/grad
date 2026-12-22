@@ -4,18 +4,19 @@ const LOGIN_PHASE_MS = 65_000;
 const MAX_GRANT_SECONDS = 300;
 
 // Never let Windows search the working directory for a bare executable.
-export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
-  const { realpathSync, statSync } = await import("node:fs");
+export const windowsCli = async (env: NodeJS.ProcessEnv, deadline = Infinity): Promise<string> => {
+  const { realpath, stat } = await import("node:fs/promises");
   const { dirname, isAbsolute, join, parse, relative, resolve, sep } = await import("node:path");
   const cwd = process.cwd();
-  const identity = statSync(cwd, { bigint: true });
+  const identity = await stat(cwd, { bigint: true });
 
   // Separate shares can expose the same directory under unrelated names.
-  const outsideCheckout = (dir: string, canonical: boolean): boolean => {
+  const outsideCheckout = async (dir: string, canonical: boolean): Promise<boolean> => {
     let ancestor = dir;
     for (;;) {
+      if (performance.now() >= deadline) return false;
       try {
-        const current = statSync(ancestor, { bigint: true });
+        const current = await stat(ancestor, { bigint: true });
         if (current.dev === identity.dev && current.ino === identity.ino) return false;
       } catch (error) {
         // Restricted processes may read an installation but not its parents.
@@ -23,7 +24,7 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
         if (!canonical || ancestor === dir) return false;
         const code = (error as NodeJS.ErrnoException).code;
         if (code !== "ERR_ACCESS_DENIED" && code !== "EACCES" && code !== "EPERM") return false;
-        const root = realpathSync.native(cwd);
+        const root = await realpath(cwd);
         if (parse(root).root !== parse(dir).root) return false;
         const suffix = relative(root, dir);
         return suffix === ".." || suffix.startsWith(".." + sep);
@@ -38,20 +39,22 @@ export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
   const path = env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
 
   for (const entry of path.split(";")) {
+    if (performance.now() >= deadline) break;
     const directory = entry.replace(/^"|"$/g, "");
     if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
     try {
       const original = resolve(directory);
-      const dir = realpathSync.native(original);
-      const target = realpathSync.native(join(dir, "grad.exe"));
+      const dir = await realpath(original);
+      if (performance.now() >= deadline) break;
+      const target = await realpath(join(dir, "grad.exe"));
       if (!/\.exe$/i.test(target)) continue;
       // Check both sides of directory junctions and executable links.
-      if (original !== dir && !outsideCheckout(original, false)) continue;
-      if (!outsideCheckout(dir, true)) continue;
+      if (original !== dir && !(await outsideCheckout(original, false))) continue;
+      if (!(await outsideCheckout(dir, true))) continue;
       const targetDir = dirname(target);
-      if (targetDir !== dir && !outsideCheckout(targetDir, true)) continue;
+      if (targetDir !== dir && !(await outsideCheckout(targetDir, true))) continue;
       // Launch the checked path even if the PATH entry or link is redirected later.
-      if (statSync(target).isFile()) return target;
+      if ((await stat(target)).isFile()) return target;
     } catch {
       // Ignore missing PATH entries.
     }
@@ -115,11 +118,26 @@ export class CliLogin {
     }
   }
 
+  private armTimer(stop: () => void, delay = LOGIN_PHASE_MS): void {
+    clearTimeout(this.#timer);
+    this.#timer = setTimeout(stop, delay);
+    if (!this.#waiters.size) this.#timer.unref();
+  }
+
   private async exchange(): Promise<string | undefined> {
     let launched = false;
     try {
       const { execFile } = await import("node:child_process");
-      const cli = process.platform === "win32" ? await windowsCli(process.env) : "grad";
+      let cli = "grad";
+      let discoveryDeadline: number | undefined;
+      if (process.platform === "win32") {
+        // Network paths may stall. A late lookup can never authorize a launch.
+        discoveryDeadline = performance.now() + LOGIN_PHASE_MS;
+        cli = await Promise.race([
+          windowsCli(process.env, discoveryDeadline),
+          new Promise<never>((_, reject) => this.armTimer(() => reject(loginError()))),
+        ]);
+      }
       const env = { ...process.env };
       for (const key of Object.keys(env)) {
         if (["GRADIATED_API_KEY", "GRAD_API_KEY", "GRAD_SDK_SESSION", "GRAD_SDK_PENDING_SESSION"].includes(key.toUpperCase())) {
@@ -128,6 +146,7 @@ export class CliLogin {
       }
       env.GRAD_SDK_PENDING_SESSION = this.#session;
 
+      if (discoveryDeadline !== undefined && performance.now() >= discoveryDeadline) return undefined;
       let confirmedAt: number | undefined;
       const output = await new Promise<string | undefined>((resolve, reject) => {
         const child = execFile(cli, this.#args, { env, windowsHide: true, maxBuffer: 65537 }, (error, stdout) => {
@@ -144,10 +163,9 @@ export class CliLogin {
           reject(new Error("Grad login unavailable"));
         };
 
-        const startupDeadline = performance.now() + LOGIN_PHASE_MS;
-        const timer = setTimeout(stop, LOGIN_PHASE_MS);
-        this.#timer = timer;
-        if (!this.#waiters.size) timer.unref();
+        const now = performance.now();
+        const startupDeadline = discoveryDeadline ?? now + LOGIN_PHASE_MS;
+        this.armTimer(stop, Math.ceil(startupDeadline - now));
         child.unref();
         for (const pipe of child.stdio) {
           if (pipe && "unref" in pipe && typeof pipe.unref === "function") pipe.unref();
@@ -161,7 +179,7 @@ export class CliLogin {
 
           // The CLI's 60-second timer is running. Give it a fresh window
           // to finish and persist rotation before confirming this launch.
-          timer.refresh();
+          this.armTimer(stop);
           confirmedAt = performance.now();
           child.stdin?.end("!");
         });

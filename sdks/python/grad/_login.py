@@ -56,12 +56,6 @@ class _Renewal(Future[str | None]):
         self.previous: tuple[str, float] | None = None
 
 
-def _usable(grant: tuple[str, float] | None) -> tuple[str, float] | None:
-    if grant and time.monotonic() + _EXPIRY_GUARD < grant[1]:
-        return grant
-    return None
-
-
 _logins: WeakSet["CliLogin"] = WeakSet()
 
 
@@ -84,6 +78,7 @@ class CliLogin:
         ]
         self._session = session
         self._grant: tuple[str, float] | None = None
+        self._rejected: dict[str, float] = {}
         self._reset()
         _logins.add(self)
 
@@ -106,22 +101,22 @@ class CliLogin:
         self._publish(pending)
         return None
 
-    def _cached(self, now: float, rejected: str | None) -> str | None:
-        if self._grant is None:
-            return None
-        token, expires_at = self._grant
-        return token if now + _RENEW_EARLY < expires_at and token != rejected else None
+    def _usable(self, grant: tuple[str, float] | None, margin: int) -> tuple[str, float] | None:
+        if grant and grant[0] not in self._rejected and time.monotonic() + margin < grant[1]:
+            return grant
+        return None
+
+    def _invalidate(self, token: str, pending: _Renewal | None) -> None:
+        # A delayed 401 must not undo the rejection of a newer grant.
+        self._rejected[token] = time.monotonic() + _login_cli.MAX_GRANT_SECONDS
+        if self._grant and self._grant[0] == token:
+            self._grant = None
+        if pending and pending.previous and pending.previous[0] == token:
+            pending.previous = None
 
     def reject(self, token: str) -> None:
         """Invalidate on receipt of a 401, even if the request cannot replay."""
-        def invalidate() -> None:
-            pending = self._in_flight()
-            if self._grant and self._grant[0] == token:
-                self._grant = None
-            if pending and pending.previous and pending.previous[0] == token:
-                pending.previous = None
-
-        _locked(self._lock, invalidate)
+        _locked(self._lock, lambda: self._invalidate(token, self._in_flight()))
 
     def token(self, rejected: str | None = None, *, deadline: float | None = None) -> str:
         # Only the owner runs the CLI. Overlapping callers share its result.
@@ -133,16 +128,16 @@ class CliLogin:
             if deadline is not None and now >= deadline:
                 raise TimeoutError("timed out")
             pending = self._in_flight()
+            if rejected is not None:
+                self._invalidate(rejected, pending)
             if pending is None:
-                cached = self._cached(now, rejected)
+                cached = self._usable(self._grant, _RENEW_EARLY)
                 if cached is not None:
-                    return cached
+                    return cached[0]
                 owner = pending = _Renewal()
                 pending.previous = self._grant
                 self._grant = None
                 self._pending = pending
-            if pending.previous and pending.previous[0] == rejected:
-                pending.previous = None
             return pending
 
         try:
@@ -171,17 +166,19 @@ class CliLogin:
         # A proactive renewal must not consume a short inference deadline.
         # Recheck after dispatch in case another request received a 401.
         if deadline is not None and pending.previous is not None:
-            current = self._fallback(deadline)
+            current = self._current(deadline)
             if current is not None:
                 return current
         return self._wait(pending, deadline)
 
-    def _fallback(self, deadline: float | None) -> str | None:
+    def _current(self, deadline: float | None, issued: str | None = None) -> str | None:
         # A waiter can wake after a 401, expiry, or another renewal. Only
         # consult the login's current grant, never a retired future's copy.
         def current() -> str | None:
             pending = self._in_flight()
-            usable = _usable(pending.previous if pending is not None else self._grant)
+            grant = pending.previous if pending is not None else self._grant
+            margin = 0 if grant and grant[0] == issued else _EXPIRY_GUARD
+            usable = self._usable(grant, margin)
             return usable[0] if usable else None
 
         timeout = -1.0 if deadline is None else min(threading.TIMEOUT_MAX, max(0.0, deadline - time.monotonic()))
@@ -219,16 +216,17 @@ class CliLogin:
                         raise TimeoutError("timed out") from None
                 if now >= pending.until and not pending.done():
                     raise GradConfigError(ERROR) from None
-        if token is None and pending.transient_failure:
-            token = self._fallback(deadline)
+        if token is not None or pending.transient_failure:
+            token = self._current(deadline, token)
         if token is None:
             raise GradConfigError(pending.error)
         return token
 
     def _save(self, grant: tuple[str, int], started: float) -> None:
         token, ttl = grant
-        # _cached applies the renewal margin. Fallback uses the real expiry.
-        self._grant = token, started + ttl
+        now = time.monotonic()
+        self._rejected = {key: until for key, until in self._rejected.items() if now < until}
+        self._grant = self._usable((token, started + ttl), 0)
 
     def _mark_transient(self, pending: _Renewal) -> None:
         # A late helper cannot change the outcome of an abandoned renewal.
@@ -245,9 +243,10 @@ class CliLogin:
         try:
             if not pending.done():
                 if pending.transient_failure:
-                    self._grant = _usable(pending.previous)
+                    self._grant = self._usable(pending.previous, _EXPIRY_GUARD)
                     pending.set_result(None)  # Waiters must recheck the fallback.
                 else:
+                    self._grant = self._usable(self._grant, 0)
                     pending.set_result(self._grant[0] if self._grant else None)
         finally:
             if pending.done():
