@@ -27,6 +27,7 @@ from grad_trainer.recipes.grpo import (
 from grad_trainer.runner_types import BaseArtifact, Budget, ResumeState
 from grad_trainer import validators
 from grad_trainer.validators import (
+    answer_reference,
     build_validator,
     choice_matches,
     extract_math_answer,
@@ -266,6 +267,7 @@ class GRPOUnitTests(unittest.TestCase):
         task = object.__new__(GRPOTask)
         task.tokenizer = Tokenizer()
         task._tags = _reasoning_tokens(task.tokenizer)
+        task._control_cache = {}
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "exact_match"})
         sample = {"tokens": [0, 2, 1, 3, 4], "text": "x4"}
         self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, sample), 1.0)
@@ -279,22 +281,30 @@ class GRPOUnitTests(unittest.TestCase):
         self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, stray), 1.0)
         for ref, rollout in (
             ("<think>x</think>4", sample),
+            ("4 4", {"tokens": [2, 1, 3, 1, 8, 4], "text": "x4 4"}),
+            ("4", {"tokens": [6, 1, 3, 4], "text": "Use </think> to close.4"}),
+            ('{"tag":"<think>example</think>"}', {"tokens": [], "text": 'x</think>{"tag":"<think>example</think>"}'}),
             ("Label.", {"tokens": [2, 1, 5, 4], "text": "xLabel."}),
             ("Use </think> to close.", {"tokens": [2, 1, 6, 4], "text": "xUse </think> to close."}),
             ('{"tag":"</think>"}', {"tokens": [], "text": 'x</think>{"tag":"</think>"}'}),
             ("a</think>b<think>c</think>d", {"tokens": [], "text": "a</think>b<think>c</think>d"}),
         ):
             self.assertEqual(task._reward({"reference": ref, "in_reasoning": True}, rollout), 1.0)
+        self.assertEqual(task._reward({"reference": "</think>", "in_reasoning": False}, {"tokens": [1], "text": ""}), 0.0)
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "contains"})
+        self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
         self.assertEqual(task._reward({"reference": "<think>", "in_reasoning": True}, sample), 0.0)
         unfinished = {"tokens": [], "text": "x</think> <think>unfinished"}
         self.assertEqual(task._reward({"reference": "x</think>", "in_reasoning": True}, unfinished), 0.0)
-        # Match the server: a trace-bearing reference is supplied verbatim to the validator.
-        for validator in ("choice", "math", "final_number"):
+        for validator, expected, wrong in (("choice", "C", "B"), ("math", "4", "7"), ("final_number", "4", "7")):
             task.settings, task.score_fn = resolve_grpo_settings({"validator": validator})
-            trace = {"reference": "<think>Answer: B</think>C", "in_reasoning": False}
-            text = "<think>Answer: A</think>C"
-            self.assertEqual(task._reward(trace, {"tokens": [], "text": text}), task.score_fn(text, trace["reference"]))
+            for prefix in ("<think>", ""):
+                ref = answer_reference(prefix + r"I tried \boxed{7}</think>" + expected)
+                self.assertEqual(ref, expected)
+                trace = {"reference": ref, "in_reasoning": True}
+                for value in (expected, wrong):
+                    rollout = {"tokens": [], "text": "Answer: B</think>" + value}
+                    self.assertEqual(task._reward(trace, rollout), float(value == expected))
         for validator in ("json", "regex", "non_empty"):
             params = {"validator": validator}
             if validator == "regex":
@@ -576,6 +586,11 @@ class GRPOTorchTests(TorchCase):
         # No usable records rejected.
         with self.assertRaises(RecipeDataError):
             run_recipe("grpo", BASE_CONFIG, [{"prompt": "no expected answer"}], self.tmpdir())
+        # Choice and numeric references need an answer after the trace.
+        for ref in ("<think>work</think>", "work</think> <think>unfinished"):
+            with self.assertRaises(RecipeDataError):
+                run_recipe("grpo", {**BASE_CONFIG, "recipe_params": {"validator": "choice"}},
+                           [{"prompt": "question", "expected_output": ref}], self.tmpdir())
         # Multimodal rejected.
         mm_rec = [
             {

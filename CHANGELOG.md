@@ -7,7 +7,7 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- GRPO rewards now exclude leading reasoning on Qwen thinking templates. If generation ends mid-reasoning, the reward is zero. Raise `max_tokens` if answers are being cut off ([#287](https://github.com/Gradiated/grad/pull/287)).
+- GRPO rewards now exclude leading reasoning unless the target asks for a full trace. Choice and numeric graders use the answer after reasoning in both training and evaluation. If generation ends mid-reasoning, the reward is zero. Raise `max_tokens` if answers are being cut off ([#287](https://github.com/Gradiated/grad/pull/287)).
 
 - grad-server exports `grad_job_attempts_total` and `grad_job_claim_latency_seconds` again, so the dashboard shows attempts started and how long jobs wait for their first claim. Runs waiting on a label eval, evals waiting on client outputs and runs resumed before their first claim are now timed from when they become claimable, not from creation, so their waits are shorter than before ([#269](https://github.com/Gradiated/grad/pull/269)).
 
