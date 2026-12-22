@@ -170,6 +170,15 @@ fn encoder_batches_are_typed_and_charge_all_inputs() {
     assert!(prepare("forward_backward", &t, &mut pair).is_err());
     pair["data"][0]["negatives"] = json!(["b"]);
     assert_eq!(prepare("forward_backward", &t, &mut pair).unwrap(), 1536);
+    let mut explicit = pair.clone();
+    explicit["temperature"] = json!(1);
+    assert_eq!(
+        prepare("forward_backward", &t, &mut explicit).unwrap(),
+        1536
+    );
+    assert_eq!(pair, explicit);
+    explicit["temperature"] = json!(0.5);
+    assert!(prepare("forward_backward", &t, &mut explicit).is_err());
     assert!(prepare("forward_backward", &trainer(), &mut pair).is_err());
     assert!(prepare("sample", &t, &mut json!({})).is_err());
     let mut defaults = json!({"data":[{"query":"q"}],"weights":"current","temperature":1});
@@ -195,13 +204,11 @@ fn encoder_documents_and_queries_are_distinct_and_duplicates_fail_before_admissi
     ] {
         assert!(prepare("forward", &t, &mut json!({"data":[row]})).is_err());
     }
-    let mut batch = json!({"data":[{"query":"a","positive":"Felt pads"},{"query":"b","positive":" felt  PADS "}],"loss":{"type":"infonce","temp":0.05}});
+    let mut batch = json!({"data":[{"query":"a","positive":"US"},{"query":"b","positive":"us"}],"loss":{"type":"infonce","temp":0.05}});
+    // A self-hosted tokenizer may be cased even for a BGE model ID.
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
+    batch["data"][1]["positive"] = json!("US");
     assert!(prepare("forward_backward", &t, &mut batch).is_err());
-    batch["data"][0]["positive"] = json!("Felt pads.");
-    for duplicate in ["felt\tpads.", "felt\r\nPADS.", " felt  PADS. "] {
-        batch["data"][1]["positive"] = json!(duplicate);
-        assert!(prepare("forward_backward", &t, &mut batch).is_err());
-    }
     batch["data"][1]["negatives"] = json!(["scratch repair kit"]);
     assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2560);
 }

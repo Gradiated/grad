@@ -276,6 +276,13 @@ class EmbeddingTests(TorchCase):
         self.assertAlmostEqual(float(loss[0]), math.log(1 + math.exp(-1)), places=5)
         self.assertAlmostEqual(float(loss[1]), math.log(1 + 2 * math.exp(-1)), places=5)
 
+    def test_managed_temperature_preserves_positive_values(self) -> None:
+        out = run_recipe(
+            "embedding", {**EMBEDDING, "epochs": 1, "recipe_params": {"loss": {"kind": "infonce", "temp": 5e-7}}},
+            TRIPLETS, self.tmpdir(),
+        )
+        self.assertEqual(out.manifest["loss"]["temp"], 5e-7)
+
     def test_cls_pooling_null_eval_and_errors(self) -> None:
         out = run_recipe(
             "embedding", {**EMBEDDING, "epochs": 1, "split": {"eval_fraction": 0.0}, "recipe_params": {"pool": {"kind": "cls"}, "temp": 0.03}},
@@ -288,6 +295,7 @@ class EmbeddingTests(TorchCase):
         for change, message in (
             ({"recipe_params": {"pool": "max"}}, "pooling"),
             ({"recipe_params": {"temp": 0}}, "temp"),
+            ({"recipe_params": {"temp": float("inf")}}, "temp"),
             ({"adapter": {"kind": "lora"}}, "encoder_full"),
             ({"model": QWEN_ID}, "encoder model"),
         ):
@@ -298,6 +306,18 @@ class EmbeddingTests(TorchCase):
 
 
 class InteractiveEncoderTests(TorchCase):
+    def test_uncased_tokenizer_rejects_equivalent_documents_before_backward(self):
+        from grad_trainer.encoder_session import EncoderSession
+
+        spec = dict(model=BERT_ID, adapter={"kind": "encoder_full"}, max_seq_len=64)
+        session = EncoderSession(spec, self.tmpdir(), None, None)
+        with self.assertRaisesRegex(RecipeDataError, "tokenize identically"):
+            session.run("forward_backward", {
+                "data": [{"query": "key", "positive": "open settings", "negatives": [" OPEN  Settings "]}],
+                "loss": {"temp": 0.05},
+            })
+        self.assertTrue(all(p.grad is None for p in session.engine.params.values()))
+
     def test_partial_backward_preserves_only_prior_gradients(self):
         import torch
         from grad_trainer.encoder_session import EncoderSession

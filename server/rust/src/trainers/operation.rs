@@ -100,10 +100,19 @@ fn range(v: &Value, key: &str, min: f64, max: f64, strict_min: bool) -> Result<(
     Ok(())
 }
 
-fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Result<i64> {
+fn encoder_tokens(kind: &str, body: &mut Value, max: usize) -> Result<i64> {
     let backward = kind == "forward_backward";
     if backward {
-        fields(body, &["data", "loss"])?;
+        // The shared request schema defaults temperature to 1. Only loss.temp
+        // controls InfoNCE. Keep retries identical when clients send the default.
+        fields(body, &["data", "loss", "temperature"])?;
+        if let Some(temp) = body.as_object_mut().and_then(|b| b.remove("temperature")) {
+            if temp.as_f64() != Some(1.0) {
+                return Err(Problem::invalid(
+                    "Set loss.temp for InfoNCE and leave temperature at 1.",
+                ));
+            }
+        }
         let loss = &body["loss"];
         fields(loss, &["type", "temp"])?;
         if loss["type"] != "infonce" {
@@ -126,30 +135,8 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Resu
         .as_array()
         .filter(|a| (1..=512).contains(&a.len()))
         .ok_or_else(|| Problem::invalid("Expected 1 to 512 encoder inputs."))?;
-    // A saved prefix can join the first word ("sea" + "food" vs " food").
-    // Only fold plain text for fresh uncased BGE models. The worker checks
-    // actual token IDs after prefixing, normalization and truncation.
-    let plain_bge = trainer["from_artifact"].is_null()
-        && matches!(
-            trainer["model"].as_str(),
-            Some("baai/bge-small-en-v1.5" | "baai/bge-base-en-v1.5")
-        );
-    let document_key = |v: &Value| {
-        let s = v.as_str().unwrap_or_default();
-        // Preserve special tokens such as [CLS] and controls BERT drops.
-        if plain_bge
-            && s.bytes().all(|b| {
-                matches!(b, b' ' | b'\t' | b'\n' | b'\r') || (b.is_ascii_graphic() && b != b'[')
-            })
-        {
-            s.split_ascii_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase()
-        } else {
-            s.to_owned()
-        }
-    };
+    // Only the worker knows the actual tokenizer, saved prefix and truncation.
+    // Reject exact duplicates here and compare token IDs before backward.
     let mut docs = std::collections::HashSet::new();
     let mut count = 0;
     // Python's str.strip also considers the four ASCII separators blank.
@@ -176,7 +163,7 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Resu
         if !text(&row["query"]) || !text(&row["positive"]) {
             return Err(Problem::invalid("Expected a query and a positive."));
         }
-        docs.insert(document_key(&row["positive"]));
+        docs.insert(&row["positive"]);
         count += 2;
         if let Some(v) = row.get("negatives") {
             let negatives = v
@@ -184,7 +171,7 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Resu
                 .filter(|a| a.len() <= 32 && a.iter().all(text))
                 .ok_or_else(|| Problem::invalid("Expected up to 32 negative strings."))?;
             count += negatives.len();
-            docs.extend(negatives.iter().map(document_key));
+            docs.extend(negatives);
         }
     }
     if count > 1024 || (backward && docs.len() < 2) {
@@ -200,7 +187,7 @@ fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
     let task = TrainerTask::from_trainer(t)?;
     if task == TrainerTask::Embedding {
         match kind {
-            "forward" | "forward_backward" => return encoder_tokens(kind, body, max, t),
+            "forward" | "forward_backward" => return encoder_tokens(kind, body, max),
             "optim_step" | "save_state" | "export" => (),
             _ => {
                 return Err(Problem::invalid(

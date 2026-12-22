@@ -89,8 +89,8 @@ class EncoderEngine(TorchEngine):
         params = spec.params
         loss = params.get("loss") if isinstance(params.get("loss"), dict) else {}
         self.temp = float(loss.get("temp", params.get("temp", 0.05)))
-        if not math.isfinite(self.temp) or self.temp < 1e-6:
-            raise RecipeConfigError("InfoNCE temp must be positive and at least 0.000001.")
+        if not math.isfinite(self.temp) or self.temp <= 0:
+            raise RecipeConfigError("InfoNCE temp must be finite and positive.")
         self.pooling = pooling_name(params)
         self.query_prefix = str(params.get("query_prefix") or "")
         self.doc_prefix = str(params.get("doc_prefix") or "")
