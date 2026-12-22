@@ -224,21 +224,21 @@ fn selectors<'a>(expr: &'a Expr, found: &mut Vec<&'a VectorSelector>) {
 /// interval variables get mimirtool's stand-in values first; any other
 /// variable fails to parse. A selector names its series by its metric or by
 /// `__name__="…"`, quoted Prometheus 3 names included. It's an error when that
-/// can't be checked: a selector that names none, a `__name__` regex that might
-/// match a `grad_` name, a variable in a name, or a series recorded from a grad
-/// metric (`job:grad_x:rate5m`), which depends on rules this check can't see.
+/// can't be checked: a selector that names none, a `__name__` regex other than
+/// a plain name, a variable in a name, or a series recorded from a grad metric
+/// (`job:grad_x:rate5m`), which depends on rules this check can't see.
 fn series(promql: &str) -> Result<Vec<String>, String> {
     // Only whole variables in a duration's place, a range or an offset, so one
     // anywhere else (`$interval_metric`, `grad_x$__interval`) stays a variable.
-    // Strings come first in the alternation, so a range or offset is matched
-    // only outside them.
-    let literal = r#""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
+    // Comments and strings come first in the alternation, so a range or offset
+    // is matched only outside them.
+    let literal = r#"#[^\n]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`"#;
     let range = r"\[[^\[\]]*\]";
     let offset = r"(?i:\boffset)\s+(?:-\s*)?\$\{?\w+\}?";
     let durations = Regex::new(&format!("{literal}|{range}|{offset}")).unwrap();
     let query = durations.replace_all(promql, |found: &regex::Captures| {
         let mut duration = found[0].to_owned();
-        if duration.starts_with(['"', '\'', '`']) {
+        if duration.starts_with(['#', '"', '\'', '`']) {
             return duration;
         }
         for (variable, value) in GRAFANA_INTERVALS {
@@ -290,7 +290,10 @@ fn series(promql: &str) -> Result<Vec<String>, String> {
             }
         }
     }
-    if names.iter().any(|name| name.contains(":grad_")) {
+    if names
+        .iter()
+        .any(|name| name.contains(':') && name.contains("grad_"))
+    {
         return Err("read grad-server's series, not one recorded from them".into());
     }
     names.retain(|name| name.starts_with("grad_"));
@@ -569,6 +572,8 @@ fn series_are_read_from_selectors() {
     assert_eq!(read(strings), ["grad_jobs"]);
     let intervals = "rate(grad_a[$__rate_interval]) + rate(grad_b[${__interval}] offset -1h)";
     assert_eq!(read(intervals), ["grad_a", "grad_b"]);
+    let comment = "max(grad_a) # don't touch\n+ rate(grad_b[$__rate_interval]) + label_replace(grad_c, 'x', '', 'y', '')";
+    assert_eq!(read(comment), ["grad_a", "grad_b", "grad_c"]);
     let offsets = "grad_c offset $__interval + grad_d OFFSET - $__range";
     assert_eq!(read(offsets), ["grad_c", "grad_d"]);
     assert_eq!(read(r#"{__name__=~"grad_e"}"#), ["grad_e"]);
@@ -605,6 +610,8 @@ fn unchecked_reads_fail() {
         r#"{__name__=~"kube_grad_exporter_.*:grad_jobs_open:sum"}"#,
         r#"{__name__="[$interval]"}"#,
         r#"{__name__="grad_x[$__interval]"}"#,
+        "sum(level_grad_x:rate5m)",
+        r#"{__name__=~"instance_grad_requests:rate5m"}"#,
     ] {
         assert!(series(promql).is_err(), "{promql}");
     }
