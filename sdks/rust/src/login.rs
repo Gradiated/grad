@@ -44,8 +44,20 @@ fn verified_local_install(dir: &Path, resolved: &Path, cwd: &Path) -> bool {
             .any(|(a, b)| a != b)
 }
 
-// Never search the caller's working directory for a helper.
-// Compare directory handles so junctions and alternate spellings count too.
+// Unix permits traversing a directory without opening it for reading.
+#[cfg(unix)]
+fn directory_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn directory_id(path: &Path) -> std::io::Result<same_file::Handle> {
+    same_file::Handle::from_path(path)
+}
+
+// Compare directory identities so aliases of the working directory count too.
 fn start_from_path<T>(
     windows: bool,
     path: &std::ffi::OsStr,
@@ -53,11 +65,11 @@ fn start_from_path<T>(
     mut spawn: impl FnMut(&Path) -> std::io::Result<T>,
 ) -> Option<T> {
     const ERROR_BAD_EXE_FORMAT: i32 = 193;
-    let checkout = same_file::Handle::from_path(cwd).ok()?;
+    let checkout = directory_id(cwd).ok()?;
     let outside_checkout = |dir: &Path, resolved: &Path| {
         for parent in dir.ancestors() {
-            match same_file::Handle::from_path(parent) {
-                Ok(handle) if handle == checkout => return false,
+            match directory_id(parent) {
+                Ok(id) if id == checkout => return false,
                 Ok(_) => {}
                 Err(err) if parent != dir && err.kind() == std::io::ErrorKind::PermissionDenied => {
                     return cwd
@@ -470,6 +482,24 @@ fn unix_cli_skips_checkout_and_relative_paths() {
         start_from_path(false, &path, &cwd, |p| Ok(p.to_owned())),
         Some(bin.join("grad").canonicalize().unwrap())
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_cli_accepts_search_only_ancestors() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("checkout");
+    let install = root.path().join("installed");
+    let bin = install.join("bin");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(bin.join("grad"), b"").unwrap();
+    fs::set_permissions(&install, fs::Permissions::from_mode(0o111)).unwrap();
+    let chosen = start_from_path(false, bin.as_os_str(), &cwd, |p| Ok(p.to_owned()));
+    fs::set_permissions(&install, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(chosen, Some(bin.join("grad").canonicalize().unwrap()));
 }
 
 #[test]

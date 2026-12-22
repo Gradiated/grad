@@ -91,9 +91,18 @@ export class CliLogin {
 
   private async discoverCli(): Promise<string> {
     const { execFile } = await import("node:child_process");
-    const env = process.platform === "win32"
-      ? { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot }
-      : { PATH: process.env.PATH ?? "" };
+    // Node may need a library search path to start. Keep application options
+    // and credentials out of the process that only locates the CLI.
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? "" };
+    if (process.platform === "win32") {
+      env.PATH = searchPath(process.env);
+      env.SystemRoot = process.env.SystemRoot;
+    } else if (process.platform === "darwin") {
+      env.DYLD_LIBRARY_PATH = process.env.DYLD_LIBRARY_PATH;
+      env.DYLD_FALLBACK_LIBRARY_PATH = process.env.DYLD_FALLBACK_LIBRARY_PATH;
+    } else {
+      env.LD_LIBRARY_PATH = process.env.LD_LIBRARY_PATH;
+    }
 
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { env, windowsHide: true }, (error, path) => {

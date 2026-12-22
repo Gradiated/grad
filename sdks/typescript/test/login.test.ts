@@ -467,31 +467,49 @@ it("does not start a fresh login budget for a 401 replay", async () => {
   }
 });
 
-it.skipIf(process.platform === "win32").each([
+it.each([
   { phase: "setup", late: false },
   { phase: "waiting for readiness", late: true },
 ])("measures CLI startup from timer activation with slow $phase", async ({ late }) => {
-  const home = mkdtempSync(join(tmpdir(), "grad-late-"));
-  const url = "https://training.example";
-  const timers = vi.spyOn(globalThis, "setTimeout");
+  const platform = process.platform;
+  const helper = fakeChild();
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const spawn = vi.fn().mockReturnValueOnce(fakeChild()).mockImplementationOnce(() => {
+    if (!late) clock.mockReturnValue(65_001);
+    return helper;
+  });
   try {
-    vi.stubEnv("XDG_CONFIG_HOME", home);
-    vi.stubEnv("TEST_GRAD_URL", url);
-    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    vi.stubEnv("LD_LIBRARY_PATH", "/opt/node/lib");
+    vi.stubEnv("NODE_OPTIONS", "--no-warnings");
+    vi.stubEnv("GRAD_SDK_PENDING_SESSION", "fixture-session");
 
-    const request = new CliLogin(url, "work", "fixture-session").token();
-    // Advance the monotonic clock during lazy setup or after the real timer
-    // is armed, without running its callback before the helper responds.
-    clock.mockImplementation(() => !late || timers.mock.calls.some(([, ms]) => ms === 65_000) ? 65_001 : 0);
-    if (late) await expect(request).rejects.toMatchObject({ code: "login_unavailable" });
-    else await expect(request).resolves.toBe("grada_short");
-    expect(existsSync(join(home, "exchange"))).toBe(!late);
+    const request = new CliLogin("https://training.example", "work", "fixture-session").token();
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    expect(spawn.mock.calls[0]?.[2].env).toEqual({ PATH: process.env.PATH, LD_LIBRARY_PATH: "/opt/node/lib" });
+    spawn.mock.calls[0]?.[3](null, "/bin/grad");
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(2));
+    expect(spawn.mock.calls[1]?.[0]).toBe("/bin/grad");
+    expect(helper.stdin.read().toString()).toBe("?");
+
+    // Deliver readiness before the event loop dispatches the overdue timer.
+    if (late) clock.mockReturnValue(65_001);
+    helper.stdout.write("+");
+    if (late) {
+      expect(helper.stdin.read()).toBeNull();
+      expect(helper.kill).toHaveBeenCalledOnce();
+      await expect(request).rejects.toMatchObject({ code: "login_unavailable" });
+    } else {
+      expect(helper.stdin.read().toString()).toBe("!");
+      spawn.mock.calls[1]?.[3](null, '+{"access_token":"grada_short","expires_in":10}');
+      await expect(request).resolves.toBe("grada_short");
+    }
   } finally {
     clock.mockRestore();
-    timers.mockRestore();
     vi.unstubAllEnvs();
-    rmSync(home, { recursive: true, force: true });
+    Object.defineProperty(process, "platform", { value: platform });
+    vi.doUnmock("node:child_process");
   }
 });
 
