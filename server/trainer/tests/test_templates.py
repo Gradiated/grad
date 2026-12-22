@@ -649,7 +649,10 @@ class InklingTemplateTests(unittest.TestCase):
         ):
             self.assertEqual(parse_assistant(sample, revision), (expected, True))
             self.assertEqual(render_chat([user, expected], template_revision=revision).trained_text, sample)
-        self.assertFalse(parse_assistant(raw[:30], revision)[1])
+        for malformed in (raw[:30], raw.replace("<|end_message|>", "", 1),
+                          raw.replace("Hello<|end_message|>", "Hello"),
+                          raw.split("plan")[0] + "plan<|message_model|><|content_text|>Hi"):
+            self.assertFalse(parse_assistant(malformed, revision)[1])
         with self.assertRaises(RecipeDataError):
             render_chat([dict(user, content=[{"type": "image_url"}])], template_revision=revision)
 

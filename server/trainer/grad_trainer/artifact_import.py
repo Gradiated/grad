@@ -439,6 +439,20 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
 
     if inkling and len(seen) != layers * len(set(targets)) * 2:
         raise InvalidArtifact(weights, "Incomplete Inkling projection coverage")
+    if inkling and any(key.endswith(".default.weight") for key in header):
+        # PEFT inserts the active adapter name on load. Canonicalize the validated
+        # keys before bundling, retaining metadata and the exact tensor bytes.
+        canonical = {key.replace(".default.weight", ".weight"): value for key, value in header.items()}
+        encoded = json.dumps(canonical, separators=(",", ":")).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        path = root / weights
+        temporary = path.with_suffix(".normalized")
+        with path.open("rb") as source, temporary.open("xb") as target:
+            source.seek(int.from_bytes(source.read(8), "little"), 1)
+            target.write(len(encoded).to_bytes(8, "little"))
+            target.write(encoded)
+            shutil.copyfileobj(source, target)
+        temporary.replace(path)
     cfg.update(base_model_name_or_path=base.repo, revision=base.revision)
     (root / name).write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
     return {"kind": "lora", "rank": rank, "alpha": alpha, "target_modules": sorted(targets)}

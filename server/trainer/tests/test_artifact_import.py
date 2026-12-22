@@ -120,8 +120,14 @@ class ArtifactImportTests(TorchCase):
         save_file(weights, path)
         self.assertEqual(artifact_import.check_lora(root, base, config)["target_modules"], cfg["target_modules"])
         named = {k.replace(".weight", ".default.weight"): v for k, v in weights.items()}
-        save_file(named, path)
+        save_file(named, path, metadata={"format": "pt"})
         self.assertEqual(artifact_import.check_lora(root, base, config)["target_modules"], cfg["target_modules"])
+        from safetensors import safe_open
+        with safe_open(path, framework="pt") as normalized:
+            self.assertEqual(normalized.metadata(), {"format": "pt"})
+            self.assertEqual(set(normalized.keys()), set(weights))
+            for key, value in weights.items():
+                self.assertTrue(torch.equal(normalized.get_tensor(key), value))
         weights.popitem()
         weights.popitem()
         save_file(weights, path)

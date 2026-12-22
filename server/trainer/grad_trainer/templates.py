@@ -1295,7 +1295,7 @@ def _parse_gemma4(text: str) -> tuple[dict[str, Any], bool]:
     return _message(rest.strip(), reasoning, calls), True
 
 
-def _parse_inkling(body: str) -> tuple[dict[str, Any], bool]:
+def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool]:
     reasoning = ""
     answer = ""
     remaining = body
@@ -1308,7 +1308,9 @@ def _parse_inkling(body: str) -> tuple[dict[str, Any], bool]:
         if not remaining.startswith(header):
             continue
         # A token limit or user stop can end the final channel before its delimiter.
-        value, _, remaining = remaining[len(header):].partition("<|end_message|>")
+        value, end, remaining = remaining[len(header):].partition("<|end_message|>")
+        if (terminated and not end) or any(tag in value for tag in ("<|message_", "<|content_", "<|end_")):
+            return _message(body), False
         if channel == "thinking":
             reasoning = value
         else:
@@ -1333,7 +1335,7 @@ def parse_assistant(
     The canonical text of a message re-renders to itself (``render(parse(text)) == text``)."""
     body = _strip_end(text, end_of_turn_texts(template_revision))
     if template_revision == "inkling2@1":
-        return _parse_inkling(body)
+        return _parse_inkling(body, terminated=body != text)
     if template_revision in QWEN35_REVISIONS:
         return _parse_qwen35(body, tools)
     if template_revision in GEMMA4_REVISIONS:
