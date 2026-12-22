@@ -8767,6 +8767,11 @@ fn workspace_project_discovery() {
         result.stdout.trim().to_owned()
     };
     assert_eq!(script(&["run", "repo/nested/a.py"]), "inner");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nested/a.py", sb.path("repo/shared.py")).unwrap();
+        assert_eq!(script(&["run", "repo/shared.py"]), "repo");
+    }
     assert_eq!(
         script(&["run", "--project", "override", "repo/nested/a.py"]),
         "override"

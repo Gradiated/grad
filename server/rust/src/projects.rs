@@ -4,6 +4,7 @@ use crate::{
 };
 use axum::{
     extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
     Extension, Json,
 };
 use serde::Deserialize;
@@ -72,11 +73,11 @@ pub(super) struct Create {
 pub(super) async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
-    headers: axum::http::HeaderMap,
+    headers: HeaderMap,
     Json(body): Json<Create>,
-) -> Result<(axum::http::StatusCode, Json<Value>)> {
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("runs:write")?;
-    let project = state
+    let (project, replayed) = state
         .store
         .create_project(
             ws,
@@ -86,13 +87,17 @@ pub(super) async fn create(
         .await?
         .ok_or_else(|| {
             Problem::new(
-                axum::http::StatusCode::CONFLICT,
+                StatusCode::CONFLICT,
                 "project_exists",
                 "Project exists",
                 "Choose another project name.",
             )
         })?;
-    Ok((axum::http::StatusCode::CREATED, Json(project)))
+    let mut response_headers = HeaderMap::new();
+    if replayed {
+        response_headers.insert("idempotent-replayed", HeaderValue::from_static("true"));
+    }
+    Ok((StatusCode::CREATED, response_headers, Json(project)))
 }
 
 #[derive(Deserialize)]

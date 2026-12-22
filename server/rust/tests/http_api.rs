@@ -260,9 +260,19 @@ async fn exercise(url: String) {
     let mut invalid = request.clone();
     invalid["project"] = json!(17);
     api.post("/v1/runs", &invalid, 422).await;
-    let second = api
-        .post("/v1/projects", &json!({"name":"Ablation"}), 201)
-        .await;
+    let create = || {
+        api.request(Method::POST, "/v1/projects")
+            .header("idempotency-key", "create-ablation")
+            .json(&json!({"name":"Ablation"}))
+    };
+    let created = create().send().await.unwrap();
+    assert_eq!(created.status(), 201);
+    assert!(!created.headers().contains_key("idempotent-replayed"));
+    let second = created.json::<Value>().await.unwrap();
+    let replay = create().send().await.unwrap();
+    assert_eq!(replay.status(), 201);
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    assert_eq!(replay.json::<Value>().await.unwrap(), second);
     assert_eq!(
         api.get("/v1/projects?name=ABLATION").await["projects"],
         json!([second])

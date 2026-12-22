@@ -19,7 +19,7 @@ impl Store {
         ws: &str,
         name: &str,
         key: Option<&str>,
-    ) -> Result<Option<Value>, StoreError> {
+    ) -> Result<Option<(Value, bool)>, StoreError> {
         let db = self.db().await?;
         let row = db
             .query_opt(
@@ -29,7 +29,7 @@ impl Store {
             )
             .await?;
         if let Some(row) = row {
-            return Ok(Some(row.get(0)));
+            return Ok(Some((row.get(0), false)));
         }
         if let Some(key) = key {
             if let Some(row) = db
@@ -44,7 +44,7 @@ impl Store {
                 if prior["name"] != name {
                     return Err(StoreError::IdempotencyReused);
                 }
-                return Ok(Some(prior));
+                return Ok(Some((prior, true)));
             }
         }
         Ok(None)

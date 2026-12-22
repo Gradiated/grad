@@ -4335,17 +4335,15 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     assert_ne!(original, other);
     assert!(s.move_run("a", "r", &other).await.is_err());
     assert!(!s.move_run("b", "r", &other).await.unwrap());
-    let p = s
+    let (p, replayed) = s
         .create_project("a", "Two", Some("key"))
         .await
         .unwrap()
         .unwrap();
+    assert!(!replayed);
     assert_eq!(
-        s.create_project("a", "Two", Some("key"))
-            .await
-            .unwrap()
-            .as_ref(),
-        Some(&p)
+        s.create_project("a", "Two", Some("key")).await.unwrap(),
+        Some((p.clone(), true))
     );
     assert!(matches!(
         s.create_project("a", "Three", Some("key")).await,
@@ -4394,11 +4392,12 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
         s.resolve_project("new", Some("Research")).await.unwrap(),
         None
     );
-    let research = s
+    let (research, replayed) = s
         .create_project("new", "Research", None)
         .await
         .unwrap()
         .unwrap();
+    assert!(!replayed);
     assert_eq!(
         s.projects("new", None).await.unwrap(),
         vec![research.clone()]

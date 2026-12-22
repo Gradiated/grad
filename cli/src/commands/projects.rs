@@ -82,11 +82,11 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
         return name(&value).map(Some);
     }
     let start = match entry {
-        Some(file) => file
-            .canonicalize()?
+        // The link's directory selects the project, even for shared scripts.
+        Some(file) => std::path::absolute(file)?
             .parent()
             .ok_or_else(|| CliError::usage("Missing project directory."))?
-            .to_owned(),
+            .canonicalize()?,
         None => env::current_dir()?,
     };
     for dir in start.ancestors() {
