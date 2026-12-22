@@ -83,6 +83,8 @@ def bound_example(example: dict[str, Any]) -> dict[str, Any] | None:
         "router": example.get("router"),
         "decision": example.get("decision"),
     }
+    if "embedding" in example:
+        out["embedding"] = example["embedding"]
     chars = MAX_CONTENT_CHARS
     while True:
         messages, truncated = bound_messages(example.get("messages") or [], chars)

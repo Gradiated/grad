@@ -1015,6 +1015,20 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `EmbeddingExample`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddingExample {
+    pub positive: String,
+    /// The highest-ranked relevant document before training.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_positive: Option<String>,
+    pub baseline_rank: i64,
+    pub rank: i64,
+    pub baseline_results: Vec<String>,
+    pub results: Vec<String>,
+}
+
 /// Generated from the OpenAPI schema `Environment`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1690,6 +1704,8 @@ string_enum! {
 #[serde(default)]
 pub struct ForwardResult {
     pub r#type: ForwardResultType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Vec<f64>>>,
     pub logprobs: Vec<Tensor>,
     pub loss: Option<f64>,
     pub loss_sum: Option<f64>,
@@ -3290,7 +3306,7 @@ pub struct RunCountsByStatus {
     pub stopped_balance: i64,
 }
 
-/// One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened.
+/// One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunExample {
@@ -3303,6 +3319,8 @@ pub struct RunExample {
     /// Messages were dropped or shortened to fit the bounds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingExample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<RouterExample>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3706,6 +3724,8 @@ pub struct Trainer {
     /// Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
     pub modalities: Vec<Modality>,
     pub mode: TrainerMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TrainerTask>,
     pub adapter: TrainerAdapter,
     pub status: TrainerStatus,
     /// Optimizer steps taken.
@@ -3765,27 +3785,33 @@ pub struct Trainer {
 #[serde(default)]
 pub struct TrainerAdapter {
     pub kind: TrainerAdapterKind,
-    pub rank: i64,
-    pub alpha: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub train_multimodal_projector: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pooling: Option<String>,
 }
 
 string_enum! {
     /// Allowed values of `TrainerAdapterKind`.
     TrainerAdapterKind {
         Lora => "lora",
+        EncoderFull => "encoder_full",
     }
 }
 
-/// Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
+/// Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerLossMetrics {
     pub tokens: i64,
     /// Tokens the loss reads (nonzero weight or coefficient).
     pub trained_tokens: i64,
-    pub token_accuracy: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_accuracy: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<i64>,
     /// RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).
@@ -3843,7 +3869,7 @@ pub struct TrainerMetricPoint {
 }
 
 string_enum! {
-    /// `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
+    /// `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
     TrainerMode {
         Train => "train",
         Sample => "sample",
@@ -3915,6 +3941,8 @@ pub struct TrainerOpResult {
     pub weight_sum: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<TrainerLossMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Vec<f64>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<Vec<Tensor>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4054,6 +4082,14 @@ string_enum! {
         Parked => "parked",
         Closed => "closed",
         Failed => "failed",
+    }
+}
+
+string_enum! {
+    /// The model operations available in this session, determined by the base model.
+    TrainerTask {
+        Language => "language",
+        Embedding => "embedding",
     }
 }
 

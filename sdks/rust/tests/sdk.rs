@@ -424,6 +424,35 @@ async fn redirects_same_origin_get_only() {
 }
 
 #[tokio::test]
+async fn poll_timeouts_include_pending_login() {
+    let c = Client::builder()
+        .ignore_env(true)
+        .ignore_config_file(true)
+        .base_url("https://training.example")
+        .cli_login_token("grada_old")
+        .cli_login_token_refresher(|_, _| std::future::pending())
+        .build()
+        .unwrap();
+    let opts = fast_wait().timeout(Duration::from_millis(20));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(matches!(
+            c.runs().wait("r", &opts).await,
+            Err(Error::WaitTimeout { .. })
+        ));
+        assert!(matches!(
+            c.imports().wait("i", &opts).await,
+            Err(Error::WaitTimeout { .. })
+        ));
+        assert!(matches!(
+            c.evals().wait("e", &opts, |_| {}).await,
+            Err(Error::WaitTimeout { .. })
+        ));
+    })
+    .await
+    .expect("polling must stop waiting for credentials");
+}
+
+#[tokio::test]
 async fn wait_backs_off_tolerates_transient_errors_and_types_failures() {
     let n = Arc::new(AtomicUsize::new(0));
     let n2 = n.clone();
@@ -1807,7 +1836,7 @@ async fn trainers_list_get_ops_and_close() {
         )
         .await
         .unwrap();
-    assert_eq!(page.data[0].adapter.rank, 32);
+    assert_eq!(page.data[0].adapter.rank, Some(32));
     assert_eq!(page.data[0].usage.cost_usd, 0.43);
     assert_eq!(
         srv.last("GET", "/v1/trainers").unwrap().query(),

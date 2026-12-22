@@ -1,7 +1,16 @@
 use super::*;
 
 fn trainer() -> Value {
-    json!({"mode":"train","max_seq_len":16,"calibrated_lrs":{"sft":0.001}})
+    json!({"mode":"train","task":"language","max_seq_len":16,"calibrated_lrs":{"sft":0.001}})
+}
+
+#[test]
+fn encoder_auto_lr_uses_embedding_calibration() {
+    let t = json!({"model":"baai/bge-small-en-v1.5","task":"embedding","adapter":{"kind":"encoder_full"},
+        "max_seq_len":512,"calibrated_lrs":{"embedding":0.00004}});
+    let mut opt = json!({"lr":"auto"});
+    assert_eq!(prepare("optim_step", &t, &mut opt).unwrap(), 0);
+    assert_eq!(opt["lr"], 0.00004);
 }
 
 fn tokens(n: usize) -> Value {
@@ -151,4 +160,71 @@ fn optimizer_and_state_constraints() {
     }
     assert!(deadline(30.).is_ok());
     assert!(deadline(f64::NAN).is_err());
+}
+
+#[test]
+fn encoder_batches_are_typed_and_charge_all_inputs() {
+    let t = json!({"mode":"train","task":"embedding","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let mut pair =
+        json!({"data":[{"query":"q","positive":"a"}],"loss":{"type":"infonce","temp":0.05}});
+    assert!(prepare("forward_backward", &t, &mut pair).is_err());
+    pair["data"][0]["negatives"] = json!(["b"]);
+    assert_eq!(prepare("forward_backward", &t, &mut pair).unwrap(), 1536);
+    let mut explicit = pair.clone();
+    explicit["temperature"] = json!(1);
+    assert_eq!(
+        prepare("forward_backward", &t, &mut explicit).unwrap(),
+        1536
+    );
+    assert_eq!(pair, explicit);
+    explicit["temperature"] = json!(0.5);
+    assert!(prepare("forward_backward", &t, &mut explicit).is_err());
+    assert!(prepare("forward_backward", &trainer(), &mut pair).is_err());
+    assert!(prepare("sample", &t, &mut json!({})).is_err());
+    let mut defaults = json!({"data":[{"query":"q"}],"weights":"current","temperature":1});
+    assert_eq!(prepare("forward", &t, &mut defaults).unwrap(), 512);
+    defaults["weights"] = json!("base");
+    assert!(prepare("forward", &t, &mut defaults).is_err());
+    assert_eq!(
+        prepare("forward", &t, &mut json!({"data":[{"query":"q"}]})).unwrap(),
+        512
+    );
+}
+
+#[test]
+fn encoder_documents_and_queries_are_distinct_and_duplicates_fail_before_admission() {
+    let t = json!({"model":"baai/bge-small-en-v1.5","task":"embedding","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let mut both = json!({"data":[{"query":"q"},{"document":"d"}]});
+    assert_eq!(prepare("forward", &t, &mut both).unwrap(), 1024);
+    for row in [
+        json!({"query":"q","document":"d"}),
+        json!({"document":" "}),
+        json!({"query":" \u{1c}\u{1f}"}),
+        json!({}),
+    ] {
+        assert!(prepare("forward", &t, &mut json!({"data":[row]})).is_err());
+    }
+    let mut batch = json!({"data":[{"query":"a","positive":"US"},{"query":"b","positive":"us"}],"loss":{"type":"infonce","temp":0.05}});
+    // A self-hosted tokenizer may be cased even for a BGE model ID.
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
+    batch["data"][1]["positive"] = json!("US");
+    assert!(prepare("forward_backward", &t, &mut batch).is_err());
+    batch["data"][1]["negatives"] = json!(["scratch repair kit"]);
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2560);
+}
+
+#[test]
+fn encoder_admission_preserves_possible_prefix_boundaries_and_control_characters() {
+    let mut t = json!({"model":"baai/bge-small-en-v1.5","task":"embedding","adapter":{"kind":"encoder_full"},"max_seq_len":512});
+    let mut batch = json!({"data":[{"query":"a","positive":"sea\u{b}food"},{"query":"b","positive":"sea food"}],"loss":{"type":"infonce","temp":0.05}});
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
+    batch["data"][0]["positive"] = json!("[CLS]");
+    batch["data"][1]["positive"] = json!("[cls]");
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
+    t["from_artifact"] = json!("artifact-with-prefix");
+    batch["data"][0]["positive"] = json!("food");
+    batch["data"][1]["positive"] = json!(" food");
+    assert_eq!(prepare("forward_backward", &t, &mut batch).unwrap(), 2048);
+    batch["data"][1]["positive"] = json!("food");
+    assert!(prepare("forward_backward", &t, &mut batch).is_err());
 }

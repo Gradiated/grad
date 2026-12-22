@@ -50,12 +50,16 @@ def _is_cli_config(path: Path) -> bool:
         # Atomic saves replace one directory entry, leaving other hard links stale.
         target = path.resolve(strict=True)
         cli = cli_path.resolve(strict=True)
-        if not target.parent.samefile(cli.parent):
+        # A refresh can replace the same directory entry between two stats.
+        if str(target) == str(cli):
+            return True
+        # A file-level mount can override one entry in a shared directory.
+        if not target.parent.samefile(cli.parent) or not target.samefile(cli):
             return False
         if target.name == cli.name:
             return True
         name = cli.name.casefold()
-        if target.name.casefold() != name or not target.samefile(cli):
+        if target.name.casefold() != name:
             return False
         # A case-insensitive alias has just one spelling in the directory.
         return sum(entry.name.casefold() == name for entry in cli.parent.iterdir()) == 1

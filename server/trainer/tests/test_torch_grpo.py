@@ -7,16 +7,19 @@ import math
 import time
 import tracemalloc
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from helpers import QWEN_ID, Recorder, TorchCase, run_recipe
 
 from grad_trainer.bundles import bundle_directory, read_artifact_bundle
+from grad_trainer.engine import LoraEngine
 from grad_trainer.errors import RecipeConfigError, RecipeDataError
 from grad_trainer.losses import GRPOKL, Datum
 from grad_trainer.recipes.grpo import (
     GRPOTask,
+    _reasoning_tokens,
     compute_group_advantages,
     extract_reference_text,
     resolve_grpo_settings,
@@ -24,6 +27,7 @@ from grad_trainer.recipes.grpo import (
 from grad_trainer.runner_types import BaseArtifact, Budget, ResumeState
 from grad_trainer import validators
 from grad_trainer.validators import (
+    answer_reference,
     build_validator,
     choice_matches,
     extract_math_answer,
@@ -248,6 +252,82 @@ class ValidatorTests(unittest.TestCase):
 
 
 class GRPOUnitTests(unittest.TestCase):
+    def test_raw_choice_uses_the_answer_after_the_prompt_opened_trace(self) -> None:
+        reference = answer_reference("work</think>C")
+        for text, expected in (("Answer: C</think>B", False), ("Answer: B</think>C", True)):
+            output = answer_reference(text)
+            self.assertIsNotNone(output)
+            self.assertEqual(choice_matches(output, reference), expected)
+
+    def test_special_reasoning_tokens_and_explicit_references(self) -> None:
+        class Tokenizer:
+            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4", "<think>x</think>", "Answer: C"]
+
+            def encode(self, text, **kwargs):
+                return [self.vocab.index(text)]
+
+            def decode(self, ids, *, skip_special_tokens, **kwargs):
+                text = "".join(self.vocab[i] for i in ids if not skip_special_tokens or i not in (0, 1, 4))
+                text = text.removeprefix(" ")  # Metaspace drops a leading space on each decode.
+                return text.replace(" .", ".") if kwargs.get("clean_up_tokenization_spaces", True) else text
+
+        task = object.__new__(GRPOTask)
+        task.tokenizer = Tokenizer()
+        task._tags = _reasoning_tokens(task.tokenizer)
+        task._control_cache = {}
+        task.settings, task.score_fn = resolve_grpo_settings({"validator": "exact_match"})
+        sample = {"tokens": [0, 2, 1, 3, 4], "text": "x4"}
+        self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, sample), 1.0)
+        spaced = {"tokens": [0, 7, 1, 8, 4], "text": "x 4"}
+        self.assertEqual(task._reward({"reference": "<think> x</think> 4", "in_reasoning": False}, spaced), 1.0)
+        item = {"reference": "<think>\nx</think>4", "in_reasoning": True}
+        sample = {"tokens": [2, 1, 3, 4], "text": "x4"}
+        self.assertEqual(task._reward(item, sample), 1.0)
+        self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
+        stray = {"tokens": [1, 3, 4], "text": "4"}
+        self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, stray), 1.0)
+        for ref, rollout in (
+            ("<think>x</think>4", sample),
+            ("4 4", {"tokens": [2, 1, 3, 1, 8, 4], "text": "x4 4"}),
+            ("4", {"tokens": [6, 1, 3, 4], "text": "Use </think> to close.4"}),
+            ('{"tag":"<think>example</think>"}', {"tokens": [], "text": 'x</think>{"tag":"<think>example</think>"}'}),
+            ("Label.", {"tokens": [2, 1, 5, 4], "text": "xLabel."}),
+            ("Use </think> to close.", {"tokens": [2, 1, 6, 4], "text": "xUse </think> to close."}),
+            ('{"tag":"</think>"}', {"tokens": [], "text": 'x</think>{"tag":"</think>"}'}),
+            ("a</think>b<think>c</think>d", {"tokens": [], "text": "a</think>b<think>c</think>d"}),
+        ):
+            self.assertEqual(task._reward({"reference": ref, "in_reasoning": True}, rollout), 1.0)
+        self.assertEqual(task._reward({"reference": "</think>", "in_reasoning": False}, {"tokens": [1], "text": ""}), 0.0)
+        empty = {"tokens": [1, 3], "text": "4"}
+        self.assertEqual(task._reward({"reference": "</think>4", "in_reasoning": True}, empty), 1.0)
+        mixed = {"tokens": [9, 0, 10], "text": "<think>x</think>Answer: C"}
+        self.assertIsNone(task._answer(mixed, False))
+        self.assertEqual(answer_reference("4 occurrences of </think>"), "4 occurrences of </think>")
+        self.assertEqual(answer_reference("I considered 42\n</think>\n"), "")
+        self.assertEqual(answer_reference("42\r\n  </think>  \r\n"), "")
+        task.settings, task.score_fn = resolve_grpo_settings({"validator": "contains"})
+        self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
+        self.assertEqual(task._reward({"reference": "<think>", "in_reasoning": True}, sample), 0.0)
+        self.assertEqual(task._reward({"reference": "x</think>", "in_reasoning": True}, sample), 1.0)
+        unfinished = {"tokens": [], "text": "x</think> <think>unfinished"}
+        self.assertEqual(task._reward({"reference": "x</think>", "in_reasoning": True}, unfinished), 0.0)
+        for validator, expected, wrong in (("choice", "C", "B"), ("math", "4", "7"), ("final_number", "4", "7")):
+            task.settings, task.score_fn = resolve_grpo_settings({"validator": validator})
+            for prefix in ("<think>", ""):
+                ref = answer_reference(prefix + r"I tried \boxed{7}</think>" + expected)
+                self.assertEqual(ref, expected)
+                trace = {"reference": ref, "in_reasoning": True}
+                for value in (expected, wrong):
+                    rollout = {"tokens": [], "text": "Answer: B</think>" + value}
+                    self.assertEqual(task._reward(trace, rollout), float(value == expected))
+        for validator in ("json", "regex", "non_empty"):
+            params = {"validator": validator}
+            if validator == "regex":
+                params["validator_pattern"] = "^4$"
+            task.settings, task.score_fn = resolve_grpo_settings(params)
+            self.assertEqual(task._reward(item, sample), 1.0)
+            self.assertEqual(task._reward(item, {"tokens": [2, 4], "text": "x"}), 0.0)
+
     def test_advantages_and_settings(self) -> None:
         adv, std = compute_group_advantages([1.0, 0.0, 1.0, 0.0], "group_std")
         self.assertAlmostEqual(std, 0.5)
@@ -405,6 +485,58 @@ class GRPOTorchTests(TorchCase):
         self.assertEqual(out2.status, "completed")
         self.assertEqual(out2.eval_report["zero_var_skip_rate"], 0.0)
 
+    def _run_with_replies(self, template: str, params: dict, replies: list[str], **config) -> dict:
+        """First-step metrics of a run whose model gives every prompt these ``replies``."""
+        group = [{"tokens": [5, 6], "logprobs": [-1.0, -1.0], "text": text} for text in replies]
+        rec = Recorder(self.tmpdir())
+        cfg = {
+            **BASE_CONFIG,
+            **config,
+            "split": {"eval_fraction": 0.0, "seed": 1},
+            "recipe_params": {"group_size": len(replies), "max_tokens": 8, "kl_coef": 0.0, "max_steps": 1, **params},
+        }
+        records = [{"id": f"p{i}", "prompt": f"q {i}", "expected_output": "4"} for i in range(4)]
+        with (
+            mock.patch.object(GRPOTask, "template_revision", return_value=template),
+            mock.patch.object(LoraEngine, "sample", side_effect=lambda prompts, **_: [group for _ in prompts]),
+        ):
+            run_recipe("grpo", cfg, records, self.tmpdir(), recorder=rec)
+        return rec.metrics[0]
+
+    def test_rewards_leave_out_the_reasoning(self) -> None:
+        right, wrong = "2 and 2.\n</think>\n\n4", "4? No, 5.\n</think>\n\n5"
+        # Qwen3.5+ prompts end inside the reasoning, so replies have no opening tag.
+        for template, opening in (("qwen3.5@1", ""), ("qwen3.8@1", ""), ("qwen3@3", "<think>\n")):
+            for validator in ("exact_match", "contains", "json"):
+                replies = [opening + right, opening + (wrong if validator != "json" else "4\n</think>\n\nfour")]
+                with self.subTest(template=template, validator=validator):
+                    m = self._run_with_replies(template, {"validator": validator}, replies)
+                    self.assertEqual(m["reward"], 0.5)
+                    self.assertEqual(m["zero_var_skipped"], 0.0)
+                    self.assertGreater(m["grad_norm"], 0.0)
+
+    def test_unfinished_reasoning_earns_no_reward(self) -> None:
+        for template, reply in (("qwen3.5@1", "#### 4\nwait"), ("qwen3@3", "<think>\n#### 4\nwait")):
+            for validator in ("math", "contains", "non_empty"):
+                with self.subTest(template=template, validator=validator):
+                    m = self._run_with_replies(template, {"validator": validator}, [reply, reply])
+                    self.assertEqual(m["reward"], 0.0)
+
+    def test_only_the_answer_after_all_reasoning_is_scored(self) -> None:
+        replies = ["first</think>  <think>second</think> 4", "first</think> <think>4"]
+        m = self._run_with_replies("qwen3.5@1", {"validator": "exact_match"}, replies)
+        self.assertEqual(m["reward"], 0.5)
+        # A regex that accepts empty text must not reward a truncated reasoning block.
+        params = {"validator": "regex", "validator_pattern": "^$"}
+        m = self._run_with_replies("qwen3@3", params, ["<think>unfinished", "4"])
+        self.assertEqual(m["reward"], 0.0)
+
+    def test_replies_without_reasoning_are_scored_whole(self) -> None:
+        m = self._run_with_replies("qwen3.5@1", {"validator": "contains"}, ["4 </think> 5", "5"], thinking="off")
+        self.assertEqual(m["reward"], 0.5)
+        m = self._run_with_replies("qwen3@3", {"validator": "exact_match"}, ["4", "5"])
+        self.assertEqual(m["reward"], 0.5)
+
     def test_budget_stop_and_cancel_and_resume_and_continued(self) -> None:
         # 1. Budget cap stops cleanly before finishing all steps.
         rec_b = Recorder(self.tmpdir())
@@ -469,6 +601,20 @@ class GRPOTorchTests(TorchCase):
         # No usable records rejected.
         with self.assertRaises(RecipeDataError):
             run_recipe("grpo", BASE_CONFIG, [{"prompt": "no expected answer"}], self.tmpdir())
+        # Choice and numeric references need an answer after the trace.
+        for ref in ("<think>work</think>", "work</think> <think>unfinished"):
+            with self.assertRaises(RecipeDataError):
+                run_recipe("grpo", {**BASE_CONFIG, "recipe_params": {"validator": "choice"}},
+                           [{"prompt": "question", "expected_output": ref}], self.tmpdir())
+        # Explicit reasoning with no final number is unusable, even on a thinking template.
+        with mock.patch.object(GRPOTask, "template_revision", return_value="qwen3.5@1"):
+            with self.assertRaises(RecipeDataError):
+                run_recipe(
+                    "grpo",
+                    {**BASE_CONFIG, "recipe_params": {**BASE_CONFIG["recipe_params"], "validator": "final_number"}},
+                    [{"prompt": "question", "expected_output": "<think>I considered 42</think>"}],
+                    self.tmpdir(),
+                )
         # Multimodal rejected.
         mm_rec = [
             {
@@ -478,6 +624,25 @@ class GRPOTorchTests(TorchCase):
         ]
         with self.assertRaises(RecipeDataError):
             run_recipe("grpo", BASE_CONFIG, mm_rec, self.tmpdir())
+        # A gold reference is independent of the rollout template. Skip unusable
+        # records before rendering their prompts, including unsupported media.
+        with mock.patch.object(GRPOTask, "template_revision", return_value="qwen3.5@1"):
+            out = run_recipe(
+                "grpo",
+                {
+                    **BASE_CONFIG,
+                    "split": {"eval_fraction": 0.0, "seed": 1},
+                    "recipe_params": {**BASE_CONFIG["recipe_params"], "validator": "final_number", "max_steps": 1},
+                },
+                [
+                    {**mm_rec[0], "id": "skip", "expected_output": "<think>work</think>"},
+                    {"id": "no-answer", "prompt": "question", "expected_output": "I considered 42\n</think>\n"},
+                    {"id": "literal", "prompt": "count the tags", "expected_output": "4 occurrences of </think>"},
+                    {"id": "plain", "prompt": "two plus two", "expected_output": "4"},
+                ],
+                self.tmpdir(),
+            )
+        self.assertEqual(out.eval_report["skipped_records"], 2)
         # Prompt truncation + skipped records reported in warnings.
         long_records = [
             {"id": "skip1", "prompt": "missing target"},

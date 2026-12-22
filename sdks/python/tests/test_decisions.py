@@ -141,6 +141,11 @@ class DecideTests(unittest.TestCase):
                 with self.assertRaisesRegex(grad.DeployedModelError, "GRADIATED_API_KEY") as failed:
                     triage.decide(TICKET, default={})
                 self.assertEqual(failed.exception.code, "api_key_required")
+                with mock.patch("grad.decisions.run_async") as worker:
+                    with self.assertRaises(grad.DeployedModelError) as failed:
+                        asyncio.run(triage.adecide(TICKET, default={}, timeout=0.001))
+                    self.assertEqual(failed.exception.code, "api_key_required")
+                    worker.assert_not_called()
                 with self.assertRaisesRegex(grad.DeployedModelError, "workspace API key"):
                     triage.versions()
                 pool.assert_not_called()
@@ -661,6 +666,10 @@ assert deployed.executor(versions=True) is versions
             m.typed()
         r = client(Cloud(adapter={"format": "router_bundle", "candidates": ["a", "b"], "fallback_model": "a"})).model("support-triage")
         self.assertIsInstance(r.typed(["a"]), grad.Router)
+        encoder = client(Cloud(adapter={"format": "encoder_safetensors", "normalize": False})).model("support-triage")
+        self.assertEqual(encoder.contract().to_json()["embedding"]["normalize"], False)
+        with self.assertRaisesRegex(TypeError, r"embeddings\.create"):
+            encoder.typed()
         chat = client(Cloud(adapter={"format": "peft_lora"})).model("support-triage")
         self.assertEqual(chat.kind, "chat")
         with self.assertRaises(TypeError):

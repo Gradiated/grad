@@ -397,6 +397,7 @@ async fn exercise(url: String) {
     checkpoint_lifecycle(&api, &sdk).await;
     multimodal_sampling(&api, &url, tmp.path()).await;
     promote_run_checkpoint(&api, &url).await;
+    encoder_placement(&api).await;
     #[cfg(unix)]
     {
         let pid = rustix::process::Pid::from_raw(server.id().unwrap() as i32).unwrap();
@@ -408,6 +409,45 @@ async fn exercise(url: String) {
     }
     #[cfg(not(unix))]
     server.kill().await.unwrap();
+}
+
+async fn encoder_placement(api: &Api) {
+    let encoder = api
+        .user(
+            "/trainers",
+            json!({"model":"test/tiny-bert","adapter":{"kind":"encoder_full"},"max_cost_usd":1.}),
+            202,
+        )
+        .await;
+    let lora = api
+        .user(
+            "/trainers",
+            json!({"model":"test/tiny-qwen3","max_cost_usd":1.}),
+            202,
+        )
+        .await;
+    assert_eq!(encoder["task"], "embedding");
+    assert_eq!(lora["task"], "language");
+    let path = "/trainer-jobs/claim";
+    let old = json!({"worker_id":"old","kinds":["trainer"],"device":"gpu","gpu":{"name":"Fixture","memory_gb":16}});
+    // An earlier encoder must neither fail on the old worker nor block a LoRA claim.
+    let claim = api
+        .request(Method::POST, path, &api.worker, old.clone(), 200)
+        .await;
+    assert_eq!(claim["job"]["id"], lora["id"]);
+    // An idle GPU without encoder support must not suppress CPU fallback.
+    let mut idle = old;
+    idle["worker_id"] = json!("idle");
+    assert!(api
+        .request(Method::POST, path, &api.worker, idle, 200)
+        .await["job"]
+        .is_null());
+    let mut new = json!({"kinds":["trainer"],"device":"cpu","capabilities":["local_cpu_fallback","encoder_trainer_v1"]});
+    let claim = api.worker(path, new.clone(), 200).await;
+    assert_eq!(claim["job"]["id"], encoder["id"]);
+    assert_eq!(claim["job"]["trainer"]["task"], "embedding");
+    new["capabilities"] = json!([]);
+    assert!(api.worker(path, new, 200).await["job"].is_null());
 }
 
 async fn start_server(

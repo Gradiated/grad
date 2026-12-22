@@ -209,15 +209,20 @@ func isLoopback(baseURL string) bool {
 // the config file the grad CLI writes. Pass nil to use the process environment.
 // A custom getter cannot distinguish an empty HOME from an unset one.
 func DefaultConfigPath(getenv func(string) string) string {
-	path := cliConfigPath(getenv)
-	if path == "" && getenv == nil {
-		// On Windows, UserHomeDir can still find saved keys in USERPROFILE
-		// when an explicitly empty HOME disables CLI login.
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			return filepath.Join(home, ".config", "gradiated", "config.json")
-		}
-	}
+	path, _ := defaultConfigPath(getenv)
 	return path
+}
+
+// The process home is a fallback for saved keys only. A CLI session must
+// come from the supplied environment or an explicitly selected file.
+func defaultConfigPath(getenv func(string) string) (path string, allowLogin bool) {
+	if path := cliConfigPath(getenv); path != "" {
+		return path, true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".config", "gradiated", "config.json"), false
+	}
+	return "", false
 }
 
 func cliConfigPath(getenv func(string) string) string {
@@ -263,16 +268,21 @@ func isCLIConfig(path string) bool {
 	if err != nil {
 		return false
 	}
+	// A refresh can replace the same directory entry between two stats.
+	if file == other {
+		return true
+	}
 	// Stat resolves relative paths against the actual cwd even with a symlinked PWD.
 	dir := filepath.Dir(file)
-	if !sameConfigObject(dir, filepath.Dir(other)) {
+	// A file-level bind mount can override one entry in an otherwise shared directory.
+	if !sameConfigObject(dir, filepath.Dir(other)) || !sameConfigObject(file, other) {
 		return false
 	}
 	name, want := filepath.Base(file), filepath.Base(other)
 	if name == want {
 		return true
 	}
-	if !strings.EqualFold(name, want) || !sameConfigObject(file, other) {
+	if !strings.EqualFold(name, want) {
 		return false
 	}
 	// A case-insensitive lookup has one spelling in the directory. Separate
@@ -382,8 +392,9 @@ func NewClient(opts ...Option) *Client {
 	}
 	path := s.configFile
 	explicitFile := path != ""
-	if path == "" {
-		path = DefaultConfigPath(s.getenv)
+	allowLogin := explicitFile
+	if !explicitFile {
+		path, allowLogin = defaultConfigPath(s.getenv)
 	}
 
 	envKey := strings.TrimSpace(getenv(EnvAPIKey))
@@ -449,7 +460,7 @@ func NewClient(opts ...Option) *Client {
 	var rejectLogin func(string)
 	session, _ := fileProf.Session.(string)
 	session = strings.TrimSpace(session)
-	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && isCLIConfig(path) {
+	if missingKey == nil && s.apiKey == nil && apiKey == "" && sameOwner && session != "" && allowLogin && isCLIConfig(path) {
 		login, rejectLogin = cliLogin(baseURL, fileProf.Name, session)
 	}
 	if login == nil && missingKey == nil && s.apiKey == nil && apiKey == "" && !isLoopback(baseURL) {

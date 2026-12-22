@@ -146,6 +146,45 @@ class TrainerLiveTests(_LiveCase):
             self.assertEqual({r["id"] for r in children}, ids - {parent.id})
             self.assertTrue(all(r["parent_step"] == 1 and r["parent_project_id"] == project for r in children))
 
+    def test_encoder_loop(self) -> None:
+        client = Grad()
+        texts = ["repair a scratch", "stop scratches"]
+        data = [grad.Triplet(texts[0], "repair kit"), grad.Triplet(texts[1], "felt pads")]
+        with self.assertRaises(grad.GradAPIError):
+            client.trainers.create("test/tiny-bert", max_cost_usd=1)
+        with client.trainers.create_encoder("test/tiny-bert", max_cost_usd=1) as t:
+            before = t.wait_ready().embed(texts).result().embeddings
+            self.assertEqual(len(before[0]), 32)
+            self.assertEqual(t.embed(texts, input_type="document").result().embeddings, before)
+            self.assertTrue(math.isfinite(t.forward_backward(data, losses.InfoNCE()).result().loss))
+            saved = t.save_state().result()
+        with self.assertRaises(grad.GradAPIError):
+            client.trainers.resume(saved, max_cost_usd=1)
+        with client.trainers.resume_encoder(saved, max_cost_usd=1) as t:
+            self.assertEqual(t.optim_step(optim.AdamW()).result().step, 1)
+            skipped = t.optim_step(optim.AdamW()).result()
+            self.assertTrue(skipped.skipped)
+            self.assertEqual(skipped.step, 1)
+            after = t.embed(texts).result().embeddings
+            self.assertNotEqual(before, after)
+            artifact = t.export("live-encoder").result().artifact
+            self.assertEqual(artifact.format, "encoder_safetensors")
+            self.assertEqual(artifact.manifest["format_version"], 2)
+            self.assertIn("model.safetensors", artifact.manifest["files"])
+        with client.trainers.create_encoder(artifact, max_cost_usd=1) as t:
+            reopened = client.trainers.get(t.id)
+            assert isinstance(reopened, grad.EncoderTrainer)
+            self.assertEqual(reopened.embed(texts).result().embeddings, after)
+
+    def test_encoder_rejects_lora_before_replaying(self) -> None:
+        client = Grad()
+        with client.trainers.create(LLM, max_cost_usd=1) as trainer:
+            saved = trainer.save_state().result()
+        with client.trainers.resume(saved, max_cost_usd=1, idempotency_key="resume-lora") as trainer:
+            with self.assertRaises(grad.GradAPIError):
+                client.trainers.resume_encoder(saved, max_cost_usd=1, idempotency_key="resume-lora")
+            self.assertTrue(trainer.save_state().result().id)
+
     def test_a_training_loop_samples_saves_exports_and_resumes(self) -> None:
         # docs: TRAINER_API.md "Quick look" (the tiny model, a cap of $1)
         client = Grad()

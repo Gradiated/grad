@@ -863,15 +863,37 @@ pub async fn run_pkce_flow(
     })
 }
 
-// A slash left by removing /v1 belongs to the authorized identifier.
-// Ignore extra trailing slashes only on a separately supplied resource.
-fn inference_resource(server: &str, saved: Option<&str>) -> String {
-    let prefix = match saved {
-        None => server,
-        Some(resource) if matches_resource(server, resource) => resource,
-        Some(resource) => resource.trim_end_matches('/'),
+// A resource matching the profile was normalized at login. Stripping a
+// second /v1 or slash could change the identifier authorized by the issuer.
+fn refresh_resource<'a>(server: &'a str, saved: Option<&'a str>) -> &'a str {
+    let Some(resource) = non_empty(saved) else {
+        return server;
     };
-    format!("{prefix}/inference")
+    if matches_resource(server, resource) {
+        return resource;
+    }
+    // A legacy profile can contain the API URL instead of the login resource.
+    // Normalize only if the result identifies this profile's server.
+    let trimmed = resource.trim_end_matches('/');
+    if matches_resource(server, trimmed) {
+        return trimmed;
+    }
+    if let Some(root) = trimmed.strip_suffix("/v1") {
+        if matches_resource(server, root) || matches_resource(server, &trimmed[..root.len() + 1]) {
+            return root;
+        }
+    }
+    resource
+}
+
+fn inference_resource(server: &str, saved: Option<&str>) -> String {
+    let resource = refresh_resource(server, saved);
+    // Device login appends /inference to the once-normalized server. A
+    // legacy API URL may have lost the separator that //v1 left behind.
+    if server.ends_with('/') && matches_resource(&server[..server.len() - 1], resource) {
+        return format!("{resource}//inference");
+    }
+    format!("{resource}/inference")
 }
 
 /// Flow B: RFC 8628 Device Authorization Grant.
@@ -1976,11 +1998,11 @@ async fn ensure_fresh_token_for(
         .unwrap_or(DEFAULT_CLIENT_ID)
         .to_string();
     // The issuer can match the original resource identifier byte for byte.
-    let saved_resource = non_empty(profile.oauth_resource.as_deref());
+    let saved_resource = profile.oauth_resource.as_deref();
     let resource = if inference.is_some() {
         inference_resource(&effective_base_url, saved_resource)
     } else {
-        saved_resource.unwrap_or(&effective_base_url).to_owned()
+        refresh_resource(&effective_base_url, saved_resource).to_owned()
     };
     let requested = Instant::now();
     // Check under the profile lock. A different process may have used most
@@ -2319,9 +2341,47 @@ mod tests {
     }
 
     #[test]
+    fn refresh_normalizes_legacy_profiles_only_once() {
+        let server = "https://training.example/TeamA";
+        let saved = Some(" HTTPS://training.example/TeamA/v1/ ");
+        assert_eq!(
+            refresh_resource(server, saved),
+            "HTTPS://training.example/TeamA"
+        );
+        assert_eq!(
+            inference_resource(server, saved),
+            "HTTPS://training.example/TeamA/inference"
+        );
+        let granted = config::normalize_base_url("https://training.example/TeamA/v1/v1");
+        assert_eq!(refresh_resource(&granted, Some(&granted)), granted);
+        assert_eq!(refresh_resource(server, Some("  ")), server);
+    }
+
+    #[test]
+    fn refresh_preserves_independent_issuer_resources() {
+        let server = "https://training.example/TeamA";
+        for saved in [
+            "https://issuer.example/TeamA/",
+            "https://issuer.example/TeamA/v1",
+            "https://issuer.example/TeamA/v1/",
+            "https://training.example/Other/v1",
+        ] {
+            assert_eq!(refresh_resource(server, Some(saved)), saved);
+            assert_eq!(
+                inference_resource(server, Some(saved)),
+                format!("{saved}/inference")
+            );
+        }
+    }
+
+    #[test]
     fn inference_keeps_the_device_grant_separator() {
         let server = "https://training.example/TeamA";
         let saved = "HTTPS://training.example/TeamA/";
+        assert_eq!(
+            refresh_resource(server, Some(saved)),
+            "HTTPS://training.example/TeamA"
+        );
         assert_eq!(
             inference_resource(server, Some(saved)),
             "HTTPS://training.example/TeamA/inference"
@@ -2335,13 +2395,21 @@ mod tests {
             inference_resource(&granted, Some(saved)),
             "HTTPS://training.example/TeamA//inference"
         );
+        assert_eq!(
+            refresh_resource(&granted, Some("HTTPS://training.example/TeamA/v1/")),
+            "HTTPS://training.example/TeamA"
+        );
+        assert_eq!(
+            inference_resource(&granted, Some("HTTPS://training.example/TeamA/v1/")),
+            "HTTPS://training.example/TeamA//inference"
+        );
         for independent in [
             "https://issuer.example/TeamA/",
             "https://training.example/teama/",
         ] {
             assert_eq!(
                 inference_resource(&granted, Some(independent)),
-                format!("{independent}inference")
+                format!("{independent}/inference")
             );
         }
     }

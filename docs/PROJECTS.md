@@ -147,7 +147,7 @@ Revoking a link stops new views, source requests and imports. Copies already
 granted remain usable. Revocation of the parent also hides a comparison that
 explicitly depends on that public link. A private child grants no parent rights.
 
-For a self-hosted upgrade, apply migrations 0042–0045 using the normal server
+For a self-hosted upgrade, apply migrations 0043–0046 using the normal server
 migrator before using the new clients. Plan for the historical jobs update and
 constraint validation on large installations. The trigger assigns defaults for
 older writers. Index creation runs concurrently. Roll back clients and server

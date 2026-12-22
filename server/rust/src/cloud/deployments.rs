@@ -35,14 +35,14 @@ async fn forward(
     Path(params): Path<HashMap<String, String>>,
     input: Option<Json<Value>>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    if state.cloud.is_none() {
+    let Some(cloud) = &state.cloud else {
         return Err(Problem::new(
             StatusCode::NOT_FOUND,
             "deploy_unavailable",
             "Deploy unavailable",
             "This server is self-hosted. Download the artifact to serve it.",
         ));
-    }
+    };
     let raw = token(&headers)?;
     if raw.kind != TokenKind::Access {
         return Err(Problem::new(
@@ -50,6 +50,15 @@ async fn forward(
             "api_key_deploys_direct",
             "Use the Cloud API",
             "Deploy using a login session or use your API key with the Cloud API.",
+        ));
+    }
+    // A training grant cannot authorize a second exchange for model access.
+    if !cloud.is_login(&headers).await? {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "deployments_need_login",
+            "Log in to manage deployments",
+            "Use a direct grad login or console session to manage deployments.",
         ));
     }
     let mut url = transport::internal("/api/internal/v1/training/workspaces")?;

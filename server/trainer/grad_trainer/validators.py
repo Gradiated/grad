@@ -28,6 +28,7 @@ VALIDATOR_ALIASES: dict[str, str] = {
     "math": "math_equivalence",
     "json_valid": "json",
 }
+ANSWER_VALIDATORS = frozenset({"choice", "math_equivalence", "final_number"})
 PROMPT_ONLY_VALIDATORS: frozenset[str] = frozenset({"json", "non_empty", "regex"})
 MAX_REGEX_PATTERN_LENGTH = 256
 _MAX_SCORED_CHARS = 16_384
@@ -60,6 +61,39 @@ _MIXED_FRAC_RE = re.compile(r"(^|[\s(\[+\-*/=,])(\d+)\s*\\frac\{(\d+)\}\{(\d+)\}
 _MATH_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _LATEX_IDENT_RE = re.compile(r"\\([A-Za-z]+)")
 _ALPHA_RUN_RE = re.compile(r"[A-Za-z]+")
+
+
+def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
+    """Skip leading reasoning blocks, returning None if generation stopped inside one.
+
+    Qwen3.5+ can open the first block in the prompt. Scan by offset to avoid
+    repeatedly copying the tail of a reply containing many short blocks.
+    """
+    start = 0
+    while True:
+        after_block = start > 0
+        while start < len(reply) and reply[start].isspace():
+            start += 1
+        if not in_reasoning and not reply.startswith("<think>", start):
+            return reply[start:] if after_block else reply
+        end = reply.find("</think>", start)
+        if end == -1:
+            return None
+        start = end + len("</think>")
+        in_reasoning = False
+
+
+def answer_reference(ref: str) -> str | None:
+    """Extract the answer from a written target or a raw score-mode completion.
+
+    The rollout template does not tell us how an independent target was written.
+    A standalone closing line ends a trace even if no answer follows it.
+    An inline mention like "4 occurrences of </think>" keeps its number.
+    """
+    prefix, delimiter, suffix = ref.partition("</think>")
+    standalone = not prefix.rpartition("\n")[2].strip()
+    partial = bool(delimiter and (standalone or suffix.strip())) and not ref.lstrip().startswith("<think>")
+    return answer_text(ref, in_reasoning=partial)
 
 
 def normalize_validator(name: str | None) -> str:

@@ -12,6 +12,37 @@ export interface ProfileConfig {
 const isNode = (): boolean =>
   typeof (globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node === "string";
 
+// Lookup re-executes process.execPath with a Node script on stdin. Embedded
+// runtimes can expose Node APIs while execPath starts the application itself.
+export const supportsCliLogin = async (): Promise<boolean> => {
+  if (!isNode() || process.release?.name !== "node" || !process.execPath) return false;
+  const { electron, bun, deno, nw } = process.versions;
+  if (electron || bun || deno || nw || "pkg" in process) return false;
+
+  // Other packagers can report isSea() === false. Check their launch
+  // arguments independently, including aliases used to launch the app.
+  const script = process.argv?.[1];
+  if (script && (script === process.execPath || (script === process.argv0 && /[\\/]/.test(script)))) return false;
+
+  // Re-executing an arbitrary renamed binary could restart an embedded app.
+  const binary = process.execPath.split(/[\\/]/).pop() ?? "";
+  if (!/^node(?:js)?(?:-?v?\d+(?:\.\d+)*|-nightly|-canary)?(?:_g|-debug)?(?:\.exe)?$/i.test(binary)) return false;
+
+  try {
+    const sea = process.getBuiltinModule?.("node:sea");
+    if (sea) return !sea.isSea();
+
+    // Node 20.12–20.15 has node:sea but no getBuiltinModule. Resolve the
+    // builtin at runtime so bundlers need not recognize it.
+    const { isBuiltin, createRequire } = await import("node:module");
+    if (isBuiltin("node:sea")) return !createRequire(process.execPath)("node:sea").isSea();
+  } catch {
+    return false;
+  }
+
+  return true;
+};
+
 const optStr = (value: unknown): string | undefined => {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
@@ -106,9 +137,11 @@ export const validateBaseURL = (baseURL: string): void => {
   }
 };
 
-/** The error every SDK and the CLI give when no API key is configured for a remote server. */
-export const missingKeyMessage = (baseURL: string): string =>
-  `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
+/** Suggest only credential sources available in this runtime. */
+export const missingKeyMessage = (baseURL: string, cliAvailable: boolean): string =>
+  !cliAvailable
+    ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires a recognized standalone Node.js executable such as \`node\` or \`nodejs\`. Use an API key in packaged apps or with a custom executable name. For a local Grad stack, pass its loopback URL as \`baseURL\`.`
+    : `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
 
 /** True when the URL points at this machine (local stacks often run without auth). */
 export const isLoopback = (baseURL: string): boolean => {

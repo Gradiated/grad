@@ -27,6 +27,8 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import IO, Any
 
@@ -146,6 +148,10 @@ def idle_keepalive(base_url: str) -> float:
     return CLOUD_KEEPALIVE if host == CLOUD_HOST else SELF_HOSTED_KEEPALIVE
 
 
+class PollExpired(TimeoutError):
+    """The enclosing wait ran out of time during a request or retry."""
+
+
 class Transport:
     """The policy layer over one pooled ``httpx.Client``."""
 
@@ -159,6 +165,10 @@ class Transport:
         http_transport: httpx.BaseTransport | None = None,
         default_headers: Mapping[str, str] | None = None,
     ) -> None:
+        from .deployed import Slots
+
+        self._poll_slots = Slots()
+        self._poll_deadline: ContextVar[float | None] = ContextVar("poll_deadline", default=None)
         self.config = config
         self._login = CliLogin(config.base_url, config.profile, config.login_session) if config.login_session else None
         self.base_url = config.base_url
@@ -166,11 +176,31 @@ class Transport:
         self.retry = retry or RetryPolicy()
         self.clock = clock or Clock()
         self._default_headers = dict(default_headers or {})
+        # A timed request may only interrupt a socket it owns exclusively.
         self.http = httpx.Client(
+            http1=True,
+            http2=False,
             transport=http_transport,
             follow_redirects=False,
             limits=httpx.Limits(keepalive_expiry=idle_keepalive(self.base_url)),
         )
+
+    @contextmanager
+    def poll_deadline(self, deadline: float | None) -> Iterator[None]:
+        """Scope a wait to this caller, including retries through the generated client."""
+        token = self._poll_deadline.set(deadline)
+        try:
+            yield
+        finally:
+            self._poll_deadline.reset(token)
+
+    def _retry_sleep(self, delay: float, deadline: float | None) -> None:
+        if deadline is not None:
+            remaining = deadline - self.clock.monotonic()
+            if remaining <= 0:
+                raise PollExpired
+            delay = min(delay, remaining)
+        self.clock.sleep(delay)
 
     def close(self) -> None:
         """Close pooled connections."""
@@ -271,6 +301,36 @@ class Transport:
             raise GradConfigError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.")
         return self._login
 
+    def _poll_get(
+        self, url: str, headers: dict[str, str], body: bytes | None, timeout: float, deadline: float,
+        login: CliLogin | None, token: str, replay: bool,
+    ) -> httpx.Response:
+        """Bound the complete exchange, including a body that never stops trickling."""
+        from .deployed import timed_request
+
+        def unauthorized() -> bool:
+            # The worker may see headers even if the body outlasts the poll.
+            if login is None:
+                return False
+            login.reject(token)
+            return replay
+
+        started = time.monotonic()
+        remaining = deadline - self.clock.monotonic()
+        if remaining <= 0:
+            raise PollExpired
+        try:
+            response, _ = timed_request(
+                self.http, "GET", url, headers=headers, content=body,
+                deadline=started + remaining, slots=self._poll_slots,
+                attempt_timeout=min(timeout, remaining), on_unauthorized=unauthorized,
+            )
+        except TimeoutError as exc:
+            if time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline:
+                raise PollExpired from exc
+            raise httpx.TimeoutException(str(exc)) from exc
+        return response
+
     def _execute(
         self,
         method: str,
@@ -281,8 +341,15 @@ class Transport:
         body: bytes | None = None,
         fileobj: IO[bytes] | None = None,
         auth: bool = True,
+        streaming: bool = False,
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
+        deadline = self._poll_deadline.get() if method == "GET" else None
+        if deadline == float("inf"):
+            deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
+        login_deadline = deadline
+        if streaming:
+            deadline = None  # The event reader enforces its own deadline without buffering the stream.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         login = self._login_for(url, headers) if auth else None
@@ -291,7 +358,16 @@ class Transport:
         attempt = 0
         while True:
             if login:
-                token = login.token(rejected)
+                if login_deadline is None:
+                    token = login.token(rejected)
+                else:
+                    remaining = login_deadline - self.clock.monotonic()
+                    if remaining <= 0:
+                        raise PollExpired
+                    try:
+                        token = login.token(rejected, deadline=time.monotonic() + remaining)
+                    except TimeoutError as exc:
+                        raise PollExpired from exc
                 headers["Authorization"] = f"Bearer {token}"
             content: bytes | Iterator[bytes] | None = body
             if fileobj is not None:
@@ -299,12 +375,17 @@ class Transport:
                     fileobj.seek(start)
                 content = _chunks(fileobj)
             replayable = fileobj is None or start is not None
-            request = self.http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(timeout))
             try:
-                resp = self.http.send(request, stream=True)
+                if deadline is None:
+                    request = self.http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(timeout))
+                    resp = self.http.send(request, stream=True)
+                else:
+                    resp = self._poll_get(
+                        url, headers, body, timeout, deadline, login, token, replayable and rejected is None,
+                    )
             except httpx.TransportError as exc:
                 if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
-                    self.clock.sleep(self._backoff(attempt, None))
+                    self._retry_sleep(self._backoff(attempt, None), deadline)
                     attempt += 1
                     continue
                 raise self.connection_error(method, url, exc) from exc
@@ -312,7 +393,8 @@ class Transport:
                 return resp
             try:
                 if resp.status_code == 401 and login:
-                    login.reject(token)
+                    if deadline is None:  # Timed polls already invalidated it on headers.
+                        login.reject(token)
                     if replayable and rejected is None:
                         rejected = token
                         continue
@@ -327,7 +409,7 @@ class Transport:
                 and not (resp.status_code == 429 and _problem_code(data) == "queue_limit")
                 and self._retry_status(method, resp.status_code, attempt, keyed=keyed, retry_after=retry_after)
             ):
-                self.clock.sleep(self._backoff(attempt, retry_after))
+                self._retry_sleep(self._backoff(attempt, retry_after), deadline)
                 attempt += 1
                 continue
             raise self._api_error(method, url, resp, data)
@@ -399,7 +481,7 @@ class Transport:
         """Open a streaming response (2xx only). The caller must read or close it."""
         url = self.url(path, query)
         hdrs = self._headers(accept=accept, content_type=None, extra=headers, auth=True)
-        return self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout)
+        return self._execute(method, url, headers=hdrs, timeout=timeout or self.timeout, streaming=True)
 
     def upload(
         self,

@@ -147,6 +147,7 @@ export const CODEC: CodecTable = {
   "DeployedModel": { o: [["productionVersionId", "production_version_id", 0]] },
   "DeploymentIdentity": { o: [["userId", "user_id", 0], ["workspaceId", "workspace_id", 0], ["workspaceName", "workspace_name", 0], ["organizationId", "organization_id", 0], ["organizationName", "organization_name", 0], ["organizationSlug", "organization_slug", 0]] },
   "DeploymentPlaygroundCredential": { o: [["expiresAt", "expires_at", 0]] },
+  "EmbeddingExample": { o: [["baselinePositive", "baseline_positive", 0], ["baselineRank", "baseline_rank", 0], ["baselineResults", "baseline_results", 0]] },
   "Environment": { o: [["workspaceId", "workspace_id", 0], ["bundleSha256", "bundle_sha256", 0], ["bundleBytes", "bundle_bytes", 0], ["taskCount", "task_count", 0], ["tasksMeta", "tasks_meta", { a: "EnvironmentTaskMeta" }], ["defaultSpec", "default_spec", 0], ["requiresCompose", "requires_compose", 0], ["createdAt", "created_at", 0], ["bundleUrl", "bundle_url", 0]] },
   "EnvironmentTaskMeta": { o: [["instructionSummary", "instruction_summary", 0], ["timeoutS", "timeout_s", 0], ["memoryMb", "memory_mb", 0], ["requiresCompose", "requires_compose", 0]] },
   "EvalEnvConfig": { o: [["maxTurns", "max_turns", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0]] },
@@ -218,7 +219,7 @@ export const CODEC: CodecTable = {
   "RunCounts": { o: [["byStatus", "by_status", { o: [["stoppedBudget", "stopped_budget", 0], ["stoppedBalance", "stopped_balance", 0]] }]] },
   "RunEvent": { d: ["type", { "phase": "PhaseEvent", "metric": "MetricEvent", "checkpoint": "CheckpointEvent", "attempt": "AttemptEvent", "warning": "WarningEvent", "log": "LogEvent", "completed": "CompletedEvent" }] },
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
-  "RunExample": { o: [["recordId", "record_id", 0], ["sessionId", "session_id", 0], ["router", "router", "RouterExample"], ["decision", "decision", "DecisionExample"]] },
+  "RunExample": { o: [["recordId", "record_id", 0], ["sessionId", "session_id", 0], ["embedding", "embedding", "EmbeddingExample"], ["router", "router", "RouterExample"], ["decision", "decision", "DecisionExample"]] },
   "RunExamplesPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunExample" }], ["nextCursor", "next_cursor", 0]] },
   "RunInterruption": { o: [["resumeStep", "resume_step", 0]] },
   "SampleContinuation": { o: [["messages", "messages", { a: "ChatMessage" }], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0]] },
@@ -244,7 +245,7 @@ export const CODEC: CodecTable = {
   "Trainer": { o: [["projectId", "project_id", 0], ["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["totalSteps", "total_steps", 0], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["loggedMetrics", "logged_metrics", 0], ["consoleUrl", "console_url", 0]] },
   "TrainerAdapter": { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] },
   "TrainerEndpointTokenResponse": { o: [["expiresAt", "expires_at", 0], ["trainerId", "trainer_id", 0], ["snapshotSeq", "snapshot_seq", 0], ["openaiBaseUrl", "openai_base_url", 0], ["anthropicBaseUrl", "anthropic_base_url", 0]] },
-  "TrainerLoss": { d: ["type", { "cross_entropy": 0, "linear": 0, "importance_sampling": 0, "ppo": "PpoLoss", "cispo": "CispoLoss", "dro": 0, "stable_reinforce": "StableReinforceLoss", "simpo": 0, "orpo": 0, "kto": "KtoLoss", "npo": 0, "kl_anchor": 0 }] },
+  "TrainerLoss": { d: ["type", { "infonce": 0, "cross_entropy": 0, "linear": 0, "importance_sampling": 0, "ppo": "PpoLoss", "cispo": "CispoLoss", "dro": 0, "stable_reinforce": "StableReinforceLoss", "simpo": 0, "orpo": 0, "kto": "KtoLoss", "npo": 0, "kl_anchor": 0 }] },
   "TrainerLossMetrics": { o: [["trainedTokens", "trained_tokens", 0], ["tokenAccuracy", "token_accuracy", 0], ["klSampleTrain", "kl_sample_train", 0], ["klSampleTrainV2", "kl_sample_train_v2", 0], ["sampleTrainMaxDiff", "sample_train_max_diff", 0], ["ratioMean", "ratio_mean", 0], ["ratioMax", "ratio_max", 0], ["clipFraction", "clip_fraction", 0], ["preferenceAccuracy", "preference_accuracy", 0], ["marginMean", "margin_mean", 0], ["chosenRewardMean", "chosen_reward_mean", 0], ["rejectedRewardMean", "rejected_reward_mean", 0], ["sftLossMean", "sft_loss_mean", 0], ["orLossMean", "or_loss_mean", 0], ["klRef", "kl_ref", 0], ["refDiffMax", "ref_diff_max", 0]] },
   "TrainerOp": { o: [["trainerId", "trainer_id", 0], ["snapshotSeq", "snapshot_seq", 0], ["requestKey", "request_key", 0], ["result", "result", "TrainerOpResult"], ["resultUrl", "result_url", 0], ["usage", "usage", "TrainerUsage"], ["computeMs", "compute_ms", 0], ["createdAt", "created_at", 0], ["startedAt", "started_at", 0], ["finishedAt", "finished_at", 0]] },
   "TrainerOpResult": { d: ["type", { "forward_backward": "ForwardBackwardResult", "forward": "ForwardResult", "optim_step": "OptimStepResult", "sample": "SampleResult", "save_state": "SaveStateResult", "export": "ExportResult", "render": "RenderResult", "snapshot": 0 }] },
@@ -560,7 +561,7 @@ export interface ListRunExamplesParams {
   /** Case-insensitive text in a message or the record id. */
   q?: string | undefined;
   /** Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only that question's answer counts. */
-  filter?: "disagree" | "cheap" | "strong" | "quality_lost" | "wrong" | "low_confidence" | undefined;
+  filter?: "disagree" | "cheap" | "strong" | "quality_lost" | "wrong" | "low_confidence" | "improved" | "regressed" | "unchanged" | undefined;
   /** Router runs: only examples the router sent to this model. Combines with `filter`. */
   pick?: string | undefined;
   /** Decision runs: only examples answering this question. */
@@ -919,7 +920,7 @@ export class ApiClient {
   }
 
   /**
-   * Start a trainer: a LoRA on one GPU that you drive op by op
+   * Start an interactive language model or embedding trainer
    *
    * `POST /v1/trainers`
    */

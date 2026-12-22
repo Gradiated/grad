@@ -127,7 +127,22 @@ impl Store {
         let held = held_job(&tx, "train", worker, key).await?;
         let replay = held.is_some();
         let id = match held {
-            Some(id) => id,
+            Some(id) => {
+                // A replay skips candidate selection. Do not renew an encoder lease on downgrade.
+                if !request.capabilities.encoder_trainer
+                    && tx
+                        .query_opt(
+                            "SELECT FROM grad_runs WHERE id=$1 AND recipe_kind='embedding'",
+                            &[&id],
+                        )
+                        .await?
+                        .is_some()
+                {
+                    outcomes::commit(tx, done).await?;
+                    return Ok(None);
+                }
+                id
+            }
             None => {
                 let Some(id) = self.candidate(&tx, pool).await? else {
                     outcomes::commit(tx, done).await?;

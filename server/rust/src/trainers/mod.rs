@@ -10,7 +10,7 @@ use axum::{
     routing::{delete, get, post},
     Extension, Json, Router,
 };
-use grad_store::StoreError;
+use grad_store::{trainers::TrainerTask, StoreError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -177,6 +177,7 @@ async fn create(
             "model",
             "from_artifact",
             "from_checkpoint",
+            "task",
             "mode",
             "adapter",
             "max_cost_usd",
@@ -188,12 +189,17 @@ async fn create(
             "total_steps",
         ],
     )?;
+    // The task is a precondition. Do not mix it into the normalized request
+    // hash: an existing language client must be able to replay a saved start.
+    let expected_task = body.as_object_mut().and_then(|b| b.remove("task"));
+    let saved = body.get("model").is_none();
+    let legacy_encoder = body["adapter"] == json!({"kind": "encoder_full"});
     if ["model", "from_artifact", "from_checkpoint"]
         .iter()
         .filter(|k| body.get(**k).is_some())
         .count()
         != 1
-        || (body.get("model").is_none() && body.get("adapter").is_some())
+        || (saved && body.get("adapter").is_some() && !legacy_encoder)
     {
         return Err(Problem::invalid(
             "Choose one model, artifact or checkpoint. Saved adapters keep their settings.",
@@ -240,15 +246,33 @@ async fn create(
             .artifact(ws, reference)
             .await?
             .ok_or_else(|| Problem::missing("artifact", "artifact_not_found", reference))?;
-        if artifact["format"] != "peft_lora" {
+        if !matches!(
+            artifact["format"].as_str(),
+            Some("peft_lora" | "encoder_safetensors")
+        ) {
             return Err(invalid(
                 "artifact_not_trainable",
-                "Expected a PEFT LoRA adapter.",
+                "Expected a PEFT LoRA adapter or encoder.",
+            ));
+        }
+        if artifact["format"] == "encoder_safetensors"
+            && (artifact["manifest"]["adapter"]["kind"] != "encoder_full"
+                || !matches!(
+                    artifact["provenance"]["source"].as_str(),
+                    Some("run" | "trainer")
+                ))
+        {
+            return Err(invalid(
+                "artifact_not_trainable",
+                "Use an encoder exported by a Grad run or Trainer.",
             ));
         }
         body["from_artifact"] = artifact["id"].clone();
         body["model"] = artifact["base_model"].clone();
         body["adapter"] = artifact["manifest"]["adapter"].clone();
+        if artifact["format"] == "encoder_safetensors" {
+            body["adapter"]["pooling"] = artifact["manifest"]["pooling"].clone();
+        }
     } else if let Some(reference) = body["from_checkpoint"].as_str() {
         let checkpoint = state
             .store
@@ -265,45 +289,91 @@ async fn create(
         .iter()
         .find(|m| {
             m["id"] == body["model"]
-                && m["family"] == "llm"
-                && (mode == "sample"
-                    || m["recipes"]
-                        .as_array()
-                        .is_some_and(|list| list.iter().any(|v| v == "sft")))
+                && (m["family"] == "encoder"
+                    || (m["family"] == "llm"
+                        && (mode == "sample"
+                            || m["recipes"]
+                                .as_array()
+                                .is_some_and(|list| list.iter().any(|v| v == "sft")))))
         })
         .ok_or_else(|| {
             invalid(
                 "unknown_model",
-                "Select a compatible language model from /v1/base-models.",
+                "Select a compatible model from /v1/base-models.",
             )
         })?;
+    let task = match entry["family"].as_str() {
+        Some("encoder") => TrainerTask::Embedding,
+        Some("llm") => TrainerTask::Language,
+        _ => return Err(Problem::invalid("Unsupported trainer model family.")),
+    };
+    // Existing language clients omit task. The preview encoder client
+    // asserted its task with an adapter, including on saved starts.
+    let expected = match expected_task.as_ref().and_then(Value::as_str) {
+        Some("embedding") => TrainerTask::Embedding,
+        Some("language") if !legacy_encoder => TrainerTask::Language,
+        None if expected_task.is_none() && legacy_encoder => TrainerTask::Embedding,
+        None if expected_task.is_none() => TrainerTask::Language,
+        _ => {
+            return Err(Problem::invalid(
+                "Invalid trainer task or conflicting adapter.",
+            ))
+        }
+    };
+    if expected != task {
+        return Err(Problem::invalid(format!(
+            "Requested task {}, but this model requires task {}.",
+            expected.as_str(),
+            task.as_str()
+        )));
+    }
+    if task == TrainerTask::Embedding && !saved && body["adapter"].is_null() {
+        body["adapter"] = json!({"kind": "encoder_full"});
+    }
     let adapter = &body["adapter"];
-    if !adapter.is_null() && body["from_artifact"].is_null() && body["from_checkpoint"].is_null() {
-        fields(
-            adapter,
-            &["kind", "rank", "alpha", "train_multimodal_projector"],
-        )?;
-    }
-    if adapter.get("kind").is_some_and(|v| v != "lora")
-        || adapter
-            .get("train_multimodal_projector")
-            .is_some_and(|v| !v.is_boolean())
-    {
-        return Err(Problem::invalid(
-            "Expected a LoRA adapter with a boolean projector setting.",
-        ));
-    }
-    let mut config = json!({"kind":"lora","rank":number(adapter,"rank",1,256,Some(32))?,"alpha":number(adapter,"alpha",1,512,Some(32))?});
-    if adapter["train_multimodal_projector"] == true {
-        if entry["modalities"] == json!(["text"]) {
-            return Err(invalid(
-                "unsupported_modality",
-                "A text-only model has no multimodal projector.",
+    if task == TrainerTask::Embedding {
+        if mode != "train" || adapter["kind"] != "encoder_full" {
+            return Err(Problem::invalid(
+                "Use train mode with adapter kind encoder_full for an encoder model.",
             ));
         }
-        config["train_multimodal_projector"] = true.into();
+        if body["from_checkpoint"].is_null() && body["from_artifact"].is_null() {
+            fields(adapter, &["kind"])?;
+        }
+        if adapter["pooling"].is_null() {
+            body["adapter"]["pooling"] = json!(entry["default_pooling"].as_str().unwrap_or("mean"));
+        }
+    } else {
+        if !adapter.is_null()
+            && body["from_artifact"].is_null()
+            && body["from_checkpoint"].is_null()
+        {
+            fields(
+                adapter,
+                &["kind", "rank", "alpha", "train_multimodal_projector"],
+            )?;
+        }
+        if adapter.get("kind").is_some_and(|v| v != "lora")
+            || adapter
+                .get("train_multimodal_projector")
+                .is_some_and(|v| !v.is_boolean())
+        {
+            return Err(Problem::invalid(
+                "Expected a LoRA adapter with a boolean projector setting.",
+            ));
+        }
+        let mut config = json!({"kind":"lora","rank":number(adapter,"rank",1,256,Some(32))?,"alpha":number(adapter,"alpha",1,512,Some(32))?});
+        if adapter["train_multimodal_projector"] == true {
+            if entry["modalities"] == json!(["text"]) {
+                return Err(invalid(
+                    "unsupported_modality",
+                    "A text-only model has no multimodal projector.",
+                ));
+            }
+            config["train_multimodal_projector"] = true.into();
+        }
+        body["adapter"] = config;
     }
-    body["adapter"] = config;
     let prices = state.billing.prices().await?;
     if let Some(version) = prices.version() {
         body["price_version"] = json!(version);
@@ -343,7 +413,7 @@ async fn create(
         .await?;
     let trainer = state
         .store
-        .create_trainer(ws, &body, idempotency(&headers)?)
+        .create_trainer(ws, &body, task, idempotency(&headers)?)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(enrich(&state, trainer))))
 }

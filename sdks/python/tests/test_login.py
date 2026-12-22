@@ -32,6 +32,15 @@ _CONFIRM = (
 )
 
 
+def _renew_and_wait(login):
+    """Observe the completed renewal, even when token() can return the old grant."""
+    pending = _Renewal()
+    with patch("grad._login._Renewal", return_value=pending):
+        login.token()
+        pending.result(timeout=3)
+    return login._wait(pending, None)
+
+
 class HelperTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "Unix PATH")
     def test_home_and_root_allow_installed_cli_but_never_cwd_or_checkout(self):
@@ -231,7 +240,8 @@ class HelperTests(unittest.TestCase):
             path.write_text(json.dumps({"profiles": {"default": {"oauth_session_id": "fixture-session"}}}))
             alias = Path(home) / "alias.json"
             alias.symlink_to(path)
-            self.assertEqual(resolve_config(config_path=alias).login_session, "fixture-session")
+            with patch.object(Path, "samefile", return_value=False):
+                self.assertEqual(resolve_config(config_path=alias).login_session, "fixture-session")
             hardlink = Path(home) / "hardlink.json"
             os.link(path, hardlink)
             self.assertIsNone(resolve_config(config_path=hardlink, require_key=False).login_session)
@@ -317,10 +327,10 @@ class HelperTests(unittest.TestCase):
 
                     with patch.object(login, "_exchange", side_effect=renew):
                         if age == 280:
-                            self.assertEqual(login.token(), "grada_old")
+                            self.assertEqual(_renew_and_wait(login), "grada_old")
                         else:
                             with self.assertRaises(grad.GradConfigError):
-                                login.token()
+                                _renew_and_wait(login)
 
     def test_interrupted_unusable_save_can_be_published_immediately(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -391,9 +401,9 @@ class HelperTests(unittest.TestCase):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_old", 300), time.monotonic() - 280)
         with patch.object(login, "_exchange", side_effect=[OSError(), ("grada_new", 300)]) as helper:
-            self.assertEqual(login.token(), "grada_old")
+            self.assertEqual(_renew_and_wait(login), "grada_old")
             pending = helper.call_args.args[0]
-            self.assertEqual(login.token(), "grada_new")
+            self.assertEqual(_renew_and_wait(login), "grada_new")
             self.assertEqual(login._wait(pending, None), "grada_new")
             login.reject("grada_new")
             with self.assertRaises(grad.GradConfigError):
@@ -403,7 +413,7 @@ class HelperTests(unittest.TestCase):
         login = CliLogin("https://training.example", "work", "fixture-session")
         login._save(("grada_old", 300), time.monotonic() - 280)
         with patch.object(login, "_exchange", side_effect=OSError) as helper:
-            self.assertEqual(login.token(), "grada_old")
+            self.assertEqual(_renew_and_wait(login), "grada_old")
             waiter = helper.call_args.args[0]
 
         # A later refusal completed, but Ctrl-C interrupted detaching the future.
@@ -434,17 +444,17 @@ class HelperTests(unittest.TestCase):
         ):
             popen.return_value.returncode = 6
             login._save(("grada_short", 25), time.monotonic() - 2)
-            self.assertEqual(login.token(), "grada_short")
+            self.assertEqual(_renew_and_wait(login), "grada_short")
             popen.assert_called_once()
             with patch("grad._login_cli._read_output", return_value=b"partial"):
                 popen.return_value.returncode = 74
-                self.assertEqual(login.token(), "grada_short")
+                self.assertEqual(_renew_and_wait(login), "grada_short")
             popen.return_value.returncode = 6
             login._save(("grada_old", 300), time.monotonic() - 280)
-            self.assertEqual(login.token(), "grada_old")
+            self.assertEqual(_renew_and_wait(login), "grada_old")
             login._save(("grada_old", 300), time.monotonic() - 298)
             with self.assertRaises(grad.GradConfigError):
-                login.token()
+                _renew_and_wait(login)
 
     def test_delayed_waiter_rechecks_fallback_after_rejection_or_expiry(self):
         for rejected in (True, False):
@@ -452,7 +462,7 @@ class HelperTests(unittest.TestCase):
             start = time.monotonic()
             login._save(("grada_old", 300), start - 280)
             with self.subTest(rejected=rejected), patch.object(login, "_exchange", side_effect=OSError) as helper:
-                self.assertEqual(login.token(), "grada_old")
+                self.assertEqual(_renew_and_wait(login), "grada_old")
                 pending = helper.call_args.args[0]
                 if rejected:
                     login.reject("grada_old")
@@ -495,6 +505,37 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(login.token(), "grada_new")
             login.reject("grada_old")
             self.assertEqual(login.token(), "grada_new")
+
+    def test_training_requests_use_valid_grant_during_one_slow_renewal(self):
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        login._save(("grada_old", 20), time.monotonic())
+        release = threading.Event()
+        seen = []
+
+        def refresh(_pending):
+            release.wait(2)
+            return "grada_new", 300
+
+        def send(request):
+            seen.append(request.headers["Authorization"])
+            return httpx.Response(200, json={"data": []})
+
+        with (
+            grad.Grad(api_key="grad_test", _http_transport=httpx.MockTransport(send)) as sdk,
+            patch.object(sdk._transport, "_login_for", return_value=login),
+            patch.object(login, "_exchange", side_effect=refresh) as helper,
+        ):
+            try:
+                sdk.models.list()
+                sdk.models.list()
+                self.assertEqual(seen, ["Bearer grada_old"] * 2)
+                pending = login._pending
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=2), "grada_new")
+            sdk.models.list()
+            self.assertEqual(seen[-1], "Bearer grada_new")
+            helper.assert_called_once()
 
     def test_rejection_stops_reuse_during_background_renewal(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
@@ -556,7 +597,7 @@ class HelperTests(unittest.TestCase):
             login._args = ["-c", f"raise SystemExit({status})"]
             login._save(("grada_old", 25), time.monotonic())
             with self.subTest(status=status), patch("grad._login_cli._find_cli", return_value=sys.executable):
-                self.assertEqual(login.token(), "grada_old")
+                self.assertEqual(_renew_and_wait(login), "grada_old")
                 with self.assertRaises(grad.GradConfigError):
                     login.token(rejected="grada_old")
 
@@ -601,7 +642,7 @@ class HelperTests(unittest.TestCase):
                 popen.return_value.returncode = status
                 login._save(("grada_old", 300), time.monotonic() - 280)
                 with self.subTest(status=status), self.assertRaises(grad.GradConfigError) as failed:
-                    login.token()
+                    _renew_and_wait(login)
                 self.assertNotIn("upgrade", str(failed.exception))
                 self.assertIn("grad login", str(failed.exception))
 
@@ -652,7 +693,7 @@ class HelperTests(unittest.TestCase):
                 self.assertIsNone(login._pending)
                 exchange.side_effect = None
                 exchange.return_value = ("grada_next", 60)
-                self.assertEqual(login.token(), "grada_next")
+                self.assertEqual(_renew_and_wait(login), "grada_next")
 
     def test_interrupt_after_publication_cannot_strand_a_waiter(self):
         for deadline in (None, float("inf")):
@@ -1481,8 +1522,11 @@ with login._lock, pending.helper_lock:
             seen.clear()
             (Path(home) / "exchange").unlink()
             with grad.Grad(_http_transport=transport, max_retries=0) as client:
-                for _ in range(3):
-                    self.assertEqual(client.models.list(), [])
+                self.assertEqual(client.models.list(), [])
+                # Wait for the fixture's second grant before testing 401 replay.
+                self.assertEqual(_renew_and_wait(client._transport._login), "grada_rejected")
+                self.assertEqual(client.models.list(), [])
+                self.assertEqual(client.models.list(), [])
             # The helper now exits with an error. Never send an anonymous request.
             with grad.Grad(_http_transport=transport) as client:
                 with self.assertRaisesRegex(grad.GradConfigError, "grad login"):

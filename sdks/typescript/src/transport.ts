@@ -399,7 +399,7 @@ export interface ResponseInfo {
 export interface RequestOptions {
   /** Cancels the request (and any retry wait). */
   signal?: AbortSignal | undefined;
-  /** Per-attempt timeout until the response headers arrive (and, for JSON, the body). */
+  /** Per-attempt timeout including CLI login, redirects and response headers (plus JSON bodies). */
   timeoutMs?: number | undefined;
   /** Overrides the client's retry budget for this call. */
   maxRetries?: number | undefined;

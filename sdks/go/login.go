@@ -95,20 +95,28 @@ func cachedLogin(renew func() (string, time.Time, error)) (func(context.Context,
 			return cached, nil
 		}
 		mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return "", &GradError{Code: "aborted", Message: "Grad login wait was cancelled", Cause: ctx.Err()}
-		case <-flight.done:
-			if flight.err != nil {
-				return "", flight.err
+		// A faster caller can reject the result and begin replacing it
+		// before we wake. Join that exchange once, without starting one.
+		waiting := flight
+		for joined := false; ; joined = true {
+			select {
+			case <-ctx.Done():
+				return "", &GradError{Code: "aborted", Message: "Grad login wait was cancelled", Cause: ctx.Err()}
+			case <-waiting.done:
+				if waiting.err != nil {
+					return "", waiting.err
+				}
 			}
-			// Recheck after waking. Another caller may have received a 401.
 			mu.Lock()
-			defer mu.Unlock()
-			if token != "" && time.Now().Before(expiresAt) {
-				return token, nil
+			cached, valid, next := token, time.Now().Before(expiresAt), pending
+			mu.Unlock()
+			if cached != "" && valid {
+				return cached, nil
 			}
-			return "", loginError()
+			if joined || next == nil {
+				return "", loginError()
+			}
+			waiting = next
 		}
 	}
 	return login, reject

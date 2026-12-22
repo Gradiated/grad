@@ -191,7 +191,10 @@ class TrainingLoop:
         if self._order_cache is None or self._order_cache[0] != epoch:
             self._order_cache = (epoch, epoch_order(self.n_items, self.spec.seed, epoch))
         order = self._order_cache[1]
-        return order[b * self.spec.batch_size : (b + 1) * self.spec.batch_size].tolist()
+        indices = order[b * self.spec.batch_size : (b + 1) * self.spec.batch_size].tolist()
+        # A contrastive task can repair a duplicate-only batch before budgeting it.
+        prepare_batch = getattr(self.task, "prepare_batch", None)
+        return prepare_batch(indices) if prepare_batch else indices
 
     # -- state --------------------------------------------------------------------------
     def _loop_state(self) -> dict[str, Any]:
@@ -199,6 +202,7 @@ class TrainingLoop:
             "version": 1,
             "step": self.step,
             "tokens_total": self.tokens_total,
+            "selection_version": getattr(self.task, "selection_version", 1),
             "best_score": self.best_score,
             "best_step": self.best_step,
             "last_eval": self.last_eval,
@@ -233,7 +237,10 @@ class TrainingLoop:
         self.last_checkpoint_step = self.step
         self.task.load_weights(state_dir / "weights")
         self.task.load_state(state_dir / "task")
-        if (state_dir / "best").is_dir():
+        if state.get("selection_version", 1) != getattr(self.task, "selection_version", 1):
+            # Previous evaluations used a different selection set.
+            self.best_score = self.best_step = self.last_eval = self.last_eval_step = None
+        elif (state_dir / "best").is_dir():
             shutil.rmtree(self.best_dir, ignore_errors=True)
             shutil.copytree(state_dir / "best", self.best_dir)
 

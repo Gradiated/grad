@@ -11,7 +11,9 @@ import builtins
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import MISSING, dataclass, field, fields
+from itertools import islice
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
 
 from ._errors import NotAvailableInV0Error, PaginationLoopError, RunFailedError
@@ -194,23 +196,41 @@ class CursorTrail:
 
     def __init__(self, endpoint: str) -> None:
         self.endpoint = endpoint
-        self._owners: dict[str, int] = {}
-        self._pages = 0
+        self._seen: dict[str, None] = {}
+        self._lock = Lock()
 
-    def register(self) -> int:
-        """A fresh id for a page in this walk."""
-        self._pages += 1
-        return self._pages
+    def __getstate__(self) -> dict[str, Any]:
+        with self._lock:
+            return {"endpoint": self.endpoint, "_seen": self._seen.copy()}
 
-    def follow(self, next_cursor: Any, data: Sequence[Any], *, page_id: int = 0, allow_empty: bool = False) -> str | None:
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = Lock()
+
+    def _record(self, cursor: str) -> None:
+        if cursor in self._seen:
+            raise PaginationLoopError(self.endpoint, cursor)
+        self._seen[cursor] = None
+
+    def _advance(self, depth: int, cursor: str, *, root: bool) -> CursorTrail:
+        """Extend this walk in place, copying only the common prefix when it branches."""
+        with self._lock:
+            trail = self
+            if root or depth < len(self._seen):
+                # The root never retains a completed walk. Revisiting a later page
+                # keeps its ancestors but discards cursors from the previous suffix.
+                trail = CursorTrail(self.endpoint)
+                trail._seen = dict.fromkeys(islice(self._seen, depth))
+            trail._record(cursor)
+            return trail
+
+    def follow(self, next_cursor: Any, data: Sequence[Any], *, allow_empty: bool = False) -> str | None:
         """The next cursor to request after a page with ``data`` and ``next_cursor``."""
         if not next_cursor or (not data and not allow_empty):
             return None
         cursor = str(next_cursor)
-        owner = self._owners.get(cursor)
-        if owner is not None and (page_id == 0 or owner != page_id):
-            raise PaginationLoopError(self.endpoint, cursor)
-        self._owners[cursor] = page_id
+        with self._lock:
+            self._record(cursor)
         return cursor
 
 
@@ -219,6 +239,8 @@ class Page(Generic[T]):
 
     The walk stops at an empty page and raises :class:`grad.PaginationLoopError` if the
     server repeats a cursor, so a buggy server cannot make iteration loop forever.
+    Iterating again reuses this page and fetches later pages afresh. Changes on the
+    server can shift page boundaries, so call the list endpoint again for a fresh first page.
     """
 
     def __init__(
@@ -233,7 +255,8 @@ class Page(Generic[T]):
         self.next_cursor = next_cursor
         self._fetch_next = fetch_next
         self._trail = trail or CursorTrail("list")
-        self._id = self._trail.register()
+        self._depth = len(self._trail._seen)
+        self._root = True
 
     @property
     def has_more(self) -> bool:
@@ -242,15 +265,14 @@ class Page(Generic[T]):
 
     def next_page(self) -> Page[T] | None:
         """Fetch the next page, or ``None`` at the end."""
-        if self._fetch_next is None:
+        if self._fetch_next is None or not self.has_more:
             return None
-        cursor = self._trail.follow(self.next_cursor, self.data, page_id=self._id)
-        if cursor is None:
-            return None
+        cursor = str(self.next_cursor)
+        trail = self._trail._advance(self._depth, cursor, root=self._root)
         page = self._fetch_next(cursor)
-        if page._trail is not self._trail:
-            page._trail = self._trail
-            page._id = self._trail.register()
+        page._trail = trail
+        page._depth = self._depth + 1
+        page._root = False
         return page
 
     def iter_pages(self) -> Iterator[Page[T]]:

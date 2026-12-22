@@ -7,6 +7,10 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
+
+- Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.
+
 ## [0.8.0] - 2026-12-20
 
 - Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. The TypeScript client reports `apiKeySource: "login"` when using the CLI. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).
@@ -18,6 +22,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 - Load JSONL tasks with `grad.load_tasks` or run native Harbor tasks. Each rollout gets its own state. The Python SDK supports editable benchmark graders and pinned evaluation datasets ([#274](https://github.com/Gradiated/grad/pull/274)).
 
 - The Cloud API can read an allowlisted live view of a workspace run or interactive trainer over the private listener with the `runs:share` scope ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- GRPO now scores the answer after reasoning and gives unfinished reasoning zero reward. For choice and numeric evaluations, supply the final answer or include both `<think>` and `</think>` in raw completions so the grader can identify the reasoning ([#287](https://github.com/Gradiated/grad/pull/287)).
 
 - grad-server exports `grad_job_attempts_total` and `grad_job_claim_latency_seconds` again, so the dashboard shows attempts started and how long jobs wait for their first claim. Runs waiting on a label eval, evals waiting on client outputs and runs resumed before their first claim are now timed from when they become claimable, not from creation, so their waits are shorter than before ([#269](https://github.com/Gradiated/grad/pull/269)).
 

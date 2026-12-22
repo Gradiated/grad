@@ -82,6 +82,18 @@
       "canonical": "{\"candidates\":[\"cheap/m\",\"strong/m\"],\"fallback\":\"strong/m\"}",
       "fingerprint": "62b6d01ad1b16c9679ae6949cb16d755d8fb5724ad9ab193bcc399f1132b9109",
       "note": "router_config.json fingerprint example from the router recipe (test_torch_router)"
+    },
+    {
+      "kind": "embedding",
+      "structure": {
+        "base_model": "baai/bge-small-en-v1.5",
+        "dimensions": 384,
+        "max_seq_length": 512,
+        "normalize": true,
+        "pooling": "cls"
+      },
+      "canonical": "{\"base_model\":\"baai/bge-small-en-v1.5\",\"dimensions\":384,\"max_seq_length\":512,\"normalize\":true,\"pooling\":\"cls\"}",
+      "fingerprint": "920d8d9a05c508325974f1136d497cb8db5bb33becb544665face72bac1f962f"
     }
   ]
 }
