@@ -1633,7 +1633,9 @@ def render_continuation_with_media(
         chat = expand_rendered(chat, processor)
     rendered = chat.text
     history = decode_raw(tokenizer, prefix)
-    if template_revision != "inkling2@1" and rendered.startswith(history):
+    # An ambiguous named branch may resume a shorter, exact completed
+    # prefix. Any later assistant turns are part of the new prompt delta.
+    if rendered.startswith(history):
         delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
         return [*map(int, prefix), *map(int, delta)], False, chat.media
     if template_revision == "inkling2@1":

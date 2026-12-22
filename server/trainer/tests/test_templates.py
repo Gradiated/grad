@@ -672,7 +672,16 @@ class InklingTemplateTests(unittest.TestCase):
             self.assertFalse(reset)
             self.assertEqual(continued[:len(prefix)], prefix)
             extra = [*continuation, {"role": "assistant", "content": "extra"}, user]
-            self.assertTrue(render_continuation(tok, prefix, extra, template_revision=revision)[1])
+            extended, reset = render_continuation(tok, prefix, extra, template_revision=revision)
+            if role == "system":
+                # A filtered name needs the stricter complete-turn reconciliation.
+                self.assertTrue(reset)
+            else:
+                self.assertFalse(reset)
+                self.assertEqual(extended[:len(prefix)], prefix)
+                self.assertEqual(tok.decode(extended), render_chat(
+                    extra, template_revision=revision, add_generation_prompt=True,
+                ).text)
             if role == "assistant":
                 del delivered["name"]
                 self.assertTrue(render_continuation(tok, prefix, continuation, template_revision=revision)[1])
