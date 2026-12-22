@@ -38,6 +38,7 @@ from .deployed import (
     Usage,
     log,
     positive,
+    require_inference_key,
     run_async,
     run_many,
     system_one_latency,
@@ -229,6 +230,7 @@ class DecisionModel(DeployedModel, Generic[T]):
         (``DeadlineExceeded``, or ``default`` when given)."""
         seconds = positive(timeout if timeout is not None else self.timeout, "timeout")
         asked = self._asked(only)
+        require_inference_key(self._client)
         try:
             return await run_async(self.decide, x, only=only, default=default, timeout=seconds, _within=seconds)
         except asyncio.TimeoutError:

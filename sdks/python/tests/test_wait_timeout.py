@@ -161,6 +161,47 @@ class ImportWaitTests(unittest.TestCase):
         with client:
             self.assertEqual(client.imports.wait("imp_1", timeout=1).status, "completed")
 
+    def test_login_poll_replays_without_reading_rejected_body(self) -> None:
+        class Unreadable(httpx.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("a stalled 401 body must not delay replay")
+
+        login = CliLogin("https://api.test", "work", "fixture")
+        login._save(("grada_old", 300), time.monotonic())
+        seen = []
+        rejected = httpx.Response(401, stream=Unreadable())
+
+        def send(request):
+            seen.append(request.headers["authorization"])
+            if len(seen) == 1:
+                return rejected
+            return httpx.Response(200, json={**RUNNING, "status": "completed"})
+
+        with Grad(api_key="", base_url="https://api.test", _env={}, _http_transport=httpx.MockTransport(send)) as client:
+            client._transport._login = login
+            with patch.object(login, "_exchange", return_value=("grada_new", 300)):
+                self.assertEqual(client.imports.wait("imp_1", timeout=2).status, "completed")
+        self.assertTrue(rejected.is_closed)
+        self.assertEqual(seen, ["Bearer grada_old", "Bearer grada_new"])
+
+    def test_final_poll_401_evicts_grant_before_body_read(self) -> None:
+        login = CliLogin("https://api.test", "work", "fixture")
+        login._save(("grada_old", 300), time.monotonic())
+
+        class FinalBody(httpx.SyncByteStream):
+            def __iter__(self):
+                if login._grant is not None:
+                    raise AssertionError("401 headers must invalidate the replacement immediately")
+                yield b"{}"
+
+        replies = iter([httpx.Response(401), httpx.Response(401, stream=FinalBody())])
+        with Grad(api_key="", base_url="https://api.test", _env={}, _http_transport=httpx.MockTransport(lambda req: next(replies))) as client:
+            client._transport._login = login
+            with patch.object(login, "_exchange", return_value=("grada_new", 300)) as exchange:
+                with self.assertRaises(AuthenticationError):
+                    client.imports.wait("imp_1", timeout=2)
+                exchange.assert_called_once()
+
     def test_error_headers_survive_a_truncated_body(self) -> None:
         client, _, _ = make_client({STATUS: Reply(status=401, error=timed_out())})
         with client, self.assertRaises(AuthenticationError):

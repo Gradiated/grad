@@ -303,9 +303,17 @@ class Transport:
 
     def _poll_get(
         self, url: str, headers: dict[str, str], body: bytes | None, timeout: float, deadline: float,
+        login: CliLogin | None, token: str, replay: bool,
     ) -> httpx.Response:
         """Bound the complete exchange, including a body that never stops trickling."""
         from .deployed import timed_request
+
+        def unauthorized() -> bool:
+            # The worker may see headers even if the body outlasts the poll.
+            if login is None:
+                return False
+            login.reject(token)
+            return replay
 
         started = time.monotonic()
         remaining = deadline - self.clock.monotonic()
@@ -315,7 +323,7 @@ class Transport:
             response, _ = timed_request(
                 self.http, "GET", url, headers=headers, content=body,
                 deadline=started + remaining, slots=self._poll_slots,
-                attempt_timeout=min(timeout, remaining),
+                attempt_timeout=min(timeout, remaining), on_unauthorized=unauthorized,
             )
         except TimeoutError as exc:
             if time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline:
@@ -368,7 +376,9 @@ class Transport:
                     request = self.http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(timeout))
                     resp = self.http.send(request, stream=True)
                 else:
-                    resp = self._poll_get(url, headers, body, timeout, deadline)
+                    resp = self._poll_get(
+                        url, headers, body, timeout, deadline, login, token, replayable and rejected is None,
+                    )
             except httpx.TransportError as exc:
                 if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):
                     self._retry_sleep(self._backoff(attempt, None), deadline)
@@ -379,7 +389,8 @@ class Transport:
                 return resp
             try:
                 if resp.status_code == 401 and login:
-                    login.reject(token)
+                    if deadline is None:  # Timed polls already invalidated it on headers.
+                        login.reject(token)
                     if replayable and rejected is None:
                         rejected = token
                         continue

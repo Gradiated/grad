@@ -365,3 +365,79 @@ func TestLoginLocalFailuresAfterConfirmation(t *testing.T) {
 		t.Fatal("oversized output is a protocol failure")
 	}
 }
+
+// Pause one waiter before its first select, so a faster caller can reject
+// the shared result before the waiter checks the cache.
+type pausedLoginContext struct {
+	context.Context
+	waits   chan struct{}
+	release chan struct{}
+}
+
+func (c *pausedLoginContext) Done() <-chan struct{} {
+	c.waits <- struct{}{}
+	select {
+	case <-c.release:
+	case <-c.Context.Done():
+	}
+	return c.Context.Done()
+}
+
+func TestLoginWaiterJoinsPendingReplacement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var calls atomic.Int32
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	login, _ := cachedLogin(func() (string, time.Time, error) {
+		if calls.Add(1) == 1 {
+			return "first", time.Now().Add(time.Minute), nil
+		}
+		close(started)
+		select {
+		case <-finish:
+			return "second", time.Now().Add(time.Minute), nil
+		case <-ctx.Done():
+			return "", time.Time{}, ctx.Err()
+		}
+	})
+	slow := &pausedLoginContext{ctx, make(chan struct{}, 2), make(chan struct{})}
+	result := make(chan string, 2)
+	go func() { got, _ := login(slow, ""); result <- got }()
+	select {
+	case <-slow.waits:
+	case <-ctx.Done():
+		t.Fatal("first exchange did not start")
+	}
+	if got, err := login(ctx, ""); err != nil || got != "first" {
+		t.Fatal("expected the first grant")
+	}
+	go func() { got, _ := login(ctx, "first"); result <- got }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("replacement did not start")
+	}
+	close(slow.release)
+	select {
+	case <-slow.waits:
+	case <-result:
+		t.Fatal("waiter failed instead of joining the replacement")
+	case <-ctx.Done():
+		t.Fatal("waiter did not join the replacement")
+	}
+	close(finish)
+	for range 2 {
+		select {
+		case got := <-result:
+			if got != "second" {
+				t.Fatal("caller did not receive the replacement")
+			}
+		case <-ctx.Done():
+			t.Fatal("caller did not finish")
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatal("waiter launched another exchange")
+	}
+}

@@ -177,7 +177,7 @@ def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
 
 def timed_request(
     http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots,
-    attempt_timeout: float | None = None,
+    attempt_timeout: float | None = None, on_unauthorized: Callable[[], bool] | None = None,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
     the deadline adjusted for time spent waiting for an inference slot.
@@ -185,6 +185,7 @@ def timed_request(
     With an explicit ``attempt_timeout``, run a single transport attempt with that
     per-phase timeout. The deadline includes slot acquisition and there is no
     background drain or implicit retry. The defaults below are for inference.
+    On 401 headers, a true result from ``on_unauthorized`` skips the body for replay.
 
     httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
     trickling body could outlast them: the request runs on its own thread, the caller stops
@@ -291,6 +292,9 @@ def timed_request(
                     state["pending"] = None
                     state["response"] = resp
                     state["closing"] = resp.is_closed
+                if resp.status_code == 401 and on_unauthorized is not None and on_unauthorized():
+                    outcome["value"] = resp
+                    return
                 if resp.is_stream_consumed:  # Already read (a mock transport).
                     outcome["value"] = resp
                     return
