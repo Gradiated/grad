@@ -166,6 +166,16 @@ fn row(example: &RunExample, question: Option<&str>) -> Vec<String> {
             .map(|p| format!("{} min confidence", pct(p)))
             .unwrap_or_else(|| "-".into());
         (format!("{correct}/{} correct", answers.len()), confidence)
+    } else if let Some(e) = &example.embedding {
+        let verdict = match e.rank.cmp(&e.baseline_rank) {
+            std::cmp::Ordering::Less => "improved",
+            std::cmp::Ordering::Equal => "unchanged",
+            std::cmp::Ordering::Greater => "regressed",
+        };
+        (
+            format!("rank {} -> {}", e.baseline_rank, e.rank),
+            verdict.into(),
+        )
     } else {
         ("-".into(), "-".into())
     };
@@ -202,6 +212,16 @@ fn print_detail(out: &Out, example: &RunExample) {
         ("Session", opt(&example.session_id)),
         ("Truncated", opt(&example.truncated)),
     ]);
+    if let Some(e) = &example.embedding {
+        out.kv(&[
+            ("Baseline rank", e.baseline_rank.to_string()),
+            ("Trained rank", e.rank.to_string()),
+            (
+                "Best relevant document",
+                e.positive.chars().filter(|c| !c.is_control()).collect(),
+            ),
+        ]);
+    }
     if let Some(router) = &example.router {
         out.kv(&[
             ("Pick", router.pick.clone()),
@@ -277,4 +297,13 @@ fn print_detail(out: &Out, example: &RunExample) {
             .collect();
         out.line(format!("\n[{role}]\n{content}"));
     }
+}
+
+#[test]
+fn embedding_rank_change() {
+    let example: RunExample = serde_json::from_value(serde_json::json!({
+        "embedding": {"rank": 2, "baseline_rank": 5}
+    }))
+    .unwrap();
+    assert_eq!(row(&example, None)[2..4], ["rank 5 -> 2", "improved"]);
 }

@@ -172,6 +172,10 @@ fn encoder_batches_are_typed_and_charge_all_inputs() {
     assert_eq!(prepare("forward_backward", &t, &mut pair).unwrap(), 1536);
     assert!(prepare("forward_backward", &trainer(), &mut pair).is_err());
     assert!(prepare("sample", &t, &mut json!({})).is_err());
+    let mut defaults = json!({"data":[{"query":"q"}],"weights":"current","temperature":1});
+    assert_eq!(prepare("forward", &t, &mut defaults).unwrap(), 512);
+    defaults["weights"] = json!("base");
+    assert!(prepare("forward", &t, &mut defaults).is_err());
     assert_eq!(
         prepare("forward", &t, &mut json!({"data":[{"query":"q"}]})).unwrap(),
         512

@@ -361,6 +361,22 @@ class InteractiveEncoderTests(TorchCase):
         self.assertEqual(task.report_examples()[0]["embedding"]["positive"], "create new")
         self.assertEqual(task.report_examples()[0]["record_id"], "b")
 
+    def test_query_folds_share_distractors_and_group_identical_token_ids(self):
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.embedding import EmbeddingTask
+
+        pairs = [
+            {"query": "open settings", "positive": "settings"},
+            {"query": "open  settings", "positive": "settings"},
+            {"query": "create new", "positive": "new"},
+        ]
+        task = EmbeddingTask(parse_train_spec("embedding", EMBEDDING), TRIPLETS[:8], pairs, self.tmpdir())
+        self.assertEqual(sorted([len(task.held_out), len(task.report)]), [1, 2])
+        self.assertFalse({tuple(p["query"]) for p in task.report} & {tuple(p["query"]) for p in task.held_out})
+        self.assertEqual(task.baseline["corpus_size"], 2)
+        self.assertEqual(task.final_report()["corpus_size"], 2)
+        self.assertEqual(task.evaluate().metrics["corpus_size"], 2)
+
     def test_collapsed_vectors_do_not_get_perfect_recall(self):
         import torch
         from grad_trainer.config import parse_train_spec

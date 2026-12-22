@@ -1751,8 +1751,8 @@ pub struct RunExamplesArgs {
     /// Case-insensitive text in a message or the dataset record id
     #[arg(long, value_name = "TEXT")]
     pub search: Option<String>,
-    /// Router verdict or decision accuracy filter
-    #[arg(long, value_parser = ["all", "disagree", "cheap", "strong", "quality_lost", "wrong", "low_confidence"], long_help = "Router: disagree (pick differs from oracle), cheap (offloaded), strong (sent to fallback), quality_lost. Decision: wrong, low_confidence (below 60%).")]
+    /// Router verdict, decision accuracy, or embedding rank filter
+    #[arg(long, value_parser = ["all", "disagree", "cheap", "strong", "quality_lost", "wrong", "low_confidence", "improved", "regressed", "unchanged"], long_help = "Router: disagree (pick differs from oracle), cheap (offloaded), strong (sent to fallback), quality_lost. Decision: wrong, low_confidence (below 60%). Embedding: improved, regressed, unchanged (best relevant rank compared with baseline).")]
     pub filter: Option<String>,
     /// Router pick: keep only examples sent to this model
     #[arg(long, value_name = "MODEL")]

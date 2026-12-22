@@ -111,7 +111,16 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Resu
         }
         range(loss, "temp", 1e-6, 1., false)?;
     } else {
-        fields(body, &["data"])?;
+        fields(body, &["data", "weights", "temperature"])?;
+        if body.get("weights").is_some_and(|w| w != "current")
+            || body
+                .get("temperature")
+                .is_some_and(|t| t.as_f64() != Some(1.0))
+        {
+            return Err(Problem::invalid(
+                "Encoder forward only supports current weights and the default temperature.",
+            ));
+        }
     }
     let rows = body["data"]
         .as_array()

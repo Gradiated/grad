@@ -318,13 +318,19 @@ class EmbeddingTask(EncoderEngine):
         super().__init__(spec, workdir, base)
         self.train = self._pairs(train)
         pairs = self._pairs(held_out)
-        self.held_out, self.report = two_folds(pairs, [p["query_text"] for p in pairs], spec.split.seed)
+        # The two query folds search the same held-out corpus. Split by what
+        # the encoder actually sees after prefixing, normalization and truncation.
+        self.documents = {}
+        for pair in pairs:
+            self.documents[pair["positive_text"]] = pair["positive"]
+            self.documents.update(zip(pair["negative_texts"], pair["negatives"]))
+        self.held_out, self.report = two_folds(pairs, [str(p["query"]) for p in pairs], spec.split.seed)
         if pairs and not self.report:
             # One query cannot support independent model selection. Report the
             # final model instead. Keep duplicate queries on the same side.
-            first = pairs[0]["query_text"]
-            self.report = [p for p in pairs if p["query_text"] == first]
-            self.held_out = [p for p in pairs if p["query_text"] != first]
+            first = pairs[0]["query"]
+            self.report = [p for p in pairs if p["query"] == first]
+            self.held_out = [p for p in pairs if p["query"] != first]
         if not self.train:
             raise RecipeDataError("EmbeddingRecipe needs records with non-empty 'query' and 'positive'.")
 
@@ -408,15 +414,12 @@ class EmbeddingTask(EncoderEngine):
     def _retrieval(self, pairs: list[dict[str, Any]], *, baseline: bool = False) -> dict[str, Any]:
         # Sort the corpus independently of query order. Each query has one rank
         # and may have several relevant documents.
-        documents = {}
         queries = {}
         relevant: dict[str, dict[str, str | None]] = {}
         for p in pairs:
-            documents[p["positive_text"]] = p["positive"]
-            documents.update(zip(p["negative_texts"], p["negatives"]))
             queries[p["query_text"]] = p["query"]
             relevant.setdefault(p["query_text"], {}).setdefault(p["positive_text"], p["record_id"])
-        corpus = sorted(documents)
+        corpus = sorted(self.documents)
         index = {text: i for i, text in enumerate(corpus)}
         was_training = self.model.training
         self.model.eval()
@@ -425,7 +428,7 @@ class EmbeddingTask(EncoderEngine):
         recall = dict.fromkeys(RECALL_KS, 0.0)
         try:
             with torch.no_grad():
-                docs = self.encode([documents[t] for t in corpus], grad=False)
+                docs = self.encode([self.documents[t] for t in corpus], grad=False)
                 # Bound score and sort buffers even for large validation sets.
                 width = max(1, min(256, 1_000_000 // len(corpus)))
                 texts = list(queries)
