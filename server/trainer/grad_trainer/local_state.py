@@ -33,13 +33,18 @@ class LocalRun:
             before, after = saved["resolved_config"], plan["resolved_config"]
             changed = sorted(key for key in before.keys() | after.keys()
                              if key not in before or key not in after or before[key] != after[key])
-            records_changed = (prior / "records.sha256").read_text() != digest
-            if changed or records_changed:
+            try:
+                records = "changed" if (prior / "records.sha256").read_text() != digest else None
+            except FileNotFoundError:
+                records = "unverifiable"
+            if changed or records:
                 details = []
                 if changed:
                     details.append(f"Changed resolved settings: {', '.join(changed)}.")
-                if records_changed:
+                if records == "changed":
                     details.append("Training records changed (content or order).")
+                elif records:
+                    details.append("The original run has no records hash to check the training records against.")
                 raise ValueError("Resume requires the original training configuration and records. " + " ".join(details))
             try:
                 suffix = (prior / "latest").read_text().strip()

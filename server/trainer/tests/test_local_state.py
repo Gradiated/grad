@@ -130,3 +130,11 @@ class LocalRunTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Missing or invalid local checkpoint"):
                     self.resume()
                 self.assertFalse((self.root / "next").exists())
+
+    def test_resume_without_a_records_hash_still_reports_changed_settings(self):
+        self.save(self.run, 1)
+        (self.run.directory / "records.sha256").unlink()
+        self.plan["resolved_config"]["lr"] = 0.002
+        with self.assertRaisesRegex(ValueError, "Changed resolved settings: lr\\. The original run has no records hash"):
+            self.resume()
+        self.assertFalse((self.root / "next").exists())
