@@ -152,6 +152,23 @@ test("login redirect literals are escaped even when they shadow a training read"
   assert.ok(!allow("v1/reports/r1/metricsXv11raw"));
 });
 
+test("login redirects prefer longer literal prefixes before matching parameters", () => {
+  const read = { tags: ["Runs"], method: "GET", internal: false };
+  for (const suffix of ["", ".json"]) {
+    const routes = [
+      { ...read, path: `/v1/runs/{id}${suffix}`, method: "POST" },
+      { ...read, path: `/v1/runs/~{id}${suffix}` },
+      { ...read, path: `/v1/runs/~~{id}${suffix}`, internal: true },
+    ];
+    for (const order of [routes, [...routes].reverse()]) {
+      const allow = redirectMatcher(loginRedirectRules(order));
+      assert.equal(allow(`v1/runs/r1${suffix}`), false);
+      assert.equal(allow(`v1/runs/~r1${suffix}`), true);
+      assert.equal(allow(`v1/runs/~~r1${suffix}`), false);
+    }
+  }
+});
+
 test("internal routes still reserve paths, with a more specific public read taking precedence", () => {
   const operation = { tags: ["Runs"], method: "GET", internal: false };
   const allow = redirectMatcher(loginRedirectRules([

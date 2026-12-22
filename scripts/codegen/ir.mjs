@@ -28,16 +28,23 @@ export const loginRedirectRules = (operations) => {
     paths.set(op.path, read || paths.get(op.path) === true);
   }
 
-  const routes = [...paths].map(([path, allow]) => {
-    const parts = path.slice(1).split("/").map(segment => segment.split(TEMPLATE_PARAM_RE));
-    // A literal precedes a mixed segment like {id}.json, then a bare parameter.
-    const priority = parts.map(part => {
-      if (part.length === 1) return "0";
-      return part.length === 3 && !part[0] && !part[2] ? "2" : "1";
-    }).join("");
-    return { path, parts, priority, allow };
+  const routes = [...paths].map(([path, allow]) => ({
+    path, allow, parts: path.slice(1).split("/").map(segment => segment.split(TEMPLATE_PARAM_RE)),
+  }));
+  // Match literals before parameters at the first differing segment. For
+  // overlapping templates, prefer a longer fixed prefix, then a longer suffix.
+  routes.sort((a, b) => {
+    for (let i = 0; i < Math.min(a.parts.length, b.parts.length); i++) {
+      const left = a.parts[i], right = b.parts[i];
+      if (left.length === 1 || right.length === 1) {
+        if (left.length !== right.length) return left.length === 1 ? -1 : 1;
+        continue;
+      }
+      const order = right[0].length - left[0].length || right.at(-1).length - left.at(-1).length;
+      if (order) return order;
+    }
+    return a.parts.length - b.parts.length || compareStrings(a.path, b.path);
   });
-  routes.sort((a, b) => compareStrings(a.priority, b.priority) || compareStrings(a.path, b.path));
 
   // Keep a denial only if a broader read could otherwise accept it. Combine
   // adjacent rules of the same kind so each SDK needs just a few regexes.
