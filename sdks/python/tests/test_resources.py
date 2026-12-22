@@ -1038,6 +1038,34 @@ class EvalTests(unittest.TestCase):
         self.assertIn("EvalFailures", repr(failures))
         self.assertLessEqual(max(clock.sleeps), 5)
 
+    def test_truncated_score_response_rechecks_eval_before_another_submission(self) -> None:
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        scores = f"POST /v1/evals/{eid}/scores"
+        client, sender, _ = make_client({
+            status: [awaiting, awaiting, fixture("python-eval-completed.json")],
+            f"{status}/outputs": fixture("python-eval-outputs-page.json"),
+            scores: [Reply(chunks=[b'{"accepted":'], error=ConnectionResetError()), problem(409, "eval_not_awaiting_scores")],
+        })
+        with client:
+            self.assertEqual(client.evals.wait(eid, timeout=5, rubric=self.rubric()).status, "completed")
+        self.assertEqual(sender.paths(), [status, status, f"{status}/outputs", scores, status])
+
+    def test_score_poll_retries_before_headers_and_preserves_a_truncated_conflict(self) -> None:
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        scores = f"POST /v1/evals/{eid}/scores"
+        client, sender, _ = make_client({
+            status: awaiting,
+            f"{status}/outputs": fixture("python-eval-outputs-page.json"),
+            scores: [refused(), Reply(status=409, error=ConnectionResetError())],
+        })
+        with client, self.assertRaises(grad.ConflictError):
+            client.evals.wait(eid, timeout=5, rubric=self.rubric())
+        self.assertEqual(sender.paths().count(scores), 2)
+
     def test_eval_wait_bounds_login_renewal_while_scoring_locally(self) -> None:
         awaiting = fixture("python-eval-awaiting.json")
         eid = awaiting["id"]

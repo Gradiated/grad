@@ -80,7 +80,7 @@ from ._models import (
 )
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl, RunCounts
 from ._login import LoginUnavailable
-from ._transport import PollExpired, SSEDecoder, iter_sse, quote_path_param
+from ._transport import PollExpired, PollWriteResponseError, SSEDecoder, iter_sse, quote_path_param
 from .recipes import _thinking
 from .records import Trajectory
 from .sources import UNSET, integration_name, provider_body
@@ -1362,8 +1362,7 @@ class Runs(_Resource):
 
         def status_changed(current: Run) -> None:
             nonlocal last, run
-            if current.status in TERMINAL_RUN_STATUSES:
-                run = current
+            run = current
             key = (current.status, current.phase)
             if key != last:
                 last = key
@@ -1402,13 +1401,11 @@ class Runs(_Resource):
                         except TRANSIENT:
                             pass
             except PollExpired as exc:
-                if run is None:
+                if run is None or run.status not in TERMINAL_RUN_STATUSES:
                     raise timed_out() from exc
             finally:
                 if reporter is not None:
                     reporter.close()
-            if run is None or run.status not in TERMINAL_RUN_STATUSES:
-                run = None
         backoff = h.Backoff(poll_interval)
         while run is None or run.status not in TERMINAL_RUN_STATUSES:
             try:
@@ -1954,7 +1951,7 @@ class Evals(_Resource):
                             continue
                     except PollExpired:
                         break
-                    except LoginUnavailable:
+                    except (LoginUnavailable, PollWriteResponseError):
                         pass  # Check which scores are still missing on the next poll.
                 elif ev.status in TERMINAL_EVAL_STATUSES:
                     if ev.status == "failed" and raise_on_failure:

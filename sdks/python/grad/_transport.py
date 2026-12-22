@@ -152,6 +152,10 @@ class PollExpired(TimeoutError):
     """The enclosing wait ran out of time during a request or retry."""
 
 
+class PollWriteResponseError(APIConnectionError):
+    """The server acknowledged a write but its response body was lost."""
+
+
 class Transport:
     """The policy layer over one pooled ``httpx.Client``."""
 
@@ -308,9 +312,14 @@ class Transport:
         """Bound a poll through its body, or through headers for a live event stream."""
         from .deployed import timed_request
 
-        def unauthorized() -> bool:
+        write_response: httpx.Response | None = None
+
+        def on_headers(resp: httpx.Response) -> bool:
+            nonlocal write_response
+            if method == "POST":
+                write_response = resp
             # The worker may see headers even if the body outlasts the poll.
-            if login is None:
+            if resp.status_code != 401 or login is None:
                 return False
             login.reject(token)
             return replay
@@ -323,12 +332,19 @@ class Transport:
             response, _ = timed_request(
                 self.http, method, url, headers=headers, content=body, stream_success=streaming,
                 deadline=started + remaining, slots=self._poll_slots,
-                attempt_timeout=min(timeout, remaining), on_unauthorized=unauthorized,
+                attempt_timeout=min(timeout, remaining), on_headers=on_headers,
             )
-        except TimeoutError as exc:
-            if time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline:
+        except (httpx.TransportError, httpx.DecodingError, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) and (time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline):
                 raise PollExpired from exc
-            raise httpx.TimeoutException(str(exc)) from exc
+            if write_response is not None:
+                if not write_response.is_success:
+                    return httpx.Response(write_response.status_code, headers=write_response.headers, content=b"", request=write_response.request)
+                # Retrying the send here could submit an accepted score batch twice.
+                raise PollWriteResponseError("Lost the response to an acknowledged write.", method=method, url=url, cause=exc) from exc
+            if isinstance(exc, TimeoutError):
+                raise httpx.TimeoutException(str(exc)) from exc
+            raise
         return response
 
     def _execute(

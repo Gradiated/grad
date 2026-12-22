@@ -177,7 +177,7 @@ def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
 
 def timed_request(
     http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots,
-    attempt_timeout: float | None = None, on_unauthorized: Callable[[], bool] | None = None,
+    attempt_timeout: float | None = None, on_headers: Callable[[httpx.Response], bool] | None = None,
     stream_success: bool = False,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
@@ -187,7 +187,7 @@ def timed_request(
     With an explicit ``attempt_timeout``, run a single transport attempt with that
     per-phase timeout. The deadline includes slot acquisition and there is no
     background drain or implicit retry. The defaults below are for inference.
-    On 401 headers, a true result from ``on_unauthorized`` skips the body for replay.
+    A true result from ``on_headers`` skips the body for replay.
 
     httpx timeouts bound each phase (connect, write, each read), not the whole request, so a
     trickling body could outlast them: the request runs on its own thread, the caller stops
@@ -294,7 +294,7 @@ def timed_request(
                     state["pending"] = None
                     state["response"] = resp
                     state["closing"] = resp.is_closed
-                if resp.status_code == 401 and on_unauthorized is not None and on_unauthorized():
+                if on_headers is not None and on_headers(resp):
                     outcome["value"] = resp
                     return
                 if resp.is_stream_consumed:  # Already read (a mock transport).
@@ -353,33 +353,45 @@ def timed_request(
     except BaseException:
         slots.release()
         raise
-    # Platform locks limit individual waits even for a finite deadline.
-    while worker.is_alive():
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        worker.join(min(remaining, threading.TIMEOUT_MAX))
-    if worker.is_alive():
-        # The caller gives up now; the request drains if a place is free, else it stops.
-        with lock:
-            if "stream" in outcome:
-                return outcome["stream"], deadline
-            state["abandoned"] = True
-            drain = attempt_timeout is None and not state["done"] and slots.try_drain()
-            state["drain"] = drain
+    try:
+        # Platform locks limit individual waits even for a finite deadline.
+        while worker.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            worker.join(min(remaining, threading.TIMEOUT_MAX))
+        if worker.is_alive():
+            # The caller gives up now; the request drains if a place is free, else it stops.
+            with lock:
+                if "stream" in outcome:
+                    return outcome["stream"], deadline
+                state["abandoned"] = True
+                drain = attempt_timeout is None and not state["done"] and slots.try_drain()
+                state["drain"] = drain
+                if drain:
+                    state["timer"] = timer = threading.Timer(max(0.0, limit - time.monotonic()), kill)
+                    timer.daemon = True
             if drain:
-                state["timer"] = timer = threading.Timer(max(0.0, limit - time.monotonic()), kill)
-                timer.daemon = True
-        if drain:
-            timer.start()
-        else:
-            kill()
-        raise TimeoutError("timed out")
-    if "error" in outcome:
-        raise outcome["error"]
-    if "stream" in outcome:
-        return outcome["stream"], deadline
-    return outcome["value"], deadline
+                timer.start()
+            else:
+                kill()
+            raise TimeoutError("timed out")
+        if "error" in outcome:
+            raise outcome["error"]
+        if "stream" in outcome:
+            return outcome["stream"], deadline
+        return outcome["value"], deadline
+    except BaseException:
+        if stream_success:
+            # An interrupt can land on either side of the worker's handoff.
+            with lock:
+                state["abandoned"] = True
+                stream = outcome.get("stream")
+            if stream is not None:
+                stream.close()
+            elif not state["killed"]:
+                kill()
+        raise
 
 
 def _pending_stream(http: httpx.Client, request: httpx.Request) -> Any:

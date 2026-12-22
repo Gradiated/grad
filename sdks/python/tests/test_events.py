@@ -152,6 +152,34 @@ class EventsIteratorTests(unittest.TestCase):
                 release.set()
             self.assertTrue(closed.wait(2))
 
+    def test_interrupted_event_startup_closes_late_and_published_streams(self) -> None:
+        join = threading.Thread.join
+        for published in (False, True):
+            release, closed = threading.Event(), threading.Event()
+
+            class Body(httpx.SyncByteStream):
+                def close(self) -> None:
+                    closed.set()
+
+            def delayed(_request: httpx.Request) -> httpx.Response:
+                release.wait(3)
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body())
+
+            def interrupt(worker: threading.Thread, timeout: float) -> None:
+                if published:
+                    release.set()
+                    join(worker, timeout)
+                    self.assertFalse(worker.is_alive())
+                raise KeyboardInterrupt
+
+            with self.subTest(published=published), grad.Grad(api_key="", _env={}, _http_transport=httpx.MockTransport(delayed)) as client:
+                try:
+                    with mock.patch.object(threading.Thread, "join", interrupt), self.assertRaises(KeyboardInterrupt):
+                        list(client.runs.events(RID, follow=True, timeout=5))
+                finally:
+                    release.set()
+                self.assertTrue(closed.wait(2))
+
     def test_event_reader_closes_the_stream_without_buffering_past_completion(self) -> None:
         closed = threading.Event()
 
@@ -245,6 +273,19 @@ class WaitEventsTests(unittest.TestCase):
         self.assertEqual(run.status, "completed")
         self.assertEqual(seen, [run])
         self.assertEqual(sender.paths(), [status, f"{status}/events"])
+
+    def test_resumed_run_replaces_an_earlier_budget_stop_before_timeout(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, sender, _ = make_client({
+            status: [run_with(status="stopped_budget"), run_with(status="running", phase="training")],
+            f"{status}/events": sse_reply(frame(EVENTS[0])),
+        })
+        seen: list[str] = []
+        with client, self.assertRaises(grad.WaitTimeoutError) as ctx:
+            client.runs.wait(RID, timeout=1, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+        self.assertEqual(ctx.exception.resource.status, "running")
+        self.assertEqual(seen, ["stopped_budget", "running"])
+        self.assertEqual(sender.paths(), [status, f"{status}/events", status])
 
     def test_wait_follows_until_terminal_even_if_the_stream_ends_early(self) -> None:
         client, _, _ = make_client(
