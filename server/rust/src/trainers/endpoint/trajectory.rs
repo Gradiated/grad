@@ -71,7 +71,24 @@ impl History {
                 matched = None;
             }
         }
-        if let Some(i) = matched.filter(|_| !best.1) {
+        if ambiguous {
+            // An exact completed prefix is safe even if later choices differ
+            // only in metadata the client omitted. Do not copy either name.
+            matched = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    let prior = row["messages"].as_array()?;
+                    (row["tools"] == turn.tools
+                        && row["finish_reason"] == "done"
+                        && prior.len() < best.0
+                        && turn.messages.starts_with(prior))
+                    .then_some((prior.len(), i))
+                })
+                .max()
+                .map(|(_, i)| i);
+        } else if let Some(i) = matched.filter(|_| !best.1) {
             let prior = self.rows[i]["messages"].as_array().unwrap();
             turn.messages[..prior.len()].clone_from_slice(prior);
         }

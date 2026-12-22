@@ -345,6 +345,17 @@ fn inkling_longest_named_history_and_assistant_prefill() {
                      "finish_reason":"done","segments":[{"tokens":[2]}]});
     let mut named = short.clone();
     named["messages"][1]["name"] = json!("José");
+    let mut sibling = long.clone();
+    sibling["messages"][1]["name"] = json!("José");
+    for rows in [
+        vec![short.clone(), long.clone(), sibling.clone()],
+        vec![sibling, long.clone(), short.clone()],
+    ] {
+        let mut tied = History::from_rows(rows);
+        let req = tied.prepare(&mut t, true);
+        assert_eq!(req["prompts"][0]["continue"]["tokens"], json!([2]));
+        assert_eq!(req["prompts"][0]["continue"]["messages"], messages);
+    }
     let mut history = History::from_rows(vec![short, named, long]);
     let req = history.prepare(&mut t, true);
     assert_eq!(req["prompts"][0]["continue"]["tokens"], json!([4]));
