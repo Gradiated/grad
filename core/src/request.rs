@@ -2,6 +2,9 @@ use crate::{invalid, unsupported, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+// Keep the inverse temperature bounded before computing float32 gradients.
+pub const MIN_INFONCE_TEMP: f64 = 1e-6;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -368,8 +371,13 @@ impl Request {
             r.reduction.as_deref(),
             &["per_token", "per_example"],
         )?;
-        if r.beta.or(r.temp).is_some_and(|n| n <= 0.) {
-            return Err(invalid("Loss beta and temperature must be positive"));
+        if r.beta.is_some_and(|n| n <= 0.) {
+            return Err(invalid("Loss beta must be positive"));
+        }
+        if r.temp.is_some_and(|n| n < MIN_INFONCE_TEMP) {
+            return Err(invalid(format!(
+                "InfoNCE temp must be at least {MIN_INFONCE_TEMP}"
+            )));
         }
         Ok(req)
     }

@@ -141,6 +141,12 @@ def _scale(scale: float | None) -> float | None:
     return None if scale is None else float(scale)
 
 
+def _infonce_temp(temp: float) -> float:
+    if isinstance(temp, bool) or not math.isfinite(temp) or temp < 1e-6:
+        raise ValueError(f"InfoNCE temp must be finite and at least 0.000001, got {temp!r}.")
+    return temp
+
+
 class losses:
     """Losses. Each recipe documents which ones it accepts; defaults are chosen for you."""
 
@@ -191,10 +197,8 @@ class losses:
 
     @staticmethod
     def InfoNCE(temp: float = 0.05) -> LossSpec:
-        """Contrastive InfoNCE for embeddings. Lower ``temp`` sharpens rankings."""
-        if temp <= 0:
-            raise ValueError(f"InfoNCE temp must be positive, got {temp}.")
-        return LossSpec(kind="infonce", temp=temp)
+        """Contrastive InfoNCE for embeddings. Lower ``temp`` sharpens rankings. The minimum is ``1e-6``."""
+        return LossSpec(kind="infonce", temp=_infonce_temp(temp))
 
     @staticmethod
     def TopKKLDistill(top_k: int = 32) -> LossSpec:

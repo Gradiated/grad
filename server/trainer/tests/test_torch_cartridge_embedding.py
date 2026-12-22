@@ -276,12 +276,12 @@ class EmbeddingTests(TorchCase):
         self.assertAlmostEqual(float(loss[0]), math.log(1 + math.exp(-1)), places=5)
         self.assertAlmostEqual(float(loss[1]), math.log(1 + 2 * math.exp(-1)), places=5)
 
-    def test_managed_temperature_preserves_positive_values(self) -> None:
+    def test_managed_temperature_accepts_the_minimum(self) -> None:
         out = run_recipe(
-            "embedding", {**EMBEDDING, "epochs": 1, "recipe_params": {"loss": {"kind": "infonce", "temp": 5e-7}}},
+            "embedding", {**EMBEDDING, "epochs": 1, "recipe_params": {"loss": {"kind": "infonce", "temp": 1e-6}}},
             TRIPLETS, self.tmpdir(),
         )
-        self.assertEqual(out.manifest["loss"]["temp"], 5e-7)
+        self.assertEqual(out.manifest["loss"]["temp"], 1e-6)
 
     def test_cls_pooling_null_eval_and_errors(self) -> None:
         out = run_recipe(
@@ -295,6 +295,7 @@ class EmbeddingTests(TorchCase):
         for change, message in (
             ({"recipe_params": {"pool": "max"}}, "pooling"),
             ({"recipe_params": {"temp": 0}}, "temp"),
+            ({"recipe_params": {"loss": {"kind": "infonce", "temp": 1e-25}}}, "temp"),
             ({"recipe_params": {"temp": float("inf")}}, "temp"),
             ({"adapter": {"kind": "lora"}}, "encoder_full"),
             ({"model": QWEN_ID}, "encoder model"),

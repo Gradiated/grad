@@ -118,7 +118,7 @@ fn encoder_tokens(kind: &str, body: &mut Value, max: usize) -> Result<i64> {
         if loss["type"] != "infonce" {
             return Err(Problem::invalid("Encoder training requires InfoNCE."));
         }
-        range(loss, "temp", 1e-6, 1., false)?;
+        range(loss, "temp", grad_core::MIN_INFONCE_TEMP, 1., false)?;
     } else {
         fields(body, &["data", "weights", "temperature"])?;
         if body.get("weights").is_some_and(|w| w != "current")

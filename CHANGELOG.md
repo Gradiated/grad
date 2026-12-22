@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Embedding runs now require an InfoNCE temperature of at least `0.000001` to avoid gradient overflow. The default stays at `0.05`.
+
 - Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.
 
 - grad-server exports `grad_job_attempts_total` and `grad_job_claim_latency_seconds` again, so the dashboard shows attempts started and how long jobs wait for their first claim. Runs waiting on a label eval, evals waiting on client outputs and runs resumed before their first claim are now timed from when they become claimable, not from creation, so their waits are shorter than before ([#269](https://github.com/Gradiated/grad/pull/269)).

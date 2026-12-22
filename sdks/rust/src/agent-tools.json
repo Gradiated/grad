@@ -1323,7 +1323,7 @@
               },
               "temp": {
                 "type": "number",
-                "exclusiveMinimum": 0
+                "minimum": 0.000001
               },
               "teacher": {
                 "type": "string",
@@ -1502,7 +1502,7 @@
                       },
                       "temp": {
                         "type": "number",
-                        "exclusiveMinimum": 0
+                        "minimum": 0.000001
                       }
                     },
                     "required": [
@@ -2377,7 +2377,7 @@
               },
               "temp": {
                 "type": "number",
-                "exclusiveMinimum": 0
+                "minimum": 0.000001
               },
               "teacher": {
                 "type": "string",
@@ -2556,7 +2556,7 @@
                       },
                       "temp": {
                         "type": "number",
-                        "exclusiveMinimum": 0
+                        "minimum": 0.000001
                       }
                     },
                     "required": [

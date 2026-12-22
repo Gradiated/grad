@@ -21,7 +21,7 @@ from ._errors import NotAvailableInV0Error
 from ._generated.client import SCHEMA_FIELDS
 from .records import Context
 from .rubrics import StatefulScorer, coerce_rubric, model_ref
-from .specs import AdamWSpec, AdapterSpec, LoggerSpec, LossSpec, PoolingSpec, SplitSpec, adapters
+from .specs import AdamWSpec, AdapterSpec, LoggerSpec, LossSpec, PoolingSpec, SplitSpec, _infonce_temp, adapters
 
 __all__ = [
     "CartridgeRecipe",
@@ -541,8 +541,8 @@ class EmbeddingRecipe(Recipe):
                 if self.temp is not None and self.temp != loss["temp"]:
                     raise ValueError("EmbeddingRecipe: temp= conflicts with loss=losses.InfoNCE(temp=...).")
                 self.temp = float(loss["temp"])
-        if self.temp is not None and self.temp <= 0:
-            raise ValueError(f"InfoNCE temp must be positive, got {self.temp}.")
+        if self.temp is not None:
+            _infonce_temp(self.temp)
         if self.matryoshka_dims is not None:
             dims = list(self.matryoshka_dims)
             if not dims or len(dims) > 16:

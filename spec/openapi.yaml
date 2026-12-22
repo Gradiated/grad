@@ -3007,7 +3007,7 @@ components:
           maximum: 4096
         temp:
           type: number
-          exclusiveMinimum: 0
+          minimum: 0.000001
         teacher:
           type: string
           minLength: 1
@@ -3338,7 +3338,7 @@ components:
                 - infonce
             temp:
               type: number
-              exclusiveMinimum: 0
+              minimum: 0.000001
           required:
             - kind
           additionalProperties: false
