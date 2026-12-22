@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
+use crate::ArtifactFormat;
 
 /// What went wrong with a deployed-model call ([`ModelError::kind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +263,17 @@ fn strings(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+impl ArtifactFormat {
+    pub(crate) fn model_kind(&self) -> &'static str {
+        match self {
+            Self::DecisionBundle => "decision",
+            Self::RouterBundle => "router",
+            Self::EncoderSafetensors => "embedding",
+            _ => "chat",
+        }
+    }
+}
+
 /// A version's contract: its `contract` field when the server sends one, else derived from its
 /// adapter (and `definitions`: the artifact manifest's question wording).
 pub fn contract_from_version(
@@ -286,12 +298,9 @@ pub fn contract_from_version(
         .map(str::to_string);
     let kind = match sent {
         Some(c) => text(c, "kind"),
-        None => match adapter.get("format").and_then(Value::as_str) {
-            Some("decision_bundle") => "decision".into(),
-            Some("router_bundle") => "router".into(),
-            Some("encoder_safetensors") => "embedding".into(),
-            _ => "chat".into(),
-        },
+        None => ArtifactFormat::from(adapter["format"].as_str().unwrap_or_default())
+            .model_kind()
+            .into(),
     };
     let mut contract = Contract {
         kind: kind.clone(),
@@ -373,14 +382,14 @@ pub fn contract_from_version(
                 Some(c) => (&c["embedding"], text(&c["embedding"], "base_model")),
                 None => (&adapter, text(version, "base_model_id")),
             };
+            contract.base_model = Some(base).filter(|b| !b.is_empty());
             let shape = json!({
-                "base_model": base,
+                "base_model": contract.base_model,
                 "dimensions": fields["dimensions"],
                 "max_seq_length": fields["max_seq_length"],
                 "normalize": fields["normalize"],
                 "pooling": fields["pooling"],
             });
-            contract.base_model = Some(base);
             contract.fingerprint = fingerprint(&shape);
             contract.embedding = Some(shape);
         }

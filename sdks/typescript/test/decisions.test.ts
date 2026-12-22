@@ -289,6 +289,13 @@ describe("model discovery and names", () => {
 describe("contracts", () => {
   const fixtures = path.join(repoRoot, "tests", "fixtures", "contracts");
 
+  it("keeps all embedding keys when metadata is incomplete", async () => {
+    const expected = { base_model: null, dimensions: null, max_seq_length: null, normalize: false, pooling: null };
+    const encoder = await contractFromVersion("e", "acme", { adapter: { format: "encoder_safetensors", normalize: false } });
+    expect(contractJson(encoder).embedding).toEqual(expected);
+    expect(encoder.fingerprint).toBe(await fingerprint(expected));
+  });
+
   it("reproduces the shared fingerprints", async () => {
     const cases = JSON.parse(readFileSync(path.join(fixtures, "fingerprints.json"), "utf8")).cases;
     for (const c of cases) {

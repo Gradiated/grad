@@ -55,7 +55,7 @@ type Deployment struct {
 	Status   string
 	Created  bool
 	Artifact string
-	// Kind is the shape: decision, router or chat.
+	// Kind is the shape: decision, router, embedding or chat.
 	Kind string
 	// Ref is model@version: pass it to Decision or Router to call this version.
 	Ref string

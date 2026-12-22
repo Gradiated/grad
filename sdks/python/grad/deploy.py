@@ -100,7 +100,7 @@ class Deployment:
     """``False`` when the artifact was already published (its version is returned)."""
     artifact: str
     kind: str
-    """The shape: ``decision``, ``router`` or ``chat``."""
+    """The shape: ``decision``, ``router``, ``embedding`` or ``chat``."""
     org: str
     info: ModelVersion
     """The Cloud API's version record."""

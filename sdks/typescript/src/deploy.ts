@@ -44,7 +44,7 @@ export interface Deployment {
   /** False when the artifact was already published (its version is returned). */
   created: boolean;
   artifact: string;
-  /** The shape: `decision`, `router` or `chat`. */
+  /** The shape: `decision`, `router`, `embedding` or `chat`. */
   kind: string;
   /** `model@version`: pass it to `grad.decision`/`grad.router` to call this version. */
   ref: string;

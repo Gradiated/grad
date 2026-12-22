@@ -152,8 +152,13 @@ export const contractFromVersion = async (model: string, org: string, version: R
     const base = fromServer ? block.base_model : version.base_model_id;
     baseModel = typeof base === "string" && base !== "" ? base : null;
     if (kind === "embedding") {
-      const { dimensions, max_seq_length, normalize, pooling } = block;
-      embedding = { base_model: baseModel, dimensions, max_seq_length, normalize, pooling };
+      embedding = {
+        base_model: baseModel,
+        dimensions: block.dimensions ?? null,
+        max_seq_length: block.max_seq_length ?? null,
+        normalize: block.normalize ?? null,
+        pooling: block.pooling ?? null,
+      };
     }
   }
   return {
@@ -183,7 +188,7 @@ export const contractJson = (c: Contract): Record<string, unknown> => {
       ),
     };
   } else if (c.kind === "router") out.router = { candidates: c.candidates, fallback: c.fallback };
-  else if (c.kind === "embedding") out.embedding = c.embedding;
+  else if (c.kind === "embedding") out.embedding = { ...c.embedding };
   else out.chat = { base_model: c.baseModel };
   return out;
 };

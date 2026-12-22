@@ -21,6 +21,13 @@ class FingerprintFixtureTests(unittest.TestCase):
                 self.assertEqual(canonical_json(case["structure"]), case["canonical"])
                 self.assertEqual(fingerprint(case["kind"], case["structure"]), case["fingerprint"])
 
+    def test_missing_encoder_metadata_preserves_keys(self) -> None:
+        expected = {"base_model": None, "dimensions": None, "max_seq_length": None, "normalize": False, "pooling": None}
+        version = {"adapter": {"format": "encoder_safetensors", "normalize": False}}
+        encoder = contract_from_version(model="e", org="acme", version=version)
+        self.assertEqual(encoder.to_json()["embedding"], expected)
+        self.assertEqual(encoder.fingerprint, fingerprint("embedding", expected))
+
     def test_derived_contracts_match_the_fixture(self) -> None:
         cases = json.loads((FIXTURES / "fingerprints.json").read_text())["cases"]
         case = next(c for c in cases if c["kind"] == "embedding")

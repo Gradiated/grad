@@ -498,6 +498,11 @@ func checkEmbeddingContract(t *testing.T, shape json.RawMessage, fingerprint str
 	}
 }
 
+func TestPartialEmbeddingContract(t *testing.T) {
+	expected := map[string]any{"base_model": nil, "dimensions": nil, "max_seq_length": nil, "normalize": false, "pooling": nil}
+	checkEmbeddingContract(t, json.RawMessage(`{"normalize":false}`), grad.Fingerprint(expected))
+}
+
 func TestContractFixtures(t *testing.T) {
 	root := filepath.Join("..", "..", "tests", "fixtures", "contracts")
 	var fingerprints struct {

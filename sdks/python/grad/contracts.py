@@ -105,7 +105,7 @@ class Contract:
         elif self.kind == "router":
             out["router"] = {"candidates": list(self.candidates), "fallback": self.fallback}
         elif self.kind == "embedding":
-            out["embedding"] = self.embedding
+            out["embedding"] = dict(self.embedding or {})
         elif self.kind == "chat":
             out["chat"] = {"base_model": self.base_model}
         return out
@@ -215,6 +215,7 @@ def _parse(
         assert isinstance(block, Mapping)
         base_model = block.get("base_model") if isinstance(block.get("base_model"), str) else None
         if kind == "embedding":
+            base_model = base_model or None
             embedding = _embedding(base_model, block)
     computed = fingerprint(kind, structure(kind, questions, candidates, fallback, base_model, embedding))
     return Contract(

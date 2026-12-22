@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strconv"
 	"strings"
@@ -120,7 +121,7 @@ func (c *Contract) JSON() map[string]any {
 	case "router":
 		out["router"] = map[string]any{"candidates": c.Candidates, "fallback": nullable(c.Fallback)}
 	case "embedding":
-		out["embedding"] = c.Embedding
+		out["embedding"] = maps.Clone(c.Embedding)
 	default:
 		out["chat"] = map[string]any{"base_model": nullable(c.BaseModel)}
 	}
@@ -488,7 +489,7 @@ func contractFromVersion(model, org string, version *omap, definitions *omap) (*
 			c.BaseModel = asString(fields.get("base_model"))
 		}
 		c.Embedding = map[string]any{
-			"base_model": c.BaseModel, "dimensions": fields.get("dimensions"),
+			"base_model": nullable(c.BaseModel), "dimensions": fields.get("dimensions"),
 			"max_seq_length": fields.get("max_seq_length"), "normalize": fields.get("normalize"),
 			"pooling": fields.get("pooling"),
 		}
