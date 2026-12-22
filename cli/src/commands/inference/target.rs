@@ -126,17 +126,19 @@ fn save(file: &mut ConfigFile, target: Target) {
 }
 
 pub(crate) fn login(file: &mut ConfigFile, name: &str, url: &str) {
-    if name == DEFAULT_PROFILE {
-        if endpoint(url) == Target::Cloud {
-            save(file, Target::Cloud)
-        } else {
-            file.extra.remove(SETTING);
-        }
+    if name == DEFAULT_PROFILE
+        && endpoint(url) == Target::Cloud
+        && !file.extra.contains_key(SETTING)
+    {
+        save(file, Target::Cloud);
     }
 }
+
 pub(crate) fn logout(file: &mut ConfigFile, name: &str) {
-    if name == DEFAULT_PROFILE {
-        save(file, Target::Local)
+    // Fall back to the signed-out default without inventing a local preference.
+    if name == DEFAULT_PROFILE && file.extra.get(SETTING).and_then(|v| v.as_str()) == Some("cloud")
+    {
+        file.extra.remove(SETTING);
     }
 }
 

@@ -44,6 +44,18 @@ fn login_logout_and_one_off_targets() {
         result(&mut grad(&h), &["target"])["data"]["target"],
         "cloud"
     );
+    assert_eq!(result(&mut grad(&h), &["logout"])["ok"], true);
+    assert_eq!(
+        result(&mut grad(&h), &["target"])["data"]["target"],
+        "local"
+    );
+    assert_eq!(
+        result(
+            &mut grad(&h),
+            &["login", "--no-verify", "--api-key", "fixture"]
+        )["ok"],
+        true
+    );
     let info = result(
         &mut grad(&h),
         &["capabilities", "--model", "Qwen/Qwen3.5-0.8B", "--local"],
@@ -65,6 +77,24 @@ fn login_logout_and_one_off_targets() {
         result(&mut grad(&h), &["target"])["data"]["target"],
         "local"
     );
+}
+
+#[test]
+fn login_respects_saved_local_across_sessions() {
+    let h = TempDir::new().unwrap();
+    let login = ["login", "--no-verify", "--api-key", "fixture"];
+    assert_eq!(result(&mut grad(&h), &["target", "local"])["ok"], true);
+    for _ in 0..2 {
+        assert_eq!(result(&mut grad(&h), &login)["ok"], true);
+        let target = result(&mut grad(&h), &["target"]);
+        assert_eq!(target["data"]["target"], "local");
+        assert_eq!(target["data"]["source"], "saved");
+        assert_eq!(
+            result(&mut grad(&h), &["models", "list"])["data"][0]["target"],
+            "local"
+        );
+        assert_eq!(result(&mut grad(&h), &["logout"])["ok"], true);
+    }
 }
 
 #[test]

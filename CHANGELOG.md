@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- `grad login` keeps your saved local inference target.
+
 - Run a prompt with `grad infer`, switch between local and Cloud with `grad target`, and manage resumable local model downloads with `grad models`.
 
 - Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.

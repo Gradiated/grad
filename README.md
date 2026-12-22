@@ -323,7 +323,7 @@ echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --
 
 A fresh install runs locally. The first call prepares the existing Python runtime and downloads verified weights. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
 
-`grad target` shows where inference runs. Signing in to Cloud with `grad login` selects Cloud, and an API key alone selects Cloud when no choice is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Training keeps its existing profile behavior.
+`grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when no target is saved. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Training keeps its existing profile behavior.
 
 ## Train locally
 
