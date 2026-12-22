@@ -935,6 +935,20 @@ mod tests {
     async fn graders_consume_the_reasoning_prefix_once() {
         let scorers = Scorers::new(&[], Duration::ZERO).unwrap();
         for (name, output, reference, expected) in [
+            ("choice", "Answer: A ...</think> Answer: B", "B", 0.),
+            (
+                "choice",
+                "B. Note the </think> tag closes reasoning.",
+                "B",
+                1.,
+            ),
+            ("choice", "<think>Answer: B", "B", 0.),
+            (
+                "math_equivalence",
+                r"\boxed{4}. The tag </think> closes reasoning.",
+                "4",
+                1.,
+            ),
             ("choice", "Answer: B</think>C", "work</think>C", 1.),
             ("choice", "Answer: C</think>B", "work</think>C", 0.),
             (

@@ -16,9 +16,13 @@ class MathEquivalenceTests(unittest.TestCase):
         for opening in ("<think>", ""):
             trace = opening + r"\boxed{7}</think>"
             self.assertEqual(self.v(trace + "4", trace + "5"), 0.0)
-            self.assertEqual(self.v(trace + "4", "4"), 1.0)
+            self.assertEqual(self.v(trace + "4", trace + "4"), 1.0)
             self.assertEqual(self.v("4", trace + "4"), 1.0)
+        self.assertEqual(self.v(r"<think>\boxed{7}</think>4", "4"), 1.0)
+        # Without a trace in the reference, a closing tag alone is literal.
+        self.assertEqual(self.v(r"\boxed{7}</think>4", "4"), 0.0)
         self.assertEqual(self.v("<think>4", "4"), 0.0)
+        self.assertEqual(self.v(r"\boxed{4}. The tag </think> closes reasoning.", "4"), 1.0)
 
     def test_numbers_formatting_and_extraction(self) -> None:
         cases_match = [

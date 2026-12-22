@@ -1636,10 +1636,10 @@ class ExactMatch(Validator):
         return 1.0 if _strip_for_reference(text, ref).strip() == ref.strip() else 0.0
 
 
-def _math_answer(text: str) -> str:
+def _math_answer(text: str, *, partial: bool) -> str:
     """Match the server grader for full and prompt-opened reasoning traces."""
     suffix = text.partition("</think>")[2].lstrip()
-    if suffix and not text.lstrip().startswith("<think>"):
+    if partial and suffix and not text.lstrip().startswith("<think>"):
         text = suffix
     answer = _strip_leading_think(text).strip()
     return "" if answer.startswith("<think>") else answer
@@ -1655,7 +1655,12 @@ class MathEquivalence(Validator):
         """Score ``output`` locally with the same MATH-500 equivalence grader the server runs."""
         text, exp = _text_and_expected(output, expected)
         ref = _expected_text(exp)
-        return 1.0 if ref and math_equivalence_matches(_math_answer(text), _math_answer(ref)) else 0.0
+        if not ref:
+            return 0.0
+        # As in the hosted grader, only infer a prompt-supplied opener for
+        # raw completions when the reference uses that format too.
+        paired = not ref.lstrip().startswith("<think>") and bool(ref.partition("</think>")[2].strip())
+        return float(math_equivalence_matches(_math_answer(text, partial=paired), _math_answer(ref, partial=True)))
 
 
 class IFEval(Validator):
