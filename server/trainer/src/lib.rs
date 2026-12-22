@@ -7,6 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The inference releases bundled with the Python runtime.
+pub const INFERENCE_CATALOG: &str = include_str!("../grad_trainer/inference.json");
+
 static TRAINER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trainer.tar.gz"));
 
 fn install(cache: &Path) -> io::Result<PathBuf> {
@@ -26,6 +29,8 @@ fn install(cache: &Path) -> io::Result<PathBuf> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
+    /// Standard library only, compatible with either managed Python version.
+    Cache,
     Preview,
     Probe,
     Standard,
@@ -56,7 +61,7 @@ pub fn python(cache: &Path) -> io::Result<Command> {
     let mut cmd = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
         Command::new(python)
     } else {
-        let mut uv = Command::new(uv::resolve(cache)?);
+        let mut uv = Command::new(uv::resolve(cache, false)?);
         uv.args([
             "run",
             "--no-project",
@@ -162,14 +167,39 @@ fn device_selector<'a>(requested: Option<&'a str>, inherited: Option<&'a str>) -
 
 /// Start Python isolated from the working directory. Credentials and data travel on stdin.
 pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Result<Command> {
+    command_with_offline(cache, device, runtime, false)
+}
+
+pub fn command_with_offline(
+    cache: &Path,
+    device: Option<&str>,
+    runtime: Runtime,
+    offline: bool,
+) -> io::Result<Command> {
     let inherited = std::env::var("GRAD_TRAINER_DEVICE").ok();
-    let mut device = device_selector(device, inherited.as_deref());
+    let mut device = if runtime == Runtime::Cache {
+        "cpu"
+    } else {
+        device_selector(device, inherited.as_deref())
+    };
     let backend = Backend::parse(device)?;
     // A caller-supplied PyTorch build owns accelerator discovery. Only managed
     // environments need a dependency lock for this host.
     let mut metal_preview = false;
     let (mut cmd, trainer) = if let Some(python) = std::env::var_os("GRAD_TRAINER_PYTHON") {
         (Command::new(python), install(cache)?)
+    } else if runtime == Runtime::Cache {
+        // Cache operations need no torch, device discovery or platform-specific lock.
+        let mut uv = Command::new(uv::resolve(cache, offline)?);
+        uv.args([
+            "run",
+            "--no-project",
+            "--no-config",
+            "--python",
+            ">=3.12,<3.14",
+            "python",
+        ]);
+        (uv, install(cache)?)
     } else {
         let lock = backend
             .managed_lock(std::env::consts::OS, std::env::consts::ARCH, runtime)
@@ -188,7 +218,7 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
         } else {
             "3.13"
         };
-        let mut uv = Command::new(uv::resolve(cache)?);
+        let mut uv = Command::new(uv::resolve(cache, offline)?);
         uv.args(["run", "--no-project", "--no-config", "--python", python]);
         // Preview can ask Metal directly. A worker probe still needs to
         // exercise PyTorch and its optimizer before advertising GPU support.
@@ -211,6 +241,11 @@ pub fn command(cache: &Path, device: Option<&str>, runtime: Runtime) -> io::Resu
         .env("GRAD_TRAINER_DEVICE", device)
         .args(["-I", "-B", "-c", ENTRY_POINT])
         .arg(trainer);
+    if offline {
+        cmd.env("UV_OFFLINE", "1")
+            .env("HF_HUB_OFFLINE", "1")
+            .env("GRAD_OFFLINE", "1");
+    }
     if metal_preview {
         cmd.arg("--metal-preview");
     }

@@ -6,6 +6,7 @@ mod cli;
 mod commands;
 mod direct;
 mod docs;
+mod download;
 mod local;
 mod oauth;
 mod output;
@@ -30,7 +31,12 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Logout => auth::logout(ctx).await,
         Command::Whoami => auth::whoami(ctx).await,
         Command::Config { action } => auth::config(ctx, action),
-        Command::Models { action } => data::models(ctx, action).await,
+        Command::Target { target } => inference::target::command(ctx, target),
+        Command::Infer(args) => inference::infer(ctx, args).await,
+        Command::Capabilities { model, target } => {
+            inference::capabilities(ctx, &target, model).await
+        }
+        Command::Models { action } => inference::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
         Command::Projects { action } => projects::execute(ctx, action).await,
         Command::Run { command, project } => run::run(
@@ -235,6 +241,13 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
             global.profile = Some(default.into());
         }
     }
+    let download_command = matches!(
+        cli.command,
+        Command::Infer(_)
+            | Command::Models {
+                action: cli::ModelsCmd::Pull { .. }
+            }
+    );
     let ctx = Ctx::new(global, Out::new(json));
     let started = std::time::Instant::now();
     let feedback_eligibility = commands::feedback::prompt_eligibility(&cli.command);
@@ -249,7 +262,12 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             if !e.silent {
-                print_error_styled(e, json_errors, plain);
+                if download_command && (json_errors || download::mode(&ctx) == download::Mode::Json)
+                {
+                    eprintln!("{}", e.envelope());
+                } else {
+                    print_error_styled(e, json_errors, plain);
+                }
             }
             let code = if (1..=255).contains(&e.exit) {
                 e.exit as u8

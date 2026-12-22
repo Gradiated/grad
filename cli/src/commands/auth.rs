@@ -224,7 +224,12 @@ async fn login_api_key(
     if name == DEFAULT_PROFILE {
         file.default_profile = None;
     }
+    let selected_cloud = super::inference::target::login(&mut file, &name, &base_url);
     file.save(&path)?;
+    if selected_cloud {
+        ctx.out
+            .line("Inference target: cloud (use grad target local to switch back)");
+    }
     tighten_config_dir(&path);
     let out = &ctx.out;
     out.line(format!(
@@ -375,7 +380,12 @@ async fn login_oauth(
     if name == DEFAULT_PROFILE {
         file.default_profile = None;
     }
+    let selected_cloud = super::inference::target::login(&mut file, &name, &base_url);
     file.save(&path)?;
+    if selected_cloud {
+        ctx.out
+            .line("Inference target: cloud (use grad target local to switch back)");
+    }
     tighten_config_dir(&path);
 
     let out = &ctx.out;
@@ -497,6 +507,7 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
         _ => false,
     };
     if removed {
+        super::inference::target::logout(&mut file, &name);
         let empty = file
             .profiles
             .get(&name)

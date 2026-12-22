@@ -6839,7 +6839,10 @@ fn standardized_verbs_commands_and_aliases() {
     let u = Some(srv.url.as_str());
 
     // 1. models get + base-models / ls aliases
-    let r = run(sb.grad(u), &["models", "get", &first_model, "--json"]);
+    let r = run(
+        sb.grad(u),
+        &["models", "get", &first_model.to_ascii_uppercase(), "--json"],
+    );
     expect(&r, 0);
     assert_eq!(r.json()["data"]["id"], first_model);
     let r = run(sb.grad(u), &["models", "get", "no/such-model"]);

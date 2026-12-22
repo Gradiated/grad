@@ -38,25 +38,14 @@ class CatalogModel:
     revision: str | None = None
 
 
+# Shared with the CLI. Keep upstream repository spelling for downloads.
+INFERENCE_MODELS = {
+    repo.lower(): CatalogModel(repo, "causal_lm", spec["template"], ("text", "image"), spec["revision"])
+    for repo, spec in json.loads(Path(__file__).with_name("inference.json").read_text()).items()
+}
+
 BUILTIN_MODELS: dict[str, CatalogModel] = {
-    # Multimodal checkpoints (LoRA on language decoder; frozen vision towers). Each is pinned to the
-    # commit Gradiated Cloud serves: publishing refuses an adapter trained on another one. The 2B
-    # is also the router recipe's backbone (recipes/router.py).
-    "qwen/qwen3.5-0.8b": CatalogModel(
-        "Qwen/Qwen3.5-0.8B", "causal_lm", "qwen3.5@1", ("text", "image"), "2fc06364715b967f1860aea9cf38778875588b17"
-    ),
-    "qwen/qwen3.5-2b": CatalogModel(
-        "Qwen/Qwen3.5-2B", "causal_lm", "qwen3.5@1", ("text", "image"), "15852e8c16360a2fea060d615a32b45270f8a8fc"
-    ),
-    "qwen/qwen3.5-4b": CatalogModel(
-        "Qwen/Qwen3.5-4B", "causal_lm", "qwen3.5@1", ("text", "image"), "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"
-    ),
-    "qwen/qwen3.5-9b": CatalogModel(
-        "Qwen/Qwen3.5-9B", "causal_lm", "qwen3.5@1", ("text", "image"), "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
-    ),
-    "qwen/qwen3.8-27b": CatalogModel(
-        "Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image"), "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
-    ),
+    **INFERENCE_MODELS,
     "thinkingmachines/inkling-2-mini": CatalogModel(
         "thinkingmachines/Inkling-2-Mini", "causal_lm", "inkling2@1", revision="5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
     ),
