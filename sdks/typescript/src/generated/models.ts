@@ -125,6 +125,8 @@ export type ArtifactImportStatus = "queued" | "running" | "completed" | "failed"
 export const ArtifactImportStatusValues = ["queued", "running", "completed", "failed"] as const;
 
 export interface ArtifactProvenance {
+  /** Project of the producing run or trainer at artifact creation. Unset for external models. */
+  sourceProjectId?: string | null | undefined;
   /** run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */
   source: "run" | "trainer" | "upload" | "import";
   /** source=run: the run that trained it. */
@@ -353,6 +355,10 @@ export interface CreateIntegrationRequest {
   credentials?: IntegrationCredentials | undefined;
 }
 
+export interface CreateProjectRequest {
+  name: string;
+}
+
 export interface CreateSourceRequest {
   provider: SourceProvider;
   /** Five-field cron in UTC (`*\/15 * * * *`); minute resolution, so it fires at most once a minute (a seconds field is rejected). Leave it out to sync only on request. */
@@ -380,6 +386,8 @@ export interface CreateTrainerEndpointTokenRequest {
 }
 
 export interface CreateTrainerRequest {
+  /** Workspace project name. Required when several projects exist. */
+  project?: string | undefined;
   /** A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
   mode?: TrainerMode | undefined;
@@ -1591,6 +1599,8 @@ export interface PlanEvalResponse {
 }
 
 export interface PlanRunRequest {
+  /** Workspace project name. Required when several projects exist. */
+  project?: string | undefined;
   /** Dataset to train on. The run pins its current version. */
   dataset: string;
   /** Run name; the artifact it produces is released as `name@version`. */
@@ -1676,6 +1686,15 @@ export interface PpoLoss {
   scale?: number | undefined;
   clipLow?: number | undefined;
   clipHigh?: number | undefined;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+}
+
+export interface ProjectList {
+  projects: Array<Project>;
 }
 
 export interface PromoteCheckpointRequest {
@@ -2142,6 +2161,8 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** Project containing this run in its workspace. */
+  projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
   id: string;
   workspaceId: string;
@@ -2271,6 +2292,10 @@ export interface RunInterruption {
 export type RunPhase = "queued" | "waiting_for_compute" | "starting" | "loading_model" | "training" | "evaluating" | "checkpointing" | "uploading" | "completing" | "stopping";
 
 export const RunPhaseValues = ["queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping"] as const;
+
+export interface RunProject {
+  project: string;
+}
 
 /** stopped_budget: the run reached its max_cost_usd (resume with a higher cap). stopped_balance: the workspace ran out of balance on Cloud (top up, then resume; the cap is unchanged). Both keep their checkpoints. */
 export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "stopped_budget" | "stopped_balance";
@@ -2616,6 +2641,8 @@ export interface TrainableModel {
 }
 
 export interface Trainer {
+  /** Project containing this run in its workspace. */
+  projectId?: string | undefined;
   /** `trn_` and 24 hex. */
   id: string;
   name: string;

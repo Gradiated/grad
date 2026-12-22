@@ -887,6 +887,7 @@ class Run(APIObject):
     name: str
     status: str
     workspace_id: str | None = None
+    project_id: str | None = None
     dataset_id: str | None = None
     dataset_name: str | None = None
     dataset_version: int | None = None

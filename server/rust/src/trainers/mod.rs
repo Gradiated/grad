@@ -171,6 +171,7 @@ async fn create(
         &body,
         &[
             "name",
+            "project",
             "model",
             "from_artifact",
             "from_checkpoint",
@@ -329,6 +330,13 @@ async fn create(
         )
         .into();
     }
+    let key = idempotency(&headers)?;
+    if let Some(key) = key {
+        if let Some(existing) = state.store.replay_trainer(ws, key, &body).await? {
+            return Ok((StatusCode::ACCEPTED, Json(enrich(&state, existing))));
+        }
+    }
+    let project = crate::projects::resolve(&state, ws, body.get("project")).await?;
     state
         .billing
         .start_job(
@@ -338,10 +346,7 @@ async fn create(
                 .ok_or_else(Problem::internal)?,
         )
         .await?;
-    let trainer = state
-        .store
-        .create_trainer(ws, &body, idempotency(&headers)?)
-        .await?;
+    let trainer = state.store.create_trainer(ws, &body, key, &project).await?;
     Ok((StatusCode::ACCEPTED, Json(enrich(&state, trainer))))
 }
 

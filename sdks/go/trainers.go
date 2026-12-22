@@ -1918,6 +1918,7 @@ func (t *Trainer) pollAwaited(ctx context.Context, lowest int) (bool, error) {
 
 // TrainerParams describe a new trainer. Zero values are left to the server's defaults.
 type TrainerParams struct {
+	Project string
 	// Model is a catalog id ("qwen/qwen3-8b"), or a peft_lora artifact ("name@version",
 	// Artifact.Ref()) to keep training with a fresh optimizer.
 	Model string
@@ -1950,7 +1951,7 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 	}
 	req := &generated.CreateTrainerRequest{MaxCostUSD: p.MaxCostUSD, IdleTimeoutS: optInt(p.IdleTimeoutS),
 		AutosaveEvery: optInt(p.AutosaveEvery), MaxSnapshots: optInt(p.MaxSnapshots),
-		SnapshotTTLS: optInt(p.SnapshotTTLS), CheckpointTTLS: optInt(p.CheckpointTTLS), TotalSteps: optInt(p.TotalSteps), Name: optString(p.Name)}
+		SnapshotTTLS: optInt(p.SnapshotTTLS), CheckpointTTLS: optInt(p.CheckpointTTLS), TotalSteps: optInt(p.TotalSteps), Name: optString(p.Name), Project: optString(p.Project)}
 	if p.Mode != "" {
 		if p.Mode != TrainerModeTrain && p.Mode != TrainerModeSample {
 			return nil, newError("invalid_request", "TrainerParams.Mode must be %q or %q, got %q", TrainerModeTrain, TrainerModeSample, p.Mode)
@@ -1977,6 +1978,7 @@ func (p TrainerParams) wire(withAdapter bool) (*generated.CreateTrainerRequest, 
 // SamplerParams configures a decoupled sample-only client (mode "sample").
 // Set exactly one of Model or Checkpoint.
 type SamplerParams struct {
+	Project        string
 	Model          string
 	Checkpoint     string
 	MaxCostUSD     float64
@@ -2103,6 +2105,7 @@ func (s *TrainersService) OpenSampler(ctx context.Context, p SamplerParams) (*Sa
 	}
 	tp := TrainerParams{
 		Mode:           TrainerModeSample,
+		Project:        p.Project,
 		MaxCostUSD:     p.MaxCostUSD,
 		IdleTimeoutS:   p.IdleTimeoutS,
 		MaxSnapshots:   p.MaxSnapshots,

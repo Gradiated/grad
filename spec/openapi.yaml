@@ -2860,9 +2860,48 @@ components:
         - max_seq_len
         - truncation_side
         - estimation_method
+    Project:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+      required: [id, name]
+    ProjectList:
+      type: object
+      properties:
+        projects:
+          type: array
+          items:
+            $ref: "#/components/schemas/Project"
+      required: [projects]
+    CreateProjectRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+      required: [name]
+      additionalProperties: false
+    RunProject:
+      type: object
+      properties:
+        project:
+          type: string
+          minLength: 1
+          maxLength: 200
+      required: [project]
+      additionalProperties: false
     PlanRunRequest:
       type: object
       properties:
+        project:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Workspace project name. Required when several projects exist.
         dataset:
           type: string
           minLength: 1
@@ -3439,6 +3478,10 @@ components:
     Run:
       type: object
       properties:
+        project_id:
+          type: string
+          minLength: 1
+          description: Project containing this run in its workspace.
         id:
           type: string
           minLength: 1
@@ -5726,6 +5769,11 @@ components:
     ArtifactProvenance:
       type: object
       properties:
+        source_project_id:
+          type:
+            - string
+            - "null"
+          description: Project of the producing run or trainer at artifact creation. Unset for external models.
         source:
           type: string
           enum:
@@ -7331,6 +7379,10 @@ components:
     Trainer:
       type: object
       properties:
+        project_id:
+          type: string
+          minLength: 1
+          description: Project containing this run in its workspace.
         id:
           type: string
           minLength: 1
@@ -9350,6 +9402,11 @@ components:
     CreateTrainerRequest:
       type: object
       properties:
+        project:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Workspace project name. Required when several projects exist.
         model:
           type: string
           minLength: 1
@@ -14169,6 +14226,206 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PlanRunResponse"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/projects:
+    get:
+      operationId: listProjects
+      summary: List projects in this workspace
+      tags: *a3
+      responses:
+        "200":
+          description: Workspace projects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectList"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    post:
+      operationId: createProject
+      summary: Create a workspace project
+      tags: *a3
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProjectRequest"
+      responses:
+        "201":
+          description: Created project.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Project"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/run-projects/{id}:
+    put:
+      operationId: moveRunToProject
+      summary: Move a managed run or interactive trainer to a named workspace project
+      tags: *a3
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunProject"
+      responses:
+        "200":
+          description: Project selected for this run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunProject"
         "400":
           description: Malformed request.
           content:

@@ -27,6 +27,7 @@ import type {
   CreateEnvironmentRequest,
   CreateImportRequest,
   CreateIntegrationRequest,
+  CreateProjectRequest,
   CreateSourceRequest,
   CreateTrainerEndpointTokenRequest,
   CreateTrainerRequest,
@@ -62,6 +63,8 @@ import type {
   PostEvalOutputsResponse,
   PostEvalScoresRequest,
   PostEvalScoresResponse,
+  Project,
+  ProjectList,
   PromoteCheckpointRequest,
   PromoteModelVersion,
   PublishModelVersion,
@@ -73,6 +76,7 @@ import type {
   RunCounts,
   RunEventsPage,
   RunExamplesPage,
+  RunProject,
   SampleRequest,
   SaveStateRequest,
   ScoreDatasetRequest,
@@ -108,7 +112,7 @@ export const CODEC: CodecTable = {
   "ArtifactDownloadUrl": { o: [["expiresAt", "expires_at", 0], ["sizeBytes", "size_bytes", 0]] },
   "ArtifactImport": { o: [["workspaceId", "workspace_id", 0], ["baseModel", "base_model", 0], ["source", "source", { o: [["uploadId", "upload_id", 0]] }], ["artifactId", "artifact_id", 0], ["errorCode", "error_code", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "ArtifactImportSource": { u: { o: { o: [["uploadId", "upload_id", 0]] } } },
-  "ArtifactProvenance": { o: [["runId", "run_id", 0], ["trainerId", "trainer_id", 0]] },
+  "ArtifactProvenance": { o: [["sourceProjectId", "source_project_id", 0], ["runId", "run_id", 0], ["trainerId", "trainer_id", 0]] },
   "AttemptEvent": { o: [["runId", "run_id", 0], ["resumeStep", "resume_step", 0], ["maxAttempts", "max_attempts", 0]] },
   "BaseArtifact": { o: [["recipeKind", "recipe_kind", 0]] },
   "ChatMessage": { o: [["reasoningContent", "reasoning_content", 0], ["toolCalls", "tool_calls", 0], ["toolCallId", "tool_call_id", 0]] },
@@ -209,7 +213,7 @@ export const CODEC: CodecTable = {
   "RouterReport": { o: [["backbone", "backbone", { o: [["servingRevision", "serving_revision", 0], ["maxSeqLen", "max_seq_len", 0]] }], ["data", "data", { o: [["maskedPairs", "masked_pairs", 0], ["completeReportPrompts", "complete_report_prompts", 0]] }], ["training", "training", { o: [["lrGrid", "lr_grid", 0], ["bestEpoch", "best_epoch", 0], ["epochsRun", "epochs_run", 0], ["maxEpochs", "max_epochs", 0], ["earlyStopped", "early_stopped", 0], ["curves", "curves", { a: { o: [["epochs", "epochs", { a: { o: [["trainLoss", "train_loss", 0], ["selectionLoss", "selection_loss", 0]] } }]] } }]] }], ["calibration", "calibration", { o: [["all", "all", { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } }], ["candidates", "candidates", { m: { a: { o: [["meanPredicted", "mean_predicted", 0], ["meanObserved", "mean_observed", 0]] } } }]] }]] },
   "RouterSessionSkew": { o: [["uniqueSessions", "unique_sessions", 0], ["topSessionShare", "top_session_share", 0], ["maxSessionRecords", "max_session_records", 0]] },
   "RouterSplitCounts": { o: [["trainGroups", "train_groups", 0], ["selectionGroups", "selection_groups", 0], ["heldoutGroups", "heldout_groups", 0]] },
-  "Run": { o: [["workspaceId", "workspace_id", 0], ["datasetId", "dataset_id", 0], ["datasetName", "dataset_name", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["maxCostUsd", "max_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["tokensProcessed", "tokens_processed", 0], ["costUsd", "cost_usd", 0], ["currentStep", "current_step", 0], ["totalSteps", "total_steps", 0], ["maxAttempts", "max_attempts", 0], ["phaseSince", "phase_since", 0], ["lastInterruption", "last_interruption", "RunInterruption"], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["queueMessage", "queue_message", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["latestMetric", "latest_metric", "MetricPoint"], ["evalReport", "eval_report", "EvalReport"], ["checkpointEvals", "checkpoint_evals", { a: "CheckpointEvalResult" }], ["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["finishedAt", "finished_at", 0], ["consoleUrl", "console_url", 0]] },
+  "Run": { o: [["projectId", "project_id", 0], ["workspaceId", "workspace_id", 0], ["datasetId", "dataset_id", 0], ["datasetName", "dataset_name", 0], ["datasetVersion", "dataset_version", 0], ["recipeKind", "recipe_kind", 0], ["resolvedConfig", "resolved_config", "ResolvedRunConfig"], ["maxCostUsd", "max_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["tokensProcessed", "tokens_processed", 0], ["costUsd", "cost_usd", 0], ["currentStep", "current_step", 0], ["totalSteps", "total_steps", 0], ["maxAttempts", "max_attempts", 0], ["phaseSince", "phase_since", 0], ["lastInterruption", "last_interruption", "RunInterruption"], ["workersOnline", "workers_online", 0], ["queuePosition", "queue_position", 0], ["queueMessage", "queue_message", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["latestMetric", "latest_metric", "MetricPoint"], ["evalReport", "eval_report", "EvalReport"], ["checkpointEvals", "checkpoint_evals", { a: "CheckpointEvalResult" }], ["artifactId", "artifact_id", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0], ["finishedAt", "finished_at", 0], ["consoleUrl", "console_url", 0]] },
   "RunCounts": { o: [["byStatus", "by_status", { o: [["stoppedBudget", "stopped_budget", 0], ["stoppedBalance", "stopped_balance", 0]] }]] },
   "RunEvent": { d: ["type", { "phase": "PhaseEvent", "metric": "MetricEvent", "checkpoint": "CheckpointEvent", "attempt": "AttemptEvent", "warning": "WarningEvent", "log": "LogEvent", "completed": "CompletedEvent" }] },
   "RunEventsPage": { o: [["runId", "run_id", 0], ["data", "data", { a: "RunEvent" }], ["nextCursor", "next_cursor", 0], ["tailCursor", "tail_cursor", 0]] },
@@ -236,7 +240,7 @@ export const CODEC: CodecTable = {
   "SyncSourceRequest": { o: [["manifest", "manifest", "SourceManifest"]] },
   "TopLogprob": { o: [["tokenId", "token_id", 0]] },
   "TrainableModel": { o: [["hfRepo", "hf_repo", 0], ["defaultFor", "default_for", 0], ["pricePerMillionTokensUsd", "price_per_million_tokens_usd", 0], ["maxContextTokens", "max_context_tokens", 0], ["templateRevision", "template_revision", 0], ["calibratedLrs", "calibrated_lrs", 0], ["minGpuMemoryGb", "min_gpu_memory_gb", 0], ["defaultPooling", "default_pooling", 0]] },
-  "Trainer": { o: [["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["totalSteps", "total_steps", 0], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["loggedMetrics", "logged_metrics", 0], ["consoleUrl", "console_url", 0]] },
+  "Trainer": { o: [["projectId", "project_id", 0], ["adapter", "adapter", { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] }], ["totalSteps", "total_steps", 0], ["nextSeq", "next_seq", 0], ["pendingOps", "pending_ops", 0], ["maxSnapshots", "max_snapshots", 0], ["snapshotTtlS", "snapshot_ttl_s", 0], ["checkpointTtlS", "checkpoint_ttl_s", 0], ["sampleQueue", "sample_queue", 0], ["utilization", "utilization", { o: [["trainS", "train_s", 0], ["sampleS", "sample_s", 0], ["readyS", "ready_s", 0]] }], ["usage", "usage", "TrainerUsage"], ["maxCostUsd", "max_cost_usd", 0], ["reservedCostUsd", "reserved_cost_usd", 0], ["pricePerMillionTokens", "price_per_million_tokens", 0], ["calibratedLrs", "calibrated_lrs", 0], ["idleTimeoutS", "idle_timeout_s", 0], ["maxSeqLen", "max_seq_len", 0], ["templateRevision", "template_revision", 0], ["stopTokenIds", "stop_token_ids", 0], ["queueMessage", "queue_message", 0], ["fromArtifact", "from_artifact", 0], ["fromCheckpoint", "from_checkpoint", 0], ["lastCheckpoint", "last_checkpoint", 0], ["createdAt", "created_at", 0], ["closedAt", "closed_at", 0], ["loggedMetrics", "logged_metrics", 0], ["consoleUrl", "console_url", 0]] },
   "TrainerAdapter": { o: [["trainMultimodalProjector", "train_multimodal_projector", 0]] },
   "TrainerEndpointTokenResponse": { o: [["expiresAt", "expires_at", 0], ["trainerId", "trainer_id", 0], ["snapshotSeq", "snapshot_seq", 0], ["openaiBaseUrl", "openai_base_url", 0], ["anthropicBaseUrl", "anthropic_base_url", 0]] },
   "TrainerLoss": { d: ["type", { "cross_entropy": 0, "linear": 0, "importance_sampling": 0, "ppo": "PpoLoss", "cispo": "CispoLoss", "dro": 0, "stable_reinforce": "StableReinforceLoss", "simpo": 0, "orpo": 0, "kto": "KtoLoss", "npo": 0, "kl_anchor": 0 }] },
@@ -832,6 +836,16 @@ export class ApiClient {
   }
 
   /**
+   * Create a workspace project
+   *
+   * `POST /v1/projects`
+   */
+  async createProject(body: CreateProjectRequest, options?: RequestOptions): Promise<Project> {
+    const data = await this.transport.json({ method: "POST", path: `/v1/projects`, json: body, idempotent: true }, options);
+    return data as Project;
+  }
+
+  /**
    * Create and enqueue a training run (pins the dataset version)
    *
    * `POST /v1/runs`
@@ -1288,6 +1302,16 @@ export class ApiClient {
   }
 
   /**
+   * List projects in this workspace
+   *
+   * `GET /v1/projects`
+   */
+  async listProjects(options?: RequestOptions): Promise<ProjectList> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/projects` }, options);
+    return data as ProjectList;
+  }
+
+  /**
    * List unexpired checkpoints of a run (best and final never expire)
    *
    * `GET /v1/runs/{id}/checkpoints`
@@ -1412,6 +1436,16 @@ export class ApiClient {
   async logTrainerMetrics(id: string, body: LogTrainerMetricsRequest, options?: RequestOptions): Promise<TrainerMetricPoint> {
     const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/metrics`, json: body, idempotent: true }, options);
     return data as TrainerMetricPoint;
+  }
+
+  /**
+   * Move a managed run or interactive trainer to a named workspace project
+   *
+   * `PUT /v1/run-projects/{id}`
+   */
+  async moveRunToProject(id: string, body: RunProject, options?: RequestOptions): Promise<RunProject> {
+    const data = await this.transport.json({ method: "PUT", path: `/v1/run-projects/${encodePathParam(id, "id")}`, json: body }, options);
+    return data as RunProject;
   }
 
   /**

@@ -28,6 +28,7 @@ export const TERMINAL_RUN_STATUSES: readonly RunStatus[] = ["completed", "failed
 const isTerminal = (status: RunStatus): boolean => TERMINAL_RUN_STATUSES.includes(status);
 
 export interface RunParams {
+  project?: string;
   dataset: DatasetRef;
   name: string;
   recipe: Recipe | RecipeSpec;
@@ -95,6 +96,7 @@ const buildRunBody = async (params: RunParams) => {
   return {
     dataset: datasetName(params.dataset),
     name: params.name,
+    ...(params.project !== undefined ? { project: params.project } : {}),
     recipe: await toRecipeSpec(params.recipe),
     ...(params.split !== undefined ? { split: params.split } : {}),
     ...(params.maxCostUsd !== undefined ? { maxCostUsd: params.maxCostUsd } : {}),

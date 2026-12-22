@@ -144,6 +144,10 @@ async fn resolve(
     mut request: Value,
     legacy: Option<(u64, String)>,
 ) -> Result<(DatasetRecords, Value, Option<Labeling>)> {
+    // A project groups runs and is not part of the executable recipe.
+    if let Some(fields) = request.as_object_mut() {
+        fields.remove("project");
+    }
     check_managed_adapter(&request["recipe"]["adapter"])?;
     let name = request["dataset"]
         .as_str()
@@ -345,7 +349,9 @@ async fn submit(
     identity: (Option<&str>, Option<&str>),
 ) -> Result<(Value, bool)> {
     let budget = request["max_cost_usd"].as_f64();
-    let (dataset, plan, labels) = resolve(state, ws, request, None).await?;
+    let project = crate::projects::resolve(state, ws, request.get("project")).await?;
+    let (dataset, mut plan, labels) = resolve(state, ws, request, None).await?;
+    plan["project_id"] = project.into();
     let eval = plan["cost_breakdown"]["eval_usd"]
         .as_f64()
         .unwrap_or_default();

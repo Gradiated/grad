@@ -240,12 +240,57 @@ async fn exercise(url: String) {
         )
         .await
         .unwrap();
+    let interactive = json!({"model":"test/tiny-qwen3","max_cost_usd":1.0});
+    let submit_trainer = || {
+        api.request(Method::POST, "/v1/trainers")
+            .header("Idempotency-Key", "interactive-project")
+            .json(&interactive)
+    };
+    let trainer = data(submit_trainer(), 202).await;
+    assert_eq!(trainer["project_id"], run["project_id"]);
+    let seed = api.get("/v1/projects").await["projects"][0].clone();
+    assert_eq!(seed["name"], "Default project");
+    assert_eq!(run["project_id"], seed["id"]);
+    let second = api
+        .post("/v1/projects", &json!({"name":"Ablation"}), 201)
+        .await;
+    api.post("/v1/projects", &json!({"name":"ablation"}), 409)
+        .await;
+    api.post("/v1/runs", &request, 422).await;
+    api.post("/v1/trainers", &interactive, 422).await;
+    let move_trainer = format!("/v1/run-projects/{}", trainer["id"].as_str().unwrap());
+    data(
+        api.request(Method::PUT, &move_trainer)
+            .json(&json!({"project":"Ablation"})),
+        200,
+    )
+    .await;
+    let replayed = data(submit_trainer(), 202).await;
+    assert_eq!(replayed["id"], trainer["id"]);
+    assert_eq!(replayed["project_id"], second["id"]);
+    let mut named = request.clone();
+    named["project"] = "ablation".into();
+    let named_run = api.post("/v1/runs", &named, 202).await;
+    assert_eq!(named_run["project_id"], second["id"]);
+    let target = format!("/v1/run-projects/{}", run["id"].as_str().unwrap());
+    data(
+        api.request(Method::PUT, &target)
+            .json(&json!({"project":"Ablation"})),
+        200,
+    )
+    .await;
+    assert_eq!(api.get(&path).await["project_id"], second["id"]);
     let other = Api {
         url: api.url,
         key: reader,
         client: api.client,
     };
     assert_eq!(other.get("/v1/runs").await["data"], json!([]));
+    assert_ne!(
+        other.get("/v1/projects").await["projects"][0]["id"],
+        seed["id"]
+    );
+    other.post("/v1/projects", &json!({"name":"no"}), 403).await;
     data(other.request(Method::GET, &path), 404).await;
     data(other.request(Method::POST, &format!("{path}/cancel")), 403).await;
     client
@@ -579,6 +624,11 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
     store.complete(&claim, Ok(&file)).await.unwrap();
     assert_eq!(api.get(&path).await["status"], "completed");
     let artifact = api.get("/v1/artifacts/smoke@latest").await;
+    assert!(run["project_id"].is_string());
+    assert_eq!(
+        artifact["provenance"]["source_project_id"],
+        run["project_id"]
+    );
     let mut continuation = request.clone();
     continuation["recipe"]["model"] = "smoke@latest".into();
     reject_managed_nf4(api, &continuation).await;

@@ -4310,3 +4310,83 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     drop(client);
     db.cleanup().await;
 }
+
+#[tokio::test]
+async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    let c = s.client().await.unwrap();
+    c.batch_execute("
+      CREATE TABLE grad_jobs(id text PRIMARY KEY, workspace_id text, kind text);
+      INSERT INTO grad_jobs VALUES ('r','a','train'),('t','a','trainer'),('x','b','train'),('e','a','eval');
+      CREATE TABLE grad_artifacts(id text, workspace_id text, run_id text, trainer_id text, source_id text, manifest jsonb);
+      INSERT INTO grad_artifacts VALUES ('ck','a','r',null,null,null),('export','a',null,null,null,
+          '{\"provenance\":{\"source\":\"trainer\",\"trainer_id\":\"t\"}}'),('upload','a',null,null,null,null);
+    ").await.unwrap();
+    c.batch_execute(include_str!(
+        "../../api/migrations/0042_project_membership.sql"
+    ))
+    .await
+    .unwrap();
+    let original = s.resolve_project("a", None).await.unwrap().unwrap();
+    let other = s.resolve_project("b", None).await.unwrap().unwrap();
+    assert_ne!(original, other);
+    assert!(s.move_run("a", "r", &other).await.is_err());
+    assert!(!s.move_run("b", "r", &other).await.unwrap());
+    let p = s
+        .create_project("a", "Two", Some("key"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.create_project("a", "Two", Some("key"))
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&p)
+    );
+    assert!(matches!(
+        s.create_project("a", "Three", Some("key")).await,
+        Err(StoreError::IdempotencyReused)
+    ));
+    assert_eq!(s.resolve_project("a", None).await.unwrap(), None);
+    assert!(s
+        .move_run("a", "r", p["id"].as_str().unwrap())
+        .await
+        .unwrap());
+    c.batch_execute(
+        "INSERT INTO grad_artifacts(id,workspace_id,run_id,source_id) VALUES
+         ('promoted','a','r','ck'),('fresh','a','r',null)",
+    )
+    .await
+    .unwrap();
+    let origins: Value = c
+        .query_one(
+            "SELECT jsonb_object_agg(id,source_project_id) FROM grad_artifacts",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        origins,
+        json!({"ck":original,"export":original,"upload":null,"promoted":original,"fresh":p["id"]})
+    );
+    assert!(c
+        .execute("UPDATE grad_jobs SET project_id=NULL WHERE id='t'", &[])
+        .await
+        .is_err());
+    assert!(c
+        .execute(
+            "INSERT INTO grad_jobs VALUES ('ambiguous','a','train')",
+            &[]
+        )
+        .await
+        .is_err());
+    let (a, b) = tokio::join!(s.projects("new"), s.projects("new"));
+    assert_eq!(a.unwrap(), b.unwrap());
+    drop(c);
+    db.cleanup().await;
+}

@@ -14,6 +14,7 @@ pub mod eval;
 pub mod feedback;
 pub mod integrations;
 pub mod library;
+pub mod projects;
 pub mod proxy;
 pub mod run;
 pub mod sources;

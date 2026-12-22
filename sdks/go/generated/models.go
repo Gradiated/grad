@@ -196,6 +196,8 @@ const (
 
 // ArtifactProvenance is generated from the OpenAPI schema.
 type ArtifactProvenance struct {
+	// SourceProjectID Project of the producing run or trainer at artifact creation. Unset for external models.
+	SourceProjectID *string `json:"source_project_id,omitempty"`
 	// Source run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
 	Source ArtifactProvenanceSource `json:"source"`
 	// RunID source=run: the run that trained it.
@@ -611,6 +613,11 @@ type CreateIntegrationRequest struct {
 	Credentials *IntegrationCredentials `json:"credentials,omitempty"`
 }
 
+// CreateProjectRequest is generated from the OpenAPI schema.
+type CreateProjectRequest struct {
+	Name string `json:"name"`
+}
+
 // CreateSourceRequest is generated from the OpenAPI schema.
 type CreateSourceRequest struct {
 	Provider SourceProvider `json:"provider"`
@@ -651,6 +658,8 @@ const (
 
 // CreateTrainerRequest is generated from the OpenAPI schema.
 type CreateTrainerRequest struct {
+	// Project Workspace project name. Required when several projects exist.
+	Project *string `json:"project,omitempty"`
 	// Model A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.
 	Model *string      `json:"model,omitempty"`
 	Mode  *TrainerMode `json:"mode,omitempty"`
@@ -3442,6 +3451,8 @@ const (
 
 // PlanRunRequest is generated from the OpenAPI schema.
 type PlanRunRequest struct {
+	// Project Workspace project name. Required when several projects exist.
+	Project *string `json:"project,omitempty"`
 	// Dataset Dataset to train on. The run pins its current version.
 	Dataset string `json:"dataset"`
 	// Name Run name; the artifact it produces is released as `name@version`.
@@ -3561,6 +3572,17 @@ type PpoLossType string
 const (
 	PpoLossTypePpo PpoLossType = "ppo"
 )
+
+// Project is generated from the OpenAPI schema.
+type Project struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// ProjectList is generated from the OpenAPI schema.
+type ProjectList struct {
+	Projects []Project `json:"projects"`
+}
 
 // PromoteCheckpointRequest is generated from the OpenAPI schema.
 type PromoteCheckpointRequest struct {
@@ -4612,6 +4634,8 @@ type RouterSplitCounts struct {
 
 // Run is generated from the OpenAPI schema.
 type Run struct {
+	// ProjectID Project containing this run in its workspace.
+	ProjectID *string `json:"project_id,omitempty"`
 	// ID Run id (`run_` and 24 hex characters).
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspace_id"`
@@ -4842,6 +4866,11 @@ const (
 	RunPhaseTypeCompleting        RunPhaseType = "completing"
 	RunPhaseTypeStopping          RunPhaseType = "stopping"
 )
+
+// RunProject is generated from the OpenAPI schema.
+type RunProject struct {
+	Project string `json:"project"`
+}
 
 // RunStatus stopped_budget: the run reached its max_cost_usd (resume with a higher cap). stopped_balance: the workspace ran out of balance on Cloud (top up, then resume; the cap is unchanged). Both keep their checkpoints.
 type RunStatus string
@@ -5431,6 +5460,8 @@ const (
 
 // Trainer is generated from the OpenAPI schema.
 type Trainer struct {
+	// ProjectID Project containing this run in its workspace.
+	ProjectID *string `json:"project_id,omitempty"`
 	// ID `trn_` and 24 hex.
 	ID   string `json:"id"`
 	Name string `json:"name"`

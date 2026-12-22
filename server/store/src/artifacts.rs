@@ -8,7 +8,7 @@ pub(crate) const RELEASE: &str = "SELECT jsonb_build_object(
     'id', id, 'name', name, 'workspace_id', workspace_id, 'version', version, 'run_id',run_id,
     'checkpoint_id',source_id, 'base_model',base_model, 'recipe_kind',recipe_kind, 'format',format,
     'sha256',sha256,'size_bytes',size_bytes,'manifest',manifest,'eval_report',eval_report,
-    'provenance', jsonb_build_object('source',coalesce(manifest->'provenance'->>'source','run'),
+    'provenance', jsonb_build_object('source_project_id',source_project_id, 'source',coalesce(manifest->'provenance'->>'source','run'),
         'run_id',run_id, 'trainer_id',manifest->'provenance'->>'trainer_id',
         'uploader',manifest->'provenance'->>'uploader', 'uri',manifest->'provenance'->>'uri'),
     'created_at',created_at

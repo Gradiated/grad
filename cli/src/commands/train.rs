@@ -664,9 +664,10 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         if request.max_cost_usd.is_some() {
             return Err(CliError::usage("Direct runs cannot enforce a Cloud budget"));
         }
+        let project = super::projects::selection(a.project, a.spec.file.as_deref())?;
         return crate::direct::run(
             ctx,
-            json!({"action":"train","device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
+            json!({"action":"train","project":project,"device":a.device,"qlora":a.qlora,"resume":a.resume,"request":request,"plan":a.plan,"export":a.export}),
         ).await;
     }
     if a.plan {
@@ -676,6 +677,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, !a.progress_jsonl)?;
     let c = ctx.client().await?;
+    req.project = super::projects::selection(a.project, a.spec.file.as_deref())?;
     let pushed = file.is_some();
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
@@ -1963,12 +1965,19 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
         RunsCmd::Plan(_) | RunsCmd::Create(_) => unreachable!(),
         RunsCmd::List {
+            project,
+            all_projects,
             kind,
             samples,
             status,
             search,
             page: p,
         } => {
+            let selected = if all_projects {
+                None
+            } else {
+                super::projects::selection(project, None)?
+            };
             let mut runs_page: Page<Run> = Page::default();
             let mut trainers_page: Page<Trainer> = Page::default();
             let mut fetched_runs = false;
@@ -2011,6 +2020,15 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
 
             let raw_runs_len = runs_page.data.len();
             let raw_trainers_len = trainers_page.data.len();
+            if let Some(name) = selected {
+                let project = super::projects::resolve(&c.projects().list().await?, &name)?;
+                runs_page
+                    .data
+                    .retain(|r| r.project_id.as_deref() == Some(&project.id));
+                trainers_page
+                    .data
+                    .retain(|r| r.project_id.as_deref() == Some(&project.id));
+            }
             let (visible_trainers, hidden_samples) =
                 filter_trainers(trainers_page.data, samples, &status, search.as_deref());
             let limit = if kind == RunListKind::All {

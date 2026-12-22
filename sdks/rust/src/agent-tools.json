@@ -1063,6 +1063,12 @@
             "pattern": "^[\\x21-\\x7e]{1,255}$",
             "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
           },
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Workspace project name. Required when several projects exist."
+          },
           "dataset": {
             "type": "string",
             "minLength": 1,
@@ -2066,6 +2072,11 @@
           "name": "idempotency_key",
           "field": "Idempotency-Key",
           "location": "header"
+        },
+        {
+          "name": "project",
+          "field": "project",
+          "location": "body"
         },
         {
           "name": "dataset",
@@ -2117,6 +2128,12 @@
             "pattern": "^[\\x21-\\x7e]{1,255}$",
             "description": "Up to 255 visible ASCII characters (SDKs send a UUIDv4 and reuse it across retries). A create retried with the same key and body returns what the first request created, with `Idempotent-Replayed: true`; the same key with a different body is rejected with 422 `idempotency_key_reused`. The key is stored on the created resource, in the same transaction."
           },
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Workspace project name. Required when several projects exist."
+          },
           "dataset": {
             "type": "string",
             "minLength": 1,
@@ -3120,6 +3137,11 @@
           "name": "idempotency_key",
           "field": "Idempotency-Key",
           "location": "header"
+        },
+        {
+          "name": "project",
+          "field": "project",
+          "location": "body"
         },
         {
           "name": "dataset",

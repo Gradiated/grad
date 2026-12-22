@@ -238,6 +238,39 @@ run = client.runs.create(
 print(run.eval_report)
 ```
 
+## Workspace projects
+
+Grad stores projects in the workspace on your local, self-hosted or Cloud server. Each managed run and interactive trainer belongs to one project. In a directory you want to share, choose a project in the active workspace.
+
+```bash
+grad projects list
+grad projects create "Reasoning" --link
+# For an existing project, use grad projects link "Reasoning"
+grad projects current
+grad run train.py
+grad runs list
+```
+
+Commit the generated `grad.toml` to share the selection. It contains only the project name. Each collaborator uses their own credentials and workspace.
+
+```toml
+[project]
+name = "Reasoning"
+```
+
+The CLI checks `--project`, then `GRAD_PROJECT`, then the nearest `grad.toml` up to the Git root. Discovery starts beside the Python script or training recipe file, or in the current directory for other commands. This lets several projects share a repository. `grad projects current` shows the directory selection offline.
+
+```bash
+grad run --project "Ablations" reasoning/train.py
+grad train -f reasoning/recipe.yaml --project "Ablations"
+grad runs list --all-projects
+grad projects move run_123 "Default project"
+```
+
+Grad migrates existing runs to an ordinary project named **Default project**. It creates the same initial project when a workspace first uses projects. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Filters apply to the fetched page. Use the next cursor to see more. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
+
+`grad run` passes the name through `GRAD_PROJECT`. Use a Python SDK with project support to apply it to Grad submissions. The launcher leaves ordinary Python training loops alone. An unknown project stops submission. The server assigns the project when it creates the run. Moving a run leaves existing model artifacts in the workspace with their original `provenance.source_project_id`.
+
 ## Interactive trainers and RL
 
 When a managed recipe isn't flexible enough, you can drive a custom training loop with the [Trainer API](https://gradiated.com/docs/training/trainer-api/).

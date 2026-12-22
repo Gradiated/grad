@@ -49,6 +49,7 @@ impl Sandbox {
             .env("GRAD_RETRY_BASE_MS", "1")
             .env("GRAD_TELEMETRY_DISABLED", "1")
             .env_remove("GRADIATED_PROFILE")
+            .env_remove("GRAD_PROJECT")
             .env_remove("GRADIATED_API_KEY")
             .env_remove("GRADIATED_BASE_URL")
             .env_remove("GRAD_PORT")
@@ -8366,4 +8367,124 @@ fn check_compares_a_schema_or_candidates_with_the_deployed_version() {
         &["check", "router", "--candidates", "a/m,c/m"],
     );
     expect(&r, 5);
+}
+
+#[test]
+fn workspace_project_cli() {
+    let sb = Sandbox::new("projects");
+    let srv = MockServer::start(|r| {
+        let project = json!({"id":"p","name":"Exp A"});
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/projects") => Reply::json(
+                200,
+                json!({"projects":[project, {"id":"d","name":"Default project"}]}),
+            ),
+            ("POST", "/v1/projects") => Reply::json(201, project),
+            ("PUT", "/v1/run-projects/run_1") => Reply::json(200, json!({"project":"Exp A"})),
+            ("GET", "/v1/runs") => {
+                let mut first = run_obj("run_1", "first", "queued");
+                first["project_id"] = "p".into();
+                let mut second = run_obj("run_2", "second", "queued");
+                second["project_id"] = "d".into();
+                Reply::json(200, json!({"data":[first,second],"next_cursor":null}))
+            }
+            _ => handler(r),
+        }
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    let projects = run(grad(), &["--json", "projects", "list"]);
+    expect(&projects, 0);
+    assert_eq!(projects.json()["data"][1]["id"], "d");
+    let create = run(grad(), &["projects", "create", "Exp A", "--link"]);
+    expect(&create, 0);
+    let path = sb.path("grad.toml");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[project]\nname = \"Exp A\"\n"
+    );
+    std::fs::write(&path, "[project]\nname = 'B'\ndescription = 'keep this'\n").unwrap();
+    expect(&run(grad(), &["projects", "link", "Exp A"]), 0);
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("keep this"));
+    let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
+    expect(&run(grad(), &train), 0);
+    assert_eq!(
+        srv.last("POST", "/v1/runs").unwrap().json()["project"],
+        "Exp A"
+    );
+    assert_eq!(srv.count("PUT", "/v1/run-projects/run_1"), 0);
+    expect(&run(grad(), &["projects", "move", "run_1", "Exp A"]), 0);
+    assert_eq!(
+        srv.last("PUT", "/v1/run-projects/run_1").unwrap().json(),
+        json!({"project":"Exp A"})
+    );
+    let page = run(grad(), &["--json", "runs", "list", "--kind", "managed"]);
+    expect(&page, 0);
+    assert_eq!(page.json()["data"]["data"].as_array().unwrap().len(), 1);
+    let default = run(
+        grad(),
+        &[
+            "--json",
+            "runs",
+            "list",
+            "--kind",
+            "managed",
+            "--project",
+            "Default project",
+        ],
+    );
+    expect(&default, 0);
+    assert_eq!(default.json()["data"]["data"][0]["id"], "run_2");
+    let all = run(
+        grad(),
+        &[
+            "--json",
+            "runs",
+            "list",
+            "--kind",
+            "managed",
+            "--all-projects",
+        ],
+    );
+    assert_eq!(all.json()["data"]["data"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn workspace_project_discovery() {
+    let sb = Sandbox::new("project-root");
+    let nested = sb.path("repo/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='outside'").unwrap();
+    std::fs::write(sb.path("repo/.git"), "gitdir: ../elsewhere").unwrap();
+    let current = || {
+        let mut cmd = sb.grad(None);
+        cmd.current_dir(&nested).env_remove("GRAD_PROJECT");
+        run(cmd, &["projects", "current"]).stdout.trim().to_owned()
+    };
+    assert_eq!(current(), "No project configured.");
+    std::fs::write(sb.path("repo/grad.toml"), "[project]\nname='repo'").unwrap();
+    assert_eq!(current(), "repo");
+    std::fs::write(nested.join("grad.toml"), "[project]\nname='inner'").unwrap();
+    assert_eq!(current(), "inner");
+    std::fs::write(
+        nested.join("a.py"),
+        "import os\nprint(os.environ['GRAD_PROJECT'])",
+    )
+    .unwrap();
+    let script = |args: &[&str]| {
+        let mut cmd = sb.grad(None);
+        cmd.env_remove("GRAD_PROJECT").env(
+            "GRAD_PYTHON",
+            if cfg!(windows) { "python" } else { "python3" },
+        );
+        let result = run(cmd, args);
+        expect(&result, 0);
+        result.stdout.trim().to_owned()
+    };
+    assert_eq!(script(&["run", "repo/nested/a.py"]), "inner");
+    assert_eq!(
+        script(&["run", "--project", "override", "repo/nested/a.py"]),
+        "override"
+    );
 }

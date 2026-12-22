@@ -1512,6 +1512,7 @@ class Trainer(APIObject):
     id: str
     name: str = ""
     model: str = ""
+    project_id: str | None = None
     modalities: list[str] = field(default_factory=lambda: ["text"])
     mode: str = "train"
     adapter: AttrDict = field(default_factory=AttrDict)
@@ -2965,6 +2966,8 @@ class Trainers(_Resource):
         ):
             if value is not None:
                 body[field_name] = value
+        if self._client.project is not None:
+            body["project"] = self._client.project
         return Trainer.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
 
     def get(self, trainer_id: str) -> Trainer:

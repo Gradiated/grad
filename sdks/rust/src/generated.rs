@@ -279,6 +279,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactProvenance {
+    /// Project of the producing run or trainer at artifact creation. Unset for external models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_project_id: Option<String>,
     /// run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
     pub source: ArtifactProvenanceSource,
     /// source=run: the run that trained it.
@@ -2184,6 +2187,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlanRunRequest {
+    /// Workspace project name. Required when several projects exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Dataset to train on. The run pins its current version.
     pub dataset: String,
     /// Run name; the artifact it produces is released as `name@version`.
@@ -3182,6 +3188,9 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
+    /// Project containing this run in its workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Run id (`run_` and 24 hex characters).
     pub id: String,
     pub workspace_id: String,
@@ -3676,6 +3685,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Trainer {
+    /// Project containing this run in its workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// `trn_` and 24 hex.
     pub id: String,
     pub name: String,
