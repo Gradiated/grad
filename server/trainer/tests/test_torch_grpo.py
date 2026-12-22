@@ -306,6 +306,7 @@ class GRPOUnitTests(unittest.TestCase):
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "contains"})
         self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
         self.assertEqual(task._reward({"reference": "<think>", "in_reasoning": True}, sample), 0.0)
+        self.assertEqual(task._reward({"reference": "x</think>", "in_reasoning": True}, sample), 1.0)
         unfinished = {"tokens": [], "text": "x</think> <think>unfinished"}
         self.assertEqual(task._reward({"reference": "x</think>", "in_reasoning": True}, unfinished), 0.0)
         for validator, expected, wrong in (("choice", "C", "B"), ("math", "4", "7"), ("final_number", "4", "7")):
@@ -603,6 +604,15 @@ class GRPOTorchTests(TorchCase):
             with self.assertRaises(RecipeDataError):
                 run_recipe("grpo", {**BASE_CONFIG, "recipe_params": {"validator": "choice"}},
                            [{"prompt": "question", "expected_output": ref}], self.tmpdir())
+        # A prompt-supplied opener makes this a reasoning-only target.
+        with mock.patch.object(GRPOTask, "template_revision", return_value="qwen3.5@1"):
+            with self.assertRaises(RecipeDataError):
+                run_recipe(
+                    "grpo",
+                    {**BASE_CONFIG, "recipe_params": {"validator": "final_number"}},
+                    [{"prompt": "question", "expected_output": "I considered 42</think>"}],
+                    self.tmpdir(),
+                )
         # Multimodal rejected.
         mm_rec = [
             {

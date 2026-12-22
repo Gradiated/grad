@@ -269,8 +269,6 @@ class GRPOTask(TorchTask):
                 self.skipped_records += 1
                 continue
             ref = extract_reference_text(rec)
-            if ref and self.settings.validator in ANSWER_VALIDATORS:
-                ref = answer_reference(ref)
             if needs_ref and (not ref or not ref.strip()):
                 self.skipped_records += 1
                 continue
@@ -285,11 +283,16 @@ class GRPOTask(TorchTask):
             if rendered.media:
                 self.engine.close()
                 raise RecipeDataError("GRPO currently supports text-only records.")
+            in_reasoning = rendered.segments[-1].text.endswith("<think>\n")
+            if ref and self.settings.validator in ANSWER_VALIDATORS:
+                ref = answer_reference(ref, prompt_opened=in_reasoning)
+                if not ref or not ref.strip():
+                    self.skipped_records += 1
+                    continue
             prompt_ids = self.tokenize(rendered, None).input_ids.tolist()
             if len(prompt_ids) > budget:
                 prompt_ids = prompt_ids[-budget:]
                 self.truncated += 1
-            in_reasoning = rendered.segments[-1].text.endswith("<think>\n")
             out.append({"prompt_ids": prompt_ids, "reference": ref, "in_reasoning": in_reasoning})
         return out
 
@@ -346,7 +349,7 @@ class GRPOTask(TorchTask):
         if self.settings.validator in ("exact_match", "contains") and ref and "</think>" in ref:
             target = ref.lstrip()
             full = target.startswith("<think>")
-            partial = opened and not full and bool(target.partition("</think>")[2].strip())
+            partial = opened and not full and target.strip() != "</think>"
             if full or partial:
                 tokens = sample["tokens"]
                 trace = sample["text"]

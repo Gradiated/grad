@@ -83,11 +83,12 @@ def answer_text(reply: str, *, in_reasoning: bool = False) -> str | None:
         in_reasoning = False
 
 
-def answer_reference(ref: str) -> str | None:
+def answer_reference(ref: str, *, prompt_opened: bool = False) -> str | None:
     """Choice and numeric targets may include a trace whose opener was in the prompt."""
-    # A trailing literal delimiter (e.g. "4 occurrences of </think>") has no
-    # answer suffix and does not by itself establish a reasoning prefix.
-    partial = bool(ref.partition("</think>")[2].strip()) and not ref.lstrip().startswith("<think>")
+    # Imported traces may use another template. With no prompt opener, a
+    # trailing literal delimiter alone is insufficient evidence of a trace.
+    _, boundary, suffix = ref.partition("</think>")
+    partial = bool(boundary and (prompt_opened or suffix.strip())) and not ref.lstrip().startswith("<think>")
     return answer_text(ref, in_reasoning=partial)
 
 
