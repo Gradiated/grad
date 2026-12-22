@@ -20,6 +20,18 @@ pub(super) fn count(tensor: &Value) -> Result<usize> {
     Ok(bytes(tensor)?.len() / 4)
 }
 
+fn matches_without_name((stored, sent): (&Value, &Value)) -> bool {
+    if stored == sent {
+        return true;
+    }
+    if stored["role"] != "assistant" || !stored["name"].is_string() || sent.get("name").is_some() {
+        return false;
+    }
+    let mut unnamed = stored.clone();
+    unnamed.as_object_mut().unwrap().remove("name");
+    unnamed == *sent
+}
+
 impl History {
     pub fn from_rows(rows: Vec<Value>) -> Self {
         Self {
@@ -28,53 +40,40 @@ impl History {
         }
     }
     pub fn prepare(&mut self, turn: &mut Turn, explicit: bool) -> Value {
-        let mut matched = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r["tools"] == turn.tools
-                    && r["messages"].as_array().is_some_and(|m| {
-                        turn.messages.len() > m.len() && turn.messages.starts_with(m)
-                    })
-            })
-            .max_by_key(|(_, r)| r["messages"].as_array().map(Vec::len))
-            .map(|(i, _)| i);
-        // Some clients omit assistant names when replaying a choice. Restore
-        // them only for a unique matching branch, never from an arbitrary row.
+        // Prefer the longest matching history, then an exact match at that
+        // length. Never infer an omitted name from equally plausible choices.
+        let mut matched = None;
+        let mut best = (0, false);
         let mut ambiguous = false;
-        if turn.inkling && matched.is_none() {
-            let mut candidates = self.rows.iter().enumerate().filter_map(|(i, row)| {
-                let prior = row["messages"].as_array()?;
-                if row["tools"] != turn.tools || prior.len() >= turn.messages.len() {
-                    return None;
-                }
-                prior
-                    .iter()
-                    .zip(&turn.messages)
-                    .all(|(stored, sent)| {
-                        if stored == sent {
-                            return true;
-                        }
-                        if stored["role"] != "assistant"
-                            || !stored["name"].is_string()
-                            || sent.get("name").is_some()
-                        {
-                            return false;
-                        }
-                        let mut unnamed = stored.clone();
-                        unnamed.as_object_mut().unwrap().remove("name");
-                        unnamed == *sent
-                    })
-                    .then_some((i, prior))
-            });
-            if let Some((i, prior)) = candidates.next() {
-                ambiguous = candidates.next().is_some();
-                if !ambiguous {
-                    turn.messages[..prior.len()].clone_from_slice(prior);
-                    matched = Some(i);
-                }
+        for (i, row) in self.rows.iter().enumerate() {
+            let Some(prior) = row["messages"].as_array() else {
+                continue;
+            };
+            if row["tools"] != turn.tools
+                || prior.len() >= turn.messages.len()
+                || prior.len() < best.0
+            {
+                continue;
             }
+            let exact = turn.messages.starts_with(prior);
+            if !(exact
+                || turn.inkling && prior.iter().zip(&turn.messages).all(matches_without_name))
+            {
+                continue;
+            }
+            let rank = (prior.len(), exact);
+            if rank > best || (rank == best && exact) {
+                matched = Some(i);
+                best = rank;
+                ambiguous = false;
+            } else if rank == best {
+                ambiguous = true;
+                matched = None;
+            }
+        }
+        if let Some(i) = matched.filter(|_| !best.1) {
+            let prior = self.rows[i]["messages"].as_array().unwrap();
+            turn.messages[..prior.len()].clone_from_slice(prior);
         }
         self.head = matched.or((explicit && !ambiguous && !self.rows.is_empty()).then_some(0));
         let mut prompt = json!({"messages":turn.messages,"thinking":turn.thinking});
@@ -88,6 +87,11 @@ impl History {
         if let Some(row) = matched
             .map(|i| &self.rows[i])
             .filter(|r| r["finish_reason"] == "done")
+            .filter(|_| {
+                turn.messages
+                    .last()
+                    .is_some_and(|m| matches!(m["role"].as_str(), Some("user" | "tool")))
+            })
         {
             if let Some(segment) = row["segments"].as_array().and_then(|a| a.last()) {
                 prompt["tokens"] = segment["tokens"].clone();

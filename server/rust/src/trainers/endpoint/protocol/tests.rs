@@ -328,3 +328,30 @@ fn inkling_followup_omitting_a_name_selects_only_a_unique_choice() {
     assert_eq!(request["prompts"][0]["continue"]["tokens"], json!(["José"]));
     assert_eq!(t.messages[1]["name"], "José");
 }
+
+#[test]
+fn inkling_longest_named_history_and_assistant_prefill() {
+    let messages = json!([
+        {"role":"user","content":"Hi"}, {"role":"assistant","content":"same"},
+        {"role":"user","content":"next"}, {"role":"assistant","content":"extended"},
+        {"role":"user","content":"more"}
+    ]);
+    let mut t =
+        turn_with_template(Protocol::Chat, json!({"messages":messages}), "inkling2@1").unwrap();
+    let mut long = json!({"messages": &t.messages[..4], "tools":t.tools,
+                         "finish_reason":"done","segments":[{"tokens":[4]}]});
+    long["messages"][1]["name"] = json!("Ada");
+    let short = json!({"messages": &t.messages[..2], "tools":t.tools,
+                     "finish_reason":"done","segments":[{"tokens":[2]}]});
+    let mut named = short.clone();
+    named["messages"][1]["name"] = json!("José");
+    let mut history = History::from_rows(vec![short, named, long]);
+    let req = history.prepare(&mut t, true);
+    assert_eq!(req["prompts"][0]["continue"]["tokens"], json!([4]));
+    assert_eq!(t.messages[1]["name"], "Ada");
+    t.messages[1].as_object_mut().unwrap().remove("name");
+    t.messages[4]["role"] = json!("assistant");
+    let prefill = history.prepare(&mut t, true);
+    assert!(prefill["prompts"][0]["continue"].is_null());
+    assert_eq!(prefill["prompts"][0]["messages"][1]["name"], "Ada");
+}
