@@ -162,6 +162,8 @@ pick, _ := router.Select(ctx, messages, nil)                                   /
 
 Configuration resolves in standard order: client options (`grad.NewClient(grad.WithBaseURL(...), grad.WithAPIKey(...), grad.WithProfile(...))`) → `GRADIATED_PROFILE` → `GRADIATED_API_KEY`/`GRADIATED_BASE_URL` → `default` profile of `$XDG_CONFIG_HOME/gradiated/config.json` → `https://api.gradiated.com`.
 
+The SDK follows the CLI and ignores relative `XDG_CONFIG_HOME` values. Set an absolute path or pass `grad.WithConfigFile` to read API keys from a specific file.
+
 Run `grad login` once and keep `grad` on your PATH. `grad.NewClient()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
 
 Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file.

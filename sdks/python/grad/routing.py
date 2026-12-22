@@ -30,7 +30,8 @@ from ._errors import GradError
 from ._router_input import RouterFormat, RouterHistory, RouterObject, normalize_router_input
 from .contracts import Contract, ContractCheck, ContractMismatch, contract_from_version
 from .deployed import (
-    MAX_METADATA_IN_FLIGHT, ModelRef, Slots, Usage, cloud_identity, inference_headers, system_one_latency, system_one_request_id, timed_request,
+    MAX_METADATA_IN_FLIGHT, ModelRef, Slots, Usage, cloud_identity, inference_headers,
+    require_inference_key, system_one_latency, system_one_request_id, timed_request,
 )
 
 if TYPE_CHECKING:
@@ -73,7 +74,7 @@ GENERATION_ID_HEADER = "x-gradiated-generation-id"
 
 
 class RouterError(GradError):
-    """A router call failed; raised by :meth:`Router.select` only with ``strict=True``."""
+    """A router call failed or requires a workspace API key."""
 
 
 class _HTTPStatusError(RouterError):
@@ -202,9 +203,10 @@ class Router:
         (``INFO_LOAD_TIMEOUT``), refreshed every 5 minutes while the cached copy keeps serving.
         Passing ``candidates`` to the handle makes every call a single round trip. ``timeout``
         (seconds, default the router's) bounds selection. With no known fallback the first
-        metadata lookup gets up to five seconds before that timer starts. On any failure it
-        returns the router's ``fallback`` with ``fallback=True`` and logs a warning;
-        ``strict=True`` raises :class:`RouterError` instead. The fallback is always one this call
+        metadata lookup gets up to five seconds before that timer starts. A training login
+        without a workspace API key raises :class:`RouterError` with code ``api_key_required``.
+        On service failures the router returns its ``fallback`` with ``fallback=True`` and logs a
+        warning. With ``strict=True`` it raises :class:`RouterError` instead. The fallback is always one this call
         allows: ``fallback`` if given, else the router's, else (when ``candidates`` leaves the
         router's out, as in a provider outage) the first of ``candidates``.
         """
@@ -225,6 +227,8 @@ class Router:
         explicit = _model_id(fallback) if fallback is not None else None
         chosen = _call_fallback(explicit, self.fallback, offered) if (explicit is not None or self.fallback is not None) else None
         per_call = _positive(timeout if timeout is not None else self.timeout, "timeout")
+        # Missing inference credentials are a configuration error, even with a fallback.
+        require_inference_key(self._client, RouterError)
         if chosen is None:
             # No fallback known yet: the first metadata load (the trained fallback) gets its own
             # budget before selecting, so failing open never has nothing to fall back to.
@@ -275,6 +279,7 @@ class Router:
         after the router rejects a request; ``refresh=True`` re-reads).
 
         Logs a warning when the trained fallback differs from this handle's ``fallback``."""
+        require_inference_key(self._client, RouterError)
         if refresh:
             with self._lock:
                 self._info = None

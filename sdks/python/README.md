@@ -244,6 +244,8 @@ A confirmed helper has 65 seconds to finish. Other callers can wait up to 70 sec
 
 If a local I/O operation fails or the CLI reports a temporary outage during renewal, the SDK can reuse an existing grant until five seconds before expiry. A 401 or an explicit CLI refusal stops reuse immediately.
 
+If the client has only a training login, `router.select()` raises `RouterError` with code `api_key_required` even when you provide a fallback. Set `GRADIATED_API_KEY` before creating the client.
+
 When the router has no known fallback, its first `select()` can spend up to five seconds loading metadata before the selection timer starts. Pass `fallback=` to skip that initial wait.
 
 ## Errors

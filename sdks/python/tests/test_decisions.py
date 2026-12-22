@@ -144,9 +144,20 @@ class DecideTests(unittest.TestCase):
                 with self.assertRaisesRegex(grad.DeployedModelError, "workspace API key"):
                     triage.versions()
                 pool.assert_not_called()
-                router = sdk.router("acme/support-router", fallback="a", candidates=["a", "b"])
-                with self.assertRaisesRegex(grad.RouterError, "GRADIATED_API_KEY"):
-                    router.select([{"role": "user", "content": "hello"}], strict=True)
+                routers = [
+                    sdk.router("acme/support-router", fallback="a", candidates=["a", "b"]),
+                    sdk.router("support-router", fallback="a"),
+                    sdk.router("support-router"),
+                ]
+                with mock.patch("grad.routing._executor") as router_pool:
+                    for router in routers:
+                        for strict in (False, True):
+                            with self.assertRaisesRegex(grad.RouterError, "GRADIATED_API_KEY") as error:
+                                router.select([{"role": "user", "content": "hello"}], strict=strict)
+                            self.assertEqual(error.exception.code, "api_key_required")
+                        with self.assertRaisesRegex(grad.RouterError, "workspace API key"):
+                            router.info()
+                    router_pool.assert_not_called()
                 self.assertFalse(cloud.seen)
                 self.assertEqual(login.token(), "grada_old")
                 helper.assert_not_called()

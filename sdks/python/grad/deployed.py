@@ -24,7 +24,7 @@ from urllib.parse import quote
 
 import httpx
 
-from ._errors import GradAPIError
+from ._errors import GradAPIError, GradError
 from ._transport import RETRY_STATUSES
 from .contracts import Contract, ContractCheck, ContractMismatch, DeployedModelError, contract_from_version
 from .deploy import ModelVersion
@@ -160,15 +160,15 @@ class Slots:
             return self._used
 
 
-def _require_inference_key(client: Grad) -> None:
+def require_inference_key(client: Grad, error_type: type[GradError] = DeployedModelError) -> None:
     if client._transport.uses_training_login():
-        raise DeployedModelError(
+        raise error_type(
             "Inference requires a workspace API key. Set GRADIATED_API_KEY.", code="api_key_required",
         )
 
 
 def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
-    _require_inference_key(client)
+    require_inference_key(client)
     return client._transport._headers(
         accept="application/json", content_type="application/json" if payload is not None else None, extra=None, auth=True,
     )
@@ -550,7 +550,7 @@ class DeployedModel:
     def versions(self, *, timeout: float | None = None) -> list[ModelVersion]:
         """The model's versions, newest first."""
         deadline = self._deadline(timeout)
-        _require_inference_key(self._client)
+        require_inference_key(self._client)
         # Each network request has its own cutoff. The outer wait also
         # covers JSON decoding and conversion of a large version history.
         pending = executor(versions=True).submit(self._load_versions, deadline)
@@ -614,7 +614,7 @@ class DeployedModel:
 
     def _current_contract(self, deadline: float) -> Contract:
         # A busy worker pool must never turn a credential error into a decision fallback.
-        _require_inference_key(self._client)
+        require_inference_key(self._client)
         with self._lock:
             cached = self._contract
             if cached is not None and time.monotonic() - cached[1] < CONTRACT_TTL:
