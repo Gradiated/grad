@@ -301,6 +301,7 @@ class CliLogin:
                 _locked(self._lock, save)
         except _login_cli.UsageError:
             pending.error = _login_cli.USAGE_ERROR
+            self._mark_transient(pending)
         except Exception:
             # The helper handles credentials. Never forward its exception or
             # traceback to a caller, a shared Future, or threading.excepthook.

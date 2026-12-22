@@ -92,8 +92,8 @@ export class CliLogin {
   private async discoverCli(cwd: string, libraries: NodeJS.ProcessEnv): Promise<string> {
     const { execFile } = await import("node:child_process");
     const env = process.platform === "win32"
-      ? { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot }
-      : { PATH: process.env.PATH ?? "", ...libraries };
+      ? { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE }
+      : { PATH: process.env.PATH ?? "", HOME: process.env.HOME, ...libraries };
 
     return new Promise((resolve, reject) => {
       const child = execFile(process.execPath, ["--input-type=module", "-", process.platform], { cwd, env, windowsHide: true }, (error, path) => {

@@ -134,6 +134,40 @@ func TestRenewalFallback(t *testing.T) {
 	}
 }
 
+func TestLoginFromHomeAndRoot(t *testing.T) {
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{home, bin} {
+		if err := os.WriteFile(filepath.Join(dir, "grad"), nil, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Chdir("/")
+	check := func(path string) {
+		t.Helper()
+		got, err := findLoginCLI(path, false, os.Stat)
+		if err != nil || got != filepath.Join(bin, "grad") {
+			t.Fatalf("nested CLI lookup: %q, %v", got, err)
+		}
+	}
+	check(bin)
+	t.Chdir(home)
+	check(".:" + home + ":" + bin)
+	if err := os.Mkdir(".git", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findLoginCLI(bin, false, os.Stat); err == nil {
+		t.Fatal("found a checkout-local helper")
+	}
+}
+
 func TestLoginBeforeConfirmation(t *testing.T) {
 	root := t.TempDir()
 	checkout := filepath.Join(root, "checkout")

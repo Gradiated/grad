@@ -170,6 +170,29 @@ func (out *loginOutput) Write(p []byte) (int, error) {
 	return out.data.Write(p)
 }
 
+func allowsNestedInstall(cwd os.FileInfo) bool {
+	dir, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	if filepath.Dir(dir) != dir || strings.HasPrefix(filepath.VolumeName(dir), `\`) {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return false
+		}
+		info, err := os.Stat(home)
+		if err != nil || !os.SameFile(info, cwd) {
+			return false
+		}
+	}
+	for _, marker := range []string{".git", "grad.toml"} {
+		if _, err := os.Lstat(filepath.Join(dir, marker)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
 // A bare executable name on Windows can stop at ErrDot before reaching
 // the installed CLI. Search absolute PATH entries without a shell or PATHEXT.
 func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, error)) (string, error) {
@@ -198,7 +221,7 @@ func findLoginCLI(path string, windows bool, stat func(string) (os.FileInfo, err
 				return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 			}
 			if os.SameFile(info, cwd) {
-				return false
+				return ancestor != dir && allowsNestedInstall(cwd)
 			}
 			if filepath.Dir(ancestor) == ancestor {
 				return true

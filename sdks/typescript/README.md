@@ -232,7 +232,7 @@ Configuration resolves in the standard order: constructor options (`new Grad({ b
 
 Run `grad login` once and keep `grad` on your PATH. `new Grad()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script. CLI login works in Node.js only.
 
-Install `grad` in a trusted, absolute PATH directory outside the working directory and its subdirectories. Links must also resolve outside that tree. On Windows the target must be an `.exe` file. The SDK runs PATH lookup in a separate Node process so it can stop a stalled network lookup. If Node requires a custom library search path on Unix, use absolute directories outside the working tree. The SDK filters library paths before starting either process.
+Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file. The SDK runs PATH lookup in a separate Node process so it can stop a stalled network lookup. If Node requires a custom library search path on Unix, use absolute directories outside the working tree. The SDK filters library paths before starting either process.
 
 When a grant has 30 seconds or less left, the next request starts a shared background renewal. Requests can keep using that grant until five seconds before expiry, including during a temporary outage. A 401 or an explicit CLI refusal stops reuse immediately. Requests without a usable grant wait for renewal.
 
@@ -240,7 +240,7 @@ A CLI login gives the SDK read and write access to datasets, runs and artifacts.
 
 Explicit API keys, environment keys and saved profile keys take precedence over login. Use `GRADIATED_API_KEY` for CI. A saved credential stays bound to its server. Local stacks still work without a Cloud login. If a local profile selects a CLI login, keep `grad` on PATH or choose a profile without a saved login.
 
-A zero or negative `timeoutMs` fails immediately without starting login or sending a request. In Node.js, the attempt timeout includes waiting for CLI login, following same-origin redirects and retrying once after a rejected login grant. If login times out before the request is sent, the SDK can retry within `maxRetries` and reuse the pending renewal. Once transmission starts, a timeout on a POST without an idempotency key ends the request.
+A zero or negative `timeoutMs` fails immediately without starting login or sending a request. Each attempt has one timeout budget across all redirect hops, including requests using API keys. For CLI login, that budget also covers waiting for the CLI and replaying once after a rejected grant. If login times out before the request is sent, the SDK can retry within `maxRetries` and reuse the pending renewal. Once transmission starts, a timeout on a POST without an idempotency key ends the request.
 
 Requests default to a 60 s per-attempt timeout (downloads and SSE streams use an idle timeout) and retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After`. A keyed `POST` reuses one `Idempotency-Key` across retries (or `{ idempotencyKey }` on creates). Redirects leaving the API origin are refused.
 

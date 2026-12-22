@@ -12,13 +12,33 @@ export const createLookup = async (
   const { realpath, stat } = fs;
   const identity = await stat(cwd, { bigint: true });
 
+  const allowsNestedInstall = async (): Promise<boolean> => {
+    const home = process.platform === "win32" ? process.env.USERPROFILE : process.env.HOME;
+    if (dirname(cwd) !== cwd || cwd.startsWith("\\\\")) {
+      if (!home || !isAbsolute(home)) return false;
+      const user = await stat(home, { bigint: true });
+      if (user.dev !== identity.dev || user.ino !== identity.ino) return false;
+    }
+    for (const marker of [".git", "grad.toml"]) {
+      try {
+        await fs.lstat(join(cwd, marker));
+        return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      }
+    }
+    return true;
+  };
+
   // Separate shares can expose the same directory under unrelated names.
   const outsideCheckout = async (dir: string, canonical: boolean): Promise<boolean> => {
     let ancestor = dir;
     for (;;) {
       try {
         const current = await stat(ancestor, { bigint: true });
-        if (current.dev === identity.dev && current.ino === identity.ino) return false;
+        if (current.dev === identity.dev && current.ino === identity.ino) {
+          return ancestor !== dir && allowsNestedInstall();
+        }
       } catch (error) {
         // Restricted processes may read an installation but not its parents.
         // Only disjoint canonical paths on the same root can settle that case.

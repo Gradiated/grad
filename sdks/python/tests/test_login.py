@@ -33,6 +33,25 @@ _CONFIRM = (
 
 
 class HelperTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "Unix PATH")
+    def test_home_and_root_allow_installed_cli_but_never_cwd_or_checkout(self):
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home).resolve()
+            install = root / ".cargo/bin"
+            install.mkdir(parents=True)
+            for directory in (root, install):
+                (directory / "grad").touch(mode=0o700)
+            with patch.dict(os.environ, HOME=home, PATH=f".:{root}:{install}"):
+                for cwd in (root, Path("/")):
+                    with contextlib.chdir(cwd), self.subTest(cwd=cwd):
+                        if cwd == Path("/"):
+                            os.environ["PATH"] = str(install)
+                        self.assertEqual(_login_cli._find_cli(), str(install / "grad"))
+                with contextlib.chdir(root):
+                    (root / ".git").touch()
+                    with self.assertRaises(FileNotFoundError):
+                        _login_cli._find_cli()
+
     def test_windows_lookup_excludes_working_directory(self):
         with tempfile.TemporaryDirectory() as home:
             root = Path(home).resolve()
@@ -509,6 +528,16 @@ class HelperTests(unittest.TestCase):
                 with self.assertRaises(grad.GradConfigError):
                     login.token(rejected="grada_fixture")
 
+    def test_exit_before_confirmation_preserves_only_usable_grants(self):
+        for status in (1, 2):
+            login = CliLogin("https://training.example", "work", "fixture-session")
+            login._args = ["-c", f"raise SystemExit({status})"]
+            login._save(("grada_old", 25), time.monotonic())
+            with self.subTest(status=status), patch("grad._login_cli._find_cli", return_value=sys.executable):
+                self.assertEqual(login.token(), "grada_old")
+                with self.assertRaises(grad.GradConfigError):
+                    login.token(rejected="grada_old")
+
     def test_older_cli_failure_explains_how_to_upgrade(self):
         login = CliLogin("https://training.example", "work", "fixture-session")
         popen = subprocess.Popen
@@ -546,13 +575,13 @@ class HelperTests(unittest.TestCase):
         with patch("grad._login_cli._find_cli", return_value=sys.executable), patch(
             "grad._login_cli.subprocess.Popen"
         ) as popen, patch("grad._login_cli._read_output", return_value=b""):
-            popen.return_value.returncode = 1
-            # A replaced or removed profile also produces this status.
-            login._save(("grada_old", 300), time.monotonic() - 280)
-            with self.assertRaises(grad.GradConfigError) as failed:
-                login.token()
-            self.assertNotIn("upgrade", str(failed.exception))
-            self.assertIn("grad login", str(failed.exception))
+            for status in (1, 2):
+                popen.return_value.returncode = status
+                login._save(("grada_old", 300), time.monotonic() - 280)
+                with self.subTest(status=status), self.assertRaises(grad.GradConfigError) as failed:
+                    login.token()
+                self.assertNotIn("upgrade", str(failed.exception))
+                self.assertIn("grad login", str(failed.exception))
 
     def test_concurrent_callers_share_even_failed_or_short_lived_renewals(self):
         for outcome in (grad.GradConfigError("offline"), KeyboardInterrupt(), ("grada_short", 10)):

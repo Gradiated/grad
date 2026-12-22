@@ -38,6 +38,26 @@ it.skipIf(process.platform === "win32")("only launches Unix helpers installed ou
   }
 });
 
+it.skipIf(process.platform === "win32")("accepts absolute installs below home or root unless working in a project", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-home-"));
+  const bin = join(home, ".cargo", "bin");
+  try {
+    mkdirSync(bin, { recursive: true });
+    for (const dir of [home, bin]) writeFileSync(join(dir, "grad"), "", { mode: 0o700 });
+    const lookup = (cwd: string, path: string) => execFileSync(process.execPath, ["--input-type=module", "-", process.platform], {
+      input: lookupProgram, cwd, encoding: "utf8", timeout: 5000, stdio: "pipe",
+      env: { HOME: home, PATH: path },
+    });
+    const target = realpathSync.native(join(bin, "grad"));
+    expect(lookup(home, [".", home, bin].join(":"))).toBe(target);
+    expect(lookup("/", bin)).toBe(target);
+    writeFileSync(join(home, "grad.toml"), "");
+    expect(() => lookup(home, bin)).toThrow();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it("resolves the Windows helper only from absolute PATH entries outside the working directory", async () => {
   const root = mkdtempSync(join(tmpdir(), "grad-path-"));
   const cwd = join(root, "checkout");
@@ -527,7 +547,7 @@ it.skipIf(process.platform === "win32").each(["linux", "darwin"])(
       helper.stdout.write("+");
       spawn.mock.calls[1]?.[3](null, '+{"access_token":"grada_test","expires_in":300}');
       await expect(request).resolves.toBe("grada_test");
-      expect(lookupEnv).toEqual({ PATH: process.env.PATH, [name]: realpathSync.native(lib) });
+      expect(lookupEnv).toEqual({ PATH: process.env.PATH, HOME: process.env.HOME, [name]: realpathSync.native(lib) });
       const cliEnv = spawn.mock.calls[1]?.[2].env;
       expect(cliEnv[name]).toBe(realpathSync.native(lib));
       expect(cliEnv.DYLD_FALLBACK_LIBRARY_PATH).toBeUndefined();

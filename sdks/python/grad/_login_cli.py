@@ -14,7 +14,7 @@ USAGE_ERROR = (
     "If the CLI is out of date, upgrade the Grad CLI on PATH."
 )
 if os.name == "nt":
-    USAGE_ERROR += " The SDK ignores the working directory, its subdirectories and relative PATH entries on Windows."
+    USAGE_ERROR += " Use a trusted absolute PATH entry outside the working directory on Windows."
 HELPER_TIMEOUT = 65
 MAX_GRANT_SECONDS = 300
 
@@ -23,12 +23,27 @@ class UsageError(Exception):
     """The CLI rejected the invocation before contacting the server."""
 
 
+def _allows_nested_install() -> bool:
+    cwd = Path.cwd()
+    if cwd.parent != cwd or cwd.drive.startswith("\\\\"):
+        home = os.environ.get("USERPROFILE" if os.name == "nt" else "HOME")
+        if not home or not os.path.isabs(home) or not os.path.samefile(home, cwd):
+            return False
+    for marker in (".git", "grad.toml"):
+        try:
+            (cwd / marker).lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
 def _outside_checkout(directory: str, resolved: str) -> bool:
     base = Path(directory)
     for parent in (base, *base.parents):
         try:
             if os.path.samefile(os.path.join(str(parent), ""), os.curdir):
-                return False
+                return parent != base and _allows_nested_install()
         except PermissionError:
             # Only a verified, same-drive local path can disambiguate a
             # restricted ancestor. Never guess across junctions or shares.
@@ -186,7 +201,8 @@ def _wait_for_ready(child: subprocess.Popen[bytes], until: float) -> None:
         return
     if not reply and child.wait(timeout=max(0.0, until - time.monotonic())) == 2:
         raise UsageError
-    raise ValueError
+    # The helper cannot inspect the session before confirmation.
+    raise ConnectionError
 
 
 def _drain_after_interrupt(child: subprocess.Popen[bytes], until: float, *, exiting: bool) -> None:
@@ -267,8 +283,7 @@ def exchange(args: list[str], session: str, startup_deadline: float, authorize: 
             # EX_IOERR may leave a partial grant. Never decode that output.
             if child.returncode == 74 or (child.returncode == 6 and not output):
                 raise ConnectionError
-            if child.returncode == 2:
-                raise UsageError
+            # Only a pre-confirmation argument error indicates an older CLI.
             raise ValueError
     except (KeyboardInterrupt, SystemExit) as exc:
         if child is not None and confirming:

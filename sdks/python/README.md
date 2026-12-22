@@ -238,7 +238,7 @@ The HTTP options are `timeout=` (default 60 seconds per connect or read) and `ma
 
 SDK login requires the Grad CLI from 0.8.0 or later. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. Signing in again with an older CLI cannot enable SDK login. If you build from source, use the same revision for the SDK and CLI. Earlier development builds used an incompatible login handshake.
 
-Install `grad` in a trusted, absolute PATH directory outside the working directory and its subdirectories. Links must also resolve outside that tree. On Windows the target must be an `.exe` file.
+Install `grad` in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`. On Windows the target must be an `.exe` file.
 
 A confirmed helper has 65 seconds to finish. Other callers can wait up to 70 seconds for startup. Once the CLI confirms, they can wait up to 65 seconds for the exchange plus five seconds for the SDK to finish cleanup and share the result. When an ordinary request runs the CLI inline, Ctrl-C or Python `SystemExit` gives it the rest of its timeout to save the login. Allow for this delay when setting a service shutdown timeout. A third Ctrl-C, another interrupt during exit, or a `SystemExit` during that save forces a stop. If that interrupts a save you may need to run `grad login` again.
 

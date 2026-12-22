@@ -58,6 +58,24 @@ fn directory_id(path: &Path) -> std::io::Result<same_file::Handle> {
     same_file::Handle::from_path(path)
 }
 
+fn allows_nested_install(cwd: &Path, home: Option<&Path>) -> bool {
+    let local_root =
+        cwd.parent().is_none() && !cwd.as_os_str().as_encoded_bytes().starts_with(br"\\");
+    if !local_root
+        && !home.is_some_and(|path| {
+            path.is_absolute()
+                && directory_id(path).is_ok_and(|id| directory_id(cwd).is_ok_and(|here| id == here))
+        })
+    {
+        return false;
+    }
+    [".git", "grad.toml"].iter().all(|marker| {
+        cwd.join(marker)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 // Compare directory identities so aliases of the working directory count too.
 fn start_from_path<T>(
     windows: bool,
@@ -70,7 +88,11 @@ fn start_from_path<T>(
     let outside_checkout = |dir: &Path, resolved: &Path| {
         for parent in dir.ancestors() {
             match directory_id(parent) {
-                Ok(id) if id == checkout => return false,
+                Ok(id) if id == checkout => {
+                    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+                    return parent != dir
+                        && allows_nested_install(cwd, home.as_deref().map(Path::new));
+                }
                 Ok(_) => {}
                 Err(err) if parent != dir && err.kind() == std::io::ErrorKind::PermissionDenied => {
                     return cwd
@@ -273,7 +295,13 @@ impl Cache {
         else {
             return;
         };
-        match &*rx.borrow() {
+        let reply = rx.borrow();
+        // A dropped worker never published a refusal. Only an explicit
+        // send(None) invalidates the previously issued grant.
+        if !reply.has_changed() {
+            return;
+        }
+        match &*reply {
             Some(Reply::Issued { token, expires_at }) => {
                 // A shared exchange can reissue a grant after a concurrent 401.
                 let now = Instant::now();
@@ -358,7 +386,7 @@ async fn wait_for_grant(
 ) -> Result<Option<String>, String> {
     let mut joined_replacement = false;
     loop {
-        receive.changed().await.map_err(|_| ERROR.to_owned())?;
+        let received = receive.changed().await.is_ok();
         let mut cached = cache.lock().map_err(|_| ERROR.to_owned())?;
         cached.settle();
         let margin = match &*receive.borrow() {
@@ -368,6 +396,7 @@ async fn wait_for_grant(
             Some(Reply::Issued { expires_at, .. }) if Instant::now() >= *expires_at => 5,
             Some(Reply::Issued { .. }) => 0,
             Some(Reply::Unavailable) => 5,
+            None if !received => 5,
             None => return Err(ERROR.to_owned()),
         };
         if let Some(token) = cached.usable(margin) {
@@ -459,6 +488,32 @@ fn expired_replacement_preserves_usable_grant() {
     .unwrap();
     cache.settle();
     assert_eq!(cache.usable(5).as_deref(), Some("current"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dropped_worker_preserves_a_usable_grant_but_explicit_refusal_clears_it() {
+    for refusal in [false, true] {
+        let (send, receive) = watch::channel(None);
+        let cache = Mutex::new(Cache {
+            grant: Some(("cached".into(), Instant::now() + Duration::from_secs(20))),
+            pending: Some(receive.clone()),
+            ..Cache::default()
+        });
+        if refusal {
+            send.send(None).unwrap();
+        }
+        drop(send);
+        let result = wait_for_grant(&cache, receive, None).await;
+        if refusal {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().as_deref(), Some("cached"));
+        }
+        let cached = cache.lock().unwrap();
+        assert!(cached.pending.is_none());
+        assert_eq!(cached.grant.is_none(), refusal);
+    }
 }
 
 #[cfg(test)]
@@ -660,6 +715,18 @@ fn restricted_parents_require_disjoint_verified_local_paths() {
         assert!(!verified_local_install(Path::new(dir), Path::new(dir), cwd));
     }
     assert!(!verified_local_install(bin, bin, Path::new(r"C:\")));
+}
+
+#[test]
+fn nested_installs_are_allowed_only_from_home_or_root_outside_projects() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    assert!(allows_nested_install(dir, Some(dir)));
+    assert!(!allows_nested_install(dir, None));
+    #[cfg(unix)]
+    assert!(allows_nested_install(Path::new("/"), None));
+    std::fs::write(dir.join("grad.toml"), "").unwrap();
+    assert!(!allows_nested_install(dir, Some(dir)));
 }
 
 #[cfg(unix)]
