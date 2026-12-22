@@ -116,7 +116,15 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
         int(request.get("top_logprobs", 0) or 0),
         bool(request.get("prompt_logprobs", False)),
         None if not stop else tuple(stop),
+        bool(request.get("include_native_stops", False)),
     )
+
+
+def _sample_stops(engine: LoraEngine, request: dict[str, Any]) -> tuple[list[int], list[str]]:
+    ids, strings = engine.resolve_stops(request.get("stop"))
+    if request.get("include_native_stops"):
+        ids = sorted(set(ids).union(engine.stop_ids()))
+    return ids, strings
 
 
 class CheckpointExpired(RecipeDataError):
@@ -583,7 +591,7 @@ class Session:
         top_logprobs = int(request.get("top_logprobs", 0) or 0)
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
-        stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
+        stop_ids, stop_strings = _sample_stops(e, request)
         # Only grow for continuations at dispatch, when no prompt can
         # already generate. A mixed request uses the mandatory prompts' limit.
         sample_limit = e.max_len

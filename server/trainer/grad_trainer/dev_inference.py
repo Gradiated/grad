@@ -244,7 +244,7 @@ def generate(
     """(message, prompt tokens, completion tokens, finish reason) for one chat completion."""
     import torch
 
-    from .templates import decode_raw, end_of_turn_ids, parse_assistant, render_chat
+    from .templates import decode_raw, end_of_turn_ids, end_of_turn_texts, parse_assistant, render_chat
 
     rendered = render_chat(
         [{**m, "train": False} if isinstance(m, dict) else m for m in messages],
@@ -289,8 +289,11 @@ def generate(
     if stop_at is not None:
         new = new[:stop_at + 1]
     if inkling:
-        visible = new[:-1] if new and new[-1] == tok.eos_token_id and new[-1] not in native else new
-        message, parsed = parse_assistant(decode_raw(tok, visible), loaded.template_revision)
+        generic_eos = bool(new and new[-1] == tok.eos_token_id and new[-1] not in native)
+        raw = decode_raw(tok, new[:-1] if generic_eos else new)
+        if generic_eos:
+            raw += end_of_turn_texts(loaded.template_revision)[0]
+        message, parsed = parse_assistant(raw, loaded.template_revision)
         if not parsed:
             message = {"role": "assistant", "content": ""}
     else:

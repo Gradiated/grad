@@ -264,7 +264,17 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
         "inkling2@1",
     )
     .unwrap();
-    assert_eq!(batch.request["stop"], json!(["custom", 42]));
+    assert_eq!(batch.request["stop"], json!(["custom"]));
+    let stops: Vec<_> = (0..16).map(|i| format!("stop{i}")).collect();
+    let full = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"stop":stops}),
+        "inkling2@1",
+    )
+    .unwrap();
+    assert_eq!(full.request["stop"], json!(stops));
+    group["samples"][0]["parsed"] = json!(true);
+    group["samples"][0]["logprobs"] = group["samples"][0]["tokens"].clone();
     let mut bad = group["samples"][0].clone();
     bad["parsed"] = json!(false);
     bad["text"] = json!("private");
@@ -273,4 +283,12 @@ fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
     assert_eq!(result["choices"][0]["message"]["content"], "answer");
     assert_eq!(result["choices"][1]["message"]["content"], "");
     assert_eq!(batch.answers.len(), 2);
+    let mut history = History::default();
+    history.record(&batch, &json!({}), &group).unwrap();
+    assert_eq!(history.rows[0]["finish_reason"], "stop");
+    batch.request.as_object_mut().unwrap().remove("stop");
+    let mut history = History::default();
+    history.record(&batch, &json!({}), &group).unwrap();
+    assert_eq!(history.rows[0]["finish_reason"], "done");
+    assert_eq!(history.rows[1]["finish_reason"], "stop");
 }

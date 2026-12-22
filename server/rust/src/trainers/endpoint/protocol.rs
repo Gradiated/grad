@@ -64,7 +64,7 @@ pub(super) struct Turn {
     emitted: Vec<String>,
     deferred: Vec<bool>,
     starts_in_think: bool,
-    inkling: bool,
+    pub(super) inkling: bool,
 }
 
 // Normalize compatibility API spellings only. Grad-native requests stay strict.
@@ -164,18 +164,6 @@ impl Turn {
         // final parsed message can separate reasoning from answer text.
         let inkling = trainer["template_revision"] == "inkling2@1"
             || trainer["model"] == "thinkingmachines/inkling-2-mini";
-        if inkling {
-            if let (Some(stops), Some(native)) = (
-                request.get_mut("stop").and_then(Value::as_array_mut),
-                trainer["stop_token_ids"].as_array(),
-            ) {
-                for id in native {
-                    if !stops.contains(id) {
-                        stops.push(id.clone());
-                    }
-                }
-            }
-        }
         let defer = inkling
             || starts_in_think
             || request["stop"]

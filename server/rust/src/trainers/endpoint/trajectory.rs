@@ -92,7 +92,11 @@ impl History {
             );
             row["messages"] = Value::Array(messages);
             row["turns"] = (step + 1).into();
-            row["finish_reason"] = if sample["finish_reason"] == "stop" {
+            row["finish_reason"] = if sample["finish_reason"] == "stop"
+                // A custom stop can cut a channel short. Only reuse tokens
+                // when the sample can safely extend a complete turn.
+                && !(turn.inkling && (sample["parsed"] != true || turn.request["stop"].is_array()))
+            {
                 "done".into()
             } else {
                 sample["finish_reason"].clone()

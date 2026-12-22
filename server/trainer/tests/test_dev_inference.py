@@ -193,7 +193,13 @@ class ServiceTests(TorchCase):
         tokenizer.decode.return_value = "<|message_model|><|content_text|>Hi<|end_message|>"
         reply = dev_inference.Service(store, local=True).chat(
             {"model": "m", "messages": [{"role": "user", "content": "Hi"}]}, None)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "Hi")
         self.assertEqual(tokenizer.decode.call_args.args[0], [2])
+        tokenizer.encode.side_effect = [[1], [4]]
+        tokenizer.decode.return_value = "<|message_model|>Ada"
+        truncated = dev_inference.Service(store, local=True).chat(
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}]}, None)
+        self.assertEqual(truncated["choices"][0]["message"], {"role": "assistant", "content": ""})
         self.assertEqual(reply["usage"]["completion_tokens"], 2)
         self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
 

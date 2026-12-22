@@ -472,6 +472,25 @@ pub(super) enum Submission<'a> {
     Endpoint,
 }
 
+fn prepare_submission(
+    kind: &str,
+    trainer: &Value,
+    body: &mut Value,
+    submission: Submission<'_>,
+) -> Result<i64> {
+    let tokens = prepare(kind, trainer, body)?;
+    // Validate the caller's stops first. Only compatibility requests add to
+    // the tokenizer defaults, which may be unknown until the worker loads.
+    if matches!(submission, Submission::Endpoint)
+        && body["stop"].is_array()
+        && (trainer["template_revision"] == "inkling2@1"
+            || trainer["model"] == "thinkingmachines/inkling-2-mini")
+    {
+        body["include_native_stops"] = true.into();
+    }
+    Ok(tokens)
+}
+
 pub(super) async fn enqueue(
     state: &AppState,
     ws: &str,
@@ -512,7 +531,7 @@ pub(super) async fn enqueue(
     } else {
         fields.remove("seq");
     }
-    let tokens = prepare(kind, &trainer, &mut body)?;
+    let tokens = prepare_submission(kind, &trainer, &mut body, submission)?;
     if matches!(kind, "forward" | "forward_backward" | "sample") {
         state.billing.token_operation(ws).await?;
     }

@@ -33,6 +33,7 @@ of Python ints took about 48 (a 1M-example SFT dataset is held in memory for the
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -1306,7 +1307,7 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
     remaining = body
     prefix = "<|message_model|>"
     name, marker, _ = body.removeprefix(prefix).partition("<|content_")
-    if not terminated and body.startswith(prefix) and not marker and "<|" not in name:
+    if not terminated and body.startswith(prefix) and not marker and re.fullmatch(r"[A-Za-z0-9_-]{0,64}", name):
         return {**_message(""), **({"name": name} if name else {})}, True
     if not body.startswith(prefix) or not marker or "<|" in name:
         return _message(body), False
@@ -1320,7 +1321,7 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
                     "<|content_text|>", "<|content_thinking|>", "<|content_model_end_sampling|>")
         if (terminated and not end) or any(tag in value for tag in controls):
             return _message(body), False
-        if end and not value and channel == "thinking":
+        if end and not value and (channel == "thinking" or reasoning):
             return _message(body), False
         if channel == "thinking":
             reasoning = value

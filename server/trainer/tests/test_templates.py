@@ -652,7 +652,9 @@ class InklingTemplateTests(unittest.TestCase):
         self.assertEqual(parse_assistant(raw.replace("Hello", literal), revision),
                          (dict(message, content=literal), True))
         self.assertFalse(parse_assistant(raw.replace("plan", ""), revision)[1])
-        self.assertEqual(parse_assistant(raw.replace("Hello", ""), revision), (dict(message, content=""), True))
+        self.assertFalse(parse_assistant(raw.replace("Hello", ""), revision)[1])
+        for invalid in ("private generated text", "x" * 65, "Ada\n"):
+            self.assertFalse(parse_assistant("<|message_model|>" + invalid, revision)[1])
         self.assertEqual(parse_assistant("<|message_model|>Ada", revision),
                          (dict(role="assistant", name="Ada", content=""), True))
         named = raw.replace("<|message_model|>", "<|message_model|>Ada")
