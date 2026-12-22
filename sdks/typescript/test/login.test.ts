@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve, win32 } from "node:path";
 import { expect, it, vi } from "vitest";
 import { Grad } from "../src/client.js";
-import { CliLogin, windowsCli } from "../src/login.js";
+import { CliLogin } from "../src/login.js";
+import { windowsCli } from "../src/windows-lookup.js";
 import { Transport } from "../src/transport.js";
 
 it("resolves the Windows helper only from absolute PATH entries outside the working directory", async () => {
@@ -58,6 +59,7 @@ it("kills a stalled Windows lookup without launching a late helper", async () =>
   vi.useFakeTimers();
   try {
     Object.defineProperty(process, "platform", { value: "win32" });
+    vi.doMock("node:fs/promises", () => ({ readFile: async () => "/* virtual lookup module */" }));
     vi.doMock("node:child_process", () => ({ execFile: spawn }));
     const baseURL = "https://training.example";
     const login = new CliLogin(baseURL, "work", "fixture-session");
@@ -82,12 +84,32 @@ it("kills a stalled Windows lookup without launching a late helper", async () =>
     if (!lookup.killed) lookup.kill();
     Object.defineProperty(process, "platform", { value: platform });
     vi.doUnmock("node:child_process");
+    vi.doUnmock("node:fs/promises");
     vi.useRealTimers();
   }
 });
 
 const fakeChild = () => ({
   unref: vi.fn(), kill: vi.fn(), stdio: [], stdin: new PassThrough(), stdout: new PassThrough(),
+});
+
+it("stops the lookup when the package filesystem cannot supply the program", async () => {
+  const platform = process.platform;
+  const lookup = fakeChild();
+  const spawn = vi.fn().mockReturnValue(lookup);
+  try {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    vi.doMock("node:fs/promises", () => ({ readFile: async () => { throw new Error("unavailable"); } }));
+    vi.doMock("node:child_process", () => ({ execFile: spawn }));
+    const login = new CliLogin("https://training.example", "work", "fixture-session");
+    await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
+    expect(lookup.kill).toHaveBeenCalledOnce();
+    expect(spawn).toHaveBeenCalledOnce();
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+    vi.doUnmock("node:child_process");
+    vi.doUnmock("node:fs/promises");
+  }
 });
 
 it("gives the Windows helper its own startup window after a slow lookup", async () => {
@@ -98,10 +120,13 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
   vi.useFakeTimers();
   try {
     Object.defineProperty(process, "platform", { value: "win32" });
+    vi.doMock("node:fs/promises", () => ({ readFile: async () => "/* virtual lookup module */" }));
     vi.doMock("node:child_process", () => ({ execFile: spawn }));
     const login = new CliLogin("https://training.example", "work", "fixture-session");
     const request = login.token();
     await vi.waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+    expect(spawn.mock.calls[0]?.[1]).toEqual(["--input-type=module", "-"]);
+    expect(lookup.stdin.read().toString()).toContain("/* virtual lookup module */");
     await vi.advanceTimersByTimeAsync(64_900);
     spawn.mock.calls[0]?.[3](null, "C:/installed/grad.exe");
     await vi.advanceTimersByTimeAsync(200);
@@ -113,6 +138,7 @@ it("gives the Windows helper its own startup window after a slow lookup", async 
   } finally {
     Object.defineProperty(process, "platform", { value: platform });
     vi.doUnmock("node:child_process");
+    vi.doUnmock("node:fs/promises");
     vi.useRealTimers();
   }
 });

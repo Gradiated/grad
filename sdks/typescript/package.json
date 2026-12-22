@@ -22,7 +22,6 @@
   },
   "type": "module",
   "sideEffects": false,
-  "preferUnplugged": true,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

@@ -1,12 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import { GradUsageError } from "./errors.js";
+import { searchPath } from "./windows-lookup.js";
 
 const LOGIN_PHASE_MS = 65_000;
 const MAX_GRANT_SECONDS = 300;
-
-// Node workers can inherit a case-sensitive copy of the Windows environment.
-const searchPath = (env: NodeJS.ProcessEnv) =>
-  env.PATH ?? Object.entries(env).find(([key]) => key.toLowerCase() === "path")?.[1] ?? "";
 
 const unref = (child: ChildProcess) => {
   child.unref();
@@ -19,61 +16,6 @@ const stopChild = (child: ChildProcess) => {
   child.kill("SIGKILL");
   child.stdout?.destroy();
   child.stderr?.destroy();
-};
-
-// Never let Windows search the working directory for a bare executable.
-export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
-  const { realpath, stat } = await import("node:fs/promises");
-  const { dirname, isAbsolute, join, parse, relative, resolve, sep } = await import("node:path");
-  const cwd = process.cwd();
-  const identity = await stat(cwd, { bigint: true });
-
-  // Separate shares can expose the same directory under unrelated names.
-  const outsideCheckout = async (dir: string, canonical: boolean): Promise<boolean> => {
-    let ancestor = dir;
-    for (;;) {
-      try {
-        const current = await stat(ancestor, { bigint: true });
-        if (current.dev === identity.dev && current.ino === identity.ino) return false;
-      } catch (error) {
-        // Restricted processes may read an installation but not its parents.
-        // Only disjoint canonical paths on the same root can settle that case.
-        if (!canonical || ancestor === dir) return false;
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ERR_ACCESS_DENIED" && code !== "EACCES" && code !== "EPERM") return false;
-        const root = await realpath(cwd);
-        if (parse(root).root !== parse(dir).root) return false;
-        const suffix = relative(root, dir);
-        return suffix === ".." || suffix.startsWith(".." + sep);
-      }
-      const parent = dirname(ancestor);
-      if (parent === ancestor) return true;
-      ancestor = parent;
-    }
-  };
-
-  const path = searchPath(env);
-
-  for (const entry of path.split(";")) {
-    const directory = entry.replace(/^"|"$/g, "");
-    if (!isAbsolute(directory) || (process.platform === "win32" && parse(directory).root.length <= 1)) continue;
-    try {
-      const original = resolve(directory);
-      const dir = await realpath(original);
-      const target = await realpath(join(dir, "grad.exe"));
-      if (!/\.exe$/i.test(target)) continue;
-      // Check both sides of directory junctions and executable links.
-      if (original !== dir && !(await outsideCheckout(original, false))) continue;
-      if (!(await outsideCheckout(dir, true))) continue;
-      const targetDir = dirname(target);
-      if (targetDir !== dir && !(await outsideCheckout(targetDir, true))) continue;
-      // Launch the checked path even if the PATH entry or link is redirected later.
-      if ((await stat(target)).isFile()) return target;
-    } catch {
-      // Ignore missing PATH entries.
-    }
-  }
-  throw new Error("Grad CLI unavailable");
 };
 
 const loginError = () => new GradUsageError("Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.", "login_unavailable");
@@ -148,21 +90,28 @@ export class CliLogin {
 
   private async discoverWindowsCli(): Promise<string> {
     const { execFile } = await import("node:child_process");
-    const { fileURLToPath } = await import("node:url");
-    const script = fileURLToPath(new URL("./windows-lookup.js", import.meta.url));
+    const { readFile } = await import("node:fs/promises");
+    // Only the parent has access to a package manager's virtual filesystem.
+    const script = new URL("./windows-lookup.js", import.meta.url);
     const env = { PATH: searchPath(process.env), SystemRoot: process.env.SystemRoot };
 
     return new Promise((resolve, reject) => {
-      const child = execFile(process.execPath, [script], { env, windowsHide: true }, (error, path) => {
+      const child = execFile(process.execPath, ["--input-type=module", "-"], { env, windowsHide: true }, (error, path) => {
         if (error || !path || performance.now() >= deadline) reject(loginError());
         else resolve(path);
       });
       const deadline = performance.now() + LOGIN_PHASE_MS;
-      this.armTimer(() => {
+      const stop = () => {
         stopChild(child);
         reject(loginError());
-      });
+      };
+      this.armTimer(stop);
       unref(child);
+      child.stdin?.on("error", stop);
+      // Keep user-controlled paths in the environment, separate from the program.
+      void readFile(script, "utf8").then((source) => {
+        if (!child.killed) child.stdin?.end(source + "\nprocess.stdout.write(await windowsCli(process.env));");
+      }).catch(stop);
     });
   }
 
