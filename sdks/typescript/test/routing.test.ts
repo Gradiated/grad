@@ -125,6 +125,22 @@ describe("fail open", () => {
     await check(new FakeServer().on("POST", "/v1/systemone", json({ error: { message: "unknown candidate x" } }, 400)), /unknown candidate x/);
   });
 
+  it("keeps gateway api_key_required responses eligible for fallback and metadata backoff", async () => {
+    const denied = () => json({ code: "api_key_required", detail: "key rejected" }, 403);
+    await check(new FakeServer().on("POST", "/v1/systemone", denied), /HTTP 403/);
+    const metadata = new FakeServer().on("GET", "/v1/whoami", denied);
+    await check(metadata, /HTTP 403/, null);
+    expect(metadata.calls).toHaveLength(1);
+  });
+
+  it("retains normal fallback handling for an unrelated profile error", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { grad } = makeGrad(new FakeServer(), { profile: "missing", configPath: "missing/config.json" });
+    const router = grad.router("support-router", { fallback: "openai/gpt-5.5" });
+    expect(await router.select(MESSAGES)).toMatchObject(FALLBACK);
+    await expect(router.select(MESSAGES, { strict: true })).rejects.toThrow(RouterError);
+  });
+
   it("falls back on timeouts and connection errors", async () => {
     const hang = new FakeServer().on("POST", "/v1/systemone", () => new Promise<Response>(() => undefined));
     await check(hang, /timed out/, CANDIDATES, 20);

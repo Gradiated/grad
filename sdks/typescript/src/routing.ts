@@ -2,7 +2,7 @@ import { checkRouter, type Contract, type ContractCheck, ContractMismatch, contr
 import type { Core } from "./core.js";
 import { cloudIdentity, Drains, type ModelRef, parseModelRef, systemOneLatency, systemOneRequestId, type Usage, usageFrom } from "./deployed.js";
 import { routingState, type RouterInput, type RouterInputFormat } from "./routing-input.js";
-import { APIError, APITimeoutError, GradError, NotFoundError } from "./transport.js";
+import { APIError, APITimeoutError, GradError, NotFoundError, workspaceKeyError } from "./transport.js";
 
 /** Milliseconds `select` waits for the router before falling back. */
 export const DEFAULT_ROUTER_TIMEOUT_MS = 3_000;
@@ -47,7 +47,7 @@ export interface RouterSelectOptions<M extends string = string> {
   format?: RouterInputFormat | undefined;
   /** Restrict this call to some trained candidates (e.g. while a provider is down). */
   candidates?: readonly M[] | undefined;
-  /** Bounds the whole call (default the router's `timeoutMs`). */
+  /** Selection budget after initial configuration and any required fallback lookup. */
   timeoutMs?: number | undefined;
   /** Throw {@link RouterError} instead of falling back. */
   strict?: boolean | undefined;
@@ -135,6 +135,10 @@ export class Router<M extends string = string> {
     const perCall = options.candidates !== undefined ? this.subset(options.candidates) : undefined;
     const budget = positive(options.timeoutMs ?? this.timeoutMs, "timeoutMs");
     let chosen: string | undefined = options.fallback !== undefined || this.fallback !== undefined ? callFallback(options.fallback, this.fallback, perCall) : undefined;
+    // Resolve local credentials before a short selection timeout can hide a configuration error.
+    if (await withDeadline(this.#core.usesCliLogin(), Date.now() + ROUTER_INFO_LOAD_TIMEOUT_MS)) {
+      throw workspaceKeyError();
+    }
     if (chosen === undefined && this.#info === undefined) {
       // No fallback known yet: the first metadata load (the trained fallback) gets its own budget
       // before selecting, so failing open never has nothing to fall back to.
@@ -163,7 +167,6 @@ export class Router<M extends string = string> {
         deadline,
       );
     } catch (error) {
-      if (error instanceof GradError && error.code === "api_key_required") throw error;
       if (usedInfo && STALE_METADATA.has(statusOf(error))) this.#info = undefined;
       if (options.strict && error instanceof ContractMismatch) throw error;
       const why = reason(error);
@@ -242,8 +245,6 @@ export class Router<M extends string = string> {
           return info;
         },
         (error: unknown) => {
-          // A cached service failure would hide the credential error on later calls.
-          if (error instanceof GradError && error.code === "api_key_required") throw error;
           this.#failed = { reason: reason(error), at: Date.now() };
           throw error;
         },

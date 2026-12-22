@@ -63,6 +63,9 @@ export class GradError extends Error {
   }
 }
 
+export const workspaceKeyError = (): GradError =>
+  new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
+
 export interface APIErrorInit {
   status: number;
   code: string;
@@ -616,6 +619,10 @@ export class Transport implements TransportLike {
     this.random = options.random ?? Math.random;
   }
 
+  usesCliLogin(): boolean {
+    return this.#login !== undefined && !new Headers(this.#defaultHeaders).has("Authorization");
+  }
+
   toJSON(): { baseURL: string; apiKey: string | undefined } {
     return {
       baseURL: this.baseURL,
@@ -712,7 +719,7 @@ export class Transport implements TransportLike {
         const path = destination.pathname.startsWith(loginRoot) ? destination.pathname.slice(loginRoot.length) : "";
         if (spec.requiresWorkspaceKey || !path || path.startsWith("api/") || path.startsWith("v1/systemone")
           || (redirects > 0 && !allowsLoginRedirect(path))) {
-          throw new GradError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.", { code: "api_key_required" });
+          throw workspaceKeyError();
         }
       }
       if (timeoutMs <= 0) throw timeoutError();

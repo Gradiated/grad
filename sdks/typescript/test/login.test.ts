@@ -735,6 +735,16 @@ it.skipIf(process.platform === "win32")("renews a CLI login at expiry and once o
     }) as typeof globalThis.fetch;
     writeFileSync(join(home, "exchange"), "guard");
     const client = new Grad({ fetch, maxRetries: 0 });
+    // Advance past the selection timeout while the first profile read is still pending.
+    vi.useFakeTimers();
+    try {
+      const cold = client.router("model", { fallback: "a", timeoutMs: 1 });
+      const selection = cold.select([{ role: "user", content: "hello" }]);
+      vi.advanceTimersByTime(2);
+      await expect(selection).rejects.toMatchObject({ code: "api_key_required" });
+    } finally {
+      vi.useRealTimers();
+    }
     expect((await client.config()).apiKeySource).toBe("login");
     for (const router of [
       client.router("acme/model", { fallback: "a", candidates: ["a", "b"] }),
