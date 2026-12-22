@@ -82,6 +82,21 @@ fn endpoint_effort(protocol: Protocol, body: &Value) -> Result<Option<&str>> {
     }
 }
 
+// Messages drops empty thinking blocks and Chat clients may omit them.
+// A bare closing tag is literal. Leave paired inline reasoning and explicit
+// reasoning fields alone, including in caller-authored few-shot examples.
+pub(super) fn normalize_inkling_literal(message: &mut Value) {
+    if message["role"] == "assistant"
+        && message["reasoning_content"].is_null()
+        && message["reasoning"].is_null()
+        && message["content"]
+            .as_str()
+            .is_some_and(|s| s.contains("</think>") && !s.contains("<think>"))
+    {
+        message["reasoning_content"] = json!("");
+    }
+}
+
 impl Turn {
     pub fn new(
         protocol: Protocol,
@@ -164,19 +179,9 @@ impl Turn {
         // final parsed message can separate reasoning from answer text.
         let inkling = trainer["template_revision"] == "inkling2@1"
             || trainer["model"] == "thinkingmachines/inkling-2-mini";
-        // Messages omits empty thinking blocks. Restore the marker that keeps
-        // literal closing tags in an Inkling answer when replaying the reply.
-        if inkling && protocol == Protocol::Messages {
+        if inkling {
             for message in &mut messages {
-                if message["role"] == "assistant"
-                    && message["reasoning_content"].is_null()
-                    && message["reasoning"].is_null()
-                    && message["content"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("</think>"))
-                {
-                    message["reasoning_content"] = json!("");
-                }
+                normalize_inkling_literal(message);
             }
         }
         let defer = inkling

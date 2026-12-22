@@ -357,6 +357,44 @@ fn inkling_chat_replay_restores_only_empty_reasoning() {
 }
 
 #[test]
+fn inkling_preserves_inline_thinking_and_normalizes_literal_replays() {
+    for protocol in [Protocol::Chat, Protocol::Messages] {
+        let user = json!({"role":"user","content":"Hi"});
+        let make = |msg: Value| {
+            turn_with_template(protocol, json!({"messages":[user,msg,user]}), "inkling2@1").unwrap()
+        };
+        let inline = json!({"role":"assistant","content":"<think>plan</think>answer"});
+        assert_eq!(make(inline.clone()).messages[1], inline);
+        let literal = json!({"role":"assistant","content":"use </think> tags"});
+        let row = |msg: Value| json!({"messages":[user,msg],"tools":null,"finish_reason":"done","segments":[{"tokens":[42]}]});
+        let mut t = make(literal.clone());
+        assert_eq!(t.messages[1]["reasoning_content"], "");
+        let mut old = History::from_rows(vec![row(literal.clone())]);
+        let request = old.prepare(&mut t, true);
+        assert_eq!(
+            request["prompts"][0]["continue"]["messages"][1]["reasoning_content"],
+            ""
+        );
+        let named = |name: &str| {
+            row(
+                json!({"role":"assistant","name":name,"content":"use </think> tags","reasoning_content":""}),
+            )
+        };
+        let mut tied = History::from_rows(vec![named("Ada"), named("Sam")]);
+        let request = tied.prepare(&mut t, true);
+        assert_eq!(
+            request["prompts"][0]["messages"][1]["reasoning_content"],
+            ""
+        );
+        assert!(t.messages[1].get("name").is_none());
+        t.messages[1]["name"] = Value::Null;
+        let mut unique = History::from_rows(vec![named("Ada")]);
+        assert!(unique.prepare(&mut t, true)["prompts"][0]["continue"].is_null());
+        assert!(t.messages[1]["name"].is_null());
+    }
+}
+
+#[test]
 fn inkling_named_reply_survives_history() {
     let mut t = turn_with_template(
         Protocol::Chat,

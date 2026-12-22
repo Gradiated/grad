@@ -30,13 +30,19 @@ fn matches_inkling_replay((stored, sent): (&Value, &Value)) -> bool {
     // Clients can omit the display name and the empty channel used to
     // disambiguate literal </think> text. Never infer nonempty reasoning.
     let mut replay = sent.clone();
-    if replay["name"].is_null() && stored["name"].is_string() {
+    if replay.get("name").is_none() && stored["name"].is_string() {
         replay["name"] = stored["name"].clone();
     }
     if replay["reasoning_content"].is_null() && stored["reasoning_content"] == "" {
         replay["reasoning_content"] = json!("");
     }
-    replay == *stored
+    if replay == *stored {
+        return true;
+    }
+    // Older rows can predate the empty literal-answer marker.
+    let mut prior = stored.clone();
+    protocol::normalize_inkling_literal(&mut prior);
+    replay == prior
 }
 
 impl History {
@@ -97,7 +103,10 @@ impl History {
                 .map(|(_, i)| i);
         } else if let Some(i) = matched.filter(|_| !best.1) {
             let prior = self.rows[i]["messages"].as_array().unwrap();
-            turn.messages[..prior.len()].clone_from_slice(prior);
+            for (sent, stored) in turn.messages.iter_mut().zip(prior) {
+                sent.clone_from(stored);
+                protocol::normalize_inkling_literal(sent);
+            }
         }
         let mut prompt = json!({"messages":turn.messages,"thinking":turn.thinking});
         if let Some(effort) = &turn.reasoning_effort {
