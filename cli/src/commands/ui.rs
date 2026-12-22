@@ -291,8 +291,10 @@ async fn newest_listed_trainer(
             ) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        for t in page.data {
+        for t in &page.data {
             check_view_project(project_id, t.project_id.as_deref())?;
+        }
+        for t in page.data {
             if let Some(run_at) = older_than {
                 if cmp_created_newest_first(&t.created_at, run_at) == std::cmp::Ordering::Greater {
                     return Ok(None);
@@ -321,7 +323,16 @@ fn check_view_project(expected: Option<&str>, actual: Option<&str>) -> CliResult
 async fn newest_run_or_trainer(ctx: &Ctx, c: &Client) -> CliResult<ResolvedTarget> {
     let selected = super::projects::listing_selection(ctx, None)?;
     let project = super::projects::listing_project_id(ctx, c, selected.as_deref(), false).await?;
-    let project_id = project.as_deref();
+    match latest_in_project(c, project.as_deref()).await {
+        Err(e) if project.is_some() && e.code == "project_filter_unsupported" => {
+            ctx.out.warn("The server did not honor the project filter. Opening the latest run across all projects.");
+            latest_in_project(c, None).await
+        }
+        result => result,
+    }
+}
+
+async fn latest_in_project(c: &Client, project_id: Option<&str>) -> CliResult<ResolvedTarget> {
     let run = c
         .runs()
         .list_in_project(&RunFilter::default(), &newest_only(), project_id)
@@ -337,6 +348,12 @@ async fn newest_run_or_trainer(ctx: &Ctx, c: &Client) -> CliResult<ResolvedTarge
     match (run, trainer) {
         (_, Some(t)) => Ok(ResolvedTarget::Trainer(Box::new(t))),
         (Some(r), None) => Ok(ResolvedTarget::Run(Box::new(r))),
+        (None, None) if project_id.is_some() => Err(CliError::new(
+            EXIT_NOT_FOUND,
+            "run_not_found",
+            "No runs in the selected project yet",
+        )
+        .hint("Use `grad runs list --all-projects` to see runs in other projects.".to_string())),
         (None, None) => Err(none_yet(
             "run_not_found",
             "runs",

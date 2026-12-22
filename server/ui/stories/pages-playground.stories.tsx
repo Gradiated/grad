@@ -25,3 +25,11 @@ export const CompareAB: Story = {
   name: "Compare A/B Mode",
   args: { path: "/playground?checkpoint=ckpt_400&compare=1" },
 };
+
+export const MultipleProjects: Story = {
+  args: {
+    routes: workspace({
+      "GET /v1/projects": { projects: [{ id: "p1", name: "Research" }, { id: "p2", name: "Evaluation" }] },
+    }),
+  },
+};

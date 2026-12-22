@@ -332,6 +332,20 @@ describe("playground & checkpoint editor pure helpers", () => {
 });
 
 describe("interactive checkpoint chat playground", () => {
+  it("lets a write-only user enter a project without listing it", async () => {
+    const { container, server } = await boot({
+      "GET /v1/projects": () => problem(403, "forbidden"),
+      "POST /v1/trainers": () => json(SAMPLE_TRAINER("trn_manual", { status: "ready" }), 201),
+    }, "/playground?model=qwen/qwen3-8b");
+
+    await waitFor(() => expect(container.querySelector("input#pg-project")).toBeTruthy());
+    await typeField(container.querySelector("#pg-project"), "  Research  ");
+    await click(byText(container, "button", "Start Session"));
+    await waitFor(() => expect(container.querySelector("[data-status='ready']")).toBeTruthy());
+    const request = server.calls.find((c) => c.path === "/v1/trainers" && c.method === "POST");
+    expect(JSON.parse(request!.body!)).toMatchObject({ project: "Research" });
+  });
+
   it("starts a mode:sample session from ?checkpoint=, polls until ready, chats with logprob inspector, attaches image/WAV, and closes session", async () => {
     const createdBodies: Record<string, unknown>[] = [];
     const sampleBodies: Record<string, unknown>[] = [];
@@ -340,6 +354,7 @@ describe("interactive checkpoint chat playground", () => {
 
     const { container } = await boot(
       {
+        "GET /v1/projects": { projects: [{ id: "p1", name: "Only project" }] },
         "POST /v1/trainers": ({ body }: { body?: string }) => {
           createdBodies.push(JSON.parse(body ?? "{}") as Record<string, unknown>);
           return json(SAMPLE_TRAINER("trn_pg_a", { status: "queued", from_checkpoint: "ckpt_trn_live_001", usage: { tokens: 0, cost_usd: 0, sampled_tokens: 0 } }), 201);
@@ -381,7 +396,7 @@ describe("interactive checkpoint chat playground", () => {
     // Start Session opens a mode: "sample" trainer and polls queued -> loading -> ready.
     await click(byText(container, "button", "Start Session"));
     await waitFor(() => expect(container.querySelector("[data-status='ready']")).toBeTruthy(), 4000);
-    expect(createdBodies[0]).toMatchObject({ mode: "sample", from_checkpoint: "ckpt_trn_live_001", max_cost_usd: 1, idle_timeout_s: 300 });
+    expect(createdBodies[0]).toMatchObject({ mode: "sample", project: "Only project", from_checkpoint: "ckpt_trn_live_001", max_cost_usd: 1, idle_timeout_s: 300 });
 
     // Attach a valid image and reject an unsupported file.
     const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
@@ -451,12 +466,13 @@ describe("interactive checkpoint chat playground", () => {
   });
 
   it("supports side-by-side Compare A/B mode sending to both Target A and Target B in parallel", async () => {
-    let created = 0;
+    const projects: string[] = [];
     const { container } = await boot(
       {
+        "GET /v1/projects": { projects: [{ id: "p1", name: "First" }, { id: "p2", name: "Research" }] },
         "POST /v1/trainers": ({ body }: { body?: string }) => {
-          created += 1;
-          const b = JSON.parse(body ?? "{}") as { name?: string; model?: string };
+          const b = JSON.parse(body ?? "{}") as { name?: string; model?: string; project: string };
+          projects.push(b.project);
           const id = b.name === "playground-b" ? "trn_ab_b" : "trn_ab_a";
           return json(SAMPLE_TRAINER(id, { status: "ready", model: b.model ?? "qwen/qwen3-8b", name: b.name ?? id }), 201);
         },
@@ -473,6 +489,13 @@ describe("interactive checkpoint chat playground", () => {
     // Eval-only catalog model is listed and tagged.
     expect(container.textContent).toContain("qwen/qwen3-32b-eval (eval-only)");
 
+    const picker = container.querySelector<HTMLSelectElement>("#pg-project")!;
+    expect(picker.value).toBe("");
+    expect(byText(container, "button", "Start Session")?.hasAttribute("disabled")).toBe(true);
+    await typeField(container.querySelector("#pg-prompt"), "Hello");
+    expect(byText(container, "button", /^Send$/)?.hasAttribute("disabled")).toBe(true);
+    await selectVal(picker, "Research");
+
     // Enable Compare A/B mode.
     await click(byText(container, "button", "Compare A/B"));
     await waitFor(() => expect(container.querySelector('select[aria-label="Target B model"]')).toBeTruthy());
@@ -485,7 +508,8 @@ describe("interactive checkpoint chat playground", () => {
       expect(container.textContent).toContain("Reply from model A");
       expect(container.textContent).toContain("Reply from eval-only model B");
     }, 4000);
-    expect(created).toBe(2);
+    expect(projects).toEqual(["Research", "Research"]);
+    expect(picker.disabled).toBe(true);
 
     // Explicit Close Session button closes Target A.
     await click(byText(container, "button", "Close Session"));
@@ -1010,6 +1034,7 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
     const store = { get: () => liveSecret, set: () => {}, clear: () => {} };
     history.replaceState(null, "", "/playground");
     const srv = fakeServer({
+      "GET /v1/projects": { projects: [{ id: "p1", name: 'Team "A"' }] },
       "GET /v1/runs": { data: [], next_cursor: null },
       "GET /v1/base-models": { data: BASE_MODELS },
       "GET /v1/artifacts": { data: [LORA_ARTIFACT], next_cursor: null },
@@ -1033,6 +1058,7 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
     vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: async (s: string) => { copied.push(s); } } });
     await click(byText(m.container, ".page-header button", "Copy as Python"));
     await waitFor(() => expect(copied).toHaveLength(1));
+    expect(copied[0]).toContain('with grad.Grad(project="Team \\"A\\"") as client:');
     expect(copied[0]).toContain("client.open_sampler(");
     expect(copied[0]).toContain("LoRA rank 8");
     expect(copied[0]).not.toContain(liveSecret);

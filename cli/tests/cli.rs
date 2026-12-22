@@ -5092,6 +5092,44 @@ fn view_latest_respects_the_linked_project_for_both_run_kinds() {
 }
 
 #[test]
+fn view_latest_distinguishes_empty_projects_from_unsupported_filters() {
+    let sb = Sandbox::new("view-project-fallback");
+    for empty in [true, false] {
+        let srv = MockServer::start(move |r| match r.path() {
+            "/v1/whoami" => Reply::json(
+                200,
+                json!({"workspace_id":"ws_cli", "auth_kind":"api_key", "deployment_mode":"self-hosted"}),
+            ),
+            "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp"}]})),
+            "/v1/runs" if !r.query().contains("project_id=p") => {
+                let mut row = run_obj("run_newest", "managed", "running");
+                row["created_at"] = "2026-12-03T00:00:00Z".into();
+                Reply::json(200, json!({"data":[row], "next_cursor":null}))
+            }
+            "/v1/trainers" if !empty => {
+                let mut row = trainer_obj("trn_other", "interactive", "ready");
+                row["created_at"] = "2026-12-01T00:00:00Z".into();
+                Reply::json(200, json!({"data":[row], "next_cursor":null}))
+            }
+            "/v1/runs" | "/v1/trainers" => Reply::json(200, json!({"data":[], "next_cursor":null})),
+            _ => Reply::problem(404, "not_found", "no route"),
+        });
+        let mut cmd = sb.grad(Some(&srv.url));
+        cmd.env("GRAD_PROJECT", "Exp");
+        let result = run(cmd, &["runs", "view", "latest", "--no-open"]);
+        if empty {
+            expect(&result, 4);
+            assert!(result.stderr.contains("selected project"));
+            assert!(result.stderr.contains("--all-projects"));
+        } else {
+            expect(&result, 0);
+            assert!(result.stderr.contains("did not honor the project filter"));
+            assert!(result.stdout.contains("/runs/run_newest"));
+        }
+    }
+}
+
+#[test]
 fn view_latest_opens_the_newest_of_each_resource_from_one_list_item() {
     let sb = Sandbox::new("view-latest");
     let url_of = |srv: &MockServer, args: &[&str]| -> String {
