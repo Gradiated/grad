@@ -1038,6 +1038,34 @@ class EvalTests(unittest.TestCase):
         self.assertIn("EvalFailures", repr(failures))
         self.assertLessEqual(max(clock.sleeps), 5)
 
+    def test_eval_wait_bounds_login_renewal_while_scoring_locally(self) -> None:
+        awaiting = fixture("python-eval-awaiting.json")
+        eid = awaiting["id"]
+        status = f"GET /v1/evals/{eid}"
+        outputs = f"{status}/outputs"
+        scores = f"POST /v1/evals/{eid}/scores"
+        for rejected in [outputs, scores]:
+            with self.subTest(rejected=rejected):
+                client, sender, _ = make_client({
+                    status: awaiting,
+                    outputs: problem(401, "unauthorized") if rejected == outputs else fixture("python-eval-outputs-page.json"),
+                    scores: problem(401, "unauthorized"),
+                })
+                login = mock.Mock()
+
+                def token(previous: str | None, *, deadline: float | None = None) -> str:
+                    self.assertIsNotNone(deadline)
+                    if previous is not None:
+                        raise TimeoutError
+                    return "grant"
+
+                login.token.side_effect = token
+                with client, mock.patch.object(client._transport, "_login_for", return_value=login), self.assertRaises(grad.WaitTimeoutError) as ctx:
+                    client.evals.wait(eid, timeout=1, rubric=self.rubric())
+                self.assertEqual(ctx.exception.resource.status, "awaiting_scores")
+                self.assertEqual(sender.paths()[-1], rejected)
+                login.reject.assert_called_once_with("grant")
+
     def test_awaiting_scores_without_rubric_is_a_clear_error(self) -> None:
         awaiting = fixture("python-eval-awaiting.json")
         client, _, _ = make_client({f"GET /v1/evals/{awaiting['id']}": json_reply(awaiting)})

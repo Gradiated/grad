@@ -178,9 +178,11 @@ def inference_headers(client: Grad, payload: bytes | None) -> dict[str, str]:
 def timed_request(
     http: httpx.Client, method: str, url: str, *, headers: Mapping[str, str], content: bytes | None, deadline: float, slots: Slots,
     attempt_timeout: float | None = None, on_unauthorized: Callable[[], bool] | None = None,
+    stream_success: bool = False,
 ) -> tuple[httpx.Response, float]:
     """One HTTP request under a hard overall ``deadline``; returns the response (body read) and
     the deadline adjusted for time spent waiting for an inference slot.
+    With ``stream_success``, the caller owns the successful response from headers onward.
 
     With an explicit ``attempt_timeout``, run a single transport attempt with that
     per-phase timeout. The deadline includes slot acquisition and there is no
@@ -300,6 +302,15 @@ def timed_request(
                     return
                 if resp.is_closed:
                     raise httpx.ReadError("Response closed before its body was read", request=resp.request)
+                if stream_success and resp.is_success:
+                    # Transfer ownership under the same lock as deadline cancellation.
+                    # A late response stays with this worker for cleanup.
+                    with lock:
+                        if not state["abandoned"] and time.monotonic() < deadline:
+                            outcome["stream"] = resp
+                        else:
+                            raise TimeoutError("timed out")
+                    return
                 body = bytearray()
                 try:
                     # iter_raw() closes on exhaustion. Keep ownership until the
@@ -322,7 +333,8 @@ def timed_request(
             finally:
                 with lock:
                     state["closing"] = True
-                resp.close()  # Fully read, the connection goes back to the pool.
+                if "stream" not in outcome:
+                    resp.close()  # Fully read, the connection goes back to the pool.
         except BaseException as exc:  # noqa: BLE001 - re-raised in the caller's thread
             outcome["error"] = exc
         finally:
@@ -350,6 +362,8 @@ def timed_request(
     if worker.is_alive():
         # The caller gives up now; the request drains if a place is free, else it stops.
         with lock:
+            if "stream" in outcome:
+                return outcome["stream"], deadline
             state["abandoned"] = True
             drain = attempt_timeout is None and not state["done"] and slots.try_drain()
             state["drain"] = drain
@@ -363,6 +377,8 @@ def timed_request(
         raise TimeoutError("timed out")
     if "error" in outcome:
         raise outcome["error"]
+    if "stream" in outcome:
+        return outcome["stream"], deadline
     return outcome["value"], deadline
 
 

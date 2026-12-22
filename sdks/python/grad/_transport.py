@@ -301,11 +301,11 @@ class Transport:
             raise GradConfigError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.")
         return self._login
 
-    def _poll_get(
-        self, url: str, headers: dict[str, str], body: bytes | None, timeout: float, deadline: float,
-        login: CliLogin | None, token: str, replay: bool,
+    def _poll_request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float, deadline: float,
+        login: CliLogin | None, token: str, replay: bool, streaming: bool,
     ) -> httpx.Response:
-        """Bound the complete exchange, including a body that never stops trickling."""
+        """Bound a poll through its body, or through headers for a live event stream."""
         from .deployed import timed_request
 
         def unauthorized() -> bool:
@@ -321,7 +321,7 @@ class Transport:
             raise PollExpired
         try:
             response, _ = timed_request(
-                self.http, "GET", url, headers=headers, content=body,
+                self.http, method, url, headers=headers, content=body, stream_success=streaming,
                 deadline=started + remaining, slots=self._poll_slots,
                 attempt_timeout=min(timeout, remaining), on_unauthorized=unauthorized,
             )
@@ -344,12 +344,9 @@ class Transport:
         streaming: bool = False,
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
-        deadline = self._poll_deadline.get() if method == "GET" else None
+        deadline = self._poll_deadline.get() if fileobj is None else None
         if deadline == float("inf"):
             deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
-        login_deadline = deadline
-        if streaming:
-            deadline = None  # The event reader enforces its own deadline without buffering the stream.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         login = self._login_for(url, headers) if auth else None
@@ -358,10 +355,10 @@ class Transport:
         attempt = 0
         while True:
             if login:
-                if login_deadline is None:
+                if deadline is None:
                     token = login.token(rejected)
                 else:
-                    remaining = login_deadline - self.clock.monotonic()
+                    remaining = deadline - self.clock.monotonic()
                     if remaining <= 0:
                         raise PollExpired
                     try:
@@ -380,8 +377,8 @@ class Transport:
                     request = self.http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(timeout))
                     resp = self.http.send(request, stream=True)
                 else:
-                    resp = self._poll_get(
-                        url, headers, body, timeout, deadline, login, token, replayable and rejected is None,
+                    resp = self._poll_request(
+                        method, url, headers, body, timeout, deadline, login, token, replayable and rejected is None, streaming,
                     )
             except httpx.TransportError as exc:
                 if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):

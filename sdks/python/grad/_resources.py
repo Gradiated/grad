@@ -1346,7 +1346,9 @@ class Runs(_Resource):
             )
 
         def status_changed(current: Run) -> None:
-            nonlocal last
+            nonlocal last, run
+            if current.status in TERMINAL_RUN_STATUSES:
+                run = current
             key = (current.status, current.phase)
             if key != last:
                 last = key
@@ -1375,7 +1377,8 @@ class Runs(_Resource):
                     if on_metric is not None and isinstance(event, MetricEvent):
                         on_metric(event.metric)
                     if isinstance(event, CompletedEvent) and event.run is not None:
-                        run = event.run
+                        if event.run.status in TERMINAL_RUN_STATUSES:
+                            run = event.run
                     elif isinstance(event, PhaseEvent) and on_status is not None:
                         try:
                             with self._client._transport.poll_deadline(deadline):
@@ -1384,7 +1387,8 @@ class Runs(_Resource):
                         except TRANSIENT:
                             pass
             except PollExpired as exc:
-                raise timed_out() from exc
+                if run is None:
+                    raise timed_out() from exc
             finally:
                 if reporter is not None:
                     reporter.close()
@@ -1874,7 +1878,12 @@ class Evals(_Resource):
 
     def score_pending(self, eval_id: str, rubric: Any) -> int:
         """Run local scorers on every output still missing their score and post them."""
-        ev = self.get(eval_id)
+        return self._score_pending(eval_id, rubric, None)
+
+    def _score_pending(self, eval_id: str, rubric: Any, deadline: float | None) -> int:
+        transport = self._client._transport
+        with transport.poll_deadline(deadline):
+            ev = self.get(eval_id)
         if ev.status != "awaiting_scores" or not ev.local_scorers:
             return 0
         scorers = h.local_scorers_for(rubric, ev.local_scorers, eval_id)
@@ -1882,7 +1891,8 @@ class Evals(_Resource):
         for name, scorer in scorers.items():
             previous: set[str] = set()
             while True:
-                outputs = self._wire.list_eval_outputs(eval_id, missing_scorer=name, limit=LIST_EVAL_OUTPUTS_LIMIT_MAX).get("data") or []
+                with transport.poll_deadline(deadline):
+                    outputs = self._wire.list_eval_outputs(eval_id, missing_scorer=name, limit=LIST_EVAL_OUTPUTS_LIMIT_MAX).get("data") or []
                 if not outputs:
                     break
                 ids = {o["id"] for o in outputs}
@@ -1901,7 +1911,8 @@ class Evals(_Resource):
                 for raw in outputs:
                     out = EvalOutput.from_api(raw, self._client)
                     batch.append({"output_id": out.id, "scorer": name, "score": scorer.score(out.trajectory(), where=f"output {out.id} ({out.model})")})
-                self.post_scores(eval_id, batch)
+                with transport.poll_deadline(deadline):
+                    self.post_scores(eval_id, batch)
                 posted += len(batch)
         return posted
 
@@ -1920,9 +1931,12 @@ class Evals(_Resource):
                 ev = None
             if ev is not None:
                 if ev.status == "awaiting_scores":
-                    if self.score_pending(eval_id, rubric):
-                        backoff.reset(poll_interval)
-                        continue
+                    try:
+                        if self._score_pending(eval_id, rubric, deadline):
+                            backoff.reset(poll_interval)
+                            continue
+                    except PollExpired:
+                        break
                 elif ev.status in TERMINAL_EVAL_STATUSES:
                     if ev.status == "failed" and raise_on_failure:
                         raise EvalFailedError(f"Eval {ev.id} ({ev.name}) failed: {ev.error or 'no error reported'}", resource=ev, error=ev.error)
