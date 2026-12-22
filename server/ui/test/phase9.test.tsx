@@ -332,7 +332,7 @@ describe("playground & checkpoint editor pure helpers", () => {
 });
 
 describe("interactive checkpoint chat playground", () => {
-  it("lets a write-only user enter a project without listing it", async () => {
+  it("leaves manual project normalization to the server when listing fails", async () => {
     const { container, server } = await boot({
       "GET /v1/projects": () => problem(403, "forbidden"),
       "POST /v1/trainers": () => json(SAMPLE_TRAINER("trn_manual", { status: "ready" }), 201),
@@ -343,7 +343,63 @@ describe("interactive checkpoint chat playground", () => {
     await click(byText(container, "button", "Start Session"));
     await waitFor(() => expect(container.querySelector("[data-status='ready']")).toBeTruthy());
     const request = server.calls.find((c) => c.path === "/v1/trainers" && c.method === "POST");
-    expect(JSON.parse(request!.body!)).toMatchObject({ project: "Research" });
+    expect(JSON.parse(request!.body!)).toMatchObject({ project: "  Research  " });
+  });
+
+  it("refreshes a stale sole project, preserves the selected name and waits for closure", async () => {
+    const first = { id: "p1", name: "Research" };
+    const second = { id: "p2", name: "Research\uFEFF" };
+    let listed = false;
+    let attempts = 0;
+    const { container, server } = await boot({
+      "GET /v1/projects": () => {
+        const projects = listed ? [first, second] : [first];
+        listed = true;
+        return json({ projects });
+      },
+      "POST /v1/trainers": () => ++attempts === 1
+        ? problem(422, "validation_error")
+        : json(SAMPLE_TRAINER("trn_project", { status: "ready" }), 201),
+      "POST /v1/trainers/trn_project/close": () => json(SAMPLE_TRAINER("trn_project", { status: "ready", closing: true })),
+      "GET /v1/trainers/trn_project": () => json(SAMPLE_TRAINER("trn_project", { status: "closed" })),
+    }, "/playground?model=qwen/qwen3-8b");
+
+    await click(byText(container, "button", "Start Session"));
+    await waitFor(() => expect(container.querySelector("#pg-project")).toBeTruthy());
+    const picker = container.querySelector<HTMLSelectElement>("#pg-project")!;
+    await selectVal(picker, second.name);
+    await click(byText(container, "button", "Start Session"));
+    await waitFor(() => expect(container.querySelector("[data-status='ready']")).toBeTruthy());
+    const requests = server.calls.filter((c) => c.path === "/v1/trainers" && c.method === "POST");
+    expect(JSON.parse(requests[0]!.body!)).not.toHaveProperty("project");
+    expect(JSON.parse(requests[1]!.body!).project).toBe(second.name);
+
+    await click(byText(container, "button", "Close Session"));
+    expect(picker.disabled).toBe(true);
+    await waitFor(() => expect(picker.disabled).toBe(false));
+    expect(container.querySelector("[data-status='closed']")).toBeTruthy();
+  });
+
+  it("unlocks project selection when changing targets cancels startup", async () => {
+    let finish!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const { container, server } = await boot({
+      "GET /v1/projects": { projects: [{ id: "p1", name: "First" }, { id: "p2", name: "Second" }] },
+      "POST /v1/trainers": () => pending,
+      "POST /v1/trainers/trn_stale/close": () => json(SAMPLE_TRAINER("trn_stale", { status: "closed" })),
+    }, "/playground?model=qwen/qwen3-8b");
+
+    const picker = container.querySelector<HTMLSelectElement>("#pg-project")!;
+    await selectVal(picker, "First");
+    await click(byText(container, "button", "Start Session"));
+    expect(picker.disabled).toBe(true);
+    await selectVal(container.querySelector<HTMLSelectElement>('select[aria-label="Target model"]'), "qwen/qwen3-32b-eval");
+    expect(picker.disabled).toBe(false);
+    await selectVal(picker, "Second");
+    await act(async () => finish(json(SAMPLE_TRAINER("trn_stale", { status: "ready" }), 201)));
+    await waitFor(() => expect(server.calls.some((c) => c.path === "/v1/trainers/trn_stale/close")).toBe(true));
+    expect(picker.value).toBe("Second");
+    expect(picker.disabled).toBe(false);
   });
 
   it("starts a mode:sample session from ?checkpoint=, polls until ready, chats with logprob inspector, attaches image/WAV, and closes session", async () => {
@@ -396,7 +452,8 @@ describe("interactive checkpoint chat playground", () => {
     // Start Session opens a mode: "sample" trainer and polls queued -> loading -> ready.
     await click(byText(container, "button", "Start Session"));
     await waitFor(() => expect(container.querySelector("[data-status='ready']")).toBeTruthy(), 4000);
-    expect(createdBodies[0]).toMatchObject({ mode: "sample", project: "Only project", from_checkpoint: "ckpt_trn_live_001", max_cost_usd: 1, idle_timeout_s: 300 });
+    expect(createdBodies[0]).not.toHaveProperty("project");
+    expect(createdBodies[0]).toMatchObject({ mode: "sample", from_checkpoint: "ckpt_trn_live_001", max_cost_usd: 1, idle_timeout_s: 300 });
 
     // Attach a valid image and reject an unsupported file.
     const fileInput = container.querySelector<HTMLInputElement>('input[type="file"]')!;
@@ -1034,7 +1091,7 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
     const store = { get: () => liveSecret, set: () => {}, clear: () => {} };
     history.replaceState(null, "", "/playground");
     const srv = fakeServer({
-      "GET /v1/projects": { projects: [{ id: "p1", name: 'Team "A"' }] },
+      "GET /v1/projects": { projects: [{ id: "p1", name: 'Team "A"' }, { id: "p2", name: "Other" }] },
       "GET /v1/runs": { data: [], next_cursor: null },
       "GET /v1/base-models": { data: BASE_MODELS },
       "GET /v1/artifacts": { data: [LORA_ARTIFACT], next_cursor: null },
@@ -1043,6 +1100,8 @@ describe("Phase 9 surfaces: trainers mode/entropy/sampled_tokens, usage sampled_
     const m = await mount(<App baseURL="http://grad.test" store={store} fetch={srv.fetch} />);
     mounted = m;
     await waitFor(() => expect(m.container.textContent).toContain("Start a conversation"));
+
+    await selectVal(m.container.querySelector<HTMLSelectElement>("#pg-project"), 'Team "A"');
 
     // Click quick-start chip "Reasoning / Math"
     await click(byText(m.container, ".pg-starters button", "Reasoning / Math"));

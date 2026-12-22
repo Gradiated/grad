@@ -608,8 +608,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
   const [compare, setCompare] = useState(() => query.get("compare") === "1");
   const [projects, setProjects] = useState<Project[] | null>();
-  const [selectedProject, setSelectedProject] = useState("");
-  const project = projects?.length === 1 ? projects[0]!.name : selectedProject.trim();
+  // Only send an explicit choice. The server infers a sole project at creation time.
+  const [project, setProject] = useState("");
+  const [projectRevision, setProjectRevision] = useState(0);
   const projectReady = projects !== undefined && (!projects || projects.length < 2 || Boolean(project));
 
   const [models, setModels] = useState<TrainableModel[]>([]);
@@ -686,20 +687,20 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   useEffect(() => {
     const ctrl = new AbortController();
     setProjects(undefined);
-    setSelectedProject("");
+    setProject("");
     void api.client.listProjects({}, { signal: ctrl.signal, timeoutMs: 5000, maxRetries: 0 }).then(
       (index) => {
         if (!ctrl.signal.aborted) setProjects(index.projects ?? null);
       },
       (error: unknown) => {
         if (ctrl.signal.aborted) return;
-        // Older servers have no project routes. A write-only token can still submit a name.
+        // Older servers have no project routes. For other failures, allow manual entry.
         const unsupported = error instanceof APIError && (error.status === 404 || error.status === 501);
         setProjects(unsupported ? [] : null);
       },
     );
     return () => ctrl.abort();
-  }, [api]);
+  }, [api, projectRevision]);
 
   // Load models, peft_lora artifacts, and unexpired checkpoints (trainer + recent runs).
   useEffect(() => {
@@ -791,13 +792,14 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     else setSlotB(updater);
   }, []);
 
-  const pollUntilReady = useCallback(
-    async (key: "A" | "B", initial: Trainer, gen: number): Promise<Trainer> => {
+  const pollSession = useCallback(
+    async (key: "A" | "B", initial: Trainer, gen: number, until: "ready" | "closed" = "ready"): Promise<Trainer> => {
       let current = initial;
       const signal = abortRef.current?.signal;
       for (let i = 0; i < 300; i++) {
         if (signal?.aborted || genRef.current[key] !== gen) return current;
-        if (current.status === "ready" || current.status === "failed" || current.status === "closed") return current;
+        if (current.status === "failed" || current.status === "closed") return current;
+        if (until === "ready" && current.status === "ready" && !current.closing) return current;
         await sleep(pollMs, signal);
         if (signal?.aborted || genRef.current[key] !== gen) return current;
         current = await api.client.getTrainer(current.id, { signal });
@@ -848,7 +850,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           seqRef.current[key] = created.nextSeq;
           setSlot(key, (s) => ({ ...s, trainer: created }));
 
-          const ready = await pollUntilReady(key, created, gen);
+          const ready = await pollSession(key, created, gen);
           if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) return null;
           setSlot(key, (s) => (s.trainer?.id === ready.id ? { ...s, trainer: ready, starting: false } : { ...s, starting: false }));
           if (ready.status === "failed") {
@@ -858,6 +860,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           return ready;
         } catch (e) {
           if (!abortRef.current?.signal.aborted && genRef.current[key] === gen) {
+            if (!project && e instanceof APIError && e.status === 422) {
+              setProjectRevision((revision) => revision + 1);
+            }
             setSlot(key, (s) => ({ ...s, starting: false, error: e }));
           }
           return null;
@@ -869,7 +874,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       });
       return run;
     },
-    [api, idleTimeoutS, maxCostUsd, pollUntilReady, project, setSlot],
+    [api, idleTimeoutS, maxCostUsd, pollSession, project, setSlot],
   );
 
   const stopStreaming = useCallback(() => {
@@ -899,16 +904,22 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       if (sendingRef.current) {
         stopStreaming();
       }
-      genRef.current[key] += 1;
+      const gen = ++genRef.current[key];
       startingRef.current[key] = null;
       const current = slotRef.current[key].trainer;
       if (!current) {
-        if (nextTarget) setSlot(key, (s) => ({ ...s, target: nextTarget, hotSwapped: false, pendingSwitch: null }));
+        setSlot(key, (s) => ({ ...s, target: nextTarget ?? s.target, starting: false, hotSwapped: false, pendingSwitch: null }));
         return;
       }
       setSlot(key, (s) => ({ ...s, closing: true, sending: false, starting: false, error: null }));
       try {
-        const closed = await api.client.closeTrainer(current.id, { abort: true });
+        const response = await api.client.closeTrainer(current.id, { abort: true });
+        if (genRef.current[key] !== gen) return;
+        setSlot(key, (s) => ({ ...s, trainer: response }));
+        const closed = await pollSession(key, response, gen, "closed");
+        if (genRef.current[key] !== gen) return;
+        if (isSessionActive(closed)) throw new Error("Session is still closing. Retry Close Session to check again.");
+
         setSlot(key, (s) => ({
           ...s,
           trainer: nextTarget ? null : closed,
@@ -919,10 +930,10 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         }));
         toast(`Closed session ${current.id}`);
       } catch (e) {
-        setSlot(key, (s) => ({ ...s, closing: false, error: e }));
+        if (genRef.current[key] === gen) setSlot(key, (s) => ({ ...s, closing: false, error: e }));
       }
     },
-    [api, setSlot, stopStreaming, toast],
+    [api, pollSession, setSlot, stopStreaming, toast],
   );
 
   const requestTargetChange = useCallback(
@@ -945,7 +956,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       } else {
         genRef.current[key] += 1;
         startingRef.current[key] = null;
-        setSlot(key, (s) => ({ ...s, target: next, trainer: null, hotSwapped: false, error: null, pendingSwitch: null }));
+        setSlot(key, (s) => ({ ...s, target: next, trainer: null, starting: false, hotSwapped: false, error: null, pendingSwitch: null }));
       }
     },
     [setSlot],
@@ -1017,11 +1028,11 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       if (!trainer || trainer.status === "closed" || trainer.status === "failed") {
         trainer = await startSession(ownerKey);
       } else if (trainer.status === "queued" || trainer.status === "loading") {
-        trainer = await pollUntilReady(ownerKey, trainer, gen);
+        trainer = await pollSession(ownerKey, trainer, gen);
       }
       return trainer;
     },
-    [pollUntilReady, startSession],
+    [pollSession, startSession],
   );
 
   const submitSampleOp = useCallback(
@@ -1327,8 +1338,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     [ensureTrainerReady, refreshTrainer, resolveSampleOp, setSlot, submitSampleOp],
   );
 
+  const closingSession = slotA.closing || (slotA.trainer?.closing && isSessionActive(slotA.trainer)) || (compare && (slotB.closing || (slotB.trainer?.closing && isSessionActive(slotB.trainer))));
   const send = useCallback(async () => {
-    if (!projectReady || sendingRef.current || uploadingAttachments) return;
+    if (!projectReady || closingSession || sendingRef.current || uploadingAttachments) return;
     const text = draft.trim();
     if (!text && attachments.length === 0) return;
 
@@ -1420,7 +1432,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         sendingRef.current = false;
       }
     }
-  }, [attachments, compare, draft, ensureTrainerReady, projectReady, refreshTrainer, resolveSampleOp, runIndependentSlot, setSlot, sharedSession, submitSampleOp, turns, uploadingAttachments]);
+  }, [attachments, closingSession, compare, draft, ensureTrainerReady, projectReady, refreshTrainer, resolveSampleOp, runIndependentSlot, setSlot, sharedSession, submitSampleOp, turns, uploadingAttachments]);
 
   const anyBusy = slotA.sending || (compare && slotB.sending);
 
@@ -1513,13 +1525,13 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         <div className="actions">
           <label htmlFor="pg-project">Project</label>
           {projects ? (
-            <select id="pg-project" className="input pg-target-select" disabled={projectLocked} value={project} onChange={(e) => setSelectedProject(e.target.value)}>
+            <select id="pg-project" className="input pg-target-select" disabled={projectLocked} value={project} onChange={(e) => setProject(e.target.value)}>
               <option value="">Choose a project</option>
               {projects.map((p) => <option key={p.id} value={p.name}>{p.name}</option>)}
             </select>
           ) : (
             <>
-              <input id="pg-project" className="input pg-target-select" disabled={projectLocked} value={selectedProject} onChange={(e) => setSelectedProject(e.target.value)} />
+              <input id="pg-project" className="input pg-target-select" disabled={projectLocked} value={project} onChange={(e) => setProject(e.target.value)} />
               <span role="status">Could not list projects. Enter a name if this workspace has several.</span>
             </>
           )}
@@ -1806,7 +1818,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
               <button
                 type="button"
                 className="btn primary"
-                disabled={!projectReady || anyBusy || uploadingAttachments || (!draft.trim() && attachments.length === 0)}
+                disabled={!projectReady || closingSession || anyBusy || uploadingAttachments || (!draft.trim() && attachments.length === 0)}
                 onClick={() => void send()}
               >
                 {anyBusy && <span className="spinner" />}
