@@ -124,6 +124,37 @@ pub fn listing_selection(ctx: &Ctx, explicit: Option<String>) -> CliResult<Optio
     }
 }
 
+pub async fn listing_project_id(
+    ctx: &Ctx,
+    c: &grad_sdk::Client,
+    selected: Option<&str>,
+    explicit: bool,
+) -> CliResult<Option<String>> {
+    let Some(name) = selected else {
+        return Ok(None);
+    };
+    let index = match c.projects().list_named(Some(name)).await {
+        Ok(index) => index,
+        Err(e) if !explicit && matches!(e.status(), 404 | 501) => {
+            ctx.out
+                .warn("This server does not support projects. Showing all runs.");
+            return Ok(None);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    match resolve(&index, name) {
+        Ok(project) => Ok(Some(project.id)),
+        Err(_) if !explicit => {
+            ctx.out.warn(format!(
+                "Project '{}' not found in this workspace. Showing all runs.",
+                sanitize_inline_text(name)
+            ));
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn link(project: &Project) -> CliResult {
     let file = Path::new("grad.toml");
     let existing = read(file, false)?;

@@ -5051,6 +5051,47 @@ fn latest_api(variant: &'static str) -> MockServer {
 }
 
 #[test]
+fn view_latest_respects_the_linked_project_for_both_run_kinds() {
+    let sb = Sandbox::new("view-project");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/whoami" => Reply::json(
+            200,
+            json!({"workspace_id":"ws_cli", "auth_kind":"api_key", "deployment_mode":"self-hosted"}),
+        ),
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp"}]})),
+        "/v1/runs" | "/v1/trainers" => {
+            let mut row = if r.path() == "/v1/runs" {
+                run_obj("run_1", "managed", "running")
+            } else {
+                trainer_obj("trn_2", "interactive", "ready")
+            };
+            row["project_id"] = if r.query().contains("project_id=p") {
+                "p"
+            } else {
+                "other"
+            }
+            .into();
+            row["created_at"] = if r.path() == "/v1/runs" {
+                "2026-12-01T00:00:00Z"
+            } else {
+                "2026-12-02T00:00:00Z"
+            }
+            .into();
+            Reply::json(200, json!({"data":[row], "next_cursor":null}))
+        }
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+    let mut cmd = sb.grad(Some(&srv.url));
+    cmd.env("GRAD_PROJECT", "Exp");
+    let result = run(cmd, &["runs", "view", "latest", "--no-open", "--json"]);
+    expect(&result, 0);
+    assert!(result.json()["data"]["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/trainers/trn_2"));
+}
+
+#[test]
 fn view_latest_opens_the_newest_of_each_resource_from_one_list_item() {
     let sb = Sandbox::new("view-latest");
     let url_of = |srv: &MockServer, args: &[&str]| -> String {
