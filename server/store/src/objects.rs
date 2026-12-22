@@ -965,6 +965,7 @@ impl Objects {
             for (name, value) in &upload.headers {
                 req = req.header(*name, value);
             }
+            let began = Instant::now();
             let send = tokio::time::timeout(
                 attempt_timeout,
                 req.body(reqwest::Body::wrap_stream(body)).send(),
@@ -975,7 +976,7 @@ impl Objects {
             match send {
                 Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
                 Ok(Ok(resp)) => {
-                    let status = resp.status();
+                    let (status, elapsed) = (resp.status(), began.elapsed());
                     let body = read_error_body(resp).await;
                     // Older S3-compatible backends without flexible checksum support
                     // return 501 Not Implemented; AWS S3 always supports SHA256.
@@ -1002,10 +1003,9 @@ impl Objects {
                         eprintln!("S3 PUT {key}: {path} changed after it was hashed ({status})");
                         return Err(blame(true, store_failed, reached));
                     }
-                    // A failed read, or a body short of or past its signed
-                    // size, is the file's failure whatever the store answered
-                    // to it, and is retried like the file's failures below.
-                    let cause = noted(&source).local_failure(size);
+                    // An answer about the body can be the file's failure, and
+                    // is retried like the file's failures below.
+                    let cause = noted(&source).answered(size, status, &body, elapsed);
                     if let Some(cause) = cause {
                         if !last {
                             continue;
@@ -1030,7 +1030,7 @@ impl Objects {
                 }
                 Ok(Err(error)) => {
                     // Retried either way. The file failed if a read did, or
-                    // if it ended short of or ran past its signed size.
+                    // if it ended short of its signed size.
                     let cause = noted(&source).local_failure(size);
                     store_failed |= cause.is_none();
                     if !last {
@@ -1162,15 +1162,43 @@ impl<S> Source<S> {
 }
 
 impl SourceState {
-    /// Why the file, not the store, failed the attempt, if it did.
+    /// Why the file, not the store, failed the attempt, if it did: a read
+    /// failed, or the file ended short of its signed size. A file that grew
+    /// still sent its signed bytes, since the client stops at the
+    /// Content-Length.
     fn local_failure(&self, size: u64) -> Option<String> {
         match &self.error {
             Some(error) => Some(error.clone()),
-            None if self.sent > size || self.ended && self.sent < size => {
+            None if self.ended && self.sent < size => {
                 Some(format!("{} of its {size} signed bytes", self.sent))
             }
             None => None,
         }
+    }
+    /// Why the file, not the store, made the store answer `status`, if it
+    /// did. Only a 400 about the body can be the file's: one refusing the
+    /// bytes it got, or a RequestTimeout after the attempt, `elapsed` long,
+    /// mostly waited on the file.
+    fn answered(
+        &self,
+        size: u64,
+        status: reqwest::StatusCode,
+        body: &str,
+        elapsed: std::time::Duration,
+    ) -> Option<String> {
+        if status != reqwest::StatusCode::BAD_REQUEST {
+            return None;
+        }
+        if BODY_MISMATCH.iter().any(|code| body.contains(code)) {
+            return self.local_failure(size);
+        }
+        if !body.contains("RequestTimeout") {
+            return None;
+        }
+        let waited = self.waited();
+        let stalled = waited > elapsed / 2;
+        let stall = || format!("it stalled for {}s", waited.as_secs());
+        self.local_failure(size).or_else(|| stalled.then(stall))
     }
     /// Time spent waiting on the file, counting a read still in progress.
     fn waited(&self) -> std::time::Duration {
@@ -1674,14 +1702,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_upload_whose_file_failed_before_the_store_answered_is_the_file_s_failure() {
+    async fn an_upload_keeps_the_store_s_failure_when_its_file_grew() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("part");
-        // Longer than signed: the client sends the signed bytes, and the store
-        // answers a request the file had already failed.
+        // Longer than signed: the client still sends the signed bytes, so
+        // the store's 503 is its own failure.
         std::fs::write(&file, b"bytes and more").unwrap();
-        // Then the file is gone for the retry. An attempt the store failed
-        // would have made that the store's failure.
+        // Then the file is gone for the retry, which keeps the 503's blame.
         let gone = file.clone();
         let objects = fake_store(vec![UNAVAILABLE], move |n| {
             if n == 0 {
@@ -1691,7 +1718,7 @@ mod tests {
         .await;
         let result = upload(&objects, &file, b"bytes").await;
         assert!(
-            matches!(result, Err(Failure::Reached(_))),
+            matches!(result, Err(Failure::Store(_))),
             "{}",
             kind(&result)
         );
@@ -1776,8 +1803,30 @@ mod tests {
         // Cut off mid-send by the network: the file hadn't ended.
         assert!(state(2, false, None).local_failure(5).is_none());
         assert!(state(2, true, None).local_failure(5).is_some());
-        assert!(state(7, false, None).local_failure(5).is_some());
+        // A file that grew still sent its signed bytes.
+        assert!(state(7, false, None).local_failure(5).is_none());
         assert!(state(2, false, Some("EIO")).local_failure(5).is_some());
+        // Only a 400 about the body can be the file's.
+        let (bad, unavailable) = (
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        );
+        let (twelve, failed) = (Duration::from_secs(12), state(2, false, Some("EIO")));
+        let answered = |state: &SourceState, status, body| state.answered(5, status, body, twelve);
+        assert!(answered(&failed, bad, "<Code>IncompleteBody</Code>").is_some());
+        assert!(answered(&failed, unavailable, "").is_none());
+        assert!(answered(&failed, bad, "<Code>InvalidArgument</Code>").is_none());
+        let grew = state(7, false, None);
+        assert!(answered(&grew, bad, "<Code>BadDigest</Code>").is_none());
+        // A RequestTimeout is the file's if the attempt mostly waited on it.
+        let timeout = "<Code>RequestTimeout</Code>";
+        assert!(answered(&state(2, false, None), bad, timeout).is_none());
+        let stalled = SourceState {
+            waited: Duration::from_secs(10),
+            ..SourceState::default()
+        };
+        assert!(answered(&stalled, bad, timeout).is_some());
+        assert!(answered(&stalled, unavailable, timeout).is_none());
         // A read still in progress counts toward the wait on the file.
         let mut waiting = SourceState {
             waited: Duration::from_secs(10),
