@@ -25,8 +25,9 @@ from ..errors import RecipeConfigError, RecipeDataError
 from ..losses import GRPOKL, PPO, Datum
 from ..runner_types import BaseArtifact
 from ..telemetry import setup_step
+from ..templates import decode_raw
 from ..trainer import EvalResult
-from ..validators import PROMPT_ONLY_VALIDATORS, build_validator
+from ..validators import ANSWER_VALIDATORS, PROMPT_ONLY_VALIDATORS, answer_reference, answer_text, build_validator
 from .base import RecipeRunner
 from .data import own_messages, prompt_messages, record_id, split_answer
 
@@ -174,6 +175,16 @@ def _apply_system_prompt(messages: list[dict[str, Any]], system_prompt: str | No
     return [{"role": "system", "content": system_prompt}] + messages
 
 
+def _reasoning_tokens(tokenizer: Any) -> dict[int, str]:
+    """Identify reasoning delimiters hidden by the sampler's decode."""
+    tags = {}
+    for tag in ("<think>", "</think>"):
+        ids = tokenizer.encode(tag, add_special_tokens=False)
+        if len(ids) == 1 and decode_raw(tokenizer, ids) == tag and not tokenizer.decode(ids, skip_special_tokens=True):
+            tags[ids[0]] = tag
+    return tags
+
+
 class GRPOTask(TorchTask):
     kind = "grpo"
     artifact_format = "peft_lora"
@@ -206,6 +217,12 @@ class GRPOTask(TorchTask):
             work_dir=workdir / "engine",
         )
         self.tokenizer = self.engine.tokenizer
+        try:
+            self._tags = _reasoning_tokens(self.tokenizer)
+            self._control_cache: dict[int, bool] = {}
+        except Exception:
+            self.engine.close()
+            raise
         self.model, self.lm, self.lora = self.engine.model, self.engine.lm, self.engine.lora
         self.params, self.optimizer = self.engine.params, self.engine.optimizer
         self.micro_batch_tokens = self.engine.micro_batch_tokens
@@ -252,7 +269,9 @@ class GRPOTask(TorchTask):
                 self.skipped_records += 1
                 continue
             ref = extract_reference_text(rec)
-            if needs_ref and ref is None:
+            if ref and self.settings.validator in ANSWER_VALIDATORS:
+                ref = answer_reference(ref)
+            if needs_ref and (not ref or not ref.strip()):
                 self.skipped_records += 1
                 continue
             rid = record_id(rec, index)
@@ -266,12 +285,80 @@ class GRPOTask(TorchTask):
             if rendered.media:
                 self.engine.close()
                 raise RecipeDataError("GRPO currently supports text-only records.")
+            in_reasoning = rendered.segments[-1].text.endswith("<think>\n")
             prompt_ids = self.tokenize(rendered, None).input_ids.tolist()
             if len(prompt_ids) > budget:
                 prompt_ids = prompt_ids[-budget:]
                 self.truncated += 1
-            out.append({"prompt_ids": prompt_ids, "reference": ref})
+            out.append({"prompt_ids": prompt_ids, "reference": ref, "in_reasoning": in_reasoning})
         return out
+
+    def _answer(self, sample: dict[str, Any], opened: bool) -> str | None:
+        """Locate hidden boundaries by token ID, then decode the answer in one pass."""
+        tokens = sample["tokens"]
+        if not self._tags or self._tags.keys().isdisjoint(tokens):
+            return answer_text(sample["text"], in_reasoning=opened)
+
+        decode = self.tokenizer.decode
+        start = 0
+        for i, token in enumerate(tokens):
+            tag = self._tags.get(token)
+            if tag is None:
+                continue
+            if not opened:
+                prefix = decode(tokens[start:i], skip_special_tokens=True).lstrip()
+                if tag == "<think>" and answer_text(prefix) == "":
+                    opened = True
+                elif tag == "</think>" and "<think>" not in self._tags.values() and prefix.startswith("<think>"):
+                    opened = True  # only the closing tag is special
+                else:
+                    break  # ordinary answer; any later special tags stay hidden
+            if tag == "</think>":
+                start = i + 1
+                opened = False
+        if opened and "</think>" in self._tags.values():
+            return None
+        text = decode(tokens[start:], skip_special_tokens=True) if start else sample["text"]
+        return answer_text(text.lstrip() if start else text, in_reasoning=opened)
+
+    def _trace_text(self, tokens: list[int]) -> str:
+        """Decode a literal trace in one pass so spaces after special tags survive.
+
+        Only explicit trace targets need this path. Ask the tokenizer which
+        controls it hides, including on wrappers without all_special_ids.
+        """
+        decode = self.tokenizer.decode
+        for token in set(tokens).difference(self._tags, self._control_cache):
+            self._control_cache[token] = (
+                not decode([token], skip_special_tokens=True) and bool(decode([token], skip_special_tokens=False))
+            )
+        return decode([t for t in tokens if not self._control_cache.get(t)], skip_special_tokens=False)
+
+    def _reward(self, item: dict[str, Any], sample: dict[str, Any]) -> float:
+        opened = item["in_reasoning"]
+        answer = self._answer(sample, opened)
+        if answer is None:
+            return 0.0
+
+        ref = item["reference"]
+        # Literal validators can explicitly target a complete trace. A closing
+        # tag inside the answer (for instance in JSON) is still ordinary text.
+        if self.settings.validator in ("exact_match", "contains") and ref and "</think>" in ref:
+            target = ref.lstrip()
+            full = target.startswith("<think>")
+            partial = opened and not full and target.strip() != "</think>"
+            if full or partial:
+                tokens = sample["tokens"]
+                trace = sample["text"]
+                if self._tags and not self._tags.keys().isdisjoint(tokens):
+                    trace = self._trace_text(tokens)
+                if full and opened:
+                    trace = ("<think>\n" if target.startswith("<think>\n") else "<think>") + trace
+                if full:
+                    return float(self.score_fn(trace, ref))
+                if target.partition("</think>")[0] == trace.lstrip().partition("</think>")[0] and self.score_fn(trace, ref):
+                    return 1.0
+        return float(self.score_fn(answer, ref))
 
     # -- loop protocol ----------------------------------------------------------------------
     def num_train_items(self) -> int:
@@ -348,13 +435,12 @@ class GRPOTask(TorchTask):
         metered_tokens = 0
 
         for item, prompt_ids, group in zip(items, prompts, groups):
-            ref = item["reference"]
             rewards: list[float] = []
             for sample in group:
                 comp_tokens = sample["tokens"]
                 all_lengths.append(len(comp_tokens))
                 metered_tokens += len(prompt_ids) + len(comp_tokens)
-                r = float(self.score_fn(sample["text"], ref))
+                r = self._reward(item, sample)
                 rewards.append(r)
                 all_rewards.append(r)
 
@@ -452,7 +538,7 @@ class GRPOTask(TorchTask):
         lengths: list[int] = []
         for item, group in zip(self.eval_items, groups):
             sample = group[0]
-            rewards.append(float(self.score_fn(sample["text"], item["reference"])))
+            rewards.append(self._reward(item, sample))
             lengths.append(len(sample["tokens"]))
         mean_reward = sum(rewards) / len(rewards)
         pass_at_1 = sum(1 for r in rewards if r >= 1.0 - 1e-9) / len(rewards)
