@@ -131,7 +131,9 @@ pub(super) fn normalize(turn: &Turn, sample: &Value) -> Value {
         }
     }
     out["content"] = text.into();
-    if !reasoning.is_empty() {
+    // An explicit empty channel keeps literal </think> text in the answer on replay.
+    if !reasoning.is_empty() || (turn.inkling && sample["message"]["reasoning_content"].is_string())
+    {
         out["reasoning_content"] = reasoning.into();
     }
     if !calls.is_empty() {

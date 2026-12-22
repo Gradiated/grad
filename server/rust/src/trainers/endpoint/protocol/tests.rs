@@ -301,7 +301,8 @@ fn inkling_named_reply_survives_history() {
         json!({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","name":"Ada Lovelace","content":"Hello"},{"role":"user","content":"next"}]}),
         "inkling2@1",
     ).unwrap();
-    let mut group = answer(json!({"name":"Ada Lovelace","content":"answer"}), "stop");
+    let reply = json!({"name":"Ada Lovelace","content":"use </think> tags","reasoning_content":""});
+    let mut group = answer(reply.clone(), "stop");
     let sample = &mut group["samples"][0];
     sample["parsed"] = json!(true);
     sample["native_turn_end"] = json!(true);
@@ -310,7 +311,14 @@ fn inkling_named_reply_survives_history() {
     assert_eq!(result["choices"][0]["message"]["name"], "Ada Lovelace");
     let mut history = History::default();
     history.record(&t, &json!({}), &group).unwrap();
-    assert_eq!(history.rows[0]["messages"][3]["name"], "Ada Lovelace");
+    for message in [
+        &result["choices"][0]["message"],
+        &history.rows[0]["messages"][3],
+    ] {
+        assert_eq!(message["name"], "Ada Lovelace");
+        assert_eq!(message["reasoning_content"], "");
+        assert_eq!(message["content"], reply["content"]);
+    }
 }
 
 #[test]

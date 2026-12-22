@@ -1579,7 +1579,7 @@ def _inkling_continuation_suffix(
             expected = actual
         pos += len(expected)
         if pos == len(history):
-            if next(assistant_indices, None) is not None:
+            if not expected.startswith(header):
                 return None
             return "".join(s.text for s in chat.segments[i + 1:])
     return None
@@ -1633,16 +1633,16 @@ def render_continuation_with_media(
         chat = expand_rendered(chat, processor)
     rendered = chat.text
     history = decode_raw(tokenizer, prefix)
-    # An ambiguous named branch may resume a shorter, exact completed
-    # prefix. Any later assistant turns are part of the new prompt delta.
-    if rendered.startswith(history):
-        delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
-        return [*map(int, prefix), *map(int, delta)], False, chat.media
+    # Inkling must end on a complete assistant segment, even for an exact
+    # text prefix. Later turns from a shorter branch replay form the delta.
     if template_revision == "inkling2@1":
         suffix = _inkling_continuation_suffix(history, chat, messages)
         if suffix is not None:
             delta = tokenizer(suffix, add_special_tokens=False)["input_ids"]
             return [*map(int, prefix), *map(int, delta)], False, chat.media
+    elif rendered.startswith(history):
+        delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
+        return [*map(int, prefix), *map(int, delta)], False, chat.media
     if template_revision in CHATML_REVISIONS:
         suffix = _chatml_continuation_suffix(
             history,
