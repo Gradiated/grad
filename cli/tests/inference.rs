@@ -232,3 +232,29 @@ fn stale_manifest_is_not_a_cache_hit() {
     assert_eq!(cloud["ok"], true);
     assert!(cloud["data"]["cached_locally"].is_null());
 }
+
+#[test]
+fn search_target_overrides_are_mutually_exclusive_and_temporary() {
+    let h = TempDir::new().unwrap();
+    for (saved, flag, expected) in [("local", "--cloud", "cloud"), ("cloud", "--local", "local")] {
+        assert_eq!(
+            result(
+                grad(&h).env("GRADIATED_API_KEY", "fixture"),
+                &["target", saved]
+            )["ok"],
+            true
+        );
+        let matches = result(&mut grad(&h), &["models", "search", "QWEN3.5-0.8B", flag]);
+        assert_eq!(matches["data"][0]["target"], expected);
+        assert_eq!(matches["data"][0]["id"], "qwen/qwen3.5-0.8b");
+        let default = result(&mut grad(&h), &["models", "search", "qwen"]);
+        assert_eq!(default["data"][0]["target"], saved);
+    }
+    assert_eq!(
+        result(
+            &mut grad(&h),
+            &["models", "search", "qwen", "--local", "--cloud"]
+        )["ok"],
+        false
+    );
+}

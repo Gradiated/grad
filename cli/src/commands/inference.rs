@@ -54,8 +54,8 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
             }
             return catalog::inspect(ctx, resolved, Some(model), None, None).await;
         }
-        ModelsCmd::Search { query } => {
-            let resolved = target::current(ctx, &TargetArgs::default())?.generation()?;
+        ModelsCmd::Search { target, query } => {
+            let resolved = target::current(ctx, &target)?.generation()?;
             return catalog::inspect(ctx, resolved, None, Some(query), None).await;
         }
         ModelsCmd::Pull { model, download } => {

@@ -1021,6 +1021,8 @@ pub enum ModelsCmd {
     },
     /// Find supported inference models by name
     Search {
+        #[command(flatten)]
+        target: TargetArgs,
         /// Case-insensitive substring
         query: String,
     },
