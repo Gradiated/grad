@@ -53,7 +53,11 @@ fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
 }
 
 pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Option<String>> {
-    if let Some(value) = explicit.or_else(|| env::var("GRAD_PROJECT").ok()) {
+    if let Some(value) = explicit.or_else(|| {
+        env::var("GRAD_PROJECT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }) {
         return name(&value).map(Some);
     }
     let start = match entry {
@@ -88,6 +92,13 @@ fn link(project: &Project) -> CliResult {
     let mut tmp = tempfile::NamedTempFile::new_in(".")?;
     tmp.write_all(doc.to_string().as_bytes())?;
     if replace {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            tmp.as_file()
+                .set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         tmp.persist(file).map_err(|e| e.error)?;
     } else {
         tmp.persist_noclobber(file).map_err(|e| e.error)?;

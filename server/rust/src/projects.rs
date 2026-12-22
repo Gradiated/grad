@@ -95,10 +95,14 @@ pub(super) async fn move_run(
     Json(body): Json<Move>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:write")?;
-    let name = Value::String(valid_name(&body.project)?.into());
-    let project = resolve(&state, ws, Some(&name)).await?;
-    if !state.store.move_run(ws, &id, &project).await? {
+    let name = valid_name(&body.project)?;
+    let matches = state.store.projects(ws, Some(name)).await?;
+    let project = matches
+        .first()
+        .ok_or_else(|| Problem::invalid("Unknown project. Check grad projects list."))?;
+    let project_id = project["id"].as_str().ok_or_else(Problem::internal)?;
+    if !state.store.move_run(ws, &id, project_id).await? {
         return Err(Problem::missing("run", "run_not_found", &id));
     }
-    Ok(Json(json!({"project": name})))
+    Ok(Json(json!({"project": project["name"]})))
 }

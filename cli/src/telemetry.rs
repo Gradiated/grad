@@ -1257,7 +1257,7 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         },
         Command::Projects { .. } => CommandMeta {
             command: "projects",
-            command_group: "run",
+            command_group: "projects",
             ..Default::default()
         },
         Command::Run { .. } => CommandMeta {

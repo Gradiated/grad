@@ -272,7 +272,7 @@ async fn exercise(url: String) {
     let move_trainer = format!("/v1/run-projects/{}", trainer["id"].as_str().unwrap());
     let moved = data(
         api.request(Method::PUT, &move_trainer)
-            .json(&json!({"project":format!("{}Ablation", " ".repeat(200))})),
+            .json(&json!({"project":format!("{}aBLation", " ".repeat(200))})),
         200,
     )
     .await;

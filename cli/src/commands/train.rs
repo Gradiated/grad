@@ -621,11 +621,15 @@ fn format_recipe_params(params: &std::collections::BTreeMap<String, Value>) -> S
         .join(", ")
 }
 
-pub async fn plan(ctx: &Ctx, spec: RunSpecArgs, from_flag: bool) -> CliResult {
+async fn plan(ctx: &Ctx, spec: RunSpecArgs, project: Option<String>, from_flag: bool) -> CliResult {
     let mut req = build_request(&spec)?;
     let run_file = spec.file.as_deref().filter(|_| spec.dataset.is_none());
     let file = dataset_file(ctx, &req.dataset, run_file, true)?;
     let c = ctx.client().await?;
+    if let Some(name) = super::projects::selection(project, spec.file.as_deref())? {
+        let matches = c.projects().list_named(Some(&name)).await?;
+        req.project = Some(super::projects::resolve(&matches, &name)?.name);
+    }
     if let Some(file) = file {
         req.dataset = push_dataset_file(ctx, &c, file, run_file).await?;
     }
@@ -671,7 +675,7 @@ pub async fn train(ctx: &Ctx, a: TrainArgs) -> CliResult {
         ).await;
     }
     if a.plan {
-        return plan(ctx, a.spec, true).await;
+        return plan(ctx, a.spec, a.project, true).await;
     }
     let mut req = build_request(&a.spec)?;
     let run_file = a.spec.file.as_deref().filter(|_| a.spec.dataset.is_none());
@@ -1956,7 +1960,7 @@ const METRIC_HEADERS: [&str; 7] = [
 
 pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
     match action {
-        RunsCmd::Plan(spec) => return plan(ctx, *spec, false).await,
+        RunsCmd::Plan(spec) => return plan(ctx, *spec, None, false).await,
         RunsCmd::Create(args) => return train(ctx, *args).await,
         _ => {}
     }

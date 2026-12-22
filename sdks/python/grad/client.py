@@ -66,7 +66,8 @@ class Grad:
         _clock: Clock | None = None,
         _env: Mapping[str, str] | None = None,
     ) -> None:
-        self.project = project if project is not None else (os.environ if _env is None else _env).get("GRAD_PROJECT")
+        env_project = (os.environ if _env is None else _env).get("GRAD_PROJECT", "").strip()
+        self.project = project if project is not None else (env_project or None)
         self._config = resolve_config(api_key=api_key, base_url=base_url, profile=profile, config_path=config_path, env=_env)
         self._transport = Transport(
             self._config,

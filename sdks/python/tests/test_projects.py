@@ -8,7 +8,8 @@ from _fakes import FakeSender, fixture, json_reply
 
 class ProjectTests(unittest.TestCase):
     def test_project_is_part_of_each_submission(self) -> None:
-        for selected, env, expected in [(None, {}, None), (None, {"GRAD_PROJECT":"linked"}, "linked"),
+        for selected, env, expected in [(None, {}, None), (None, {"GRAD_PROJECT":"  "}, None),
+                                        (None, {"GRAD_PROJECT":" linked "}, "linked"),
                                         ("explicit", {"GRAD_PROJECT":"linked"}, "explicit")]:
             with self.subTest(selected=selected, env=env):
                 sender = FakeSender({

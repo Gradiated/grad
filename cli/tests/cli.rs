@@ -8417,11 +8417,34 @@ fn workspace_project_cli() {
         "[project]\nname = \"Exp A\"\n"
     );
     std::fs::write(&path, "[project]\nname = 'B'\ndescription = 'keep this'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
     expect(&run(grad(), &["projects", "link", "Exp A"]), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
     assert!(std::fs::read_to_string(&path)
         .unwrap()
         .contains("keep this"));
     let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
+    let planned = |project| {
+        run(
+            grad(),
+            &[&train[..], &["--plan", "--project", project]].concat(),
+        )
+    };
+    expect(&planned("Default project"), 0);
+    assert_eq!(
+        srv.last("POST", "/v1/runs/plan").unwrap().json()["project"],
+        "Default project"
+    );
+    assert!(planned("Unknown").stderr.contains("not found"));
+    assert_eq!(srv.count("POST", "/v1/runs/plan"), 1);
     expect(&run(grad(), &train), 0);
     assert_eq!(
         srv.last("POST", "/v1/runs").unwrap().json()["project"],
@@ -8502,6 +8525,9 @@ fn workspace_project_discovery() {
     assert_eq!(current(), "No project configured.");
     std::fs::write(sb.path("repo/grad.toml"), "[project]\nname='repo'").unwrap();
     assert_eq!(current(), "repo");
+    let mut blank = sb.grad(None);
+    blank.current_dir(&nested).env("GRAD_PROJECT", "  ");
+    assert_eq!(run(blank, &["projects", "current"]).stdout.trim(), "repo");
     for text in ["[tool]\nother=true", "[project]", "not toml"] {
         std::fs::write(nested.join("grad.toml"), text).unwrap();
         assert_eq!(current(), "repo");
