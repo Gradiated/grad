@@ -64,7 +64,8 @@ pub(crate) fn claimable_since(row: &str) -> String {
 }
 
 /// The claim columns of `table`, the job a claim's `UPDATE` leases, for its
-/// `RETURNING`. A first claim waited from when its job last became claimable
+/// `RETURNING`. Only a first claim reads its wait, so only it looks it up. A
+/// first claim waited from when its job last became claimable
 /// ([`claimable_since`]) until the lease is written (not the transaction's
 /// start: a claim that waited for the claim lock waited). The `grad_jobs p`
 /// subquery reads the job as it was before this `UPDATE`; the version
@@ -78,14 +79,14 @@ pub(crate) fn claimable_since(row: &str) -> String {
 pub(crate) fn columns(table: &str) -> String {
     format!(
         "{} AS claim_kind,{table}.attempt AS claim_attempt,
-         greatest(0,extract(epoch FROM clock_timestamp()-greatest(
+         CASE WHEN {table}.attempt=1 THEN greatest(0,extract(epoch FROM clock_timestamp()-greatest(
            (SELECT {} FROM grad_jobs p WHERE p.id={table}.id),
            (SELECT v.ready_at FROM grad_dataset_versions v
             WHERE {table}.kind='import' AND {table}.payload->'source'->>'kind'='provider'
               AND v.dataset_id={table}.payload->>'dataset_id'
               AND v.version<=({table}.payload->>'source_version')::int
               AND v.ready_at>v.created_at
-            ORDER BY v.version DESC LIMIT 1))))::float8 AS claim_wait",
+            ORDER BY v.version DESC LIMIT 1))))::float8 END AS claim_wait",
         outcomes::kind(table),
         claimable_since("p")
     )
