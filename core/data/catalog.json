@@ -216,6 +216,37 @@
     }
   },
   {
+    "id": "thinkingmachines/inkling-2-mini",
+    "hf_repo": "thinkingmachines/Inkling-2-Mini",
+    "family": "llm",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "lora"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 0.8,
+    "max_context_tokens": 4096,
+    "template_revision": "inkling2@1",
+    "calibrated_lrs": {
+      "sft": 0.0001
+    },
+    "min_gpu_memory_gb": 120,
+    "recipes": [
+      "sft"
+    ],
+    "dev": false,
+    "param_billions": 26,
+    "chars_per_token": 4.0,
+    "profile": {
+      "weights_gb": 53,
+      "train_tokens_per_s": 1242,
+      "load_s": 90,
+      "checkpoint_s": 3
+    }
+  },
+  {
     "id": "gradiated/linden-1",
     "hf_repo": "gradiated/linden-1",
     "family": "llm",
@@ -324,6 +355,72 @@
       "load_s": 8,
       "checkpoint_s": 0
     }
+  },
+  {
+    "id": "baai/bge-small-en-v1.5",
+    "hf_repo": "BAAI/bge-small-en-v1.5",
+    "family": "encoder",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "encoder_full"
+    ],
+    "default_for": [
+      "embedding"
+    ],
+    "price_per_million_tokens_usd": 0.1,
+    "max_context_tokens": 512,
+    "template_revision": "bge@1",
+    "calibrated_lrs": {
+      "embedding": 4e-05
+    },
+    "min_gpu_memory_gb": 4,
+    "recipes": [
+      "embedding"
+    ],
+    "dev": false,
+    "chars_per_token": 4,
+    "profile": {
+      "weights_gb": 0.132,
+      "train_tokens_per_s": 18000,
+      "load_s": 10,
+      "checkpoint_s": 2
+    },
+    "default_pooling": "cls",
+    "param_billions": 0.033
+  },
+  {
+    "id": "baai/bge-base-en-v1.5",
+    "hf_repo": "BAAI/bge-base-en-v1.5",
+    "family": "encoder",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "encoder_full"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 0.1,
+    "max_context_tokens": 512,
+    "template_revision": "bge@1",
+    "calibrated_lrs": {
+      "embedding": 4e-05
+    },
+    "min_gpu_memory_gb": 6,
+    "recipes": [
+      "embedding"
+    ],
+    "dev": false,
+    "chars_per_token": 4,
+    "profile": {
+      "weights_gb": 0.44,
+      "train_tokens_per_s": 8000,
+      "load_s": 10,
+      "checkpoint_s": 2
+    },
+    "default_pooling": "cls",
+    "param_billions": 0.11
   },
   {
     "id": "test/tiny-bert",

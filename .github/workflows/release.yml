@@ -4,6 +4,7 @@ name: Release
 # environment (v* tags only, no approval step). See "Releasing" in CONTRIBUTING.md.
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -16,6 +17,7 @@ concurrency:
 
 jobs:
   prepare:
+    if: startsWith(github.ref, 'refs/tags/v')
     name: Check versions and release notes
     runs-on: ubuntu-latest
     permissions:

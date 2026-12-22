@@ -100,8 +100,102 @@ fn range(v: &Value, key: &str, min: f64, max: f64, strict_min: bool) -> Result<(
     Ok(())
 }
 
+fn encoder_tokens(kind: &str, body: &mut Value, max: usize) -> Result<i64> {
+    let backward = kind == "forward_backward";
+    if backward {
+        // The shared request schema defaults temperature to 1. Only loss.temp
+        // controls InfoNCE. Keep retries identical when clients send the default.
+        fields(body, &["data", "loss", "temperature"])?;
+        if let Some(temp) = body.as_object_mut().and_then(|b| b.remove("temperature")) {
+            if temp.as_f64() != Some(1.0) {
+                return Err(Problem::invalid(
+                    "Set loss.temp for InfoNCE and leave temperature at 1.",
+                ));
+            }
+        }
+        let loss = &body["loss"];
+        fields(loss, &["type", "temp"])?;
+        if loss["type"] != "infonce" {
+            return Err(Problem::invalid("Encoder training requires InfoNCE."));
+        }
+        range(loss, "temp", grad_core::MIN_INFONCE_TEMP, 1., false)?;
+    } else {
+        fields(body, &["data", "weights", "temperature"])?;
+        if body.get("weights").is_some_and(|w| w != "current")
+            || body
+                .get("temperature")
+                .is_some_and(|t| t.as_f64() != Some(1.0))
+        {
+            return Err(Problem::invalid(
+                "Encoder forward only supports current weights and the default temperature.",
+            ));
+        }
+    }
+    let rows = body["data"]
+        .as_array()
+        .filter(|a| (1..=512).contains(&a.len()))
+        .ok_or_else(|| Problem::invalid("Expected 1 to 512 encoder inputs."))?;
+    // Only the worker knows the actual tokenizer, saved prefix and truncation.
+    // Reject exact duplicates here and compare token IDs before backward.
+    let mut docs = std::collections::HashSet::new();
+    let mut count = 0;
+    // Python's str.strip also considers the four ASCII separators blank.
+    let text = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            s.chars()
+                .any(|c| !c.is_whitespace() && !matches!(c, '\u{1c}'..='\u{1f}'))
+        })
+    };
+    for row in rows {
+        if !backward {
+            fields(row, &["query", "document"])?;
+            if row.get("query").is_some() == row.get("document").is_some()
+                || !(text(&row["query"]) || text(&row["document"]))
+            {
+                return Err(Problem::invalid(
+                    "Expected exactly one non-empty query or document.",
+                ));
+            }
+            count += 1;
+            continue;
+        }
+        fields(row, &["query", "positive", "negatives"])?;
+        if !text(&row["query"]) || !text(&row["positive"]) {
+            return Err(Problem::invalid("Expected a query and a positive."));
+        }
+        docs.insert(&row["positive"]);
+        count += 2;
+        if let Some(v) = row.get("negatives") {
+            let negatives = v
+                .as_array()
+                .filter(|a| a.len() <= 32 && a.iter().all(text))
+                .ok_or_else(|| Problem::invalid("Expected up to 32 negative strings."))?;
+            count += negatives.len();
+            docs.extend(negatives);
+        }
+    }
+    if count > 1024 || (backward && docs.len() < 2) {
+        return Err(Problem::invalid(
+            "Use at most 1024 texts with at least two distinct training documents.",
+        ));
+    }
+    Ok((count * max) as i64)
+}
+
 fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
     let max = t["max_seq_len"].as_u64().ok_or_else(Problem::internal)? as usize;
+    let task = TrainerTask::from_trainer(t)?;
+    if task == TrainerTask::Embedding {
+        match kind {
+            "forward" | "forward_backward" => return encoder_tokens(kind, body, max),
+            "optim_step" | "save_state" | "export" => (),
+            _ => {
+                return Err(Problem::invalid(
+                    "This operation requires a language model.",
+                ))
+            }
+        }
+    }
     if t["mode"] == "sample"
         && matches!(
             kind,
@@ -314,7 +408,11 @@ fn prepare(kind: &str, t: &Value, body: &mut Value) -> Result<i64> {
                 json!({"beta1":0.9,"beta2":0.95,"eps":1e-8,"weight_decay":0.,"grad_clip_norm":1.}),
             );
             if body["lr"] == "auto" {
-                let objective = body["objective"].as_str().unwrap_or("sft");
+                let default_objective = match task {
+                    TrainerTask::Embedding => "embedding",
+                    TrainerTask::Language => "sft",
+                };
+                let objective = body["objective"].as_str().unwrap_or(default_objective);
                 body["lr"] = t["calibrated_lrs"][objective]
                     .as_f64()
                     .ok_or_else(|| {
@@ -374,6 +472,24 @@ pub(super) enum Submission<'a> {
     Endpoint,
 }
 
+fn prepare_submission(
+    kind: &str,
+    trainer: &Value,
+    body: &mut Value,
+    submission: Submission<'_>,
+) -> Result<i64> {
+    let tokens = prepare(kind, trainer, body)?;
+    // Validate the caller's stops first. Only compatibility requests add to
+    // the tokenizer defaults, which may be unknown until the worker loads.
+    if matches!(submission, Submission::Endpoint)
+        && (trainer["template_revision"] == "inkling2@1"
+            || trainer["model"] == "thinkingmachines/inkling-2-mini")
+    {
+        body["include_native_stops"] = true.into();
+    }
+    Ok(tokens)
+}
+
 pub(super) async fn enqueue(
     state: &AppState,
     ws: &str,
@@ -414,7 +530,7 @@ pub(super) async fn enqueue(
     } else {
         fields.remove("seq");
     }
-    let tokens = prepare(kind, &trainer, &mut body)?;
+    let tokens = prepare_submission(kind, &trainer, &mut body, submission)?;
     if matches!(kind, "forward" | "forward_backward" | "sample") {
         state.billing.token_operation(ws).await?;
     }

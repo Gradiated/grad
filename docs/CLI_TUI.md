@@ -150,7 +150,7 @@ A decision model is called through SystemOne (`POST /v1/systemone`) with its tra
 | `grad artifacts view REF` | the artifact (id, `NAME@VERSION` or `NAME@latest`) |
 | `grad checkpoints view CKPT` | the checkpoint on the artifacts page (`ckpt_...`, or `RUN@latest` for that run's newest) |
 
-Every group also answers to its singular, so `grad run view support-sft` and `grad runs view support-sft` are the same command (`grad eval view` works too).
+Use `grad runs view support-sft` to open an existing run. `grad run train.py` runs a Python script.
 
 Every `view` takes `latest` for the newest one by creation time, from the same workspace its `list` command shows. It asks the server for one item of that list rather than reading all of them:
 

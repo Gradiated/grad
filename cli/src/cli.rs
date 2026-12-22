@@ -19,14 +19,18 @@ pub fn help_styles() -> clap::builder::Styles {
 pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Data & integrations",
-        &["datasets", "integrations", "sources"],
+        &["datasets", "integrations", "sources", "benchmarks"],
     ),
     (
         "Training",
         &[
+            "run",
+            "fork",
+            "papers",
             "train",
             "serve",
             "runs",
+            "projects",
             "models",
             "artifacts",
             "checkpoints",
@@ -62,9 +66,6 @@ const HIDDEN_ROOT_COMMANDS: &[&str] = &[
     "envs",
     "proxy",
     "tools",
-    "import",
-    "imports",
-    "render",
     "__telemetry-send",
 ];
 
@@ -368,38 +369,47 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
         action: DatasetsCmd,
     },
 
-    /// Build, push, pull, and verify Harbor & sandbox environments
+    /// Run a trusted Python file using uv or an existing Python environment
+    #[command(after_help = "Examples:
+  grad run train.py --check
+  grad run benchmarks/gsm8k/benchmark.py --latest
+
+Arguments after FILE go to the script. The script controls what --plan and --check do.
+Use grad runs to manage existing training runs.")]
+    Run {
+        /// Select the workspace project for Grad training in the script
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(value_name = "FILE", required = true, num_args = 1.., trailing_var_arg = true)]
+        /// Python file followed by any script arguments
+        command: Vec<String>,
+    },
+    /// Organize training runs in workspace projects
+    Projects {
+        #[command(subcommand)]
+        action: ProjectsCmd,
+    },
+    /// Copy an editable Python project from OpenFrontier (e.g. openfrontier/dr-grpo)
+    Fork(LibraryPull),
+
+    /// List or fork editable training examples from OpenFrontier
+    Papers {
+        #[command(subcommand)]
+        action: PapersCmd,
+    },
+
+    /// Pull editable Python benchmarks
+    Benchmarks {
+        #[command(subcommand)]
+        action: BenchmarksCmd,
+    },
+
+    /// Pull public Python environments or manage registered Harbor bundles
     #[command(hide = true, aliases = ["env", "environment", "environments"])]
     Envs {
         #[command(subcommand)]
         action: EnvsCmd,
     },
-
-    /// Upload traces into a dataset
-    #[command(
-        hide = true,
-        after_help = "\
-Examples:
-  grad import ./support_traces.jsonl --dataset support-prod
-  grad import ./traces.parquet --format otel --dataset support-prod --json
-
---format takes a file format (auto, jsonl, json, parquet) or a parser
-(grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
-braintrust, langsmith). The file is streamed, never loaded into memory.
-Imports run on a trainer worker; the command waits for it unless --no-wait."
-    )]
-    Import(ImportArgs),
-
-    /// List, inspect, and wait on dataset import jobs
-    #[command(hide = true)]
-    Imports {
-        #[command(subcommand)]
-        action: ImportsCmd,
-    },
-
-    /// Preview chat-template rendering and loss masks
-    #[command(hide = true)]
-    Render(RenderArgs),
 
     /// Plan or start a training run
     #[command(after_help = "\
@@ -424,9 +434,7 @@ Examples:
     },
 
     /// Manage training runs and interactive trainers
-    #[command(
-        alias = "run",
-        after_help = "\
+    #[command(after_help = "\
 Examples:
   grad runs list
   grad runs list --kind interactive
@@ -439,8 +447,7 @@ Examples:
 Create interactive trainers and send ops from an SDK (client.trainers.create(...));
 see docs/TRAINER_API.md. An idle trainer pauses ($0/hr: state saved, no GPU held)
 and resumes on its next op; `grad runs stop` / `cancel` closes it and keeps its
-final state as a checkpoint."
-    )]
+final state as a checkpoint.")]
     Runs {
         #[command(subcommand)]
         action: RunsCmd,
@@ -959,6 +966,8 @@ pub enum ModelsCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum DatasetsCmd {
+    /// Copy an OpenFrontier training dataset from Git without uploading it
+    Pull(LibraryPull),
     /// List datasets (newest first)
     #[command(alias = "ls")]
     List {
@@ -1193,8 +1202,14 @@ A Parquet export of several files is written as a directory of part-NNNNN.parque
 pub enum DatasetImportCmd {
     /// Upload and import a local trace file (JSONL, JSON or Parquet)
     #[command(after_help = "\
-Example:
-  grad datasets import file ./support_traces.jsonl --dataset support-prod")]
+Examples:
+  grad datasets import file ./support_traces.jsonl --dataset support-prod
+  grad datasets import file ./traces.parquet --format otel --dataset support-prod --json
+
+--format takes a file format (auto, jsonl, json, parquet) or a parser
+(grad_trajectories, openai_chat, gradiated, otel, langfuse, posthog,
+braintrust, langsmith). The CLI streams the file without loading it all
+into memory. A trainer worker runs the import. The CLI waits unless you pass --no-wait.")]
     File(ImportArgs),
     /// Import a Hugging Face dataset (pulled by the trainer worker)
     #[command(after_help = "\
@@ -1242,10 +1257,10 @@ expected_output, tools, query, positive, negatives, scores, label, id, group_id,
     },
     /// Import a built-in benchmark at a pinned revision (evals on it default to its answer check)
     #[command(after_help = "\
-Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval. Example:
+Benchmarks: gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, aime24, aime25, ifeval. Example:
   grad datasets import benchmark gsm8k --limit 200")]
     Benchmark {
-        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, ifeval)
+        /// Built-in benchmark name (e.g. gsm8k, mmlu, mmlu_pro, arc_challenge, arc_easy, hellaswag, winogrande, truthfulqa_mc1, boolq, openbookqa, commonsense_qa, math500, aime24, aime25, ifeval)
         benchmark: String,
         /// Import the first N problems (the same ones every time)
         #[arg(long)]
@@ -1342,6 +1357,9 @@ pub struct RenderArgs {
 #[derive(Args, Debug, Default, Clone)]
 #[command(allow_negative_numbers = true)]
 pub struct RunSpecArgs {
+    /// Workspace project name, overriding GRAD_PROJECT and grad.toml
+    #[arg(long)]
+    pub project: Option<String>,
     /// Run config YAML (as written by `grad runs get RUN --yaml`)
     #[arg(short = 'f', long = "file", value_name = "FILE")]
     pub file: Option<PathBuf>,
@@ -1526,6 +1544,35 @@ pub enum RunListKind {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum ProjectsCmd {
+    /// List projects in the active workspace
+    #[command(alias = "ls")]
+    List,
+    /// Create a workspace project and optionally link this directory
+    Create {
+        /// New project slug (lowercase letters and digits separated by hyphens)
+        name: String,
+        /// Write the project name to grad.toml in this directory
+        #[arg(long)]
+        link: bool,
+    },
+    /// Write a workspace project name to grad.toml here
+    Link {
+        /// Existing project name
+        name: String,
+    },
+    /// Show this directory's selection without contacting the server
+    Current,
+    /// Move a managed run or interactive trainer by ID
+    Move {
+        /// Managed run or interactive trainer ID
+        run_id: String,
+        /// Destination project name
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum RunsCmd {
     /// Plan a training run: resolve defaults and estimate cost ($0)
     #[command(after_help = "\
@@ -1552,6 +1599,12 @@ Examples:
   grad runs list --search support --limit 5"
     )]
     List {
+        /// Filter this page by workspace project name
+        #[arg(long)]
+        project: Option<String>,
+        /// Ignore GRAD_PROJECT and grad.toml
+        #[arg(long, conflicts_with = "project")]
+        all_projects: bool,
         /// Which kinds to include: all, managed, interactive
         #[arg(long, value_enum, default_value_t = RunListKind::All)]
         kind: RunListKind,
@@ -1567,7 +1620,7 @@ Examples:
         #[command(flatten)]
         page: PageArgs,
     },
-    /// Count runs per status (optionally of the runs --search matches)
+    /// Count managed runs per status across all workspace projects, optionally filtered by --search
     Counts {
         /// Only names containing this text (any case), or this exact id
         #[arg(long, value_name = "TEXT")]
@@ -1599,7 +1652,7 @@ Examples:
 Examples:
   grad runs view support-sft
   grad runs view latest                 # the newest run or interactive trainer
-  grad run view trn_7c2e4a91b03d5f6e8a1c2b3d
+  grad runs view trn_7c2e4a91b03d5f6e8a1c2b3d
   grad runs view run_01J9X --no-open    # print the URL
 
 `latest` is the newest that `grad runs list` shows; a run named `latest` opens by its id.
@@ -1736,19 +1789,6 @@ interactive trainers emit updated snapshots. The watch ends with a result or err
         #[command(subcommand)]
         action: RunSnapshotsCmd,
     },
-    /// Promote a checkpoint into a new immutable artifact (canonical: `grad checkpoints promote`)
-    #[command(
-        hide = true,
-        after_help = "Example (pick a checkpoint id from `grad runs checkpoints RUN`):
-  grad checkpoints promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
-    )]
-    Promote {
-        /// Checkpoint id
-        checkpoint: String,
-        /// Artifact name (default: the run name)
-        #[arg(long)]
-        name: Option<String>,
-    },
 }
 
 #[derive(Args, Debug)]
@@ -1758,8 +1798,8 @@ pub struct RunExamplesArgs {
     /// Case-insensitive text in a message or the dataset record id
     #[arg(long, value_name = "TEXT")]
     pub search: Option<String>,
-    /// Router verdict or decision accuracy filter
-    #[arg(long, value_parser = ["all", "disagree", "cheap", "strong", "quality_lost", "wrong", "low_confidence"], long_help = "Router: disagree (pick differs from oracle), cheap (offloaded), strong (sent to fallback), quality_lost. Decision: wrong, low_confidence (below 60%).")]
+    /// Router verdict, decision accuracy, or embedding rank filter
+    #[arg(long, value_parser = ["all", "disagree", "cheap", "strong", "quality_lost", "wrong", "low_confidence", "improved", "regressed", "unchanged"], long_help = "Router: disagree (pick differs from oracle), cheap (offloaded), strong (sent to fallback), quality_lost. Decision: wrong, low_confidence (below 60%). Embedding: improved, regressed, unchanged (best relevant rank compared with baseline).")]
     pub filter: Option<String>,
     /// Router pick: keep only examples sent to this model
     #[arg(long, value_name = "MODEL")]
@@ -1825,6 +1865,10 @@ self-hosted server it opens grad's own web UI, signed in with this profile's key
         metadata: Option<String>,
     },
     /// Promote a checkpoint into a new immutable artifact
+    #[command(
+        after_help = "Pick a checkpoint id from `grad runs checkpoints RUN`, then run:
+  grad checkpoints promote ckpt_3f9c0a1b2c3d4e5f60718293 --name support-sft-step-400"
+    )]
     Promote {
         /// Checkpoint id
         checkpoint: String,
@@ -2803,6 +2847,38 @@ pub struct PageArgs {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum PapersCmd {
+    /// List available examples
+    List(LibrarySource),
+    /// Copy an example, its environment and benchmark definitions into an editable directory
+    Fork(LibraryPull),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BenchmarksCmd {
+    /// Copy a Python benchmark (e.g. openfrontier/math500)
+    Pull(LibraryPull),
+}
+
+#[derive(Args, Debug)]
+pub struct LibrarySource {
+    /// Read HEAD of a local OpenFrontier Git checkout instead of the public default branch
+    #[arg(long, value_name = "DIR")]
+    pub source: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct LibraryPull {
+    /// Public library name, e.g. dr-grpo
+    pub name: String,
+    /// New directory for this checkout
+    #[arg(short, long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+    #[command(flatten)]
+    pub library: LibrarySource,
+}
+
+#[derive(Subcommand, Debug)]
 pub enum EnvsCmd {
     /// Scaffold a Harbor task directory (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`)
     Init(EnvInitArgs),
@@ -2938,7 +3014,9 @@ pub struct EnvPushArgs {
 
 #[derive(Args, Debug)]
 pub struct EnvPullArgs {
-    /// Registered environment ref (`env_...`, `name@version`, or `name@latest`)
+    #[command(flatten)]
+    pub library: LibrarySource,
+    /// Public grad/NAME or registered environment ref (`env_...`, `name@version`, or `name@latest`)
     #[arg(value_name = "REF")]
     pub reference: String,
     /// Destination directory to unpack the environment bundle into (default: `./<name>`)
@@ -3033,6 +3111,19 @@ pub struct EnvImportHarborArgs {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn removed_commands_are_unknown_even_with_help() {
+        for command in ["import", "imports", "render", "runs promote"] {
+            let args = format!("grad {command} --help");
+            let err = Cli::try_parse_from(args.split_whitespace()).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::InvalidSubcommand,
+                "{command}"
+            );
+        }
+    }
 
     fn walk(cmd: &clap::Command, path: &str, missing: &mut Vec<String>) {
         for arg in cmd.get_arguments() {

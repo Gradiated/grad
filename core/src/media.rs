@@ -50,6 +50,7 @@ pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<()> {
             for part in array(&m["content"]) {
                 match part["type"].as_str() {
                     None | Some("text") => continue,
+                    Some("input_text") if model["template_revision"] == "inkling2@1" => continue,
                     Some("image_url") => {}
                     _ => {
                         return Err(invalid(

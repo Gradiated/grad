@@ -33,6 +33,7 @@ of Python ints took about 48 (a 1M-example SFT dataset is held in memory for the
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -46,7 +47,8 @@ CHATML_REVISIONS = ("qwen3@3", "systemone@1")
 # Qwen3.5+ (version 35, 36, 38) and Gemma 4 (large, E-series) templates.
 QWEN35_REVISIONS = {"qwen3.5@1": 35, "qwen3.6@1": 36, "qwen3.8@1": 38}
 GEMMA4_REVISIONS = {"gemma4@1": False, "gemma4-e@1": True}
-TEMPLATE_REVISIONS = (*CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
+_INKLING_SHORT_NAME = re.compile(r"[A-Za-z0-9_-]{0,64}")
+TEMPLATE_REVISIONS = ("inkling2@1", *CHATML_REVISIONS, *QWEN35_REVISIONS, *GEMMA4_REVISIONS)
 THINKING_MODES = ("auto", "on", "off")
 REASONING_EFFORTS = ("low", "medium", "xhigh")
 
@@ -294,7 +296,47 @@ def render_chat(
             raise RecipeDataError(f"Record '{record_id}' has a message with an invalid role: {msg!r}.")
     turns = _assistant_turns(messages, record_id, train_on, thinking)
     media_out: list[MediaItem] = []
-    if template_revision in QWEN35_REVISIONS:
+    if template_revision == "inkling2@1":
+        def plain(content: Any) -> bool:
+            return isinstance(content, str) or isinstance(content, list) and all(
+                isinstance(part, dict) and part.get("type") in ("text", "input_text")
+                and isinstance(part.get("text"), str) for part in content
+            )
+
+        def reasoning_only(msg: dict[str, Any]) -> bool:
+            return msg["role"] == "assistant" and msg.get("content") is None and bool(_split_reasoning(msg)[0].strip())
+
+        if tools or any(m["role"] == "tool" or m.get("tool_calls") or not (
+            plain(m.get("content")) or reasoning_only(m)
+        ) for m in messages):
+            raise RecipeDataError("Inkling supports plain text messages only.")
+        # Inkling generates its own message_model header. The pinned template
+        # adds no generation suffix, and controls thinking via the effort level.
+        disabled = thinking == "off" or (add_generation_prompt and not enable_thinking)
+        effort = "0" if disabled else {"low": "0.2", "medium": "0.7", "xhigh": "0.99"}.get(reasoning_effort, "0.9")
+        prefix = Segment(f"<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>", False)
+        segs = []
+        emitted = False
+        for i, msg in enumerate(messages):
+            role = msg["role"]
+            if not emitted and role != "system":
+                segs.append(prefix)
+                emitted = True
+            if role != "assistant":
+                segs.append(Segment(f"<|message_{role}|><|content_text|>{message_text(msg['content'])}<|end_message|>", False))
+                continue
+            reasoning, answer = _split_reasoning(msg)
+            name = "" if msg.get("name") is None else msg["name"]
+            if not _valid_inkling_name(name):
+                raise RecipeDataError("Invalid Inkling assistant name.")
+            header = "<|message_model|>" + name
+            body = f"{header}<|content_thinking|>{reasoning}<|end_message|>" if reasoning else ""
+            if answer or not reasoning:
+                body += f"{header}<|content_text|>{answer}<|end_message|>"
+            segs.append(Segment(body + "<|content_model_end_sampling|>", turns[i].trained))
+        if not emitted:
+            segs.append(prefix)
+    elif template_revision in QWEN35_REVISIONS:
         segs = _render_qwen35(
             messages, turns, record_id=record_id, tools=tools, version=QWEN35_REVISIONS[template_revision],
             preserve_thinking=preserve_thinking, reasoning_effort=reasoning_effort,
@@ -940,6 +982,8 @@ _GEMMA_END = ("<turn|>", "<|tool_response>")
 def end_of_turn_texts(template_revision: str) -> tuple[str, ...]:
     """What an assistant turn of ``template_revision`` ends with (a single special token in the
     real tokenizers): where ``sample`` stops by default and what a ``continue`` must end with."""
+    if template_revision == "inkling2@1":
+        return ("<|content_model_end_sampling|>",)
     return _GEMMA_END if template_revision in GEMMA4_REVISIONS else _CHATML_END
 
 
@@ -957,6 +1001,16 @@ def decode_raw(tokenizer: Any, ids: Sequence[int]) -> str:
     """Token ids as text with the special tokens kept and no clean-up: byte-level BPE decodes a
     non-canonical split of a text to the same text, so this is what the model saw."""
     return tokenizer.decode(list(ids), skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+
+def decode_inkling_sample(
+    tokenizer: Any, tokens: Sequence[int], turn_ids: Sequence[int], eos_ids: Sequence[int],
+) -> tuple[str, bool]:
+    """Normalize generic EOS for parsing only. Continuations require the actual turn token."""
+    native_end = len(tokens) > 0 and tokens[-1] in turn_ids
+    if len(tokens) > 0 and not native_end and tokens[-1] in eos_ids:
+        return decode_raw(tokenizer, tokens[:-1]) + end_of_turn_texts("inkling2@1")[0], False
+    return decode_raw(tokenizer, tokens), native_end
 
 
 def _call(index: int, name: str, arguments: str) -> dict[str, Any]:
@@ -1261,6 +1315,54 @@ def _parse_gemma4(text: str) -> tuple[dict[str, Any], bool]:
     return _message(rest.strip(), reasoning, calls), True
 
 
+def _valid_inkling_name(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and name == name.strip()
+        # Match the planner. Keep joiners used in natural scripts and emoji.
+        and not re.search(r"[<>\x00-\x1f\x7f-\x9f\u061c\u200b\u200e-\u200f\u2028-\u202e\u2060-\u206f\ufeff]", name)
+    )
+
+
+def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool]:
+    reasoning = ""
+    answer = ""
+    remaining = body
+    prefix = "<|message_model|>"
+    name, marker, _ = body.removeprefix(prefix).partition("<|content_")
+    if not body.startswith(prefix) or not _valid_inkling_name(name):
+        return _message(body), False
+    # Without a channel boundary, avoid echoing arbitrary generated prose as a name.
+    if not terminated and not marker and _INKLING_SHORT_NAME.fullmatch(name):
+        return {**_message(""), **({"name": name} if name else {})}, True
+    if not marker:
+        return _message(body), False
+    for channel in ("thinking", "text"):
+        header = f"{prefix}{name}<|content_{channel}|>"
+        if not remaining.startswith(header):
+            continue
+        # A token limit or user stop can end the final channel before its delimiter.
+        value, end, remaining = remaining[len(header):].partition("<|end_message|>")
+        controls = ("<|message_model|>", "<|message_user|>", "<|message_system|>", "<|message_tool|>",
+                    "<|content_text|>", "<|content_thinking|>", "<|content_model_end_sampling|>")
+        if (terminated and not end) or any(tag in value for tag in controls):
+            return _message(body), False
+        if end and not value and (channel == "thinking" or reasoning):
+            return _message(body), False
+        if channel == "thinking":
+            reasoning = value
+        else:
+            answer = value
+    if remaining and not (not terminated and reasoning and (prefix + name).startswith(remaining)):
+        return _message(body), False
+    message = _message(answer, reasoning)
+    if name:
+        message["name"] = name
+    if not reasoning and "</think>" in answer:
+        message["reasoning_content"] = ""
+    return message, True
+
+
 def parse_assistant(
     text: str, template_revision: str, tools: Sequence[dict[str, Any]] | None = None
 ) -> tuple[dict[str, Any], bool]:
@@ -1269,12 +1371,57 @@ def parse_assistant(
     string ``arguments``), and whether it parsed cleanly. A malformed tool call is not an error:
     the whole reply is the ``content`` and ``parsed`` is False (an environment gets it as text).
     The canonical text of a message re-renders to itself (``render(parse(text)) == text``)."""
-    body = _strip_end(text, end_of_turn_texts(template_revision))
+    ends = end_of_turn_texts(template_revision)
+    if template_revision == "inkling2@1":
+        # decode_inkling_sample already maps actual EOS IDs to the native
+        # terminator. Generic EOS spellings can be ordinary answer text.
+        body = text.removesuffix(ends[0])
+        return _parse_inkling(body, terminated=body != text)
+    body = _strip_end(text, ends)
     if template_revision in QWEN35_REVISIONS:
         return _parse_qwen35(body, tools)
     if template_revision in GEMMA4_REVISIONS:
         return _parse_gemma4(body)
     return _parse_qwen3(body)
+
+
+def inkling_prompt_assistants(text: str) -> list[dict[str, Any]]:
+    """Recognize only complete assistant turns from a caller's raw token prompt."""
+    stop, = end_of_turn_texts("inkling2@1")
+    turns = []
+    for segment in text.split(stop)[:-1]:
+        header = "<|message_model|>"
+        if not segment.startswith(header):
+            _, boundary, tail = segment.partition("<|end_message|>" + header)
+            if not boundary:
+                continue
+            segment = header + tail
+        message, ok = parse_assistant(segment + stop, "inkling2@1")
+        if ok and message.get("name"):
+            turns.append(message)
+    return turns
+
+
+def _inkling_name_visible(name: str, messages: Sequence[dict[str, Any]]) -> bool:
+    # Only assistant names survive rendering. System/user metadata cannot
+    # affect delivery or replay because raw token prompts omit it entirely.
+    return bool(_INKLING_SHORT_NAME.fullmatch(name)) or any(
+        m.get("role") == "assistant" and m.get("name") == name for m in messages
+    )
+
+
+def parse_sample(
+    raw: str, template_revision: str, tools: Sequence[dict[str, Any]] | None,
+    messages: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    """Filter generated metadata at delivery, keeping the template codec lossless."""
+    message, parsed = parse_assistant(raw, template_revision, tools)
+    if template_revision == "inkling2@1" and parsed and (name := message.get("name")):
+        if not _inkling_name_visible(name, messages):
+            # Metadata filtering cannot change the actual last token. The
+            # continuation renderer independently checks for an exact prefix.
+            del message["name"]
+    return message, parsed
 
 
 class InvalidContinuation(RecipeDataError):
@@ -1406,6 +1553,42 @@ def _chatml_continuation_suffix(
     return rendered[rend_turns[k - 1][2] :]
 
 
+def _inkling_continuation_suffix(
+    history: str, chat: RenderedChat, messages: Sequence[dict[str, Any]],
+) -> str | None:
+    """Compare complete turns, accounting only for names filtered at delivery."""
+    header = "<|message_model|>"
+    stop, = end_of_turn_texts(chat.template_revision)
+    pos = 0
+    assistant_indices = iter(i for i, m in enumerate(messages) if m.get("role") == "assistant")
+    for i, segment in enumerate(chat.segments):
+        expected = segment.text
+        if expected.startswith(header):
+            turn = next(assistant_indices)
+        if not history.startswith(expected, pos):
+            if not expected.startswith(header + "<|content_") or not history.startswith(header, pos):
+                return None
+            end = history.find(stop, pos)
+            if end < 0:
+                return None
+            actual = history[pos:end + len(stop)]
+            message, ok = parse_assistant(actual, chat.template_revision)
+            name = message.get("name")
+            if not ok or not name or _inkling_name_visible(name, messages[:turn]):
+                return None
+            # Keep the original token IDs, including the private header.
+            # Both channels must match byte for byte after removing that name.
+            if actual.replace(header + name, header) != expected:
+                return None
+            expected = actual
+        pos += len(expected)
+        if pos == len(history):
+            if not expected.startswith(header):
+                return None
+            return "".join(s.text for s in chat.segments[i + 1:])
+    return None
+
+
 def render_continuation_with_media(
     tokenizer: Any,
     prefix: Sequence[int],
@@ -1454,7 +1637,14 @@ def render_continuation_with_media(
         chat = expand_rendered(chat, processor)
     rendered = chat.text
     history = decode_raw(tokenizer, prefix)
-    if rendered.startswith(history):
+    # Inkling must end on a complete assistant segment, even for an exact
+    # text prefix. Later turns from a shorter branch replay form the delta.
+    if template_revision == "inkling2@1":
+        suffix = _inkling_continuation_suffix(history, chat, messages)
+        if suffix is not None:
+            delta = tokenizer(suffix, add_special_tokens=False)["input_ids"]
+            return [*map(int, prefix), *map(int, delta)], False, chat.media
+    elif rendered.startswith(history):
         delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
         return [*map(int, prefix), *map(int, delta)], False, chat.media
     if template_revision in CHATML_REVISIONS:

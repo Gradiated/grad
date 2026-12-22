@@ -13,7 +13,10 @@ pub mod envs_verify;
 pub mod eval;
 pub mod feedback;
 pub mod integrations;
+pub mod library;
+pub mod projects;
 pub mod proxy;
+pub mod run;
 pub mod sources;
 pub mod train;
 pub mod trainers;
@@ -192,9 +195,25 @@ pub fn more_hint(
     items: usize,
     next: Option<&str>,
 ) -> CliResult<()> {
+    more_hint_with_args(out, path, p, items, next, &[])
+}
+
+fn more_hint_with_args(
+    out: &Out,
+    path: &str,
+    p: &PageArgs,
+    items: usize,
+    next: Option<&str>,
+    args: &[&str],
+) -> CliResult<()> {
     let mut trail = CursorTrail::new(path);
     if let Some(n) = trail.advance(p.cursor.as_deref(), items, next)? {
-        out.note(format!("more: --cursor {}", n));
+        let mut hint = format!("more: --cursor {}", deploy::shell_quote(&n));
+        for flag in args {
+            hint.push(' ');
+            hint.push_str(&deploy::shell_quote(flag));
+        }
+        out.note(hint);
     }
     Ok(())
 }

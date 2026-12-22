@@ -32,10 +32,19 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
+        Command::Projects { action } => projects::execute(ctx, action).await,
+        Command::Run { command, project } => run::run(
+            ctx,
+            project,
+            std::path::Path::new(&command[0]),
+            &command[1..],
+        ),
+        Command::Fork(a) => library::pull(ctx, library::Resource::Paper, a),
+        Command::Papers { action } => library::papers(ctx, action),
+        Command::Benchmarks {
+            action: cli::BenchmarksCmd::Pull(a),
+        } => library::pull(ctx, library::Resource::Benchmark, a),
         Command::Envs { action } => envs::envs(ctx, action).await,
-        Command::Import(a) => data::import(ctx, a).await,
-        Command::Imports { action } => data::imports(ctx, action).await,
-        Command::Render(a) => data::render(ctx, a).await,
         Command::Serve { bundle, port } => {
             direct::run(
                 ctx,

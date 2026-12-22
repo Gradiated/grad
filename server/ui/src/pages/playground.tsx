@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
-import type { Artifact, ChatMessage, Checkpoint, MediaMime, SampleResult, Tensor, TopLogprob, TrainableModel, Trainer, TrainerOp, TrainerSample } from "@sdk/generated/models.js";
+import type { Artifact, ChatMessage, Checkpoint, MediaMime, Project, SampleResult, Tensor, TopLogprob, TrainableModel, Trainer, TrainerOp, TrainerSample } from "@sdk/generated/models.js";
 
 import { IconCheck, IconChevron, IconClose, IconCopy, IconPaperclip, IconPlay, IconPlayground, IconStop } from "../components/icons.js";
 import { Badge, Banner, Card, Empty, ErrorBanner, Segmented, StatusBadge, useToast } from "../components/ui.js";
@@ -362,6 +362,7 @@ export const PLAYGROUND_EXAMPLES: readonly PlaygroundExample[] = [
 ];
 
 export interface PythonSnippetInput {
+  project?: string;
   target: PlaygroundTarget;
   baseModel?: string | null | undefined;
   hotSwapWeights?: string | undefined;
@@ -501,6 +502,7 @@ export const buildPythonSnippet = (input: PythonSnippetInput): string => {
     sampleArgs.push(`weights=${JSON.stringify(input.hotSwapWeights)}`);
   }
 
+  const clientLine = `with grad.Grad(${input.project ? `project=${JSON.stringify(input.project)}` : ""}) as client:`;
   const openLine = `    with client.open_sampler(${targetArg}, max_cost_usd=${Math.max(0.01, input.maxCostUsd)}, idle_timeout_s=${Math.min(900, Math.max(30, Math.round(input.idleTimeoutS)))}) as sampler:`;
   const streamLines = [
     `        with sampler.sample_stream([{"messages": messages}], ${sampleArgs.join(", ")}) as stream:`,
@@ -519,7 +521,7 @@ export const buildPythonSnippet = (input: PythonSnippetInput): string => {
       "# Uses GRADIATED_API_KEY (or `grad login` credentials) — never hardcode secrets.",
       "import grad",
       "",
-      "with grad.Grad() as client:",
+      clientLine,
       ...uploadLines,
       "    messages = [",
       indentedMessages,
@@ -538,7 +540,7 @@ export const buildPythonSnippet = (input: PythonSnippetInput): string => {
     indentedMessages,
     "]",
     "",
-    "with grad.Grad() as client:",
+    clientLine,
     openLine,
     ...streamLines,
   ].join("\n");
@@ -605,6 +607,12 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
   }, [query]);
 
   const [compare, setCompare] = useState(() => query.get("compare") === "1");
+  const [projects, setProjects] = useState<Project[] | null>();
+  // Only send an explicit choice. The server infers a sole project at creation time.
+  const [project, setProject] = useState("");
+  const [projectRevision, setProjectRevision] = useState(0);
+  const projectReady = projects !== undefined && (!projects || projects.length < 2 || Boolean(project));
+
   const [models, setModels] = useState<TrainableModel[]>([]);
   const [artifacts, setArtifacts] = useState<Artifact[]>([]);
   const [checkpoints, setCheckpoints] = useState<CheckpointOption[]>([]);
@@ -675,6 +683,24 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
   }, []);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setProjects(undefined);
+    setProject("");
+    void api.client.listProjects({}, { signal: ctrl.signal, timeoutMs: 5000, maxRetries: 0 }).then(
+      (index) => {
+        if (!ctrl.signal.aborted) setProjects(index.projects ?? null);
+      },
+      (error: unknown) => {
+        if (ctrl.signal.aborted) return;
+        // Older servers have no project routes. For other failures, allow manual entry.
+        const unsupported = error instanceof APIError && (error.status === 404 || error.status === 501);
+        setProjects(unsupported ? [] : null);
+      },
+    );
+    return () => ctrl.abort();
+  }, [api, projectRevision]);
 
   // Load models, peft_lora artifacts, and unexpired checkpoints (trainer + recent runs).
   useEffect(() => {
@@ -766,13 +792,14 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     else setSlotB(updater);
   }, []);
 
-  const pollUntilReady = useCallback(
-    async (key: "A" | "B", initial: Trainer, gen: number): Promise<Trainer> => {
+  const pollSession = useCallback(
+    async (key: "A" | "B", initial: Trainer, gen: number, until: "ready" | "closed" = "ready"): Promise<Trainer> => {
       let current = initial;
       const signal = abortRef.current?.signal;
       for (let i = 0; i < 300; i++) {
         if (signal?.aborted || genRef.current[key] !== gen) return current;
-        if (current.status === "ready" || current.status === "failed" || current.status === "closed") return current;
+        if (current.status === "failed" || current.status === "closed") return current;
+        if (until === "ready" && current.status === "ready" && !current.closing) return current;
         await sleep(pollMs, signal);
         if (signal?.aborted || genRef.current[key] !== gen) return current;
         current = await api.client.getTrainer(current.id, { signal });
@@ -804,6 +831,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           const created = await api.client.createTrainer(
             {
               mode: "sample",
+              ...(project && { project }),
               ...(target.kind === "checkpoint"
                 ? { fromCheckpoint: target.id.trim() }
                 : target.kind === "artifact"
@@ -822,7 +850,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           seqRef.current[key] = created.nextSeq;
           setSlot(key, (s) => ({ ...s, trainer: created }));
 
-          const ready = await pollUntilReady(key, created, gen);
+          const ready = await pollSession(key, created, gen);
           if (abortRef.current?.signal.aborted || genRef.current[key] !== gen) return null;
           setSlot(key, (s) => (s.trainer?.id === ready.id ? { ...s, trainer: ready, starting: false } : { ...s, starting: false }));
           if (ready.status === "failed") {
@@ -832,6 +860,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           return ready;
         } catch (e) {
           if (!abortRef.current?.signal.aborted && genRef.current[key] === gen) {
+            if (!project && e instanceof APIError && e.status === 422) {
+              setProjectRevision((revision) => revision + 1);
+            }
             setSlot(key, (s) => ({ ...s, starting: false, error: e }));
           }
           return null;
@@ -843,7 +874,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       });
       return run;
     },
-    [api, idleTimeoutS, maxCostUsd, pollUntilReady, setSlot],
+    [api, idleTimeoutS, maxCostUsd, pollSession, project, setSlot],
   );
 
   const stopStreaming = useCallback(() => {
@@ -873,16 +904,22 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       if (sendingRef.current) {
         stopStreaming();
       }
-      genRef.current[key] += 1;
+      const gen = ++genRef.current[key];
       startingRef.current[key] = null;
       const current = slotRef.current[key].trainer;
       if (!current) {
-        if (nextTarget) setSlot(key, (s) => ({ ...s, target: nextTarget, hotSwapped: false, pendingSwitch: null }));
+        setSlot(key, (s) => ({ ...s, target: nextTarget ?? s.target, starting: false, hotSwapped: false, pendingSwitch: null }));
         return;
       }
       setSlot(key, (s) => ({ ...s, closing: true, sending: false, starting: false, error: null }));
       try {
-        const closed = await api.client.closeTrainer(current.id, { abort: true });
+        const response = await api.client.closeTrainer(current.id, { abort: true });
+        if (genRef.current[key] !== gen) return;
+        setSlot(key, (s) => ({ ...s, trainer: response }));
+        const closed = await pollSession(key, response, gen, "closed");
+        if (genRef.current[key] !== gen) return;
+        if (isSessionActive(closed)) throw new Error("Session is still closing. Retry Close Session to check again.");
+
         setSlot(key, (s) => ({
           ...s,
           trainer: nextTarget ? null : closed,
@@ -893,10 +930,10 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         }));
         toast(`Closed session ${current.id}`);
       } catch (e) {
-        setSlot(key, (s) => ({ ...s, closing: false, error: e }));
+        if (genRef.current[key] === gen) setSlot(key, (s) => ({ ...s, closing: false, error: e }));
       }
     },
-    [api, setSlot, stopStreaming, toast],
+    [api, pollSession, setSlot, stopStreaming, toast],
   );
 
   const requestTargetChange = useCallback(
@@ -919,7 +956,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       } else {
         genRef.current[key] += 1;
         startingRef.current[key] = null;
-        setSlot(key, (s) => ({ ...s, target: next, trainer: null, hotSwapped: false, error: null, pendingSwitch: null }));
+        setSlot(key, (s) => ({ ...s, target: next, trainer: null, starting: false, hotSwapped: false, error: null, pendingSwitch: null }));
       }
     },
     [setSlot],
@@ -991,11 +1028,11 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
       if (!trainer || trainer.status === "closed" || trainer.status === "failed") {
         trainer = await startSession(ownerKey);
       } else if (trainer.status === "queued" || trainer.status === "loading") {
-        trainer = await pollUntilReady(ownerKey, trainer, gen);
+        trainer = await pollSession(ownerKey, trainer, gen);
       }
       return trainer;
     },
-    [pollUntilReady, startSession],
+    [pollSession, startSession],
   );
 
   const submitSampleOp = useCallback(
@@ -1301,8 +1338,9 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     [ensureTrainerReady, refreshTrainer, resolveSampleOp, setSlot, submitSampleOp],
   );
 
+  const closingSession = slotA.closing || (slotA.trainer?.closing && isSessionActive(slotA.trainer)) || (compare && (slotB.closing || (slotB.trainer?.closing && isSessionActive(slotB.trainer))));
   const send = useCallback(async () => {
-    if (sendingRef.current || uploadingAttachments) return;
+    if (!projectReady || closingSession || sendingRef.current || uploadingAttachments) return;
     const text = draft.trim();
     if (!text && attachments.length === 0) return;
 
@@ -1394,9 +1432,11 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         sendingRef.current = false;
       }
     }
-  }, [attachments, compare, draft, ensureTrainerReady, refreshTrainer, resolveSampleOp, runIndependentSlot, setSlot, sharedSession, submitSampleOp, turns, uploadingAttachments]);
+  }, [attachments, closingSession, compare, draft, ensureTrainerReady, projectReady, refreshTrainer, resolveSampleOp, runIndependentSlot, setSlot, sharedSession, submitSampleOp, turns, uploadingAttachments]);
 
   const anyBusy = slotA.sending || (compare && slotB.sending);
+
+  const projectLocked = anyBusy || slotA.starting || slotB.starting || isSessionActive(slotA.trainer) || isSessionActive(slotB.trainer);
 
   const onComposerKeyDown = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -1418,6 +1458,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
 
   const copyPython = useCallback(async () => {
     const snippet = buildPythonSnippet({
+      project,
       target: slotA.target,
       baseModel: baseA,
       hotSwapWeights: hotSwapA ? targetWeights(slotA.target) : undefined,
@@ -1442,7 +1483,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
     } catch {
       toast("Copy failed: clipboard unavailable");
     }
-  }, [attachments, baseA, draft, hotSwapA, idleTimeoutS, maxCostUsd, maxTokens, slotA.target, systemPrompt, temperature, toast, topK, topLogprobs, topP, turns]);
+  }, [attachments, baseA, draft, hotSwapA, idleTimeoutS, maxCostUsd, maxTokens, project, slotA.target, systemPrompt, temperature, toast, topK, topLogprobs, topP, turns]);
 
   const applyExample = useCallback((example: PlaygroundExample) => {
     if (example.compare) setCompare(true);
@@ -1458,7 +1499,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           <div className="page-sub">Chat with checkpoints, LoRA artifacts, or base models, compare A/B, and inspect logprobs.</div>
         </div>
         <div className="actions">
-          <button type="button" className="btn" aria-label="Copy as Python" onClick={() => void copyPython()}>
+          <button type="button" className="btn" aria-label="Copy as Python" disabled={!projectReady} onClick={() => void copyPython()}>
             {copiedSnippet ? <IconCheck /> : <IconCopy />}
             {copiedSnippet ? "Copied Python" : "Copy as Python"}
           </button>
@@ -1478,6 +1519,26 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
         </div>
       </div>
 
+      {projects === undefined ? (
+        <p role="status">Loading projects…</p>
+      ) : projects === null || projects.length > 1 ? (
+        <div className="actions">
+          <label htmlFor="pg-project">Project</label>
+          {projects ? (
+            <select id="pg-project" className="input pg-target-select" disabled={projectLocked} value={project} onChange={(e) => setProject(e.target.value)}>
+              <option value="">Choose a project</option>
+              {projects.map((p) => <option key={p.id} value={p.name}>{p.name}</option>)}
+            </select>
+          ) : (
+            <>
+              <input id="pg-project" className="input pg-target-select" disabled={projectLocked} value={project} onChange={(e) => setProject(e.target.value)} />
+              <span role="status">Could not list projects. Enter a name if this workspace has several.</span>
+            </>
+          )}
+          {projectLocked && <span>Close active sessions to change project.</span>}
+        </div>
+      ) : null}
+
       <div className={compare ? "grid-2" : "stack"}>
         <TargetSlotCard
           slotKey="A"
@@ -1490,7 +1551,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
           artifacts={artifacts}
           checkpoints={checkpoints}
           onChangeTarget={(next) => requestTargetChange("A", next)}
-          onStart={() => void startSession("A")}
+          onStart={projectReady ? () => void startSession("A") : undefined}
           onClose={() => void closeSession("A")}
           onConfirmSwitch={() => slotA.pendingSwitch && void closeSession("A", slotA.pendingSwitch)}
           onCancelSwitch={() => setSlotA((s) => ({ ...s, pendingSwitch: null }))}
@@ -1510,7 +1571,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
             artifacts={artifacts}
             checkpoints={checkpoints}
             onChangeTarget={(next) => requestTargetChange("B", next)}
-            onStart={() => void startSession(sharedSession ? "A" : "B")}
+            onStart={projectReady ? () => void startSession(sharedSession ? "A" : "B") : undefined}
             onClose={() => void closeSession("B")}
             onConfirmSwitch={() => slotB.pendingSwitch && void closeSession("B", slotB.pendingSwitch)}
             onCancelSwitch={() => setSlotB((s) => ({ ...s, pendingSwitch: null }))}
@@ -1757,7 +1818,7 @@ export const PlaygroundPage = ({ pollMs = 400 }: { pollMs?: number }) => {
               <button
                 type="button"
                 className="btn primary"
-                disabled={anyBusy || uploadingAttachments || (!draft.trim() && attachments.length === 0)}
+                disabled={!projectReady || closingSession || anyBusy || uploadingAttachments || (!draft.trim() && attachments.length === 0)}
                 onClick={() => void send()}
               >
                 {anyBusy && <span className="spinner" />}
@@ -1805,7 +1866,7 @@ const TargetSlotCard = ({
   artifacts: Artifact[];
   checkpoints: CheckpointOption[];
   onChangeTarget: (next: PlaygroundTarget) => void;
-  onStart: () => void;
+  onStart: (() => void) | undefined;
   onClose: () => void;
   onConfirmSwitch: () => void;
   onCancelSwitch: () => void;
@@ -1834,7 +1895,7 @@ const TargetSlotCard = ({
           {t && <StatusBadge status={t.status} />}
           {sharedWithA ? (
             !active && (
-              <button type="button" className="btn sm primary" disabled={sharedStarting || state.starting || !state.target.id.trim()} onClick={onStart}>
+              <button type="button" className="btn sm primary" disabled={sharedStarting || state.starting || !state.target.id.trim() || !onStart} onClick={onStart}>
                 {sharedStarting || state.starting ? <span className="spinner" /> : <IconPlay />}
                 Start Session
               </button>
@@ -1845,7 +1906,7 @@ const TargetSlotCard = ({
               Close Session
             </button>
           ) : (
-            <button type="button" className="btn sm primary" disabled={state.starting || !state.target.id.trim()} onClick={onStart}>
+            <button type="button" className="btn sm primary" disabled={state.starting || !state.target.id.trim() || !onStart} onClick={onStart}>
               {state.starting ? <span className="spinner" /> : <IconPlay />}
               Start Session
             </button>

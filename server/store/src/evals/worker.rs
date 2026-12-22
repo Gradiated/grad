@@ -1,9 +1,13 @@
 use super::{Guard, Lease, Result, Store, StoreError};
+use crate::{
+    outcomes::{self, Failure, Finished},
+    timing,
+};
 use serde_json::{json, Value};
 
 impl Store {
     pub async fn claim_eval(&self, worker: &str, key: &str, seconds: i32) -> Result<Option<Value>> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         // A worker process has a unique ID and executes a single job at a time.
         // Re-deliver its current lease if the original claim response was lost.
@@ -31,13 +35,16 @@ impl Store {
             drop(client);
             return self.eval_for_worker(&id, &lease).await.map(Some);
         }
-        let expired=tx.query("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,
+        // A lease that ran out of attempts has failed_attempts at max_attempts.
+        let expired=tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,
                 worker_key=NULL,failed_attempts=failed_attempts+(status='running')::int,
                 last_error=CASE WHEN status='running' THEN 'Evaluation worker lease expired' ELSE 'Evaluation timed out waiting for client inputs' END
             WHERE kind='eval' AND ((status='running' AND failed_attempts+1>=max_attempts AND lease_expires_at<=now())
-            OR (status IN ('awaiting_outputs','awaiting_scores') AND updated_at<now()-interval '24 hours')) RETURNING id",&[]).await?;
-        for row in expired {
-            super::labels::settle(&tx, row.try_get(0)?).await?;
+            OR (status IN ('awaiting_outputs','awaiting_scores') AND updated_at<now()-interval '24 hours')) RETURNING id,{}",
+            outcomes::columns("grad_jobs")),&[]).await?;
+        let mut done = Finished::read(&expired, Failure::JobError)?;
+        for row in &expired {
+            done.add(super::labels::settle(&tx, row.try_get(0)?).await?);
         }
         tx.execute(
             "UPDATE grad_jobs SET worker_id=NULL,lease_expires_at=NULL
@@ -46,17 +53,19 @@ impl Store {
         )
         .await?;
         let Some(id) = self.candidate(&tx, crate::limits::Pool::Eval).await? else {
-            tx.commit().await?;
+            outcomes::commit(tx, done).await?;
             return Ok(None);
         };
         // A running candidate lost its lease. Account for it once, as part
         // of the new claim. Queued handoffs have already spent their budget.
-        let row=tx.query_one("UPDATE grad_jobs SET status='running',attempt=attempt+1,billed_through=0,billed_cost=0,worker_id=$1,worker_key=$2,
+        let row=tx.query_one(&format!("UPDATE grad_jobs SET status='running',attempt=attempt+1,billed_through=0,billed_cost=0,worker_id=$1,worker_key=$2,
             failed_attempts=failed_attempts+(status='running')::int,payload=payload-'abandoned_by'-'eval_retry_at',
             lease_seconds=$3,lease_expires_at=now()+make_interval(secs=>$3::int),updated_at=now(),last_error=NULL
-            WHERE id=$4 RETURNING attempt",&[&worker,&key,&seconds,&id]).await?;
+            WHERE id=$4 RETURNING attempt,{}",timing::columns("grad_jobs")),&[&worker,&key,&seconds,&id]).await?;
         let attempt = row.try_get(0)?;
-        tx.commit().await?;
+        let timed = timing::Timed::claim(&row)?;
+        outcomes::commit(tx, done).await?;
+        timed.record();
         drop(client);
         self.eval_for_worker(
             &id,
@@ -71,7 +80,7 @@ impl Store {
     }
 
     pub async fn eval_for_worker(&self, id: &str, lease: &Lease) -> Result<Value> {
-        let row=self.client().await?.query_opt("SELECT to_jsonb(e) || jsonb_build_object(
+        let row=self.db().await?.query_opt("SELECT to_jsonb(e) || jsonb_build_object(
             'workspace_id',j.workspace_id,'status',j.status,'attempt',j.attempt,'lease_seconds',j.lease_seconds,
             'lease_expires_at',j.lease_expires_at,'record_count',v.record_count)
             FROM grad_jobs j JOIN grad_evals e USING (id)
@@ -83,7 +92,7 @@ impl Store {
 
     pub async fn eval_closed_by(&self, id: &str, lease: &Lease) -> Result<String> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT workspace_id FROM grad_jobs WHERE id=$1 AND worker_key=$2 AND attempt=$3
@@ -118,7 +127,7 @@ impl Store {
             .ok()
             .filter(|n| *n <= 86_400)
             .ok_or(StoreError::InvalidRecord)?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if let Err(error) = Guard::Worker(lease).lock(&tx, id).await {
             // A duplicate handoff can lock the already requeued row. Finish
@@ -162,26 +171,35 @@ impl Store {
         } else {
             message.push_str(&format!(". Reached {failures} failed attempts."));
         }
-        tx.execute(
-            "UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
+        let abandoned = tx
+            .query(
+                &format!(
+                    "UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
                 failed_attempts=$3,preemptions=$4,last_error=$5,updated_at=now(),
                 finished_at=CASE WHEN $2 THEN now() END,
                 payload=payload||jsonb_build_object('abandoned_by',worker_id)||
                     CASE WHEN NOT $2 AND $6::int>0 THEN jsonb_build_object(
-                        'eval_retry_at',now()+make_interval(secs=>$6::int)) ELSE '{}'::jsonb END,
-                worker_id=NULL,lease_expires_at=NULL WHERE id=$1",
-            &[&id, &failed, &failures, &preemptions, &message, &delay],
-        )
-        .await?;
+                        'eval_retry_at',now()+make_interval(secs=>$6::int)) ELSE '{{}}'::jsonb END,
+                worker_id=NULL,lease_expires_at=NULL WHERE id=$1{}",
+                    outcomes::returning()
+                ),
+                &[&id, &failed, &failures, &preemptions, &message, &delay],
+            )
+            .await?;
+        let cause = if preempted {
+            Failure::PreemptionsExhausted
+        } else {
+            Failure::AttemptsExhausted
+        };
+        let mut done = Finished::read(&abandoned, cause)?;
         if failed {
-            super::labels::settle(&tx, id).await?;
+            done.add(super::labels::settle(&tx, id).await?);
         }
-        tx.commit().await?;
-        Ok(())
+        outcomes::commit(tx, done).await
     }
 
     pub async fn release_cancelled_eval(&self, id: &str, lease: &Lease) -> Result<()> {
-        self.client().await?.execute("UPDATE grad_jobs SET worker_id=NULL,lease_expires_at=NULL
+        self.db().await?.execute("UPDATE grad_jobs SET worker_id=NULL,lease_expires_at=NULL
             WHERE kind='eval' AND status='cancelled' AND id=$1 AND worker_key=$2 AND worker_id=$3 AND attempt=$4",
             &[&id,&lease.key,&lease.worker,&lease.attempt]).await?;
         Ok(())
@@ -193,7 +211,7 @@ impl Store {
         lease: &Lease,
         seconds: Option<i32>,
     ) -> Result<Value> {
-        let row=self.client().await?.query_opt(
+        let row=self.db().await?.query_opt(
             "UPDATE grad_jobs SET lease_seconds=coalesce($5,lease_seconds),
                lease_expires_at=now()+make_interval(secs=>coalesce($5,lease_seconds)::int),updated_at=now()
              WHERE kind='eval' AND id=$1 AND worker_id=$2 AND worker_key=$3 AND attempt=$4
@@ -205,7 +223,7 @@ impl Store {
     }
 
     pub async fn eval_done(&self, id: &str, lease: &Lease) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         Guard::Worker(lease).lock(&tx, id).await?;
         let mut done = json!({});

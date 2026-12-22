@@ -39,7 +39,7 @@ pub(super) fn internal(path: &str) -> Result<Url> {
 
 pub(super) async fn authorize(scope: &str, subject: Option<&str>) -> Result<String> {
     let endpoint = base(&setting("GRAD_CLOUD_TOKEN_URL")?).ok_or_else(Problem::unavailable)?;
-    let resource = match env::var("GRAD_CLOUD_INTERNAL_AUDIENCE") {
+    let resource = match setting("GRAD_CLOUD_INTERNAL_AUDIENCE") {
         Ok(resource) => resource,
         Err(_) => format!(
             "{}/internal",
@@ -197,32 +197,18 @@ pub(crate) async fn channel(
 ) -> Result<Value> {
     let url = base(url).ok_or_else(Problem::unavailable)?;
     let timeout = if channel == "eval_versions" { 600 } else { 15 };
-    let oauth = env::var("GRAD_CLOUD_SERVICE_TOKEN_CHANNELS")
-        .unwrap_or_default()
-        .split(',')
-        .any(|s| s.trim() == channel);
     let kind = if channel == "billing_usage" {
         ResponseKind::Usage
     } else {
         ResponseKind::Service
     };
-    if !oauth {
-        return send(
-            method,
-            url,
-            &setting("CLOUD_SERVICE_TOKEN")?,
-            body,
-            timeout,
-            kind,
-        )
-        .await
-        .map(|(_, v)| v);
-    }
     let scope = match channel {
         "integrations" => "integrations:resolve",
         "prices" => "billing:prices",
         "billing_check" => "billing:check",
         "billing_usage" => "billing:usage",
+        "eval_versions" => "evals:versions",
+        "traces" => "traces:pull",
         _ => return Err(Problem::unavailable()),
     };
     let credential = authorize(scope, None).await?;
@@ -233,4 +219,9 @@ pub(crate) async fn channel(
 
 pub(crate) async fn request(method: Method, path: &str, body: Option<&Value>) -> Result<Value> {
     channel("integrations", method, internal(path)?.as_str(), body).await
+}
+
+pub(crate) async fn traces(body: &Value) -> Result<Value> {
+    let url = internal("/api/internal/v1/training/traces:pull")?;
+    channel("traces", Method::POST, url.as_str(), Some(body)).await
 }

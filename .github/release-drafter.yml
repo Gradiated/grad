@@ -1,0 +1,31 @@
+tag-prefix: v
+tag-template: 'v$RESOLVED_VERSION'
+name-template: 'v$RESOLVED_VERSION'
+template: '$CHANGES'
+no-changes-template: 'NO_CHANGES'
+change-template: '- $CHANGE_TITLE ([$CHANGE_REFERENCE]($CHANGE_URL))'
+change-title-escapes: '\<>*_&@#[]()!`~'
+replacers:
+  - target: change-title
+    search: '/^[a-zA-Z]+(?:\(([^)]+)\))?!: (.*)$/'
+    replace: 'BREAKING: $2'
+  - target: change-title
+    search: '/^(?:feat|fix|docs|chore|perf|refactor|test|ci|build)(?:\(([^)]+)\))?: (.*)$/'
+    replace: '$1: $2'
+  - target: change-title
+    search: '/^: /'
+    replace: ''
+categories:
+  - type: pre-exclude
+    when:
+      label: skip-release
+  - type: version-resolver
+    semver-increment: minor
+    when:
+      label: minor
+  - type: version-resolver
+    semver-increment: patch
+    when:
+      label: patch
+  - type: version-resolver
+    semver-increment: patch

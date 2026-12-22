@@ -2,6 +2,9 @@ use crate::{invalid, unsupported, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+// Keep the inverse temperature bounded before computing float32 gradients.
+pub const MIN_INFONCE_TEMP: f64 = 1e-6;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -159,16 +162,27 @@ fn reject_nulls(value: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Every recipe a run may use.
+pub const RECIPE_KINDS: [&str; 9] = [
+    "sft",
+    "dpo",
+    "reward",
+    "embedding",
+    "grpo",
+    "cartridge",
+    "distill",
+    "router",
+    "decision",
+];
+
 impl Request {
     pub fn parse(raw: &Value) -> Result<Self> {
         let recipe = &raw["recipe"];
         let kind = recipe["kind"]
             .as_str()
             .ok_or_else(|| invalid("recipe.kind is required"))?;
-        match kind {
-            "sft" | "dpo" | "reward" | "embedding" | "grpo" | "cartridge" | "distill" => {}
-            "router" | "decision" => {}
-            _ => return Err(invalid(format!("Unknown recipe '{kind}'"))),
+        if !RECIPE_KINDS.contains(&kind) {
+            return Err(invalid(format!("Unknown recipe '{kind}'")));
         }
         for (field, _) in recipe.as_object().unwrap() {
             let allowed = match field.as_str() {
@@ -357,8 +371,13 @@ impl Request {
             r.reduction.as_deref(),
             &["per_token", "per_example"],
         )?;
-        if r.beta.or(r.temp).is_some_and(|n| n <= 0.) {
-            return Err(invalid("Loss beta and temperature must be positive"));
+        if r.beta.is_some_and(|n| n <= 0.) {
+            return Err(invalid("Loss beta must be positive"));
+        }
+        if r.temp.is_some_and(|n| n < MIN_INFONCE_TEMP) {
+            return Err(invalid(format!(
+                "InfoNCE temp must be at least {MIN_INFONCE_TEMP}"
+            )));
         }
         Ok(req)
     }
@@ -375,6 +394,16 @@ fn combine<T: PartialEq>(direct: Option<T>, nested: Option<T>, field: &str) -> R
 
 impl Recipe {
     pub fn adapter(&self, model: &Value) -> Result<Value> {
+        if model["template_revision"] == "inkling2@1"
+            && self
+                .adapter
+                .as_ref()
+                .is_some_and(|a| a.quantization.is_some())
+        {
+            return Err(invalid(
+                "Inkling requires its original mixed precision checkpoint and does not support NF4",
+            ));
+        }
         if matches!(self.kind.as_str(), "router" | "decision") {
             if self.adapter.as_ref().is_some_and(|a| {
                 a.kind != "frozen_head"
@@ -432,6 +461,9 @@ impl Recipe {
         }
         let rank = adapter.and_then(|a| a.rank).unwrap_or(32);
         let alpha = adapter.and_then(|a| a.alpha).unwrap_or(32);
+        if model["template_revision"] == "inkling2@1" && rank > 32 {
+            return Err(invalid("Inkling supports LoRA rank at most 32"));
+        }
         if !(1..=256).contains(&rank) || !(1..=512).contains(&alpha) {
             return Err(invalid("LoRA rank must be 1–256 and alpha 1–512"));
         }

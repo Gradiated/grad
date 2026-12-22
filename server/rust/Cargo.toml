@@ -1,6 +1,6 @@
 [package]
 name = "grad-server"
-version = "0.5.2"
+version = "0.7.1"
 edition = "2021"
 license = "MIT"
 rust-version = "1.97"
@@ -47,6 +47,8 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 grad-sdk = { path = "../../sdks/rust" }
+promql-parser = "0.11"
+serde_norway = "0.9"
 tokio-postgres = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tower = { version = "0.5", features = ["util"] }

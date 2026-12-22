@@ -13,7 +13,7 @@ export interface ProblemUsedBy {
   runs: Array<{ id: string; name: string }>;
 }
 
-export const SDK_VERSION = "0.5.2";
+export const SDK_VERSION = "0.7.1";
 
 type Env = Record<string, string | undefined>;
 type ProcessLike = { version?: string; env?: Env; platform?: string };
@@ -657,7 +657,10 @@ export class Transport implements TransportLike {
       if (value !== undefined && value !== null) headers.set(name, scalar(value));
     }
     for (const [name, value] of Object.entries(options?.headers ?? {})) headers.set(name, value);
-    if (options?.idempotencyKey !== undefined) headers.set("Idempotency-Key", options.idempotencyKey);
+
+    // Project creation uses workspace-unique names. A key cannot make it replayable.
+    if (spec.method.toUpperCase() === "POST" && spec.path === "/v1/projects") headers.delete("Idempotency-Key");
+    else if (options?.idempotencyKey !== undefined) headers.set("Idempotency-Key", options.idempotencyKey);
     else if (spec.idempotent && !headers.has("Idempotency-Key")) headers.set("Idempotency-Key", newIdempotencyKey());
     return { headers, authed: Boolean(key) };
   }

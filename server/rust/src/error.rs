@@ -156,6 +156,7 @@ impl From<StoreError> for Problem {
                 "Unprocessable request",
                 "The pagination cursor is malformed.",
             ),
+            StoreError::ProjectRequired => Self::invalid("This workspace has multiple projects. Set the project field to a project name or pass --project NAME in the CLI."),
             StoreError::InvalidFilter => Self::invalid("Invalid list filter."),
             StoreError::NotFound => Self::new(
                 StatusCode::NOT_FOUND,
@@ -252,6 +253,7 @@ pub(crate) async fn envelope(req: Request, next: Next) -> Response {
         None
     };
     if let Some(problem) = problem {
+        crate::metrics::count_error(problem.code());
         let mut rendered = problem.render(id.to_str().unwrap());
         for (name, value) in res.headers() {
             if *name == header::ALLOW

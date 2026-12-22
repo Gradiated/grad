@@ -1,4 +1,4 @@
-//! `grad models`, `grad datasets`, `grad import`, `grad imports`, `grad render`.
+//! `grad models` and `grad datasets` commands.
 
 mod csv;
 mod local;
@@ -236,7 +236,7 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
     }
 }
 
-pub async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
+async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {
     let c = ctx.client().await?;
     if !(1..=20).contains(&a.limit) {
         return Err(CliError::usage("--limit must be between 1 and 20"));
@@ -374,6 +374,9 @@ async fn inspect_record(
 pub async fn datasets(ctx: &Ctx, action: DatasetsCmd) -> CliResult {
     let out = &ctx.out;
     match action {
+        DatasetsCmd::Pull(args) => {
+            super::library::pull(ctx, super::library::Resource::Dataset, args)
+        }
         DatasetsCmd::View { name, open } => {
             let c = ctx.client().await?;
             crate::commands::ui::view_dataset(ctx, &c, &name, &open).await
@@ -824,7 +827,7 @@ pub fn split_format(
     }
 }
 
-pub async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
+async fn import(ctx: &Ctx, a: ImportArgs) -> CliResult {
     let c = ctx.client().await?;
     let (format, connector) = split_format(a.format, a.connector)?;
     let size = std::fs::metadata(&a.file)
@@ -1377,7 +1380,7 @@ fn print_import_styled(out: &Out, plain: bool, j: &ImportJob, hint: Option<&Impo
     }
 }
 
-pub async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
+async fn imports(ctx: &Ctx, action: ImportsCmd) -> CliResult {
     let c = ctx.client().await?;
     let out = &ctx.out;
     match action {

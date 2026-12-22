@@ -18,7 +18,9 @@ from . import torch_common as tc
 from .runtime import TorchRuntime
 
 
-class TorchTask:
+class TorchEngine:
+    """Model resolution, optimization and persistence shared by PyTorch tasks."""
+
     kind = ""
     artifact_format = ""
     metric_name = "eval_loss"
@@ -46,6 +48,34 @@ class TorchTask:
             )
         return resolved
 
+    def init_optimizer(self, module: torch.nn.Module) -> None:
+        self.params = tc.trainable_named(module)
+        if not self.params:
+            raise RecipeConfigError("Nothing to train: the model has no trainable parameters.")
+        self.optimizer = self.runtime.adapter.optimizer(self.params.values(), self.spec.lr, self.spec.optimizer)
+
+    def optimizer_step(self, lr: float, grad_clip: float) -> float:
+        assert self.optimizer is not None
+        return self.runtime.distribution.step(self.optimizer, self.params, lr, grad_clip)
+
+    def save_weights(self, directory: Path) -> None:
+        tc.save_named(dict(self.params), directory)
+
+    def load_weights(self, directory: Path) -> None:
+        tc.load_named(self.params, directory)
+
+    def save_state(self, directory: Path) -> None:
+        assert self.optimizer is not None
+        tc.save_optimizer_state(self.optimizer, directory)
+
+    def load_state(self, directory: Path) -> None:
+        assert self.optimizer is not None
+        tc.load_optimizer_state(self.optimizer, directory)
+
+
+class TorchTask(TorchEngine):
+    """Language model tasks with a chat renderer and LoRA support."""
+
     def load_lm(self, resolved: ResolvedModel, *, packed: bool = False) -> Any:
         """Load the causal LM this task trains, and size micro-batches for it."""
         with setup_step("model_load"):
@@ -53,12 +83,6 @@ class TorchTask:
         if self.spec.micro_batch_tokens is None:
             self.micro_batch_tokens = tc.default_micro_batch_tokens(model, self.device)
         return model
-
-    def init_optimizer(self, module: torch.nn.Module) -> None:
-        self.params = tc.trainable_named(module)
-        if not self.params:
-            raise RecipeConfigError("Nothing to train: the model has no trainable parameters.")
-        self.optimizer = self.runtime.adapter.optimizer(self.params.values(), self.spec.lr, self.spec.optimizer)
 
     def lora_model(
         self, base_lm: Any, resolved: ResolvedModel, base: BaseArtifact | None
@@ -113,26 +137,9 @@ class TorchTask:
         raise NotImplementedError
 
     def train_step(self, indices: list[int], lr: float) -> dict[str, float]:
-        assert self.optimizer is not None
         stats = self.accumulate(indices)
-        stats["grad_norm"] = self.runtime.distribution.step(
-            self.optimizer, self.params, lr, self.spec.optimizer.grad_clip
-        )
+        stats["grad_norm"] = self.optimizer_step(lr, self.spec.optimizer.grad_clip)
         return stats
-
-    def save_weights(self, directory: Path) -> None:
-        tc.save_named(dict(self.params), directory)
-
-    def load_weights(self, directory: Path) -> None:
-        tc.load_named(self.params, directory)
-
-    def save_state(self, directory: Path) -> None:
-        assert self.optimizer is not None
-        tc.save_optimizer_state(self.optimizer, directory)
-
-    def load_state(self, directory: Path) -> None:
-        assert self.optimizer is not None
-        tc.load_optimizer_state(self.optimizer, directory)
 
     def snapshot(self) -> dict[str, Any]:
         """In-memory copy of what training changes: trainable weights, optimizer state, RNG.

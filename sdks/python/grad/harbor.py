@@ -191,7 +191,7 @@ def _parse_harbor_task_dir(task_dir: Path) -> HarborTask:
         raise SandboxError(f"Missing instruction.md in Harbor task directory: {resolved}", code="invalid_harbor_task")
 
     try:
-        config = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        config = tomllib.loads(toml_path.read_text(encoding="utf-8-sig"))
     except Exception as exc:
         raise SandboxError(f"Failed to parse {toml_path}: {exc}", code="invalid_harbor_task") from exc
 
@@ -318,6 +318,36 @@ def _discover_harbor_dirs(root: Path, *, max_depth: int = 3) -> list[Path]:
     return found
 
 
+def _manifest_dirs(manifest: Path) -> list[Path]:
+    """Resolve a local Harbor export, never a remote registry or an unlisted task."""
+    from importlib import import_module
+
+    try:
+        schema = import_module("harbor.models.dataset.manifest")
+        packager = import_module("harbor.publisher.packager").Packager
+    except ImportError as exc:
+        raise SandboxError("Install harbor==0.30.0 to verify dataset.toml digests.", code="invalid_harbor_source") from exc
+
+    root = manifest.parent
+    if (root / "task.toml").exists():
+        raise SandboxError("Choose a single task or a dataset.toml suite.", code="invalid_harbor_source")
+    result: list[Path] = []
+    for ref in schema.DatasetManifest.from_toml_file(manifest).tasks:
+        name = ref.name.rsplit("/", 1)[-1]
+        if not name or name in (".", "..") or Path(name).name != name:
+            raise SandboxError("Invalid Harbor task name.", code="invalid_harbor_source")
+        candidates = [p for p in (root / name, root / "tasks" / name) if p.is_dir()]
+        if len(candidates) != 1 or not candidates[0].resolve().is_relative_to(root) or candidates[0] in result:
+            raise SandboxError(f"Expected one local task directory for {ref.name}.", code="invalid_harbor_source")
+        folder = candidates[0]
+        task = tomllib.loads((folder / "task.toml").read_text(encoding="utf-8-sig"))
+        digest, _ = packager.compute_content_hash(folder)
+        if task.get("task", {}).get("name") != ref.name or ref.digest != f"sha256:{digest}":
+            raise SandboxError(f"Name or digest mismatch for {ref.name}.", code="invalid_harbor_source")
+        result.append(folder)
+    return result
+
+
 def load_harbor(
     source: str | Path,
     *,
@@ -329,7 +359,8 @@ def load_harbor(
 
     Auto-detects single task directories (``task.toml`` + ``instruction.md``), multi-task
     dataset directories, and remote repositories (``https://...``, ``git@...``,
-    ``github:owner/repo[@ref][:subdir]``).
+    ``github:owner/repo[@ref][:subdir]``). Pass a local ``dataset.toml`` file
+    explicitly to select and verify its pinned tasks instead of discovering directories.
     """
     source_str = str(source)
     if _is_git_source(source_str):
@@ -344,10 +375,13 @@ def load_harbor(
 
     if not root.exists():
         raise FileNotFoundError(f"Harbor source does not exist: {root}")
-    if not root.is_dir():
+    if root.name == "dataset.toml" and root.is_file():
+        task_dirs = _manifest_dirs(root)
+    elif root.is_dir():
+        task_dirs = _discover_harbor_dirs(root)
+    else:
         raise SandboxError(f"Harbor source must be a directory: {root}", code="invalid_harbor_source")
 
-    task_dirs = _discover_harbor_dirs(root)
     if not task_dirs:
         raise SandboxError(
             f"No Harbor tasks (directories containing task.toml and instruction.md) found under {root}.",

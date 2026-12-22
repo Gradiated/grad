@@ -1,11 +1,16 @@
 //! Local training jobs. Every mutation after claim fences by both worker and
 //! attempt. The worker never holds a database transaction while running Python.
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
 use serde_json::{json, Value};
 use std::{future::Future, path::Path, time::Duration};
 
 use crate::{
-    artifacts, blobs::hash, events::event, new_id, text, DatasetRecords, Store, StoreError,
+    artifacts,
+    blobs::hash,
+    events::event,
+    new_id,
+    outcomes::{self, Failure, Finished},
+    text, timing, DatasetRecords, Store, StoreError,
 };
 
 pub struct Claim {
@@ -136,7 +141,7 @@ impl Store {
             pinned["model"] = json!(model.trim().to_lowercase());
         }
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT r.dataset_version, r.resolved_config->>'rule_version'
@@ -164,7 +169,7 @@ impl Store {
         key: &str,
         fingerprint: &str,
     ) -> Result<Option<Value>, StoreError> {
-        let row = self.client().await?.query_opt(
+        let row = self.db().await?.query_opt(
             "SELECT id,kind,request_hash FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2",
             &[&workspace, &key],
         ).await?;
@@ -210,14 +215,15 @@ impl Store {
             .as_f64()
             .ok_or(StoreError::InvalidRecord)?;
         let memory = plan["min_gpu_memory_gb"].as_f64();
-        let mut client = self.client().await?;
+        let project = plan["project_id"].as_str();
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let id = new_id("run");
         let inserted = tx.execute(
-            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'train','queued',$6,$7,$3,$4,now(),now(),$5)
+            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb,project_id)
+            VALUES ($1,$2,'train','queued',$6,$7,$3,$4,now(),now(),$5,$8)
             ON CONFLICT (workspace_id, idempotency_key) DO NOTHING",
-            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts,&payload]).await?;
+            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts,&payload,&project]).await?;
         if inserted == 0 {
             tx.rollback().await?;
             drop(client);
@@ -287,17 +293,17 @@ impl Store {
     }
 
     pub async fn cancel_run(&self, workspace: &str, id: &str) -> Result<Option<Value>, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        let changed = tx.execute(
-            "UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
+        let changed = tx.query(
+            &format!("UPDATE grad_jobs SET status='cancelled',waiting_on=NULL,finished_at=now(),updated_at=now()
              WHERE workspace_id=$1 AND id=$2 AND kind='train' AND status IN ('queued','running')
-             AND coalesce(payload->>'executor','local')='local'",
+             AND coalesce(payload->>'executor','local')='local'{}", outcomes::returning()),
             &[&workspace,&id]).await?;
-        if changed != 0 {
+        if !changed.is_empty() {
             crate::checkpoints::pin(&tx, id).await?;
         }
-        tx.commit().await?;
+        outcomes::commit(tx, Finished::read(&changed, Failure::JobError)?).await?;
         drop(client);
         let run = self.run(workspace, id).await?;
         if run.as_ref().is_some_and(|r| r["status"] != "cancelled") {
@@ -316,24 +322,27 @@ impl Store {
     }
 
     pub async fn claim_run(&self, worker_id: &str) -> Result<Option<Claim>, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        tx.execute("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,
+        let expired = tx.query(&format!("UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),worker_id=NULL,
                 lease_expires_at=NULL,last_error='Training worker lease expired'
-            WHERE kind='train' AND payload->>'executor'='local' AND status='running' AND lease_expires_at<=now() AND attempt>=max_attempts", &[]).await?;
+            WHERE kind='train' AND payload->>'executor'='local' AND status='running' AND lease_expires_at<=now() AND attempt>=max_attempts{}",
+            outcomes::returning()), &[]).await?;
+        let expired = Finished::read(&expired, Failure::AttemptsExhausted)?;
         let Some(id) = self.candidate(&tx, crate::limits::Pool::LocalTrain).await? else {
-            tx.commit().await?;
+            outcomes::commit(tx, expired).await?;
             return Ok(None);
         };
         let row = tx.query_one(
-            "UPDATE grad_jobs j SET status='running', worker_id=$1,attempt=attempt+1,lease_seconds=120,
+            &format!("UPDATE grad_jobs j SET status='running', worker_id=$1,attempt=attempt+1,lease_seconds=120,
                 lease_expires_at=now()+interval '120 seconds', updated_at=now()
             FROM grad_runs r WHERE j.id=$2 AND r.id=j.id
             RETURNING j.id,j.workspace_id,j.attempt,r.resolved_config,r.dataset_id,r.dataset_version,
                 CASE WHEN r.max_cost_usd IS NOT NULL THEN greatest(0,
                   r.max_cost_usd-(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000) END,
-                r.price_per_million_tokens,r.current_step,j.max_attempts",
+                r.price_per_million_tokens,r.current_step,j.max_attempts,{}", timing::columns("j")),
             &[&worker_id, &id]).await?;
+        let timed = timing::Timed::claim(&row)?;
         let mut claim = Claim {
             id: row.try_get(0)?,
             workspace_id: row.try_get(1)?,
@@ -370,7 +379,8 @@ impl Store {
             &json!({"phase":"starting"}),
         )
         .await?;
-        tx.commit().await?;
+        outcomes::commit(tx, expired).await?;
+        timed.record();
         drop(client);
         if claim.max_cost_usd == Some(0.) {
             self.stop_budget(&claim).await?;
@@ -420,7 +430,7 @@ impl Store {
     }
 
     pub async fn heartbeat(&self, claim: &Claim) -> Result<bool, StoreError> {
-        let count = self.client().await?.execute("UPDATE grad_jobs SET lease_expires_at=now()+interval '120 seconds',updated_at=now()
+        let count = self.db().await?.execute("UPDATE grad_jobs SET lease_expires_at=now()+interval '120 seconds',updated_at=now()
             WHERE id=$1 AND workspace_id=$2 AND worker_id=$3 AND attempt=$4 AND status='running' AND lease_expires_at>now()",
             &[&claim.id,&claim.workspace_id,&claim.worker_id,&claim.attempt]).await?;
         Ok(count == 1)
@@ -436,7 +446,7 @@ impl Store {
             .as_i64()
             .or_else(|| metric["tokens_processed"].as_i64())
             .unwrap_or_default();
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
         event(
@@ -487,7 +497,7 @@ impl Store {
         if tokens < 0 {
             return Err(StoreError::InvalidRecord);
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
         tx.execute(
@@ -592,7 +602,7 @@ impl Store {
             .await?;
             staged.meta.key = key;
         }
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         claim.lock(&tx).await?;
         if let Some((blob, manifest, report)) = &bundle {
@@ -611,15 +621,16 @@ impl Store {
             .await?;
         }
         tx.execute("UPDATE grad_runs SET billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&claim.id]).await?;
-        tx.execute("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1",
-            &[&claim.id,&status,&error]).await?;
+        let done = tx.query(&format!("UPDATE grad_jobs SET status=$2,finished_at=now(),updated_at=now(),worker_id=NULL,lease_expires_at=NULL,last_error=$3 WHERE id=$1{}",
+            outcomes::returning()), &[&claim.id,&status,&error]).await?;
+        let done = Finished::read(&done, Failure::JobError)?;
         crate::checkpoints::pin(&tx, &claim.id).await?;
         if let Some((staged, _, _)) =
             bundle.filter(|_| !matches!(self.objects(), Ok(crate::Objects::S3(_))))
         {
             staged.publish()?;
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         drop(client);
         self.notify(&claim.id).await;
         Ok(())

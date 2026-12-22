@@ -1,4 +1,4 @@
-"""``client.trainers``: a LoRA on one GPU that you drive op by op (``docs/TRAINER_API.md``).
+"""``client.trainers``: interactive model training (``docs/TRAINER_API.md``).
 
     with client.trainers.create(model="qwen/qwen3-8b", max_cost_usd=20) as trainer:
         fb = trainer.forward_backward(batch, loss=losses.CrossEntropy())  # a Future, queued
@@ -35,9 +35,9 @@ import threading
 import urllib.parse
 import uuid
 import warnings
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, Self, TypeVar
 
 import httpx
 
@@ -56,8 +56,8 @@ from ._models import APIObject, Artifact, AttrDict, Checkpoint, Page, _attrdict
 from ._resources import DEFAULT_WAIT_TIMEOUT, SSE_READ_TIMEOUT, _Resource
 from ._transport import SSEDecoder, iter_sse
 from .media import Audio, Image, MediaItem, coerce_media_item, extract_prompt_media
-from .records import PreferencePair, Record, TokenSegment, Trajectory
-from .specs import AdamWSpec, AdapterSpec, losses
+from .records import PreferencePair, Record, TokenSegment, Trajectory, Triplet
+from .specs import AdamWSpec, AdapterSpec, LossSpec, losses
 
 if TYPE_CHECKING:
     from .client import Grad
@@ -84,6 +84,9 @@ __all__ = [
     "SnapshotInfo",
     "StepResult",
     "Trainer",
+    "TrainerSession",
+    "EncoderTrainer",
+    "EmbeddingResult",
     "TrainerEndpoint",
     "Trainers",
     "masked_mean",
@@ -646,7 +649,7 @@ class SaveStateResult(APIObject):
 
 @dataclass(kw_only=True, repr=False, eq=False)
 class ExportResult(APIObject):
-    """``export``: the released ``peft_lora`` :class:`grad.Artifact`."""
+    """``export``: the released :class:`grad.Artifact`."""
 
     artifact: Artifact | None = None
 
@@ -702,7 +705,7 @@ class Future(Generic[T]):
     Both are served by one background long-poll per trainer, however many ops are awaited.
     """
 
-    def __init__(self, trainer: Trainer, seq: int | None, op_type: str, decode: Callable[[Any], T]) -> None:
+    def __init__(self, trainer: TrainerSession, seq: int | None, op_type: str, decode: Callable[[Any], T]) -> None:
         self.seq = seq
         self.type = op_type
         self.op: dict[str, Any] | None = None
@@ -1499,8 +1502,8 @@ def _transient(exc: BaseException) -> bool:
 
 
 @dataclass(kw_only=True, repr=False, eq=False)
-class Trainer(APIObject):
-    """A trainer: a LoRA on one GPU worker that you drive op by op.
+class TrainerSession(APIObject):
+    """Lifecycle, progress and ordered operations shared by interactive trainers.
 
     Every op method returns a :class:`Future` at once. Use it as a context manager: a clean
     exit closes it (running the ops already submitted and waiting for the final checkpoint);
@@ -1512,6 +1515,7 @@ class Trainer(APIObject):
     id: str
     name: str = ""
     model: str = ""
+    project_id: str | None = None
     modalities: list[str] = field(default_factory=lambda: ["text"])
     mode: str = "train"
     adapter: AttrDict = field(default_factory=AttrDict)
@@ -1522,10 +1526,7 @@ class Trainer(APIObject):
     next_seq: int = 1
     pending_ops: int = 0
     closing: bool = False
-    max_snapshots: int = 4
-    snapshot_ttl_s: int = 600
     checkpoint_ttl_s: int | None = None
-    sample_queue: AttrDict = field(default_factory=AttrDict)
     utilization: AttrDict = field(default_factory=AttrDict)
     max_cost_usd: float = 0.0
     reserved_cost_usd: float = 0.0
@@ -1535,7 +1536,6 @@ class Trainer(APIObject):
     max_seq_len: int = 0
     tokenizer: AttrDict | None = None
     template_revision: str | None = None
-    stop_token_ids: list[int] | None = None
     queue_message: str | None = None
     from_artifact: str | None = None
     from_checkpoint: str | None = None
@@ -1585,7 +1585,7 @@ class Trainer(APIObject):
 
     # -- lifecycle
 
-    def __enter__(self) -> Trainer:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
@@ -1595,12 +1595,12 @@ class Trainer(APIObject):
             with contextlib.suppress(GradError):
                 self.close(abort=True)
 
-    def refresh(self) -> Trainer:
+    def refresh(self) -> Self:
         """Reload from the server (in place)."""
-        self._update_from(Trainer.from_api(self._need_client().wire.get_trainer(self.id), self._client))
+        self._update_from(type(self).from_api(self._need_client().wire.get_trainer(self.id), self._client))
         return self
 
-    def wait_ready(self, timeout_s: float = 300.0, *, poll_interval: float = 0.5) -> Trainer:
+    def wait_ready(self, timeout_s: float = 300.0, *, poll_interval: float = 0.5) -> Self:
         """Block until the trainer's status is ``"ready"``.
 
         Raises :class:`grad.GradError` if the trainer terminates (``"failed"`` or ``"closed"``)
@@ -1691,7 +1691,7 @@ class Trainer(APIObject):
                 stacklevel=3,
             )
 
-    def close(self, *, abort: bool = False, timeout: float | None = None) -> Trainer:
+    def close(self, *, abort: bool = False, timeout: float | None = None) -> Self:
         """Close the trainer (idempotent). It runs the ops already submitted, saves the final
         state as a checkpoint (``last_checkpoint``) and releases the GPU; this waits for that
         (``timeout`` seconds, default 24 h). ``abort=True`` fails the ops the worker has not
@@ -1699,7 +1699,7 @@ class Trainer(APIObject):
         runs and the next) finish, since the final state includes them.
         """
         client = self._need_client()
-        self._update_from(Trainer.from_api(client.wire.close_trainer(self.id, {"abort": abort}), client))
+        self._update_from(type(self).from_api(client.wire.close_trainer(self.id, {"abort": abort}), client))
         if abort:
             return self
         clock = client._transport.clock
@@ -1718,265 +1718,9 @@ class Trainer(APIObject):
 
     # -- ops
 
-    def forward_backward(self, data: Any, loss: Any = None, *, temperature: float | None = None) -> Future[ForwardBackwardResult]:
-        """Add the gradient of ``loss`` over ``data`` (gradients accumulate until ``optim_step``).
-
-        ``loss`` is ``losses.CrossEntropy()`` (the default), ``losses.Linear()``,
-        ``losses.ImportanceSampling()``, ``losses.PPO()``, ``losses.CISPO()``, ``losses.DRO()``,
-        ``losses.StableReinforce()``, ``losses.SimPO()``, ``losses.ORPO()``, ``losses.KTO()``,
-        ``losses.NPO()``, ``losses.KLAnchor()`` or a :class:`losses.CustomLoss`. A custom
-        loss blocks until its ``forward`` (and, for chats, ``render``) results are back, then
-        returns the ``forward_backward`` future.
-
-        ``temperature`` divides the logits before the log-softmax; the RL losses need the
-        sampling temperature. ``data`` from ``grad.with_advantages`` carries it (an explicit
-        different value is refused), and its result's metrics add ``staleness_mean`` and
-        ``staleness_max``: optimizer steps between each rollout's snapshot and this call.
-        An empty batch (every group skipped) resolves at once without a request.
-        """
-        from ._rl import Batch
-
-        loss = losses.CrossEntropy() if loss is None else loss
-        staleness: builtins.list[int] = []
-        batch_metrics: Mapping[str, Any] | None = None
-        if isinstance(data, Batch):
-            if temperature is not None and temperature != data.temperature:
-                raise ValueError(f"This batch was sampled at temperature {data.temperature}; forward_backward(temperature={temperature}) would mis-score it.")
-            temperature = data.temperature
-            if not data:
-                fut: Future[ForwardBackwardResult] = Future(self, -1, "forward_backward", self._decoder(ForwardBackwardResult))
-                fut._resolve(ForwardBackwardResult(metrics=AttrDict({"tokens": 0, "trained_tokens": 0})))
-                return fut
-            staleness = self._staleness(data)
-            if data.metrics:
-                batch_metrics = data.metrics
-        if isinstance(loss, losses.CustomLoss):
-            fut_custom = _custom_forward_backward(self, data, loss, temperature=temperature, staleness=staleness)
-            if batch_metrics is not None:
-                self._forward_batch_metrics(batch_metrics)
-            return fut_custom
-        wire_loss = _loss(loss)
-        if not isinstance(data, Batch) and wire_loss["type"] in RL_LOSSES and temperature is None:
-            temperature = 1.0
-        body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "loss": wire_loss}
-        if temperature is not None:
-            body["temperature"] = temperature
-        decode = self._decoder(ForwardBackwardResult)
-        if staleness:
-
-            def with_staleness(result: Any) -> ForwardBackwardResult:
-                out: ForwardBackwardResult = decode(result)
-                out.metrics["staleness_mean"] = sum(staleness) / len(staleness)
-                out.metrics["staleness_max"] = max(staleness)
-                return out
-
-            fut_res = self._submit("forward_backward", body, with_staleness)
-        else:
-            fut_res = self._submit("forward_backward", body, decode)
-        if batch_metrics is not None:
-            self._forward_batch_metrics(batch_metrics)
-        return fut_res
-
-    def forward(self, data: Any, weights: str | Snapshot = "current", *, temperature: float | None = None) -> Future[ForwardResult]:
-        """Per-token log-probs of ``data`` under the ``current`` adapter, the ``base`` model, the
-        ``initial`` adapter (the one the trainer started from) or a live snapshot
-        (``"snapshot:<seq>"``, or pass the :class:`Snapshot`); no gradient. ``temperature``
-        scores the tokens as sampled at that temperature."""
-        if isinstance(weights, Snapshot):
-            if weights.trainer is not self and weights.trainer.id != self.id:
-                raise ValueError(
-                    f"Snapshot {weights.seq} belongs to trainer {weights.trainer.id!r}, not {self.id!r}."
-                )
-            weights = f"snapshot:{weights.seq}"
-        body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "weights": weights}
-        if temperature is not None:
-            body["temperature"] = temperature
-        return self._submit("forward", body, self._decoder(ForwardResult))
-
-    def optim_step(self, optimizer: Any) -> Future[OptimStepResult]:
+    def optim_step(self, optimizer: AdamWSpec | Mapping[str, Any]) -> Future[OptimStepResult]:
         """One AdamW step from the accumulated gradients: ``optim.AdamW(lr=5e-4, ...)``."""
         return self._submit("optim_step", _optim(optimizer), self._decoder(OptimStepResult))
-
-    def train_step(
-        self,
-        data: Any,
-        *,
-        optim: Any,
-        loss: Any = None,
-        temperature: float | None = None,
-        metrics: Mapping[str, float] | None = None,
-        log: bool = True,
-        timeout: float | None = None,
-    ) -> StepResult:
-        """Pipeline ``forward_backward`` + ``optim_step``, wait for both, optionally log
-        ``{"loss": fb.loss, **metrics}`` (best-effort) at ``optim_step.step``, and return a
-        :class:`StepResult`. ``loss`` defaults to :meth:`losses.CrossEntropy`."""
-        from ._rl import Batch
-
-        if isinstance(data, Batch) and not data:
-            raise ValueError(
-                "Cannot run train_step on an empty Batch (no groups had non-zero advantages); skip it with `if not batch: continue`."
-            )
-        fb = self.forward_backward(data, loss=loss, temperature=temperature)
-        opt = self.optim_step(optim)
-        fb_res = fb.result(timeout=timeout)
-        opt_res = opt.result(timeout=timeout)
-        if log:
-            to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
-            try:
-                self.log_metrics(to_log, step=opt_res.step)
-            except Exception as exc:
-                warnings.warn(
-                    f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-        return StepResult(
-            step=opt_res.step,
-            loss=fb_res.loss,
-            grad_norm=opt_res.grad_norm,
-            metrics=fb_res.metrics,
-            forward_backward=fb_res,
-            optim_step=opt_res,
-        )
-
-    async def train_step_async(
-        self,
-        data: Any,
-        *,
-        optim: Any,
-        loss: Any = None,
-        temperature: float | None = None,
-        metrics: Mapping[str, float] | None = None,
-        log: bool = True,
-    ) -> StepResult:
-        """Async counterpart to :meth:`train_step`. ``loss`` defaults to :meth:`losses.CrossEntropy`."""
-        from ._rl import Batch
-
-        if isinstance(data, Batch) and not data:
-            raise ValueError(
-                "Cannot run train_step_async on an empty Batch (no groups had non-zero advantages); skip it with `if not batch: continue`."
-            )
-        fb = self.forward_backward(data, loss=loss, temperature=temperature)
-        opt = self.optim_step(optim)
-        fb_res = await fb
-        opt_res = await opt
-        if log:
-            to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
-            try:
-                await asyncio.to_thread(self.log_metrics, to_log, step=opt_res.step)
-            except Exception as exc:
-                warnings.warn(
-                    f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-        return StepResult(
-            step=opt_res.step,
-            loss=fb_res.loss,
-            grad_norm=opt_res.grad_norm,
-            metrics=fb_res.metrics,
-            forward_backward=fb_res,
-            optim_step=opt_res,
-        )
-
-    def sample(
-        self,
-        prompts: Any,
-        *,
-        max_tokens: int,
-        num_samples: int = 1,
-        temperature: float = 1.0,
-        top_p: float = 1.0,
-        top_k: int | None = None,
-        top_logprobs: int | None = None,
-        prompt_logprobs: bool = False,
-        stop: Sequence[str | int] | None = None,
-        seed: int | None = None,
-        weights: Any = None,
-        thinking: Any = None,
-        reasoning_effort: Any = None,
-    ) -> Future[SampleResult]:
-        """Sample from the current weights, in op order. ``prompts`` is one prompt or a list of
-        them; a prompt is a token array (list, numpy or torch), a ``Datum`` or a chat (a list of
-        messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``top_k`` truncates the
-        sampling distribution to the top K tokens; ``top_logprobs`` (0–20) returns per-token top-K
-        log-probs; ``prompt_logprobs=True`` returns per-prompt-token log-probs (index 0 is 0.0).
-        ``stop`` (strings and token ids) replaces the base's stop tokens. ``weights`` selects
-        ``"current"``, ``"base"``, ``"initial"``, or (on ``mode="sample"`` sessions) a hot-swapped
-        ``"checkpoint:<id>"`` / ``"artifact:<id>"`` (or a :class:`Checkpoint` / :class:`Artifact`).
-        ``thinking`` (``"auto"`` / ``"on"`` / ``"off"`` or ``True`` / ``False``) sets the default
-        thinking mode for chat prompts that don't specify one. ``reasoning_effort``
-        (``"low"`` / ``"medium"`` / ``"xhigh"``) sets the default reasoning effort for chat prompts
-        that don't specify one (supported by templates such as ``qwen3.8@1``).
-        Each result's ``prompt_tokens`` are what to train on (``Datum.from_sample``)."""
-        body = _sample_body(
-            prompts,
-            max_tokens,
-            num_samples,
-            temperature,
-            top_p,
-            stop,
-            seed,
-            top_k=top_k,
-            top_logprobs=top_logprobs,
-            prompt_logprobs=prompt_logprobs,
-            weights=weights,
-            thinking=thinking,
-            reasoning_effort=reasoning_effort,
-        )
-        return self._submit("sample", body, self._sample_decoder(body))
-
-    def sample_stream(
-        self,
-        prompts: Any,
-        *,
-        max_tokens: int,
-        num_samples: int = 1,
-        temperature: float = 1.0,
-        top_p: float = 1.0,
-        top_k: int | None = None,
-        top_logprobs: int | None = None,
-        prompt_logprobs: bool = False,
-        stop: Sequence[str | int] | None = None,
-        seed: int | None = None,
-        weights: Any = None,
-        thinking: Any = None,
-        reasoning_effort: Any = None,
-        timeout: float | None = None,
-    ) -> SampleStream:
-        """Stream token-by-token deltas from this trainer (returns a :class:`SampleStream`)."""
-        body = _sample_body(
-            prompts,
-            max_tokens,
-            num_samples,
-            temperature,
-            top_p,
-            stop,
-            seed,
-            top_k=top_k,
-            top_logprobs=top_logprobs,
-            prompt_logprobs=prompt_logprobs,
-            weights=weights,
-            thinking=thinking,
-            reasoning_effort=reasoning_effort,
-            stream=True,
-        )
-        fut = self._submit("sample", body, self._sample_decoder(body))
-        return SampleStream(self, fut, timeout=timeout)
-
-    def _sample_decoder(self, body: Mapping[str, Any]) -> Callable[[Any], SampleResult]:
-        prompt_media = [extract_prompt_media(p) for p in body["prompts"]]
-        base_decode = self._decoder(SampleResult)
-
-        def _decode(raw: Any) -> SampleResult:
-            res: SampleResult = base_decode(raw)
-            for sp, media in zip(res.results, prompt_media):
-                if media:
-                    sp.media = list(media)
-            return res
-
-        return _decode
 
     def save_state(
         self,
@@ -2000,153 +1744,8 @@ class Trainer(APIObject):
         return self._submit("save_state", body, self._decoder(SaveStateResult))
 
     def export(self, name: str | None = None) -> Future[ExportResult]:
-        """Release the current adapter as a ``peft_lora`` artifact (``name`` defaults to the trainer's)."""
+        """Release the trained weights as an artifact (``name`` defaults to the trainer's)."""
         return self._submit("export", {} if name is None else {"name": name}, self._decoder(ExportResult))
-
-    def render(self, data: Any) -> Future[RenderResult]:
-        """Render chats with the base's chat template: exactly the tokens and weights they train."""
-        return self._submit("render", {"data": [_datum(d) for d in _items(data)]}, self._decoder(RenderResult))
-
-    def snapshot(self) -> Snapshot:
-        """Freeze the adapter as it is after the ops submitted so far, to sample from while
-        training goes on. Usable at once (its samples queue until it is applied); use it as a
-        context manager to release it on exit. A trainer holds ``max_snapshots`` (4) at most:
-        another is refused (``too_many_snapshots``) until one is released, and the server
-        releases one that has had no sample for ``snapshot_ttl_s`` (600 s)."""
-        def _decode_snap(r: Any) -> SnapshotInfo:
-            info = SnapshotInfo.from_api(dict((r or {}).get("snapshot") or {}), self._client)
-            if not info.trainer_id:
-                info.trainer_id = self.id
-            return info
-
-        fut: Future[SnapshotInfo] = self._submit("snapshot", {}, _decode_snap)
-        if fut._done and fut._error is not None:  # the POST was refused
-            fut.result()
-        return Snapshot(self, fut)
-
-    def snapshots(self) -> builtins.list[SnapshotInfo]:
-        """The trainer's pending and live snapshots."""
-        data = self._need_client().wire.list_trainer_snapshots(self.id).get("data") or []
-        out: builtins.list[SnapshotInfo] = []
-        for d in data:
-            info = SnapshotInfo.from_api(d, self._client)
-            if not info.trainer_id:
-                info.trainer_id = self.id
-            out.append(info)
-        return out
-
-    def release_snapshot(self, snapshot: int | Snapshot | SnapshotInfo) -> SnapshotInfo:
-        """Release a snapshot by ``seq``, :class:`Snapshot` or :class:`SnapshotInfo`."""
-        if isinstance(snapshot, Snapshot):
-            if snapshot.trainer is not self and snapshot.trainer.id != self.id:
-                raise ValueError(f"Snapshot {snapshot.seq} belongs to trainer {snapshot.trainer.id!r}, not {self.id!r}.")
-            seq = snapshot.seq
-        elif isinstance(snapshot, SnapshotInfo):
-            seq = int(snapshot.seq)
-        elif isinstance(snapshot, int) and not isinstance(snapshot, bool) and snapshot >= 1:
-            seq = snapshot
-        else:
-            raise TypeError(f"release_snapshot takes a snapshot seq (int), Snapshot or SnapshotInfo, got {snapshot!r}.")
-        raw = self._need_client().wire.release_trainer_snapshot(self.id, str(seq))
-        info = SnapshotInfo.from_api(raw, self._client)
-        if not info.trainer_id:
-            info.trainer_id = self.id
-        if isinstance(snapshot, Snapshot):
-            snapshot._released = True
-        elif isinstance(snapshot, SnapshotInfo):
-            snapshot._update_from(info)
-        return info
-
-    def release_snapshots(self) -> builtins.list[SnapshotInfo]:
-        """Release all pending and live snapshots on this trainer."""
-        released: builtins.list[SnapshotInfo] = []
-        for info in self.snapshots():
-            if info.status != "released":
-                released.append(self.release_snapshot(info))
-        return released
-
-    def endpoint(
-        self,
-        *,
-        snapshot: int | Snapshot | SnapshotInfo | None = None,
-        ttl_s: int = 3600,
-        thinking: Any = "auto",
-        preserve_thinking: bool = False,
-        reasoning_effort: Any = None,
-    ) -> TrainerEndpoint:
-        """Mint a scoped server-side OpenAI + Anthropic sampling endpoint for this trainer (or snapshot)."""
-        from .recipes import _reasoning_effort, _thinking
-
-        client = self._need_client()
-        snap_obj: Snapshot | None = snapshot if isinstance(snapshot, Snapshot) else None
-        snap_seq: int | None = (
-            int(snapshot.seq)
-            if isinstance(snapshot, (Snapshot, SnapshotInfo))
-            else (int(snapshot) if snapshot is not None else None)
-        )
-        thinking_mode = str(_thinking(thinking)) if thinking is not None else "auto"
-        body: dict[str, Any] = {
-            "ttl_s": int(ttl_s),
-            "thinking": thinking_mode,
-            "preserve_thinking": bool(preserve_thinking),
-        }
-        if reasoning_effort is not None:
-            body["reasoning_effort"] = str(_reasoning_effort(reasoning_effort))
-        if snap_seq is not None:
-            body["snapshot_seq"] = snap_seq
-        resp = client.wire.create_trainer_endpoint_token(self.id, body)
-        base = str(getattr(client, "base_url", "") or "").rstrip("/")
-        openai_base_url = _resolve_endpoint_url(base, str(resp["openai_base_url"]))
-        anthropic_base_url = _resolve_endpoint_url(base, str(resp["anthropic_base_url"]))
-        if resp["snapshot_seq"] is None:
-            with self._send_lock:
-                self._unpinned_endpoints += 1
-                self._seq = None
-        return TrainerEndpoint(
-            trainer_id=str(resp["trainer_id"]),
-            snapshot_seq=resp["snapshot_seq"],
-            openai_base_url=openai_base_url,
-            anthropic_base_url=anthropic_base_url,
-            api_key=str(resp["token"]),
-            expires_at=str(resp["expires_at"]),
-            trainer=self,
-            snapshot=snap_obj,
-            _own_snapshot=False,
-        )
-
-    def _mark_seq_stale(self, *, unpinned_closed: bool = False) -> None:
-        with self._send_lock:
-            self._seq = None
-            if unpinned_closed and self._unpinned_endpoints > 0:
-                self._unpinned_endpoints -= 1
-
-    def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
-        """Fetch recorded token-aligned :class:`grad.Trajectory` objects captured on this trainer's endpoint."""
-        client = self._need_client()
-        if session_id is not None:
-            resp = client.wire.get_trainer_session_trajectories(self.id, session_id)
-        else:
-            resp = client.wire.list_trainer_session_trajectories(self.id)
-        if self._unpinned_endpoints > 0:
-            self._mark_seq_stale()
-        return [_decode_session_trajectory(item) for item in (resp.get("data") or [])]
-
-    def clear_sessions(self, session_id: str | None = None) -> int:
-        """Clear recorded endpoint session trajectories (all sessions, or one ``session_id``)."""
-        client = self._need_client()
-        if session_id is not None:
-            resp = client.wire.delete_trainer_session(self.id, session_id)
-        else:
-            resp = client.wire.clear_trainer_sessions(self.id)
-        return int(resp.get("cleared") or 0)
-
-    def _staleness(self, batch: Any) -> builtins.list[int]:
-        """Optimizer steps submitted between each datum's snapshot op and now (exact: ops run in seq order)."""
-        out = []
-        for trainer_id, seq in batch.sources:
-            if trainer_id == self.id and seq is not None:
-                out.append(sum(1 for s in self._optim_seqs if s > seq))
-        return out
 
     # -- the op machinery
 
@@ -2329,32 +1928,6 @@ class Trainer(APIObject):
             if fut is not None:
                 self._settle(fut, op)
 
-    def _submit_lane(self, snapshot_seq: int, body: dict[str, Any], decode: Callable[[Any], T]) -> Future[T]:
-        """POST a snapshot sample (no seq; its ``request_key`` makes a resend return the same op)."""
-        wire = self._need_client().wire
-        fut: Future[T] = Future(self, None, "sample", decode)
-        try:
-            try:
-                op = wire.sample_trainer_snapshot(self.id, str(snapshot_seq), body)
-            except (APIConnectionError, GradAPIError) as exc:
-                if _definite(exc):
-                    raise
-                op = wire.sample_trainer_snapshot(self.id, str(snapshot_seq), body)  # same request_key: the same op
-        except GradError as exc:
-            fut._fail(exc)
-            return fut
-        fut.op = dict(op)
-        if op.get("status") in _FINISHED:
-            self._settle(fut, op)
-        else:
-            op_id = str(op["id"])
-            with self._state_lock:
-                existing = self._lane.get(op_id)
-                if existing is not None:
-                    return existing
-                self._lane[op_id] = fut
-        return fut
-
     def _start_pump(self) -> None:
         """Start the background poller for awaited / ``future()`` ops (caller holds the bridge lock)."""
         if self._pump is None:
@@ -2419,6 +1992,444 @@ class Trainer(APIObject):
                 if left <= 0:
                     continue
                 clock.sleep(min(left, min(10.0, 0.5 * 2 ** (failures - 1))))
+
+
+@dataclass(kw_only=True, repr=False, eq=False)
+class Trainer(TrainerSession):
+    """Language model training, generation and snapshots."""
+
+    task: ClassVar[Literal["language"]] = "language"
+    max_snapshots: int = 4
+    snapshot_ttl_s: int = 600
+    sample_queue: AttrDict = field(default_factory=AttrDict)
+    stop_token_ids: list[int] | None = None
+
+    def forward_backward(self, data: Any, loss: Any = None, *, temperature: float | None = None) -> Future[ForwardBackwardResult]:
+        """Add the gradient of ``loss`` over ``data`` (gradients accumulate until ``optim_step``).
+
+        ``loss`` is ``losses.CrossEntropy()`` (the default), ``losses.Linear()``,
+        ``losses.ImportanceSampling()``, ``losses.PPO()``, ``losses.CISPO()``, ``losses.DRO()``,
+        ``losses.StableReinforce()``, ``losses.SimPO()``, ``losses.ORPO()``, ``losses.KTO()``,
+        ``losses.NPO()``, ``losses.KLAnchor()`` or a :class:`losses.CustomLoss`. A custom
+        loss blocks until its ``forward`` (and, for chats, ``render``) results are back, then
+        returns the ``forward_backward`` future.
+
+        ``temperature`` divides the logits before the log-softmax; the RL losses need the
+        sampling temperature. ``data`` from ``grad.with_advantages`` carries it (an explicit
+        different value is refused), and its result's metrics add ``staleness_mean`` and
+        ``staleness_max``: optimizer steps between each rollout's snapshot and this call.
+        An empty batch (every group skipped) resolves at once without a request.
+        """
+        from ._rl import Batch
+
+        loss = losses.CrossEntropy() if loss is None else loss
+        staleness: builtins.list[int] = []
+        batch_metrics: Mapping[str, Any] | None = None
+        if isinstance(data, Batch):
+            if temperature is not None and temperature != data.temperature:
+                raise ValueError(f"This batch was sampled at temperature {data.temperature}; forward_backward(temperature={temperature}) would mis-score it.")
+            temperature = data.temperature
+            if not data:
+                fut: Future[ForwardBackwardResult] = Future(self, -1, "forward_backward", self._decoder(ForwardBackwardResult))
+                fut._resolve(ForwardBackwardResult(metrics=AttrDict({"tokens": 0, "trained_tokens": 0})))
+                return fut
+            staleness = self._staleness(data)
+            if data.metrics:
+                batch_metrics = data.metrics
+        if isinstance(loss, losses.CustomLoss):
+            fut_custom = _custom_forward_backward(self, data, loss, temperature=temperature, staleness=staleness)
+            if batch_metrics is not None:
+                self._forward_batch_metrics(batch_metrics)
+            return fut_custom
+        wire_loss = _loss(loss)
+        if not isinstance(data, Batch) and wire_loss["type"] in RL_LOSSES and temperature is None:
+            temperature = 1.0
+        body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "loss": wire_loss}
+        if temperature is not None:
+            body["temperature"] = temperature
+        decode = self._decoder(ForwardBackwardResult)
+        if staleness:
+
+            def with_staleness(result: Any) -> ForwardBackwardResult:
+                out: ForwardBackwardResult = decode(result)
+                out.metrics["staleness_mean"] = sum(staleness) / len(staleness)
+                out.metrics["staleness_max"] = max(staleness)
+                return out
+
+            fut_res = self._submit("forward_backward", body, with_staleness)
+        else:
+            fut_res = self._submit("forward_backward", body, decode)
+        if batch_metrics is not None:
+            self._forward_batch_metrics(batch_metrics)
+        return fut_res
+
+    def forward(self, data: Any, weights: str | Snapshot = "current", *, temperature: float | None = None) -> Future[ForwardResult]:
+        """Per-token log-probs of ``data`` under the ``current`` adapter, the ``base`` model, the
+        ``initial`` adapter (the one the trainer started from) or a live snapshot
+        (``"snapshot:<seq>"``, or pass the :class:`Snapshot`); no gradient. ``temperature``
+        scores the tokens as sampled at that temperature."""
+        if isinstance(weights, Snapshot):
+            if weights.trainer is not self and weights.trainer.id != self.id:
+                raise ValueError(
+                    f"Snapshot {weights.seq} belongs to trainer {weights.trainer.id!r}, not {self.id!r}."
+                )
+            weights = f"snapshot:{weights.seq}"
+        body: dict[str, Any] = {"data": [_datum(d) for d in _items(data)], "weights": weights}
+        if temperature is not None:
+            body["temperature"] = temperature
+        return self._submit("forward", body, self._decoder(ForwardResult))
+
+    def train_step(
+        self,
+        data: Any,
+        *,
+        optim: Any,
+        loss: Any = None,
+        temperature: float | None = None,
+        metrics: Mapping[str, float] | None = None,
+        log: bool = True,
+        timeout: float | None = None,
+    ) -> StepResult:
+        """Pipeline ``forward_backward`` + ``optim_step``, wait for both, optionally log
+        ``{"loss": fb.loss, **metrics}`` (best-effort) at ``optim_step.step``, and return a
+        :class:`StepResult`. ``loss`` defaults to :meth:`losses.CrossEntropy`."""
+        from ._rl import Batch
+
+        if isinstance(data, Batch) and not data:
+            raise ValueError(
+                "Cannot run train_step on an empty Batch (no groups had non-zero advantages); skip it with `if not batch: continue`."
+            )
+        fb = self.forward_backward(data, loss=loss, temperature=temperature)
+        opt = self.optim_step(optim)
+        fb_res = fb.result(timeout=timeout)
+        opt_res = opt.result(timeout=timeout)
+        if log:
+            to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
+            try:
+                self.log_metrics(to_log, step=opt_res.step)
+            except Exception as exc:
+                warnings.warn(
+                    f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        return StepResult(
+            step=opt_res.step,
+            loss=fb_res.loss,
+            grad_norm=opt_res.grad_norm,
+            metrics=fb_res.metrics,
+            forward_backward=fb_res,
+            optim_step=opt_res,
+        )
+
+    async def train_step_async(
+        self,
+        data: Any,
+        *,
+        optim: Any,
+        loss: Any = None,
+        temperature: float | None = None,
+        metrics: Mapping[str, float] | None = None,
+        log: bool = True,
+    ) -> StepResult:
+        """Async counterpart to :meth:`train_step`. ``loss`` defaults to :meth:`losses.CrossEntropy`."""
+        from ._rl import Batch
+
+        if isinstance(data, Batch) and not data:
+            raise ValueError(
+                "Cannot run train_step_async on an empty Batch (no groups had non-zero advantages); skip it with `if not batch: continue`."
+            )
+        fb = self.forward_backward(data, loss=loss, temperature=temperature)
+        opt = self.optim_step(optim)
+        fb_res = await fb
+        opt_res = await opt
+        if log:
+            to_log: dict[str, float] = {"loss": fb_res.loss, **(metrics or {})}
+            try:
+                await asyncio.to_thread(self.log_metrics, to_log, step=opt_res.step)
+            except Exception as exc:
+                warnings.warn(
+                    f"Failed to log metrics for trainer {self.id} at step {opt_res.step}: {exc}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        return StepResult(
+            step=opt_res.step,
+            loss=fb_res.loss,
+            grad_norm=opt_res.grad_norm,
+            metrics=fb_res.metrics,
+            forward_backward=fb_res,
+            optim_step=opt_res,
+        )
+
+    def sample(
+        self,
+        prompts: Any,
+        *,
+        max_tokens: int,
+        num_samples: int = 1,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
+        stop: Sequence[str | int] | None = None,
+        seed: int | None = None,
+        weights: Any = None,
+        thinking: Any = None,
+        reasoning_effort: Any = None,
+    ) -> Future[SampleResult]:
+        """Sample from the current weights, in op order. ``prompts`` is one prompt or a list of
+        them; a prompt is a token array (list, numpy or torch), a ``Datum`` or a chat (a list of
+        messages, ``Record(messages=...)`` or ``{"messages": ...}``). ``top_k`` truncates the
+        sampling distribution to the top K tokens; ``top_logprobs`` (0–20) returns per-token top-K
+        log-probs; ``prompt_logprobs=True`` returns per-prompt-token log-probs (index 0 is 0.0).
+        ``stop`` (strings and token ids) replaces the base's stop tokens. ``weights`` selects
+        ``"current"``, ``"base"``, ``"initial"``, or (on ``mode="sample"`` sessions) a hot-swapped
+        ``"checkpoint:<id>"`` / ``"artifact:<id>"`` (or a :class:`Checkpoint` / :class:`Artifact`).
+        ``thinking`` (``"auto"`` / ``"on"`` / ``"off"`` or ``True`` / ``False``) sets the default
+        thinking mode for chat prompts that don't specify one. ``reasoning_effort``
+        (``"low"`` / ``"medium"`` / ``"xhigh"``) sets the default reasoning effort for chat prompts
+        that don't specify one (supported by templates such as ``qwen3.8@1``).
+        Each result's ``prompt_tokens`` are what to train on (``Datum.from_sample``)."""
+        body = _sample_body(
+            prompts,
+            max_tokens,
+            num_samples,
+            temperature,
+            top_p,
+            stop,
+            seed,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+            weights=weights,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+        )
+        return self._submit("sample", body, self._sample_decoder(body))
+
+    def sample_stream(
+        self,
+        prompts: Any,
+        *,
+        max_tokens: int,
+        num_samples: int = 1,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int | None = None,
+        top_logprobs: int | None = None,
+        prompt_logprobs: bool = False,
+        stop: Sequence[str | int] | None = None,
+        seed: int | None = None,
+        weights: Any = None,
+        thinking: Any = None,
+        reasoning_effort: Any = None,
+        timeout: float | None = None,
+    ) -> SampleStream:
+        """Stream token-by-token deltas from this trainer (returns a :class:`SampleStream`)."""
+        body = _sample_body(
+            prompts,
+            max_tokens,
+            num_samples,
+            temperature,
+            top_p,
+            stop,
+            seed,
+            top_k=top_k,
+            top_logprobs=top_logprobs,
+            prompt_logprobs=prompt_logprobs,
+            weights=weights,
+            thinking=thinking,
+            reasoning_effort=reasoning_effort,
+            stream=True,
+        )
+        fut = self._submit("sample", body, self._sample_decoder(body))
+        return SampleStream(self, fut, timeout=timeout)
+
+    def _sample_decoder(self, body: Mapping[str, Any]) -> Callable[[Any], SampleResult]:
+        prompt_media = [extract_prompt_media(p) for p in body["prompts"]]
+        base_decode = self._decoder(SampleResult)
+
+        def _decode(raw: Any) -> SampleResult:
+            res: SampleResult = base_decode(raw)
+            for sp, media in zip(res.results, prompt_media):
+                if media:
+                    sp.media = list(media)
+            return res
+
+        return _decode
+
+    def render(self, data: Any) -> Future[RenderResult]:
+        """Render chats with the base's chat template: exactly the tokens and weights they train."""
+        return self._submit("render", {"data": [_datum(d) for d in _items(data)]}, self._decoder(RenderResult))
+
+    def snapshot(self) -> Snapshot:
+        """Freeze the adapter as it is after the ops submitted so far, to sample from while
+        training goes on. Usable at once (its samples queue until it is applied); use it as a
+        context manager to release it on exit. A trainer holds ``max_snapshots`` (4) at most:
+        another is refused (``too_many_snapshots``) until one is released, and the server
+        releases one that has had no sample for ``snapshot_ttl_s`` (600 s)."""
+        def _decode_snap(r: Any) -> SnapshotInfo:
+            info = SnapshotInfo.from_api(dict((r or {}).get("snapshot") or {}), self._client)
+            if not info.trainer_id:
+                info.trainer_id = self.id
+            return info
+
+        fut: Future[SnapshotInfo] = self._submit("snapshot", {}, _decode_snap)
+        if fut._done and fut._error is not None:  # the POST was refused
+            fut.result()
+        return Snapshot(self, fut)
+
+    def snapshots(self) -> builtins.list[SnapshotInfo]:
+        """The trainer's pending and live snapshots."""
+        data = self._need_client().wire.list_trainer_snapshots(self.id).get("data") or []
+        out: builtins.list[SnapshotInfo] = []
+        for d in data:
+            info = SnapshotInfo.from_api(d, self._client)
+            if not info.trainer_id:
+                info.trainer_id = self.id
+            out.append(info)
+        return out
+
+    def release_snapshot(self, snapshot: int | Snapshot | SnapshotInfo) -> SnapshotInfo:
+        """Release a snapshot by ``seq``, :class:`Snapshot` or :class:`SnapshotInfo`."""
+        if isinstance(snapshot, Snapshot):
+            if snapshot.trainer is not self and snapshot.trainer.id != self.id:
+                raise ValueError(f"Snapshot {snapshot.seq} belongs to trainer {snapshot.trainer.id!r}, not {self.id!r}.")
+            seq = snapshot.seq
+        elif isinstance(snapshot, SnapshotInfo):
+            seq = int(snapshot.seq)
+        elif isinstance(snapshot, int) and not isinstance(snapshot, bool) and snapshot >= 1:
+            seq = snapshot
+        else:
+            raise TypeError(f"release_snapshot takes a snapshot seq (int), Snapshot or SnapshotInfo, got {snapshot!r}.")
+        raw = self._need_client().wire.release_trainer_snapshot(self.id, str(seq))
+        info = SnapshotInfo.from_api(raw, self._client)
+        if not info.trainer_id:
+            info.trainer_id = self.id
+        if isinstance(snapshot, Snapshot):
+            snapshot._released = True
+        elif isinstance(snapshot, SnapshotInfo):
+            snapshot._update_from(info)
+        return info
+
+    def release_snapshots(self) -> builtins.list[SnapshotInfo]:
+        """Release all pending and live snapshots on this trainer."""
+        released: builtins.list[SnapshotInfo] = []
+        for info in self.snapshots():
+            if info.status != "released":
+                released.append(self.release_snapshot(info))
+        return released
+
+    def endpoint(
+        self,
+        *,
+        snapshot: int | Snapshot | SnapshotInfo | None = None,
+        ttl_s: int = 3600,
+        thinking: Any = "auto",
+        preserve_thinking: bool = False,
+        reasoning_effort: Any = None,
+    ) -> TrainerEndpoint:
+        """Mint a scoped server-side OpenAI + Anthropic sampling endpoint for this trainer (or snapshot)."""
+        from .recipes import _reasoning_effort, _thinking
+
+        client = self._need_client()
+        snap_obj: Snapshot | None = snapshot if isinstance(snapshot, Snapshot) else None
+        snap_seq: int | None = (
+            int(snapshot.seq)
+            if isinstance(snapshot, (Snapshot, SnapshotInfo))
+            else (int(snapshot) if snapshot is not None else None)
+        )
+        thinking_mode = str(_thinking(thinking)) if thinking is not None else "auto"
+        body: dict[str, Any] = {
+            "ttl_s": int(ttl_s),
+            "thinking": thinking_mode,
+            "preserve_thinking": bool(preserve_thinking),
+        }
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = str(_reasoning_effort(reasoning_effort))
+        if snap_seq is not None:
+            body["snapshot_seq"] = snap_seq
+        resp = client.wire.create_trainer_endpoint_token(self.id, body)
+        base = str(getattr(client, "base_url", "") or "").rstrip("/")
+        openai_base_url = _resolve_endpoint_url(base, str(resp["openai_base_url"]))
+        anthropic_base_url = _resolve_endpoint_url(base, str(resp["anthropic_base_url"]))
+        if resp["snapshot_seq"] is None:
+            with self._send_lock:
+                self._unpinned_endpoints += 1
+                self._seq = None
+        return TrainerEndpoint(
+            trainer_id=str(resp["trainer_id"]),
+            snapshot_seq=resp["snapshot_seq"],
+            openai_base_url=openai_base_url,
+            anthropic_base_url=anthropic_base_url,
+            api_key=str(resp["token"]),
+            expires_at=str(resp["expires_at"]),
+            trainer=self,
+            snapshot=snap_obj,
+            _own_snapshot=False,
+        )
+
+    def _mark_seq_stale(self, *, unpinned_closed: bool = False) -> None:
+        with self._send_lock:
+            self._seq = None
+            if unpinned_closed and self._unpinned_endpoints > 0:
+                self._unpinned_endpoints -= 1
+
+    def trajectories(self, session_id: str | None = None) -> builtins.list[Trajectory]:
+        """Fetch recorded token-aligned :class:`grad.Trajectory` objects captured on this trainer's endpoint."""
+        client = self._need_client()
+        if session_id is not None:
+            resp = client.wire.get_trainer_session_trajectories(self.id, session_id)
+        else:
+            resp = client.wire.list_trainer_session_trajectories(self.id)
+        if self._unpinned_endpoints > 0:
+            self._mark_seq_stale()
+        return [_decode_session_trajectory(item) for item in (resp.get("data") or [])]
+
+    def clear_sessions(self, session_id: str | None = None) -> int:
+        """Clear recorded endpoint session trajectories (all sessions, or one ``session_id``)."""
+        client = self._need_client()
+        if session_id is not None:
+            resp = client.wire.delete_trainer_session(self.id, session_id)
+        else:
+            resp = client.wire.clear_trainer_sessions(self.id)
+        return int(resp.get("cleared") or 0)
+
+    def _staleness(self, batch: Any) -> builtins.list[int]:
+        """Optimizer steps submitted between each datum's snapshot op and now (exact: ops run in seq order)."""
+        out = []
+        for trainer_id, seq in batch.sources:
+            if trainer_id == self.id and seq is not None:
+                out.append(sum(1 for s in self._optim_seqs if s > seq))
+        return out
+
+    def _submit_lane(self, snapshot_seq: int, body: dict[str, Any], decode: Callable[[Any], T]) -> Future[T]:
+        """POST a snapshot sample (no seq; its ``request_key`` makes a resend return the same op)."""
+        wire = self._need_client().wire
+        fut: Future[T] = Future(self, None, "sample", decode)
+        try:
+            try:
+                op = wire.sample_trainer_snapshot(self.id, str(snapshot_seq), body)
+            except (APIConnectionError, GradAPIError) as exc:
+                if _definite(exc):
+                    raise
+                op = wire.sample_trainer_snapshot(self.id, str(snapshot_seq), body)  # same request_key: the same op
+        except GradError as exc:
+            fut._fail(exc)
+            return fut
+        fut.op = dict(op)
+        if op.get("status") in _FINISHED:
+            self._settle(fut, op)
+        else:
+            op_id = str(op["id"])
+            with self._state_lock:
+                existing = self._lane.get(op_id)
+                if existing is not None:
+                    return existing
+                self._lane[op_id] = fut
+        return fut
 
 
 # -------------------------------------------------------------------------- custom loss
@@ -2571,7 +2582,7 @@ def _checkpoint_id(checkpoint: Any) -> str:
 def _adapter(adapter: Any) -> dict[str, Any]:
     spec = dict(adapter.to_dict() if isinstance(adapter, AdapterSpec) else adapter)
     if spec.get("kind", "lora") != "lora":
-        raise NotAvailableInV0Error(f"adapters.{spec.get('kind')} on a trainer", "trainers train a LoRA (adapters.LoRA(rank=, alpha=)).")
+        raise NotAvailableInV0Error(f"adapters.{spec.get('kind')} on a trainer", "language trainers train a LoRA (adapters.LoRA(rank=, alpha=)).")
     if spec.pop("merge_on_export", False):
         raise ValueError("merge_on_export is a recipe setting; a trainer's export() writes a PEFT LoRA.")
     return {
@@ -2838,8 +2849,104 @@ class SamplingClient:
         return self
 
 
+@dataclass
+class EmbeddingResult:
+    embeddings: list[list[float]]
+
+
+class EncoderTrainer(TrainerSession):
+    """Full-encoder session. Each backward call defines its own pool of negatives."""
+
+    task: ClassVar[Literal["embedding"]] = "embedding"
+
+    def embed(self, texts: Sequence[str], *, input_type: Literal["query", "document"] = "query") -> Future[EmbeddingResult]:
+        """Embed in order with the saved query or document prefix."""
+        if input_type not in ("query", "document"):
+            raise ValueError("input_type must be 'query' or 'document'.")
+        if isinstance(texts, str) or not texts or any(not isinstance(t, str) or not t.strip() for t in texts):
+            raise ValueError("Pass a list of non-empty strings.")
+        return self._submit(
+            "forward",
+            {"data": [{input_type: text} for text in texts]},
+            lambda result: EmbeddingResult(result["embeddings"]),
+        )
+
+    def forward_backward(
+        self, data: Iterable[Triplet | Mapping[str, Any]], loss: LossSpec | None = None,
+    ) -> Future[ForwardBackwardResult]:
+        """Accumulate gradients using the other positives in this call as negatives."""
+        spec = (loss or losses.InfoNCE()).to_dict()
+        if spec.get("kind") != "infonce":
+            raise ValueError("Encoder training requires losses.InfoNCE().")
+        rows = []
+        for item in data:
+            row = item.to_dict() if isinstance(item, Triplet) else item
+            if not isinstance(row, Mapping) or "query" not in row or "positive" not in row:
+                raise ValueError("Each example needs a query and a positive.")
+            rows.append({k: row[k] for k in ("query", "positive", "negatives") if k in row})
+        if not rows:
+            raise ValueError("Pass at least one training example.")
+        body = {"data": rows, "loss": {"type": "infonce", "temp": spec["temp"]}}
+        return self._submit("forward_backward", body, self._decoder(ForwardBackwardResult))
+
+
+_H = TypeVar("_H", bound=TrainerSession)
+
+
+class _TrainerRecord:
+    """Choose the public handle at the wire boundary, including each page of list()."""
+
+    @staticmethod
+    def from_api(data: Mapping[str, Any], client: Any) -> Trainer | EncoderTrainer:
+        task = data.get("task")
+        if task is None:  # Older servers only returned the update strategy.
+            task = "embedding" if (data.get("adapter") or {}).get("kind") == "encoder_full" else "language"
+        if task == EncoderTrainer.task:
+            return EncoderTrainer.from_api(data, client)
+        if task == Trainer.task:
+            return Trainer.from_api(data, client)
+        raise ValueError(f"Unknown trainer task {task!r}. Upgrade the Grad SDK.")
+
+
 class Trainers(_Resource):
     """``client.trainers``: start, resume, get, list and close trainers."""
+
+    def create_encoder(
+        self,
+        model: str | Artifact | ExportResult | Future[ExportResult] = "baai/bge-small-en-v1.5",
+        *,
+        max_cost_usd: float,
+        name: str | None = None, idle_timeout_s: int | None = None, autosave_every: int | None = None,
+        checkpoint_ttl_s: int | None = None, total_steps: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> EncoderTrainer:
+        """Start a full encoder from a catalog model or an encoder artifact."""
+        body: dict[str, Any] = {**_start(model), "max_cost_usd": _check_max_cost_usd(max_cost_usd)}
+        body["task"] = EncoderTrainer.task
+        return self._create(
+            body, EncoderTrainer, idle_timeout_s=idle_timeout_s, autosave_every=autosave_every,
+            checkpoint_ttl_s=checkpoint_ttl_s, total_steps=total_steps, name=name, key=idempotency_key,
+        )
+
+    def resume_encoder(
+        self,
+        checkpoint: str | Checkpoint | SaveStateResult | Future[SaveStateResult] | Mapping[str, Any],
+        *,
+        max_cost_usd: float,
+        name: str | None = None, idle_timeout_s: int | None = None, autosave_every: int | None = None,
+        checkpoint_ttl_s: int | None = None, total_steps: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> EncoderTrainer:
+        """Continue a saved encoder, including gradients and optimizer state."""
+        body = {
+            "from_checkpoint": _checkpoint_id(checkpoint),
+            "max_cost_usd": _check_max_cost_usd(max_cost_usd),
+            "task": EncoderTrainer.task,
+        }
+        return self._create(
+            body, EncoderTrainer, idle_timeout_s=idle_timeout_s, autosave_every=autosave_every,
+            checkpoint_ttl_s=checkpoint_ttl_s, total_steps=total_steps, name=name, key=idempotency_key,
+        )
 
     def create(
         self,
@@ -2875,7 +2982,11 @@ class Trainers(_Resource):
             body["mode"] = mode
         if adapter is not None:
             body["adapter"] = _adapter(adapter)
-        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, total_steps, name, idempotency_key)
+        return self._create(
+            body, Trainer, idle_timeout_s=idle_timeout_s, autosave_every=autosave_every,
+            max_snapshots=max_snapshots, snapshot_ttl_s=snapshot_ttl_s,
+            checkpoint_ttl_s=checkpoint_ttl_s, total_steps=total_steps, name=name, key=idempotency_key,
+        )
 
     def resume(
         self,
@@ -2900,7 +3011,11 @@ class Trainers(_Resource):
             if mode not in ("train", "sample"):
                 raise ValueError(f"mode must be 'train' or 'sample', got {mode!r}.")
             body["mode"] = mode
-        return self._create(body, idle_timeout_s, autosave_every, max_snapshots, snapshot_ttl_s, checkpoint_ttl_s, total_steps, name, idempotency_key)
+        return self._create(
+            body, Trainer, idle_timeout_s=idle_timeout_s, autosave_every=autosave_every,
+            max_snapshots=max_snapshots, snapshot_ttl_s=snapshot_ttl_s,
+            checkpoint_ttl_s=checkpoint_ttl_s, total_steps=total_steps, name=name, key=idempotency_key,
+        )
 
     def open_sampler(
         self,
@@ -2945,15 +3060,17 @@ class Trainers(_Resource):
     def _create(
         self,
         body: dict[str, Any],
-        idle_timeout_s: int | None,
-        autosave_every: int | None,
-        max_snapshots: int | None,
-        snapshot_ttl_s: int | None,
-        checkpoint_ttl_s: int | None,
-        total_steps: int | None,
+        expected: type[_H],
+        *,
+        idle_timeout_s: int | None = None,
+        autosave_every: int | None = None,
+        max_snapshots: int | None = None,
+        snapshot_ttl_s: int | None = None,
+        checkpoint_ttl_s: int | None = None,
+        total_steps: int | None = None,
         name: str | None,
         key: str | None,
-    ) -> Trainer:
+    ) -> _H:
         for field_name, value in (
             ("idle_timeout_s", idle_timeout_s),
             ("autosave_every", autosave_every),
@@ -2965,17 +3082,23 @@ class Trainers(_Resource):
         ):
             if value is not None:
                 body[field_name] = value
-        return Trainer.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
+        project = self._client._submission_project()
+        if project is not None:
+            body["project"] = project
+        handle = _TrainerRecord.from_api(self._wire.create_trainer(body, idempotency_key=key), self._client)
+        if not isinstance(handle, expected):
+            raise ValueError(f"Expected {expected.__name__}, got {type(handle).__name__} ({handle.id}).")
+        return handle
 
-    def get(self, trainer_id: str) -> Trainer:
+    def get(self, trainer_id: str) -> Trainer | EncoderTrainer:
         """A trainer by id; it can submit ops too (its seqs continue from ``next_seq``)."""
-        return Trainer.from_api(self._wire.get_trainer(trainer_id), self._client)
+        return _TrainerRecord.from_api(self._wire.get_trainer(trainer_id), self._client)
 
-    def list(self, *, search: str | None = None, limit: int | None = None) -> Page[Trainer]:
+    def list(self, *, search: str | None = None, limit: int | None = None) -> Page[Trainer | EncoderTrainer]:
         """Trainers, newest first; ``search`` names containing it or the exact id."""
-        return self._page(Trainer, lambda cursor: self._wire.list_trainers(limit=limit, cursor=cursor, q=search))
+        return self._page(_TrainerRecord, lambda cursor: self._wire.list_trainers(limit=limit, cursor=cursor, q=search))
 
-    def close(self, trainer_id: str | Trainer, *, abort: bool = False) -> Trainer:
+    def close(self, trainer_id: str | TrainerSession, *, abort: bool = False) -> Trainer | EncoderTrainer:
         """Close a trainer by id (idempotent). ``abort=True`` fails pending ops instead of running them."""
-        tid = trainer_id.id if isinstance(trainer_id, Trainer) else str(trainer_id)
-        return Trainer.from_api(self._wire.close_trainer(tid, {"abort": abort}), self._client)
+        tid = trainer_id.id if isinstance(trainer_id, TrainerSession) else str(trainer_id)
+        return _TrainerRecord.from_api(self._wire.close_trainer(tid, {"abort": abort}), self._client)

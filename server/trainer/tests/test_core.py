@@ -259,7 +259,10 @@ class ModelResolutionTests(TempDirCase):
                 "qwen/qwen3.5-4b",
                 "qwen/qwen3.5-9b",
                 "qwen/qwen3.8-27b",
+                "thinkingmachines/inkling-2-mini",
                 "gradiated/linden-1",
+                "baai/bge-small-en-v1.5",
+                "baai/bge-base-en-v1.5",
             ],
         )
         mirror = self.tmpdir()
@@ -344,6 +347,7 @@ class ModelResolutionTests(TempDirCase):
             "qwen/qwen3.5-4b": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
             "qwen/qwen3.5-9b": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
             "qwen/qwen3.8-27b": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
+            "thinkingmachines/inkling-2-mini": "5703cc202c340ac1bfcaa761345d5fd4cfc1d21c",
             "gradiated/linden-1": "eba925a94f6308f486334be5669399bd620f8fce",
             "qwen/qwen3-8b": None,  # retired: the repo's main branch
         }.items():

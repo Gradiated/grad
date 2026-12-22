@@ -417,6 +417,10 @@ class DiscoveryTests(unittest.TestCase):
             m.typed()
         r = client(Cloud(adapter={"format": "router_bundle", "candidates": ["a", "b"], "fallback_model": "a"})).model("support-triage")
         self.assertIsInstance(r.typed(["a"]), grad.Router)
+        encoder = client(Cloud(adapter={"format": "encoder_safetensors", "normalize": False})).model("support-triage")
+        self.assertEqual(encoder.contract().to_json()["embedding"]["normalize"], False)
+        with self.assertRaisesRegex(TypeError, r"embeddings\.create"):
+            encoder.typed()
         chat = client(Cloud(adapter={"format": "peft_lora"})).model("support-triage")
         self.assertEqual(chat.kind, "chat")
         with self.assertRaises(TypeError):

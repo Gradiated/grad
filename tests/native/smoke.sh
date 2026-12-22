@@ -121,7 +121,7 @@ python3 -c 'import json; records = json.load(open("before.json"))["data"]; asser
 # package smoke runnable on hosts with only the CPU preview interpreter.
 if [[ ${GRAD_SMOKE_IMPORT:-0} == 1 ]]; then
   echo "Import a dataset with the managed Python worker"
-  grad_cli import ./example.jsonl --dataset native-import --timeout 600
+  grad_cli datasets import file ./example.jsonl --dataset native-import --timeout 600
   grad_cli --json datasets records native-import > imported.json
   python3 -c 'import json; records = json.load(open("imported.json"))["data"]; assert records["total"] == len(records["data"]) == 1'
 fi

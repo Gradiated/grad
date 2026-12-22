@@ -8,6 +8,55 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
+- Fine-tune Inkling 2 Mini with text SFT and export attention LoRA adapters.
+
+- Group runs and trainers with `grad projects`. Workspaces with multiple projects require a selection for plans and submissions. Names are lowercase slugs unique within a workspace. Use `--project lab-1` or `Grad(project="lab-1")`. Artifact provenance includes the producing `project_id` ([#290](https://github.com/Gradiated/grad/pull/290)).
+
+- New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
+
+- Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.
+
+- GRPO now scores the answer after reasoning and gives unfinished reasoning zero reward. For choice and numeric evaluations, supply the final answer or include both `<think>` and `</think>` in raw completions so the grader can identify the reasoning ([#287](https://github.com/Gradiated/grad/pull/287)).
+
+- grad-server exports `grad_job_attempts_total` and `grad_job_claim_latency_seconds` again, so the dashboard shows attempts started and how long jobs wait for their first claim. Runs waiting on a label eval, evals waiting on client outputs and runs resumed before their first claim are now timed from when they become claimable, not from creation, so their waits are shorter than before ([#269](https://github.com/Gradiated/grad/pull/269)).
+
+- grad-server exports `grad_db_query_duration_seconds` and `grad_db_query_errors_total` again, so the database error alert and the dashboard's Postgres query panel work. Queries whose caller stopped waiting are counted on the new `grad_db_queries_cancelled_total` ([#268](https://github.com/Gradiated/grad/pull/268)).
+
+- `/metrics/queue` reports `sampled_at` as when its data was taken, not when its refresh finished. `grad_queue_limit_rejections_total` is served even while PostgreSQL is down ([#268](https://github.com/Gradiated/grad/pull/268)).
+
+- Use `grad run train.py` for Python scripts and `grad runs view RUN` for existing runs. The singular `run` alias now launches a script. `grad fork openfrontier/dr-grpo` checks out editable Python, training data and benchmarks ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- Agent evals now pin thinking settings. After upgrading, resume a 0.7 eval by ID with `--resume EVAL_ID`. Replaying a previous creation key can return a conflict ([migration notes](docs/ENVIRONMENTS.md#execution-lifecycle)).
+
+- **Breaking for Compose tasks.** Upgrade the CLI and Python SDK together. Move reserved task variables such as `PATH` to the service environment and publish updated bundles. See the [migration guide](docs/ENVIRONMENTS.md#migrating-an-existing-compose-task) ([#274](https://github.com/Gradiated/grad/pull/274)).
+
+- `grad artifacts download` includes the pinned base revision and chat template defaults in the printed vLLM command when available.
+
+- grad-server exports `grad_http_errors_total` again, so the dashboard's error-by-code panels work.
+
+- A draining grad-server replica's readiness check answers `503 shutting_down` again, instead of `store_unavailable`.
+
+- grad-server exports `grad_token_reviews_total`, `grad_token_review_duration_seconds` and `grad_token_reviews_in_flight` again, so the TokenReview saturation alert and the dashboard's TokenReview panels work.
+
+- grad-server exports `grad_checkpoints_total` again, so the dashboard counts registered and emergency checkpoints. Only workers on this release mark emergency checkpoints; older ones count as periodic. The checkpoint upload panels are still empty.
+
+## [0.7.1] - 2026-12-19
+
+- Restore grad-server's job outcome metrics ([#263](https://github.com/Gradiated/grad/pull/263))
+
+- grad-server exports `grad_job_duration_seconds` and `grad_job_failures_total` again, so the job failure alert and the dashboard's job outcome panels work.
+
+## [0.7.0] - 2026-12-18
+
+- Cloud: call the product's internal API only with service tokens ([#260](https://github.com/Gradiated/grad/pull/260))
+- build Grad images for chart and dashboard changes ([#259](https://github.com/Gradiated/grad/pull/259))
+- Remove legacy import, render and run promotion commands ([#255](https://github.com/Gradiated/grad/pull/255))
+
+- **Breaking (Cloud mode):** grad-server no longer reads `CLOUD_SERVICE_TOKEN` or `GRAD_CLOUD_SERVICE_TOKEN_CHANNELS`. Every call to the product's internal API, eval-only versions included (`evals:versions`), uses a service token from `GRAD_CLOUD_TOKEN_URL`, which `BILLING_MODE=cloud` now requires. It also requires `GRAD_CLOUD_INTERNAL_AUDIENCE` or `GRAD_CLOUD_JWT_ISSUER`. The Helm chart drops `secrets.cloudServiceToken`, the `cloud-service-token` Secret key and `cloud.serviceTokenChannels`; remove them from values files, or the schema rejects the upgrade. The chart now requires `cloud.tokenUrl` with `api.billingMode=cloud` or `cloud.internalApiUrl`.
+- **Breaking:** Use `grad datasets import file`, `grad datasets imports`, `grad datasets render` and `grad checkpoints promote`. The old `grad import`, `grad imports`, `grad render` and `grad runs promote` commands have been removed.
+
+## [0.6.0] - 2026-12-18
+
 - After `grad login` to Gradiated Cloud, `grad keys create`, `list`, `get` and `revoke` work with no browser, so agents and CI can get an API key from the terminal. A key made this way is a console key with your role, and shows in the console. `grad keys create --expires-in 30d` sets an expiry on Cloud. A retried create never makes a second key, and an agent's MCP token cannot manage keys. SDKs: `keys.create` takes no scopes for such a key and an optional expiry (`expires_at` in Python, `expiresAt` in TypeScript, `Keys.CreateUnscoped` and `Keys.CreateExpiring` in Go).
 - **Behavior change:** `grad keys create` no longer takes `--scopes`. Keys from the CLI have full workspace access (an `admin` key on a self-hosted server) until scoped keys come back. `POST /v1/keys` still accepts `scopes` on a self-hosted server and makes an `admin` key without them.
 - Add `grad feedback` (and the `grad_feedback` agent tool) for humans and coding agents to submit anonymous `cli_feedback` events and file `Gradiated/grad` GitHub issues (`--issue`), disabled when CLI telemetry is off.

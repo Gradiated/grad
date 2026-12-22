@@ -2,7 +2,7 @@ use super::*;
 
 // A lost worker may have applied optimizer updates without saving. Fail its
 // pending operations even if no replacement worker polls this job kind.
-pub(super) async fn expire_leases(tx: &Transaction<'_>) -> Result<()> {
+pub(super) async fn expire_leases(tx: &Transaction<'_>) -> Result<Finished> {
     let expired = tx
         .query(
             "SELECT j.id FROM grad_jobs j JOIN grad_trainers t USING (id)
@@ -11,19 +11,20 @@ pub(super) async fn expire_leases(tx: &Transaction<'_>) -> Result<()> {
             &[],
         )
         .await?;
+    let mut done = Finished::default();
     for row in expired {
-        finish(tx, row.try_get(0)?, Some("Trainer worker lease expired.")).await?;
+        done.add(finish(tx, row.try_get(0)?, Some("Trainer worker lease expired.")).await?);
     }
-    Ok(())
+    Ok(done)
 }
 
 /// Perform bounded housekeeping without blocking work leased by another server.
 /// User operations and worker mutations lock the trainer before its operations.
 impl Store {
     pub async fn maintain_trainers(&self) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
-        expire_leases(&tx).await?;
+        let mut done = expire_leases(&tx).await?;
         let trainers=tx.query("SELECT t.id,j.status,t.close_seq IS NOT NULL,
             j.status='parked' AND coalesce(t.last_op_at,t.parked_at)<now()-interval '7 days'
             FROM grad_jobs j JOIN grad_trainers t USING(id)
@@ -40,14 +41,14 @@ impl Store {
             let id: &str = row.try_get(0)?;
             let status: &str = row.try_get(1)?;
             if row.try_get::<_, Option<bool>>(3)?.unwrap_or(false) {
-                finish(&tx, id, None).await?;
+                done.add(finish(&tx, id, None).await?);
                 tx.execute("UPDATE grad_jobs SET last_error='Closed after 7 days without an operation.' WHERE id=$1",&[&id]).await?;
                 continue;
             }
             ops::expire(&tx, id).await?;
             if status == "queued" && !worker::pending(&tx, id).await? {
                 if row.try_get(2)? {
-                    finish(&tx, id, None).await?;
+                    done.add(finish(&tx, id, None).await?);
                 } else {
                     tx.execute("UPDATE grad_jobs j SET status='parked',updated_at=now() FROM grad_trainers t
                         WHERE j.id=$1 AND j.id=t.id AND t.parked_at IS NOT NULL",&[&id]).await?;
@@ -75,7 +76,7 @@ impl Store {
             WHERE expires_at<=now() LIMIT 500 FOR UPDATE SKIP LOCKED)",&[]).await?;
         tx.execute("DELETE FROM grad_endpoint_sessions WHERE (trainer_id,name) IN (SELECT trainer_id,name FROM grad_endpoint_sessions
             WHERE expires_at<=now() LIMIT 500 FOR UPDATE SKIP LOCKED)",&[]).await?;
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         drop(client);
         self.chunks.expire();
         for row in removed {

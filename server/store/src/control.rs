@@ -23,7 +23,7 @@ pub struct Period {
 
 impl Store {
     pub async fn issue_key(&self, ws: &str, key: NewKey<'_>) -> Result<Option<Value>, StoreError> {
-        let row=self.client().await?.query_opt(&format!("INSERT INTO grad_api_keys (id,workspace_id,name,prefix,key_hash,scopes,idempotency_key,request_hash,created_at)
+        let row=self.db().await?.query_opt(&format!("INSERT INTO grad_api_keys (id,workspace_id,name,prefix,key_hash,scopes,idempotency_key,request_hash,created_at)
           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING RETURNING {KEY}"),
           &[&new_id("key"),&ws,&key.name,&key.prefix,&key.digest,&key.scopes,&key.request_id,&key.request_hash]).await?;
         Ok(row.map(|r| r.get(0)))
@@ -40,7 +40,7 @@ impl Store {
             format!("SELECT {KEY} FROM grad_api_keys WHERE workspace_id=$1 AND id=$2")
         };
         Ok(self
-            .client()
+            .db()
             .await?
             .query_opt(&sql, &[&ws, &id])
             .await?
@@ -52,7 +52,7 @@ impl Store {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Value>, StoreError> {
-        Ok(self.client().await?.query(&format!("SELECT {KEY} FROM grad_api_keys WHERE workspace_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3"),
+        Ok(self.db().await?.query(&format!("SELECT {KEY} FROM grad_api_keys WHERE workspace_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3"),
         &[&ws,&limit,&offset]).await?.into_iter().map(|r|r.get(0)).collect())
     }
 
@@ -72,7 +72,7 @@ impl Store {
         AND ($5::text IS NULL OR run_id=$5) AND ($6::text IS NULL OR (kind='eval' AND ref_id=$6))
         ORDER BY seq DESC LIMIT $7 OFFSET $8",include_str!("ledger.sql"));
         Ok(self
-            .client()
+            .db()
             .await?
             .query(
                 &sql,
@@ -86,7 +86,7 @@ impl Store {
             .collect())
     }
     pub async fn ledger_summary(&self, ws: &str, p: &Period) -> Result<Value, StoreError> {
-        let row=self.client().await?.query_one("WITH bounds AS (SELECT coalesce($2::text::timestamptz,date_trunc('month',greatest(now(),$1::text::timestamptz),'UTC')+interval '1 month') AS hi)
+        let row=self.db().await?.query_one("WITH bounds AS (SELECT coalesce($2::text::timestamptz,date_trunc('month',greatest(now(),$1::text::timestamptz),'UTC')+interval '1 month') AS hi)
         SELECT jsonb_build_array(coalesce($1::text::timestamptz,date_trunc('month',hi-interval '1 microsecond','UTC')),hi) FROM bounds",&[&p.from,&p.to]).await?;
         let [lo, hi]: [String; 2] =
             serde_json::from_value(row.get(0)).map_err(|_| StoreError::InvalidFilter)?;
@@ -96,7 +96,7 @@ impl Store {
             include_str!("summary.sql")
         );
         let mut summary: Value = self
-            .client()
+            .db()
             .await?
             .query_one(&sql, &[&ws, &lo, &hi, &p.group_by])
             .await?

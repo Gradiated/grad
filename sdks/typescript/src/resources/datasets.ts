@@ -561,9 +561,9 @@ export class DatasetsResource {
   /**
    * Imports a built-in benchmark (`gsm8k`, `mmlu`, `mmlu_pro`, `arc_challenge`,
    * `arc_easy`, `hellaswag`, `winogrande`, `truthfulqa_mc1`, `boolq`,
-   * `openbookqa`, `commonsense_qa`, `math500`, `ifeval`) from Hugging Face at a
-   * pinned revision with fixed prompts; an eval on it without a rubric uses the
-   * benchmark's answer check.
+   * `openbookqa`, `commonsense_qa`, `math500`, `aime24`, `aime25`, `ifeval`) from
+   * Hugging Face at a pinned revision with fixed prompts. Evals without a
+   * rubric use the benchmark's answer check.
    */
   async fromBenchmark(benchmark: BenchmarkName, options: FromBenchmarkOptions = {}): Promise<Dataset> {
     const { limit, name, wait, ...waitOptions } = options;

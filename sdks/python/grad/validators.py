@@ -1636,6 +1636,27 @@ class ExactMatch(Validator):
         return 1.0 if _strip_for_reference(text, ref).strip() == ref.strip() else 0.0
 
 
+_THINK_CLOSE_LINE = re.compile(r"^[ \t]*</think>[ \t]*\r?$", re.MULTILINE)
+
+
+def _raw_answer(text: str, reference: str) -> str:
+    """Extract a raw completion's answer for local and hosted graders.
+
+    A closing line is a boundary on its own. An inline closing tag is
+    literal unless the reference also uses the prompt-opened trace format.
+    """
+    if not text.lstrip().startswith("<think>"):
+        boundary = _THINK_CLOSE_LINE.search(text)
+        if boundary:
+            text = text[boundary.end():].lstrip()
+        elif not reference.lstrip().startswith("<think>") and reference.partition("</think>")[2].strip():
+            suffix = text.partition("</think>")[2].lstrip()
+            if suffix:
+                text = suffix
+    answer = _strip_leading_think(text).strip()
+    return "" if answer.startswith("<think>") else answer
+
+
 class MathEquivalence(Validator):
     """Mathematical equivalence check for MATH-500 style answers (``\\boxed{...}``), local and server-side."""
 
@@ -1646,7 +1667,9 @@ class MathEquivalence(Validator):
         """Score ``output`` locally with the same MATH-500 equivalence grader the server runs."""
         text, exp = _text_and_expected(output, expected)
         ref = _expected_text(exp)
-        return 1.0 if math_equivalence_matches(_strip_for_reference(text, ref).strip(), ref) else 0.0
+        if not ref:
+            return 0.0
+        return float(math_equivalence_matches(_raw_answer(text, ref), _raw_answer(ref, ref)))
 
 
 class IFEval(Validator):

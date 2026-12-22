@@ -34,13 +34,15 @@ impl Store {
             return Ok(None);
         }
         let (worker, key, seconds) = (request.worker, request.key, request.seconds);
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if !crate::internal::lock_claim(&tx, key).await? {
             return Ok(None);
         }
-        maintenance::expire_leases(&tx).await?;
-        let id = if let Some(id) = crate::queue::held_job(&tx, "trainer", worker, key).await? {
+        let mut done = maintenance::expire_leases(&tx).await?;
+        let (id, timed) = if let Some(id) =
+            crate::queue::held_job(&tx, "trainer", worker, key).await?
+        {
             // Retry after a lost response. Keep the attempt, ready state and pending ops.
             tx.execute(
                 "UPDATE grad_jobs SET lease_seconds=$2,
@@ -48,13 +50,13 @@ impl Store {
                 &[&id, &seconds],
             )
             .await?;
-            id
+            (id, Timed::default())
         } else {
             let Some(id) = self
                 .candidate(&tx, crate::limits::Pool::Trainer(&request.capabilities))
                 .await?
             else {
-                tx.commit().await?;
+                outcomes::commit(tx, done).await?;
                 return Ok(None);
             };
             if tx
@@ -65,12 +67,13 @@ impl Store {
                 .await?
                 .is_none()
             {
-                tx.commit().await?;
+                outcomes::commit(tx, done).await?;
                 return Ok(None);
             }
-            tx.execute(
-                "UPDATE grad_jobs SET worker_id=$2,worker_key=$3,attempt=attempt+1,status='running',lease_seconds=$4,
-                 lease_expires_at=now()+$4::int*interval '1 second',updated_at=now() WHERE id=$1",
+            let claimed = tx.query_one(
+                &format!("UPDATE grad_jobs SET worker_id=$2,worker_key=$3,attempt=attempt+1,status='running',lease_seconds=$4,
+                 lease_expires_at=now()+$4::int*interval '1 second',updated_at=now() WHERE id=$1 RETURNING {}",
+                 timing::columns("grad_jobs")),
                 &[&id,&worker,&key,&seconds],
             ).await?;
             tx.execute(
@@ -78,27 +81,39 @@ impl Store {
                 &[&id],
             )
             .await?;
-            id
+            let timed = Timed::claim(&claimed)?;
+            (id, timed)
         };
         let id = id.as_str();
         let row = tx.query_one(include_str!("claim.sql"), &[&id]).await?;
         let job: Value = row.try_get(0)?;
-        if row.try_get::<_, bool>(1)? {
-            finish(
-                &tx,
-                id,
-                Some("Starting checkpoint or artifact is unavailable."),
-            )
-            .await?;
-            tx.commit().await?;
+        // A downgraded worker retrying a held lease bypasses candidate selection.
+        // Roll back the renewal so the lease can expire normally.
+        if !request.capabilities.encoder_trainer
+            && TrainerTask::from_trainer(&job["trainer"])? == TrainerTask::Embedding
+        {
             return Ok(None);
         }
-        tx.commit().await?;
+        if row.try_get::<_, bool>(1)? {
+            done.add(
+                finish(
+                    &tx,
+                    id,
+                    Some("Starting checkpoint or artifact is unavailable."),
+                )
+                .await?,
+            );
+            outcomes::commit(tx, done).await?;
+            timed.record();
+            return Ok(None);
+        }
+        outcomes::commit(tx, done).await?;
+        timed.record();
         Ok(Some(job))
     }
 
     pub async fn trainer_lease(&self, id: &str, request: &Value) -> Result<String> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         tx.commit().await?;
@@ -106,7 +121,7 @@ impl Store {
     }
 
     pub async fn trainer_heartbeat(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         let seconds = request
@@ -124,7 +139,7 @@ impl Store {
     }
 
     pub async fn trainer_ready(&self, id: &str, request: &Value) -> Result<()> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         let info = json!({"tokenizer_repo":request["tokenizer_repo"],"tokenizer_revision":request["tokenizer_revision"],
@@ -144,7 +159,7 @@ impl Store {
     }
 
     pub async fn trainer_complete(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -157,8 +172,8 @@ impl Store {
             ),
             _ => return Err(StoreError::Conflict),
         };
-        finish(&tx, id, error).await?;
-        tx.commit().await?;
+        let done = finish(&tx, id, error).await?;
+        outcomes::commit(tx, done).await?;
         drop(client);
         let trainer = self.trainer(&ws, id).await?;
         Ok(
@@ -167,7 +182,7 @@ impl Store {
     }
 
     pub async fn park_trainer(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -182,15 +197,16 @@ impl Store {
         {
             return Err(StoreError::InvalidFilter);
         }
+        let mut done = Finished::default();
         if !busy && !t["close_seq"].is_null() {
-            finish(&tx, id, None).await?;
+            done = finish(&tx, id, None).await?;
         } else {
             tx.execute("UPDATE grad_trainer_ops SET status='queued',started_at=NULL,attempt=NULL WHERE trainer_id=$1 AND status='running'",&[&id]).await?;
             tx.execute("UPDATE grad_jobs SET status=$2,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,updated_at=now() WHERE id=$1",&[&id,&if busy {"queued"}else{"parked"}]).await?;
             tx.execute("UPDATE grad_trainers SET parked_at=now(),ready_ms=ready_ms+
                greatest(0,extract(epoch from now()-ready_at)*1000)::bigint,ready_at=NULL WHERE id=$1",&[&id]).await?;
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         Ok(json!({"parked":true}))
     }
 }
@@ -207,7 +223,7 @@ const WORK: &str = "json_build_object('id',id,'seq',seq,'type',type,'snapshot_se
 
 impl Store {
     pub async fn next_trainer_op(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws = leased(&tx, id, request).await?;
         let t = lock(&tx, &ws, id).await?;
@@ -243,7 +259,7 @@ impl Store {
     }
 
     pub async fn trainer_samples(&self, id: &str, request: &Value) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         leased(&tx, id, request).await?;
         ops::expire(&tx, id).await?;
@@ -271,7 +287,7 @@ impl Store {
     }
 
     pub async fn trainer_media(&self, ws: &str, ids: &[String]) -> Result<Value> {
-        let row=self.client().await?.query_one("SELECT coalesce(jsonb_object_agg(id,jsonb_build_object('storage_key',storage_key,'kind',kind)),'{}'::jsonb) FROM grad_media WHERE workspace_id=$1 AND id=ANY($2)",&[&ws,&ids]).await?;
+        let row=self.db().await?.query_one("SELECT coalesce(jsonb_object_agg(id,jsonb_build_object('storage_key',storage_key,'kind',kind)),'{}'::jsonb) FROM grad_media WHERE workspace_id=$1 AND id=ANY($2)",&[&ws,&ids]).await?;
         let items: Value = row.try_get(0)?;
         if ids.iter().any(|key| items.get(key).is_none()) {
             return Err(StoreError::NotFound);
@@ -287,7 +303,7 @@ impl Store {
     ) -> Result<Value> {
         let kind = if checkpoint { "checkpoint" } else { "release" };
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT jsonb_build_object('storage_key',storage_key,'key',id,

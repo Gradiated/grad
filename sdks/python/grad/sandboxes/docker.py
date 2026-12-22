@@ -401,6 +401,10 @@ def _unquote_yaml_scalar(raw: str) -> str:
 
 def _parse_yaml_value(raw: str) -> Any:
     s = raw.strip()
+    # Compose's merge tags can prefix flow values as well as block lists.
+    # Inspect literal replacement mounts before resolving the complete model.
+    if s.startswith(("!override ", "!reset ")):
+        s = s.split(None, 1)[1]
     if not s or s in ("null", "Null", "NULL", "~"):
         return None
     if s in ("true", "True", "TRUE"):
@@ -483,6 +487,8 @@ def _parse_yaml_block(lines: list[tuple[int, str]], idx: int, base_indent: int) 
             continue
         key, val_str = kv
         idx += 1
+        if val_str in ("!override", "!reset"):
+            val_str = ""
         if val_str in ("|", ">", "|-", ">-", "|+", ">+"):
             block_lines: list[str] = []
             while idx < len(lines) and lines[idx][0] > map_indent:
@@ -555,7 +561,8 @@ def _validate_relative_bind_source(svc_name: str, source: str, project_dir: Path
             code="unsafe_compose_spec",
         )
     parts = PurePosixPath(source).parts
-    if not parts or any(part == ".." for part in parts):
+    # "." is the project itself, including normalized binds from subprojects.
+    if any(part == ".." for part in parts):
         raise SandboxError(
             f"Compose service {svc_name!r} uses path-escaping bind mount {source!r} in 'volumes'.",
             status=422,
@@ -652,7 +659,10 @@ def validate_compose_yaml(
     Rejects host-escape directives and host-path bind mounts outside ``project_dir``
     with ``SandboxError(..., status=422, code="unsafe_compose_spec")``.
     """
-    parsed = _parse_compose_document(compose_yaml)
+    return _validate_compose_document(_parse_compose_document(compose_yaml), project_dir, allow_ports)
+
+
+def _validate_compose_document(parsed: Mapping[str, Any], project_dir: Path | None, allow_ports: bool) -> list[str]:
     raw_services = parsed.get("services")
     if not isinstance(raw_services, Mapping) or not raw_services:
         raise SandboxError("compose_yaml must define a non-empty 'services' mapping.", status=400, code="invalid_spec")
@@ -1027,6 +1037,7 @@ class DockerSandbox(Sandbox):
         docker_bin: str = "docker",
         compose_project: str | None = None,
         compose_files: Sequence[str] = (),
+        compose_env: Mapping[str, str] | None = None,
         temp_dir: Path | None = None,
     ) -> None:
         self.id = sandbox_id
@@ -1035,6 +1046,7 @@ class DockerSandbox(Sandbox):
         self._docker_bin = docker_bin
         self._compose_project = compose_project
         self._compose_files = list(compose_files)
+        self._compose_env = compose_env
         self._temp_dir = temp_dir
         self._bridges: list[_ExecProxyBridge] = []
         self._close_lock = threading.Lock()
@@ -1278,7 +1290,7 @@ class DockerSandbox(Sandbox):
                 for cf in self._compose_files:
                     cmd.extend(["-f", cf])
                 cmd.extend(["down", "-v", "--remove-orphans", "--rmi", "local"])
-                subprocess.run(cmd, capture_output=True, check=False, timeout=60.0)
+                subprocess.run(cmd, capture_output=True, env=self._compose_env, check=False, timeout=60.0)
             else:
                 subprocess.run(
                     [self._docker_bin, "rm", "-f", self.container_id],
@@ -1294,11 +1306,37 @@ class DockerSandbox(Sandbox):
                 self._temp_dir = None
 
 
+# Compose environment policy, shared with the CLI in envs_verify.rs.
+_COMPOSE_HOST_KEYS = frozenset((
+    "PATH", "PATHEXT", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SHELL", "IFS", "ENV", "BASH_ENV", "COMSPEC", "SYSTEMROOT", "WINDIR",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMW6432", "APPDATA", "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY", "SSL_CERT_DIR", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
+    "GODEBUG", "GOFLAGS", "GOMAXPROCS", "GOMEMLIMIT", "GOTRACEBACK", "GOROOT", "GOCACHE", "GOENV", "GOPATH", "GOTOOLCHAIN",
+    "GCONV_PATH", "LOCPATH", "NLSPATH", "TZDIR", "BROWSER", "PAGER", "EDITOR", "RUBYOPT", "PERL5OPT", "PYTHONHOME", "PYTHONPATH", "NODE_OPTIONS",
+))
+_HOST_PREFIXES = ("LD_", "DYLD_", "DOCKER_", "COMPOSE_", "BUILDKIT_", "BUILDX_", "XDG_", "GIT_", "SSH_")
+_PROJECT_EXCEPTIONS = (
+    "DOCKER_REGISTRY", "DOCKER_TAG", "GIT_REPO", "GIT_REF", "SSH_PORT",
+    "DOCKER_IMAGE", "DOCKER_IMAGE_TAG", "DOCKER_IMAGE_NAME", "GIT_SHA", "GIT_COMMIT", "GIT_BRANCH", "GIT_TAG", "COMPOSE_VERSION",
+)
+
+
+def _compose_task_variable(name: str) -> bool:
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+        return False
+    key = name.upper()
+    return key in _PROJECT_EXCEPTIONS or (key not in _COMPOSE_HOST_KEYS and not key.startswith(_HOST_PREFIXES))
+
+
 class DockerProvider(SandboxProvider):
     """Provisions isolated sandboxes using the local ``docker`` and ``docker compose`` CLI."""
 
     name = "docker"
     supports_compose = True
+    supports_compose_imports = True
+    filters_compose_env = True
+    # Minimums are cumulative. v3 adds registry, tag, repository, ref and port keys to v2.
+    compose_env_filter_version = 3
     supports_snapshots = True
 
     def __init__(
@@ -1456,8 +1494,50 @@ class DockerProvider(SandboxProvider):
             docker_bin=self.docker_bin,
         )
 
+    def _resolve_compose_project(
+        self, project: str, manifest: Path, env: Mapping[str, str]
+    ) -> dict[str, Any]:
+        # Inspect the effective services before creating containers. Do not write
+        # the rendered document or echo it in errors: it may contain private values.
+        cmd = [
+            self.docker_bin, "compose", "-p", project, "-f", str(manifest),
+            "config", "--format", "json", "--no-env-resolution",
+        ]
+        try:
+            result = subprocess.run(cmd, capture_output=True, env=env, timeout=60, check=False)
+            if result.returncode and b"--no-env-resolution" in result.stderr and b"unknown flag" in result.stderr:
+                # Earlier Compose v2 can render JSON without this optimization.
+                # Still validate the resolved services, including YAML merges.
+                result = subprocess.run(cmd[:-1], capture_output=True, env=env, timeout=60, check=False)
+            if result.returncode:
+                raise SandboxError("Could not resolve Compose services. Check 'docker compose config' locally.", code="invalid_spec")
+            doc = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            raise SandboxError("Could not read the resolved Compose project.", code="docker_compose_failed") from exc
+        if not isinstance(doc, dict) or not isinstance(doc.get("services"), dict):
+            raise SandboxError("Expected resolved Compose services.", code="invalid_spec")
+        # Compose normalizes local binds to absolute paths. Restore project-relative
+        # paths for the same checks we apply to the root file, without widening it.
+        root = manifest.parent.resolve()
+        for service in doc["services"].values():
+            for volume in service.get("volumes") or []:
+                if volume.get("type") == "bind":
+                    source = Path(volume["source"]).resolve()
+                    if not source.is_relative_to(root):
+                        raise SandboxError("Imported Compose bind leaves the project.", status=422, code="unsafe_compose_spec")
+                    volume["source"] = source.relative_to(root).as_posix()
+        return doc
+
     def _create_compose(self, spec: SandboxSpec, *, rollout_id: str | None) -> DockerSandbox:
         del rollout_id
+        task_env = dict(spec.env)
+        for key in task_env:
+            if not _compose_task_variable(key):
+                raise SandboxError(
+                    f"Reserved or invalid Compose key {key!r}. Rename it and its references "
+                    "or set it in the service's environment block.",
+                    code="invalid_spec",
+                )
         short_id = uuid.uuid4().hex[:12]
         sandbox_id = f"sbx_{short_id}"
         project = f"grad-sbx-{short_id}"
@@ -1480,9 +1560,15 @@ class DockerProvider(SandboxProvider):
             project_dir = compose_path.parent
             compose_files.append(str(compose_path))
 
+        # Compose interpolates the manifest again on ps and down, including rollback.
+        compose_env = os.environ.copy()
         try:
-            parsed_compose = _parse_compose_document(compose_text)
-            services = validate_compose_yaml(compose_text, project_dir=project_dir, allow_ports=True)
+            compose_env.update(task_env)
+            # Check literal host paths first. Compose resolves YAML merges,
+            # includes and extensions before we validate and limit every service.
+            validate_compose_yaml(compose_text, project_dir=project_dir)
+            parsed_compose = self._resolve_compose_project(project, compose_path, compose_env)
+            services = _validate_compose_document(parsed_compose, project_dir, True)
         except Exception:
             if temp_dir is not None:
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -1533,15 +1619,12 @@ class DockerProvider(SandboxProvider):
         wait_timeout = max(10, int(min(spec.timeout_s, 300.0)))
         up_cmd.extend(["up", "-d", "--wait", "--wait-timeout", str(wait_timeout)])
 
-        compose_env = os.environ.copy()
-        compose_env.update(spec.env)
-
         try:
             up_proc = subprocess.run(up_cmd, capture_output=True, env=compose_env, check=False)
             if up_proc.returncode != 0:
                 err = up_proc.stderr.decode("utf-8", errors="replace").strip()
                 out = up_proc.stdout.decode("utf-8", errors="replace").strip()
-                self._teardown_compose(project, compose_files, temp_dir)
+                self._teardown_compose(project, compose_files, temp_dir, compose_env)
                 raise SandboxError(
                     f"docker compose up failed for project {project}: {err or out}",
                     code="docker_compose_failed",
@@ -1551,11 +1634,11 @@ class DockerProvider(SandboxProvider):
             for cf in compose_files:
                 ps_cmd.extend(["-f", cf])
             ps_cmd.extend(["ps", "-q", primary])
-            ps_proc = subprocess.run(ps_cmd, capture_output=True, check=False)
+            ps_proc = subprocess.run(ps_cmd, capture_output=True, env=compose_env, check=False)
             container_ids = [line.strip() for line in ps_proc.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
             if ps_proc.returncode != 0 or not container_ids:
                 err = ps_proc.stderr.decode("utf-8", errors="replace").strip()
-                self._teardown_compose(project, compose_files, temp_dir)
+                self._teardown_compose(project, compose_files, temp_dir, compose_env)
                 raise SandboxError(
                     f"Could not find running container for Compose primary_service {primary!r}: {err}",
                     code="docker_compose_failed",
@@ -1568,21 +1651,24 @@ class DockerProvider(SandboxProvider):
                 docker_bin=self.docker_bin,
                 compose_project=project,
                 compose_files=compose_files,
+                compose_env=compose_env,
                 temp_dir=temp_dir,
             )
         except SandboxError:
             raise
         except OSError as exc:
-            self._teardown_compose(project, compose_files, temp_dir)
+            self._teardown_compose(project, compose_files, temp_dir, compose_env)
             raise SandboxError(f"Failed to invoke docker compose: {exc}", code="docker_unavailable") from exc
 
-    def _teardown_compose(self, project: str, compose_files: Sequence[str], temp_dir: Path | None) -> None:
+    def _teardown_compose(
+        self, project: str, compose_files: Sequence[str], temp_dir: Path | None, compose_env: Mapping[str, str]
+    ) -> None:
         cmd = [self.docker_bin, "compose", "-p", project]
         for cf in compose_files:
             cmd.extend(["-f", cf])
         cmd.extend(["down", "-v", "--remove-orphans", "--rmi", "local"])
         try:
-            subprocess.run(cmd, capture_output=True, check=False, timeout=60.0)
+            subprocess.run(cmd, capture_output=True, env=compose_env, check=False, timeout=60.0)
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:

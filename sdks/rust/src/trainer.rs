@@ -875,7 +875,7 @@ pub struct AdamW {
     pub lr: f64,
     /// When true, sends `lr: "auto"` to resolve from the base model's calibrated learning rate.
     pub auto_lr: bool,
-    /// Training objective used to resolve `auto_lr` (`"sft"`, `"rl"`, or `"dpo"`; default `"sft"`).
+    /// Omit for the calibrated embedding rate on encoders or the SFT rate on language models.
     pub objective: Option<String>,
     pub beta1: f64,
     pub beta2: f64,
@@ -899,7 +899,7 @@ impl AdamW {
     }
 
     /// Resolve the learning rate from the base model's calibrated table for `objective`
-    /// (`Some("rl")`, `Some("sft")`, `Some("dpo")`; `None` defaults to `"sft"`).
+    /// (`Some("rl")`, `Some("sft")`, `Some("dpo")`). Pass `None` for the trainer default.
     pub fn auto(objective: Option<&str>) -> Self {
         AdamW {
             lr: 0.0,
@@ -969,6 +969,8 @@ pub struct SampleDelta {
 /// A new trainer's settings (`max_cost_usd` is required; the rest default on the server).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrainerOptions {
+    /// Project name in the active workspace.
+    pub project: Option<String>,
     /// A hard cap: an op that could pass it is refused before it runs.
     pub max_cost_usd: f64,
     /// Operating mode (`Train` default, or `Sample` for a sample-only session with no optimizer/grads).
@@ -1184,6 +1186,9 @@ impl TrainerOptions {
         }
         if let Some(v) = self.total_steps {
             body.insert("total_steps".into(), json!(v));
+        }
+        if let Some(v) = &self.project {
+            body.insert("project".into(), json!(v));
         }
         if let Some(v) = &self.name {
             body.insert("name".into(), json!(v));

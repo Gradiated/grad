@@ -12,9 +12,24 @@ pub(super) struct List {
     pub q: Option<String>,
     pub status: Option<String>,
     pub name: Option<String>,
+    pub project_id: Option<String>,
 }
 
 impl List {
+    pub fn run_query(mut self) -> Result<RunQuery> {
+        let project_id = self.project_id.take();
+        if project_id
+            .as_ref()
+            .is_some_and(|id| id.is_empty() || id.len() > 200 || id.contains('\0'))
+        {
+            return Err(Problem::invalid("Invalid project ID."));
+        }
+        Ok(RunQuery {
+            project_id,
+            ..self.query()?
+        })
+    }
+
     pub fn query(self) -> Result<RunQuery> {
         let mut status = Vec::new();
         if let Some(raw) = self.status {
@@ -33,6 +48,7 @@ impl List {
             cursor: self.cursor,
             status,
             q: self.q,
+            project_id: None,
         })
     }
 }

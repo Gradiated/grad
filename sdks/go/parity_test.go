@@ -686,7 +686,7 @@ func TestTrainerParity(t *testing.T) {
 		"forward_backward.loss_sum":                  fb.LossSum,
 		"forward_backward.weight_sum":                fb.WeightSum,
 		"forward_backward.metrics.trained_tokens":    float64(fb.Metrics.TrainedTokens),
-		"forward_backward.metrics.token_accuracy":    fb.Metrics.TokenAccuracy,
+		"forward_backward.metrics.token_accuracy":    *fb.Metrics.TokenAccuracy,
 		"forward.logprobs[0]":                        floats(fwd.Logprobs[0]),
 		"forward.loss":                               nil,
 		"optim_step.step":                            float64(step.Step),

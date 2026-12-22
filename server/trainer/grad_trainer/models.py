@@ -57,12 +57,17 @@ BUILTIN_MODELS: dict[str, CatalogModel] = {
     "qwen/qwen3.8-27b": CatalogModel(
         "Qwen/Qwen3.8-27B", "causal_lm", "qwen3.8@1", ("text", "image"), "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
     ),
+    "thinkingmachines/inkling-2-mini": CatalogModel(
+        "thinkingmachines/Inkling-2-Mini", "causal_lm", "inkling2@1", revision="5703cc202c340ac1bfcaa761345d5fd4cfc1d21c"
+    ),
     # Pinned: the decision recipe's frozen backbone (recipes/decision.py), the BF16 commit (the
     # repo's ``bf16`` branch) its features are extracted with. The repo is gated: the trainer needs
     # an HF_TOKEN with access, or GRAD_MODEL_PATHS / GRAD_MODELS_MIRROR on self-hosted installs.
     "gradiated/linden-1": CatalogModel(
         "gradiated/linden-1", "causal_lm", "gemma4@1", ("text",), "eba925a94f6308f486334be5669399bd620f8fce"
     ),
+    "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1", revision="5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"),
+    "baai/bge-base-en-v1.5": CatalogModel("BAAI/bge-base-en-v1.5", "encoder", "bge@1", revision="a5beb1e3e68b9ab74eb54cfd186867f64f240e1a"),
 }
 
 # Retired built-in bases kept out of BUILTIN_MODELS (not offered for new runs) so queued,
@@ -81,8 +86,6 @@ LEGACY_MODELS: dict[str, CatalogModel] = {
     "google/gemma-4-12b-it": CatalogModel("google/gemma-4-12B-it", "causal_lm", "gemma4@1", ("text", "image")),
     "google/gemma-4-26b-a4b-it": CatalogModel("google/gemma-4-26B-A4B-it", "causal_lm", "gemma4@1", ("text", "image")),
     "google/gemma-4-31b-it": CatalogModel("google/gemma-4-31B-it", "causal_lm", "gemma4@1", ("text", "image")),
-    "baai/bge-small-en-v1.5": CatalogModel("BAAI/bge-small-en-v1.5", "encoder", "bge@1"),
-    "baai/bge-base-en-v1.5": CatalogModel("BAAI/bge-base-en-v1.5", "encoder", "bge@1"),
     "baai/bge-large-en-v1.5": CatalogModel("BAAI/bge-large-en-v1.5", "encoder", "bge@1"),
     "baai/bge-m3": CatalogModel("BAAI/bge-m3", "encoder", "bge@1"),
     "nomic-ai/nomic-embed-text-v1.5": CatalogModel("nomic-ai/nomic-embed-text-v1.5", "encoder", "nomic@1"),

@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use crate::error::Error;
+use crate::ArtifactFormat;
 
 /// What went wrong with a deployed-model call ([`ModelError::kind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,7 @@ pub struct Contract {
     pub candidates: Vec<String>,
     pub fallback: Option<String>,
     pub base_model: Option<String>,
+    pub embedding: Option<Value>,
     /// The grad artifact the version serves (`name@version`), when known.
     pub artifact: Option<String>,
     /// The gateway model id of this version: `org/model/version`.
@@ -121,6 +123,7 @@ impl Contract {
             "router" => {
                 out["router"] = json!({"candidates": self.candidates, "fallback": self.fallback})
             }
+            "embedding" => out["embedding"] = json!(self.embedding),
             _ => out["chat"] = json!({"base_model": self.base_model}),
         }
         out
@@ -260,6 +263,17 @@ fn strings(v: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+impl ArtifactFormat {
+    pub(crate) fn model_kind(&self) -> &'static str {
+        match self {
+            Self::DecisionBundle => "decision",
+            Self::RouterBundle => "router",
+            Self::EncoderSafetensors => "embedding",
+            _ => "chat",
+        }
+    }
+}
+
 /// A version's contract: its `contract` field when the server sends one, else derived from its
 /// adapter (and `definitions`: the artifact manifest's question wording).
 pub fn contract_from_version(
@@ -284,11 +298,9 @@ pub fn contract_from_version(
         .map(str::to_string);
     let kind = match sent {
         Some(c) => text(c, "kind"),
-        None => match adapter.get("format").and_then(Value::as_str) {
-            Some("decision_bundle") => "decision".into(),
-            Some("router_bundle") => "router".into(),
-            _ => "chat".into(),
-        },
+        None => ArtifactFormat::from(adapter["format"].as_str().unwrap_or_default())
+            .model_kind()
+            .into(),
     };
     let mut contract = Contract {
         kind: kind.clone(),
@@ -304,6 +316,8 @@ pub fn contract_from_version(
         fingerprint: String::new(),
         input: if kind == "decision" {
             "state"
+        } else if kind == "embedding" {
+            "text"
         } else {
             "messages"
         }
@@ -312,6 +326,7 @@ pub fn contract_from_version(
         candidates: vec![],
         fallback: None,
         base_model: None,
+        embedding: None,
         artifact,
         served_as: format!("{}/{}/{}", org, model, name),
     };
@@ -361,6 +376,22 @@ pub fn contract_from_version(
                 &contract.candidates,
                 contract.fallback.as_deref(),
             ));
+        }
+        "embedding" => {
+            let (fields, base) = match sent {
+                Some(c) => (&c["embedding"], text(&c["embedding"], "base_model")),
+                None => (&adapter, text(version, "base_model_id")),
+            };
+            contract.base_model = Some(base).filter(|b| !b.is_empty());
+            let shape = json!({
+                "base_model": contract.base_model,
+                "dimensions": fields["dimensions"],
+                "max_seq_length": fields["max_seq_length"],
+                "normalize": fields["normalize"],
+                "pooling": fields["pooling"],
+            });
+            contract.fingerprint = fingerprint(&shape);
+            contract.embedding = Some(shape);
         }
         _ => {
             let base = match sent {

@@ -847,7 +847,7 @@ dependencies = [
 
 [[package]]
 name = "grad-sdk"
-version = "0.5.2"
+version = "0.7.1"
 dependencies = [
  "flate2",
  "futures-core",
@@ -856,6 +856,7 @@ dependencies = [
  "hyper",
  "libc",
  "log",
+ "regex-lite",
  "reqwest 0.12.28",
  "schemars 1.2.3",
  "serde",
@@ -1832,6 +1833,12 @@ dependencies = [
  "memchr",
  "regex-syntax",
 ]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"

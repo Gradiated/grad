@@ -37,6 +37,7 @@ pub struct WorkerCapabilities {
     pub cpu: bool,
     pub fallback: bool,
     pub interactive: bool,
+    pub encoder_trainer: bool,
 }
 
 pub struct WorkerClaim<'a> {
@@ -55,6 +56,8 @@ struct Sighting {
     owner: String,
     worker: String,
     kinds: Vec<String>,
+    #[serde(default)]
+    encoder_trainer: bool,
     memory: Option<f64>,
     recipes: Option<Vec<String>>,
     models: Option<Vec<String>>,
@@ -117,6 +120,7 @@ impl Store {
                 cpu: request["device"] == "cpu",
                 fallback: has("local_cpu_fallback"),
                 interactive: !legacy,
+                encoder_trainer: has("encoder_trainer_v1"),
                 recipes,
                 models: legacy.then(|| self.legacy_models.clone()),
             },
@@ -134,6 +138,7 @@ impl Store {
                 owner: owner.clone(),
                 worker: claim.worker.to_owned(),
                 kinds: kinds.to_owned(),
+                encoder_trainer: caps.encoder_trainer,
                 memory: caps.memory_gb.filter(|n| !caps.cpu && *n > 0.),
                 recipes: caps.recipes.clone(),
                 models: caps.models.clone(),
@@ -240,7 +245,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let rows = self
-            .client()
+            .db()
             .await?
             .query(
                 // The response identifies leases, not hosts. A shared ID
@@ -270,7 +275,7 @@ impl Store {
     pub(crate) async fn compatible_gpus(&self, kind: &str) -> Value {
         let devices = self.online_workers(ONLINE).await.into_iter()
             .filter(|gpu| gpu.memory.is_some() && gpu.kinds.iter().any(|k| k == kind))
-            .map(|gpu| json!({"worker":gpu.worker, "memory":gpu.memory, "recipes":gpu.recipes, "models":gpu.models}))
+            .map(|gpu| json!({"worker":gpu.worker, "memory":gpu.memory, "recipes":gpu.recipes, "models":gpu.models, "encoder_trainer":gpu.encoder_trainer}))
             .collect();
         Value::Array(devices)
     }

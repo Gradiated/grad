@@ -79,7 +79,7 @@ from ._models import (
     TERMINAL_RUN_STATUSES,
 )
 from ._generated.client import LIST_EVAL_OUTPUTS_LIMIT_MAX, ArtifactDownloadUrl, RunCounts
-from ._transport import SSEDecoder, iter_sse, quote_path_param
+from ._transport import PollExpired, SSEDecoder, iter_sse, quote_path_param
 from .recipes import _thinking
 from .records import Trajectory
 from .sources import UNSET, integration_name, provider_body
@@ -262,7 +262,9 @@ class Datasets(_Resource):
     ) -> Dataset:
         chunk_sizes: list[int] = []
         with tempfile.TemporaryFile() as raw_fh:
-            with gzip.GzipFile(fileobj=raw_fh, mode="wb") as gz_fh:
+            # The compressed bytes determine the upload ID. A retry must not
+            # incorporate the wall clock or a platform-specific temp filename.
+            with gzip.GzipFile(filename="", fileobj=raw_fh, mode="wb", mtime=0) as gz_fh:
                 for chunk in chain((first_chunk, second_chunk), rest_chunks):
                     chunk_sizes.append(len(chunk))
                     for rec in chunk:
@@ -427,7 +429,7 @@ class Datasets(_Resource):
         """Import a built-in benchmark (``"gsm8k"``, ``"mmlu"``, ``"mmlu_pro"``,
         ``"arc_challenge"``, ``"arc_easy"``, ``"hellaswag"``, ``"winogrande"``,
         ``"truthfulqa_mc1"``, ``"boolq"``, ``"openbookqa"``, ``"commonsense_qa"``,
-        ``"math500"``, ``"ifeval"``)
+        ``"math500"``, ``"aime24"``, ``"aime25"``, ``"ifeval"``)
         from Hugging Face at a pinned revision, with fixed prompts and its answer check: an eval
         on the dataset without ``rubric=`` scores with it. ``limit`` takes the first N problems;
         the dataset is named ``<benchmark>-<limit>`` (or ``<benchmark>``) unless ``name`` is given.
@@ -978,31 +980,50 @@ class Imports(_Resource):
         return self._page(ImportJob, lambda cursor: self._wire.list_imports(limit=limit, cursor=cursor, status=statuses, dataset=name))
 
     def wait(self, import_id: str, *, timeout: float | None = None, poll_interval: float = 0.5) -> ImportJob:
-        """Block until the import finishes and its dataset version is readable (its fold ran);
-        :class:`grad.ImportFailedError` if it failed."""
+        """Block until the import finishes and its dataset version is readable (its fold ran).
+
+        Status and readiness polls share one timeout. On expiry, :class:`grad.WaitTimeoutError`
+        carries the last known job in ``resource``, or ``None`` if no status arrived.
+        A nonpositive timeout expires without a request. Use ``imports.get()`` to check once.
+        A failed import raises :class:`grad.ImportFailedError`.
+        """
         deadline = self._deadline(timeout)
         backoff = h.Backoff(poll_interval)
-        while True:
+        job: ImportJob | None = None
+        while not self._expired(deadline):
+            retry_after = 0.0
             try:
-                job = self.get(import_id)
-            except TRANSIENT:
-                job = None
-            if job is not None and job.status in TERMINAL_IMPORT_STATUSES:
-                if job.status == "failed":
-                    raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
-                if job.dataset_version is None or self._ready(job):
-                    return job
-            if self._expired(deadline):
-                status = job.status if job is not None else "unknown"
-                raise WaitTimeoutError(f"Import {import_id} is still {status} after {timeout or DEFAULT_WAIT_TIMEOUT:g}s (is a trainer worker running?).", resource=job)
-            self._sleep(backoff.next(), deadline)
+                with self._client._transport.poll_deadline(deadline):
+                    job = self.get(import_id)
+                    if job.status == "failed":
+                        raise ImportFailedError(f"Import {job.id} into '{job.dataset}' failed: {job.error}", resource=job, error=job.error)
+                    if job.status in TERMINAL_IMPORT_STATUSES:
+                        if job.dataset_version is None:
+                            return job
+                        if self._expired(deadline):
+                            break
+                        if self._ready(job):
+                            return job
+            except PollExpired:
+                break
+            except APIConnectionError:
+                pass  # Keep the last successful status for WaitTimeoutError.
+            except GradAPIError as exc:
+                if not isinstance(exc, (ServerError, RateLimitError)) and exc.status != 408:
+                    raise
+                retry_after = exc.retry_after or 0.0
+            self._sleep(max(backoff.next(), retry_after), deadline)
+
+        status = job.status if job is not None else "unknown"
+        budget = DEFAULT_WAIT_TIMEOUT if timeout is None else timeout
+        if status == "completed":
+            message = f"Import {import_id} completed but dataset readiness was not confirmed after {budget:g}s."
+        else:
+            message = f"Import {import_id} is still {status} after {budget:g}s (is a trainer worker running?)."
+        raise WaitTimeoutError(message, resource=job)
 
     def _ready(self, job: ImportJob) -> bool:
-        """Whether the import's version is readable (its fold ran) yet."""
-        try:
-            ds = self._client.datasets.get(job.dataset)
-        except TRANSIENT:
-            return False
+        ds = self._client.datasets.get(job.dataset)
         return ds.ready_version is None or ds.ready_version >= int(job.dataset_version or 0)
 
 
@@ -1024,6 +1045,9 @@ class Runs(_Resource):
     ) -> Plan:
         """Dry-run a recipe at $0: resolved defaults, warnings, tokens and cost (``print(plan)``)."""
         body = h.run_body(dataset=dataset, name=name, recipe=recipe, split=split, max_cost_usd=max_cost_usd)
+        project = self._client._submission_project()
+        if project is not None:
+            body["project"] = project
         plan = Plan.from_api(self._wire.plan_run(body), self._client)
         plan.max_cost_usd = max_cost_usd
         return plan
@@ -1047,6 +1071,9 @@ class Runs(_Resource):
         ``run.warnings`` and are issued as Python warnings.
         """
         body = h.run_body(dataset=dataset, name=name, recipe=recipe, split=split, max_cost_usd=max_cost_usd)
+        project = self._client._submission_project()
+        if project is not None:
+            body["project"] = project
         run = Run.from_api(self._wire.create_run(body, idempotency_key=idempotency_key), self._client)
         for message in run.warnings:
             warnings.warn(message, stacklevel=2)

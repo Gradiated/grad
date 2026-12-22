@@ -175,7 +175,13 @@ async fn exercise(url: String) {
     let mut quantized = request.clone();
     quantized["recipe"]["adapter"] = json!({"kind":"lora","quantization":"nf4"});
     reject_managed_nf4(&api, &quantized).await;
+    let before = api.get("/v1/projects").await;
+    assert_eq!(before["projects"], json!([]));
+    let mut scoped = request.clone();
+    scoped["project"] = json!("missing");
+    api.post("/v1/runs/plan", &scoped, 422).await;
     let plan = api.post("/v1/runs/plan", &request, 200).await;
+    assert_eq!(api.get("/v1/projects").await, before);
     let run = api.post("/v1/runs", &request, 202).await;
     assert_eq!(run["resolved_config"], plan["resolved_config"]);
     let path = format!("/v1/runs/{}", run["id"].as_str().unwrap());
@@ -240,12 +246,154 @@ async fn exercise(url: String) {
         )
         .await
         .unwrap();
+    let interactive = json!({"model":"test/tiny-qwen3","max_cost_usd":1.0,"project":null});
+    let submit_trainer = || {
+        api.request(Method::POST, "/v1/trainers")
+            .header("Idempotency-Key", "interactive-project")
+            .json(&interactive)
+    };
+    let trainer = data(submit_trainer(), 202).await;
+    assert_eq!(trainer["project_id"], run["project_id"]);
+    let seed = api.get("/v1/projects").await["projects"][0].clone();
+    assert_eq!(seed["name"], "default-project");
+    assert_eq!(run["project_id"], seed["id"]);
+    let mut invalid = request.clone();
+    invalid["project"] = json!(17);
+    api.post("/v1/runs", &invalid, 422).await;
+    for name in [
+        "",
+        "Ablation",
+        "two words",
+        "a_b",
+        "foo-",
+        "-foo",
+        "a--b",
+        "á",
+        " x ",
+        &"a".repeat(201),
+    ] {
+        api.post("/v1/projects", &json!({"name":name}), 422).await;
+    }
+    let second = api
+        .post("/v1/projects", &json!({"name":"ablation-1"}), 201)
+        .await;
+    assert_eq!(
+        api.get("/v1/projects?name=ablation-1").await["projects"],
+        json!([second])
+    );
+    assert_eq!(
+        api.get("/v1/projects?name=unknown").await["projects"],
+        json!([])
+    );
+    assert_eq!(
+        api.get("/v1/projects?name=Default%20project").await,
+        json!({"projects":[]})
+    );
+    api.post("/v1/projects", &json!({"name":"line\u{2028}break"}), 422)
+        .await;
+    assert_eq!(
+        api.get("/v1/projects?name=ablation-1").await["matched_name"],
+        "ablation-1"
+    );
+    api.post("/v1/projects", &json!({"name":"ablation-1"}), 409)
+        .await;
+    let missing = api.post("/v1/runs/plan", &request, 422).await;
+    assert!(missing["detail"]
+        .as_str()
+        .unwrap()
+        .contains("project field"));
+    scoped["project"] = Value::Null;
+    api.post("/v1/runs/plan", &scoped, 422).await;
+    scoped["project"] = json!("ablation-1");
+    api.post("/v1/runs/plan", &scoped, 200).await;
+    api.post("/v1/runs", &request, 422).await;
+    api.post("/v1/trainers", &interactive, 422).await;
+    for (id, code) in [
+        ("trn_missing", "trainer_not_found"),
+        ("run_missing", "run_not_found"),
+    ] {
+        let error = data(
+            api.request(Method::PUT, &format!("/v1/run-projects/{id}"))
+                .json(&json!({"project":"ablation-1"})),
+            404,
+        )
+        .await;
+        assert_eq!(error["code"], code);
+    }
+    let issued = api
+        .post(
+            "/v1/keys",
+            &json!({"name":"writer","scopes":["runs:write"]}),
+            201,
+        )
+        .await;
+    let writer = Api {
+        url: api.url.clone(),
+        key: issued["secret"].as_str().unwrap().to_owned(),
+        client: api.client.clone(),
+    };
+    assert_eq!(
+        writer.get("/v1/projects").await["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let move_trainer = format!("/v1/run-projects/{}", trainer["id"].as_str().unwrap());
+    let moved = data(
+        writer
+            .request(Method::PUT, &move_trainer)
+            .json(&json!({"project":"ablation-1"})),
+        200,
+    )
+    .await;
+    assert_eq!(moved["project"], "ablation-1");
+    let first_id = seed["id"].as_str().unwrap();
+    let second_id = second["id"].as_str().unwrap();
+    assert_eq!(
+        api.get(&format!("/v1/trainers?project_id={first_id}"))
+            .await["data"],
+        json!([])
+    );
+    assert_eq!(
+        api.get(&format!("/v1/trainers?project_id={second_id}"))
+            .await["data"][0]["id"],
+        trainer["id"]
+    );
+    let replayed = data(submit_trainer(), 202).await;
+    assert_eq!(replayed["id"], trainer["id"]);
+    assert_eq!(replayed["project_id"], second["id"]);
+    let mut named = request.clone();
+    named["project"] = "ablation-1".into();
+    let named_run = api.post("/v1/runs", &named, 202).await;
+    assert_eq!(named_run["project_id"], second["id"]);
+    let filtered = api
+        .get(&format!("/v1/runs?project_id={first_id}&limit=1"))
+        .await;
+    assert_eq!(filtered["data"][0]["project_id"], seed["id"]);
+    let filtered = api
+        .get(&format!(
+            "/v1/runs?project_id={second_id}&limit=1&status=queued"
+        ))
+        .await;
+    assert_eq!(filtered["data"][0]["id"], named_run["id"]);
+    assert_eq!(filtered["next_cursor"], Value::Null);
+    let target = format!("/v1/run-projects/{}", run["id"].as_str().unwrap());
+    data(
+        api.request(Method::PUT, &target)
+            .json(&json!({"project":"ablation-1"})),
+        200,
+    )
+    .await;
+    assert_eq!(api.get(&path).await["project_id"], second["id"]);
     let other = Api {
         url: api.url,
         key: reader,
         client: api.client,
     };
     assert_eq!(other.get("/v1/runs").await["data"], json!([]));
+    assert_eq!(other.get("/v1/projects").await["projects"], json!([]));
+    other.post("/v1/projects", &json!({"name":"no"}), 403).await;
     data(other.request(Method::GET, &path), 404).await;
     data(other.request(Method::POST, &format!("{path}/cancel")), 403).await;
     client
@@ -414,6 +562,9 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         .unwrap(),
         1
     );
+    let changed = body.replacen('{', r#"{"project":"unknown","#, 1);
+    let conflict = data(request(path, &changed), 422).await;
+    assert_eq!(conflict["code"], "idempotency_key_reused");
     // A matching legacy request needs the original dataset to verify its hash.
     // An unavailable part is retryable. A known mismatch is still a conflict.
     let dataset_id = dataset["id"].as_str().unwrap();
@@ -579,6 +730,8 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
     store.complete(&claim, Ok(&file)).await.unwrap();
     assert_eq!(api.get(&path).await["status"], "completed");
     let artifact = api.get("/v1/artifacts/smoke@latest").await;
+    assert!(run["project_id"].is_string());
+    assert_eq!(artifact["provenance"]["project_id"], run["project_id"]);
     let mut continuation = request.clone();
     continuation["recipe"]["model"] = "smoke@latest".into();
     reject_managed_nf4(api, &continuation).await;
@@ -749,6 +902,44 @@ async fn worker(url: String) {
             assert!(final_run["artifact_id"].is_null());
         }
     }
+    // Each run's outcome, with the TypeScript server's names, labels and buckets.
+    let metrics = api
+        .client
+        .get(format!("{}/metrics", api.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let bounds = [
+        "10", "30", "60", "300", "600", "1800", "3600", "7200", "14400", "28800", "86400",
+        "172800", "+Inf",
+    ];
+    for status in ["cancelled", "completed", "stopped_budget", "failed"] {
+        let tags = format!(r#"kind="train",recipe_kind="sft",status="{status}""#);
+        let buckets: Vec<_> = metrics
+            .lines()
+            .filter_map(|l| {
+                l.strip_prefix(&format!("grad_job_duration_seconds_bucket{{{tags},le=\""))
+            })
+            .map(|l| l.split('"').next().unwrap())
+            .collect();
+        assert_eq!(buckets, bounds, "{status} buckets in {metrics}");
+        let count = format!("grad_job_duration_seconds_count{{{tags}}} 1");
+        assert!(
+            metrics.lines().any(|l| l == count),
+            "{count} missing from {metrics}"
+        );
+    }
+    let failures = metrics
+        .lines()
+        .filter(|l| l.starts_with("grad_job_failures_total{") && !l.ends_with(" 0"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        failures,
+        [r#"grad_job_failures_total{kind="train",recipe_kind="sft",error_code="job_error"} 1"#]
+    );
     // Stop the server while a job is still leased. The worker must be able to
     // give it back immediately instead of waiting for lease expiry on restart.
     let run = api.post("/v1/runs", &request("drain"), 202).await;

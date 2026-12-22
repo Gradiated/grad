@@ -5,7 +5,7 @@ SELECT jsonb_build_object('id',j.id,'kind','trainer','attempt',j.attempt,'lease_
         jsonb_build_object('checkpoint_id',s.id,'step',s.step,'storage_key',s.storage_key) END,
     'base',CASE WHEN a.id IS NOT NULL THEN
         jsonb_build_object('artifact_id',a.id,'sha256',a.sha256,'storage_key',a.storage_key) END,
-    'trainer',jsonb_build_object('id',j.id,'workspace_id',j.workspace_id,'name',t.name,'model',t.model,'mode',t.mode,
+    'trainer',jsonb_build_object('id',j.id,'workspace_id',j.workspace_id,'name',t.name,'model',t.model,'mode',t.mode,'task',t.task,
         'adapter',t.adapter,'idle_timeout_s',t.idle_timeout_s,'max_seq_len',t.max_seq_len,'autosave_every',t.autosave_every,
         'applied_seq',CASE WHEN t.mode='sample' OR s.trainer_id=t.id THEN t.applied_seq WHEN s.id IS NULL THEN 0 END)),
     (t.state_checkpoint_id IS NOT NULL AND s.id IS NULL) OR

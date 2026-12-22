@@ -7,6 +7,7 @@ Regression for the round-3 host OOM, where a fake endpoint that always returned 
 from __future__ import annotations
 
 import copy
+import pickle
 import unittest
 from typing import Any
 
@@ -14,6 +15,7 @@ from _fakes import FakeSender, fixture, json_reply, make_client
 
 import grad
 from grad import PaginationLoopError
+from grad._models import CursorTrail
 
 RUNS_PAGE = fixture("python-runs-page.json")
 RECORDS_PAGE = fixture("python-dataset-records-page.json")
@@ -69,6 +71,60 @@ class SyncPaginationTests(unittest.TestCase):
         page = client.runs.list()
         self.assertIsNotNone(page.next_page())
         self.assertIsNotNone(page.next_page())  # asking the same page twice is not a loop
+
+    def test_standalone_pages_can_be_copied_and_pickled(self) -> None:
+        page = grad.Page([1], None)
+        for restored in (copy.deepcopy(page), pickle.loads(pickle.dumps(page))):
+            self.assertEqual(restored.to_list(), [1])
+
+    def test_existing_trail_is_respected(self) -> None:
+        trail = CursorTrail("runs")
+        trail.follow("a", [1])
+        page = grad.Page([2], "a", lambda _: grad.Page([3], None), trail=trail)
+        with self.assertRaises(PaginationLoopError):
+            page.next_page()
+
+    def test_independent_roots_can_share_a_seeded_trail(self) -> None:
+        trail = CursorTrail("runs")
+        trail.follow("a", [1])
+        for _ in range(2):
+            page = grad.Page([2], "b", lambda _: grad.Page([3], None), trail=trail)
+            self.assertEqual(page.to_list(), [2, 3])
+
+    def test_a_list_can_be_walked_again(self) -> None:
+        pages = [with_cursor(RUNS_PAGE, "c1"), with_cursor(RUNS_PAGE, "c2"), with_cursor(RUNS_PAGE, None)]
+        # The second walk reuses the first page and fetches c1 and c2 again.
+        client, sender, _ = make_client({"GET /v1/runs": [json_reply(p) for p in pages + pages[1:]]})
+        page = client.runs.list()
+        first = [run.id for run in page]
+        self.assertEqual([run.id for run in page.to_list()], first)
+        self.assertEqual(len(first), 3 * len(RUNS_PAGE["data"]))
+        self.assertEqual([s.query.get("cursor") for s in sender.sent], [None, ["c1"], ["c2"], ["c1"], ["c2"]])
+
+    def test_interleaved_walks_can_use_different_page_boundaries(self) -> None:
+        # The first walk follows a -> b -> z. The second follows a -> c -> b.
+        pages = [with_cursor(RUNS_PAGE, cursor) for cursor in ("a", "b", "z", "c", "b", None, None)]
+        client, sender, _ = make_client({"GET /v1/runs": [json_reply(p) for p in pages]})
+        root = client.runs.list()
+        first = root.iter_pages()
+        self.assertIs(next(first), root)
+        self.assertEqual(next(first).next_cursor, "b")
+        self.assertEqual(next(first).next_cursor, "z")
+        self.assertEqual([p.next_cursor for p in root.iter_pages()], ["a", "c", "b", None])
+        self.assertEqual([p.next_cursor for p in first], [None])
+        self.assertEqual(len(sender.sent), 7)
+
+    def test_branch_from_a_later_page_keeps_only_ancestor_cursors(self) -> None:
+        # Two calls from page a fetch b independently. Only the second branch cycles back to a.
+        pages = [with_cursor(RUNS_PAGE, cursor) for cursor in ("a", "b", "c", None, "d", "c", "a")]
+        client, sender, _ = make_client({"GET /v1/runs": [json_reply(p) for p in pages]})
+        a = client.runs.list().next_page()
+        assert a is not None
+        self.assertEqual([p.next_cursor for p in a.iter_pages()], ["b", "c", None])
+        with self.assertRaises(PaginationLoopError) as ctx:
+            list(a.iter_pages())
+        self.assertEqual(ctx.exception.cursor, "a")
+        self.assertEqual(len(sender.sent), 7)
 
     def test_dataset_records_and_metrics_raise_on_repeated_cursor(self) -> None:
         client, sender, _ = make_client(

@@ -671,6 +671,14 @@ fn mixed_inputs_report_skipped_rows_and_infer_targets() {
 }
 
 #[test]
+fn standalone_grpo_accepts_unicode_regex_validators() {
+    for pattern in [r"####\s*\d+", r"\p{L}+"] {
+        let req = request(json!({"kind":"grpo","validator":"regex","validator_pattern":pattern}));
+        plan(&req, &[json!({"prompt":"Q","expected_output":"42"})], 1).unwrap();
+    }
+}
+
+#[test]
 fn grpo_uses_references_across_record_shapes_and_caps_steps() {
     let mut req =
         request(json!({"kind":"grpo","batch_size":1,"max_steps":2,"system_prompt":"Be precise."}));
@@ -804,4 +812,62 @@ fn effort_reaches_training_and_preview_without_changing_defaults() {
     recipe["reasoning_effort"] = json!("high");
     assert!(grad_core::preview_options(&row, &recipe).is_err());
     assert!(plan(&request(recipe), &rows, 1).is_err());
+}
+
+#[test]
+fn embedding_checks_temperature_before_queueing() {
+    let rows = [json!({"query":"chair", "positive":"felt pads","negatives":["hammer"]})];
+    for temp in [1e-25, 5e-7, 1e-6, 0.05] {
+        for recipe in [
+            json!({"kind":"embedding","temp":temp}),
+            json!({"kind":"embedding","loss":{"kind":"infonce","temp":temp}}),
+        ] {
+            let result = plan(&request(recipe), &rows, 1);
+            assert_eq!(result.is_ok(), temp >= 1e-6, "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn embedding_uses_catalog_encoder_and_native_pooling() {
+    let rows: Vec<_> = (0..32)
+        .map(|i| json!({"query":format!("problem {i}"), "positive":format!("product {i}")}))
+        .collect();
+    for (recipe, size) in [
+        (json!({"kind":"embedding"}), "small"),
+        (
+            json!({"kind":"embedding","model":"baai/bge-base-en-v1.5"}),
+            "base",
+        ),
+    ] {
+        let p = plan(&request(recipe), &rows, 1).unwrap();
+        let config = &p["resolved_config"];
+        assert_eq!(config["model"], format!("baai/bge-{size}-en-v1.5"));
+        assert_eq!(config["recipe_params"]["pool"], "cls");
+        assert_eq!(config["adapter"]["kind"], "encoder_full");
+    }
+}
+
+#[test]
+fn inkling_rejects_nf4_before_execution() {
+    let req = request(
+        json!({"kind":"sft","model":"thinkingmachines/inkling-2-mini",
+        "adapter":{"kind":"lora","quantization":"nf4"}}),
+    );
+    assert!(plan(&req, &[record()], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("NF4"));
+}
+
+#[test]
+fn inkling_rejects_unservable_ranks_before_execution() {
+    let req = request(
+        json!({"kind":"sft","model":"thinkingmachines/inkling-2-mini",
+        "adapter":{"kind":"lora","rank":64}}),
+    );
+    assert!(plan(&req, &[record()], 1)
+        .unwrap_err()
+        .to_string()
+        .contains("rank at most 32"));
 }

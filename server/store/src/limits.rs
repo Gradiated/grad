@@ -1,7 +1,7 @@
 //! Queue admission and fair claims. Use the same two-key advisory lock classes
 //! as the previous API so rolling upgrades serialize writers across versions.
-use crate::{Store, StoreError};
-use deadpool_postgres::tokio_postgres::{types::ToSql, Transaction};
+use crate::{db::Transaction, Store, StoreError};
+use deadpool_postgres::tokio_postgres::types::ToSql;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -141,8 +141,17 @@ impl Store {
             include_str!("candidate.sql"),
             " FOR UPDATE OF j SKIP LOCKED"
         );
-        let params: &[&(dyn ToSql + Sync)] =
-            &[&kind, &cap, &recipes, &memory, &local, &models, &gpus];
+        let encoder_trainer = worker.is_some_and(|w| w.encoder_trainer);
+        let params: &[&(dyn ToSql + Sync)] = &[
+            &kind,
+            &cap,
+            &recipes,
+            &memory,
+            &local,
+            &models,
+            &gpus,
+            &encoder_trainer,
+        ];
         if tx.query_opt(LOCK, params).await?.is_none() {
             return Ok(None);
         }

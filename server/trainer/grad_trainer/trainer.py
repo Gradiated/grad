@@ -191,7 +191,10 @@ class TrainingLoop:
         if self._order_cache is None or self._order_cache[0] != epoch:
             self._order_cache = (epoch, epoch_order(self.n_items, self.spec.seed, epoch))
         order = self._order_cache[1]
-        return order[b * self.spec.batch_size : (b + 1) * self.spec.batch_size].tolist()
+        indices = order[b * self.spec.batch_size : (b + 1) * self.spec.batch_size].tolist()
+        # A contrastive task can repair a duplicate-only batch before budgeting it.
+        prepare_batch = getattr(self.task, "prepare_batch", None)
+        return prepare_batch(indices) if prepare_batch else indices
 
     # -- state --------------------------------------------------------------------------
     def _loop_state(self) -> dict[str, Any]:
@@ -199,6 +202,7 @@ class TrainingLoop:
             "version": 1,
             "step": self.step,
             "tokens_total": self.tokens_total,
+            "selection_version": getattr(self.task, "selection_version", 1),
             "best_score": self.best_score,
             "best_step": self.best_step,
             "last_eval": self.last_eval,
@@ -233,7 +237,10 @@ class TrainingLoop:
         self.last_checkpoint_step = self.step
         self.task.load_weights(state_dir / "weights")
         self.task.load_state(state_dir / "task")
-        if (state_dir / "best").is_dir():
+        if state.get("selection_version", 1) != getattr(self.task, "selection_version", 1):
+            # Previous evaluations used a different selection set.
+            self.best_score = self.best_step = self.last_eval = self.last_eval_step = None
+        elif (state_dir / "best").is_dir():
             shutil.rmtree(self.best_dir, ignore_errors=True)
             shutil.copytree(state_dir / "best", self.best_dir)
 
@@ -241,8 +248,11 @@ class TrainingLoop:
         if self.callbacks.on_phase:
             self.callbacks.on_phase(phase, self.step)
 
-    def _write_checkpoint(self) -> None:
+    def _write_checkpoint(self, reason: str = "periodic") -> None:
         """Snapshot the run state now; write, hand over (``on_checkpoint``) and delete it in the background.
+
+        ``reason`` goes in the metadata: ``emergency`` for the save before the worker's compute
+        goes away. It is fixed here, as the background hand-over may run after a later notice.
 
         The training thread pauses only for ``task.snapshot()`` (an in-memory copy of the
         trainable weights and optimizer state) and a hard-linked copy of ``best/``. A task
@@ -274,6 +284,7 @@ class TrainingLoop:
         metadata = {
             **self.checkpoint_metadata,
             "step": step,
+            "reason": reason,
             "tokens_total": self.tokens_total,
             "metric_name": self.task.metric_name,
             "metric_mode": self.task.metric_mode,
@@ -453,7 +464,7 @@ class TrainingLoop:
                 # Emergency stop: save this step now; no eval, nothing after it.
                 status, emergency = "cancelled", True
                 if self.last_checkpoint_step != self.step:
-                    self._write_checkpoint()
+                    self._write_checkpoint("emergency")
                 break
             if stop:
                 status = "cancelled"

@@ -1807,7 +1807,7 @@ async fn trainers_list_get_ops_and_close() {
         )
         .await
         .unwrap();
-    assert_eq!(page.data[0].adapter.rank, 32);
+    assert_eq!(page.data[0].adapter.rank, Some(32));
     assert_eq!(page.data[0].usage.cost_usd, 0.43);
     assert_eq!(
         srv.last("GET", "/v1/trainers").unwrap().query(),
@@ -1912,6 +1912,8 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         env: Some(EvalEnvConfig {
             name: "calc_env:env".into(),
             max_turns: 4,
+            thinking: Some(EvalEnvConfigThinking::Off),
+            preserve_thinking: Some(false),
             reasoning_effort: Some(ReasoningEffort::Low),
             fingerprint: Some("sha256:abc".into()),
         }),
@@ -1937,6 +1939,10 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         "low"
     );
 
+    let env = &srv.last("POST", "/v1/evals").unwrap().json()["env"];
+    assert_eq!(env["thinking"], "off");
+    assert_eq!(env["preserve_thinking"], false);
+
     let keys = c
         .evals()
         .output_keys("ev_env1", None, &ListParams::default())
@@ -1953,6 +1959,8 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
 
     let batch: Vec<ClientEvalOutputInput> = (0..300)
         .map(|i| ClientEvalOutputInput {
+            thinking: Some(EvalEnvConfigThinking::Off),
+            preserve_thinking: Some(false),
             model: "cand@1".into(),
             task_index: i,
             task_id: format!("t_{i}"),
@@ -1967,7 +1975,14 @@ async fn env_eval_wire_outputs_keys_complete_and_gate() {
         .requests()
         .into_iter()
         .filter(|r| r.method == "POST" && r.path() == "/v1/evals/ev_env1/outputs")
-        .map(|r| r.json()["outputs"].as_array().unwrap().len())
+        .map(|r| {
+            let body = r.json();
+            let rows = body["outputs"].as_array().unwrap();
+            assert!(rows
+                .iter()
+                .all(|row| row["thinking"] == "off" && row["preserve_thinking"] == false));
+            rows.len()
+        })
         .collect();
     assert_eq!(sizes, vec![256, 44]);
     assert!(matches!(

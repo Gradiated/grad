@@ -64,6 +64,7 @@ pub(super) struct Turn {
     emitted: Vec<String>,
     deferred: Vec<bool>,
     starts_in_think: bool,
+    pub(super) inkling: bool,
 }
 
 // Normalize compatibility API spellings only. Grad-native requests stay strict.
@@ -81,6 +82,22 @@ fn endpoint_effort(protocol: Protocol, body: &Value) -> Result<Option<&str>> {
     }
 }
 
+// Clients may omit empty thinking blocks when replaying an answer.
+// A bare closing tag is literal. Leave paired inline reasoning and explicit
+// reasoning fields alone, including in caller-authored few-shot examples.
+pub(super) fn normalize_inkling_literal(message: &mut Value) {
+    if message["role"] == "assistant"
+        && message["reasoning_content"].is_null()
+        && message["reasoning"].is_null()
+        && message["content"]
+            .as_str()
+            .and_then(|s| s.split_once("</think>"))
+            .is_some_and(|(before, _)| !before.contains("<think>"))
+    {
+        message["reasoning_content"] = json!("");
+    }
+}
+
 impl Turn {
     pub fn new(
         protocol: Protocol,
@@ -90,7 +107,9 @@ impl Turn {
         name: &str,
         snapshot: Option<i32>,
     ) -> Result<Self> {
-        let messages = messages(protocol, body)?;
+        let inkling = trainer["template_revision"] == "inkling2@1"
+            || trainer["model"] == "thinkingmachines/inkling-2-mini";
+        let mut messages = messages(protocol, body, inkling)?;
         let tools = tools(body)?;
         let model = body
             .get("model")
@@ -159,7 +178,15 @@ impl Turn {
                     .iter()
                     .any(|tag| rev.starts_with(tag))
             });
-        let defer = starts_in_think
+        // Inkling deltas have already lost their channel markers. Only the
+        // final parsed message can separate reasoning from answer text.
+        if inkling {
+            for message in &mut messages {
+                normalize_inkling_literal(message);
+            }
+        }
+        let defer = inkling
+            || starts_in_think
             || request["stop"]
                 .as_array()
                 .is_some_and(|stops| stops.iter().any(Value::is_string));
@@ -184,6 +211,7 @@ impl Turn {
             emitted: vec![String::new(); n],
             deferred: vec![defer; n],
             starts_in_think,
+            inkling,
         })
     }
 
@@ -202,7 +230,14 @@ impl Turn {
             .enumerate()
         {
             outputs += trajectory::count(&sample["tokens"])?;
-            let answer = answer::normalize(self, sample);
+            // Marker-free fallback text can contain private reasoning. Preserve
+            // the other choices and trajectory without echoing that raw text.
+            let answer =
+                if self.inkling && (sample["parsed"] == false || !sample["message"].is_object()) {
+                    json!({"role":"assistant","content":""})
+                } else {
+                    answer::normalize(self, sample)
+                };
             let reason = if answer["tool_calls"]
                 .as_array()
                 .is_some_and(|tools| !tools.is_empty())
@@ -225,9 +260,11 @@ impl Turn {
         }
         let message = self.answers.first().ok_or_else(Problem::internal)?;
         let mut content = Vec::new();
+        // The explicit empty block distinguishes literal Inkling tag pairs
+        // from client-authored inline reasoning, even without session history.
         if let Some(reasoning) = message["reasoning_content"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| self.inkling || !s.is_empty())
         {
             content.push(json!({"type":"thinking","thinking":reasoning,"signature":""}));
         }
@@ -398,7 +435,7 @@ fn text_content(value: &Value) -> String {
         .join("\n")
 }
 
-fn messages(protocol: Protocol, body: &Value) -> Result<Vec<Value>> {
+fn messages(protocol: Protocol, body: &Value, inkling: bool) -> Result<Vec<Value>> {
     let source = body["messages"]
         .as_array()
         .filter(|a| !a.is_empty())
@@ -430,7 +467,9 @@ fn messages(protocol: Protocol, body: &Value) -> Result<Vec<Value>> {
                 if !calls.is_empty() {
                     row["tool_calls"] = Value::Array(calls);
                 }
-                if parts.iter().all(|p| p["type"] == "tool_result") {
+                if (!inkling || role != "assistant" || !parts.is_empty())
+                    && parts.iter().all(|p| p["type"] == "tool_result")
+                {
                     continue;
                 }
                 row["content"] = text_content(&raw["content"]).into();

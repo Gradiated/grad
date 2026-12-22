@@ -262,11 +262,6 @@ def env_eval(argv: Sequence[str]) -> int:
                 reasoning_effort=args.reasoning_effort,
                 idempotency_key=key,
             )
-        # Creation can resume by idempotency key. Only the stored eval config
-        # opts the CLI's external policies into sending this optional field.
-        saved_effort = (ev.raw.get("env") or {}).get("reasoning_effort")
-        for policy in pols:
-            policy.forward_reasoning_effort = saved_effort is not None
         if not args.json:
             print(f"Eval {ev.id} ({ev.name}): running {len(models)} model(s) here", file=sys.stderr)
         ev.wait(on_progress=progress)
@@ -341,7 +336,11 @@ def proxy_cmd(argv: Sequence[str]) -> int:
         raise UsageError(f"--snapshot must be at least 1, got {args.snapshot}.")
 
     client = Grad()
+    from .trainers import Trainer
+
     trainer = client.trainers.get(args.trainer)
+    if not isinstance(trainer, Trainer):
+        raise UsageError("Chat endpoints require a language model trainer.")
     ep = trainer.endpoint(
         snapshot=args.snapshot,
         ttl_s=args.ttl_s,

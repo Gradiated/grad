@@ -1,5 +1,5 @@
+use crate::db::Transaction;
 use crate::{Store, StoreError};
-use deadpool_postgres::tokio_postgres::Transaction;
 use futures_util::{stream::BoxStream, StreamExt};
 use object_store::{path::Path, ObjectMeta};
 use std::time::{Duration, Instant};
@@ -30,12 +30,12 @@ impl Store {
     }
 
     pub async fn maintain_jobs(&self) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         // A crashed GPU may be the last worker in its pool. Recover even
         // when there is no peer to poll for the next job.
         let tx = client.transaction().await?;
-        self.recover_training_leases(&tx).await?;
-        tx.commit().await?;
+        let done = self.recover_training_leases(&tx).await?;
+        crate::outcomes::commit(tx, done).await?;
         client
             .execute(
                 "DELETE FROM grad_job_events WHERE seq IN (
@@ -99,7 +99,7 @@ impl Store {
         // A tombstone preserves trainer state history. Removing the bytes is
         // retryable independently of the metadata change.
         let expired = self
-            .client()
+            .db()
             .await?
             .query(
                 "UPDATE grad_artifacts a SET expired_at=now() WHERE (workspace_id,id) IN
@@ -149,7 +149,7 @@ impl Store {
     }
 
     async fn collect_blob(&self, key: &str, before: Option<i64>) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let locked: bool = tx
             .query_one(

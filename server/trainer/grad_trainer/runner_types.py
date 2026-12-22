@@ -35,9 +35,16 @@ class RunCallbacks:
     ``"checkpoint"`` to stop at once with a checkpoint of the current step and no eval
     (an emergency checkpoint before the worker's compute goes away).
     ``on_checkpoint(step, eval_score, checkpoint_dir, metadata)``: called after a
-    checkpoint directory is complete. The loop calls it from a background thread, one
-    checkpoint at a time and in order, while training continues, and deletes the directory
-    after the call. An exception it raises surfaces on the training thread.
+    checkpoint directory is complete. ``metadata["reason"]`` is ``"emergency"`` for the
+    checkpoint a ``"checkpoint"`` stop asked for, else ``"periodic"``, and
+    ``metadata["emergency"] = True`` also marks an emergency (other values mark nothing).
+    The checkpoint a reclaimed run is handed back on, the first at or after the step the
+    reclaim stopped on, counts as the emergency one. A checkpoint whose registration the
+    worker had already started when the notice landed keeps its periodic label, and the run
+    is still handed back on it. The loop calls it
+    from a background thread, one checkpoint at a time and in order, while training
+    continues, and deletes the directory after the call. An exception it raises surfaces
+    on the training thread.
     ``on_phase(phase, step)``: the loop entered ``training``, ``evaluating`` or
     ``checkpointing`` at ``step``.
     """

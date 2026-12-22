@@ -7,7 +7,7 @@ import { maskKey, sessionKeyStore, takeFragmentKey } from "../src/lib/auth.js";
 import { nearestAt, smooth } from "../src/components/chart.js";
 import { compareHref, configRows, flatten, labelsOf, lastOf, MAX_COMPARE, metricByKey, metricsOf, overlay, parseIds, runStyle } from "../src/lib/compare.js";
 import { applyEvents, decodeEvent, emptyStream, foldCheckpoints, type RunEvent, type TimelineItem } from "../src/lib/events.js";
-import { ago, bytes, compact, dateTime, duration, int, num, pct, plural, toYaml, usd } from "../src/lib/format.js";
+import { ago, benchmarkLabel, bytes, compact, dateTime, duration, int, num, pct, plural, toYaml, usd } from "../src/lib/format.js";
 import { guardLocale } from "../src/lib/locale.js";
 import { renderReport } from "../src/lib/report.js";
 import { match, safeUrl } from "../src/lib/router.js";
@@ -57,6 +57,11 @@ describe("auth", () => {
 });
 
 describe("format", () => {
+  it("labels each AIME edition", () => {
+    expect(benchmarkLabel("aime24")).toBe("AIME 2024");
+    expect(benchmarkLabel("aime25")).toBe("AIME 2025");
+  });
+
   it("formats money, numbers, sizes and durations", () => {
     expect(plural(1, "step")).toBe("1 step");
     expect(dateTime("2026-11-28T23:30:05Z", { utc: true })).toBe("Nov 28, 23:30:05 UTC");

@@ -279,6 +279,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactProvenance {
+    /// Project of the producing run or trainer at artifact creation. Unset for external models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
     pub source: ArtifactProvenanceSource,
     /// source=run: the run that trained it.
@@ -1005,6 +1008,20 @@ string_enum! {
     }
 }
 
+/// Generated from the OpenAPI schema `EmbeddingExample`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddingExample {
+    pub positive: String,
+    /// The highest-ranked relevant document before training.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_positive: Option<String>,
+    pub baseline_rank: i64,
+    pub rank: i64,
+    pub baseline_results: Vec<String>,
+    pub results: Vec<String>,
+}
+
 /// Generated from the OpenAPI schema `Environment`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1065,11 +1082,26 @@ pub struct EvalEnvConfig {
     pub name: String,
     /// Maximum agent turns per rollout.
     pub max_turns: i64,
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<EvalEnvConfigThinking>,
+    /// Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+}
+
+string_enum! {
+    /// Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+    EvalEnvConfigThinking {
+        Auto => "auto",
+        On => "on",
+        Off => "off",
+    }
 }
 
 /// Generated from the OpenAPI schema `EvalGateInput`.
@@ -1665,6 +1697,8 @@ string_enum! {
 #[serde(default)]
 pub struct ForwardResult {
     pub r#type: ForwardResultType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Vec<f64>>>,
     pub logprobs: Vec<Tensor>,
     pub loss: Option<f64>,
     pub loss_sum: Option<f64>,
@@ -1827,6 +1861,8 @@ string_enum! {
         Openbookqa => "openbookqa",
         CommonsenseQa => "commonsense_qa",
         Math500 => "math500",
+        Aime24 => "aime24",
+        Aime25 => "aime25",
         Ifeval => "ifeval",
     }
 }
@@ -2167,6 +2203,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlanRunRequest {
+    /// Workspace project slug. Required when several projects exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// Dataset to train on. The run pins its current version.
     pub dataset: String,
     /// Run name; the artifact it produces is released as `name@version`.
@@ -3165,6 +3204,9 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
+    /// Project containing this run in its workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Run id (`run_` and 24 hex characters).
     pub id: String,
     pub workspace_id: String,
@@ -3254,7 +3296,7 @@ pub struct RunCountsByStatus {
     pub stopped_balance: i64,
 }
 
-/// One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened.
+/// One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunExample {
@@ -3267,6 +3309,8 @@ pub struct RunExample {
     /// Messages were dropped or shortened to fit the bounds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedding: Option<EmbeddingExample>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub router: Option<RouterExample>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3659,6 +3703,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Trainer {
+    /// Project containing this run in its workspace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// `trn_` and 24 hex.
     pub id: String,
     pub name: String,
@@ -3667,6 +3714,8 @@ pub struct Trainer {
     /// Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
     pub modalities: Vec<Modality>,
     pub mode: TrainerMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<TrainerTask>,
     pub adapter: TrainerAdapter,
     pub status: TrainerStatus,
     /// Optimizer steps taken.
@@ -3726,27 +3775,33 @@ pub struct Trainer {
 #[serde(default)]
 pub struct TrainerAdapter {
     pub kind: TrainerAdapterKind,
-    pub rank: i64,
-    pub alpha: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub train_multimodal_projector: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pooling: Option<String>,
 }
 
 string_enum! {
     /// Allowed values of `TrainerAdapterKind`.
     TrainerAdapterKind {
         Lora => "lora",
+        EncoderFull => "encoder_full",
     }
 }
 
-/// Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
+/// Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrainerLossMetrics {
     pub tokens: i64,
     /// Tokens the loss reads (nonzero weight or coefficient).
     pub trained_tokens: i64,
-    pub token_accuracy: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_accuracy: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<i64>,
     /// RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0).
@@ -3804,7 +3859,7 @@ pub struct TrainerMetricPoint {
 }
 
 string_enum! {
-    /// `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
+    /// `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM).
     TrainerMode {
         Train => "train",
         Sample => "sample",
@@ -3876,6 +3931,8 @@ pub struct TrainerOpResult {
     pub weight_sum: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metrics: Option<TrainerLossMetrics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<Vec<Vec<f64>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<Vec<Tensor>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4015,6 +4072,14 @@ string_enum! {
         Parked => "parked",
         Closed => "closed",
         Failed => "failed",
+    }
+}
+
+string_enum! {
+    /// The model operations available in this session, determined by the base model.
+    TrainerTask {
+        Language => "language",
+        Embedding => "embedding",
     }
 }
 

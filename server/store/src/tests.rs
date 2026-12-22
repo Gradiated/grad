@@ -1456,7 +1456,7 @@ async fn expanded_delta_compacts_before_leasing_the_next_version() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client.batch_execute("INSERT INTO grad_datasets(id,workspace_id,name,version,ready_version,record_count,created_at,updated_at)
         VALUES('ds_a','a','wide',2,1,1,now(),now());
         INSERT INTO grad_dataset_folds(id,dataset_id,kind,version,bucket_bits,rows,records,bytes,created_at)
@@ -2465,7 +2465,7 @@ async fn retirement_waits_for_inflight_claims_and_blocks_stale_requests() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client.batch_execute("INSERT INTO grad_worker_tokens(token_sha256,created_by,host_id,lease_id,kinds,expires_at,created_at)
         VALUES(repeat('a',64),'orchestrator:pool','host','lease',ARRAY['train','trainer'],now()+interval '1 hour',now())").await.unwrap();
     // DELETE must see a grant that was being issued when it arrived.
@@ -2655,6 +2655,66 @@ async fn check_worker_presence(s: &Store, other_api: &Store) {
 }
 
 #[tokio::test]
+async fn managed_embedding_claims_require_an_upgraded_worker() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    s.create_dataset("a", "pairs", &json!({})).await.unwrap();
+    s.append_records(
+        "a",
+        "pairs",
+        &[json!({"query":"one","positive":"two"})],
+        None,
+    )
+    .await
+    .unwrap();
+    let ds = s
+        .dataset_records("a", "pairs", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut config = plan("embedding");
+    config["resolved_config"]["recipe_kind"] = json!("embedding");
+    config["resolved_config"]["model"] = json!("baai/bge-base-en-v1.5");
+    config["min_gpu_memory_gb"] = json!(6);
+    let run = s.create_run("a", &ds, &config, None, None).await.unwrap();
+    let old =
+        json!({"worker_id":"gpu","worker_key":"key","gpu":{"memory_gb":6},"recipes":["embedding"]});
+    let mut new = old.clone();
+    new["capabilities"] = json!(["encoder_trainer_v1"]);
+    let old = s.worker_claim(&old).unwrap();
+    let new = s.worker_claim(&new).unwrap();
+    assert!(s.claim_training(&old).await.unwrap().is_none());
+    assert_eq!(
+        s.claim_training(&new).await.unwrap().unwrap()["id"],
+        run["id"]
+    );
+    assert!(s.claim_training(&old).await.unwrap().is_none());
+    assert_eq!(s.claim_training(&new).await.unwrap().unwrap()["attempt"], 1);
+    s.cancel_run("a", run["id"].as_str().unwrap())
+        .await
+        .unwrap();
+
+    // An idle old GPU must not suppress CPU fallback for a small encoder.
+    config["resolved_config"]["model"] = json!("baai/bge-small-en-v1.5");
+    config["min_gpu_memory_gb"] = json!(4);
+    let small = s.create_run("a", &ds, &config, None, None).await.unwrap();
+    let cpu = json!({"worker_id":"cpu","worker_key":"cpu","device":"cpu",
+        "capabilities":["local_cpu_fallback","encoder_trainer_v1"]});
+    let cpu = s.worker_claim(&cpu).unwrap();
+    s.observe_worker(&new, &["train".into()]).await;
+    assert!(s.claim_training(&cpu).await.unwrap().is_none());
+    s.observe_worker(&old, &["train".into()]).await;
+    assert_eq!(
+        s.claim_training(&cpu).await.unwrap().unwrap()["id"],
+        small["id"]
+    );
+    db.cleanup().await;
+}
+
+#[tokio::test]
 async fn accelerator_claims_follow_memory_and_recipe_filters_independent_of_backend() {
     let Some(db) = Database::new().await else {
         return;
@@ -2674,7 +2734,7 @@ async fn accelerator_claims_follow_memory_and_recipe_filters_independent_of_back
     // here deliberately fall outside the old portable worker allowlist.
     for backend in ["mps", "rocm", "xpu", "cuda"] {
         let request = json!({"worker_id":backend, "worker_key":"test-key","device":"gpu",
-            "capabilities":[format!("backend_{backend}"),"dataset_provider_snapshots"],
+            "capabilities":[format!("backend_{backend}"),"dataset_provider_snapshots","encoder_trainer_v1"],
             "gpu":{"memory_gb":16}});
         let worker = s.worker_claim(&request).unwrap();
         assert!(worker.capabilities.interactive);
@@ -2984,6 +3044,19 @@ async fn eval_success_replays_after_releasing_worker_id() {
     )
     .await
     .unwrap();
+    // The completed label eval releases the run waiting on it, claimable now.
+    let released: bool = s
+        .client()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT waiting_on IS NULL AND payload ? 'claimable_at' FROM grad_jobs WHERE id='dependent'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(released);
     assert_eq!(s.eval_closed_by("eval", &lease).await.unwrap(), "a");
     let other = evals::Lease {
         key: "other".into(),
@@ -3166,6 +3239,104 @@ async fn cancelled_training_can_report_usage_once_without_extending_its_lease() 
         .unwrap()
         .is_none());
     drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn serving_pins_only_released_trainer_uploads_and_reuses_the_copy() {
+    use sha2::{Digest, Sha256};
+
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    s.migrate().await.unwrap();
+    let objects = s.objects().unwrap();
+    let bytes = b"exported encoder";
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    let sha = hex::encode(digest);
+    let source = queue::job_blob("w", "trainer", 1, &sha);
+    let dest = format!("artifacts/w/{sha}");
+    let client = s.client().await.unwrap();
+    client.execute("INSERT INTO grad_artifacts(id,workspace_id,kind,base_model,recipe_kind,storage_key,sha256,size_bytes,name,version,format,created_at)
+        VALUES ('export','w','release','model','embedding',$1,$2,$3,'search','1','encoder_safetensors',now())",
+        &[&source, &sha, &(bytes.len() as i64)]).await.unwrap();
+    drop(client);
+
+    let size = bytes.len() as u64;
+    let limit = 4 * 1024 * 1024 * 1024u64;
+    let target = |key: &str, len| artifacts::serving_copy_key("w", key, &sha, len);
+    assert_eq!(target(&source, limit), Some(dest.clone()));
+    assert_eq!(target(&source, limit + 1), None);
+    assert_eq!(target(&format!("legacy/{sha}.grad.tar.gz"), size), None);
+    assert_eq!(target(&dest, size), None);
+
+    let pin = || s.verified_release_key("w", "export", &digest, size, true);
+    assert!(pin().await.is_err());
+    objects.put(&source, bytes.to_vec()).await.unwrap();
+    assert_eq!(
+        s.verified_release_key("w", "export", &digest, size, false)
+            .await
+            .unwrap(),
+        source
+    );
+    assert!(s
+        .verified_release_key("other", "export", &digest, size, true)
+        .await
+        .is_err());
+    assert!(s
+        .verified_release_key("w", "export", &[0; 32], size, true)
+        .await
+        .is_err());
+    assert!(s
+        .verified_release_key("w", "other", &digest, size, true)
+        .await
+        .is_err());
+    assert!(objects.head(&dest).await.is_err());
+
+    let (a, b) = tokio::join!(pin(), pin());
+    assert_eq!(a.unwrap(), dest);
+    assert_eq!(b.unwrap(), dest);
+    assert_eq!(
+        s.artifact_key("w", "export").await.unwrap().unwrap(),
+        source
+    );
+    assert_eq!(pin().await.unwrap(), dest);
+    // A same-size corrupt object must never be signed. Repair only from
+    // a verified release and check the new copy.
+    objects.put(&dest, vec![0; bytes.len()]).await.unwrap();
+    objects.put(&source, vec![1; bytes.len()]).await.unwrap();
+    assert!(matches!(pin().await, Err(StoreError::Conflict)));
+    objects.put(&source, bytes.to_vec()).await.unwrap();
+    assert_eq!(pin().await.unwrap(), dest);
+    assert_eq!(objects.get(&dest).await.unwrap(), bytes);
+
+    // Simulate a sweep long after the worker lease and orphan grace period.
+    let foreign = format!("artifacts/other/{sha}");
+    objects.put(&foreign, bytes.to_vec()).await.unwrap();
+    for key in [&source, &dest, &foreign] {
+        std::fs::File::open(db.blobs.path().join(key))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    s.sweep_objects(&mut Sweep::default()).await.unwrap();
+    assert_eq!(objects.get(&source).await.unwrap(), bytes);
+    assert_eq!(objects.get(&dest).await.unwrap(), bytes);
+    assert!(matches!(
+        objects.head(&foreign).await,
+        Err(StoreError::NotFound)
+    ));
+    s.client()
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE grad_artifacts SET expired_at=now() WHERE id='export'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(pin().await, Err(StoreError::NotFound)));
     db.cleanup().await;
 }
 
@@ -3361,7 +3532,7 @@ fn bounded_pool_size() {
     }
 }
 
-async fn request_fold(s: &Store, client: &mut deadpool_postgres::Client, id: &str) -> bool {
+async fn request_fold(s: &Store, client: &mut crate::db::Client, id: &str) -> bool {
     let tx = client.transaction().await.unwrap();
     let queued = s.request_fold(&tx, id, false).await.unwrap();
     tx.commit().await.unwrap();
@@ -3382,7 +3553,7 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
             .await
             .unwrap();
     }
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     // Version 1 was merged inside the server (no fold); version 2 waits for one.
     client
         .batch_execute(&format!(
@@ -3449,7 +3620,12 @@ async fn fold_jobs_lease_to_dataset_workers_and_commit_their_files() {
         .unwrap()
         .get(0);
     assert_eq!(leased, 300, "a heartbeat may ask for a longer lease");
-    assert!(s.metrics_snapshot(false).await.unwrap().unfolded_age > 0.);
+    assert!(s
+        .metrics_snapshot(false)
+        .await
+        .unwrap()
+        .unfolded_age
+        .is_some_and(|age| age > 0.));
     assert!(matches!(
         s.fold_heartbeat(&job, &lease("first", 1)).await,
         Err(StoreError::Conflict)
@@ -3600,7 +3776,7 @@ async fn folds_catch_up_inline_versions_in_bounded_chunks() {
     }
     // Versions 1-3 were merged inline (no fold files), and each part stands
     // for 10M rows; version 4 waits for a fold.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_parts SET rows=10000000 WHERE dataset_id='{id}';
@@ -3706,7 +3882,7 @@ async fn a_fold_result_that_isnt_its_plan_fails_the_attempt() {
     // Version 3 resyncs with a reset part that has no file, and waits for a
     // fold; versions 1 and 2 stay ready inline. A pending row below a ready
     // version (from a backfill) is covered by it.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_datasets SET version=3 WHERE id='{id}';
@@ -3797,7 +3973,7 @@ async fn a_fold_overtaken_by_an_inline_publish_keeps_its_read_plan() {
         .await
         .unwrap();
     }
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=2;
@@ -3862,7 +4038,7 @@ async fn local_folds_accept_more_than_256_inputs_and_need_their_uploads() {
     let ds = s.create_dataset("a", "many", &json!({})).await.unwrap();
     let id = ds["id"].as_str().unwrap().to_owned();
     // 600 pending versions of one part each, on local storage.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_datasets SET version=600 WHERE id='{id}';
@@ -3907,7 +4083,7 @@ async fn folds_take_turns_with_imports_and_survive_a_deleted_dataset() {
     s.append_records("a", "gone", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
@@ -3959,7 +4135,7 @@ async fn a_fold_chunk_takes_whole_versions_within_the_row_limit() {
     };
     let s = &db.store;
     s.migrate().await.unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     // Rows per part, by version; the limit is 16M rows a chunk.
     for (name, versions, expected) in [
         ("fits", vec![vec![1], vec![1, 1], vec![1]], 3),
@@ -4022,7 +4198,7 @@ async fn fold_preparation_failures_are_bounded_and_recover_after_backoff() {
     s.append_records("a", "deltas", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
@@ -4096,7 +4272,7 @@ async fn unreadable_plans_release_and_deltas_keep_one_file_a_bucket() {
     s.append_records("a", "deltas", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
@@ -4200,7 +4376,7 @@ async fn a_published_version_is_never_folded_again() {
         .await
         .unwrap();
     // The dataset publishes version 1, but its row says pending.
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .execute(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL WHERE dataset_id=$1",
@@ -4237,7 +4413,7 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
     s.append_records("a", "replay", &[json!({"id":"one","prompt":"a"})], None)
         .await
         .unwrap();
-    let mut client = s.client().await.unwrap();
+    let mut client = s.db().await.unwrap();
     client
         .batch_execute(&format!(
             "UPDATE grad_dataset_versions SET state='pending',ready_at=NULL,record_count=NULL WHERE version=1;
@@ -4290,5 +4466,139 @@ async fn a_replayed_fold_claim_keeps_the_version_it_planned() {
         "version 2 folds next"
     );
     drop(client);
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let s = &db.store;
+    let c = s.client().await.unwrap();
+    c.batch_execute("
+      CREATE TABLE grad_jobs(id text PRIMARY KEY, workspace_id text, kind text);
+      INSERT INTO grad_jobs VALUES ('r','a','train'),('t','a','trainer'),('x','b','train'),('e','a','eval');
+      CREATE TABLE grad_artifacts(id text, workspace_id text, run_id text, trainer_id text, source_id text, manifest jsonb);
+      INSERT INTO grad_artifacts VALUES ('ck','a','r',null,null,null),('export','a',null,null,null,
+          '{\"provenance\":{\"source\":\"trainer\",\"trainer_id\":\"t\"}}'),('upload','a',null,null,null,null);
+    ").await.unwrap();
+    c.batch_execute(include_str!(
+        "../../api/migrations/0043_project_membership.sql"
+    ))
+    .await
+    .unwrap();
+    c.batch_execute("INSERT INTO grad_projects(id,workspace_id,name) VALUES
+        ('canonical','legacy','test-1'),('old','legacy','Test 1'),('other','elsewhere','Test 1'),
+        ('empty-name','legacy','!!!'),('long','legacy',repeat('a',198)||' A'),('lower','legacy',repeat('a',198)||'-a')")
+        .await.unwrap();
+    c.batch_execute(include_str!("../../api/migrations/0046_project_slugs.sql"))
+        .await
+        .unwrap();
+    for (ws, slug, id) in [
+        ("legacy", "test-1", "canonical"),
+        ("legacy", "test-1-2", "old"),
+        ("elsewhere", "test-1", "other"),
+        ("legacy", "project", "empty-name"),
+    ] {
+        assert_eq!(
+            s.resolve_project(ws, Some(slug)).await.unwrap().as_deref(),
+            Some(id)
+        );
+    }
+    assert_eq!(
+        s.resolve_project("legacy", Some(&format!("{}-2", "a".repeat(198))))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("long")
+    );
+    assert!(s.create_project("a", "Invalid").await.is_err());
+    let original = s.resolve_project("a", None).await.unwrap().unwrap();
+    let other = s.resolve_project("b", None).await.unwrap().unwrap();
+    assert_ne!(original, other);
+    assert!(s.move_run("a", "r", &other).await.is_err());
+    assert!(!s.move_run("b", "r", &other).await.unwrap());
+    assert_eq!(
+        s.resolve_project("a", Some("default-project"))
+            .await
+            .unwrap(),
+        Some(original.clone())
+    );
+    let p = s.create_project("a", "two").await.unwrap().unwrap();
+    assert!(s.create_project("a", "two").await.unwrap().is_none());
+    let other_two = s.create_project("b", "two").await.unwrap().unwrap();
+    assert_ne!(other_two["id"], p["id"]);
+    assert!(matches!(
+        s.resolve_project("a", None).await,
+        Err(StoreError::ProjectRequired)
+    ));
+    assert!(s
+        .move_run("a", "r", p["id"].as_str().unwrap())
+        .await
+        .unwrap());
+    c.batch_execute(
+        "INSERT INTO grad_artifacts(id,workspace_id,run_id,source_id) VALUES
+         ('promoted','a','r','ck'),('fresh','a','r',null)",
+    )
+    .await
+    .unwrap();
+    let origins: Value = c
+        .query_one(
+            "SELECT jsonb_object_agg(id,project_id) FROM grad_artifacts",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        origins,
+        json!({"ck":original,"export":original,"upload":null,"promoted":original,"fresh":p["id"]})
+    );
+    assert!(c
+        .execute("UPDATE grad_jobs SET project_id=NULL WHERE id='t'", &[])
+        .await
+        .is_err());
+    let ambiguous = c
+        .execute(
+            "INSERT INTO grad_jobs VALUES ('ambiguous','a','train')",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ambiguous.code().unwrap().code(), "GR001");
+    assert!(s.projects("new", None).await.unwrap().is_empty());
+    assert_eq!(
+        s.resolve_project("new", Some("research")).await.unwrap(),
+        None
+    );
+    let research = s.create_project("new", "research").await.unwrap().unwrap();
+    assert_eq!(
+        s.projects("new", None).await.unwrap(),
+        vec![research.clone()]
+    );
+    assert_eq!(
+        s.resolve_project("new", None).await.unwrap().as_deref(),
+        research["id"].as_str()
+    );
+    assert!(s.resolve_project("empty", None).await.unwrap().is_none());
+    assert!(s.projects("empty", None).await.unwrap().is_empty());
+    c.batch_execute("BEGIN; INSERT INTO grad_jobs VALUES ('rollback','empty','train'); ROLLBACK;")
+        .await
+        .unwrap();
+    assert!(s.projects("empty", None).await.unwrap().is_empty());
+    let insert = |id: &'static str| async move {
+        let db = s.client().await.unwrap();
+        db.query_one(
+            "INSERT INTO grad_jobs VALUES ($1,'empty','train') RETURNING project_id",
+            &[&id],
+        )
+        .await
+        .unwrap()
+        .get::<_, String>(0)
+    };
+    let (a, b) = tokio::join!(insert("first"), insert("second"));
+    assert_eq!(a, b);
+    drop(c);
     db.cleanup().await;
 }

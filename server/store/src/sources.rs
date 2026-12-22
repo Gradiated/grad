@@ -17,7 +17,7 @@ impl Store {
     }
     pub async fn source(&self, ws: &str, id: &str) -> Result<Value> {
         Ok(self
-            .client()
+            .db()
             .await?
             .query_opt(
                 &format!("{SOURCE} AND j.workspace_id=$1 AND j.id=$2"),
@@ -38,7 +38,7 @@ impl Store {
         let provider = &input["provider"];
         let schedule = input["schedule"].as_str();
         let next = schedule.map(next_fire).transpose()?;
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ds:String=tx.query_one("INSERT INTO grad_datasets AS d(id,workspace_id,name,metadata,created_at,updated_at)
             VALUES($1,$2,$3,'{}',now(),now()) ON CONFLICT(workspace_id,name) DO UPDATE SET name=d.name RETURNING id",
@@ -67,7 +67,7 @@ impl Store {
     }
     pub async fn patch_source(&self, ws: &str, id: &str, patch: &Value) -> Result<Value> {
         let next = patch["schedule"].as_str().map(next_fire).transpose()?;
-        let n=self.client().await?.execute("UPDATE grad_sources SET
+        let n=self.db().await?.execute("UPDATE grad_sources SET
             filters=coalesce($3->'filters',filters),sample_rate=coalesce(($3->>'sample_rate')::float8,sample_rate),
             version_interval=coalesce(($3->>'version_interval')::integer,version_interval),
             max_records_per_sync=CASE WHEN $3?'max_records_per_sync' THEN ($3->>'max_records_per_sync')::integer ELSE max_records_per_sync END,
@@ -82,7 +82,7 @@ impl Store {
     }
     pub async fn delete_source(&self, ws: &str, id: &str) -> Result<()> {
         if self
-            .client()
+            .db()
             .await?
             .execute(
                 "DELETE FROM grad_sources WHERE workspace_id=$1 AND id=$2",

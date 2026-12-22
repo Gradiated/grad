@@ -9,12 +9,43 @@ mod session;
 pub use session::{Conversation, Grant};
 mod worker;
 
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
 use serde_json::{json, Value};
 
-use crate::{blobs::hash, new_id, text, Store, StoreError};
+use crate::{
+    blobs::hash,
+    new_id,
+    outcomes::{self, Failure, Finished},
+    text,
+    timing::{self, Timed},
+    Store, StoreError,
+};
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+/// Operation surface selected by the base model. The adapter describes which weights change.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrainerTask {
+    Language,
+    Embedding,
+}
+
+impl TrainerTask {
+    pub fn from_trainer(trainer: &Value) -> Result<Self> {
+        match trainer["task"].as_str() {
+            Some("language") => Ok(Self::Language),
+            Some("embedding") => Ok(Self::Embedding),
+            _ => Err(StoreError::InvalidFilter),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Language => "language",
+            Self::Embedding => "embedding",
+        }
+    }
+}
 
 async fn lock(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<Value> {
     let row = tx
@@ -29,7 +60,7 @@ async fn lock(tx: &Transaction<'_>, ws: &str, id: &str) -> Result<Value> {
     Ok(row.try_get(0)?)
 }
 
-async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<()> {
+async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<Finished> {
     let (last_error, error) = if let Some(reason) = failed {
         // Only a saved state can be resumed. The trainer may already have
         // applied later operations when the worker lost its lease.
@@ -62,8 +93,10 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
             json!({"code":"trainer_closed", "message":"The trainer was closed."}),
         )
     };
-    tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2::text IS NULL THEN 'completed' ELSE 'failed' END,
-      last_error=$2, worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1",&[&id,&last_error]).await?;
+    let done = tx.query(&format!("UPDATE grad_jobs SET status=CASE WHEN $2::text IS NULL THEN 'completed' ELSE 'failed' END,
+      last_error=$2, worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=now(),updated_at=now() WHERE id=$1{}",
+      outcomes::returning()),&[&id,&last_error]).await?;
+    let done = Finished::read(&done, Failure::JobError)?;
     tx.execute(
         "UPDATE grad_trainers SET close_seq=next_seq,closed_at=now(),ready_ms=ready_ms+
         greatest(0,extract(epoch from now()-ready_at)*1000)::bigint,ready_at=NULL WHERE id=$1",
@@ -72,21 +105,27 @@ async fn finish(tx: &Transaction<'_>, id: &str, failed: Option<&str>) -> Result<
     .await?;
     tx.execute("UPDATE grad_trainer_snapshots SET status='released',released_at=now() WHERE trainer_id=$1 AND status!='released'",&[&id]).await?;
     tx.execute("UPDATE grad_trainer_ops SET status='failed',finished_at=now(),error=$2 WHERE trainer_id=$1 AND status IN ('queued','running')",&[&id,&error]).await?;
-    Ok(())
+    Ok(done)
 }
 
 impl Store {
     pub async fn trainer(&self, ws: &str, id: &str) -> Result<Value> {
+        Ok(self.trainer_with_workspace(ws, id).await?.1)
+    }
+
+    /// Return the stored owner alongside the public trainer projection for internal reads.
+    pub async fn trainer_with_workspace(&self, ws: &str, id: &str) -> Result<(String, Value)> {
         let sql = format!(
             "{} AND j.workspace_id=$1 AND j.id=$2",
             include_str!("../trainer.sql")
         );
-        let client = self.client().await?;
-        let mut trainer: Value = client
+        let client = self.db().await?;
+        let row = client
             .query_opt(&sql, &[&ws, &id])
             .await?
-            .ok_or(StoreError::NotFound)?
-            .try_get(0)?;
+            .ok_or(StoreError::NotFound)?;
+        let mut trainer: Value = row.try_get(0)?;
+        let owner: String = row.try_get(1)?;
         let mut points = client
             .query(
                 "SELECT jsonb_build_object('step',step,'metrics',metrics,'timestamp',timestamp)
@@ -99,12 +138,12 @@ impl Store {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         points.reverse();
         trainer["logged_metrics"] = Value::Array(points);
-        Ok(trainer)
+        Ok((owner, trainer))
     }
 
     pub async fn trainer_checkpoint(&self, ws: &str, id: &str) -> Result<Value> {
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 "SELECT jsonb_build_object('model',base_model,'adapter',manifest->'adapter',
@@ -121,34 +160,55 @@ impl Store {
         Ok(row.try_get(0)?)
     }
 
+    /// A retry with an implicit selection still identifies the original trainer
+    /// after a move or the creation of a second project.
+    pub async fn replay_trainer(
+        &self,
+        ws: &str,
+        key: &str,
+        input: &Value,
+    ) -> Result<Option<Value>> {
+        let row = self.db().await?.query_opt(
+            "SELECT id, request_hash FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='trainer'",
+            &[&ws,&key],
+        ).await?;
+        let Some(row) = row else { return Ok(None) };
+        if row.get::<_, Option<&str>>(1) != Some(hash(input.to_string()).as_str()) {
+            return Err(StoreError::Conflict);
+        }
+        self.trainer(ws, row.get(0)).await.map(Some)
+    }
+
     pub async fn create_trainer(
         &self,
         ws: &str,
         input: &Value,
+        task: TrainerTask,
         key: Option<&str>,
+        project: Option<&str>,
     ) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let mut id = new_id("trn");
         let digest = hash(input.to_string());
         let memory = input["min_gpu_memory_gb"].as_f64();
-        let created=tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'trainer','queued',$6,$3,$4,now(),now(),$5) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
-            &[&id,&ws,&key,&digest,&memory,&self.policy.max_attempts]).await?;
+        let created=tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb,project_id)
+            VALUES ($1,$2,'trainer','queued',$6,$3,$4,now(),now(),$5,$7) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
+            &[&id,&ws,&key,&digest,&memory,&self.policy.max_attempts,&project]).await?;
         if created == 0 {
             id=tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND request_hash=$3 AND kind='trainer'",
                 &[&ws,&key,&digest]).await?.ok_or(StoreError::Conflict)?.try_get(0)?;
         } else {
             self.check_admission(&tx, ws, "trainer").await?;
-            tx.execute("INSERT INTO grad_trainers(id,name,model,mode,adapter,max_cost_usd,idle_timeout_s,
+            tx.execute("INSERT INTO grad_trainers(id,name,model,mode,task,adapter,max_cost_usd,idle_timeout_s,
                 autosave_every,max_seq_len,price_per_million_tokens,price_version,from_artifact_id,from_checkpoint_id,
                 state_checkpoint_id,step,total_steps,max_snapshots,snapshot_ttl_s,checkpoint_ttl_s)
-                SELECT $1,d->>'name',d->>'model',d->>'mode',d->'adapter',(d->>'max_cost_usd')::float8,
+                SELECT $1,d->>'name',d->>'model',d->>'mode',$3,d->'adapter',(d->>'max_cost_usd')::float8,
                   (d->>'idle_timeout_s')::int,(d->>'autosave_every')::int,(d->>'max_seq_len')::int,
                   (d->>'price_per_million_tokens')::float8,d->>'price_version',d->>'from_artifact',d->>'from_checkpoint',
                   d->>'from_checkpoint',(d->>'step')::int,(d->>'total_steps')::int,(d->>'max_snapshots')::int,
                   (d->>'snapshot_ttl_s')::int,(d->>'checkpoint_ttl_s')::int FROM (SELECT $2::jsonb AS d) p",
-                &[&id,input]).await?;
+                &[&id,input,&task.as_str()]).await?;
         }
         tx.commit().await?;
         drop(client);
@@ -163,7 +223,7 @@ impl Store {
         metrics: &Value,
         at: Option<&str>,
     ) -> Result<Value> {
-        let row=self.client().await?.query_opt("INSERT INTO grad_trainer_metrics(trainer_id,step,metrics,timestamp)
+        let row=self.db().await?.query_opt("INSERT INTO grad_trainer_metrics(trainer_id,step,metrics,timestamp)
             SELECT t.id,$3,$4,coalesce($5::text::timestamptz,now()) FROM grad_trainers t JOIN grad_jobs j USING(id)
             WHERE t.id=$2 AND j.workspace_id=$1 RETURNING jsonb_build_object('step',step,'metrics',metrics,'timestamp',timestamp)",
             &[&ws,&id,&step,metrics,&at]).await?.ok_or(StoreError::NotFound)?;
@@ -171,9 +231,10 @@ impl Store {
     }
 
     pub async fn close_trainer(&self, ws: &str, id: &str, abort: bool) -> Result<Value> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let t = lock(&tx, ws, id).await?;
+        let mut done = Finished::default();
         if !matches!(t["status"].as_str(), Some("completed" | "failed")) {
             tx.execute(
                 "UPDATE grad_trainers SET close_seq=next_seq WHERE id=$1",
@@ -186,10 +247,10 @@ impl Store {
                  WHERE trainer_id=$1 AND status='queued'",&[&id]).await?;
             }
             if t["status"]!="running" && tx.query_opt("SELECT 1 FROM grad_trainer_ops WHERE trainer_id=$1 AND status='queued' LIMIT 1",&[&id]).await?.is_none(){
-                finish(&tx,id,None).await?;
+                done = finish(&tx, id, None).await?;
             }
         }
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
         drop(client);
         self.trainer(ws, id).await
     }

@@ -2,7 +2,7 @@
 //! PostgreSQL schema. No external credentials or network calls are used.
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -24,7 +24,21 @@ struct Fixture {
     events: Mutex<Vec<Value>>,
 }
 
-async fn check(State(fixture): State<Arc<Fixture>>, Json(input): Json<Value>) -> Json<Value> {
+// The private token endpoint: one token per channel scope, named after it.
+async fn token(form: String) -> Json<Value> {
+    let scope = form
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("scope="))
+        .unwrap();
+    Json(json!({"access_token":format!("grada_{scope}"),"token_type":"Bearer"}))
+}
+
+async fn check(
+    State(fixture): State<Arc<Fixture>>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Json<Value> {
+    assert_eq!(headers["authorization"], "Bearer grada_billing%3Acheck");
     fixture.checks.lock().unwrap().push(input);
     Json(json!({"allowed":fixture.allowed.load(Ordering::SeqCst)}))
 }
@@ -107,7 +121,7 @@ async fn exercise(url: String) {
     let fixture = Arc::new(Fixture::default());
     let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let billing_url = format!("http://{}", endpoint.local_addr().unwrap());
-    let routes=Router::new().route("/check",post(check)).route("/usage-events",post(ingest)).route("/prices",get(||async{
+    let routes=Router::new().route("/token",post(token)).route("/check",post(check)).route("/usage-events",post(ingest)).route("/prices",get(||async{
         Json(json!({"price_version":"fixture-1","skus":[{"sku":"train:test/tiny-qwen3","price_nano_usd_per_mtok":1250000000}]}))
     })).with_state(Arc::clone(&fixture));
     let mock = tokio::spawn(async move { axum::serve(endpoint, routes).await.unwrap() });
@@ -120,7 +134,8 @@ async fn exercise(url: String) {
         "GRAD_INFERENCE_BASE_URL",
         "GRAD_JUDGE_BASE_URL",
         "GRAD_CLOUD_GATEWAY_URL",
-        "GRAD_CLOUD_SERVICE_TOKEN_CHANNELS",
+        "GRAD_CLOUD_INTERNAL_AUDIENCE",
+        "GRAD_CLOUD_CLIENT_ID",
         "TRAINER_API_KEY",
         "TRAINER_KEYS_JSON",
         "INTERNAL_PORT",
@@ -133,7 +148,11 @@ async fn exercise(url: String) {
     std::env::set_var("BILLING_MODE", "cloud");
     std::env::set_var("GRAD_CLOUD_PRICES_URL", format!("{billing_url}/prices"));
     std::env::set_var("GRAD_CLOUD_BILLING_URL", &billing_url);
-    std::env::set_var("CLOUD_SERVICE_TOKEN", synthetic());
+    let assertion = temp.path().join("assertion");
+    std::fs::write(&assertion, synthetic()).unwrap();
+    std::env::set_var("GRAD_CLOUD_TOKEN_URL", format!("{billing_url}/token"));
+    std::env::set_var("GRAD_CLOUD_JWT_ISSUER", "https://issuer.test");
+    std::env::set_var("GRAD_CLOUD_CLIENT_ASSERTION_FILE", &assertion);
     std::env::set_var("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&key)));
     std::env::set_var("TRAINER_API_KEY_HASH", hex::encode(Sha256::digest(&worker)));
     let config = Config::local_from_env(url)
@@ -260,7 +279,17 @@ async fn exercise(url: String) {
         .unwrap();
     assert!(degraded.contains("grad_jobs_open{"));
     assert!(degraded.contains("grad_price_list_confirmed 1"));
-    assert!(!degraded.contains("grad_usage_export_lag_seconds"));
+    // A failed sample keeps the backlog gauges' families, without samples.
+    for gauge in [
+        "grad_usage_export_lag_seconds",
+        "grad_usage_export_pending_rows",
+        "grad_usage_parked_rows",
+    ] {
+        assert!(degraded.contains(&format!("# TYPE {gauge} gauge\n")));
+        assert!(!degraded
+            .lines()
+            .any(|l| l.starts_with(&format!("{gauge} "))));
+    }
     assert!(degraded.contains("grad_usage_backlog_sample_complete 0"));
     db.batch_execute("ROLLBACK TO SAVEPOINT sampling")
         .await

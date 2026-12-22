@@ -354,6 +354,21 @@ func (c *Client) CreateIntegration(ctx context.Context, body *CreateIntegrationR
 	return &out, nil
 }
 
+// CreateProject calls POST /v1/projects.
+//
+// Create a project with a slug unique within this workspace.
+func (c *Client) CreateProject(ctx context.Context, body *CreateProjectRequest, opts ...RequestOption) (*Project, error) {
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "CreateProject: body is required"}
+	}
+	spec := RequestSpec{Method: "POST", Path: "/v1/projects", Body: body}
+	var out Project
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // CreateRun calls POST /v1/runs.
 //
 // Create and enqueue a training run (pins the dataset version).
@@ -371,7 +386,7 @@ func (c *Client) CreateRun(ctx context.Context, body *PlanRunRequest, opts ...Re
 
 // CreateTrainer calls POST /v1/trainers.
 //
-// Start a trainer: a LoRA on one GPU that you drive op by op.
+// Start an interactive language model or embedding trainer.
 func (c *Client) CreateTrainer(ctx context.Context, body *CreateTrainerRequest, opts ...RequestOption) (*Trainer, error) {
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "CreateTrainer: body is required"}
@@ -1251,6 +1266,24 @@ func (c *Client) ListIntegrations(ctx context.Context, params *ListIntegrationsP
 	return &out, nil
 }
 
+// ListProjects calls GET /v1/projects.
+//
+// List projects in this workspace.
+func (c *Client) ListProjects(ctx context.Context, params *ListProjectsParams, opts ...RequestOption) (*ProjectList, error) {
+	q := url.Values{}
+	if params != nil {
+		if params.Name != nil {
+			q.Add("name", FormatScalar(*params.Name))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/projects", Query: q}
+	var out ProjectList
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ListRunCheckpoints calls GET /v1/runs/{id}/checkpoints.
 //
 // List unexpired checkpoints of a run (best and final never expire).
@@ -1403,6 +1436,9 @@ func (c *Client) ListRunMetrics(ctx context.Context, id string, params *ListRunM
 func (c *Client) ListRuns(ctx context.Context, params *ListRunsParams, opts ...RequestOption) (*ListRunsResponse, error) {
 	q := url.Values{}
 	if params != nil {
+		if params.ProjectID != nil {
+			q.Add("project_id", FormatScalar(*params.ProjectID))
+		}
 		if params.Limit != nil {
 			q.Add("limit", FormatScalar(*params.Limit))
 		}
@@ -1523,6 +1559,9 @@ func (c *Client) ListTrainerSnapshots(ctx context.Context, id string, opts ...Re
 func (c *Client) ListTrainers(ctx context.Context, params *ListTrainersParams, opts ...RequestOption) (*ListTrainersResponse, error) {
 	q := url.Values{}
 	if params != nil {
+		if params.ProjectID != nil {
+			q.Add("project_id", FormatScalar(*params.ProjectID))
+		}
 		if params.Limit != nil {
 			q.Add("limit", FormatScalar(*params.Limit))
 		}
@@ -1590,6 +1629,25 @@ func (c *Client) LogTrainerMetrics(ctx context.Context, id string, body *LogTrai
 	}
 	spec := RequestSpec{Method: "POST", Path: "/v1/trainers/" + p0 + "/metrics", Body: body, Idempotent: true}
 	var out TrainerMetricPoint
+	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MoveRunToProject calls PUT /v1/run-projects/{id}.
+//
+// Move a managed run or interactive trainer to a named workspace project.
+func (c *Client) MoveRunToProject(ctx context.Context, id string, body *RunProject, opts ...RequestOption) (*RunProject, error) {
+	p0, err := EscapePathParam("id", id)
+	if err != nil {
+		return nil, err
+	}
+	if body == nil {
+		return nil, &GradError{Code: "invalid_request", Message: "MoveRunToProject: body is required"}
+	}
+	spec := RequestSpec{Method: "PUT", Path: "/v1/run-projects/" + p0, Body: body}
+	var out RunProject
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
 	}

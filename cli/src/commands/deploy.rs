@@ -491,7 +491,10 @@ pub async fn deploy(ctx: &Ctx, a: DeployArgs) -> CliResult {
     }
     spinner.finish();
 
-    let call_as = if status == "production" && smoke_result.is_none() {
+    let call_as = if status == "production"
+        && smoke_result.is_none()
+        && artifact.format != ArtifactFormat::EncoderSafetensors
+    {
         &served
     } else {
         &pinned
@@ -602,7 +605,9 @@ fn is_ci_env() -> bool {
 fn is_chat_artifact(artifact: &Artifact) -> bool {
     !matches!(
         artifact.format,
-        ArtifactFormat::DecisionBundle | ArtifactFormat::RouterBundle
+        ArtifactFormat::DecisionBundle
+            | ArtifactFormat::RouterBundle
+            | ArtifactFormat::EncoderSafetensors
     )
 }
 
@@ -1026,6 +1031,12 @@ mod tests {
         let lora = make_artifact("peft_lora");
         let decision = make_artifact("decision_bundle");
         let router = make_artifact("router_bundle");
+        assert!(!should_open_playground(
+            &args,
+            &make_artifact("encoder_safetensors"),
+            "production",
+            true
+        ));
 
         assert!(should_open_playground(&args, &lora, "production", true));
         assert!(should_open_playground(&args, &lora, "available", true));

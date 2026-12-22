@@ -1,6 +1,14 @@
 //! External worker leases. A worker id alone is never sufficient to mutate a job.
-use crate::{events::event, new_id, objects::workspace_key, text, Claim, Store, StoreError};
-use deadpool_postgres::tokio_postgres::Transaction;
+use crate::db::Transaction;
+use crate::{
+    events::event,
+    new_id,
+    objects::workspace_key,
+    outcomes::{self, Failure, Finished},
+    text,
+    timing::{self, Timed},
+    Claim, Store, StoreError,
+};
 use serde_json::{json, Value};
 
 pub fn job_blob(ws: &str, id: &str, attempt: i32, sha256: &str) -> String {
@@ -14,6 +22,11 @@ fn integer(body: &Value, field: &str) -> Result<i32, StoreError> {
         .filter(|n| *n >= 0)
         .ok_or(StoreError::InvalidRecord)
 }
+
+/// claim.sql, taking the claim's timing columns in its lease `UPDATE`.
+static CLAIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("claim.sql").replace("{claim_columns}", &timing::columns("grad_jobs"))
+});
 
 const LEASE: &str =
     "j.id=$1 AND j.worker_id=$2 AND j.worker_key=$3 AND j.attempt=$4 AND j.lease_expires_at>now()";
@@ -65,7 +78,7 @@ impl Store {
         key: &str,
         kinds: &[String],
     ) -> Result<Option<String>, StoreError> {
-        let row = self.client().await?.query_opt("SELECT kind FROM grad_jobs WHERE worker_id=$1 AND worker_key=$2
+        let row = self.db().await?.query_opt("SELECT kind FROM grad_jobs WHERE worker_id=$1 AND worker_key=$2
             AND kind=ANY($3) AND status='running' AND lease_expires_at>now() ORDER BY created_at,id LIMIT 1",
             &[&worker,&key,&kinds]).await?;
         Ok(row.map(|r| r.try_get(0)).transpose()?)
@@ -74,9 +87,10 @@ impl Store {
     pub(crate) async fn recover_training_leases(
         &self,
         tx: &Transaction<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Finished, StoreError> {
         // A dead worker cannot hand its lease back. Use the same fenced transition
         // as a voluntary handoff so retries and terminal failures have a history.
+        let mut done = Finished::default();
         for row in tx
             .query(
                 "SELECT id FROM grad_jobs WHERE kind='train' AND status='running'
@@ -85,15 +99,17 @@ impl Store {
             )
             .await?
         {
-            interrupt(
-                tx,
-                self.policy.max_preemptions,
-                row.try_get(0)?,
-                Interruption::LeaseLost,
-            )
-            .await?;
+            done.add(
+                interrupt(
+                    tx,
+                    self.policy.max_preemptions,
+                    row.try_get(0)?,
+                    Interruption::LeaseLost,
+                )
+                .await?,
+            );
         }
-        Ok(())
+        Ok(done)
     }
 
     pub async fn claim_training(
@@ -101,45 +117,68 @@ impl Store {
         request: &crate::WorkerClaim<'_>,
     ) -> Result<Option<Value>, StoreError> {
         let (worker, key, seconds) = (request.worker, request.key, request.seconds);
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         if !crate::internal::lock_claim(&tx, key).await? {
             return Ok(None);
         }
-        self.recover_training_leases(&tx).await?;
+        let mut done = self.recover_training_leases(&tx).await?;
         let pool = crate::limits::Pool::Train(&request.capabilities);
         let held = held_job(&tx, "train", worker, key).await?;
         let replay = held.is_some();
         let id = match held {
-            Some(id) => id,
+            Some(id) => {
+                // A replay skips candidate selection. Do not renew an encoder lease on downgrade.
+                if !request.capabilities.encoder_trainer
+                    && tx
+                        .query_opt(
+                            "SELECT FROM grad_runs WHERE id=$1 AND recipe_kind='embedding'",
+                            &[&id],
+                        )
+                        .await?
+                        .is_some()
+                {
+                    outcomes::commit(tx, done).await?;
+                    return Ok(None);
+                }
+                id
+            }
             None => {
                 let Some(id) = self.candidate(&tx, pool).await? else {
-                    tx.commit().await?;
+                    outcomes::commit(tx, done).await?;
                     return Ok(None);
                 };
                 id
             }
         };
         let row = tx
-            .query_one(
-                include_str!("claim.sql"),
-                &[&worker, &key, &seconds, &id, &replay],
-            )
+            .query_one(CLAIM.as_str(), &[&worker, &key, &seconds, &id, &replay])
             .await?;
         let mut job: Value = row.try_get(0)?;
+        let timed = if replay {
+            Timed::default()
+        } else {
+            Timed::claim(&row)?
+        };
         // Validate the immutable base against the same snapshot as the lease,
         // including on a replay. A broken pin cannot be repaired by retrying.
         let base = &job["run"]["resolved_config"]["base_artifact"];
         if !base.is_null() {
             let Some(key) = row.try_get::<_, Option<String>>(2)? else {
-                tx.execute(
-                    "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
+                let failed = tx
+                    .query(
+                        &format!(
+                            "UPDATE grad_jobs SET status='failed',finished_at=now(),updated_at=now(),
                        worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,
-                       last_error='The starting artifact is missing or changed.' WHERE id=$1",
-                    &[&id],
-                )
-                .await?;
-                tx.commit().await?;
+                       last_error='The starting artifact is missing or changed.' WHERE id=$1{}",
+                            outcomes::returning()
+                        ),
+                        &[&id],
+                    )
+                    .await?;
+                done.add(Finished::read(&failed, Failure::JobError)?);
+                outcomes::commit(tx, done).await?;
+                timed.record();
                 return Ok(None);
             };
             let ws = text(&job["run"], "workspace_id")?;
@@ -175,14 +214,15 @@ impl Store {
             &json!({"phase":"starting","gpu":request.gpu}),
         )
         .await?;
-        tx.commit().await?;
+        outcomes::commit(tx, done).await?;
+        timed.record();
         Ok(Some(job))
     }
 
     pub async fn training_lease(&self, id: &str, request: &Value) -> Result<Claim, StoreError> {
         let worker = text(request, "worker_id")?;
         let attempt = integer(request, "attempt")?;
-        let row=self.client().await?.query_opt(&format!("SELECT j.workspace_id,r.resolved_config,r.max_cost_usd,r.price_per_million_tokens
+        let row=self.db().await?.query_opt(&format!("SELECT j.workspace_id,r.resolved_config,r.max_cost_usd,r.price_per_million_tokens
             FROM grad_jobs j JOIN grad_runs r USING(id) WHERE {LEASE} AND {ACTIVE}"),&[&id,&worker,&text(request,"worker_key")?,&attempt]).await?.ok_or(StoreError::Conflict)?;
         Ok(Claim {
             id: id.into(),
@@ -202,7 +242,7 @@ impl Store {
         attempt: i32,
         key: &str,
     ) -> Result<(String, String, i32, Option<String>), StoreError> {
-        let row=self.client().await?.query_opt("SELECT j.workspace_id,coalesce(r.dataset_id,e.dataset_id),coalesce(r.dataset_version,e.dataset_version),r.resolved_config->>'label_eval_id'
+        let row=self.db().await?.query_opt("SELECT j.workspace_id,coalesce(r.dataset_id,e.dataset_id),coalesce(r.dataset_version,e.dataset_version),r.resolved_config->>'label_eval_id'
             FROM grad_jobs j LEFT JOIN grad_runs r USING(id) LEFT JOIN grad_evals e ON e.id=j.id
             WHERE j.id=$1 AND j.attempt=$2 AND j.worker_key=$3 AND j.status='running' AND j.lease_expires_at>now()",
             &[&id,&attempt,&key]).await?.ok_or(StoreError::Conflict)?;
@@ -228,7 +268,7 @@ impl Store {
             RETURNING jsonb_build_object('status',status,'should_stop',status='cancelled',
                 'stop_reason',CASE WHEN status='cancelled' THEN 'cancelled' END,'lease_expires_at',lease_expires_at)");
         let row = self
-            .client()
+            .db()
             .await?
             .query_opt(
                 &sql,
@@ -247,7 +287,7 @@ impl Store {
     /// The only write permitted from a cancelled attempt is its final usage report.
     /// The row lock serializes it with cancellation, expiry, resume and duplicate delivery.
     pub async fn acknowledge_cancel(&self, id: &str, request: &Value) -> Result<Value, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let ws: String = tx
             .query_opt(
@@ -295,7 +335,7 @@ impl Store {
     }
 
     pub async fn training_event(&self, id: &str, req: &Value) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, req).await?;
         let step = if req["step"].is_null() {
@@ -337,7 +377,7 @@ impl Store {
         id: &str,
         budget: Option<f64>,
     ) -> Result<Value, StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let row=tx.query_opt("SELECT j.status,r.max_cost_usd,(r.billed_tokens+r.attempt_tokens)*r.price_per_million_tokens/1000000,
             r.resolved_config->>'label_eval_id' IS NULL OR EXISTS(
@@ -353,8 +393,9 @@ impl Store {
                 return Err(StoreError::Conflict);
             }
             tx.execute("UPDATE grad_runs SET max_cost_usd=$2,billed_tokens=billed_tokens+attempt_tokens,attempt_tokens=0 WHERE id=$1",&[&id,&cap]).await?;
-            tx.execute("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
-                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now() WHERE id=$1",&[&id]).await?;
+            tx.execute(&format!("UPDATE grad_jobs SET status='queued',worker_id=NULL,worker_key=NULL,lease_expires_at=NULL,finished_at=NULL,
+                last_error=NULL,failed_attempts=0,preemptions=0,updated_at=now(),payload=payload||{} WHERE id=$1",
+                timing::CLAIMABLE),&[&id]).await?;
             self.check_admission(&tx, ws, "train").await?;
         }
         tx.commit().await?;
@@ -377,18 +418,23 @@ impl Store {
             .unwrap_or(30)
             .clamp(1, 365) as i32;
         let metadata = req.get("metadata").cloned().unwrap_or(json!({}));
-        let mut client = self.client().await?;
+        let id = new_id("ckpt");
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, &claim.id, req).await?;
+        let recipe = text(&claim.config, "recipe_kind")?;
         let row=tx.query_opt("INSERT INTO grad_artifacts (workspace_id,id,kind,run_id,attempt,step,eval_score,base_model,recipe_kind,format,
             storage_key,sha256,size_bytes,manifest,created_at,expires_at)
             VALUES($1,$2,'checkpoint',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,now(),now()+make_interval(days => $14))
             ON CONFLICT(run_id,attempt,step) WHERE kind='checkpoint' DO UPDATE SET step=excluded.step
               WHERE grad_artifacts.sha256=excluded.sha256 RETURNING id",
-            &[&claim.workspace_id,&new_id("ckpt"),&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
-               &text(&claim.config,"recipe_kind")?,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
+            &[&claim.workspace_id,&id,&claim.id,&claim.attempt,&step,&score,&text(&claim.config,"model")?,
+               &recipe,&format,&storage,&sha,&bytes,&metadata,&ttl]).await?.ok_or(StoreError::Conflict)?;
         let ckpt: &str = row.get(0);
-        crate::checkpoints::trim(&tx, &claim.id).await?;
+        // A retried registration returns the checkpoint already there. Retention can expire
+        // a new one at once (below a resumed run's newer ones); the worker then gets a 409.
+        let expired = crate::checkpoints::trim(&tx, &claim.id).await?;
+        let counted = ckpt == id && !expired.iter().any(|e| e == ckpt);
         event(
             &tx,
             &claim.id,
@@ -401,6 +447,9 @@ impl Store {
         .await?;
         tx.commit().await?;
         drop(client);
+        if counted {
+            crate::metrics::count_checkpoint(recipe, crate::metrics::checkpoint_reason(&metadata));
+        }
         self.checkpoint(&claim.workspace_id, ckpt, None).await
     }
 
@@ -410,32 +459,36 @@ impl Store {
         id: &str,
         request: &Value,
     ) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
-        interrupt(
+        let done = interrupt(
             &tx,
             self.policy.max_preemptions,
             id,
             Interruption::Preparation,
         )
         .await?;
-        tx.commit().await?;
-        Ok(())
+        outcomes::commit(tx, done).await
     }
 
     pub async fn interrupt_training(&self, id: &str, request: &Value) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
+        let mut client = self.db().await?;
         let tx = client.transaction().await?;
         fence(&tx, id, request).await?;
-        if request["status"] == "cancelled" {
-            tx.execute(
-                "UPDATE grad_jobs SET status='cancelled',finished_at=now(),updated_at=now(),
-                worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1",
-                &[&id],
-            )
-            .await?;
+        let done = if request["status"] == "cancelled" {
+            let cancelled = tx
+                .query(
+                    &format!(
+                        "UPDATE grad_jobs SET status='cancelled',finished_at=now(),updated_at=now(),
+                worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1{}",
+                        outcomes::returning()
+                    ),
+                    &[&id],
+                )
+                .await?;
             crate::checkpoints::pin(&tx, id).await?;
+            Finished::read(&cancelled, Failure::JobError)?
         } else {
             let reason = match request["reason"].as_str() {
                 Some("compute_reclaimed") => Interruption::Reclaimed,
@@ -443,17 +496,16 @@ impl Store {
                 Some("worker_error") | None => Interruption::WorkerError,
                 _ => return Err(StoreError::InvalidRecord),
             };
-            interrupt(&tx, self.policy.max_preemptions, id, reason).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+            interrupt(&tx, self.policy.max_preemptions, id, reason).await?
+        };
+        outcomes::commit(tx, done).await
     }
 }
 
 impl Store {
     /// Avoid provisioning the local ML environment just to browse the dashboard.
     pub async fn needs_worker(&self) -> Result<bool, StoreError> {
-        Ok(self.client().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
+        Ok(self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM grad_jobs WHERE kind IN ('train','trainer','import','dataset')
             AND waiting_on IS NULL AND (status='queued' OR (status='running' AND lease_expires_at<=now()))
             AND (kind<>'dataset' OR (payload->>'op'='fold' AND (payload->>'retry_at' IS NULL
               OR (payload->>'retry_at')::timestamptz<=now()) AND (status='queued' OR attempt<max_attempts))))",&[]).await?.get(0))
@@ -476,7 +528,7 @@ async fn interrupt(
     max_preemptions: i32,
     id: &str,
     reason: Interruption,
-) -> Result<(), StoreError> {
+) -> Result<Finished, StoreError> {
     let (reason, description) = match reason {
         Interruption::Reclaimed => ("compute_reclaimed", "Compute was reclaimed"),
         Interruption::WorkerError => ("worker_error", "The worker stopped unexpectedly"),
@@ -504,10 +556,16 @@ async fn interrupt(
     }
     let failed = failures >= max_attempts || reclaims >= max_preemptions;
     let message = format!("{description} at step {step}.");
-    tx.execute("UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
+    let done = tx.query(&format!("UPDATE grad_jobs SET status=CASE WHEN $2 THEN 'failed' ELSE 'queued' END,
         failed_attempts=$3, preemptions=$4, finished_at=CASE WHEN $2 THEN now() END, updated_at=now(),
-        last_error=$5,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1",
+        last_error=$5,worker_id=NULL,worker_key=NULL,lease_expires_at=NULL WHERE id=$1{}", outcomes::returning()),
         &[&id,&failed,&failures,&reclaims,&message]).await?;
+    let cause = if failures >= max_attempts {
+        Failure::AttemptsExhausted
+    } else {
+        Failure::PreemptionsExhausted
+    };
+    let done = Finished::read(&done, cause)?;
     let mut payload = json!({"event":"interrupted","reason":reason,"step":step,"resume_step":resume,
         "max_attempts":max_attempts,"message":message});
     event(tx, id, attempt, "attempt", "interrupted", step, &payload).await?;
@@ -538,5 +596,16 @@ async fn interrupt(
         )
         .await?;
     }
-    Ok(())
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_train_claim_takes_the_timing_columns() {
+        let template = include_str!("claim.sql");
+        assert_eq!(template.matches("{claim_columns}").count(), 1);
+        assert!(!super::CLAIM.contains(['{', '}']));
+        assert!(super::CLAIM.contains(" AS claim_wait"));
+    }
 }

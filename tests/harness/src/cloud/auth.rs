@@ -233,7 +233,12 @@ impl Issuer {
             "client_credentials" => {
                 if !matches!(
                     scope,
-                    "billing:check" | "billing:usage" | "billing:prices" | "integrations:resolve"
+                    "billing:check"
+                        | "billing:usage"
+                        | "billing:prices"
+                        | "integrations:resolve"
+                        | "evals:versions"
+                        | "traces:pull"
                 ) {
                     return error("invalid_scope");
                 }

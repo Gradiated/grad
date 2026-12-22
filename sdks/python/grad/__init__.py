@@ -11,6 +11,7 @@
 """
 
 from . import local, validators
+from .benchmarks import Benchmark
 from ._config import DEFAULT_BASE_URL, ResolvedConfig, default_config_path
 from ._errors import (
     APIConnectionError,
@@ -133,7 +134,7 @@ from .recipes import (
     SFTRecipe,
 )
 from .media import Audio, Image, MediaItem, audio_part, extract_media, image_part
-from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet
+from .records import Context, PreferencePair, Record, Task, TokenSegment, Trajectory, Triplet, load_tasks
 from .router import RouterPolicy
 from ._router_input import RouterFormat
 from .routing import Router, RouterError, RouterInfo, RouterSelection
@@ -214,7 +215,10 @@ from .trainers import (
     Snapshot,
     SnapshotInfo,
     StepResult,
+    EmbeddingResult,
+    EncoderTrainer,
     Trainer,
+    TrainerSession,
     TrainerEndpoint,
     masked_mean,
 )
@@ -226,6 +230,7 @@ StableReinforce = losses.StableReinforce
 Lora = adapters.LoRA
 
 __all__ = [
+    "Benchmark",
     "Audio",
     "Batch",
     "CompactionResult",
@@ -301,7 +306,10 @@ __all__ = [
     "SaveStateResult",
     "StableReinforce",
     "StepResult",
+    "EmbeddingResult",
+    "EncoderTrainer",
     "Trainer",
+    "TrainerSession",
     "TrainerOpError",
     "masked_mean",
     "APIConnectionError",
@@ -441,6 +449,7 @@ __all__ = [
     "SandboxTimeoutError",
     "init_harbor_task",
     "load_harbor",
+    "load_tasks",
     "sandboxes",
     "swebench_to_harbor",
     "Answers",

@@ -320,6 +320,14 @@ fn direct_plan_supports_the_local_alias_and_rejects_nf4_on_cpu() {
         human.contains("cpu") && human.contains("Cloud estimate"),
         "{human}"
     );
+    let linked = grad(&home)
+        .args(cli.get_args())
+        .args(["--project", "ablations", "--json"])
+        .output()
+        .unwrap();
+    assert!(linked.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&linked.stdout).unwrap();
+    assert_eq!(json["data"]["project"], "ablations");
     let nf4 = cli.arg("--qlora").output().unwrap();
     assert!(!nf4.status.success());
     assert!(

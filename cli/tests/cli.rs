@@ -49,6 +49,7 @@ impl Sandbox {
             .env("GRAD_RETRY_BASE_MS", "1")
             .env("GRAD_TELEMETRY_DISABLED", "1")
             .env_remove("GRADIATED_PROFILE")
+            .env_remove("GRAD_PROJECT")
             .env_remove("GRADIATED_API_KEY")
             .env_remove("GRADIATED_BASE_URL")
             .env_remove("GRAD_PORT")
@@ -554,7 +555,7 @@ fn help_is_concise_and_every_command_has_help() {
     for cmd in [
         vec!["login"],
         vec!["train"],
-        vec!["import"],
+        vec!["datasets", "import", "file"],
         vec!["eval"],
         vec!["local", "up"],
         vec!["artifacts", "download"],
@@ -633,14 +634,7 @@ fn completion_scripts_for_every_shell() {
 #[test]
 fn every_show_one_command_answers_to_get() {
     let sb = Sandbox::new("get-alias");
-    for group in [
-        "runs",
-        "artifacts",
-        "eval",
-        "imports",
-        "sources",
-        "datasets",
-    ] {
+    for group in ["runs", "artifacts", "eval", "sources", "datasets"] {
         let r = run(sb.grad(None), &[group, "get", "--help"]);
         expect(&r, 0);
     }
@@ -1920,7 +1914,13 @@ fn runs_commands() {
     assert!(r.stdout.contains("ckpt_1"));
     let r = run(
         sb.grad(u),
-        &["runs", "promote", "ckpt_1", "--name", "support-router"],
+        &[
+            "checkpoints",
+            "promote",
+            "ckpt_1",
+            "--name",
+            "support-router",
+        ],
     );
     expect(&r, 0);
     assert!(r.stdout.contains("support-router@2026-11-26-1"));
@@ -2062,7 +2062,14 @@ fn reimporting_the_same_file_says_nothing_new_was_added() {
     std::fs::write(sb.path("t.jsonl"), "{}\n").unwrap();
     let r = run(
         sb.grad(Some(&srv.url)),
-        &["import", "./t.jsonl", "--dataset", "support-prod"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./t.jsonl",
+            "--dataset",
+            "support-prod",
+        ],
     );
     expect(&r, 0);
     assert!(
@@ -2229,7 +2236,9 @@ fn import_uploads_streams_and_waits() {
     let r = run(
         sb.grad(Some(&srv.url)),
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--dataset",
             "support-prod",
@@ -2254,7 +2263,9 @@ fn import_uploads_streams_and_waits() {
     let r = run(
         sb.grad(Some(&srv.url)),
         &[
+            "datasets",
             "import",
+            "file",
             "./support_traces.jsonl",
             "--format",
             "otel",
@@ -2274,15 +2285,16 @@ fn import_uploads_streams_and_waits() {
     assert!(imp["source"].get("format").is_none());
     let r = run(
         sb.grad(Some(&srv.url)),
-        &["import", "./missing.jsonl", "--dataset", "x"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            "./missing.jsonl",
+            "--dataset",
+            "x",
+        ],
     );
     expect(&r, 2);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "list"]);
-    expect(&r, 0);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "status", "imp_1"]);
-    expect(&r, 0);
-    let r = run(sb.grad(Some(&srv.url)), &["imports", "wait", "imp_1"]);
-    expect(&r, 0);
     let r = run(sb.grad(Some(&srv.url)), &["datasets", "imports", "list"]);
     expect(&r, 0);
     let r = run(
@@ -2359,6 +2371,7 @@ fn datasets_commands() {
     let r = run(
         sb.grad(u),
         &[
+            "datasets",
             "render",
             "support-sft",
             "--model",
@@ -2369,7 +2382,10 @@ fn datasets_commands() {
     );
     expect(&r, 0);
     assert!(r.stdout.contains("TRAIN │ hello"), "{}", r.stdout);
-    let r = run(sb.grad(u), &["render", "support-sft", "--thinking", "off"]);
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "support-sft", "--thinking", "off"],
+    );
     expect(&r, 0);
     assert_eq!(
         srv.last("POST", "/v1/datasets/support-sft/render")
@@ -2377,7 +2393,10 @@ fn datasets_commands() {
             .json()["thinking"],
         "off"
     );
-    let r = run(sb.grad(u), &["render", "support-sft", "--limit", "99"]);
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "support-sft", "--limit", "99"],
+    );
     expect(&r, 2);
     let r = run(
         sb.grad(u),
@@ -3291,7 +3310,10 @@ fn source_repair_replay_and_feedback_counts() {
         json!({"full": false, "replay": true})
     );
 
-    let r = run(sb.grad(url), &["imports", "get", "imp_feedback"]);
+    let r = run(
+        sb.grad(url),
+        &["datasets", "imports", "get", "imp_feedback"],
+    );
     expect(&r, 0);
     assert!(r.stdout.contains("0 new, 1 updated (version 3)"));
     assert!(r.stdout.contains("0 traces, 1 scores"));
@@ -3432,7 +3454,7 @@ fn source_sync_wait_waits_for_its_job_and_points_at_follow_up_syncs() {
     expect(&r, 0);
     let warning = r.json()["warnings"][0].as_str().unwrap().to_string();
     assert!(warning.contains("repeat the same command"), "{warning}");
-    let r = run(sb.grad(url), &["imports", "get", "imp_d"]);
+    let r = run(sb.grad(url), &["datasets", "imports", "get", "imp_d"]);
     expect(&r, 0);
     assert!(
         r.stdout.contains("3 records wait for their trace content"),
@@ -3656,14 +3678,52 @@ fn hf_import_with_an_integration_sends_its_name() {
 // ---------------------------------------------------------------- artifacts & serving
 
 #[test]
+fn artifacts_download_omits_unspecified_serving_settings() {
+    let bundle = mock::bundle_with(&[("adapter_config.json", b"{}")], None, |m| {
+        m.insert("base_model_ref".into(), "legacy/base".into());
+        m.insert("base_model_revision".into(), serde_json::Value::Null);
+    });
+    let srv = MockServer::start(move |_| {
+        Reply::bytes(
+            200,
+            vec![("x-artifact-sha256", mock::sha256_hex(&bundle))],
+            bundle.clone(),
+        )
+    });
+    let sb = Sandbox::new("download-legacy");
+    let r = run(
+        sb.grad(Some(&srv.url)),
+        &["artifacts", "download", "legacy", "--output", "adapter"],
+    );
+    expect(&r, 0);
+    assert!(r
+        .stdout
+        .contains("vllm serve legacy/base \\\n    --enable-lora"));
+    assert!(r
+        .stdout
+        .trim_end()
+        .ends_with("--lora-modules legacy=adapter"));
+    assert!(!r.stdout.contains("--default-chat-template-kwargs"));
+}
+
+#[test]
 fn artifacts_download_extracts_a_verified_peft_directory() {
-    let bundle = mock::bundle(&[
-        (
-            "adapter_config.json",
-            b"{\"peft_type\": \"LORA\", \"r\": 64}",
-        ),
-        ("adapter_model.safetensors", &[1u8; 4096]),
-    ]);
+    let bundle = mock::bundle_with(
+        &[
+            (
+                "adapter_config.json",
+                b"{\"peft_type\": \"LORA\", \"r\": 64}",
+            ),
+            ("adapter_model.safetensors", &[1u8; 4096]),
+        ],
+        None,
+        |m| {
+            m.insert("base_model".into(), "qwen/qwen3-8b".into());
+            m.insert("base_model_repo".into(), "Qwen/Qwen3-8B".into());
+            m.insert("base_model_revision".into(), "a".repeat(40).into());
+            m.insert("thinking".into(), "off".into());
+        },
+    );
     let sha = mock::sha256_hex(&bundle);
     let b2 = bundle.clone();
     let srv = MockServer::start(move |r| {
@@ -3716,12 +3776,18 @@ fn artifacts_download_extracts_a_verified_peft_directory() {
         expect(&exported, 0);
         assert!(exported.stdout.contains("export  adapter"));
     }
-    // vLLM refuses an adapter above --max-lora-rank (default 16): the hint carries its rank.
-    assert!(
-        r.stdout
-            .contains("--enable-lora --max-lora-rank 64 --lora-modules fast-diff-merge="),
-        "{}",
-        r.stdout
+    let (_, command) = r.stdout.split_once("\nServe it:\n").unwrap();
+    assert_eq!(
+        command.trim_end(),
+        format!(
+            r#"  vllm serve Qwen/Qwen3-8B \
+    --revision {} \
+    --enable-lora \
+    --max-lora-rank 64 \
+    --lora-modules fast-diff-merge=./fast-diff-merge \
+    --default-chat-template-kwargs '{{"enable_thinking":false}}'"#,
+            "a".repeat(40)
+        )
     );
     // Second time: refuses the non-empty directory (exit 2) unless --force.
     let r = run(
@@ -4756,8 +4822,8 @@ fn ui_and_view_open_exactly_the_cloud_console_links_the_server_returns() {
     for (args, tail) in [
         (vec!["ui"], "home"),
         (vec!["runs", "view", "run_1"], "r/run_1"),
-        (vec!["run", "view", "support-sft"], "r/run_2"),
-        (vec!["run", "view", "grpo-math"], "t/trn_7"),
+        (vec!["runs", "view", "support-sft"], "r/run_2"),
+        (vec!["runs", "view", "grpo-math"], "t/trn_7"),
         (vec!["datasets", "view", "support-prod"], "d/support-prod"),
         (vec!["eval", "view", "sql"], "e/eval_1"),
         (vec!["evals", "view", "eval_1"], "e/eval_1"),
@@ -4982,6 +5048,85 @@ fn latest_api(variant: &'static str) -> MockServer {
         ])),
         _ => Reply::problem(404, "not_found", "no route"),
     })
+}
+
+#[test]
+fn view_latest_respects_the_linked_project_for_both_run_kinds() {
+    let sb = Sandbox::new("view-project");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/whoami" => Reply::json(
+            200,
+            json!({"workspace_id":"ws_cli", "auth_kind":"api_key", "deployment_mode":"self-hosted"}),
+        ),
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp"}]})),
+        "/v1/runs" | "/v1/trainers" => {
+            let mut row = if r.path() == "/v1/runs" {
+                run_obj("run_1", "managed", "running")
+            } else {
+                trainer_obj("trn_2", "interactive", "ready")
+            };
+            row["project_id"] = if r.query().contains("project_id=p") {
+                "p"
+            } else {
+                "other"
+            }
+            .into();
+            row["created_at"] = if r.path() == "/v1/runs" {
+                "2026-12-01T00:00:00Z"
+            } else {
+                "2026-12-02T00:00:00Z"
+            }
+            .into();
+            Reply::json(200, json!({"data":[row], "next_cursor":null}))
+        }
+        _ => Reply::problem(404, "not_found", "no route"),
+    });
+    let mut cmd = sb.grad(Some(&srv.url));
+    cmd.env("GRAD_PROJECT", "exp");
+    let result = run(cmd, &["runs", "view", "latest", "--no-open", "--json"]);
+    expect(&result, 0);
+    assert!(result.json()["data"]["url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/trainers/trn_2"));
+}
+
+#[test]
+fn view_latest_distinguishes_empty_projects_from_unsupported_filters() {
+    let sb = Sandbox::new("view-project-fallback");
+    for empty in [true, false] {
+        let srv = MockServer::start(move |r| match r.path() {
+            "/v1/whoami" => Reply::json(
+                200,
+                json!({"workspace_id":"ws_cli", "auth_kind":"api_key", "deployment_mode":"self-hosted"}),
+            ),
+            "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp"}]})),
+            "/v1/runs" if !r.query().contains("project_id=p") => {
+                let mut row = run_obj("run_newest", "managed", "running");
+                row["created_at"] = "2026-12-03T00:00:00Z".into();
+                Reply::json(200, json!({"data":[row], "next_cursor":null}))
+            }
+            "/v1/trainers" if !empty => {
+                let mut row = trainer_obj("trn_other", "interactive", "ready");
+                row["created_at"] = "2026-12-01T00:00:00Z".into();
+                Reply::json(200, json!({"data":[row], "next_cursor":null}))
+            }
+            "/v1/runs" | "/v1/trainers" => Reply::json(200, json!({"data":[], "next_cursor":null})),
+            _ => Reply::problem(404, "not_found", "no route"),
+        });
+        let mut cmd = sb.grad(Some(&srv.url));
+        cmd.env("GRAD_PROJECT", "exp");
+        let result = run(cmd, &["runs", "view", "latest", "--no-open"]);
+        if empty {
+            expect(&result, 4);
+            assert!(result.stderr.contains("selected project"));
+            assert!(result.stderr.contains("--all-projects"));
+        } else {
+            expect(&result, 0);
+            assert!(result.stderr.contains("did not honor the project filter"));
+            assert!(result.stdout.contains("/runs/run_newest"));
+        }
+    }
 }
 
 #[test]
@@ -5305,12 +5450,15 @@ fn parity_requests_match_the_shared_fixture() {
             | "/v1/runs/counts"
                 if case["method"] == "GET" =>
             {
-                let (group, verb) = match path {
-                    "/v1/evals" => ("eval", "list"),
-                    "/v1/runs/counts" => ("runs", "counts"),
-                    p => (&p[4..], "list"),
-                };
-                let mut a: Vec<String> = vec![group.into(), verb.into()];
+                let mut a: Vec<String> = match path {
+                    "/v1/evals" => vec!["eval", "list"],
+                    "/v1/imports" => vec!["datasets", "imports", "list"],
+                    "/v1/runs/counts" => vec!["runs", "counts"],
+                    p => vec![&p[4..], "list"],
+                }
+                .into_iter()
+                .map(String::from)
+                .collect();
                 for (key, flag) in [
                     ("status", "--status"),
                     ("q", "--search"),
@@ -6881,8 +7029,11 @@ fn standardized_verbs_commands_and_aliases() {
         "good-view"
     );
 
-    // 5. imports get, artifacts get / get-import / wait-import, sources create / get / delete, trainers get, usage summary, config get
-    expect(&run(sb.grad(u), &["imports", "get", "imp_1"]), 0);
+    // 5. datasets imports get, artifacts get / get-import / wait-import, sources create / get / delete, trainers get, usage summary, config get
+    expect(
+        &run(sb.grad(u), &["datasets", "imports", "get", "imp_1"]),
+        0,
+    );
     expect(&run(sb.grad(u), &["artifacts", "get", "art_1"]), 0);
     expect(
         &run(
@@ -7432,13 +7583,20 @@ fn datasets_delete_and_s3_403_has_no_bogus_scope_hint() {
     expect(&r, 5);
     assert!(r.stderr.contains("run_1"), "{}", r.stderr);
 
-    // 3. Presigned S3 403 XML during `grad import` does NOT show the bogus API-key scope hint
+    // 3. Presigned S3 403 XML during `grad datasets import file` does NOT show the bogus API-key scope hint
     //    and does NOT exit with EXIT_AUTH (3).
     let file = sb.path("sample.jsonl");
     std::fs::write(&file, "{\"messages\":[]}\n").unwrap();
     let r = run(
         sb.grad(u),
-        &["import", file.to_str().unwrap(), "--dataset", "s3-test"],
+        &[
+            "datasets",
+            "import",
+            "file",
+            file.to_str().unwrap(),
+            "--dataset",
+            "s3-test",
+        ],
     );
     expect(&r, 1);
     assert!(
@@ -7589,8 +7747,11 @@ fn cli_polish_render_usage_help_models_integrations_and_hf_config_hint() {
         help.stdout
     );
 
-    // 2. `grad render --preserve-thinking` sends preserve_thinking=true and prefixes TRAIN on EVERY line.
-    let r = run(sb.grad(u), &["render", "demo", "--preserve-thinking"]);
+    // 2. `grad datasets render --preserve-thinking` sends preserve_thinking=true and prefixes TRAIN on EVERY line.
+    let r = run(
+        sb.grad(u),
+        &["datasets", "render", "demo", "--preserve-thinking"],
+    );
     expect(&r, 0);
     assert!(r.stdout.contains("TRAIN │ line one"), "{}", r.stdout);
     assert!(r.stdout.contains("TRAIN │ line two"), "{}", r.stdout);
@@ -8285,4 +8446,557 @@ fn check_compares_a_schema_or_candidates_with_the_deployed_version() {
         &["check", "router", "--candidates", "a/m,c/m"],
     );
     expect(&r, 5);
+}
+
+#[test]
+fn workspace_project_cli() {
+    let sb = Sandbox::new("projects");
+    let srv = MockServer::start(|r| {
+        let project = json!({"id":"p","name":"exp-a"});
+        match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/projects") if r.query().contains("name=default-project") => Reply::json(
+                200,
+                json!({"projects":[{"id":"d","name":"default-project"}]}),
+            ),
+            ("GET", "/v1/projects") if r.query().contains("name=archive") => {
+                Reply::json(200, json!({"projects":[{"id":"a","name":"archive"}]}))
+            }
+            ("GET", "/v1/projects") if r.query().contains("name=exp-a") => {
+                Reply::json(200, json!({"projects":[project]}))
+            }
+            ("GET", "/v1/projects") => Reply::json(
+                200,
+                json!({"projects":[project, {"id":"d","name":"default-project"}]}),
+            ),
+            ("POST", "/v1/projects") => Reply::json(201, project),
+            ("PUT", "/v1/run-projects/run_1") => Reply::json(200, json!({"project":"exp-a"})),
+            ("GET", "/v1/trainers") => Reply::json(200, json!({"data":[], "next_cursor":"tc"})),
+            ("GET", "/v1/runs") => {
+                let mut first = run_obj("run_1", "first", "queued");
+                first["project_id"] = "p".into();
+                let mut second = run_obj("run_2", "second", "queued");
+                second["project_id"] = "d".into();
+                let rows = if r.query().contains("project_id=p") {
+                    vec![first]
+                } else if r.query().contains("project_id=a") {
+                    vec![]
+                } else if r.query().contains("project_id=d") {
+                    vec![second]
+                } else {
+                    vec![first, second]
+                };
+                Reply::json(200, json!({"data":rows,"next_cursor":null}))
+            }
+            _ => handler(r),
+        }
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    let projects = run(grad(), &["--json", "projects", "list"]);
+    expect(&projects, 0);
+    assert_eq!(projects.json()["data"][1]["id"], "d");
+    for invalid in ["Exp A", "UPPER", "trial_1", "a--b", "ends-", " foo "] {
+        expect(&run(grad(), &["projects", "create", invalid]), 2);
+    }
+    assert_eq!(srv.count("POST", "/v1/projects"), 0);
+    let create = run(grad(), &["projects", "create", "exp-a", "--link"]);
+    expect(&create, 0);
+    assert!(srv
+        .last("POST", "/v1/projects")
+        .unwrap()
+        .header("idempotency-key")
+        .is_none());
+    let path = sb.path("grad.toml");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[project]\nname = \"exp-a\"\n"
+    );
+    std::fs::write(&path, "[tool]\nother=true\n").unwrap();
+    expect(&run(grad(), &["projects", "create", "exp-a", "--link"]), 0);
+    let linked = std::fs::read_to_string(&path).unwrap();
+    assert!(linked.contains("other=true"));
+    assert!(linked.contains("name = \"exp-a\""));
+    for existing in [
+        "[tool]\nother=true",
+        "[project]\ndescription='keep'",
+        "project = { description = 'keep' }",
+    ] {
+        std::fs::write(&path, existing).unwrap();
+        expect(&run(grad(), &["projects", "link", "exp-a"]), 0);
+        let doc = std::fs::read_to_string(&path)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(doc["project"]["name"].as_str(), Some("exp-a"));
+        assert!(doc.contains_key("tool") || doc["project"]["description"].as_str() == Some("keep"));
+    }
+    for broken in ["not toml", "project = false", "[project]\nname = 1"] {
+        std::fs::write(&path, broken).unwrap();
+        assert_ne!(
+            run(grad(), &["projects", "create", "exp-a", "--link"]).code,
+            0
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+    assert_eq!(srv.count("POST", "/v1/projects"), 2);
+    std::fs::write(&path, "[project]\nname = 'B'\ndescription = 'keep this'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    expect(&run(grad(), &["projects", "link", "exp-a"]), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+    }
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("keep this"));
+    let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
+    let planned = |project| {
+        run(
+            grad(),
+            &[&train[..], &["--plan", "--project", project]].concat(),
+        )
+    };
+    expect(
+        &run(
+            grad(),
+            &[
+                &["runs", "plan", "--project", "default-project"][..],
+                &train[1..],
+            ]
+            .concat(),
+        ),
+        0,
+    );
+    assert_eq!(
+        srv.last("POST", "/v1/runs/plan").unwrap().json()["project"],
+        "default-project"
+    );
+    expect(&planned("default-project"), 0);
+    assert_eq!(
+        srv.last("POST", "/v1/runs/plan").unwrap().json()["project"],
+        "default-project"
+    );
+    assert!(planned("unknown").stderr.contains("not found"));
+    assert_eq!(srv.count("POST", "/v1/runs/plan"), 2);
+    expect(&run(grad(), &train), 0);
+    assert_eq!(
+        srv.last("POST", "/v1/runs").unwrap().json()["project"],
+        "exp-a"
+    );
+    assert_eq!(srv.count("PUT", "/v1/run-projects/run_1"), 0);
+    expect(&run(grad(), &["projects", "move", "run_1", "exp-a"]), 0);
+    assert_eq!(
+        srv.last("PUT", "/v1/run-projects/run_1").unwrap().json(),
+        json!({"project":"exp-a"})
+    );
+    for (flags, hint) in [
+        (vec!["--project", "exp-a"], "--project exp-a"),
+        (vec!["--project=archive"], "--project archive"),
+        (vec!["--all-projects"], "--all-projects"),
+    ] {
+        let listing = run(grad(), &[vec!["runs", "list"], flags].concat());
+        expect(&listing, 0);
+        assert!(
+            listing.stderr.contains(&format!("--cursor tc {hint}")),
+            "{}",
+            listing.stderr
+        );
+    }
+    let page = run(grad(), &["--json", "runs", "list", "--kind", "managed"]);
+    expect(&page, 0);
+    assert_eq!(page.json()["data"]["data"].as_array().unwrap().len(), 1);
+    let default = run(
+        grad(),
+        &[
+            "--json",
+            "runs",
+            "list",
+            "--kind",
+            "managed",
+            "--project",
+            "default-project",
+        ],
+    );
+    expect(&default, 0);
+    assert_eq!(default.json()["data"]["data"][0]["id"], "run_2");
+    let all = run(
+        grad(),
+        &[
+            "--json",
+            "runs",
+            "list",
+            "--kind",
+            "managed",
+            "--all-projects",
+        ],
+    );
+    assert_eq!(all.json()["data"]["data"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn workspace_project_page_hints_keep_the_effective_scope() {
+    let sb = Sandbox::new("projects-pages");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" if r.query().contains("name=missing") => {
+            Reply::json(200, json!({"projects":[]}))
+        }
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp-a"}]})),
+        "/v1/runs" | "/v1/trainers" => {
+            let mut item = if r.path() == "/v1/runs" {
+                run_obj("run_1", "first", "queued")
+            } else {
+                trainer_obj("trn_1", "first", "ready")
+            };
+            item["project_id"] = "p".into();
+            Reply::json(200, json!({"data":[item],"next_cursor":"page2"}))
+        }
+        _ => handler(r),
+    });
+
+    for kind in ["managed", "interactive"] {
+        for (link, extra, hint) in [
+            ("exp-a", vec![], "--project exp-a"),
+            ("exp-a", vec!["--all-projects"], "--all-projects"),
+            ("missing", vec![], "--all-projects"),
+            ("Default project", vec![], "--all-projects"),
+            (" exp-a ", vec![], "--project exp-a"),
+            ("missing", vec!["--project", "exp-a"], "--project exp-a"),
+        ] {
+            let mut cmd = sb.grad(Some(&srv.url));
+            cmd.env("GRAD_PROJECT", link);
+            let result = run(cmd, &[vec!["runs", "list", "--kind", kind], extra].concat());
+            expect(&result, 0);
+            assert!(
+                result
+                    .stderr
+                    .contains(&format!("more: --cursor page2 {hint}")),
+                "{kind} {link}: {}",
+                result.stderr
+            );
+        }
+    }
+}
+
+#[test]
+fn workspace_project_move_uses_the_server_resolved_name() {
+    let sb = Sandbox::new("projects-move");
+    let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
+        ("PUT", "/v1/run-projects/trn_1") => Reply::json(200, json!({"project":"exp-a"})),
+        _ => handler(r),
+    });
+    let result = run(
+        sb.grad(Some(&srv.url)),
+        &["--json", "projects", "move", "trn_1", "exp-a"],
+    );
+    expect(&result, 0);
+    assert_eq!(srv.count("GET", "/v1/projects"), 0);
+    assert_eq!(
+        srv.last("PUT", "/v1/run-projects/trn_1").unwrap().json(),
+        json!({"project":"exp-a"})
+    );
+    assert_eq!(result.json()["data"]["project"], "exp-a");
+}
+
+#[test]
+fn workspace_project_discovery_stops_at_home() {
+    let sb = Sandbox::new("projects-home");
+    let home = sb.path("home");
+    let child = home.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='outer'").unwrap();
+    let current = || {
+        let mut cmd = sb.grad(None);
+        cmd.current_dir(&child)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env_remove("GRAD_PROJECT");
+        run(cmd, &["projects", "current"]).stdout.trim().to_owned()
+    };
+    assert_eq!(current(), "No project configured.");
+    std::fs::write(home.join("grad.toml"), "[project]\nname='mine'").unwrap();
+    assert_eq!(current(), "mine");
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_project_discovery_skips_shared_temp_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = Sandbox::new("projects-shared");
+    let shared = sb.path("shared");
+    let child = shared.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    std::fs::write(shared.join("grad.toml"), "[project]\nname='unrelated'").unwrap();
+    let mut cmd = sb.grad(None);
+    cmd.current_dir(&child).env_remove("GRAD_PROJECT");
+    let result = run(cmd, &["projects", "current"]);
+    expect(&result, 0);
+    assert_eq!(result.stdout.trim(), "No project configured.");
+}
+
+#[test]
+fn workspace_project_legacy_server() {
+    let sb = Sandbox::new("projects-legacy");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" => Reply::problem(404, "not_found", "Old server"),
+        "/v1/runs" if r.method == "GET" => Reply::json(
+            200,
+            json!({"data":[run_obj("run_1","first","queued")],"next_cursor":null}),
+        ),
+        _ => handler(r),
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='linked'").unwrap();
+    let result = run(grad(), &["--json", "runs", "list", "--kind", "managed"]);
+    expect(&result, 0);
+    assert_eq!(result.json()["data"]["data"][0]["id"], "run_1");
+    assert!(result.json()["warnings"]
+        .to_string()
+        .contains("Showing all runs"));
+    let explicit = run(grad(), &["runs", "list", "--project", "linked"]);
+    assert_ne!(explicit.code, 0);
+    let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
+    for (flags, path) in [(&["--plan"][..], "/v1/runs/plan"), (&[][..], "/v1/runs")] {
+        let args = [&train[..], flags].concat();
+        let mut legacy = grad();
+        legacy.env("GRAD_ALLOW_LEGACY_PROJECTS", "1");
+        let implicit = run(legacy, &args);
+        expect(&implicit, 0);
+        assert!(implicit.stderr.contains("does not support projects"));
+        assert!(srv
+            .last("POST", path)
+            .unwrap()
+            .json()
+            .get("project")
+            .is_none());
+        let explicit = run(grad(), &[&args[..], &["--project", "linked"]].concat());
+        assert_ne!(explicit.code, 0);
+        assert_eq!(srv.count("POST", path), 1);
+        let mut mixed = grad();
+        mixed.env_remove("GRAD_ALLOW_LEGACY_PROJECTS");
+        let result = run(mixed, &args);
+        expect(&result, 0);
+        assert!(result.stderr.contains("GRAD_ALLOW_LEGACY_PROJECTS=1"));
+        assert_eq!(srv.last("POST", path).unwrap().json()["project"], "linked");
+    }
+}
+
+#[test]
+fn workspace_project_unreadable_parent_stops_discovery() {
+    let sb = Sandbox::new("projects-parent");
+    let child = sb.path("parent/child");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='outer'").unwrap();
+    std::fs::write(sb.path("parent/grad.toml"), [0xff]).unwrap();
+    let mut cmd = sb.grad(None);
+    cmd.current_dir(&child).env_remove("GRAD_PROJECT");
+    let result = run(cmd, &["projects", "current"]);
+    expect(&result, 0);
+    assert!(result.stderr.contains("Stopping project discovery"));
+    assert_eq!(result.stdout.trim(), "No project configured.");
+    let srv = MockServer::start(handler);
+    std::fs::write(child.join("train.py"), "print('unexpected execution')").unwrap();
+    let train = ["train", "--dataset", "d", "--name", "n", "--recipe", "sft"];
+    for args in [
+        train.to_vec(),
+        [&train[..], &["--plan"]].concat(),
+        vec!["run", "train.py"],
+    ] {
+        let mut cmd = sb.grad(Some(&srv.url));
+        cmd.current_dir(&child).env_remove("GRAD_PROJECT");
+        let result = run(cmd, &args);
+        assert_ne!(result.code, 0);
+        assert!(result.stderr.contains("Cannot read"), "{}", result.stderr);
+    }
+    assert_eq!(srv.count("POST", "/v1/runs"), 0);
+    assert_eq!(srv.count("POST", "/v1/runs/plan"), 0);
+    let mut cmd = sb.grad(None);
+    cmd.current_dir(&child).env("GRAD_PROJECT", "override");
+    assert_eq!(run(cmd, &["projects", "current"]).stdout.trim(), "override");
+}
+
+#[test]
+fn workspace_project_detects_unfiltered_pages() {
+    let sb = Sandbox::new("projects-filter-ignored");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp"}]})),
+        "/v1/runs" => Reply::json(
+            200,
+            json!({"data":[run_obj("run_1","first","queued")],"next_cursor":"bad"}),
+        ),
+        "/v1/trainers" => {
+            let mut trainer = trainer_obj("trn_1", "other", "ready");
+            trainer["project_id"] = "other".into();
+            Reply::json(200, json!({"data":[trainer],"next_cursor":null}))
+        }
+        _ => handler(r),
+    });
+    for kind in ["managed", "interactive"] {
+        let result = run(
+            sb.grad(Some(&srv.url)),
+            &["runs", "list", "--kind", kind, "--project", "exp"],
+        );
+        assert_ne!(result.code, 0);
+        assert!(
+            result.stderr.contains("did not honor the project filter"),
+            "{}",
+            result.stderr
+        );
+        let mut linked = sb.grad(Some(&srv.url));
+        linked.env("GRAD_PROJECT", "exp");
+        let result = run(linked, &["runs", "list", "--kind", kind]);
+        expect(&result, 0);
+        assert!(result.stderr.contains("Showing all runs"));
+        let path = if kind == "managed" {
+            "/v1/runs"
+        } else {
+            "/v1/trainers"
+        };
+        assert!(!srv
+            .last("GET", path)
+            .unwrap()
+            .query()
+            .contains("project_id"));
+    }
+}
+
+#[test]
+fn workspace_project_missing_link_only_falls_back_when_listing() {
+    let sb = Sandbox::new("projects-missing");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" => Reply::json(200, json!({"projects":[], "matched_name":"linked"})),
+        "/v1/runs" if r.method == "GET" => Reply::json(
+            200,
+            json!({"data":[run_obj("run_1","first","queued")],"next_cursor":null}),
+        ),
+        _ => handler(r),
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='linked'").unwrap();
+    let result = run(grad(), &["--json", "runs", "list", "--kind", "managed"]);
+    expect(&result, 0);
+    assert_eq!(result.json()["data"]["data"][0]["id"], "run_1");
+    assert!(result.json()["warnings"]
+        .to_string()
+        .contains("Showing all runs"));
+    assert_ne!(
+        run(grad(), &["runs", "list", "--project", "linked"]).code,
+        0
+    );
+    assert_ne!(
+        run(
+            grad(),
+            &["train", "--dataset", "d", "--name", "n", "--recipe", "sft"]
+        )
+        .code,
+        0
+    );
+}
+
+#[test]
+fn workspace_project_server_name_matching() {
+    let sb = Sandbox::new("projects-filter");
+    let srv = MockServer::start(|r| {
+        let project = json!({"id":"p","name":"exp-a"});
+        if r.query().contains("name=exp-a") {
+            Reply::json(200, json!({"projects":[project], "matched_name":"exp-a"}))
+        } else {
+            Reply::json(200, json!({"projects":[project]}))
+        }
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    assert_ne!(run(grad(), &["projects", "link", "typo"]).code, 0);
+    assert!(!sb.path("grad.toml").exists());
+    expect(&run(grad(), &["projects", "link", "exp-a"]), 0);
+    assert_eq!(run(grad(), &["projects", "current"]).stdout.trim(), "exp-a");
+}
+
+#[test]
+fn workspace_project_discovery() {
+    let sb = Sandbox::new("project-root");
+    let nested = sb.path("repo/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='outside'").unwrap();
+    std::fs::write(sb.path("repo/.git"), "gitdir: ../elsewhere").unwrap();
+    let current = || {
+        let mut cmd = sb.grad(None);
+        cmd.current_dir(&nested).env_remove("GRAD_PROJECT");
+        run(cmd, &["projects", "current"]).stdout.trim().to_owned()
+    };
+    assert_eq!(current(), "No project configured.");
+    std::fs::write(sb.path("repo/grad.toml"), "[project]\nname='repo'").unwrap();
+    assert_eq!(current(), "repo");
+    std::fs::write(
+        nested.join("grad.toml"),
+        "[project]\nname='Default project'",
+    )
+    .unwrap();
+    assert_eq!(current(), "Default project");
+    std::fs::write(nested.join("train.py"), "").unwrap();
+    let mut submit = sb.grad(None);
+    submit.current_dir(&nested).env_remove("GRAD_PROJECT");
+    let invalid = run(submit, &["run", "train.py"]);
+    assert!(invalid.stderr.contains("lowercase"), "{}", invalid.stderr);
+    std::fs::remove_file(nested.join("grad.toml")).unwrap();
+
+    let mut blank = sb.grad(None);
+    blank.current_dir(&nested).env("GRAD_PROJECT", "  ");
+    assert_eq!(run(blank, &["projects", "current"]).stdout.trim(), "repo");
+    for text in [
+        "[tool]\nother=true",
+        "[project]",
+        "not toml",
+        "# project settings\nnot toml",
+    ] {
+        std::fs::write(nested.join("grad.toml"), text).unwrap();
+        assert_eq!(current(), "repo");
+    }
+    for text in [
+        "[project",
+        "[[project]]\nname=invalid",
+        "[project]\nname=123",
+        "[project]\nname='unfinished",
+        "[ 'project' ]\nname='unfinished",
+        "project.name='unfinished",
+    ] {
+        std::fs::write(nested.join("grad.toml"), text).unwrap();
+        let mut invalid = sb.grad(None);
+        invalid.current_dir(&nested).env_remove("GRAD_PROJECT");
+        assert_ne!(run(invalid, &["projects", "current"]).code, 0);
+    }
+    std::fs::remove_file(nested.join("grad.toml")).unwrap();
+    std::fs::create_dir(nested.join("grad.toml")).unwrap();
+    assert_eq!(current(), "repo");
+    std::fs::remove_dir(nested.join("grad.toml")).unwrap();
+    std::fs::write(nested.join("grad.toml"), "[project]\nname='inner'").unwrap();
+    assert_eq!(current(), "inner");
+    std::fs::write(
+        nested.join("a.py"),
+        "import os\nprint(os.environ['GRAD_PROJECT'])",
+    )
+    .unwrap();
+    let script = |args: &[&str]| {
+        let mut cmd = sb.grad(None);
+        cmd.env_remove("GRAD_PROJECT").env(
+            "GRAD_PYTHON",
+            if cfg!(windows) { "python" } else { "python3" },
+        );
+        let result = run(cmd, args);
+        expect(&result, 0);
+        result.stdout.trim().to_owned()
+    };
+    assert_eq!(script(&["run", "repo/nested/a.py"]), "inner");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("nested/a.py", sb.path("repo/shared.py")).unwrap();
+        assert_eq!(script(&["run", "repo/shared.py"]), "repo");
+    }
+    assert_eq!(
+        script(&["run", "--project", "override", "repo/nested/a.py"]),
+        "override"
+    );
 }

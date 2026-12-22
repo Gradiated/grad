@@ -58,6 +58,15 @@ Pass `grad.Extract()` to extract a verified PEFT directory (`adapter_config.json
 _, err := run.Download(ctx, "./sql-helper", grad.Extract())
 ```
 
+## Posting agent evaluation outputs
+
+Grad 0.8 checks the thinking settings used for each rollout. When calling
+`PostOutputs`, set `Thinking` and `PreserveThinking` on each output to the values
+actually used. Setting either field at creation pins both. Every output must
+then include both, even for `auto` and `false`. Missing or conflicting settings
+return `eval_settings_mismatch` (HTTP 422). Leave both unset at creation only
+for legacy workflows. Such evaluations cannot be paired with a pinned baseline.
+
 ## API overview
 
 | Service | Key methods |

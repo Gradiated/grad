@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.5.2
+  version: 0.7.1
   description: |
     On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
     bearer header containing a grad_ API key or a grada_ OAuth access token for
@@ -1097,6 +1097,16 @@ components:
           minimum: 1
           maximum: 256
           description: Maximum agent turns per rollout.
+        thinking:
+          type: string
+          enum:
+            - auto
+            - on
+            - off
+          description: Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline.
+        preserve_thinking:
+          type: boolean
+          description: Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields.
         reasoning_effort:
           $ref: "#/components/schemas/ReasoningEffort"
         fingerprint:
@@ -1932,6 +1942,8 @@ components:
                 - openbookqa
                 - commonsense_qa
                 - math500
+                - aime24
+                - aime25
                 - ifeval
               description: A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the
                 dataset default to its answer check.
@@ -2848,9 +2860,62 @@ components:
         - max_seq_len
         - truncation_side
         - estimation_method
+    Project:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+      required: [id, name]
+    ProjectList:
+      type: object
+      properties:
+        matched_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: The requested slug when Grad applied the name filter.
+        projects:
+          type: array
+          items:
+            $ref: "#/components/schemas/Project"
+      required: [projects]
+    CreateProjectRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+      required: [name]
+      additionalProperties: false
+    RunProject:
+      type: object
+      properties:
+        project:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+      required: [project]
+      additionalProperties: false
     PlanRunRequest:
       type: object
       properties:
+        project:
+          type:
+            - string
+            - "null"
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: Workspace project slug. Required when several projects exist.
         dataset:
           type: string
           minLength: 1
@@ -2995,7 +3060,7 @@ components:
           maximum: 4096
         temp:
           type: number
-          exclusiveMinimum: 0
+          minimum: 0.000001
         teacher:
           type: string
           minLength: 1
@@ -3326,7 +3391,7 @@ components:
                 - infonce
             temp:
               type: number
-              exclusiveMinimum: 0
+              minimum: 0.000001
           required:
             - kind
           additionalProperties: false
@@ -3427,6 +3492,10 @@ components:
     Run:
       type: object
       properties:
+        project_id:
+          type: string
+          minLength: 1
+          description: Project containing this run in its workspace.
         id:
           type: string
           minLength: 1
@@ -4951,6 +5020,27 @@ components:
         - total
         - data
         - next_cursor
+    EmbeddingExample:
+      type: object
+      properties:
+        positive:
+          type: string
+        baseline_positive:
+          type: string
+          description: The highest-ranked relevant document before training.
+        baseline_rank:
+          type: integer
+        rank:
+          type: integer
+        baseline_results:
+          type: array
+          items:
+            type: string
+        results:
+          type: array
+          items:
+            type: string
+      required: [positive, baseline_rank, rank, baseline_results, results]
     RunExample:
       type: object
       properties:
@@ -4983,6 +5073,8 @@ components:
           type: boolean
           default: false
           description: Messages were dropped or shortened to fit the bounds.
+        embedding:
+          $ref: "#/components/schemas/EmbeddingExample"
         router:
           $ref: "#/components/schemas/RouterExample"
         decision:
@@ -4992,7 +5084,7 @@ components:
         - record_id
         - fold
         - messages
-      description: "One held-out example with the trained model's prediction (router and decision runs), bounded in size: long
+      description: "One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long
         messages are shortened."
     ExampleMessage:
       type: object
@@ -5714,6 +5806,11 @@ components:
     ArtifactProvenance:
       type: object
       properties:
+        project_id:
+          type:
+            - string
+            - "null"
+          description: Project of the producing run or trainer at artifact creation. Unset for external models.
         source:
           type: string
           enum:
@@ -6246,6 +6343,8 @@ components:
               minLength: 1
             mode:
               $ref: "#/components/schemas/TrainerMode"
+            task:
+              $ref: "#/components/schemas/TrainerTask"
             adapter:
               type: object
               properties:
@@ -6253,16 +6352,19 @@ components:
                   type: string
                   enum:
                     - lora
+                    - encoder_full
                 rank:
                   type: integer
+                  minimum: 1
                 alpha:
                   type: integer
+                  minimum: 1
                 train_multimodal_projector:
                   type: boolean
+                pooling:
+                  type: string
               required:
                 - kind
-                - rank
-                - alpha
             idle_timeout_s:
               type: integer
               minimum: 1
@@ -6399,13 +6501,17 @@ components:
         - base
         - deltas
       description: A dataset version as Parquet segments for a worker to read and merge (docs/DATASET_STORAGE.md).
+    TrainerTask:
+      type: string
+      enum: [language, embedding]
+      description: The model operations available in this session, determined by the base model.
     TrainerMode:
       type: string
       enum:
         - train
         - sample
       default: train
-      description: "`train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no
+      description: "`train` (default): training and supported inference operations; `sample`: inference-only sampling session (no
         optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM)."
     ClaimJobRequest:
       type: object
@@ -6753,6 +6859,9 @@ components:
           type: object
           additionalProperties: {}
           default: {}
+          description: Free-form metadata stored on the checkpoint. Set `reason` to `emergency` (or `emergency`
+            to `true`) for a checkpoint saved because the worker's compute is being reclaimed;
+            `grad_checkpoints_total` counts it as an emergency checkpoint and every other one as periodic.
       required:
         - worker_id
         - attempt
@@ -7316,6 +7425,10 @@ components:
     Trainer:
       type: object
       properties:
+        project_id:
+          type: string
+          minLength: 1
+          description: Project containing this run in its workspace.
         id:
           type: string
           minLength: 1
@@ -7335,6 +7448,8 @@ components:
           description: Input modalities accepted by this trainer's base model (`text`, `image`, `audio`).
         mode:
           $ref: "#/components/schemas/TrainerMode"
+        task:
+          $ref: "#/components/schemas/TrainerTask"
         adapter:
           type: object
           properties:
@@ -7342,6 +7457,7 @@ components:
               type: string
               enum:
                 - lora
+                - encoder_full
             rank:
               type: integer
               minimum: 1
@@ -7350,10 +7466,10 @@ components:
               minimum: 1
             train_multimodal_projector:
               type: boolean
+            pooling:
+              type: string
           required:
             - kind
-            - rank
-            - alpha
         status:
           $ref: "#/components/schemas/TrainerStatus"
         step:
@@ -7654,7 +7770,7 @@ components:
         examples:
           type: array
           items: {}
-          description: "Completed router and decision runs: held-out examples with predictions (RunExample, bounded;
+          description: "Completed router, decision and embedding runs: held-out examples with predictions (RunExample, bounded;
             docs/RUN_REPORTS.md), served by GET /v1/runs/{id}/examples. Examples that don't match or exceed the bounds
             are dropped with a warning; they never fail the run."
         tokens_processed:
@@ -8474,6 +8590,16 @@ components:
     ClientEvalOutputInput:
       type: object
       properties:
+        thinking:
+          type: string
+          enum:
+            - auto
+            - on
+            - off
+          description: Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation.
+        preserve_thinking:
+          type: boolean
+          description: Whether previous thinking was retained. Required for pinned evaluations, even when false. Must match the evaluation.
         model:
           type: string
           minLength: 1
@@ -9323,21 +9449,33 @@ components:
       description: "Content-addressed image (<= 5 MiB: PNG, JPEG, WebP) or WAV audio (<= 10 MiB) upload. Also accepts raw
         binary bodies with Content-Type image/png, image/jpeg, image/webp, or audio/wav."
     CreateTrainerRequest:
+      description: Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter.
+        The preview adapter kind encoder_full also selects embedding.
       type: object
       properties:
+        project:
+          type:
+            - string
+            - "null"
+          minLength: 1
+          maxLength: 200
+          pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+          description: Workspace project slug. Required when several projects exist.
         model:
           type: string
           minLength: 1
           maxLength: 160
-          description: A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`.
+          description: A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`.
+        task:
+          $ref: "#/components/schemas/TrainerTask"
+          description: Require this task before creating or replaying a session.
         mode:
           $ref: "#/components/schemas/TrainerMode"
         from_artifact:
           type: string
           minLength: 1
           maxLength: 200
-          description: "Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage
-            transition."
+          description: "Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer."
         from_checkpoint:
           type: string
           minLength: 1
@@ -9402,9 +9540,11 @@ components:
           type: string
           enum:
             - lora
+            - encoder_full
           default: lora
         rank:
           type: integer
+          description: LoRA rank. Inkling 2 Mini supports ranks up to 32.
           minimum: 1
           maximum: 256
           default: 32
@@ -9419,9 +9559,8 @@ components:
           description: Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping
             vision/audio encoder backbones frozen (multimodal models only; default false).
       additionalProperties: false
-      description: The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger
-        layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's
-        settings.
+      description: Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full.
+        A trainer from an artifact or checkpoint inherits those settings.
     LogTrainerMetricsRequest:
       type: object
       properties:
@@ -9681,8 +9820,7 @@ components:
       required:
         - tokens
         - trained_tokens
-        - token_accuracy
-      description: Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`,
+      description: Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`,
         `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and
         `kl_anchor`.
     ForwardResult:
@@ -9692,6 +9830,12 @@ components:
           type: string
           enum:
             - forward
+        embeddings:
+          type: array
+          items:
+            type: array
+            items:
+              type: number
         logprobs:
           type: array
           items:
@@ -10053,6 +10197,14 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Datum"
+            description: >-
+              Encoder training accepts up to 512 rows. Each row needs a nonblank query and positive and
+              may include up to 32 nonblank negatives. Send at most 1024 texts in total, with at least
+              two distinct documents after tokenization. Document-only rows are for forward.
+            not:
+              required: [document]
+            dependentRequired:
+              query: [positive]
           maxItems: 4096
         loss:
           $ref: "#/components/schemas/TrainerLoss"
@@ -10070,6 +10222,26 @@ components:
       additionalProperties: false
     Datum:
       anyOf:
+        - type: object
+          description: A document for encoder forward, using the saved document prefix.
+          properties:
+            document:
+              type: string
+              minLength: 1
+          required: [document]
+          additionalProperties: false
+        - type: object
+          properties:
+            query:
+              type: string
+            positive:
+              type: string
+            negatives:
+              type: array
+              items:
+                type: string
+          required: [query]
+          additionalProperties: false
         - type: object
           properties:
             tokens:
@@ -10135,8 +10307,21 @@ components:
           description: A chat the trainer renders with the base's pinned template into tokens, weight 1 on the trained assistant
             tokens and 0 elsewhere (`render` shows the result).
       description: "One training sequence: token ids with per-token fields, or a chat the trainer renders."
+    InfoNCELoss:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [infonce]
+        temp:
+          type: number
+          minimum: 0.000001
+          maximum: 1
+      required: [type, temp]
+      additionalProperties: false
     TrainerLoss:
       oneOf:
+        - $ref: "#/components/schemas/InfoNCELoss"
         - $ref: "#/components/schemas/CrossEntropyLoss"
         - $ref: "#/components/schemas/LinearLoss"
         - $ref: "#/components/schemas/ImportanceSamplingLoss"
@@ -10152,6 +10337,7 @@ components:
       discriminator:
         propertyName: type
         mapping:
+          infonce: "#/components/schemas/InfoNCELoss"
           cross_entropy: "#/components/schemas/CrossEntropyLoss"
           linear: "#/components/schemas/LinearLoss"
           importance_sampling: "#/components/schemas/ImportanceSamplingLoss"
@@ -10463,6 +10649,13 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Datum"
+            description: >-
+              Encoder forward accepts up to 512 rows. Send exactly one nonblank query or document
+              per row. Use forward_backward for positives and negatives.
+            not:
+              anyOf:
+                - required: [positive]
+                - required: [negatives]
           maxItems: 4096
         weights:
           type: string
@@ -10539,7 +10732,7 @@ components:
         - sft
         - rl
         - dpo
-      description: 'Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`).'
+      description: 'Training objective used to resolve `lr: "auto"` (omit for encoders to use the embedding rate, defaults to `sft` for language models).'
     SampleRequest:
       type: object
       properties:
@@ -10706,7 +10899,9 @@ components:
         ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the
         environment's new messages. The worker renders the conversation with the pinned template; when it starts with
         `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the
-        template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits
+        template rewrote history and the prompt is a fresh render (`reset: true`). Inkling compares complete assistant
+        turns, ignoring display names filtered from the response. A prefix ending inside an edited turn resets even
+        if its text matches. Later complete turns can follow the matched history. `max_tokens` is clamped to what fits
         `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens."
     SaveStateRequest:
       type: object
@@ -14192,6 +14387,211 @@ paths:
             application/problem+json:
               schema:
                 $ref: "#/components/schemas/Problem"
+  /v1/projects:
+    get:
+      operationId: listProjects
+      summary: List projects in this workspace
+      tags: *a3
+      parameters:
+        - schema:
+            type: string
+          required: false
+          description: Match this exact project slug in the workspace. Legacy names that are not slugs match no projects.
+          name: name
+          in: query
+      responses:
+        "200":
+          description: Workspace projects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectList"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+    post:
+      operationId: createProject
+      summary: Create a project with a slug unique within this workspace
+      tags: *a3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProjectRequest"
+      responses:
+        "201":
+          description: Created project.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Project"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+  /v1/run-projects/{id}:
+    put:
+      operationId: moveRunToProject
+      summary: Move a managed run or interactive trainer to a named workspace project
+      tags: *a3
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RunProject"
+      responses:
+        "200":
+          description: Project selected for this run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunProject"
+        "400":
+          description: Malformed request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "401":
+          description: Authentication required.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "403":
+          description: Insufficient scope.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "404":
+          description: Resource not found.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "409":
+          description: Conflict.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "422":
+          description: Validation failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "500":
+          description: Internal error.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "503":
+          description: Dependency unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
   /v1/runs:
     post:
       operationId: createRun
@@ -14265,6 +14665,14 @@ paths:
       summary: List training runs (newest first)
       tags: *a3
       parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: false
+          description: Restrict results to this project ID before pagination.
+          name: project_id
+          in: query
         - schema:
             type: integer
             minimum: 1
@@ -14688,6 +15096,9 @@ paths:
               - quality_lost
               - wrong
               - low_confidence
+              - improved
+              - regressed
+              - unchanged
             description: "Router: disagree (the pick isn't the oracle's), cheap (not sent to the fallback), strong (sent to the
               fallback), quality_lost. Decision: wrong, low_confidence (confidence below 0.6); with `question`, only
               that question's answer counts."
@@ -17517,7 +17928,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Problem"
         "422":
-          description: Validation failed.
+          description: Validation failed. Missing or conflicting settings on a pinned evaluation return eval_settings_mismatch.
           content:
             application/problem+json:
               schema:
@@ -19243,7 +19654,7 @@ paths:
   /v1/trainers:
     post:
       operationId: createTrainer
-      summary: "Start a trainer: a LoRA on one GPU that you drive op by op"
+      summary: "Start an interactive language model or embedding trainer"
       tags: &a10
         - Trainers
       parameters:
@@ -19314,6 +19725,14 @@ paths:
       summary: List trainers (newest first)
       tags: *a10
       parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: false
+          description: Restrict results to this project ID before pagination.
+          name: project_id
+          in: query
         - schema:
             type: integer
             minimum: 1

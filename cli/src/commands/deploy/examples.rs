@@ -111,6 +111,7 @@ pub(super) fn endpoint_url(base: &str, artifact: &Artifact) -> String {
         ArtifactFormat::DecisionBundle | ArtifactFormat::RouterBundle => {
             format!("{base}/v1/systemone")
         }
+        ArtifactFormat::EncoderSafetensors => format!("{base}/v1/embeddings"),
         _ => format!("{base}/v1/chat/completions"),
     }
 }
@@ -236,6 +237,25 @@ pub(super) fn chat_template_kwargs(artifact: &Artifact) -> Option<Value> {
 pub(super) fn call_snippets(base: &str, model: &str, artifact: &Artifact) -> (String, String) {
     let base = base.trim_end_matches('/');
     match artifact.format {
+        ArtifactFormat::EncoderSafetensors => {
+            let input = "How do I stop chairs scratching my floor?";
+            let body = json!({"model":model,"input":input});
+            let curl = curl_json(
+                &endpoint_url(base, artifact),
+                &shell_literal(&body.to_string()),
+            );
+            let url = python_literal(&json!(format!("{base}/v1")), 0);
+            let name = python_literal(&json!(model), 0);
+            let python = format!(
+                r#"import os
+from openai import OpenAI
+
+client = OpenAI(base_url={url}, api_key=os.environ["GRADIATED_API_KEY"])
+result = client.embeddings.create(model={name}, input="{input}")
+print(result.data[0].embedding)"#
+            );
+            (curl, python)
+        }
         ArtifactFormat::DecisionBundle => decision_snippets(base, model, artifact),
         ArtifactFormat::RouterBundle => router_snippets(base, model, artifact),
         _ => {

@@ -90,7 +90,7 @@ export const DatasetsPage = () => {
             <Empty title="No datasets match" icon={<IconSearch />} />
           ) : (
             <Empty title="No datasets yet" icon={<IconDatasets />}>
-              Import a trace export with <code>grad import FILE --dataset NAME</code>, or push records with <code>grad datasets push</code>.
+              Import a trace export with <code>grad datasets import file FILE --dataset NAME</code>, or push records with <code>grad datasets push</code>.
             </Empty>
           ))}
         <LoadMore list={list} />
@@ -318,7 +318,7 @@ const Imports = ({ name }: { name: string }) => {
       <ErrorBanner error={list.error} onRetry={list.reload} />
       {!list.loading && !list.error && list.items.length === 0 && (
         <Empty title="No imports" icon={<IconImport />}>
-          <code>grad import</code> loads files; <code>grad datasets import hf</code> loads Hugging Face datasets.
+          <code>grad datasets import file</code> loads files; <code>grad datasets import hf</code> loads Hugging Face datasets.
         </Empty>
       )}
       {list.items.map((j) => (

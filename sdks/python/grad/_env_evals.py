@@ -19,12 +19,18 @@ from __future__ import annotations
 
 import builtins
 import contextlib
+import hashlib
+import json
 import math
 import time
+import uuid
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from datetime import date, time as datetime_time
+from decimal import Decimal
+from pathlib import PurePath
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import _helpers as h
 from ._errors import GradError
@@ -162,6 +168,30 @@ def _policies(models: Any) -> tuple[list[Any], list[Any]]:
     return out, owned
 
 
+def _check_thinking_policy(
+    policies: Sequence[Any], mode: str | None, preserve: bool | None, *, pinned: bool
+) -> None:
+    for policy in policies:
+        if isinstance(policy, OpenAI):
+            policy.validate_eval_settings(thinking=mode, preserve_thinking=preserve, pinned=pinned)
+
+
+def _stored_thinking(ev: Eval) -> tuple[str, bool] | None:
+    """Apply the server's thinking_settings rules to legacy and current responses."""
+    config = ev.raw.get("env")
+    if not isinstance(config, Mapping):
+        return None
+    mode = config.get("thinking")
+    preserve = config.get("preserve_thinking")
+    if mode not in (None, "auto", "on", "off"):
+        return None
+    if preserve is not None and not isinstance(preserve, bool):
+        return None
+    if mode is None and preserve is None:
+        return None
+    return mode or "auto", preserve or False
+
+
 def _eval_effort(ev: Eval, requested: str | None, policies: Sequence[Any]) -> str | None:
     # Creation can also return an existing eval when an idempotency key is reused.
     config = ev.raw.get("env")
@@ -235,6 +265,23 @@ def dry_run(env: Environment[Any], task: Task) -> None:
     _aio.resolve(methods.teardown(handle))
 
 
+def _task_text(value: Any) -> str:
+    # Never derive a retry key from an arbitrary repr (addresses, set order).
+    if isinstance(value, (PurePath, date, datetime_time, uuid.UUID)):
+        return str(value)
+    if isinstance(value, Decimal) and value.is_finite():
+        return str(value)
+    raise TypeError(f"Unsupported task value of type {type(value).__name__}")
+
+
+def _task_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # The decoder sees keys after JSON conversion, including 1 becoming "1".
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate object keys after conversion to JSON strings")
+    return dict(sorted(obj.items()))
+
+
 def create_env_eval(
     client: Grad,
     *,
@@ -271,17 +318,41 @@ def create_env_eval(
         effort = _reasoning_effort(reasoning_effort)
         if preserve_thinking is not None and not isinstance(preserve_thinking, bool):
             raise ValueError(f"preserve_thinking must be a bool or None, got {preserve_thinking!r}.")
+        _check_thinking_policy(policies, thinking_mode or "auto", preserve_thinking or False, pinned=True)
         if baseline is not None and baseline_eval is not None:
             raise ValueError("Pass either baseline= or baseline_eval=, not both.")
         rubric = _rubric(env)
         turns = int(env.max_turns if max_turns is None else max_turns)
+        if dataset is not None and tasks is not None:
+            raise ValueError("Choose either dataset or tasks")
         if dataset is None:
+            if dataset_version is not None:
+                raise ValueError("dataset_version needs a named dataset")
             if tasks is None and env.tasks is None:
                 raise ValueError("Pass dataset= (a dataset name) or tasks=[Task, ...], or give the environment tasks=.")
             listed = tasks_of(tasks if tasks is not None else env.tasks)
             eval_name = h.check_slug(name or "agent-eval", "eval name")
-            dataset = f"{eval_name}-tasks"[:64]
-            client.datasets.push(dataset, [t.to_dict() | ({"id": t.id} if t.id else {}) for t in listed])
+            # Push appends. Isolate each selection, but keep explicit retries stable.
+            key = idempotency_key or uuid.uuid4().hex
+            fingerprint = hashlib.sha256(json.dumps([key, eval_name]).encode())
+            records: list[dict[str, Any]] = []
+            for position, task in enumerate(listed, 1):
+                record = task.to_dict()
+                if task.id:
+                    record["id"] = task.id
+                # Use the same key order on the wire and in the retry identity,
+                # including nested fixture and grading metadata.
+                try:
+                    encoded = json.dumps(record, default=_task_text, allow_nan=False)
+                    wire = json.loads(encoded, object_pairs_hook=_task_object)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Task {position} cannot be encoded for dataset upload: {exc}") from exc
+                fingerprint.update(json.dumps(wire).encode())
+                records.append(wire)
+            digest = fingerprint.hexdigest()[:24]
+            dataset = f"{eval_name[:33]}-tasks-{digest}"
+            uploaded = client.datasets.push(dataset, records, idempotency_key=f"tasks-{digest}")
+            dataset_version = uploaded.version
         dataset = h.dataset_name(dataset)
         first = next(iter(client.datasets.records(dataset, version=dataset_version, limit=1)), None)
         if first is None:
@@ -294,6 +365,8 @@ def create_env_eval(
             "rubric": rubric.to_wire_items(),
             "env": {"name": type(env).__name__, "max_turns": turns, "fingerprint": env.fingerprint()},
         }
+        body["env"]["thinking"] = thinking_mode or "auto"
+        body["env"]["preserve_thinking"] = preserve_thinking or False
         if effort is not None:
             body["env"]["reasoning_effort"] = effort
         if name is not None:
@@ -319,13 +392,15 @@ def create_env_eval(
             policies,
             owned,
             gate,
-            max_turns=turns,
+            max_turns=max_turns,
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             seed=seed,
+            evaluation=ev,
+            resume=False,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
-            reasoning_effort=_eval_effort(ev, effort, policies),
+            reasoning_effort=effort,
         )
         return ev
     except BaseException:
@@ -360,9 +435,6 @@ def resume_env_eval(
         ev = client.evals.get(eval_id)
         if ev.raw.get("mode") not in (None, "env"):
             raise ValueError(f"Eval {eval_id} is mode {ev.raw.get('mode')!r}, not an agent eval ('env').")
-        raw_env = ev.raw.get("env")
-        env_info: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
-        turns = int(max_turns if max_turns is not None else (env_info.get("max_turns") or env.max_turns))
         ev._gate = gate
         ev._env_run = _EnvEvalRun(
             client,
@@ -370,13 +442,15 @@ def resume_env_eval(
             policies,
             owned,
             gate,
-            max_turns=turns,
+            max_turns=max_turns,
             max_concurrency=max_concurrency,
             timeout_s=timeout_s,
             seed=seed,
+            evaluation=ev,
+            resume=True,
             thinking=thinking_mode,
             preserve_thinking=preserve_thinking,
-            reasoning_effort=_eval_effort(ev, effort, policies),
+            reasoning_effort=effort,
         )
         return ev
     except BaseException:
@@ -416,10 +490,12 @@ class _EnvEvalRun:
         owned: list[Any],
         gate: Gate | None,
         *,
-        max_turns: int,
+        max_turns: int | None,
         max_concurrency: int,
         timeout_s: float,
         seed: int | None,
+        evaluation: Eval,
+        resume: bool,
         thinking: str | None = None,
         preserve_thinking: bool | None = None,
         reasoning_effort: str | None = None,
@@ -433,9 +509,45 @@ class _EnvEvalRun:
         self.max_concurrency = max_concurrency
         self.timeout_s = timeout_s
         self.seed = seed
+        self.settings_source: Literal["missing", "legacy", "pinned"] = "missing"
+        self.resume = resume
         self.thinking = thinking
         self.preserve_thinking = preserve_thinking
         self.reasoning_effort = reasoning_effort
+        self._bind_settings(evaluation)
+
+    def _bind_settings(self, ev: Eval) -> None:
+        """Recover saved fields as they become visible, before any new sampling."""
+        raw = ev.raw.get("env")
+        if raw is None:
+            return
+        config = raw if isinstance(raw, Mapping) else {}
+        if config.get("max_turns") is not None:
+            turns = int(config["max_turns"])
+            if self.max_turns is not None and self.max_turns != turns:
+                raise ValueError(f"Eval {ev.id} was created with max_turns={turns}.")
+            self.max_turns = turns
+        if self.settings_source == "missing" or (
+            "reasoning_effort" in config and config["reasoning_effort"] != self.reasoning_effort
+        ):
+            self.reasoning_effort = _eval_effort(ev, self.reasoning_effort, self.policies)
+
+        saved = _stored_thinking(ev)
+        if self.settings_source == "pinned":
+            if saved is not None and saved != (self.thinking, self.preserve_thinking):
+                raise ValueError(f"Eval {ev.id} settings changed. Resume it by ID before sampling.")
+            return
+        if self.settings_source == "legacy" and saved is None:
+            return
+        if saved is not None:
+            mode, preserve = saved
+            if self.thinking is not None and self.thinking != mode:
+                raise ValueError(f"Eval {ev.id} was created with thinking={mode!r}.")
+            if self.preserve_thinking is not None and self.preserve_thinking != preserve:
+                raise ValueError(f"Eval {ev.id} was created with preserve_thinking={preserve!r}.")
+            self.thinking, self.preserve_thinking = saved
+        _check_thinking_policy(self.policies, self.thinking, self.preserve_thinking, pinned=saved is not None)
+        self.settings_source = "pinned" if saved is not None else "legacy"
 
     def done_cells(self, eval_id: str) -> set[tuple[str, int, int]]:
         from ._models import CursorTrail
@@ -506,6 +618,16 @@ class _EnvEvalRun:
         rubric = self.env.rubric
         has_group_scorers = rubric is not None and bool(rubric.group_scorers)
         if total > 0:
+            self._bind_settings(ev)
+            if self.settings_source == "missing":
+                raise ValueError(
+                    f"Eval {ev.id} response omitted env. Restore the complete response and resume by ID before sampling."
+                )
+            if self.settings_source == "legacy" and done and not self.resume:
+                raise ValueError(
+                    f"Eval {ev.id} already has outputs without saved thinking settings. "
+                    "Resume it by ID with the original options."
+                )
             existing_partial: dict[tuple[str, int], dict[int, Trajectory]] = {}
             if has_group_scorers and done:
                 partial_keys: set[tuple[str, int]] = set()
@@ -523,7 +645,7 @@ class _EnvEvalRun:
                 policies,
                 (),
                 work_by_policy=work_by_policy,
-                max_turns=self.max_turns,
+                max_turns=self.max_turns if self.max_turns is not None else self.env.max_turns,
                 max_tokens=int(ev.max_tokens or 1024),
                 temperature=float(ev.temperature if ev.temperature is not None else 0.7),
                 top_p=1.0,
@@ -595,6 +717,11 @@ class _EnvEvalRun:
             snap.release()
 
     def post(self, eval_id: str, outputs: builtins.list[dict[str, Any]]) -> None:
+        # Explicit legacy resumes cannot certify the protocol of earlier cells.
+        if self.settings_source == "pinned":
+            for row in outputs:
+                row["thinking"] = self.thinking
+                row["preserve_thinking"] = self.preserve_thinking
         for start in range(0, len(outputs), OUTPUTS_PER_REQUEST):
             self.client.wire.post_eval_outputs(eval_id, {"outputs": outputs[start : start + OUTPUTS_PER_REQUEST]})
 

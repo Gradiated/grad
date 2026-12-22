@@ -62,6 +62,12 @@ summary = import_runner.run(source, connector, emit_batch=post_records, workdir=
   artifact files plus `trainer_state/` and is valid only during the call. Bundle it with
   `bundles.bundle_directory(checkpoint_dir, out, manifest={**metadata["manifest"], "kind": "checkpoint", "step": step})`. To resume,
   `bundles.extract_bundle(downloaded, dir)` and pass `ResumeState(step, dir)`.
+  `metadata["reason"]` is `"emergency"` for the save a `"checkpoint"` stop asked for and
+  `"periodic"` otherwise (`metadata["emergency"] = True` also marks an emergency). The
+  checkpoint a reclaimed run is handed back on, the first at or after the step the reclaim
+  stopped on, counts as the emergency one. A checkpoint whose registration the worker had
+  already started when the notice landed keeps its periodic label, and the run is still
+  handed back on it.
 - The final artifact is `bundles.bundle_directory(out.artifact_dir, path, manifest=out.manifest, eval_report=out.eval_report)`.
   `bundle_directory` stamps `format_version` and `created_by`, and raises `ValueError` when the
   manifest or the format's config file breaks its schema; the worker then fails the job.
@@ -145,6 +151,7 @@ Base families and what the trainer does differently for each (`backends/torch_co
 | --- | --- | --- | --- | --- |
 | Qwen3 | `qwen/qwen3-{0.6b,1.7b,4b,8b,14b}` (+ `32b` eval-only) | `qwen3@3` | `Qwen3ForCausalLM` | packed (varlen) |
 | Qwen3.5 / 3.6 / 3.8 | `qwen/qwen3.5-{0.8b,2b,4b,9b}`, `qwen/qwen3.8-27b`, `qwen/qwen3.6-35b-a3b` | `qwen3.5@1`, `qwen3.8@1`, `qwen3.6@1` | the checkpoint's `*ForConditionalGeneration` | padded: 3 in 4 layers are Gated DeltaNet linear attention, whose state and conv would cross a packed row |
+| Inkling 2 Mini | `thinkingmachines/inkling-2-mini` | `inkling2@1` | `Inkling2LoopForConditionalGeneration` | padded for short convolutions, text SFT up to 4096 tokens with attention LoRA on the nested Q/K/V/O linear projections |
 | Gemma 4 | `google/gemma-4-{e2b,e4b,12b,26b-a4b}-it` (+ `31b-it` eval-only) | `gemma4-e@1` (E2B/E4B), `gemma4@1` | the checkpoint's `*ForConditionalGeneration` | packed (varlen), each layer's sliding window kept; the final-logit soft cap (30) applied in the loss |
 
 Multimodal checkpoints train their language model only: LoRA goes to the modules under
@@ -245,7 +252,7 @@ in-process sampling.
   `fla-core==0.6.0` on Qwen3.5+ CUDA training. The `--target gpu` image therefore installs vLLM in
   a separate `/opt/vllm-venv` (`requirements-vllm.lock`) and sets
   `GRAD_VLLM_PYTHON=/opt/vllm-venv/bin/python`, leaving `/opt/venv` (`requirements-gpu.lock`,
-  `torch==2.15.0`, `transformers==5.23.0`, `fla-core==0.6.0`) untouched.
+  `torch==2.15.0`, `transformers==5.25.1`, `fla-core==0.6.0`) untouched.
 - **Sampling-only trainers** (`mode="sample"`) on NVIDIA GPUs can plan vLLM from
   checkpoint metadata and read the starting adapter directly from disk. This leaves up to
   90% of GPU memory for vLLM. A forward pass, scaled prompt scoring or a Hugging Face

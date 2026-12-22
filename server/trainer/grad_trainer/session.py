@@ -1,11 +1,8 @@
-"""Trainer sessions: the op loop over a ``LoraEngine`` (docs/TRAINER_API.md).
+"""Interactive worker driver and language model operations.
 
-``Session`` turns one op (its wire request: base64 tensors, chats) into engine calls and a wire
-result, with no HTTP. ``serve`` is the worker's driver: it loads the engine, takes ops from
-grad-server in seq order (prefetching the next while one runs, posting results in the
-background), saves and parks the state when idle, and closes. An in-process driver (phase 3's
-GRPORecipe) calls ``LoraEngine`` and the loss objects directly: the numerics are the engine's,
-and this module is only the wire and the op queue.
+The driver takes operations in sequence, prefetches requests and persists
+results and checkpoints. Only the session knows how to prepare and execute
+an operation. Language sessions can also serve a parallel sample queue.
 
 Wire tensors are ``{"dtype": "int32"|"float32", "b64": ...}`` (little-endian).
 """
@@ -23,9 +20,10 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Protocol
 
 import numpy as np
 
@@ -48,8 +46,11 @@ from .multimodal import (
 from .sampler import SampleItem, StreamCallback
 from .templates import (
     InvalidContinuation,
+    decode_inkling_sample,
     decode_raw,
-    parse_assistant,
+    end_of_turn_ids,
+    inkling_prompt_assistants,
+    parse_sample,
     render_chat,
     render_continuation_with_media,
 )
@@ -117,8 +118,18 @@ def _generation_key(request: dict[str, Any]) -> tuple[Any, ...]:
         None if top_k is None else int(top_k),
         int(request.get("top_logprobs", 0) or 0),
         bool(request.get("prompt_logprobs", False)),
-        None if not stop else tuple(stop),
+        # An explicit empty list disables the native stops for direct sampling.
+        None if stop is None else tuple(stop),
+        bool(request.get("include_native_stops", False)),
     )
+
+
+def _sample_stops(engine: LoraEngine, request: dict[str, Any]) -> tuple[list[int], list[str]]:
+    ids, strings = engine.resolve_stops(request.get("stop"))
+    # resolve_stops(None) already includes all defaults.
+    if request.get("include_native_stops") and request.get("stop") is not None:
+        ids = sorted(set(ids).union(engine.stop_ids()))
+    return ids, strings
 
 
 class CheckpointExpired(RecipeDataError):
@@ -585,7 +596,7 @@ class Session:
         top_logprobs = int(request.get("top_logprobs", 0) or 0)
         prompt_logprobs = bool(request.get("prompt_logprobs", False))
         want_stream = bool(request.get("stream", False)) and on_chunk is not None
-        stop_ids, stop_strings = e.resolve_stops(request.get("stop"))
+        stop_ids, stop_strings = _sample_stops(e, request)
         # Only grow for continuations at dispatch, when no prompt can
         # already generate. A mixed request uses the mandatory prompts' limit.
         sample_limit = e.max_len
@@ -682,11 +693,29 @@ class Session:
             for i, samples in zip(active_indices, out):
                 groups[i] = samples
         results = []
+        inkling = e.template_revision == "inkling2@1"
+        turn_ids: list[int] = []
+        eos_ids: list[int] = []
+        if inkling:
+            with self.renderer._lock:
+                turn_ids = end_of_turn_ids(e.tokenizer, e.template_revision)
+                eos_ids = sorted(set(stop_ids).intersection(e.stop_ids()))
         for p, (prompt, reset, _media), samples in zip(wire, prompts, groups):
             tools = (p.get("continue") or p).get("tools")
             with self.renderer._lock:
-                raws = [decode_raw(e.tokenizer, s["tokens"]) for s in samples]
-            parsed = [parse_assistant(raw, e.template_revision, tools) for raw in raws]
+                decoded = [
+                    decode_inkling_sample(
+                        e.tokenizer, s["tokens"], turn_ids, eos_ids if s["finish_reason"] == "stop" else []
+                    )
+                    if inkling else (decode_raw(e.tokenizer, s["tokens"]), False)
+                    for s in samples
+                ]
+            messages = (p.get("continue") or p).get("messages") or []
+            if inkling and "tokens" in p:
+                with self.renderer._lock:
+                    context = decode_raw(e.tokenizer, prompt)
+                messages = inkling_prompt_assistants(context)
+            parsed = [(parse_sample(raw, e.template_revision, tools, messages), native) for raw, native in decoded]
             result: dict[str, Any] = {
                 "prompt_tokens": encode(prompt, "int32"),
                 "reset": reset,
@@ -698,9 +727,10 @@ class Session:
                         "finish_reason": s["finish_reason"],
                         "message": message,
                         "parsed": ok,
+                        **({"native_turn_end": native} if request.get("include_native_stops") else {}),
                         **({"top_logprobs": s["top_logprobs"]} if top_logprobs > 0 and "top_logprobs" in s else {}),
                     }
-                    for s, (message, ok) in zip(samples, parsed)
+                    for s, ((message, ok), native) in zip(samples, parsed)
                 ],
             }
             if prompt_logprobs and samples and "prompt_logprobs" in samples[0]:
@@ -1112,93 +1142,134 @@ def _fetch_url_bytes(client: Any, url: str, max_bytes: int) -> bytes:
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[str, Any]:
-    """Runs a claimed trainer job until it closes, parks or fails; returns the worker's outcome."""
-    from .backends import torch_common as tc
-    from .bundles import bundle_directory
-    spec = job["trainer"]
-    sample_only = str(spec.get("mode") or "train") == "sample"
-    worker._phase(state, "loading_model")
-    resume = worker._load_resume(job, job_dir)
-    base = worker._load_base(job, job_dir)
-    adapter_dir = resume.checkpoint_dir if resume else (base.directory if base else None)
-    device = tc.pick_device()
-    tc.setup_torch(0)
-    engine: LoraEngine | None = None
-    try:
-        engine = LoraEngine.load(
-            str(spec["model"]),
-            dict(spec["adapter"]),
-            device=device,
-            seed=0,
-            adapter_dir=adapter_dir,
-            max_seq_len=int(spec["max_seq_len"]),
-            work_dir=job_dir,
-            sample_only=sample_only,
+
+class SamplingLane(Protocol):
+    def sync_snapshots(self, active: list[int]) -> None: ...
+    def claim_samples(self) -> list[dict[str, Any]]: ...
+    def run_samples(
+        self, sample_ops: list[dict[str, Any]], post: Callable[[str, dict[str, Any]], None],
+    ) -> list[str]: ...
+
+
+class InteractiveSession(Protocol):
+    """The driver owns ordering and storage. A session owns all model operations."""
+
+    applied_seq: int
+
+    @property
+    def step(self) -> int: ...
+    @property
+    def sampling(self) -> SamplingLane | None: ...
+    def ready(self) -> dict[str, Any]: ...
+    def prepare(self, op: dict[str, Any]) -> Callable[[], Outcome]: ...
+    def save(self, directory: Path) -> None: ...
+    def export(self, directory: Path) -> None: ...
+    def bundle_manifest(self, kind: str) -> dict[str, Any]: ...
+
+
+class _LanguageSession(Session):
+    """Language-specific prefetch, media, adapter swaps and streaming."""
+
+    def __init__(
+        self, engine: LoraEngine, applied_seq: int, job_dir: Path, worker: Any, state: Any, resources: ExitStack,
+        device: Any, sample_only: bool,
+    ) -> None:
+        from .backends import torch_common as tc
+
+        super().__init__(engine, applied_seq=applied_seq)
+        self.worker = worker
+        self.job_dir = job_dir
+        self.state = state
+        self.device = device
+        self.sample_only = sample_only
+        self.media_cache = MediaCache()
+        self.adapter_cache = _AdapterCache(job_dir / "hotswap-adapters", max_entries=8, on_evict=engine.evict_external_adapter)
+        resources.callback(self.adapter_cache.close)
+        self.chunks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-chunks")
+        resources.callback(self.chunks.shutdown, wait=False)
+        # Tokenizers are mutable. Never share the generation tokenizer with the prefetch thread.
+        prefetch_tok = tc.load_tokenizer(engine.resolved)
+        self.prefetch_renderer = TokenizerRenderer(
+            prefetch_tok,
+            engine.template_revision,
+            engine.max_len,
+            processor=load_processor(engine.resolved, tokenizer=prefetch_tok),
         )
-        expected = spec.get("applied_seq")
-        session = Session(engine, applied_seq=int(expected or 0))
-        if resume:
-            meta = engine.load_state(resume.checkpoint_dir)
-            if not sample_only and expected is not None and int(meta.get("last_applied_seq", -1)) != int(expected):
-                raise RecipeConfigError(
-                    f"The saved state applied ops through seq {meta.get('last_applied_seq')}, but the trainer applied {expected}: "
-                    "it is not the state to resume."
+
+    @property
+    def step(self) -> int:
+        return self.engine.step
+
+    @property
+    def sampling(self) -> _LanguageSession:
+        return self
+
+    def ready(self) -> dict[str, Any]:
+        return {
+            "tokenizer_repo": self.engine.resolved.repo,
+            "tokenizer_revision": self.engine.resolved.revision,
+            "template_revision": self.engine.template_revision,
+            "stop_token_ids": self.engine.stop_ids()[:64],
+            "max_seq_len": self.engine.max_len,
+        }
+
+    def export(self, directory: Path) -> None:
+        self.engine.export_peft(directory)
+
+    def sync_snapshots(self, active: list[int]) -> None:
+        if self.sample_only:
+            for seq in active:
+                if seq not in self.engine.snapshots:
+                    self.engine.take_snapshot(seq)
+        self.engine.drop_snapshots(active)
+
+    def prepare(self, op: dict[str, Any]) -> Callable[[], Outcome]:
+        request = dict(op.get("request") or {})
+        op_type, seq, op_id = str(op["type"]), int(op["seq"]), op.get("id")
+        resolver = self.resolver_for(op)
+        prepared = (
+            self.prefetch_renderer.prepare(op_type, request, media_resolver=resolver)
+            if resolver is not None
+            else self.prefetch_renderer.prepare(op_type, request)
+        )
+        adapter = {k: op[k] for k in ("adapter_key", "adapter_url") if k in op}
+
+        def execute() -> Outcome:
+            sender = None
+            if op_type == "sample":
+                self.prepare_hotswap(adapter)
+                if request.get("stream") and op_id:
+                    sender = self.chunk_sender(str(op_id))
+            try:
+                return self.run(
+                    op_type, request, abort=self.state.stop.is_set, seq=seq, prepared=prepared,
+                    media_resolver=resolver, on_chunk=sender.send if sender else None,
                 )
-    except (RecipeConfigError, RecipeDataError) as exc:
-        if engine is not None:
-            engine.close()
-        return worker._complete(state, {"status": "failed", "error": f"The trainer could not load: {exc}"[:4000]})
-    ref = worker._ref(state)
-    worker._post(
-        state,
-        "ready",
-        {
-            "tokenizer_repo": engine.resolved.repo,
-            "tokenizer_revision": engine.resolved.revision,
-            "template_revision": engine.template_revision,
-            "stop_token_ids": engine.stop_ids()[:64],
-            "max_seq_len": engine.max_len,
-        },
-    )
-    worker._phase(state, "waiting")
+            finally:
+                if sender:
+                    sender.flush()
 
-    results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
-    chunk_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-chunks")
-    posted: list[Future[Any]] = []
-    media_cache = MediaCache()
-    adapter_cache = _AdapterCache(
-        job_dir / "hotswap-adapters",
-        max_entries=8,
-        on_evict=engine.evict_external_adapter,
-    )
-    # Dedicated tokenizer + processor for the prefetch thread so it never shares mutable Rust
-    # tokenizer state with LoraEngine.sample on the main thread.
-    prefetch_tok = tc.load_tokenizer(engine.resolved)
-    prefetch_renderer = TokenizerRenderer(
-        prefetch_tok,
-        engine.template_revision,
-        engine.max_len,
-        processor=load_processor(engine.resolved, tokenizer=prefetch_tok),
-    )
-    max_in_flight_results = 64
+        return execute
 
-    def _resolver_for(op: Mapping[str, Any]) -> MediaResolver | None:
+    def chunk_sender(self, op_id: str) -> _ChunkSender:
+        return _ChunkSender(self.chunks, self._post_chunks, op_id)
+
+    def resolver_for(self, op: Mapping[str, Any]) -> MediaResolver | None:
         raw_urls = op.get("media_urls")
         if not isinstance(raw_urls, Mapping) or not raw_urls:
             return None
         return make_media_resolver(
             raw_urls,
-            lambda url, max_b: _fetch_url_bytes(worker.client, url, max_b),
-            cache=media_cache,
+            lambda url, max_b: _fetch_url_bytes(self.worker.client, url, max_b),
+            cache=self.media_cache,
         )
 
-    def _post_chunks(op_id: str, start_seq: int, chunks: list[dict[str, Any]]) -> None:
-        if state.stop.is_set():
+    def _post_chunks(self, op_id: str, start_seq: int, chunks: list[dict[str, Any]]) -> None:
+        if self.state.stop.is_set():
             return
-        worker._post(state, f"ops/{op_id}/chunks", {"start_seq": start_seq, "chunks": chunks}, attempts=1)
+        self.worker._post(self.state, f"ops/{op_id}/chunks", {"start_seq": start_seq, "chunks": chunks}, attempts=1)
 
-    def _prepare_hotswap(op: Mapping[str, Any]) -> None:
+    def prepare_hotswap(self, op: Mapping[str, Any]) -> None:
         adapter_key = op.get("adapter_key")
         if not adapter_key:
             return
@@ -1207,18 +1278,232 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             raise CheckpointExpired(
                 f"Hot-swap adapter '{adapter_key}' is no longer available (expired or deleted)."
             )
-        ext_dir = adapter_cache.get_or_load(str(adapter_key), str(adapter_url), worker.client.download)
-        engine.register_external_adapter(str(adapter_key), ext_dir)
+        ext_dir = self.adapter_cache.get_or_load(str(adapter_key), str(adapter_url), self.worker.client.download)
+        self.engine.register_external_adapter(str(adapter_key), ext_dir)
 
-    def _download_request(op: dict[str, Any], label: str) -> dict[str, Any]:
-        if op.get("request") is None and op.get("request_url"):
-            path = job_dir / f"{label}.json"
+
+    def claim_samples(self) -> list[dict[str, Any]]:
+        worker, state, engine = self.worker, self.state, self.engine
+
+        def _claim_samples() -> dict[str, Any]:
+            if state.stop.is_set():
+                return {"ops": []}
+            return worker._post(
+                state,
+                "samples/claim",
+                # Server reserves chat/continue ops with a UTF-8 byte bound (~4x real tokens),
+                # while engine.sample() chunks strictly by exact tokenized prompt + max_tokens.
+                {"max_tokens": int(engine.sample_batch_tokens) * 4, "gather_ms": 50},
+                attempts=3,
+            )
+
+        claimed = worker._until_answered("samples/claim", _claim_samples)
+        return list(claimed.get("ops") or [])
+
+    def run_samples(
+        self, sample_ops: list[dict[str, Any]], post: Callable[[str, dict[str, Any]], None],
+    ) -> list[str]:
+        """Run a batch and return unfinished IDs to requeue after an abort."""
+        engine, state, device = self.engine, self.state, self.device
+        # Download, render, and validate each op's prompts individually so one bad continue,
+        # oversized chat, or out-of-vocab prompt fails only that op without poisoning siblings.
+        pending: list[_QueuedSample] = []
+        for idx, sop in enumerate(sample_ops):
+            op_id = str(sop["id"])
             try:
-                worker.client.download(str(op["request_url"]), path)
-                op["request"] = json.loads(path.read_text())
-            finally:
-                path.unlink(missing_ok=True)
-        return dict(op.get("request") or {})
+                req = _download_request(self.worker, self.job_dir, sop, f"sample-{op_id}")
+                self.prepare_hotswap(sop)
+                resolver = self.resolver_for(sop)
+                rendered_prompts = [self.prompt(p, media_resolver=resolver) for p in req["prompts"]]
+                minimum = self.validate_sample_prompts(req, rendered_prompts, check_capacity=False)
+                snap_seq = int(sop.get("snapshot_seq") or 0)
+                weights = f"snapshot:{snap_seq}" if snap_seq > 0 else str(req.get("weights") or "current")
+                sampler = getattr(engine, "_sampler", None)
+                vllm_limit = (
+                    getattr(sampler, "max_model_len", None)
+                    if sampler is not None and not getattr(sampler, "strict", False)
+                    else None
+                )
+                asked = int(req["max_tokens"])
+                needs_hf_overflow = isinstance(vllm_limit, int) and any(
+                    len(tokens) + (min(asked, max(0, engine.max_len - len(tokens))) if ("continue" in p or "messages" in p) else asked)
+                    > vllm_limit
+                    for p, (tokens, _, _) in zip(req["prompts"], rendered_prompts)
+                )
+                isolate = bool(req.get("stream", False)) or needs_hf_overflow
+                key = (snap_seq, weights, _generation_key(req), idx if isolate else None, minimum == 0)
+                pending.append(_QueuedSample(sop, req, rendered_prompts, key, minimum))
+            except Exception as exc:
+                post(
+                    op_id,
+                    {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
+                )
+                continue
+
+        while pending:
+            _sync(device)
+            started = time.monotonic()
+            chunk_sender: _ChunkSender | None = None
+            batch = pending[:1]
+            try:
+                sampler = getattr(engine, "_sampler", None)
+                strict = getattr(sampler, "strict", False)
+                cap = getattr(sampler, "context_cap", engine.max_len) if strict else engine.max_len
+                limit = _dispatch_limit(sampler, cap) if strict else cap
+                # A switch to solo vLLM releases PyTorch. Finish queued
+                # prompt scoring while its weights are still resident.
+                scores = []
+                if self.sample_only and strict and engine.model is not None:
+                    scores = [op for op in pending if op.minimum == 0 and op.request.get("prompt_logprobs")]
+                batch = _next_sample_batch(scores or pending, limit, engine.max_len)
+                need = batch[0].minimum
+                if strict and need and (need > limit or not getattr(sampler, "worker_ready", True)):
+                    # Profile once at dispatch. A cold start may shrink the
+                    # cache, or growth may make more queued ops runnable.
+                    if need > limit:
+                        limit = _effective_sample_max_len(engine, need)
+                    else:
+                        sampler.ensure_ready()
+                        limit = _dispatch_limit(sampler, cap)
+                    batch = _next_sample_batch(pending, limit, engine.max_len)
+                valid_ops = [item.op for item in batch]
+                valid_reqs = [item.request for item in batch]
+                valid_prompts = [prompt for item in batch for prompt in item.prompts]
+                snap_seq, weights = batch[0].key[:2]
+                if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
+                    chunk_sender = self.chunk_sender(str(valid_ops[0]["id"]))
+                in_batch = set(batch)
+                outcomes = self.sample_batch(
+                    snap_seq,
+                    valid_reqs,
+                    weights=weights,
+                    abort=state.stop.is_set,
+                    pre_prompts=valid_prompts,
+                    # Protect other runnable generations, even with different
+                    # settings. Scoring and full continuations need no vLLM cache.
+                    allow_chat_growth=not any(op not in in_batch and 0 < op.minimum <= limit for op in pending),
+                    on_chunk=chunk_sender.send if chunk_sender is not None else None,
+                )
+                batch_ms = _elapsed_ms(started, device)
+            except OpAborted:
+                if chunk_sender is not None:
+                    chunk_sender.flush()
+                return [str(item.op["id"]) for item in pending]
+            except Exception as exc:
+                if chunk_sender is not None:
+                    chunk_sender.flush()
+                batch_ms = _elapsed_ms(started, device)
+                err = failed_op("sample", exc, device)
+                valid_ops = [item.op for item in batch]
+                k = len(valid_ops)
+                for i, sop in enumerate(valid_ops):
+                    share = batch_ms // k + (1 if i < batch_ms % k else 0)
+                    post(
+                        str(sop["id"]),
+                        {"status": "failed", "tokens": 0, "compute_ms": share, "error": err},
+                    )
+            else:
+                if chunk_sender is not None:
+                    chunk_sender.flush()
+                k = len(valid_ops)
+                for i, (sop, outcome) in enumerate(zip(valid_ops, outcomes)):
+                    share = batch_ms // k + (1 if i < batch_ms % k else 0)
+                    post(
+                        str(sop["id"]),
+                        {
+                            "status": "done",
+                            "result": outcome.result,
+                            "tokens": outcome.tokens,
+                            "prompt_tokens": outcome.prompt_tokens,
+                            "sampled_tokens": outcome.sampled_tokens,
+                            "compute_ms": share,
+                        },
+                    )
+            completed = set(batch)
+            pending = [item for item in pending if item not in completed]
+        return []
+
+
+def _download_request(worker: Any, job_dir: Path, op: dict[str, Any], label: str) -> dict[str, Any]:
+    if op.get("request") is None and op.get("request_url"):
+        path = job_dir / f"{label}.json"
+        try:
+            worker.client.download(str(op["request_url"]), path)
+            op["request"] = json.loads(path.read_text())
+        finally:
+            path.unlink(missing_ok=True)
+    return dict(op.get("request") or {})
+
+
+def _load_session(
+    worker: Any, state: Any, job_dir: Path, spec: dict[str, Any], device: Any, base: Any, resume: Any,
+    resources: ExitStack,
+) -> InteractiveSession:
+    task = spec.get("task")
+    if task is None:  # Older servers only sent the update strategy.
+        task = "embedding" if spec["adapter"]["kind"] == "encoder_full" else "language"
+    if task == "embedding":
+        from .encoder_session import EncoderSession
+
+        return EncoderSession(spec, job_dir, base, resume)
+    if task != "language":
+        raise RecipeConfigError(f"Unknown trainer task {task!r}.")
+
+    sample_only = str(spec.get("mode") or "train") == "sample"
+    adapter_dir = resume.checkpoint_dir if resume else (base.directory if base else None)
+    engine = LoraEngine.load(
+        str(spec["model"]),
+        dict(spec["adapter"]),
+        device=device,
+        seed=0,
+        adapter_dir=adapter_dir,
+        max_seq_len=int(spec["max_seq_len"]),
+        work_dir=job_dir,
+        sample_only=sample_only,
+    )
+    resources.callback(engine.close)
+    expected = spec.get("applied_seq")
+    if resume:
+        meta = engine.load_state(resume.checkpoint_dir)
+        if not sample_only and expected is not None and int(meta.get("last_applied_seq", -1)) != int(expected):
+            raise RecipeConfigError(
+                f"The saved state applied ops through seq {meta.get('last_applied_seq')}, but the trainer applied {expected}: "
+                "it is not the state to resume."
+            )
+    return _LanguageSession(engine, int(expected or 0), job_dir, worker, state, resources, device, sample_only)
+
+
+def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[str, Any]:
+    """Runs a claimed trainer job until it closes, parks or fails; returns the worker's outcome."""
+    from .backends import torch_common as tc
+    spec = job["trainer"]
+    worker._phase(state, "loading_model")
+    resume = worker._load_resume(job, job_dir)
+    base = worker._load_base(job, job_dir)
+    device = tc.pick_device()
+    tc.setup_torch(0)
+    with ExitStack() as resources:
+        try:
+            session = _load_session(worker, state, job_dir, spec, device, base, resume, resources)
+        except (RecipeConfigError, RecipeDataError) as exc:
+            return worker._complete(state, {"status": "failed", "error": f"The trainer could not load: {exc}"[:4000]})
+        return _drive(worker, state, job_dir, spec, device, session)
+
+
+def _drive(
+    worker: Any, state: Any, job_dir: Path, spec: dict[str, Any], device: Any, session: InteractiveSession,
+) -> dict[str, Any]:
+    from .bundles import bundle_directory
+
+    sample_only = spec.get("mode") == "sample"
+    sampling = session.sampling
+    ref = worker._ref(state)
+    worker._post(state, "ready", session.ready())
+    worker._phase(state, "waiting")
+
+    results = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-op-result")
+    posted: list[Future[Any]] = []
+    max_in_flight_results = 64
 
     def take(after_seq: int, wait_s: float) -> dict[str, Any]:
         def _next() -> dict[str, Any]:
@@ -1231,18 +1516,12 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
             return {}
         op = out.get("op")
         if op:
-            req = _download_request(op, f"op-{op['seq']}")
-            # Render chats and prompts on this prefetch thread, off the GPU critical path.
-            try:
-                resolver = _resolver_for(op)
-                prepared = (
-                    prefetch_renderer.prepare(str(op["type"]), req, media_resolver=resolver)
-                    if resolver is not None
-                    else prefetch_renderer.prepare(str(op["type"]), req)
-                )
-                op["_prepared"] = (prepared, None)
-            except Exception as exc:
-                op["_prepared"] = (None, exc)
+            _download_request(worker, job_dir, op, f"op-{op['seq']}")
+            if op["type"] not in ("save_state", "export"):
+                try:
+                    op["_execute"] = session.prepare(op)
+                except Exception as exc:
+                    op["_prepare_error"] = exc
         return out
 
     def _post_result(path: str, label: str, body: dict[str, Any], *, include_step: bool = False) -> None:
@@ -1263,7 +1542,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 },
             }
             if include_step:
-                fallback["step"] = body.get("step", engine.step)
+                fallback["step"] = body.get("step", session.step)
             worker._until_answered(f"{label}'s 413 fallback", lambda: worker._post(state, path, fallback, attempts=3))
 
     def post(seq: int, body: dict[str, Any]) -> None:
@@ -1304,7 +1583,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
         bundle.unlink(missing_ok=True)
         payload: dict[str, Any] = {
             "seq": session.applied_seq,
-            "step": engine.step,
+            "step": session.step,
             "upload_id": upload_id,
             "reason": reason,
         }
@@ -1320,166 +1599,14 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
     def export(seq: int) -> tuple[str, dict[str, Any]]:
         directory = job_dir / f"export-{seq}"
         shutil.rmtree(directory, ignore_errors=True)
-        engine.export_peft(directory)
+        session.export(directory)
         manifest = {**session.bundle_manifest("final"), "provenance": {"source": "trainer", "trainer_id": state.job_id}}
         bundle = job_dir / f"export-{seq}.grad.tar.gz"
         info = bundle_directory(directory, bundle, manifest=manifest)
         shutil.rmtree(directory, ignore_errors=True)
         upload_id = worker._upload(state, "artifact", bundle, info.sha256, info.size_bytes)
         bundle.unlink(missing_ok=True)
-        return upload_id, manifest
-
-    def run_sample_batch() -> bool:
-        """Claim and run one sample-lane batch; returns True if draining aborted it."""
-        nonlocal fetcher, idle_since
-        def _claim_samples() -> dict[str, Any]:
-            if state.stop.is_set():
-                return {"ops": []}
-            return worker._post(
-                state,
-                "samples/claim",
-                # Server reserves chat/continue ops with a UTF-8 byte bound (~4x real tokens),
-                # while engine.sample() chunks strictly by exact tokenized prompt + max_tokens.
-                {"max_tokens": int(engine.sample_batch_tokens) * 4, "gather_ms": 50},
-                attempts=3,
-            )
-
-        claimed = worker._until_answered("samples/claim", _claim_samples)
-        sample_ops = list(claimed.get("ops") or [])
-        if not sample_ops:
-            return False
-        # Prefetch the next train op (and fresh sample count) while this batch runs on GPU.
-        fetcher.prefetch(taken, 20.0)
-        worker._phase(state, "training")
-        state.last_step_at = time.monotonic()
-
-        # Download, render, and validate each op's prompts individually so one bad continue,
-        # oversized chat, or out-of-vocab prompt fails only that op without poisoning siblings.
-        pending: list[_QueuedSample] = []
-        for idx, sop in enumerate(sample_ops):
-            op_id = str(sop["id"])
-            try:
-                req = _download_request(sop, f"sample-{op_id}")
-                _prepare_hotswap(sop)
-                resolver = _resolver_for(sop)
-                rendered_prompts = [session.prompt(p, media_resolver=resolver) for p in req["prompts"]]
-                minimum = session.validate_sample_prompts(req, rendered_prompts, check_capacity=False)
-                snap_seq = int(sop.get("snapshot_seq") or 0)
-                weights = f"snapshot:{snap_seq}" if snap_seq > 0 else str(req.get("weights") or "current")
-                sampler = getattr(engine, "_sampler", None)
-                vllm_limit = (
-                    getattr(sampler, "max_model_len", None)
-                    if sampler is not None and not getattr(sampler, "strict", False)
-                    else None
-                )
-                asked = int(req["max_tokens"])
-                needs_hf_overflow = isinstance(vllm_limit, int) and any(
-                    len(tokens) + (min(asked, max(0, engine.max_len - len(tokens))) if ("continue" in p or "messages" in p) else asked)
-                    > vllm_limit
-                    for p, (tokens, _, _) in zip(req["prompts"], rendered_prompts)
-                )
-                isolate = bool(req.get("stream", False)) or needs_hf_overflow
-                key = (snap_seq, weights, _generation_key(req), idx if isolate else None, minimum == 0)
-                pending.append(_QueuedSample(sop, req, rendered_prompts, key, minimum))
-            except Exception as exc:
-                submit_result(
-                    post_sample,
-                    op_id,
-                    {"status": "failed", "tokens": 0, "compute_ms": 0, "error": failed_op("sample", exc, device)},
-                )
-                continue
-
-        while pending:
-            _sync(device)
-            started = time.monotonic()
-            chunk_sender: _ChunkSender | None = None
-            batch = pending[:1]
-            try:
-                sampler = getattr(engine, "_sampler", None)
-                strict = getattr(sampler, "strict", False)
-                cap = getattr(sampler, "context_cap", engine.max_len) if strict else engine.max_len
-                limit = _dispatch_limit(sampler, cap) if strict else cap
-                # A switch to solo vLLM releases PyTorch. Finish queued
-                # prompt scoring while its weights are still resident.
-                scores = []
-                if sample_only and strict and engine.model is not None:
-                    scores = [op for op in pending if op.minimum == 0 and op.request.get("prompt_logprobs")]
-                batch = _next_sample_batch(scores or pending, limit, engine.max_len)
-                need = batch[0].minimum
-                if strict and need and (need > limit or not getattr(sampler, "worker_ready", True)):
-                    # Profile once at dispatch. A cold start may shrink the
-                    # cache, or growth may make more queued ops runnable.
-                    if need > limit:
-                        limit = _effective_sample_max_len(engine, need)
-                    else:
-                        sampler.ensure_ready()
-                        limit = _dispatch_limit(sampler, cap)
-                    batch = _next_sample_batch(pending, limit, engine.max_len)
-                valid_ops = [item.op for item in batch]
-                valid_reqs = [item.request for item in batch]
-                valid_prompts = [prompt for item in batch for prompt in item.prompts]
-                snap_seq, weights = batch[0].key[:2]
-                if len(valid_ops) == 1 and bool(valid_reqs[0].get("stream", False)):
-                    chunk_sender = _ChunkSender(chunk_pool, _post_chunks, str(valid_ops[0]["id"]))
-                in_batch = set(batch)
-                outcomes = session.sample_batch(
-                    snap_seq,
-                    valid_reqs,
-                    weights=weights,
-                    abort=state.stop.is_set,
-                    pre_prompts=valid_prompts,
-                    # Protect other runnable generations, even with different
-                    # settings. Scoring and full continuations need no vLLM cache.
-                    allow_chat_growth=not any(op not in in_batch and 0 < op.minimum <= limit for op in pending),
-                    on_chunk=chunk_sender.send if chunk_sender is not None else None,
-                )
-                batch_ms = _elapsed_ms(started, device)
-            except OpAborted:
-                if chunk_sender is not None:
-                    chunk_sender.flush()
-                fetcher.close()
-                settle()
-                for item in pending:
-                    post_sample(str(item.op["id"]), {"status": "requeue", "tokens": 0, "compute_ms": 0})
-                fetcher = _Fetcher(take, state.stop)
-                return True
-            except Exception as exc:
-                if chunk_sender is not None:
-                    chunk_sender.flush()
-                batch_ms = _elapsed_ms(started, device)
-                err = failed_op("sample", exc, device)
-                valid_ops = [item.op for item in batch]
-                k = len(valid_ops)
-                for i, sop in enumerate(valid_ops):
-                    share = batch_ms // k + (1 if i < batch_ms % k else 0)
-                    submit_result(
-                        post_sample,
-                        str(sop["id"]),
-                        {"status": "failed", "tokens": 0, "compute_ms": share, "error": err},
-                    )
-            else:
-                if chunk_sender is not None:
-                    chunk_sender.flush()
-                k = len(valid_ops)
-                for i, (sop, outcome) in enumerate(zip(valid_ops, outcomes)):
-                    share = batch_ms // k + (1 if i < batch_ms % k else 0)
-                    submit_result(
-                        post_sample,
-                        str(sop["id"]),
-                        {
-                            "status": "done",
-                            "result": outcome.result,
-                            "tokens": outcome.tokens,
-                            "prompt_tokens": outcome.prompt_tokens,
-                            "sampled_tokens": outcome.sampled_tokens,
-                            "compute_ms": share,
-                        },
-                    )
-            completed = set(batch)
-            pending = [item for item in pending if item not in completed]
-        worker._phase(state, "waiting")
-        idle_since = time.monotonic()
-        return False
+        return upload_id, info.manifest
 
     fetcher = _Fetcher(take, state.stop)
     idle_since = time.monotonic()
@@ -1500,26 +1627,21 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 idle_since = time.monotonic()  # ops arrived while it saved: keep serving
                 continue
             answer = fetcher.get(taken, min(20.0, max(idle_left, 0.0)))
-            if "snapshots" in answer:
-                active_snaps = [int(s) for s in answer["snapshots"]]
-                if sample_only:
-                    for snap_seq in active_snaps:
-                        if snap_seq not in engine.snapshots:
-                            engine.take_snapshot(snap_seq)
-                engine.drop_snapshots(active_snaps)
+            if sampling is not None and "snapshots" in answer:
+                sampling.sync_snapshots([int(s) for s in answer["snapshots"]])
             if answer.get("close"):
                 settle()
                 if not sample_only:
                     save("close")
                 return worker._complete(state, {"status": "completed", "tokens_processed": 0})
             op = answer.get("op")
-            samples_waiting = int(answer.get("samples") or 0)
+            samples_waiting = int(answer.get("samples") or 0) if sampling is not None else 0
             if not op and not samples_waiting:
                 continue
 
             if op:
                 seq, op_type, request = int(op["seq"]), str(op["type"]), dict(op.get("request") or {})
-                prepared_val, prepared_err = op.get("_prepared", (None, None))
+                prepared_err = op.get("_prepare_error")
                 taken = seq
                 # Prefetch the next op now unless a sample batch will claim right after this op
                 # (in which case run_sample_batch prefetches after claim) or this is a snapshot
@@ -1528,7 +1650,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     fetcher.prefetch(taken, 20.0)
                 worker._phase(state, "training")
                 state.last_step_at = time.monotonic()
-                body: dict[str, Any] = {"status": "done", "step": engine.step}
+                body: dict[str, Any] = {"status": "done", "step": session.step}
                 _sync(device)
                 started = time.monotonic()
                 try:
@@ -1547,25 +1669,8 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                         upload_id, manifest = export(seq)
                         body.update(upload_id=upload_id, manifest=manifest)
                     else:
-                        chunk_sender_op: _ChunkSender | None = None
-                        if op_type == "sample":
-                            _prepare_hotswap(op)
-                            if bool(request.get("stream", False)) and op.get("id"):
-                                chunk_sender_op = _ChunkSender(chunk_pool, _post_chunks, str(op["id"]))
-                        try:
-                            outcome = session.run(
-                                op_type,
-                                request,
-                                abort=state.stop.is_set,
-                                seq=seq,
-                                prepared=prepared_val,
-                                media_resolver=_resolver_for(op),
-                                on_chunk=chunk_sender_op.send if chunk_sender_op is not None else None,
-                            )
-                        finally:
-                            if chunk_sender_op is not None:
-                                chunk_sender_op.flush()
-                        body.update(result=outcome.result, tokens=outcome.tokens, step=engine.step)
+                        outcome = op["_execute"]()
+                        body.update(result=outcome.result, tokens=outcome.tokens, step=session.step)
                         if outcome.prompt_tokens or outcome.sampled_tokens:
                             body["prompt_tokens"] = outcome.prompt_tokens
                             body["sampled_tokens"] = outcome.sampled_tokens
@@ -1574,7 +1679,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     # Draining: it changed nothing; it runs again from the parked state.
                     fetcher.close()
                     settle()
-                    post(seq, {"status": "requeue", "step": engine.step, "compute_ms": 0})
+                    post(seq, {"status": "requeue", "step": session.step, "compute_ms": 0})
                     taken = seq - 1
                     fetcher = _Fetcher(take, state.stop)
                     continue
@@ -1582,7 +1687,7 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                     # Raises when the trainer must fail (worker._run_claimed hands it back).
                     body = {
                         "status": "failed",
-                        "step": engine.step,
+                        "step": session.step,
                         "compute_ms": _elapsed_ms(started, device),
                         "error": failed_op(op_type, exc, device),
                     }
@@ -1595,18 +1700,29 @@ def serve(worker: Any, job: dict[str, Any], state: Any, job_dir: Path) -> dict[s
                 worker._phase(state, "waiting")
                 idle_since = time.monotonic()
                 if autosave_every and op_type == "optim_step" and body.get("result", {}).get("skipped") is False:
-                    if engine.step % int(autosave_every) == 0:
+                    if session.step % int(autosave_every) == 0:
                         settle()
                         save("autosave")
 
-            if samples_waiting and not state.stop.is_set():
-                if run_sample_batch():
+            if sampling is not None and samples_waiting and not state.stop.is_set():
+                samples = sampling.claim_samples()
+                if not samples:
                     continue
+                fetcher.prefetch(taken, 20.0)
+                worker._phase(state, "training")
+                state.last_step_at = time.monotonic()
+                unfinished = sampling.run_samples(samples, lambda key, result: submit_result(post_sample, key, result))
+                if unfinished:
+                    fetcher.close()
+                    settle()
+                    for key in unfinished:
+                        post_sample(key, {"status": "requeue", "tokens": 0, "compute_ms": 0})
+                    fetcher = _Fetcher(take, state.stop)
+                    continue
+                worker._phase(state, "waiting")
+                idle_since = time.monotonic()
     finally:
         fetcher.close()
-        chunk_pool.shutdown(wait=False)
         results.shutdown(wait=True)
-        adapter_cache.close()
-        engine.close()
         del ref
         _sync(device)

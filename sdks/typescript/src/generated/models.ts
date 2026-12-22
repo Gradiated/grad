@@ -125,6 +125,8 @@ export type ArtifactImportStatus = "queued" | "running" | "completed" | "failed"
 export const ArtifactImportStatusValues = ["queued", "running", "completed", "failed"] as const;
 
 export interface ArtifactProvenance {
+  /** Project of the producing run or trainer at artifact creation. Unset for external models. */
+  projectId?: string | null | undefined;
   /** run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */
   source: "run" | "trainer" | "upload" | "import";
   /** source=run: the run that trained it. */
@@ -252,6 +254,10 @@ export interface ClearTrainerSessionsResponse {
 }
 
 export interface ClientEvalOutputInput {
+  /** Mode used for this rollout. Required for pinned evaluations, even when auto. Must match the evaluation. */
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Whether previous thinking was retained. Required for pinned evaluations, even when false. Must match the evaluation. */
+  preserveThinking?: boolean | undefined;
   model: string;
   taskIndex: number;
   taskId: string;
@@ -349,6 +355,10 @@ export interface CreateIntegrationRequest {
   credentials?: IntegrationCredentials | undefined;
 }
 
+export interface CreateProjectRequest {
+  name: string;
+}
+
 export interface CreateSourceRequest {
   provider: SourceProvider;
   /** Five-field cron in UTC (`*\/15 * * * *`); minute resolution, so it fires at most once a minute (a seconds field is rejected). Leave it out to sync only on request. */
@@ -375,11 +385,16 @@ export interface CreateTrainerEndpointTokenRequest {
   reasoningEffort?: ReasoningEffort | undefined;
 }
 
+/** Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding. */
 export interface CreateTrainerRequest {
-  /** A trainable causal-LM catalog id (`qwen/qwen3.5-9b`), or any catalog LLM when `mode` is `sample`. */
+  /** Workspace project slug. Required when several projects exist. */
+  project?: string | null | undefined;
+  /** A trainable LLM or encoder catalog id, or any catalog LLM when `mode` is `sample`. */
   model?: string | undefined;
+  /** Require this task before creating or replaying a session. */
+  task?: TrainerTask | undefined;
   mode?: TrainerMode | undefined;
-  /** Start from a `peft_lora` artifact's weights (id or `name@version`) with a fresh optimizer: a stage transition. */
+  /** Start from a LoRA or Grad encoder artifact (id or `name@version`) with a fresh optimizer. */
   fromArtifact?: string | undefined;
   /** Resume a trainer's `save_state` checkpoint: its weights, optimizer, gradients and step. */
   fromCheckpoint?: string | undefined;
@@ -527,6 +542,12 @@ export interface DatasetVersionSummary {
 
 /** One training sequence: token ids with per-token fields, or a chat the trainer renders. */
 export type Datum = {
+  document: string;
+} | {
+  query: string;
+  positive?: string | undefined;
+  negatives?: Array<string> | undefined;
+} | {
   tokens: Tensor;
   weights?: Tensor | undefined;
   coefficients?: Tensor | undefined;
@@ -721,6 +742,16 @@ export interface DroLoss {
   beta?: number | undefined;
 }
 
+export interface EmbeddingExample {
+  positive: string;
+  /** The highest-ranked relevant document before training. */
+  baselinePositive?: string | undefined;
+  baselineRank: number;
+  rank: number;
+  baselineResults: Array<string>;
+  results: Array<string>;
+}
+
 export interface Environment {
   /** Environment id (`env_` and 24 hex characters). */
   id: string;
@@ -765,6 +796,10 @@ export interface EvalEnvConfig {
   name: string;
   /** Maximum agent turns per rollout. */
   maxTurns: number;
+  /** Setting either thinking field pins both for all outputs (defaults auto and false). Omitting both creates an unverified eval that cannot be paired with a pinned baseline. */
+  thinking?: "auto" | "on" | "off" | undefined;
+  /** Whether to keep thinking from previous turns. When set, every output must confirm both thinking fields. */
+  preserveThinking?: boolean | undefined;
   reasoningEffort?: ReasoningEffort | undefined;
   /** Client-computed hash of tool schemas and optional environment version, checked when pairing against a baseline_eval. */
   fingerprint?: string | undefined;
@@ -1131,6 +1166,7 @@ export interface ForwardRequest {
 /** `logprobs`: per datum, float32 length T, the log-prob of `tokens[i]` given `tokens[:i]` (`[0]` is 0). The loss fields and metrics are cross_entropy over the weights when every datum has them, else null. */
 export interface ForwardResult {
   type: "forward";
+  embeddings?: Array<Array<number>> | undefined;
   logprobs: Array<Tensor>;
   loss: number | null;
   lossSum: number | null;
@@ -1221,7 +1257,7 @@ export type ImportSource = {
 } | {
   kind: "benchmark";
   /** A built-in benchmark, imported from Hugging Face at a pinned revision with fixed prompts; evals on the dataset default to its answer check. */
-  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge" | "arc_easy" | "hellaswag" | "winogrande" | "truthfulqa_mc1" | "boolq" | "openbookqa" | "commonsense_qa" | "math500" | "ifeval";
+  benchmark: "gsm8k" | "mmlu" | "mmlu_pro" | "arc_challenge" | "arc_easy" | "hellaswag" | "winogrande" | "truthfulqa_mc1" | "boolq" | "openbookqa" | "commonsense_qa" | "math500" | "aime24" | "aime25" | "ifeval";
   /** Import the first N problems (the same ones every time). */
   limit?: number | undefined;
 };
@@ -1239,6 +1275,11 @@ export interface ImportanceSamplingLoss {
   type: "importance_sampling";
   /** Default `1 / sum(weights)` of this call. */
   scale?: number | undefined;
+}
+
+export interface InfoNCELoss {
+  type: "infonce";
+  temp: number;
 }
 
 /** A connection to a provider (Langfuse, Hugging Face, W&B, ...), used by sources, HF imports and training loggers. Its credentials are write-only. */
@@ -1464,7 +1505,7 @@ export interface NpoLoss {
   beta?: number | undefined;
 }
 
-/** Training objective used to resolve `lr: "auto"` (`sft`, `rl`, `dpo`; defaults to `sft`). */
+/** Training objective used to resolve `lr: "auto"` (omit for encoders to use the embedding rate, defaults to `sft` for language models). */
 export type OptimStepObjective = "sft" | "rl" | "dpo";
 
 export const OptimStepObjectiveValues = ["sft", "rl", "dpo"] as const;
@@ -1583,6 +1624,8 @@ export interface PlanEvalResponse {
 }
 
 export interface PlanRunRequest {
+  /** Workspace project slug. Required when several projects exist. */
+  project?: string | null | undefined;
   /** Dataset to train on. The run pins its current version. */
   dataset: string;
   /** Run name; the artifact it produces is released as `name@version`. */
@@ -1668,6 +1711,17 @@ export interface PpoLoss {
   scale?: number | undefined;
   clipLow?: number | undefined;
   clipHigh?: number | undefined;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+}
+
+export interface ProjectList {
+  /** The requested slug when Grad applied the name filter. */
+  matchedName?: string | undefined;
+  projects: Array<Project>;
 }
 
 export interface PromoteCheckpointRequest {
@@ -2134,6 +2188,8 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
+  /** Project containing this run in its workspace. */
+  projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
   id: string;
   workspaceId: string;
@@ -2226,7 +2282,7 @@ export interface RunEventsPage {
   tailCursor: string;
 }
 
-/** One held-out example with the trained model's prediction (router and decision runs), bounded in size: long messages are shortened. */
+/** One held-out example with the trained model's prediction (router, decision and embedding runs), bounded in size: long messages are shortened. */
 export interface RunExample {
   id: string;
   recordId: string | null;
@@ -2235,6 +2291,7 @@ export interface RunExample {
   messages: Array<ExampleMessage>;
   /** Messages were dropped or shortened to fit the bounds. */
   truncated?: boolean | undefined;
+  embedding?: EmbeddingExample | undefined;
   router?: RouterExample | null | undefined;
   decision?: DecisionExample | null | undefined;
 }
@@ -2264,12 +2321,16 @@ export type RunPhase = "queued" | "waiting_for_compute" | "starting" | "loading_
 
 export const RunPhaseValues = ["queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping"] as const;
 
+export interface RunProject {
+  project: string;
+}
+
 /** stopped_budget: the run reached its max_cost_usd (resume with a higher cap). stopped_balance: the workspace ran out of balance on Cloud (top up, then resume; the cap is unchanged). Both keep their checkpoints. */
 export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "stopped_budget" | "stopped_balance";
 
 export const RunStatusValues = ["queued", "running", "completed", "failed", "cancelled", "stopped_budget", "stopped_balance"] as const;
 
-/** The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens. */
+/** The next turn of a multi-turn rollout: `tokens` is the trajectory so far (prompt and sampled tokens, ending with the last sampled turn's end-of-turn token), `messages` the whole conversation ending with the environment's new messages. The worker renders the conversation with the pinned template; when it starts with `decode(tokens)` the prompt is `tokens` plus the rendered rest (sampled tokens are never re-tokenized), else the template rewrote history and the prompt is a fresh render (`reset: true`). Inkling compares complete assistant turns, ignoring display names filtered from the response. A prefix ending inside an edited turn resets even if its text matches. Later complete turns can follow the matched history. `max_tokens` is clamped to what fits `max_seq_len`; no room at all is `finish_reason: context_full` with no tokens. */
 export interface SampleContinuation {
   tokens: Tensor;
   messages: Array<ChatMessage>;
@@ -2608,6 +2669,8 @@ export interface TrainableModel {
 }
 
 export interface Trainer {
+  /** Project containing this run in its workspace. */
+  projectId?: string | undefined;
   /** `trn_` and 24 hex. */
   id: string;
   name: string;
@@ -2616,11 +2679,13 @@ export interface Trainer {
   /** Input modalities accepted by this trainer's base model (`text`, `image`, `audio`). */
   modalities: Array<Modality>;
   mode: TrainerMode;
+  task?: TrainerTask | undefined;
   adapter: {
-    kind: "lora";
-    rank: number;
-    alpha: number;
+    kind: "lora" | "encoder_full";
+    rank?: number | undefined;
+    alpha?: number | undefined;
     trainMultimodalProjector?: boolean | undefined;
+    pooling?: string | undefined;
   };
   status: TrainerStatus;
   /** Optimizer steps taken. */
@@ -2681,9 +2746,10 @@ export interface Trainer {
   consoleUrl?: string | null | undefined;
 }
 
-/** The LoRA a trainer trains (on every linear layer of the language model, plus multimodal projector/merger layers when `train_multimodal_projector` is true). A trainer from an artifact or checkpoint keeps that adapter's settings. */
+/** Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings. */
 export interface TrainerAdapter {
-  kind?: "lora" | undefined;
+  kind?: "lora" | "encoder_full" | undefined;
+  /** LoRA rank. Inkling 2 Mini supports ranks up to 32. */
   rank?: number | undefined;
   alpha?: number | undefined;
   /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */
@@ -2710,14 +2776,14 @@ export interface TrainerExportRequest {
 }
 
 /** A weighted sum over tokens, additive over datums: `scale * sum(w * term)`. */
-export type TrainerLoss = CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
+export type TrainerLoss = InfoNCELoss | CrossEntropyLoss | LinearLoss | ImportanceSamplingLoss | PpoLoss | CispoLoss | DroLoss | StableReinforceLoss | SimpoLoss | OrpoLoss | KtoLoss | NpoLoss | KlAnchorLoss;
 
-/** Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
+/** Token accuracy is only available for language models. Over the tokens or datums the loss reads. The RL fields come with `importance_sampling`, `ppo`, `cispo`, `dro` and `stable_reinforce`; preference and reference diagnostics come with `simpo`, `orpo`, `kto`, `npo` and `kl_anchor`. */
 export interface TrainerLossMetrics {
   tokens: number;
   /** Tokens the loss reads (nonzero weight or coefficient). */
   trainedTokens: number;
-  tokenAccuracy: number;
+  tokenAccuracy?: number | undefined;
   truncated?: number | undefined;
   /** RL losses: mean(sampling_logprob - logprob) over the trained tokens (k1; it can cancel to about 0). */
   klSampleTrain?: number | undefined;
@@ -2756,7 +2822,7 @@ export interface TrainerMetricPoint {
   timestamp: string;
 }
 
-/** `train` (default): full LoRA training and sampling; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */
+/** `train` (default): training and supported inference operations; `sample`: inference-only sampling session (no optimizer/gradients, higher vLLM KV-cache headroom, allows sampling any catalog LLM). */
 export type TrainerMode = "train" | "sample";
 
 export const TrainerModeValues = ["train", "sample"] as const;
@@ -2873,6 +2939,11 @@ export interface TrainerSessionsResponse {
 export type TrainerStatus = "queued" | "loading" | "ready" | "parked" | "closed" | "failed";
 
 export const TrainerStatusValues = ["queued", "loading", "ready", "parked", "closed", "failed"] as const;
+
+/** The model operations available in this session, determined by the base model. */
+export type TrainerTask = "language" | "embedding";
+
+export const TrainerTaskValues = ["language", "embedding"] as const;
 
 export interface TrainerUsage {
   tokens: number;

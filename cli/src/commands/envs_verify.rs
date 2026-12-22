@@ -3,9 +3,10 @@
 
 use grad_sdk::Environment;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use toml::Value as TomlVal;
 
 use crate::commands::Ctx;
 use crate::output::{CliError, CliResult, EXIT_ERROR};
@@ -20,6 +21,7 @@ const COMPOSE_FILENAMES: [&str; 4] = [
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ParsedTask {
+    pub manifest_sha256: Option<String>,
     pub name: String,
     pub path: PathBuf,
     pub mode: String, // "dockerfile" | "compose" | "image" | "sandbox"
@@ -37,7 +39,7 @@ pub struct ParsedTask {
     pub workdir: String,
     pub agent_timeout_s: f64,
     pub verifier_timeout_s: f64,
-    pub env: BTreeMap<String, String>,
+    pub env: toml::Table,
     pub has_tests: bool,
     pub has_solution: bool,
     pub tests_dir: PathBuf,
@@ -51,218 +53,317 @@ pub struct StructuralTaskSummary {
     pub mode: String,
     pub has_tests: bool,
     pub has_solution: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
-/// Minimal, zero-dependency TOML subset parser covering Harbor `task.toml`.
-#[derive(Debug, Default)]
-struct SimpleToml {
-    sections: BTreeMap<String, BTreeMap<String, TomlVal>>,
-}
+struct TaskConfig(toml::Table);
 
-#[derive(Debug, Clone)]
-enum TomlVal {
-    Str(String),
-    Float(f64),
-    Bool(bool),
-    Array(Vec<String>),
-}
-
-impl SimpleToml {
-    fn parse(text: &str) -> std::result::Result<Self, String> {
-        let mut doc = Self::default();
-        let mut section = String::new();
-        for (idx, raw_line) in text.lines().enumerate() {
-            let line = strip_toml_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with('[') {
-                if !line.ends_with(']') || line.starts_with("[[") {
-                    return Err(format!(
-                        "line {}: unsupported TOML header '{}'",
-                        idx + 1,
-                        line
-                    ));
-                }
-                section = line[1..line.len() - 1].trim().to_string();
-                doc.sections.entry(section.clone()).or_default();
-                continue;
-            }
-            let Some((raw_key, raw_val)) = line.split_once('=') else {
-                return Err(format!(
-                    "line {}: expected key = value, got '{}'",
-                    idx + 1,
-                    line
-                ));
-            };
-            let key = raw_key
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'')
-                .to_string();
-            if key.is_empty() {
-                return Err(format!("line {}: empty key", idx + 1));
-            }
-            let val = parse_toml_value(raw_val.trim(), idx + 1)?;
-            doc.sections
-                .entry(section.clone())
-                .or_default()
-                .insert(key, val);
+// Harbor uses Python float() and int(), which allow underscores between digits.
+fn harbor_number<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let text = text.trim();
+    if !text.contains('_') {
+        return text.parse().ok();
+    }
+    let bytes = text.as_bytes();
+    for (i, _) in text.match_indices('_') {
+        if i == 0
+            || !bytes[i - 1].is_ascii_digit()
+            || !bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
+            return None;
         }
-        Ok(doc)
+    }
+    text.replace('_', "").parse().ok()
+}
+
+fn diagnostic_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return key.to_owned();
+    }
+    // Keep printable text readable. Rust detects non-printing characters
+    // (including bidi controls), but TOML uses fixed-width Unicode escapes.
+    let mut quoted = String::from("\"");
+    for c in key.chars() {
+        match c {
+            '"' | '\\' => {
+                quoted.push('\\');
+                quoted.push(c);
+            }
+            '\'' => quoted.push(c),
+            _ if c.escape_debug().len() == 1 => quoted.push(c),
+            _ if c as u32 <= 0xffff => quoted.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => quoted.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn unsupported_datetime(value: &TomlVal) -> Option<String> {
+    match value {
+        TomlVal::Datetime(dt)
+            if dt.date.is_some_and(|date| date.year == 0)
+                || dt.time.is_some_and(|time| time.second >= 60) =>
+        {
+            Some(String::new())
+        }
+        TomlVal::Array(items) => items.iter().enumerate().find_map(|(i, item)| {
+            unsupported_datetime(item).map(|suffix| format!("[{i}]{suffix}"))
+        }),
+        TomlVal::Table(table) => table.iter().find_map(|(key, item)| {
+            unsupported_datetime(item).map(|suffix| format!(".{}{suffix}", diagnostic_key(key)))
+        }),
+        _ => None,
+    }
+}
+
+impl TaskConfig {
+    fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let table: toml::Table = text.parse()?;
+        // Python datetime cannot represent year zero or leap seconds, even
+        // inside a list or a table that the task never references.
+        for (key, value) in &table {
+            if let Some(suffix) = unsupported_datetime(value) {
+                return Err(serde::de::Error::custom(format!(
+                    "{}{suffix}: Harbor requires years 0001–9999 and seconds 00–59",
+                    diagnostic_key(key)
+                )));
+            }
+        }
+        Ok(Self(table))
     }
 
     fn get(&self, section: &str, key: &str) -> Option<&TomlVal> {
-        self.sections.get(section)?.get(key)
+        self.0.get(section)?.get(key)
     }
 
     fn get_str(&self, section: &str, key: &str) -> Option<String> {
-        match self.get(section, key)? {
-            TomlVal::Str(s) => Some(s.clone()),
-            _ => None,
-        }
+        self.get(section, key)?.as_str().map(str::to_owned)
     }
 
-    fn get_f64(&self, section: &str, key: &str) -> Option<f64> {
-        match self.get(section, key)? {
-            TomlVal::Float(v) => Some(*v),
-            _ => None,
+    fn positive_number(
+        &self,
+        section: &str,
+        keys: [&str; 2],
+        default: f64,
+        path: &Path,
+    ) -> CliResult<f64> {
+        for key in keys {
+            let Some(v) = self.get(section, key) else {
+                continue;
+            };
+            let number = match v {
+                TomlVal::Float(n) => Some(*n),
+                TomlVal::Integer(n) => Some(*n as f64),
+                TomlVal::Boolean(b) => Some(f64::from(*b)),
+                TomlVal::String(s) => harbor_number(s),
+                _ => None,
+            };
+            return number.filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| {
+                CliError::usage(format!(
+                    "{}: {section}.{key} must be a positive finite number",
+                    path.display()
+                ))
+            });
         }
+        Ok(default)
     }
 
     fn get_bool(&self, section: &str, key: &str) -> Option<bool> {
-        match self.get(section, key)? {
-            TomlVal::Bool(b) => Some(*b),
-            _ => None,
-        }
+        self.get(section, key)?.as_bool()
     }
 
-    fn get_str_array(&self, section: &str, key: &str) -> Vec<String> {
-        match self.get(section, key) {
-            Some(TomlVal::Array(arr)) => arr.clone(),
-            _ => Vec::new(),
-        }
-    }
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '#' && !in_single && !in_double {
-            return &line[..i];
-        }
-    }
-    line
-}
-
-fn parse_toml_value(raw: &str, line_no: usize) -> std::result::Result<TomlVal, String> {
-    if raw == "true" {
-        return Ok(TomlVal::Bool(true));
-    }
-    if raw == "false" {
-        return Ok(TomlVal::Bool(false));
-    }
-    if (raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2)
-        || (raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2)
-    {
-        if raw.starts_with('"') {
-            if let Ok(s) = serde_json::from_str::<String>(raw) {
-                return Ok(TomlVal::Str(s));
-            }
-        }
-        return Ok(TomlVal::Str(raw[1..raw.len() - 1].to_string()));
-    }
-    if raw.starts_with('[') && raw.ends_with(']') {
-        let inner = raw[1..raw.len() - 1].trim();
-        let mut items = Vec::new();
-        if !inner.is_empty() {
-            for part in split_top_level_commas(inner) {
-                let p = part.trim();
-                if p.is_empty() {
-                    continue;
-                }
-                match parse_toml_value(p, line_no)? {
-                    TomlVal::Str(s) => items.push(s),
-                    TomlVal::Float(v) => items.push(v.to_string()),
-                    TomlVal::Bool(b) => items.push(b.to_string()),
-                    TomlVal::Array(_) => {}
+    fn egress_allowlist(&self) -> CliResult<Vec<String>> {
+        let mut hosts = Vec::new();
+        if let Some(TomlVal::Array(items)) = self.get("environment", "egress_allowlist") {
+            for item in items {
+                let text = harbor_scalar(item).ok_or_else(|| {
+                    CliError::usage("Use strings for environment.egress_allowlist entries")
+                })?;
+                if !text.trim().is_empty() {
+                    hosts.push(text.trim().to_owned());
                 }
             }
         }
-        return Ok(TomlVal::Array(items));
+        Ok(hosts)
     }
-    if let Ok(v) = raw.replace('_', "").parse::<f64>() {
-        if v.is_finite() {
-            return Ok(TomlVal::Float(v));
+
+    // The CLI owns the ID for both selection and execution. Keep ordinary
+    // names verbatim and use a stable TOML spelling for structured names.
+    fn task_name(&self) -> Option<String> {
+        match self.get("metadata", "name")? {
+            TomlVal::String(s) => (!s.is_empty()).then(|| s.clone()),
+            TomlVal::Integer(0) | TomlVal::Boolean(false) => None,
+            TomlVal::Float(f) if *f == 0.0 => None,
+            TomlVal::Boolean(true) => Some("True".into()),
+            TomlVal::Array(a) if a.is_empty() => None,
+            TomlVal::Table(t) if t.is_empty() => None,
+            v => Some(canonical_name(v).to_string()),
         }
     }
-    Err(format!("line {}: invalid TOML value '{}'", line_no, raw))
 }
 
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
+// task.toml preserves insertion order for Compose values, but legacy task IDs
+// serialized every table in key order. Keep --task and --limit stable.
+fn canonical_name(value: &TomlVal) -> TomlVal {
+    match value {
+        TomlVal::Array(items) => TomlVal::Array(items.iter().map(canonical_name).collect()),
+        TomlVal::Table(table) => {
+            let mut keys: Vec<_> = table.keys().collect();
+            keys.sort_unstable();
+            TomlVal::Table(
+                keys.into_iter()
+                    .map(|key| (key.clone(), canonical_name(&table[key])))
+                    .collect(),
+            )
         }
-        if in_double && ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == ',' && !in_single && !in_double {
-            out.push(&s[start..i]);
-            start = i + 1;
-        }
+        other => other.clone(),
     }
-    out.push(&s[start..]);
-    out
 }
 
+// Compose environment policy. Keep the provider, probe and supervisor
+// in sync when changing which task settings reach a host process.
+const COMPOSE_HOST_KEYS: &str = "
+PATH PATHEXT HOME USERPROFILE HOMEDRIVE HOMEPATH SHELL IFS ENV BASH_ENV COMSPEC SYSTEMROOT WINDIR
+PROGRAMDATA PROGRAMFILES PROGRAMW6432 APPDATA LOCALAPPDATA TMP TEMP TMPDIR
+HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY FTP_PROXY SSL_CERT_DIR SSL_CERT_FILE CURL_CA_BUNDLE
+GODEBUG GOFLAGS GOMAXPROCS GOMEMLIMIT GOTRACEBACK GOROOT GOCACHE GOENV GOPATH GOTOOLCHAIN
+GCONV_PATH LOCPATH NLSPATH TZDIR BROWSER PAGER EDITOR RUBYOPT PERL5OPT PYTHONHOME PYTHONPATH NODE_OPTIONS";
+const HOST_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "DOCKER_",
+    "COMPOSE_",
+    "BUILDKIT_",
+    "BUILDX_",
+    "XDG_",
+    "GIT_",
+    "SSH_",
+];
+const PROJECT_KEYS_V2: &[&str] = &[
+    "DOCKER_IMAGE",
+    "DOCKER_IMAGE_TAG",
+    "DOCKER_IMAGE_NAME",
+    "GIT_SHA",
+    "GIT_COMMIT",
+    "GIT_BRANCH",
+    "GIT_TAG",
+    "COMPOSE_VERSION",
+];
+
+const PROJECT_KEYS_V3: &[&str] = &[
+    "DOCKER_REGISTRY",
+    "DOCKER_TAG",
+    "GIT_REPO",
+    "GIT_REF",
+    "SSH_PORT",
+];
+
+impl ParsedTask {
+    /// Validate only selected tasks. A reserved setting must never silently
+    /// fall back to a host value, even through an included file or .env alias.
+    pub fn compose_env_policy(&self) -> CliResult<u8> {
+        if self.compose_file.is_none() {
+            return Ok(0);
+        }
+        let mut minimum = 0;
+        for name in self.env.keys() {
+            let key = name.to_ascii_uppercase();
+            if PROJECT_KEYS_V3.contains(&key.as_str()) {
+                minimum = 3;
+            } else if PROJECT_KEYS_V2.contains(&key.as_str()) {
+                minimum = minimum.max(2);
+            } else if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                || HOST_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+                || COMPOSE_HOST_KEYS
+                    .split_ascii_whitespace()
+                    .any(|host| key == host)
+            {
+                return Err(CliError::usage(format!(
+                    "Task '{}': reserved or invalid Compose key {name:?} in [environment.env]. Rename it and its references or set it in the service's environment block.",
+                    self.name
+                )));
+            } else if name.contains(['.', '-']) {
+                minimum = minimum.max(2);
+            }
+        }
+        Ok(minimum)
+    }
+}
+
+// These scalar types have an unambiguous Python str() spelling.
+pub(crate) fn harbor_scalar(value: &TomlVal) -> Option<String> {
+    match value {
+        TomlVal::String(s) => Some(s.clone()),
+        TomlVal::Integer(n) => Some(n.to_string()),
+        // Python switches to scientific notation outside this range.
+        TomlVal::Float(n) if *n == 0.0 || (1e-4..1e16).contains(&n.abs()) => {
+            serde_json::Number::from_f64(*n).map(|value| value.to_string())
+        }
+        TomlVal::Float(n) if n.is_finite() => {
+            // Python always signs the exponent and pads it to at least two digits.
+            // The shortest LowerExp spelling can round a halfway case up.
+            // Re-render at that precision to use round-to-even like Python.
+            let shortest = format!("{n:e}");
+            let digits = shortest
+                .split_once('e')?
+                .0
+                .split_once('.')
+                .map_or(0, |(_, frac)| frac.len());
+            let rounded = format!("{n:.digits$e}");
+            // At powers of two the lower neighbor can be closer. Keep the
+            // shortest spelling if rounding would select a different float.
+            let repr = if rounded.parse::<f64>().ok() == Some(*n) {
+                rounded
+            } else {
+                shortest
+            };
+            let (mantissa, exponent) = repr.split_once('e')?;
+            let exponent = exponent.parse::<i32>().ok()?;
+            Some(format!("{mantissa}e{exponent:+03}"))
+        }
+        TomlVal::Boolean(b) => Some(if *b { "True" } else { "False" }.into()),
+        _ => None,
+    }
+}
+
+// Harbor truncates numeric TOML limits and rounds unit strings to the
+// nearest even MiB. The SDK clamps both forms to at least 1 MiB.
 fn parse_memory_mb(val: Option<&TomlVal>, default: u64) -> u64 {
     match val {
-        Some(TomlVal::Float(v)) if *v > 0.0 => (*v).round() as u64,
-        Some(TomlVal::Str(s)) => {
-            let clean = s.trim().to_ascii_lowercase();
-            let digits: String = clean
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                .collect();
-            let unit = clean[digits.len()..].trim();
-            if let Ok(num) = digits.parse::<f64>() {
-                if num > 0.0 {
-                    return if unit.starts_with('g') {
-                        (num * 1024.0).round() as u64
-                    } else if unit.starts_with('k') {
-                        (num / 1024.0).round().max(1.0) as u64
-                    } else {
-                        num.round() as u64
-                    };
-                }
+        Some(TomlVal::Integer(v)) => (*v).max(1) as u64,
+        Some(TomlVal::Float(v)) => v.max(1.0) as u64,
+        Some(TomlVal::String(s)) => {
+            let s = s.trim();
+            let end = s
+                .find(|c: char| !c.is_ascii_digit() && c != '.')
+                .unwrap_or(s.len());
+            let (digits, unit) = s.split_at(end);
+            let Ok(number) = digits.parse::<f64>() else {
+                return default;
+            };
+            if digits.starts_with('.') || digits.ends_with('.') {
+                return default;
             }
-            default
+            // The SDK accepts [kmgKMG]i?[bB]? with a lowercase i.
+            if unit.contains('I') {
+                return default;
+            }
+            let mb = match unit.trim_start().to_ascii_lowercase().as_str() {
+                "g" | "gi" | "gb" | "gib" => number * 1024.0,
+                "k" | "ki" | "kb" | "kib" => number / 1024.0,
+                "" | "m" | "mi" | "mb" | "mib" => number,
+                _ => return default,
+            };
+            mb.round_ties_even().max(1.0) as u64
         }
         _ => default,
     }
@@ -292,6 +393,11 @@ fn detect_compose_primary(path: &Path) -> CliResult<Option<String>> {
     let doc: serde_norway::Value = serde_norway::from_str(&raw).map_err(|e| {
         CliError::usage(format!("invalid Compose YAML in {}: {}", path.display(), e))
     })?;
+    // The local Docker provider selects a primary service and validates
+    // its sandbox settings from this document before invoking Compose.
+    if doc.get("include").is_some() && doc.get("services").is_none() {
+        return Err(CliError::usage("The Harbor sandbox needs a top-level service. Define the primary service here and include supporting services separately."));
+    }
     let Some(services) = doc.get("services").and_then(|s| s.as_mapping()) else {
         return Err(CliError::usage(format!(
             "Compose file {} must define a non-empty 'services' mapping",
@@ -357,65 +463,82 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         )));
     }
 
-    let parsed = SimpleToml::parse(&toml_text)
-        .map_err(|e| CliError::usage(format!("invalid TOML in {}: {}", toml_path.display(), e)))?;
+    let parsed = TaskConfig::parse(&toml_text).map_err(|e| {
+        // Report the location without printing a line containing task secrets.
+        let line = e.span().map(|span| {
+            toml_text
+                .bytes()
+                .take(span.start)
+                .filter(|b| *b == b'\n')
+                .count()
+                + 1
+        });
+        let location = line.map(|n| format!(" at line {n}")).unwrap_or_default();
+        CliError::usage(format!(
+            "Invalid TOML in {}{location}: {}",
+            toml_path.display(),
+            e.message()
+        ))
+    })?;
+    let name = match parsed.task_name() {
+        Some(name) => name,
+        None => dir
+            .canonicalize()?
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("task")
+            .to_owned(),
+    };
 
-    let default_name = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("task")
-        .to_string();
-    let name = parsed
-        .get_str("metadata", "name")
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(default_name);
-
-    let agent_timeout_s = parsed
-        .get_f64("agent", "timeout_sec")
-        .or_else(|| parsed.get_f64("agent", "timeout_s"))
-        .unwrap_or(600.0);
-    let verifier_timeout_s = parsed
-        .get_f64("verifier", "timeout_sec")
-        .or_else(|| parsed.get_f64("verifier", "timeout_s"))
-        .unwrap_or(300.0);
-    if agent_timeout_s <= 0.0 || verifier_timeout_s <= 0.0 {
+    let timeouts = ["timeout_sec", "timeout_s"];
+    let agent_timeout_s = parsed.positive_number("agent", timeouts, 600.0, &toml_path)?;
+    let verifier_timeout_s = parsed.positive_number("verifier", timeouts, 300.0, &toml_path)?;
+    let cpus = parsed.positive_number("environment", ["cpus", "cpu"], 2.0, &toml_path)?;
+    // Resolve aliases before validation, just as the Harbor loader does.
+    let resource = |key: &'static str, alias: &'static str| {
+        let (name, value) = match parsed.get("environment", key) {
+            Some(value) => (key, Some(value)),
+            None => (alias, parsed.get("environment", alias)),
+        };
+        if value
+            .and_then(TomlVal::as_float)
+            .is_some_and(|v| !v.is_finite())
+        {
+            return Err(CliError::usage(format!(
+                "{}: environment.{name} must be finite",
+                toml_path.display()
+            )));
+        }
+        Ok((name, value))
+    };
+    let (memory_key, memory) = resource("memory_mb", "memory")?;
+    let memory_mb = parse_memory_mb(memory, 2048);
+    // Docker's minimum RAM limit does not apply to storage or /dev/shm.
+    if memory_mb < 6 {
         return Err(CliError::usage(format!(
-            "{}: timeouts must be positive numbers",
+            "{}: environment.{memory_key} must be at least 6 MiB",
             toml_path.display()
         )));
     }
-
-    let cpus = parsed
-        .get_f64("environment", "cpus")
-        .or_else(|| parsed.get_f64("environment", "cpu"))
-        .unwrap_or(2.0);
-    if cpus <= 0.0 {
-        return Err(CliError::usage(format!(
-            "{}: environment.cpus must be positive",
-            toml_path.display()
-        )));
+    let (_, disk) = resource("storage_mb", "disk_mb")?;
+    let disk_mb = parse_memory_mb(disk, 10240);
+    let (_, shm) = resource("shm_size_mb", "shm_size")?;
+    let shm_size_mb = shm.map(|value| parse_memory_mb(Some(value), 64));
+    let (gpu_key, gpu_value) = resource("gpus", "gpu")?;
+    let gpu = match gpu_value {
+        None => Some(0),
+        Some(TomlVal::Integer(v)) => u32::try_from(*v).ok(),
+        Some(TomlVal::Boolean(v)) => Some(u32::from(*v)),
+        Some(TomlVal::Float(v)) if (0.0..=u32::MAX as f64).contains(v) => Some(*v as u32),
+        Some(TomlVal::String(s)) => harbor_number(s),
+        _ => None,
     }
-    let memory_mb = parse_memory_mb(
-        parsed
-            .get("environment", "memory_mb")
-            .or_else(|| parsed.get("environment", "memory")),
-        2048,
-    );
-    let disk_mb = parse_memory_mb(
-        parsed
-            .get("environment", "storage_mb")
-            .or_else(|| parsed.get("environment", "disk_mb")),
-        10240,
-    );
-    let shm_size_mb = parsed
-        .get("environment", "shm_size_mb")
-        .or_else(|| parsed.get("environment", "shm_size"))
-        .map(|v| parse_memory_mb(Some(v), 64));
-    let gpu = parsed
-        .get_f64("environment", "gpus")
-        .or_else(|| parsed.get_f64("environment", "gpu"))
-        .map(|v| v.max(0.0) as u32)
-        .unwrap_or(0);
+    .ok_or_else(|| {
+        CliError::usage(format!(
+            "{}: environment.{gpu_key} must be a non-negative integer",
+            toml_path.display()
+        ))
+    })?;
 
     let allow_internet = parsed
         .get_bool("environment", "allow_internet")
@@ -438,7 +561,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
     } else {
         "none".to_string()
     };
-    let egress_allowlist = parsed.get_str_array("environment", "egress_allowlist");
+    let egress_allowlist = parsed.egress_allowlist()?;
 
     let image = parsed
         .get_str("environment", "docker_image")
@@ -489,18 +612,11 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
         .or_else(|| dockerfile.as_deref().and_then(detect_dockerfile_workdir))
         .unwrap_or_else(|| "/workspace".into());
 
-    let mut env = BTreeMap::new();
-    if let Some(env_tbl) = parsed.sections.get("environment.env") {
-        for (k, v) in env_tbl {
-            let s = match v {
-                TomlVal::Str(x) => x.clone(),
-                TomlVal::Float(x) => x.to_string(),
-                TomlVal::Bool(x) => x.to_string(),
-                TomlVal::Array(x) => x.join(","),
-            };
-            env.insert(k.clone(), s);
-        }
-    }
+    let env = parsed
+        .get("environment", "env")
+        .and_then(TomlVal::as_table)
+        .cloned()
+        .unwrap_or_default();
 
     let mode = if compose_file.is_some() {
         "compose"
@@ -518,6 +634,7 @@ fn parse_harbor_task_dir(dir: &Path) -> CliResult<ParsedTask> {
 
     let has_image = image.is_some();
     Ok(ParsedTask {
+        manifest_sha256: Some(hex::encode(Sha256::digest(toml_text.as_bytes()))),
         name,
         path: dir.to_path_buf(),
         mode,
@@ -614,6 +731,7 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
         let tests_dir = root.join("tests");
         let solution_dir = root.join("solution");
         tasks.push(ParsedTask {
+            manifest_sha256: None,
             name,
             path: root.to_path_buf(),
             mode: if compose_file.is_some() {
@@ -635,7 +753,7 @@ pub fn validate_directory_native(root: &Path) -> CliResult<(Vec<ParsedTask>, Vec
             workdir,
             agent_timeout_s: 600.0,
             verifier_timeout_s: 300.0,
-            env: BTreeMap::new(),
+            env: toml::Table::new(),
             has_tests: tests_dir.join("test.sh").is_file(),
             has_solution: solution_dir.join("solve.sh").is_file(),
             tests_dir,
@@ -796,8 +914,128 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_keys_round_trip_through_toml() {
+        for key in [
+            "",
+            "a.b",
+            "l'été",
+            "日本語",
+            "a\\b",
+            "\n\t",
+            "\u{2066}",
+            "\u{e0001}",
+        ] {
+            let rendered = diagnostic_key(key);
+            let table: toml::Table = format!("{rendered} = true").parse().unwrap();
+            assert!(table.contains_key(key), "{rendered}");
+        }
+        assert_eq!(diagnostic_key("l'été"), "\"l'été\"");
+        assert_eq!(diagnostic_key("\u{e0001}"), r#""\U000e0001""#);
+    }
+
+    #[test]
+    fn datetime_errors_distinguish_literal_keys_from_dotted_paths() {
+        for (source, expected) in [
+            (
+                r#"[environment.env]
+"options.when" = 0000-01-01
+options.when = 2024-01-01"#,
+                r#"environment.env."options.when""#,
+            ),
+            (
+                r#""a.b" = [{ "time zone" = 23:59:60 }]"#,
+                r#""a.b"[0]."time zone""#,
+            ),
+            (
+                r#""\u001F\u007F\u009B\u202E" = 0000-01-01"#,
+                r#""\u001f\u007f\u009b\u202e""#,
+            ),
+            (r#"a-b.'x"y' = 0000-01-01"#, r#"a-b."x\"y""#),
+        ] {
+            let error = TaskConfig::parse(source).err().expect("invalid datetime");
+            assert!(
+                error.message().starts_with(&format!("{expected}:")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn harbor_numeric_strings_and_booleans_follow_sdk_precedence() {
+        let dir = TempEnvDir::new("grad-numeric-config").unwrap();
+        let root = &dir.path;
+        std::fs::write(root.join("instruction.md"), "Fix it").unwrap();
+        let manifest = root.join("task.toml");
+        std::fs::write(&manifest, "[environment]\nimage='alpine'\ncpus='0.5'\ngpu=true\n[verifier]\ntimeout_sec='900'\ntimeout_s=10\n[agent]\ntimeout_s=true").unwrap();
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.cpus, 0.5);
+        assert_eq!(task.gpu, 1);
+        assert_eq!(task.verifier_timeout_s, 900.0);
+        assert_eq!(task.agent_timeout_s, 1.0);
+        std::fs::write(
+            &manifest,
+            "[environment]\nimage='alpine'\ngpus=false\ngpu=1",
+        )
+        .unwrap();
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.gpu, 0);
+        assert_eq!(task.shm_size_mb, None);
+        std::fs::write(
+            &manifest,
+            "[environment]\nimage='alpine'\nstorage_mb=0\nshm_size='512k'",
+        )
+        .unwrap();
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.disk_mb, 1);
+        assert_eq!(task.shm_size_mb, Some(1));
+        std::fs::write(
+            &manifest,
+            "[environment]\nimage='alpine'\ncpus='0.2_5'\ngpus='0_1'\n[agent]\ntimeout_sec='1_000'\n[verifier]\ntimeout_s='1e0_2'",
+        )
+        .unwrap();
+        let task = parse_harbor_task_dir(root).unwrap();
+        assert_eq!(task.cpus, 0.25);
+        assert_eq!(task.gpu, 1);
+        assert_eq!(task.agent_timeout_s, 1000.0);
+        assert_eq!(task.verifier_timeout_s, 100.0);
+        for value in [
+            "'0'",
+            "'nan'",
+            "false",
+            "'broken'",
+            "'_1'",
+            "'1_'",
+            "'1__2'",
+            "'1_.2'",
+            "'1e_2'",
+            "'1_0e999'",
+        ] {
+            std::fs::write(
+                &manifest,
+                format!("[environment]\nimage='alpine'\ncpus={value}\ncpu=2"),
+            )
+            .unwrap();
+            assert!(parse_harbor_task_dir(root)
+                .unwrap_err()
+                .message
+                .contains("environment.cpus"));
+        }
+    }
+
+    #[test]
+    fn structured_task_names_retain_sorted_keys() {
+        let name = |value: &str| {
+            TaskConfig::parse(&format!("[metadata]\nname={value}"))
+                .unwrap()
+                .task_name()
+                .unwrap()
+        };
+        assert_eq!(name("[{z=1,a=2}]"), "[{ a = 2, z = 1 }]");
+    }
+
+    #[test]
     fn toml_parser_memory_compose_workdir_and_native_validation_branches() {
-        let doc = SimpleToml::parse(
+        let doc = TaskConfig::parse(
             r#"
             # top comment
             version = "1.0"
@@ -819,36 +1057,55 @@ mod tests {
             doc.get_str("metadata", "desc").as_deref(),
             Some("escaped \"quote\" # not comment")
         );
-        assert_eq!(doc.get_f64("environment", "cpus"), Some(20.0));
+        assert_eq!(
+            doc.positive_number("environment", ["cpus", "cpu"], 2.0, Path::new("task.toml"))
+                .unwrap(),
+            20.0
+        );
         assert_eq!(doc.get_bool("environment", "allow_internet"), Some(true));
         assert_eq!(
-            doc.get_str_array("environment", "egress_allowlist"),
-            vec!["a.com", "b,c.com", "42", "true"]
+            doc.egress_allowlist().unwrap(),
+            vec!["a.com", "b,c.com", "42", "True"]
         );
 
-        assert!(SimpleToml::parse("[[array_table]]\n").is_err());
-        assert!(SimpleToml::parse("not_a_kv\n").is_err());
-        assert!(SimpleToml::parse(" = 1\n").is_err());
-        assert!(SimpleToml::parse("x = invalid_bareword\n").is_err());
+        assert!(TaskConfig::parse("[[array_table]]\n").is_ok());
+        assert!(TaskConfig::parse("not_a_kv\n").is_err());
+        assert!(TaskConfig::parse(" = 1\n").is_err());
+        assert!(TaskConfig::parse("x = invalid_bareword\n").is_err());
 
         assert_eq!(parse_memory_mb(Some(&TomlVal::Float(512.0)), 1024), 512);
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("2g".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("2g".into())), 1024),
             2048
         );
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("2048k".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("2048k".into())), 1024),
             2
         );
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("512m".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("512m".into())), 1024),
             512
         );
         assert_eq!(
-            parse_memory_mb(Some(&TomlVal::Str("bogus".into())), 1024),
+            parse_memory_mb(Some(&TomlVal::String("bogus".into())), 1024),
             1024
         );
         assert_eq!(parse_memory_mb(None, 1024), 1024);
+        assert_eq!(parse_memory_mb(Some(&TomlVal::Float(1536.9)), 1024), 1536);
+        for (text, mb) in [
+            ("1536.9", 1537),
+            ("1536.5", 1536),
+            ("1.5GiB", 1536),
+            ("512k", 1),
+            ("2GIB", 1024),
+            ("512MI", 1024),
+            ("999abc", 1024),
+        ] {
+            assert_eq!(
+                parse_memory_mb(Some(&TomlVal::String(text.into())), 1024),
+                mb
+            );
+        }
 
         let tmp = TempEnvDir::new("grad-verify-branches").unwrap();
         let suite = tmp.path.join("suite");
@@ -884,10 +1141,10 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[0].workdir, "/opt/app");
         assert_eq!(tasks[0].network, "egress_allowlist");
-        assert_eq!(tasks[0].env.get("FOO").map(String::as_str), Some("bar"));
-        assert_eq!(tasks[0].env.get("NUM").map(String::as_str), Some("3"));
-        assert_eq!(tasks[0].env.get("FLAG").map(String::as_str), Some("true"));
-        assert_eq!(tasks[0].env.get("LIST").map(String::as_str), Some("a,b"));
+        assert_eq!(tasks[0].env["FOO"].as_str(), Some("bar"));
+        assert_eq!(tasks[0].env["NUM"].as_integer(), Some(3));
+        assert_eq!(tasks[0].env["FLAG"].as_bool(), Some(true));
+        assert!(harbor_scalar(&tasks[0].env["LIST"]).is_none());
         assert_eq!(tasks[1].mode, "compose");
         assert_eq!(tasks[1].network, "full");
         assert_eq!(tasks[1].primary_service.as_deref(), Some("client"));
