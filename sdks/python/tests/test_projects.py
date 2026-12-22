@@ -10,7 +10,7 @@ class ProjectTests(unittest.TestCase):
     def test_project_is_part_of_each_submission(self) -> None:
         for selected, env, expected in [(None, {}, None), (None, {"GRAD_PROJECT":"  "}, None),
                                         (None, {"GRAD_PROJECT":" linked "}, "linked"),
-                                        (" explicit ", {"GRAD_PROJECT":"linked"}, "explicit")]:
+                                        ("explicit-1", {"GRAD_PROJECT":"linked"}, "explicit-1")]:
             with self.subTest(selected=selected, env=env):
                 sender = FakeSender({
                     "GET /v1/projects": json_reply({"projects": [{"name": expected, "id": "p"}]}),
@@ -31,9 +31,18 @@ class ProjectTests(unittest.TestCase):
                     self.assertEqual(request.json.get("project"), expected)
                     self.assertEqual("project" in request.json, expected is not None)
 
-    def test_rejects_an_explicit_blank_name(self) -> None:
-        with self.assertRaisesRegex(grad.GradConfigError, "non-empty project"):
-            grad.Grad(project="  ", _env={"GRAD_PROJECT": "linked"})
+    def test_rejects_invalid_slugs(self) -> None:
+        for name in ["  ", "Upper", "two words", "a_b", "-x", "x-", "a--b", "a" * 201]:
+            with self.subTest(name=name), self.assertRaisesRegex(grad.GradConfigError, "project slug"):
+                grad.Grad(project=name, _env={"GRAD_PROJECT": "linked"})
+
+    def test_legacy_environment_selection_only_blocks_submissions(self) -> None:
+        sender = FakeSender({"GET /v1/runs/run_1": json_reply(fixture("python-run-queued.json"))})
+        with grad.Grad(api_key="grad_test_key", _env={"GRAD_PROJECT": "Bad Project"}, _http_transport=sender) as client:
+            client.runs.get("run_1")
+            with self.assertRaisesRegex(grad.GradConfigError, "project slug"):
+                client.runs.plan("support", name="a", recipe={"kind": "sft"})
+        self.assertEqual(sender.paths(), ["GET /v1/runs/run_1"])
 
     def test_only_implicit_projects_can_fall_back_on_legacy_servers(self) -> None:
         for status in (404, 501):

@@ -240,11 +240,11 @@ def generate(
     temperature: float,
     seed: int = 0,
     reasoning_effort: str | None = None,
-) -> tuple[str, int, int, str]:
-    """(text, prompt tokens, completion tokens, finish reason) for one chat completion."""
+) -> tuple[dict[str, Any], int, int, str]:
+    """(message, prompt tokens, completion tokens, finish reason) for one chat completion."""
     import torch
 
-    from .templates import render_chat
+    from .templates import decode_inkling_sample, end_of_turn_ids, parse_sample, render_chat
 
     rendered = render_chat(
         [{**m, "train": False} if isinstance(m, dict) else m for m in messages],
@@ -259,6 +259,7 @@ def generate(
     tok = loaded.tokenizer
     ids = tok.encode(rendered.text, add_special_tokens=False)
     if loaded.context_tokens is None:
+        max_tokens = min(max_tokens, CONTEXT_TOKENS - 1)
         ids = ids[-(CONTEXT_TOKENS - max_tokens) :]
     else:
         remaining = loaded.context_tokens - len(ids)
@@ -270,21 +271,32 @@ def generate(
         max_tokens = min(max_tokens, remaining)
     input_ids = torch.tensor([ids], dtype=torch.long, device=getattr(loaded.model, "device", None))
     sampling = {"do_sample": True, "temperature": temperature, "top_k": 0, "top_p": 1.0} if temperature > 0 else {"do_sample": False}
+    inkling = loaded.template_revision == "inkling2@1"
+    native = end_of_turn_ids(tok, loaded.template_revision) if inkling else []
+    stops = list(dict.fromkeys(i for i in [*native, tok.eos_token_id] if i is not None))
     torch.manual_seed(seed)
     with torch.no_grad():
         out = loaded.model.generate(
             input_ids=input_ids,
             attention_mask=torch.ones_like(input_ids),
             max_new_tokens=max_tokens,
-            eos_token_id=tok.eos_token_id,
+            eos_token_id=(stops or None) if inkling else tok.eos_token_id,
             pad_token_id=tok.pad_token_id,
             **sampling,
         )
     new = out[0, len(ids) :].tolist()
-    stopped = tok.eos_token_id in new
-    if stopped:
-        new = new[: new.index(tok.eos_token_id)]
-    return tok.decode(new, skip_special_tokens=True), len(ids), len(new) + int(stopped), "stop" if stopped else "length"
+    stop_at = next((i for i, token in enumerate(new) if token in stops), None)
+    if stop_at is not None:
+        new = new[:stop_at + 1]
+    if inkling:
+        raw, _ = decode_inkling_sample(tok, new, native, stops)
+        message, parsed = parse_sample(raw, loaded.template_revision, tools, messages)
+        if not parsed:
+            message = {"role": "assistant", "content": ""}
+    else:
+        text = tok.decode(new[:stop_at], skip_special_tokens=True)
+        message = {"role": "assistant", "content": text}
+    return message, len(ids), len(new), "stop" if stop_at is not None else "length"
 
 
 # --- HTTP ------------------------------------------------------------------------
@@ -304,7 +316,7 @@ class Service:
         if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
             raise InferenceRequestError(400, "invalid_request", "'messages' must be a non-empty list of messages.")
         if not self.local and model_id.strip().lower() == JUDGE_ID:
-            text = json.dumps({"score": judge_score(messages)})
+            message = {"role": "assistant", "content": json.dumps({"score": judge_score(messages)})}
             prompt_words = sum(len(message_text(m.get("content")).split()) for m in messages)
             usage, finish = (prompt_words, 1), "stop"
         else:
@@ -325,7 +337,7 @@ class Service:
             try:
                 with self.lock:
                     loaded = self.store.get(model_id, workspace)
-                    text, p, c, finish = generate(
+                    message, p, c, finish = generate(
                         loaded,
                         messages,
                         tools=tools,
@@ -342,7 +354,7 @@ class Service:
             "object": "chat.completion",
             "created": int(time.time()),
             "model": model_id,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}],
+            "choices": [{"index": 0, "message": message, "finish_reason": finish}],
             "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": usage[0] + usage[1]},
         }
 

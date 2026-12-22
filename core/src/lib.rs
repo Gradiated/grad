@@ -16,7 +16,7 @@ use request::Request;
 pub use request::{MIN_INFONCE_TEMP, RECIPE_KINDS};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
-pub use validation::validate_record;
+pub use validation::{validate_project_slug, validate_record};
 
 #[derive(Debug)]
 pub enum PlanError {

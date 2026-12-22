@@ -367,12 +367,12 @@ func (c *Client) CreateIntegration(ctx context.Context, body *CreateIntegrationR
 
 // CreateProject calls POST /v1/projects.
 //
-// Create a workspace project.
+// Create a project with a slug unique within this workspace.
 func (c *Client) CreateProject(ctx context.Context, body *CreateProjectRequest, opts ...RequestOption) (*Project, error) {
 	if body == nil {
 		return nil, &GradError{Code: "invalid_request", Message: "CreateProject: body is required"}
 	}
-	spec := RequestSpec{Method: "POST", Path: "/v1/projects", Body: body, Idempotent: true}
+	spec := RequestSpec{Method: "POST", Path: "/v1/projects", Body: body}
 	var out Project
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err

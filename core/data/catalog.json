@@ -216,6 +216,37 @@
     }
   },
   {
+    "id": "thinkingmachines/inkling-2-mini",
+    "hf_repo": "thinkingmachines/Inkling-2-Mini",
+    "family": "llm",
+    "modalities": [
+      "text"
+    ],
+    "adapters": [
+      "lora"
+    ],
+    "default_for": [],
+    "price_per_million_tokens_usd": 0.8,
+    "max_context_tokens": 4096,
+    "template_revision": "inkling2@1",
+    "calibrated_lrs": {
+      "sft": 0.0001
+    },
+    "min_gpu_memory_gb": 120,
+    "recipes": [
+      "sft"
+    ],
+    "dev": false,
+    "param_billions": 26,
+    "chars_per_token": 4.0,
+    "profile": {
+      "weights_gb": 53,
+      "train_tokens_per_s": 1242,
+      "load_s": 90,
+      "checkpoint_s": 3
+    }
+  },
+  {
     "id": "gradiated/linden-1",
     "hf_repo": "gradiated/linden-1",
     "family": "llm",

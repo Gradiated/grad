@@ -394,6 +394,16 @@ fn combine<T: PartialEq>(direct: Option<T>, nested: Option<T>, field: &str) -> R
 
 impl Recipe {
     pub fn adapter(&self, model: &Value) -> Result<Value> {
+        if model["template_revision"] == "inkling2@1"
+            && self
+                .adapter
+                .as_ref()
+                .is_some_and(|a| a.quantization.is_some())
+        {
+            return Err(invalid(
+                "Inkling requires its original mixed precision checkpoint and does not support NF4",
+            ));
+        }
         if matches!(self.kind.as_str(), "router" | "decision") {
             if self.adapter.as_ref().is_some_and(|a| {
                 a.kind != "frozen_head"
@@ -451,6 +461,9 @@ impl Recipe {
         }
         let rank = adapter.and_then(|a| a.rank).unwrap_or(32);
         let alpha = adapter.and_then(|a| a.alpha).unwrap_or(32);
+        if model["template_revision"] == "inkling2@1" && rank > 32 {
+            return Err(invalid("Inkling supports LoRA rank at most 32"));
+        }
         if !(1..=256).contains(&rank) || !(1..=512).contains(&alpha) {
             return Err(invalid("LoRA rank must be 1–256 and alpha 1–512"));
         }

@@ -99,6 +99,41 @@ class ArtifactImportTests(TorchCase):
         (cls.lora / "adapter_config.json").write_text(json.dumps(config))
         (cls.lora / "README.md").write_text("trained elsewhere")
 
+    def test_inkling_nested_attention_import(self):
+        import torch
+        from safetensors.torch import save_file
+        from grad_trainer.models import ResolvedModel
+
+        root = self.tmpdir()
+        repo = "thinkingmachines/Inkling-2-Mini"
+        base = ResolvedModel(repo.lower(), root, repo, COMMIT, "causal_lm", "inkling2@1", "path")
+        text = dict(hidden_size=2304, num_hidden_layers=24, num_attention_heads=24, num_key_value_heads=8, head_dim=128)
+        config = dict(model_type="inkling2_loop", text_config=text)
+        cfg = dict(peft_type="LORA", task_type="CAUSAL_LM", r=1, lora_alpha=1,
+                   base_model_name_or_path=repo, target_modules=["k_proj.linear"])
+        (root / "adapter_config.json").write_text(json.dumps(cfg))
+        weights = {
+            f"base_model.model.model.language_model.layers.{i}.self_attn.k_proj.linear.lora_{side}.weight":
+            torch.zeros(shape) for i in range(24) for side, shape in (("A", (1, 2304)), ("B", (1024, 1)))
+        }
+        path = root / "adapter_model.safetensors"
+        save_file(weights, path)
+        self.assertEqual(artifact_import.check_lora(root, base, config)["target_modules"], cfg["target_modules"])
+        named = {k.replace(".weight", ".default.weight"): v for k, v in weights.items()}
+        save_file(named, path, metadata={"format": "pt"})
+        self.assertEqual(artifact_import.check_lora(root, base, config)["target_modules"], cfg["target_modules"])
+        from safetensors import safe_open
+        with safe_open(path, framework="pt") as normalized:
+            self.assertEqual(normalized.metadata(), {"format": "pt"})
+            self.assertEqual(set(normalized.keys()), set(weights))
+            for key, value in weights.items():
+                self.assertTrue(torch.equal(normalized.get_tensor(key), value))
+        weights.popitem()
+        weights.popitem()
+        save_file(weights, path)
+        with self.assertRaisesRegex(InvalidArtifact, "Incomplete Inkling"):
+            artifact_import.check_lora(root, base, config)
+
     def copy(self) -> Path:
         out = self.tmpdir() / "lora"
         shutil.copytree(self.lora, out)

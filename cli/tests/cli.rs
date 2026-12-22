@@ -5058,7 +5058,7 @@ fn view_latest_respects_the_linked_project_for_both_run_kinds() {
             200,
             json!({"workspace_id":"ws_cli", "auth_kind":"api_key", "deployment_mode":"self-hosted"}),
         ),
-        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp"}]})),
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp"}]})),
         "/v1/runs" | "/v1/trainers" => {
             let mut row = if r.path() == "/v1/runs" {
                 run_obj("run_1", "managed", "running")
@@ -5082,7 +5082,7 @@ fn view_latest_respects_the_linked_project_for_both_run_kinds() {
         _ => Reply::problem(404, "not_found", "no route"),
     });
     let mut cmd = sb.grad(Some(&srv.url));
-    cmd.env("GRAD_PROJECT", "Exp");
+    cmd.env("GRAD_PROJECT", "exp");
     let result = run(cmd, &["runs", "view", "latest", "--no-open", "--json"]);
     expect(&result, 0);
     assert!(result.json()["data"]["url"]
@@ -5100,7 +5100,7 @@ fn view_latest_distinguishes_empty_projects_from_unsupported_filters() {
                 200,
                 json!({"workspace_id":"ws_cli", "auth_kind":"api_key", "deployment_mode":"self-hosted"}),
             ),
-            "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp"}]})),
+            "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp"}]})),
             "/v1/runs" if !r.query().contains("project_id=p") => {
                 let mut row = run_obj("run_newest", "managed", "running");
                 row["created_at"] = "2026-12-03T00:00:00Z".into();
@@ -5115,7 +5115,7 @@ fn view_latest_distinguishes_empty_projects_from_unsupported_filters() {
             _ => Reply::problem(404, "not_found", "no route"),
         });
         let mut cmd = sb.grad(Some(&srv.url));
-        cmd.env("GRAD_PROJECT", "Exp");
+        cmd.env("GRAD_PROJECT", "exp");
         let result = run(cmd, &["runs", "view", "latest", "--no-open"]);
         if empty {
             expect(&result, 4);
@@ -8452,24 +8452,24 @@ fn check_compares_a_schema_or_candidates_with_the_deployed_version() {
 fn workspace_project_cli() {
     let sb = Sandbox::new("projects");
     let srv = MockServer::start(|r| {
-        let project = json!({"id":"p","name":"Exp A"});
+        let project = json!({"id":"p","name":"exp-a"});
         match (r.method.as_str(), r.path()) {
-            ("GET", "/v1/projects") if r.query().contains("name=Default+project") => Reply::json(
+            ("GET", "/v1/projects") if r.query().contains("name=default-project") => Reply::json(
                 200,
-                json!({"projects":[{"id":"d","name":"Default project"}]}),
+                json!({"projects":[{"id":"d","name":"default-project"}]}),
             ),
-            ("GET", "/v1/projects") if r.query().contains("name=-archive") => {
-                Reply::json(200, json!({"projects":[{"id":"a","name":"-archive"}]}))
+            ("GET", "/v1/projects") if r.query().contains("name=archive") => {
+                Reply::json(200, json!({"projects":[{"id":"a","name":"archive"}]}))
             }
-            ("GET", "/v1/projects") if r.query().contains("name=Exp+A") => {
+            ("GET", "/v1/projects") if r.query().contains("name=exp-a") => {
                 Reply::json(200, json!({"projects":[project]}))
             }
             ("GET", "/v1/projects") => Reply::json(
                 200,
-                json!({"projects":[project, {"id":"d","name":"Default project"}]}),
+                json!({"projects":[project, {"id":"d","name":"default-project"}]}),
             ),
             ("POST", "/v1/projects") => Reply::json(201, project),
-            ("PUT", "/v1/run-projects/run_1") => Reply::json(200, json!({"project":"Exp A"})),
+            ("PUT", "/v1/run-projects/run_1") => Reply::json(200, json!({"project":"exp-a"})),
             ("GET", "/v1/trainers") => Reply::json(200, json!({"data":[], "next_cursor":"tc"})),
             ("GET", "/v1/runs") => {
                 let mut first = run_obj("run_1", "first", "queued");
@@ -8494,36 +8494,45 @@ fn workspace_project_cli() {
     let projects = run(grad(), &["--json", "projects", "list"]);
     expect(&projects, 0);
     assert_eq!(projects.json()["data"][1]["id"], "d");
-    let create = run(grad(), &["projects", "create", "Exp A", "--link"]);
+    for invalid in ["Exp A", "UPPER", "trial_1", "a--b", "ends-", " foo "] {
+        expect(&run(grad(), &["projects", "create", invalid]), 2);
+    }
+    assert_eq!(srv.count("POST", "/v1/projects"), 0);
+    let create = run(grad(), &["projects", "create", "exp-a", "--link"]);
     expect(&create, 0);
+    assert!(srv
+        .last("POST", "/v1/projects")
+        .unwrap()
+        .header("idempotency-key")
+        .is_none());
     let path = sb.path("grad.toml");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "[project]\nname = \"Exp A\"\n"
+        "[project]\nname = \"exp-a\"\n"
     );
     std::fs::write(&path, "[tool]\nother=true\n").unwrap();
-    expect(&run(grad(), &["projects", "create", "Exp A", "--link"]), 0);
+    expect(&run(grad(), &["projects", "create", "exp-a", "--link"]), 0);
     let linked = std::fs::read_to_string(&path).unwrap();
     assert!(linked.contains("other=true"));
-    assert!(linked.contains("name = \"Exp A\""));
+    assert!(linked.contains("name = \"exp-a\""));
     for existing in [
         "[tool]\nother=true",
         "[project]\ndescription='keep'",
         "project = { description = 'keep' }",
     ] {
         std::fs::write(&path, existing).unwrap();
-        expect(&run(grad(), &["projects", "link", "Exp A"]), 0);
+        expect(&run(grad(), &["projects", "link", "exp-a"]), 0);
         let doc = std::fs::read_to_string(&path)
             .unwrap()
             .parse::<toml_edit::DocumentMut>()
             .unwrap();
-        assert_eq!(doc["project"]["name"].as_str(), Some("Exp A"));
+        assert_eq!(doc["project"]["name"].as_str(), Some("exp-a"));
         assert!(doc.contains_key("tool") || doc["project"]["description"].as_str() == Some("keep"));
     }
     for broken in ["not toml", "project = false", "[project]\nname = 1"] {
         std::fs::write(&path, broken).unwrap();
         assert_ne!(
-            run(grad(), &["projects", "create", "Exp A", "--link"]).code,
+            run(grad(), &["projects", "create", "exp-a", "--link"]).code,
             0
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
@@ -8535,7 +8544,7 @@ fn workspace_project_cli() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
     }
-    expect(&run(grad(), &["projects", "link", "Exp A"]), 0);
+    expect(&run(grad(), &["projects", "link", "exp-a"]), 0);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -8555,7 +8564,7 @@ fn workspace_project_cli() {
         &run(
             grad(),
             &[
-                &["runs", "plan", "--project", "Default project"][..],
+                &["runs", "plan", "--project", "default-project"][..],
                 &train[1..],
             ]
             .concat(),
@@ -8564,29 +8573,29 @@ fn workspace_project_cli() {
     );
     assert_eq!(
         srv.last("POST", "/v1/runs/plan").unwrap().json()["project"],
-        "Default project"
+        "default-project"
     );
-    expect(&planned("Default project"), 0);
+    expect(&planned("default-project"), 0);
     assert_eq!(
         srv.last("POST", "/v1/runs/plan").unwrap().json()["project"],
-        "Default project"
+        "default-project"
     );
-    assert!(planned("Unknown").stderr.contains("not found"));
+    assert!(planned("unknown").stderr.contains("not found"));
     assert_eq!(srv.count("POST", "/v1/runs/plan"), 2);
     expect(&run(grad(), &train), 0);
     assert_eq!(
         srv.last("POST", "/v1/runs").unwrap().json()["project"],
-        "Exp A"
+        "exp-a"
     );
     assert_eq!(srv.count("PUT", "/v1/run-projects/run_1"), 0);
-    expect(&run(grad(), &["projects", "move", "run_1", "Exp A"]), 0);
+    expect(&run(grad(), &["projects", "move", "run_1", "exp-a"]), 0);
     assert_eq!(
         srv.last("PUT", "/v1/run-projects/run_1").unwrap().json(),
-        json!({"project":"Exp A"})
+        json!({"project":"exp-a"})
     );
     for (flags, hint) in [
-        (vec!["--project", "Exp A"], "'--project=Exp A'"),
-        (vec!["--project=-archive"], "'--project=-archive'"),
+        (vec!["--project", "exp-a"], "--project exp-a"),
+        (vec!["--project=archive"], "--project archive"),
         (vec!["--all-projects"], "--all-projects"),
     ] {
         let listing = run(grad(), &[vec!["runs", "list"], flags].concat());
@@ -8609,7 +8618,7 @@ fn workspace_project_cli() {
             "--kind",
             "managed",
             "--project",
-            "Default project",
+            "default-project",
         ],
     );
     expect(&default, 0);
@@ -8632,10 +8641,10 @@ fn workspace_project_cli() {
 fn workspace_project_page_hints_keep_the_effective_scope() {
     let sb = Sandbox::new("projects-pages");
     let srv = MockServer::start(|r| match r.path() {
-        "/v1/projects" if r.query().contains("name=Missing") => {
+        "/v1/projects" if r.query().contains("name=missing") => {
             Reply::json(200, json!({"projects":[]}))
         }
-        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp A"}]})),
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp-a"}]})),
         "/v1/runs" | "/v1/trainers" => {
             let mut item = if r.path() == "/v1/runs" {
                 run_obj("run_1", "first", "queued")
@@ -8650,10 +8659,12 @@ fn workspace_project_page_hints_keep_the_effective_scope() {
 
     for kind in ["managed", "interactive"] {
         for (link, extra, hint) in [
-            ("Exp A", vec![], "'--project=Exp A'"),
-            ("Exp A", vec!["--all-projects"], "--all-projects"),
-            ("Missing", vec![], "--all-projects"),
-            ("Missing", vec!["--project", "Exp A"], "'--project=Exp A'"),
+            ("exp-a", vec![], "--project exp-a"),
+            ("exp-a", vec!["--all-projects"], "--all-projects"),
+            ("missing", vec![], "--all-projects"),
+            ("Default project", vec![], "--all-projects"),
+            (" exp-a ", vec![], "--project exp-a"),
+            ("missing", vec!["--project", "exp-a"], "--project exp-a"),
         ] {
             let mut cmd = sb.grad(Some(&srv.url));
             cmd.env("GRAD_PROJECT", link);
@@ -8674,20 +8685,20 @@ fn workspace_project_page_hints_keep_the_effective_scope() {
 fn workspace_project_move_uses_the_server_resolved_name() {
     let sb = Sandbox::new("projects-move");
     let srv = MockServer::start(|r| match (r.method.as_str(), r.path()) {
-        ("PUT", "/v1/run-projects/trn_1") => Reply::json(200, json!({"project":"Exp A"})),
+        ("PUT", "/v1/run-projects/trn_1") => Reply::json(200, json!({"project":"exp-a"})),
         _ => handler(r),
     });
     let result = run(
         sb.grad(Some(&srv.url)),
-        &["--json", "projects", "move", "trn_1", " exp a "],
+        &["--json", "projects", "move", "trn_1", "exp-a"],
     );
     expect(&result, 0);
     assert_eq!(srv.count("GET", "/v1/projects"), 0);
     assert_eq!(
         srv.last("PUT", "/v1/run-projects/trn_1").unwrap().json(),
-        json!({"project":"exp a"})
+        json!({"project":"exp-a"})
     );
-    assert_eq!(result.json()["data"]["project"], "Exp A");
+    assert_eq!(result.json()["data"]["project"], "exp-a");
 }
 
 #[test]
@@ -8812,7 +8823,7 @@ fn workspace_project_unreadable_parent_stops_discovery() {
 fn workspace_project_detects_unfiltered_pages() {
     let sb = Sandbox::new("projects-filter-ignored");
     let srv = MockServer::start(|r| match r.path() {
-        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"Exp"}]})),
+        "/v1/projects" => Reply::json(200, json!({"projects":[{"id":"p","name":"exp"}]})),
         "/v1/runs" => Reply::json(
             200,
             json!({"data":[run_obj("run_1","first","queued")],"next_cursor":"bad"}),
@@ -8827,7 +8838,7 @@ fn workspace_project_detects_unfiltered_pages() {
     for kind in ["managed", "interactive"] {
         let result = run(
             sb.grad(Some(&srv.url)),
-            &["runs", "list", "--kind", kind, "--project", "Exp"],
+            &["runs", "list", "--kind", kind, "--project", "exp"],
         );
         assert_ne!(result.code, 0);
         assert!(
@@ -8836,7 +8847,7 @@ fn workspace_project_detects_unfiltered_pages() {
             result.stderr
         );
         let mut linked = sb.grad(Some(&srv.url));
-        linked.env("GRAD_PROJECT", "Exp");
+        linked.env("GRAD_PROJECT", "exp");
         let result = run(linked, &["runs", "list", "--kind", kind]);
         expect(&result, 0);
         assert!(result.stderr.contains("Showing all runs"));
@@ -8890,18 +8901,18 @@ fn workspace_project_missing_link_only_falls_back_when_listing() {
 fn workspace_project_server_name_matching() {
     let sb = Sandbox::new("projects-filter");
     let srv = MockServer::start(|r| {
-        let project = json!({"id":"p","name":"Exp A"});
-        if r.query().contains("name=exp+a") {
-            Reply::json(200, json!({"projects":[project], "matched_name":"exp a"}))
+        let project = json!({"id":"p","name":"exp-a"});
+        if r.query().contains("name=exp-a") {
+            Reply::json(200, json!({"projects":[project], "matched_name":"exp-a"}))
         } else {
             Reply::json(200, json!({"projects":[project]}))
         }
     });
     let grad = || sb.grad(Some(&srv.url));
-    assert_ne!(run(grad(), &["projects", "link", "Typo"]).code, 0);
+    assert_ne!(run(grad(), &["projects", "link", "typo"]).code, 0);
     assert!(!sb.path("grad.toml").exists());
-    expect(&run(grad(), &["projects", "link", "exp a"]), 0);
-    assert_eq!(run(grad(), &["projects", "current"]).stdout.trim(), "Exp A");
+    expect(&run(grad(), &["projects", "link", "exp-a"]), 0);
+    assert_eq!(run(grad(), &["projects", "current"]).stdout.trim(), "exp-a");
 }
 
 #[test]
@@ -8919,6 +8930,19 @@ fn workspace_project_discovery() {
     assert_eq!(current(), "No project configured.");
     std::fs::write(sb.path("repo/grad.toml"), "[project]\nname='repo'").unwrap();
     assert_eq!(current(), "repo");
+    std::fs::write(
+        nested.join("grad.toml"),
+        "[project]\nname='Default project'",
+    )
+    .unwrap();
+    assert_eq!(current(), "Default project");
+    std::fs::write(nested.join("train.py"), "").unwrap();
+    let mut submit = sb.grad(None);
+    submit.current_dir(&nested).env_remove("GRAD_PROJECT");
+    let invalid = run(submit, &["run", "train.py"]);
+    assert!(invalid.stderr.contains("lowercase"), "{}", invalid.stderr);
+    std::fs::remove_file(nested.join("grad.toml")).unwrap();
+
     let mut blank = sb.grad(None);
     blank.current_dir(&nested).env("GRAD_PROJECT", "  ");
     assert_eq!(run(blank, &["projects", "current"]).stdout.trim(), "repo");

@@ -283,6 +283,16 @@ func TestRetriesHonourRetryAfterAndMethodRules(t *testing.T) {
 			t.Fatalf("unkeyed: err = %v, requests = %d", err, g.count("POST", "/v1/runs"))
 		}
 	})
+	t.Run("project creation ignores caller keys and never replays a 500", func(t *testing.T) {
+		f := newFake(t, map[string]route{"POST /v1/projects": problem(500, "internal_error")})
+		c, _ := f.client()
+		_, err := c.API.CreateProject(ctx, &generated.CreateProjectRequest{Name: "trial"},
+			generated.WithIdempotencyKey("mine"), generated.WithHeader("Idempotency-Key", "other"))
+		var se *grad.ServerError
+		if !errors.As(err, &se) || f.count("POST", "/v1/projects") != 1 || f.last("POST", "/v1/projects").Header.Get("Idempotency-Key") != "" {
+			t.Fatalf("err = %v, requests = %d", err, f.count("POST", "/v1/projects"))
+		}
+	})
 	t.Run("unkeyed POST 500 is not retried", func(t *testing.T) {
 		f := newFake(t, map[string]route{"POST /v1/runs": problem(500, "internal_error")})
 		c, _ := f.client()

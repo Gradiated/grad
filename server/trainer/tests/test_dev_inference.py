@@ -169,6 +169,40 @@ class ServiceTests(TorchCase):
         self.assertLessEqual(out["usage"]["prompt_tokens"], dev_inference.CONTEXT_TOKENS - 8)
         self.assertLessEqual(out["usage"]["completion_tokens"], 8)
 
+    def test_inkling_keeps_reasoning_out_of_local_answers(self):
+        import torch
+        from unittest.mock import Mock
+
+        model = Mock(device="cpu")
+        model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        tokenizer = Mock(eos_token_id=9, pad_token_id=0)
+        tokenizer.encode.side_effect = [[1], [4]]
+        tokenizer.decode.return_value = ("<|message_model|><|content_thinking|>plan<|end_message|>"
+                                         "<|message_model|><|content_text|>answer<|end_message|>"
+                                         "<|content_model_end_sampling|>")
+        store = Mock()
+        store.get.return_value = dev_inference.LoadedModel(model, tokenizer, template_revision="inkling2@1")
+        reply = dev_inference.Service(store, local=True).chat(
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}]}, None)
+        self.assertEqual(reply["choices"][0]["message"],
+                         {"role": "assistant", "content": "answer", "reasoning_content": "plan"})
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(model.generate.call_args.kwargs["eos_token_id"], [4, 9])
+        tokenizer.encode.side_effect = [[1], [4]]
+        model.generate.return_value = torch.tensor([[1, 2, 9, 3]])
+        tokenizer.decode.return_value = "<|message_model|><|content_text|>Hi<|end_message|>"
+        reply = dev_inference.Service(store, local=True).chat(
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}]}, None)
+        self.assertEqual(reply["choices"][0]["message"]["content"], "Hi")
+        self.assertEqual(tokenizer.decode.call_args.args[0], [2])
+        tokenizer.encode.side_effect = [[1], [4]]
+        tokenizer.decode.return_value = "<|message_model|>Ada"
+        truncated = dev_inference.Service(store, local=True).chat(
+            {"model": "m", "messages": [{"role": "user", "content": "Hi"}]}, None)
+        self.assertEqual(truncated["choices"][0]["message"], {"role": "assistant", "content": ""})
+        self.assertEqual(reply["usage"]["completion_tokens"], 2)
+        self.assertEqual(reply["choices"][0]["finish_reason"], "stop")
+
     def test_local_generation_uses_the_exported_effort(self) -> None:
         from unittest.mock import Mock
 

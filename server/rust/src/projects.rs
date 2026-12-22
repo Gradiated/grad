@@ -4,23 +4,14 @@ use crate::{
 };
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::StatusCode,
     Extension, Json,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 fn valid_name(name: &str) -> Result<&str> {
-    let name = name.trim();
-    if !(1..=200).contains(&name.chars().count())
-        || name.chars().any(char::is_control)
-        || name.contains(['\u{2028}', '\u{2029}'])
-    {
-        return Err(Problem::invalid(
-            "Expected a project name of 1 to 200 characters.",
-        ));
-    }
-    Ok(name)
+    grad_core::validate_project_slug(name).map_err(Problem::invalid)
 }
 
 pub(crate) async fn resolve(
@@ -55,7 +46,11 @@ pub(super) async fn list(
     Extension(user): Extension<Principal>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    let name = query.name.as_deref().map(valid_name).transpose()?;
+    let name = query.name.as_deref();
+    // Legacy clients look up their saved display name before listing runs.
+    if name.is_some_and(|value| valid_name(value).is_err()) {
+        return Ok(Json(json!({"projects": []})));
+    }
     let projects = state.store.projects(ws, name).await?;
     let mut body = json!({"projects": projects});
     if let Some(name) = name {
@@ -73,31 +68,22 @@ pub(super) struct Create {
 pub(super) async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
-    headers: HeaderMap,
     Json(body): Json<Create>,
-) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
+) -> Result<(StatusCode, Json<Value>)> {
     let ws = user.require("runs:write")?;
-    let (project, replayed) = state
+    let project = state
         .store
-        .create_project(
-            ws,
-            valid_name(&body.name)?,
-            crate::common::idempotency(&headers)?,
-        )
+        .create_project(ws, valid_name(&body.name)?)
         .await?
         .ok_or_else(|| {
             Problem::new(
                 StatusCode::CONFLICT,
                 "project_exists",
                 "Project exists",
-                "Choose another project name.",
+                "Choose another project name or use grad projects link to link the existing project.",
             )
         })?;
-    let mut response_headers = HeaderMap::new();
-    if replayed {
-        response_headers.insert("idempotent-replayed", HeaderValue::from_static("true"));
-    }
-    Ok((StatusCode::CREATED, response_headers, Json(project)))
+    Ok((StatusCode::CREATED, Json(project)))
 }
 
 #[derive(Deserialize)]

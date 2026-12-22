@@ -4488,25 +4488,47 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     ))
     .await
     .unwrap();
+    c.batch_execute("INSERT INTO grad_projects(id,workspace_id,name) VALUES
+        ('canonical','legacy','test-1'),('old','legacy','Test 1'),('other','elsewhere','Test 1'),
+        ('empty-name','legacy','!!!'),('long','legacy',repeat('a',198)||' A'),('lower','legacy',repeat('a',198)||'-a')")
+        .await.unwrap();
+    c.batch_execute(include_str!("../../api/migrations/0046_project_slugs.sql"))
+        .await
+        .unwrap();
+    for (ws, slug, id) in [
+        ("legacy", "test-1", "canonical"),
+        ("legacy", "test-1-2", "old"),
+        ("elsewhere", "test-1", "other"),
+        ("legacy", "project", "empty-name"),
+    ] {
+        assert_eq!(
+            s.resolve_project(ws, Some(slug)).await.unwrap().as_deref(),
+            Some(id)
+        );
+    }
+    assert_eq!(
+        s.resolve_project("legacy", Some(&format!("{}-2", "a".repeat(198))))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("long")
+    );
+    assert!(s.create_project("a", "Invalid").await.is_err());
     let original = s.resolve_project("a", None).await.unwrap().unwrap();
     let other = s.resolve_project("b", None).await.unwrap().unwrap();
     assert_ne!(original, other);
     assert!(s.move_run("a", "r", &other).await.is_err());
     assert!(!s.move_run("b", "r", &other).await.unwrap());
-    let (p, replayed) = s
-        .create_project("a", "Two", Some("key"))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!replayed);
     assert_eq!(
-        s.create_project("a", "Two", Some("key")).await.unwrap(),
-        Some((p.clone(), true))
+        s.resolve_project("a", Some("default-project"))
+            .await
+            .unwrap(),
+        Some(original.clone())
     );
-    assert!(matches!(
-        s.create_project("a", "Three", Some("key")).await,
-        Err(StoreError::IdempotencyReused)
-    ));
+    let p = s.create_project("a", "two").await.unwrap().unwrap();
+    assert!(s.create_project("a", "two").await.unwrap().is_none());
+    let other_two = s.create_project("b", "two").await.unwrap().unwrap();
+    assert_ne!(other_two["id"], p["id"]);
     assert!(matches!(
         s.resolve_project("a", None).await,
         Err(StoreError::ProjectRequired)
@@ -4523,7 +4545,7 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     .unwrap();
     let origins: Value = c
         .query_one(
-            "SELECT jsonb_object_agg(id,source_project_id) FROM grad_artifacts",
+            "SELECT jsonb_object_agg(id,project_id) FROM grad_artifacts",
             &[],
         )
         .await
@@ -4547,15 +4569,10 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
     assert_eq!(ambiguous.code().unwrap().code(), "GR001");
     assert!(s.projects("new", None).await.unwrap().is_empty());
     assert_eq!(
-        s.resolve_project("new", Some("Research")).await.unwrap(),
+        s.resolve_project("new", Some("research")).await.unwrap(),
         None
     );
-    let (research, replayed) = s
-        .create_project("new", "Research", None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!replayed);
+    let research = s.create_project("new", "research").await.unwrap().unwrap();
     assert_eq!(
         s.projects("new", None).await.unwrap(),
         vec![research.clone()]

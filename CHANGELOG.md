@@ -7,23 +7,33 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Group runs and trainers with `grad projects`. Workspaces with multiple projects require a selection for plans and submissions. In Python, omit `project` to use `GRAD_PROJECT` or pass a nonempty name ([#290](https://github.com/Gradiated/grad/pull/290)).
-
-- New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
-
-- Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.
-
-## [0.8.0] - 2026-12-20
-
 - Sign in once with `grad login`. The Python, TypeScript, Go and Rust SDKs can now ask the CLI for short-lived training credentials. Existing API keys still take precedence. The TypeScript client reports `apiKeySource: "login"` when using the CLI. Set `GRADIATED_API_KEY` for unattended jobs ([#279](https://github.com/Gradiated/grad/pull/279)).
 
 - With only a CLI login, router selection in all four SDKs and Python decision calls report a missing workspace API key even when a fallback is configured. Set `GRADIATED_API_KEY` for inference.
 
 - The TypeScript SDK now applies one `timeoutMs` budget per attempt across all redirect hops, including requests with an API key.
 
-- Load JSONL tasks with `grad.load_tasks` or run native Harbor tasks. Each rollout gets its own state. The Python SDK supports editable benchmark graders and pinned evaluation datasets ([#274](https://github.com/Gradiated/grad/pull/274)).
+## [0.8.0] - 2026-12-22
 
-- The Cloud API can read an allowlisted live view of a workspace run or interactive trainer over the private listener with the `runs:share` scope ([#274](https://github.com/Gradiated/grad/pull/274)).
+- Fine-tune Inkling 2 Mini with text SFT and export attention LoRA adapters ([#291](https://github.com/Gradiated/grad/pull/291)).
+
+- Group runs and trainers with `grad projects`. Workspaces with one project select it automatically. For multiple projects, use `grad projects link lab-1`, `--project lab-1` or `Grad(project="lab-1")` ([#290](https://github.com/Gradiated/grad/pull/290)).
+
+- Project names are lowercase slugs unique within a workspace. Artifact provenance includes `project_id`. If a project creation response is lost, check `grad projects list` before retrying ([#293](https://github.com/Gradiated/grad/pull/293)).
+
+- **Self-hosted upgrades from 0.7.x.** Upgrade the server first. The migration job runs pending migrations in sequence. For workspaces without projects, the upgrade assigns existing runs and trainers to `default-project`. Schedule a maintenance window for large databases because the 0043 backfill can block run, trainer and artifact requests. Upgrade all writers before creating a second project.
+
+- **Intermediate builds and interrupted upgrades.** If the database is on 0043–0045, save the output of `grad projects list` for each workspace before upgrading. Drain processes using the old project or artifact schema before starting or retrying the upgrade. Migration 0046 removes `grad_projects.idempotency_key` and renames `grad_artifacts.source_project_id` to `project_id`. Existing project IDs and memberships stay intact. Grad adds numeric suffixes to resolve slug collisions. Match the saved IDs to the new slugs in `grad projects list` before updating `grad.toml` or `GRAD_PROJECT`.
+
+- Cloud integrations that publish interactive trainer exports need [`artifacts:pin`](https://github.com/Gradiated/grad/blob/v0.8.0/docs/CLOUD_MODE.md#the-internal-listener) to create a verified serving copy. With `artifacts:read` alone, Grad returns the original upload ([#292](https://github.com/Gradiated/grad/pull/292)).
+
+- In Python, `client.imports.wait(id, timeout=0)` raises `WaitTimeoutError` without making a request. Use `client.imports.get(id)` for a single status check ([#275](https://github.com/Gradiated/grad/pull/275)).
+
+- Users upgrading from 0.7.0 also get the fix that restores `grad_job_duration_seconds` and `grad_job_failures_total` ([#263](https://github.com/Gradiated/grad/pull/263)).
+
+- New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
+
+- Train BGE-small or BGE-base with embedding recipes and interactive encoder sessions. Inspect held-out rankings and download Sentence Transformers weights.
 
 - GRPO now scores the answer after reasoning and gives unfinished reasoning zero reward. For choice and numeric evaluations, supply the final answer or include both `<think>` and `</think>` in raw completions so the grader can identify the reasoning ([#287](https://github.com/Gradiated/grad/pull/287)).
 

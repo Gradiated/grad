@@ -139,7 +139,7 @@ let pick = router.select(&messages, grad::SelectOptions::default()).await?;     
 
 Run `grad login` once and keep `grad` on your PATH. `Client::new()` uses your selected CLI profile for training and evaluation. The SDK caches short-lived grants in memory. The CLI renews the login automatically. Set `GRADIATED_PROFILE` to choose another profile before starting the script.
 
-If login keeps failing, check `grad --version`. SDK login requires Grad CLI 0.8.0 or later. Upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
+The Grad CLI shipped in v0.8.0 and earlier cannot provide SDK login credentials. Check `grad --version` and upgrade the CLI on your PATH alongside the SDK. For development builds, use the same revision for both.
 
 Install `grad` (`grad.exe` on Windows) in a trusted directory listed on PATH by absolute path. The SDK skips the working directory, its subdirectories and links into that tree. When you run from your home directory or a local filesystem root, subdirectories are allowed unless that directory contains `.git` or `grad.toml`.
 
