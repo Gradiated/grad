@@ -996,7 +996,7 @@ impl Objects {
                     // matches what was signed, it changed under the upload.
                     if status == reqwest::StatusCode::BAD_REQUEST
                         && BODY_MISMATCH.iter().any(|code| body.contains(code))
-                        && changed(file, size, &digest).await
+                        && changed(file, size, &digest, attempt_timeout).await
                     {
                         let path = file.display();
                         eprintln!("S3 PUT {key}: {path} changed after it was hashed ({status})");
@@ -1114,12 +1114,24 @@ const BODY_MISMATCH: [&str; 4] = [
     "IncompleteBody",
 ];
 
-/// Whether a file no longer has the size and SHA-256 it was signed with.
-async fn changed(file: &std::path::Path, size: u64, digest: &[u8; 32]) -> bool {
-    match hash_file(file).await {
-        Ok((now, sha256)) => now != size || sha256 != hex::encode(digest),
-        Err(_) => true,
-    }
+/// Whether a file no longer has the size and SHA-256 it was signed with. A
+/// file that can't be read again, or not `within` that time, has changed.
+async fn changed(
+    file: &std::path::Path,
+    size: u64,
+    digest: &[u8; 32],
+    within: std::time::Duration,
+) -> bool {
+    let check = async {
+        // A new size needs no reread.
+        if tokio::fs::metadata(file).await.ok()?.len() != size {
+            return Some(true);
+        }
+        let (now, sha256) = hash_file(file).await.ok()?;
+        Some(now != size || sha256 != hex::encode(digest))
+    };
+    let checked = tokio::time::timeout(within, check).await;
+    checked.ok().flatten().unwrap_or(true)
 }
 
 /// An upload's source file as a request body. reqwest reports the file's own
@@ -1683,6 +1695,38 @@ mod tests {
             "{}",
             kind(&result)
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_checked_in_time_has_changed() {
+        use sha2::{Digest, Sha256};
+        use std::time::Duration;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"bytes").unwrap();
+        let digest: [u8; 32] = Sha256::digest(b"bytes").into();
+        let time = Duration::from_secs(30);
+        assert!(!changed(file.path(), 5, &digest, time).await);
+        assert!(changed(file.path(), 6, &digest, time).await);
+        assert!(changed(file.path(), 5, &[0; 32], time).await);
+    }
+
+    /// A pipe with no writer stalls its reader's open, like a file on a
+    /// storage mount that stopped answering.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_reread_in_time_has_changed() {
+        use sha2::{Digest, Sha256};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let empty: [u8; 32] = Sha256::digest(b"").into();
+        let check = changed(&pipe, 0, &empty, Duration::from_millis(200));
+        let checked = tokio::time::timeout(Duration::from_secs(10), check).await;
+        // Lets the stalled open finish, so the runtime can shut down.
+        drop(std::fs::OpenOptions::new().write(true).open(&pipe).unwrap());
+        assert_eq!(checked, Ok(true));
     }
 
     #[tokio::test]
