@@ -265,14 +265,15 @@ func isCLIConfig(path string) bool {
 	}
 	// Stat resolves relative paths against the actual cwd even with a symlinked PWD.
 	dir := filepath.Dir(file)
-	if !sameConfigObject(dir, filepath.Dir(other)) {
+	// A file-level bind mount can override one entry in an otherwise shared directory.
+	if !sameConfigObject(dir, filepath.Dir(other)) || !sameConfigObject(file, other) {
 		return false
 	}
 	name, want := filepath.Base(file), filepath.Base(other)
 	if name == want {
 		return true
 	}
-	if !strings.EqualFold(name, want) || !sameConfigObject(file, other) {
+	if !strings.EqualFold(name, want) {
 		return false
 	}
 	// A case-insensitive lookup has one spelling in the directory. Separate
