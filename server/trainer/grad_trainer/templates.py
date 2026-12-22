@@ -1543,6 +1543,35 @@ def _chatml_continuation_suffix(
     return rendered[rend_turns[k - 1][2] :]
 
 
+def _inkling_continuation_suffix(history: str, chat: RenderedChat) -> str | None:
+    """Compare complete turns, accounting only for names filtered at delivery."""
+    header = "<|message_model|>"
+    stop, = end_of_turn_texts(chat.template_revision)
+    pos = 0
+    for i, segment in enumerate(chat.segments):
+        expected = segment.text
+        if not history.startswith(expected, pos):
+            if not expected.startswith(header + "<|content_") or not history.startswith(header, pos):
+                return None
+            end = history.find(stop, pos)
+            if end < 0:
+                return None
+            actual = history[pos:end + len(stop)]
+            message, ok = parse_assistant(actual, chat.template_revision)
+            name = message.get("name")
+            if not ok or not name or _INKLING_SHORT_NAME.fullmatch(name):
+                return None
+            # Keep the original token IDs, including the private header.
+            # Both channels must match byte for byte after removing that name.
+            if actual.replace(header + name, header) != expected:
+                return None
+            expected = actual
+        pos += len(expected)
+        if pos == len(history):
+            return "".join(s.text for s in chat.segments[i + 1:])
+    return None
+
+
 def render_continuation_with_media(
     tokenizer: Any,
     prefix: Sequence[int],
@@ -1594,6 +1623,11 @@ def render_continuation_with_media(
     if rendered.startswith(history):
         delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
         return [*map(int, prefix), *map(int, delta)], False, chat.media
+    if template_revision == "inkling2@1":
+        suffix = _inkling_continuation_suffix(history, chat)
+        if suffix is not None:
+            delta = tokenizer(suffix, add_special_tokens=False)["input_ids"]
+            return [*map(int, prefix), *map(int, delta)], False, chat.media
     if template_revision in CHATML_REVISIONS:
         suffix = _chatml_continuation_suffix(
             history,

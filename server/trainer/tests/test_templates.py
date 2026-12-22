@@ -621,6 +621,39 @@ class RenderParityFixtureTests(unittest.TestCase):
 
 
 class InklingTemplateTests(unittest.TestCase):
+    def test_inkling_filtered_names_keep_exact_multiturn_prefix(self):
+        from grad_trainer.templates import parse_sample, render_continuation
+
+        revision = "inkling2@1"
+        stop = "<|content_model_end_sampling|>"
+
+        class Tokenizer:
+            def __call__(self, text, **kwargs):
+                return {"input_ids": list(map(ord, text.replace(stop, "\x01")))}
+
+            def decode(self, tokens, **kwargs):
+                return "".join(map(chr, tokens)).replace("\x01", stop)
+
+        tok = Tokenizer()
+        messages = [{"role": "user", "content": "Hi"}]
+        prompt = render_chat(messages, template_revision=revision, add_generation_prompt=True).text
+        tokens = tok(prompt)["input_ids"]
+        for name in ("José", "Ada Lovelace"):
+            msg = {"role": "assistant", "name": name, "content": "Hello", "reasoning_content": "plan"}
+            raw = render_chat([messages[-1], msg], template_revision=revision).trained_text
+            visible, parsed = parse_sample(raw, revision, None, messages)
+            self.assertTrue(parsed)
+            self.assertNotIn("name", visible)
+            prefix = tokens + tok(raw)["input_ids"]
+            messages.extend([visible, {"role": "user", "content": "Next"}])
+            tokens, reset = render_continuation(tok, prefix, messages, template_revision=revision)
+            self.assertFalse(reset)
+            self.assertEqual(tokens[:len(prefix)], prefix)
+            self.assertEqual(tok.decode(tokens[len(prefix):]), "<|message_user|><|content_text|>Next<|end_message|>")
+            for change in ({"content": "changed"}, {"name": "other"}, {"reasoning_content": "different"}):
+                edited = [*messages[:-2], dict(visible, **change), messages[-1]]
+                self.assertTrue(render_continuation(tok, prefix, edited, template_revision=revision)[1])
+
     def test_only_a_native_token_can_resume_an_inkling_sample(self):
         from unittest.mock import Mock
         from grad_trainer.templates import decode_inkling_sample, parse_assistant
