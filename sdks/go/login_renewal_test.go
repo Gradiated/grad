@@ -33,6 +33,7 @@ func TestRenewalFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		reject(original)
+		reject("grada_older") // A delayed 401 must not undo the newer rejection.
 		set("early")
 		if _, err := login(ctx, ""); err == nil {
 			t.Fatal("reissued rejected grant was cached")

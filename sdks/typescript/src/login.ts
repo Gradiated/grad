@@ -1,6 +1,7 @@
 import { GradUsageError } from "./errors.js";
 
 const LOGIN_PHASE_MS = 65_000;
+const MAX_GRANT_SECONDS = 300;
 
 // Never let Windows search the working directory for a bare executable.
 export const windowsCli = async (env: NodeJS.ProcessEnv): Promise<string> => {
@@ -64,7 +65,7 @@ const loginError = () => new GradUsageError("Grad login unavailable. Retry the r
 export class CliLogin {
   #grant: { token: string; expiresAt: number } | undefined;
   #pending: Promise<string | undefined> | undefined;
-  #rejected: string | undefined;
+  readonly #rejected = new Map<string, number>();
   #timer: NodeJS.Timeout | undefined;
   readonly #waiters = new Set<symbol>();
 
@@ -77,10 +78,9 @@ export class CliLogin {
   }
 
   reject(token: string): void {
-    if (!this.#grant || this.#grant.token === token) {
-      this.#grant = undefined;
-      this.#rejected = token;
-    }
+    if (this.#grant?.token === token) this.#grant = undefined;
+    // A delayed 401 must not undo the rejection of a newer grant.
+    this.#rejected.set(token, performance.now() + MAX_GRANT_SECONDS * 1000);
   }
 
   async token(rejected?: string, signal?: AbortSignal): Promise<string> {
@@ -169,8 +169,12 @@ export class CliLogin {
       });
       if (output === undefined) return undefined; // Keep any still-usable grant.
       const { access_token: token, expires_in: ttl } = JSON.parse(output);
-      if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= 300) {
-        if (token === this.#rejected) return undefined;
+      if (confirmedAt !== undefined && typeof token === "string" && /^grada_\S+$/.test(token) && Number.isInteger(ttl) && ttl > 0 && ttl <= MAX_GRANT_SECONDS) {
+        const now = performance.now();
+        for (const [grant, until] of this.#rejected) {
+          if (until <= now) this.#rejected.delete(grant);
+        }
+        if (this.#rejected.has(token)) return undefined;
         this.#grant = { token, expiresAt: confirmedAt + ttl * 1000 };
         return token;
       }

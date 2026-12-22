@@ -393,6 +393,7 @@ it.skipIf(process.platform === "win32")("stops reusing the cached grant on refus
       if (failure === "denied") {
         // The outstanding request receives its 401 after the cache was cleared.
         login.reject(original);
+        login.reject("grada_older"); // A delayed 401 must not undo the newer rejection.
         writeFileSync(state, "early");
         await expect(login.token()).rejects.toMatchObject({ code: "login_unavailable" });
       }

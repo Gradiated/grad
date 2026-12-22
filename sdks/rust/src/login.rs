@@ -1,6 +1,7 @@
 use crate::{config::ResolvedConfig, transport::TokenRefresher};
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
@@ -13,6 +14,7 @@ use tokio::{
     time::timeout,
 };
 
+const MAX_GRANT_SECONDS: u64 = 300;
 const ERROR: &str = "Grad login unavailable. Retry the request. If it keeps failing, check that grad is on PATH and run grad login.";
 
 #[derive(Deserialize)]
@@ -134,7 +136,7 @@ async fn read_grant(child: &mut Child) -> Option<Reply> {
         return (status.code() == Some(6) && output.is_empty()).then_some(Reply::Unavailable);
     }
     let grant: Grant = serde_json::from_slice(&output).ok()?;
-    ((1..=300).contains(&grant.expires_in)
+    ((1..=MAX_GRANT_SECONDS).contains(&grant.expires_in)
         && grant.access_token.starts_with("grada_")
         && !grant.access_token.chars().any(char::is_whitespace))
     .then(|| Reply::Issued {
@@ -148,11 +150,26 @@ type Renewal = watch::Receiver<Option<Reply>>;
 #[derive(Default)]
 struct Cache {
     grant: Option<(String, Instant)>,
-    rejected: Option<String>,
+    rejected: HashMap<String, Instant>,
     pending: Option<Renewal>,
 }
 
 impl Cache {
+    fn reject(&mut self, denied: &str) {
+        if self
+            .grant
+            .as_ref()
+            .is_some_and(|(token, _)| token == denied)
+        {
+            self.grant = None;
+        }
+        // A delayed 401 must not undo the rejection of a newer grant.
+        self.rejected.insert(
+            denied.to_owned(),
+            Instant::now() + Duration::from_secs(MAX_GRANT_SECONDS),
+        );
+    }
+
     // The shared receiver never marks a reply seen. Publish its result once,
     // even if the caller that launched the exchange was cancelled.
     fn settle(&mut self) {
@@ -165,8 +182,11 @@ impl Cache {
         match &*rx.borrow() {
             Some(Reply::Issued { token, expires_at }) => {
                 // A shared exchange can reissue a grant after a concurrent 401.
-                self.grant =
-                    (self.rejected.as_ref() != Some(token)).then(|| (token.clone(), *expires_at));
+                let now = Instant::now();
+                self.rejected.retain(|_, until| now < *until);
+                if !self.rejected.contains_key(token) {
+                    self.grant = Some((token.clone(), *expires_at));
+                }
             }
             Some(Reply::Unavailable) => (),
             None => self.grant = None,
@@ -247,14 +267,7 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
     let reject = move |denied: &str| {
         if let Ok(mut cached) = grants.lock() {
             cached.settle();
-            if cached
-                .grant
-                .as_ref()
-                .is_none_or(|(token, _)| token == denied)
-            {
-                cached.grant = None;
-                cached.rejected = Some(denied.to_owned());
-            }
+            cached.reject(denied);
         }
     };
     TokenRefresher {
@@ -284,6 +297,26 @@ pub(crate) fn refresher(config: &ResolvedConfig, session: String) -> TokenRefres
     }
 }
 
+#[test]
+fn out_of_order_rejections_block_reissue_without_evicting_a_different_grant() {
+    let mut cache = Cache::default();
+    cache.reject("newer");
+    cache.reject("older");
+    let expires_at = Instant::now() + Duration::from_secs(60);
+    for token in ["current", "newer", "older"] {
+        let (send, receive) = watch::channel(None);
+        cache.pending = Some(receive);
+        send.send(Some(Reply::Issued {
+            token: token.into(),
+            expires_at,
+        }))
+        .unwrap();
+        cache.settle();
+        assert_eq!(cache.usable(0).as_deref(), Some("current"));
+    }
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn delayed_waiter_joins_replacement_after_concurrent_401() {
     let issued = |token: &str| {
@@ -295,11 +328,10 @@ async fn delayed_waiter_joins_replacement_after_concurrent_401() {
     let (first, delayed) = watch::channel(None);
     first.send(issued("old")).unwrap();
     let (replacement, pending) = watch::channel(None);
-    let cache = Mutex::new(Cache {
-        rejected: Some("old".into()),
-        pending: Some(pending),
-        ..Cache::default()
-    });
+    let mut cache = Cache::default();
+    cache.reject("old");
+    cache.pending = Some(pending);
+    let cache = Mutex::new(cache);
     let waiting = wait_for_grant(&cache, delayed, None);
     tokio::pin!(waiting);
     tokio::select! {

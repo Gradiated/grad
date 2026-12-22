@@ -12,7 +12,10 @@ import (
 )
 
 func TestWindowsLoginCLI(t *testing.T) {
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	cwd := filepath.Join(root, "checkout")
 	nested := filepath.Join(cwd, "bin")
 	bin := filepath.Join(root, "installed tools")
@@ -52,12 +55,20 @@ func TestWindowsLoginCLI(t *testing.T) {
 			t.Fatal(err)
 		}
 		denied := func(path string) (os.FileInfo, error) {
-			if path == restricted || path == cwd {
+			if strings.EqualFold(path, restricted) || strings.EqualFold(path, cwd) {
 				return nil, os.ErrPermission
 			}
 			return os.Stat(path)
 		}
-		got, err := windowsLoginCLI(nested+sep+installed, denied)
+		entry := installed
+		if runtime.GOOS == "windows" {
+			// Exercise case normalization on case-insensitive volumes.
+			mixed := filepath.Join(root, "Restricted", "Bin")
+			if info, err := os.Stat(mixed); err == nil && info.IsDir() {
+				entry = mixed
+			}
+		}
+		got, err := windowsLoginCLI(nested+sep+entry, denied)
 		want, resolveErr := resolveLoginPath(filepath.Join(installed, "grad.exe"))
 		if err != nil || resolveErr != nil || got != want {
 			t.Fatalf("expected verified external helper, got %q (%v)", got, err)

@@ -31,13 +31,18 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 	}
 	var mu sync.Mutex
 	var pending *exchange
-	var token, denied string
+	var token string
+	denied := make(map[string]time.Time)
 	var expiresAt time.Time
-	// A background refusal can clear the cache before a 401 arrives.
+	// Responses can arrive out of order. Remember each 401 for at most a grant lifetime.
 	rejectLocked := func(rejected string) {
-		if rejected != "" && (token == "" || token == rejected) {
-			token, denied = "", rejected
+		if rejected == "" {
+			return
 		}
+		if token == rejected {
+			token = ""
+		}
+		denied[rejected] = time.Now().Add(maxLoginTTL * time.Second)
 	}
 	reject := func(rejected string) {
 		mu.Lock()
@@ -61,10 +66,13 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 				fresh, expiry, err := exchangeLogin(baseURL, profile, session)
 				mu.Lock()
 				defer mu.Unlock()
-				if err == nil && fresh == denied {
-					fresh, err = "", loginError()
+				now := time.Now()
+				for grant, until := range denied {
+					if !now.Before(until) {
+						delete(denied, grant)
+					}
 				}
-				if err == errTemporaryLogin {
+				if _, rejected := denied[fresh]; rejected || err == errTemporaryLogin {
 					flight.err = loginError()
 				} else {
 					token, expiresAt = fresh, expiry
@@ -101,6 +109,7 @@ func cliLogin(baseURL, profile, session string) (func(context.Context, string) (
 }
 
 const loginPhaseTimeout = 65 * time.Second
+const maxLoginTTL = 300
 
 // The CLI starts its 60-second rotation budget before replying "+". Only
 // authorize rotation once we've given it a fresh window to save the result.
@@ -197,7 +206,9 @@ func windowsLoginCLI(path string, stat func(string) (os.FileInfo, error)) (strin
 		if err != nil || !filepath.IsAbs(target) || !strings.EqualFold(filepath.Ext(target), ".exe") {
 			continue
 		}
-		if original != dir && !outsideCheckout(original, false) {
+		// Still walk the original entry for junctions. Case normalization alone
+		// permits the same restricted-parent fallback as the resolved spelling.
+		if original != dir && !outsideCheckout(original, strings.EqualFold(original, dir)) {
 			continue
 		}
 		targetDir := filepath.Dir(target)
@@ -265,7 +276,7 @@ func exchangeLogin(baseURL, profile, session string) (string, time.Time, error) 
 		Token string `json:"access_token"`
 		TTL   int    `json:"expires_in"`
 	}
-	if err != nil || json.Unmarshal(out.data.Bytes(), &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > 300 {
+	if err != nil || json.Unmarshal(out.data.Bytes(), &grant) != nil || !strings.HasPrefix(grant.Token, "grada_") || strings.ContainsAny(grant.Token, " \t\r\n") || grant.TTL < 1 || grant.TTL > maxLoginTTL {
 		return "", time.Time{}, loginError()
 	}
 	return grant.Token, out.confirmedAt.Add(time.Duration(grant.TTL) * time.Second), nil
