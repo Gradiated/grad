@@ -78,7 +78,16 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
     })
 }
 
-pub(crate) async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<Value>> {
+async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<Value>> {
+    invoke_runtime(ctx, request, mode, None).await
+}
+
+pub(crate) async fn invoke_runtime(
+    ctx: &Ctx,
+    request: &Value,
+    mode: Runtime,
+    progress: Option<crate::download::Mode>,
+) -> CliResult<Option<Value>> {
     let cache = crate::local::data_dir()?.join("runtime");
     let mode = if request["qlora"] == true {
         Runtime::Nf4
@@ -106,7 +115,6 @@ pub(crate) async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResu
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("GRAD_TOOL_PATH", path);
     }
-    let progress = request["progress"].as_str();
     if progress.is_some() {
         cmd.stderr(Stdio::piped())
             .env("UV_QUIET", "1")
@@ -130,12 +138,8 @@ pub(crate) async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResu
                 "Cannot start native training. Install uv or check GRAD_TRAINER_PYTHON ({e})"
             ))
         })?;
-    let events = progress.map(|mode| {
-        tokio::spawn(crate::download::listen(
-            child.stderr.take().unwrap(),
-            mode.to_owned(),
-        ))
-    });
+    let events = progress
+        .map(|mode| tokio::spawn(crate::download::listen(child.stderr.take().unwrap(), mode)));
     #[cfg(unix)]
     let pid = rustix::process::Pid::from_raw(child.id().unwrap() as i32).unwrap();
     let runtime = async {

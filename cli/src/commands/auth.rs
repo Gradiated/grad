@@ -223,9 +223,7 @@ async fn login_api_key(
     file.profiles.insert(name.clone(), profile);
     if name == DEFAULT_PROFILE {
         file.default_profile = None;
-        if base_url == DEFAULT_BASE_URL {
-            file.extra.insert("inference_target".into(), "cloud".into());
-        }
+        super::inference::target::login(&mut file, &name, &base_url);
     }
     file.save(&path)?;
     if name == DEFAULT_PROFILE && base_url == DEFAULT_BASE_URL {
@@ -381,9 +379,7 @@ async fn login_oauth(
     file.profiles.insert(name.clone(), profile);
     if name == DEFAULT_PROFILE {
         file.default_profile = None;
-        if base_url == DEFAULT_BASE_URL {
-            file.extra.insert("inference_target".into(), "cloud".into());
-        }
+        super::inference::target::login(&mut file, &name, &base_url);
     }
     file.save(&path)?;
     if name == DEFAULT_PROFILE && base_url == DEFAULT_BASE_URL {
@@ -511,9 +507,7 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
         _ => false,
     };
     if removed {
-        if name == DEFAULT_PROFILE {
-            file.extra.insert("inference_target".into(), "local".into());
-        }
+        super::inference::target::logout(&mut file, &name);
         let empty = file
             .profiles
             .get(&name)

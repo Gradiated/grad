@@ -1,8 +1,58 @@
 //! Render download events independently of the model installer.
-use serde_json::Value;
+use serde::Deserialize;
+use std::io::IsTerminal;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-pub async fn listen(stderr: tokio::process::ChildStderr, mode: String) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Plain,
+    Json,
+    Tty,
+}
+
+pub fn mode(ctx: &crate::commands::Ctx) -> Mode {
+    if ctx.global.plain && !ctx.out.json && !ctx.global.non_interactive {
+        Mode::Plain
+    } else if ctx.global.is_non_interactive()
+        || !std::io::stdout().is_terminal()
+        || !std::io::stderr().is_terminal()
+    {
+        Mode::Json
+    } else {
+        Mode::Tty
+    }
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+enum State {
+    #[serde(rename = "download.started")]
+    Started,
+    #[serde(rename = "download.progress")]
+    Progress,
+    #[serde(rename = "download.verifying")]
+    Verifying,
+    #[serde(rename = "download.completed")]
+    Completed,
+    #[serde(rename = "download.cached")]
+    Cached,
+    #[serde(rename = "download.cancelled")]
+    Cancelled,
+    #[serde(rename = "download.failed")]
+    Failed,
+}
+
+#[derive(Deserialize)]
+struct Event {
+    event: State,
+    model: String,
+    bytes: Option<u64>,
+    total_bytes: Option<u64>,
+    bytes_per_second: Option<u64>,
+    eta_seconds: Option<u64>,
+    destination: Option<String>,
+}
+
+pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) {
     let mut lines = BufReader::new(stderr).lines();
     let mut bar = false;
     let mut phase = "runtime";
@@ -13,7 +63,7 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: String) {
             Ok(Ok(Some(line))) => line,
             Ok(_) => break,
             Err(_) => {
-                if mode == "json" {
+                if mode == Mode::Json {
                     eprintln!(
                         "{}",
                         serde_json::json!({"event":"runtime.heartbeat","phase":phase})
@@ -27,40 +77,41 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: String) {
         let Some(payload) = line.strip_prefix("GRAD_EVENT ") else {
             continue;
         };
-        let Ok(event) = serde_json::from_str::<Value>(payload) else {
+        let Ok(event) = serde_json::from_str::<Event>(payload) else {
             continue;
         };
-        phase = match event["event"].as_str() {
-            Some("download.completed" | "download.cached") => "model",
-            Some("download.verifying") => "verification",
+        let state = event.event;
+        phase = match state {
+            State::Completed | State::Cached => "model",
+            State::Verifying => "verification",
             _ => "download",
         };
-        if mode == "json" {
-            eprintln!("{event}");
+        if mode == Mode::Json {
+            // Preserve additive runtime fields that the terminal doesn't render.
+            eprintln!("{payload}");
             continue;
         }
-        let state = event["event"].as_str().unwrap_or_default();
-        let done = event["bytes"].as_f64().unwrap_or_default() / 1e9;
-        let total = event["total_bytes"].as_f64().unwrap_or_default() / 1e9;
-        let model = event["model"].as_str().unwrap_or_default();
-        if bar && state != "download.progress" {
+        let done = event.bytes.unwrap_or_default() as f64 / 1e9;
+        let total = event.total_bytes.unwrap_or_default() as f64 / 1e9;
+        let model = event.model;
+        if bar && state != State::Progress {
             eprintln!();
             bar = false;
         }
         match state {
-            "download.started" => {
-                let destination = event["destination"].as_str().unwrap_or_default();
+            State::Started => {
+                let destination = event.destination.as_deref().unwrap_or_default();
                 let remaining = total - done;
                 eprintln!("Local · {model}\n{total:.2} GB total · {done:.2} GB cached · {remaining:.2} GB to download");
                 eprintln!("{destination}");
-                if mode == "tty" && remaining > 0. {
+                if mode == Mode::Tty && remaining > 0. {
                     eprintln!("Ctrl+C to pause. Repeat the command to resume.");
                 }
             }
-            "download.progress" if total > 0. => {
-                let speed = event["bytes_per_second"].as_f64().unwrap_or_default() / 1e6;
-                let eta = event["eta_seconds"]
-                    .as_u64()
+            State::Progress if total > 0. => {
+                let speed = event.bytes_per_second.unwrap_or_default() as f64 / 1e6;
+                let eta = event
+                    .eta_seconds
                     .map(|t| format!(" · {t}s left"))
                     .unwrap_or_default();
                 let pct = (done / total).clamp(0., 1.);
@@ -68,7 +119,7 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: String) {
                     "{:3.0}%  {done:.2}/{total:.2} GB  {speed:.1} MB/s{eta}",
                     pct * 100.
                 );
-                if mode == "tty" {
+                if mode == Mode::Tty {
                     let cols = crossterm::terminal::size().unwrap_or((80, 24)).0 as usize;
                     let width = cols.saturating_sub(stats.len() + 5).min(32);
                     let n = (pct * width as f64) as usize;
@@ -86,9 +137,9 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: String) {
                     eprintln!("{stats}")
                 }
             }
-            "download.verifying" if done == total => eprintln!("Verifying model…"),
-            "download.cached" => eprintln!("Local · {model} cached"),
-            "download.completed" => eprintln!("Model ready · {total:.2} GB cached"),
+            State::Verifying if done == total => eprintln!("Verifying model…"),
+            State::Cached => eprintln!("Local · {model} cached"),
+            State::Completed => eprintln!("Model ready · {total:.2} GB cached"),
             _ => {}
         }
     }

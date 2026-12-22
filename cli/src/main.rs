@@ -31,10 +31,10 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Logout => auth::logout(ctx).await,
         Command::Whoami => auth::whoami(ctx).await,
         Command::Config { action } => auth::config(ctx, action),
-        Command::Target { target } => inference::target(ctx, target),
+        Command::Target { target } => inference::target::command(ctx, target),
         Command::Infer(args) => inference::infer(ctx, args).await,
         Command::Capabilities { model, target } => {
-            inference::inspect(ctx, &target, model, None, None)
+            inference::capabilities(ctx, &target, model).await
         }
         Command::Models { action } => inference::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,

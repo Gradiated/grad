@@ -142,3 +142,63 @@ fn offline_miss_keeps_json_events_and_errors_separate_from_stdout() {
         "offline_cache_miss"
     );
 }
+
+#[test]
+fn saved_queue_does_not_redirect_direct_model_inspection() {
+    let h = TempDir::new().unwrap();
+    let dir = h.path().join(".config/gradiated");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"profiles":{"local":{"base_url":"http://127.0.0.1:1"}},"default_profile":"local"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result(&mut grad(&h), &["target"])["data"]["target"],
+        "local"
+    );
+    assert_eq!(
+        result(&mut grad(&h), &["models", "list"])["data"][0]["target"],
+        "local"
+    );
+    assert_eq!(
+        result(&mut grad(&h), &["models", "get", "unknown"])["error"]["code"],
+        "unknown_model"
+    );
+    let cloud = result(
+        grad(&h).env("GRADIATED_API_KEY", "fixture"),
+        &["target", "cloud"],
+    );
+    assert_eq!(cloud["data"]["target"], "cloud");
+    let explicit = result(
+        grad(&h)
+            .env("GRADIATED_API_KEY", "fixture")
+            .env("GRADIATED_BASE_URL", "http://127.0.0.1:1"),
+        &["target", "cloud"],
+    );
+    assert_eq!(explicit["ok"], false);
+}
+
+#[test]
+fn stale_manifest_is_not_a_cache_hit() {
+    let h = TempDir::new().unwrap();
+    let id = "qwen/qwen3.5-0.8b";
+    let root = h
+        .path()
+        .join(".local/share/gradiated/local/inference")
+        .join(id);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("current.json"), r#"{"revision":"stale"}"#).unwrap();
+    let status = result(
+        grad(&h).env("GRAD_TRAINER_PYTHON", "python3"),
+        &["models", "get", id, "--local"],
+    );
+    assert_eq!(status["data"]["cached_locally"], false);
+    assert_eq!(status["data"]["estimated_weights_gb"], 1.7);
+    let cloud = result(
+        grad(&h).env("GRAD_TRAINER_PYTHON", "/missing/python"),
+        &["models", "get", id, "--cloud"],
+    );
+    assert_eq!(cloud["ok"], true);
+    assert!(cloud["data"]["cached_locally"].is_null());
+}

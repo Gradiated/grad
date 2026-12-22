@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
-from .models import BUILTIN_MODELS, is_offline
+from .models import INFERENCE_MODELS, is_offline
 
 
 class SetupError(Exception):
@@ -127,21 +127,41 @@ def fetch(client, url, dest, meta, progress):
     part.replace(dest)
 
 
+def cached_bytes(root, spec):
+    """The same readiness predicate for inspection, pull and offline generation."""
+    try:
+        saved = json.loads((root / "current.json").read_text())
+        if saved["revision"] != spec.revision:
+            return None
+        files = saved["files"]
+        if not files or not any(name.endswith(".safetensors") for name in files):
+            return None
+        total = 0
+        for name, meta in files.items():
+            path = root / spec.revision / name
+            if Path(name).name != name or not path.is_file() or path.stat().st_size != meta["size"]:
+                return None
+            total += meta["size"]
+        return total
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def installed(directory):
+    return [model for model, spec in INFERENCE_MODELS.items() if cached_bytes(directory / model, spec) is not None]
+
+
 def prepare(args, root):
     model = args["model"]
-    spec = BUILTIN_MODELS[model]
+    spec = INFERENCE_MODELS[model]
     dest = root / spec.revision
     marker = root / "current.json"
     progress = Transfer(model)
-    if marker.is_file():
-        saved = json.loads(marker.read_text())
-        if saved["revision"] == spec.revision and all(
-            (dest / name).is_file() and (dest / name).stat().st_size == meta["size"]
-            for name, meta in saved["files"].items()
-        ):
-            progress.total = progress.done = progress.initial = sum(m["size"] for m in saved["files"].values())
-            progress.event("cached")
-            return dest
+    cached = cached_bytes(root, spec)
+    if cached is not None:
+        progress.total = progress.done = progress.initial = cached
+        progress.event("cached")
+        return dest
     if args.get("offline") or is_offline():
         raise SetupError("offline_cache_miss", f"Missing local weights. Run grad models pull {model}")
     import httpx2 as httpx
@@ -194,8 +214,8 @@ def cleanup(args):
     import re
 
     removed = []
-    for model, spec in BUILTIN_MODELS.items():
-        if not model.startswith("qwen/") or (args.get("model") and args["model"] != model):
+    for model, spec in INFERENCE_MODELS.items():
+        if args.get("model") and args["model"] != model:
             continue
         root = Path(args["cache"]) / model
         if not root.is_dir():
@@ -204,7 +224,7 @@ def cleanup(args):
             for folder in root.iterdir():
                 if not re.fullmatch("[a-f0-9]{40}", folder.name) or folder.is_symlink() or not folder.is_dir():
                     continue
-                if args["action"] == "prune" and folder.name == spec.revision:
+                if args["operation"] == "prune" and folder.name == spec.revision:
                     continue
                 removed.append(str(folder))
                 if args["yes"]:

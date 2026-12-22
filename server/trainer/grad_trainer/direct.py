@@ -184,7 +184,7 @@ def _run(stdout):
     )
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            if args["action"] in ("infer", "pull", "remove", "prune", "recommend"):
+            if args["action"] == "inference":
                 from .one_shot import run
                 from .model_cache import SetupError
 

@@ -1,0 +1,103 @@
+//! Join runtime releases to the planner's existing model metadata.
+use super::{local, CliError, CliResult, Ctx, Target};
+use serde::Deserialize;
+use std::{collections::BTreeMap, sync::LazyLock};
+
+#[derive(Deserialize)]
+struct Release {
+    cloud_context: u64,
+}
+static RELEASES: LazyLock<BTreeMap<String, Release>> = LazyLock::new(|| {
+    serde_json::from_str::<BTreeMap<String, Release>>(grad_runtime::INFERENCE_CATALOG)
+        .expect("bundled inference catalog")
+        .into_iter()
+        .map(|(repo, spec)| (repo.to_ascii_lowercase(), spec))
+        .collect()
+});
+
+pub(super) fn ids() -> impl Iterator<Item = &'static str> {
+    RELEASES.keys().map(String::as_str)
+}
+pub(super) fn size(id: &str) -> CliResult<grad_core::ModelSize> {
+    grad_core::model_size(id).ok_or_else(|| CliError::general("catalog", "Missing model size"))
+}
+pub(super) fn canonical(id: &str) -> CliResult<String> {
+    let id = id.trim().to_ascii_lowercase();
+    if !RELEASES.contains_key(&id) {
+        return Err(CliError::general(
+            "unknown_model",
+            format!("Unsupported inference model '{id}'"),
+        )
+        .hint("Run grad models list --local"));
+    }
+    Ok(id)
+}
+
+pub(super) async fn inspect(
+    ctx: &Ctx,
+    target: Target,
+    id: Option<String>,
+    query: Option<String>,
+    recipe: Option<String>,
+) -> CliResult {
+    let id = id.as_deref().map(canonical).transpose()?;
+    let installed = if target == Target::Local {
+        Some(local::installed(ctx).await?)
+    } else {
+        None
+    };
+    let mut rows = Vec::new();
+    for m in grad_core::models(false) {
+        let Some(name) = m["id"].as_str() else {
+            continue;
+        };
+        let Some(release) = RELEASES.get(name) else {
+            continue;
+        };
+        if id.as_ref().is_some_and(|s| s != name)
+            || query
+                .as_ref()
+                .is_some_and(|q| !name.contains(&q.to_ascii_lowercase()))
+            || recipe.as_ref().is_some_and(|r| {
+                !m["recipes"]
+                    .as_array()
+                    .is_some_and(|v| v.contains(&serde_json::json!(r)))
+            })
+        {
+            continue;
+        }
+        let limit = if target == Target::Cloud {
+            release.cloud_context
+        } else {
+            m["max_context_tokens"].as_u64().unwrap_or_default()
+        };
+        let cached = installed.as_ref().map(|ids| ids.contains(name));
+        let suffix = if cached == Some(true) { "  cached" } else { "" };
+        ctx.out.line(format!(
+            "{name}  {}  context {limit}{suffix}",
+            target.name()
+        ));
+        rows.push(serde_json::json!({
+            "id":name,"target":target,"max_context_tokens":limit,"cached_locally":cached,
+            "operations":["infer"],"streaming":false,"modalities":["text"],
+            "estimated_weights_gb":size(name)?.weights_gb
+        }));
+    }
+    if id.is_some() {
+        ctx.out.done(
+            rows.first()
+                .ok_or_else(|| CliError::usage("No matching model"))?,
+        )
+    } else {
+        ctx.out.done(&rows)
+    }
+}
+
+#[test]
+fn every_release_has_planner_metadata() {
+    let models = grad_core::models(false);
+    for id in ids() {
+        assert!(size(id).unwrap().parameter_billions > 0.);
+        assert!(models.iter().any(|m| m["id"] == id));
+    }
+}

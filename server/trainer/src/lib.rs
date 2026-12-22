@@ -7,6 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The inference releases bundled with the Python runtime.
+pub const INFERENCE_CATALOG: &str = include_str!("../grad_trainer/inference.json");
+
 static TRAINER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trainer.tar.gz"));
 
 fn install(cache: &Path) -> io::Result<PathBuf> {

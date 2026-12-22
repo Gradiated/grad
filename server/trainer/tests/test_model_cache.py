@@ -29,7 +29,7 @@ class ModelCacheTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.model = "qwen/qwen3.5-0.8b"
         self.root = Path(tmp.name) / self.model
-        self.folder = self.root / cache.BUILTIN_MODELS[self.model].revision
+        self.folder = self.root / cache.INFERENCE_MODELS[self.model].revision
         self.folder.mkdir(parents=True)
         self.args = {"cache": tmp.name, "model": self.model}
         self.meta = {"size": 6, "digest": hashlib.sha256(b"abcdef").hexdigest()}
@@ -71,14 +71,14 @@ class ModelCacheTest(unittest.TestCase):
         old.mkdir()
         user = self.root / "other"
         user.mkdir()
-        args = dict(self.args, action="prune", yes=False)
+        args = dict(self.args, operation="prune", yes=False)
         self.assertEqual(cache.cleanup(args)["paths"], [str(old)])
         self.assertTrue(old.exists())
         cache.cleanup(dict(args, yes=True))
         self.assertFalse(old.exists())
         self.assertTrue(self.folder.exists())
         with cache.locked(self.root), self.assertRaisesRegex(cache.SetupError, "in use"):
-            cache.cleanup(dict(args, action="remove", yes=True))
-        cache.cleanup(dict(args, action="remove", yes=True))
+            cache.cleanup(dict(args, operation="remove", yes=True))
+        cache.cleanup(dict(args, operation="remove", yes=True))
         self.assertFalse(self.folder.exists())
         self.assertTrue(user.exists())

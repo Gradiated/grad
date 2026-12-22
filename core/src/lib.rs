@@ -57,25 +57,18 @@ static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     )
 });
 
-/// Text generation bases currently shared by the direct runtime and hosted pools.
-pub fn inference_models() -> Vec<Value> {
-    CATALOG
-        .0
-        .iter()
-        .filter(|model| {
-            matches!(
-                model["id"].as_str(),
-                Some(
-                    "qwen/qwen3.5-0.8b"
-                        | "qwen/qwen3.5-2b"
-                        | "qwen/qwen3.5-4b"
-                        | "qwen/qwen3.5-9b"
-                        | "qwen/qwen3.8-27b"
-                )
-            )
-        })
-        .cloned()
-        .collect()
+/// Sizing metadata for local memory planning and download estimates.
+pub struct ModelSize {
+    pub parameter_billions: f64,
+    pub weights_gb: f64,
+}
+
+pub fn model_size(id: &str) -> Option<ModelSize> {
+    let model = CATALOG.0.iter().find(|m| m["id"] == id)?;
+    Some(ModelSize {
+        parameter_billions: model["param_billions"].as_f64()?,
+        weights_gb: model["profile"]["weights_gb"].as_f64()?,
+    })
 }
 
 pub fn models(include_dev: bool) -> Vec<Value> {

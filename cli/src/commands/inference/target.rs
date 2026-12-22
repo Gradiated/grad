@@ -1,0 +1,167 @@
+//! Resolve execution once. The "local" server profile is a queue, not direct execution.
+use super::{auth, CliError, CliResult, Ctx, TargetArgs};
+use crate::cli::InferenceTarget;
+use grad_sdk::{
+    config::{self, DEFAULT_BASE_URL, DEFAULT_PROFILE},
+    ConfigFile,
+};
+use serde::Serialize;
+
+const SETTING: &str = "inference_target";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Target {
+    Local,
+    Cloud,
+    Server,
+}
+
+impl Target {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Cloud => "cloud",
+            Self::Server => "server",
+        }
+    }
+    pub fn generation(self) -> CliResult<Self> {
+        if self == Self::Server {
+            return Err(CliError::usage("Server profiles do not support direct inference. Use --local for the direct runtime."));
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Selection {
+    pub target: Target,
+    source: &'static str,
+}
+
+fn key_present(ctx: &Ctx) -> bool {
+    ctx.global.api_key.is_some()
+        || [config::ENV_API_KEY, config::ENV_API_KEY_ALT]
+            .iter()
+            .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+fn explicit_endpoint(ctx: &Ctx) -> bool {
+    ctx.global.base_url.is_some()
+        || std::env::var(config::ENV_BASE_URL).is_ok_and(|u| !u.trim().is_empty())
+}
+
+pub(super) fn cloud_context(ctx: &Ctx, file: &ConfigFile) -> Ctx {
+    let mut global = ctx.global.clone();
+    // An implicit queue is for training. Let the SDK keep explicit credentials
+    // and endpoint overrides ahead of any saved Cloud login.
+    if global.profile.is_none()
+        && !explicit_endpoint(ctx)
+        && file.default_profile.as_deref() == Some("local")
+    {
+        if key_present(ctx) {
+            global.base_url = Some(DEFAULT_BASE_URL.into());
+        } else if file.profiles.contains_key(DEFAULT_PROFILE) {
+            global.profile = Some(DEFAULT_PROFILE.into());
+        }
+    }
+    Ctx::new(global, crate::output::Out::new(ctx.out.json))
+}
+
+fn endpoint(url: &str) -> Target {
+    if url.trim_end_matches('/') == DEFAULT_BASE_URL {
+        Target::Cloud
+    } else {
+        Target::Server
+    }
+}
+
+fn resolve(ctx: &Ctx, args: &TargetArgs, file: &ConfigFile) -> CliResult<Selection> {
+    let selected = |target, source| Ok(Selection { target, source });
+    if args.local {
+        return selected(Target::Local, "flag");
+    }
+    if args.cloud {
+        return selected(Target::Cloud, "flag");
+    }
+    if ctx.global.profile.is_some() || explicit_endpoint(ctx) {
+        let source = if ctx.global.profile.is_some() {
+            "profile"
+        } else {
+            "endpoint"
+        };
+        return selected(endpoint(ctx.client_sync()?.base_url()), source);
+    }
+    match file.extra.get(SETTING).and_then(|v| v.as_str()) {
+        Some("local") => return selected(Target::Local, "saved"),
+        Some("cloud") => return selected(Target::Cloud, "saved"),
+        Some(_) => {
+            return Err(CliError::usage(
+                "Invalid saved target. Run grad target local or grad target cloud.",
+            ))
+        }
+        None => {}
+    }
+    let default = file.default_profile.as_deref().unwrap_or(DEFAULT_PROFILE);
+    if default != "local" {
+        if let Some(p) = file.profiles.get(default) {
+            let t = endpoint(p.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL));
+            if t == Target::Server || p.has_credentials() {
+                return selected(t, "login");
+            }
+        }
+    }
+    if key_present(ctx) {
+        return selected(Target::Cloud, "api_key");
+    }
+    selected(Target::Local, "default")
+}
+
+pub(super) fn current(ctx: &Ctx, args: &TargetArgs) -> CliResult<Target> {
+    Ok(resolve(ctx, args, &ConfigFile::load(&auth::config_path()?)?)?.target)
+}
+
+fn save(file: &mut ConfigFile, target: Target) {
+    file.extra.insert(SETTING.into(), target.name().into());
+}
+
+pub(crate) fn login(file: &mut ConfigFile, name: &str, url: &str) {
+    if name == DEFAULT_PROFILE {
+        if endpoint(url) == Target::Cloud {
+            save(file, Target::Cloud)
+        } else {
+            file.extra.remove(SETTING);
+        }
+    }
+}
+pub(crate) fn logout(file: &mut ConfigFile, name: &str) {
+    if name == DEFAULT_PROFILE {
+        save(file, Target::Local)
+    }
+}
+
+pub fn command(ctx: &Ctx, selected: Option<InferenceTarget>) -> CliResult {
+    let path = auth::config_path()?;
+    let _lock = selected.map(|_| ConfigFile::lock(&path)).transpose()?;
+    let mut file = ConfigFile::load(&path)?;
+    if let Some(t) = selected {
+        let target = match t {
+            InferenceTarget::Local => Target::Local,
+            InferenceTarget::Cloud => {
+                super::cloud::check_login(ctx, &file)?;
+                Target::Cloud
+            }
+        };
+        save(&mut file, target);
+    }
+    let selection = resolve(ctx, &TargetArgs::default(), &file)?;
+    if selected.is_some() {
+        file.save(&path)?
+    }
+    ctx.out.line(format!(
+        "{} ({})",
+        selection.target.name(),
+        selection.source
+    ));
+    ctx.out.done(&serde_json::json!({"target":selection.target,"source":selection.source,"saved":file.extra.get(SETTING)}))
+}

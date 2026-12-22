@@ -24,9 +24,24 @@ def available(device):
 
 
 def run(args):
-    action = args["action"]
+    action = args["operation"]
+    if action == "status":
+        return cache.installed(Path(args["cache"]))
+    if action not in {"infer", "recommend", "pull", "remove", "prune"}:
+        raise cache.SetupError("invalid_operation", "Unknown inference operation.")
+    if action in {"infer", "pull", "remove"} and args.get("model") not in cache.INFERENCE_MODELS:
+        raise cache.SetupError("unknown_model", "Unknown inference model.")
+    if action == "infer" and (
+        not isinstance(args.get("prompt"), str)
+        or not args["prompt"].strip()
+        or not 1 <= args["max_tokens"] <= 32768
+        or not 0 <= args["temperature"] <= 2
+    ):
+        raise cache.SetupError("invalid_request", "Invalid generation parameters.")
     if action in ("remove", "prune"):
         return cache.cleanup(args)
+    if action == "pull":
+        return with_weights(args)
     device = resolve_device(os.environ.get("GRAD_TRAINER_DEVICE") or "auto")
     device.activate()
     memory = available(device)
@@ -48,11 +63,15 @@ def run(args):
             fit = {True: "fits", False: "too large", None: "unknown"}[row["fits"]]
             lines.append(f"{row['model']}  {row['estimated_bytes'] / 1e9:.1f} GB  {fit}")
         return {"device": device.id, "memory_bytes": memory, "models": rows, "summary": "\n".join(lines)}
-    model = args["model"]
-    if action == "infer" and memory and estimates[model] > memory:
+    if memory and estimates[args["model"]] > memory:
         raise cache.SetupError(
             "insufficient_memory", "Estimated memory exceeds device capacity. Run grad models recommend."
         )
+    return with_weights(args)
+
+
+def with_weights(args):
+    model = args["model"]
     root = Path(args["cache"]) / model
     with cache.locked(root):
         try:
@@ -68,7 +87,7 @@ def run(args):
             raise cache.SetupError(
                 code, f"Could not prepare weights ({type(exc).__name__}). Retry grad models pull {model}"
             ) from exc
-        if action == "pull":
+        if args["operation"] == "pull":
             return {"model": model, "path": str(path), "summary": f"{model} ready at {path}"}
         return infer(model, path, args)
 
