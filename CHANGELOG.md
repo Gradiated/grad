@@ -7,7 +7,13 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Group runs and trainers with `grad projects`. Workspaces with multiple projects require a selection for plans and submissions. Names are lowercase slugs unique within a workspace. Use `--project lab-1` or `Grad(project="lab-1")`. Artifact provenance includes the producing `project_id` ([#290](https://github.com/Gradiated/grad/pull/290)).
+## [0.8.0] - 2026-12-22
+
+- Group runs and trainers with `grad projects`. Workspaces with one project select it automatically. For multiple projects, use `grad projects link lab-1`, `--project lab-1` or `Grad(project="lab-1")` ([#290](https://github.com/Gradiated/grad/pull/290)).
+
+- Project names are lowercase slugs unique within a workspace. Existing runs keep their project IDs. Run `grad projects list` after upgrading and update old names in `grad.toml` or `GRAD_PROJECT`. Project creation no longer uses idempotency keys. Check the list before retrying a lost response ([#293](https://github.com/Gradiated/grad/pull/293)).
+
+- **Self-hosted upgrades.** Upgrade the server first. Schedule the 0043 backfill during low traffic and drain servers on 0043–0045 before applying 0046. Artifact provenance now returns `project_id` in place of `source_project_id`. Upgrade all writers before creating a second project.
 
 - New embedding runs require an InfoNCE temperature of at least `0.000001`. Queued and resumed runs below that minimum use it and report a warning. The default stays at `0.05`.
 
