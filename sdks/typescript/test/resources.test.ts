@@ -189,7 +189,7 @@ describe("configuration", () => {
     expect((await new Grad().config()).baseURL).toBe("http://home");
   });
 
-  it.each(["electron", "bun", "deno", "nw", "packaged"])("avoids launching the %s host as Node for CLI login", async (host) => {
+  it.each(["electron", "bun", "deno", "nw", "packaged", "sea"])("avoids launching the %s host as Node for CLI login", async (host) => {
     for (const key of ["GRADIATED_API_KEY", "GRAD_API_KEY", "GRADIATED_PROFILE", "GRADIATED_BASE_URL"]) delete process.env[key];
     const root = scratch();
     process.env.XDG_CONFIG_HOME = root;
@@ -198,6 +198,7 @@ describe("configuration", () => {
     const profile = { base_url: "https://api.test", oauth_session_id: "fixture" };
     writeFileSync(file, JSON.stringify({ profiles: { default: profile } }));
     const fetch = vi.fn(async () => new Response("{}"));
+    if (host === "sea") vi.doMock("node:sea", () => ({ isSea: () => true }));
     vi.stubGlobal("process", Object.create(process, {
       versions: { value: { ...process.versions, [host]: "1.0" } },
       execPath: { value: host === "packaged" ? path.resolve("app") : process.execPath },
@@ -212,6 +213,7 @@ describe("configuration", () => {
       writeFileSync(file, JSON.stringify({ profiles: { default: { ...profile, api_key: "grad_test" } } }));
       expect((await new Grad().config()).apiKeySource).toBe("config");
     } finally {
+      vi.doUnmock("node:sea");
       vi.unstubAllGlobals();
     }
   });
@@ -232,6 +234,12 @@ describe("configuration", () => {
     const configPath = dir + path.sep + "." + path.sep + "config.json";
     expect((await new Grad({ configPath }).config()).apiKeySource).toBe("login");
     expect((await new Grad({ configPath: copy }).config()).apiKeySource).toBe("none");
+    vi.stubGlobal("process", Object.create(process, { execPath: { value: path.resolve("node-22") } }));
+    try {
+      expect((await new Grad({ configPath }).config()).apiKeySource).toBe("login");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("keeps USERPROFILE keys but disables CLI fallback when HOME is empty", async () => {

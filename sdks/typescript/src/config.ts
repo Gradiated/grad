@@ -14,10 +14,19 @@ const isNode = (): boolean =>
 
 // Lookup re-executes process.execPath with a Node script on stdin. Embedded
 // runtimes can expose Node APIs while execPath starts the application itself.
-const supportsCliLogin = (): boolean =>
-  isNode() && process.release?.name === "node" &&
-  !process.versions.electron && !process.versions.bun && !process.versions.deno && !process.versions.nw &&
-  /[\\/]node(?:js)?\d*(?:\.exe)?$/i.test(process.execPath);
+export const supportsCliLogin = async (): Promise<boolean> => {
+  if (!isNode() || process.release?.name !== "node") return false;
+  const { electron, bun, deno, nw } = process.versions;
+  if (electron || bun || deno || nw || !/[\\/]node(?:js)?(?:-?\d+)?(?:\.exe)?$/i.test(process.execPath)) return false;
+
+  try {
+    const { isSea } = await import("node:sea");
+    return !isSea();
+  } catch (error) {
+    // Older Node releases lack node:sea. A single executable repeats execPath in argv[1].
+    return (error as NodeJS.ErrnoException).code === "ERR_UNKNOWN_BUILTIN_MODULE" && process.argv[1] !== process.execPath;
+  }
+};
 
 const optStr = (value: unknown): string | undefined => {
   if (typeof value !== "string") return undefined;
@@ -93,7 +102,7 @@ export const loadProfile = async (
   const session = optStr(record.oauth_session_id);
   return {
     ...(baseURL !== undefined ? { baseURL } : {}),
-    ...(session && supportsCliLogin() ? { login: { profile: resolvedProfile, session } } : {}),
+    ...(session ? { login: { profile: resolvedProfile, session } } : {}),
     ...(apiKey !== undefined ? { apiKey } : {}),
   };
 };
@@ -114,8 +123,8 @@ export const validateBaseURL = (baseURL: string): void => {
 };
 
 /** The error every SDK and the CLI give when no API key is configured for a remote server. */
-export const missingKeyMessage = (baseURL: string): string =>
-  !supportsCliLogin()
+export const missingKeyMessage = (baseURL: string, cliAvailable: boolean): string =>
+  !cliAvailable
     ? `No API key for ${baseURL}: pass \`apiKey\` or set GRADIATED_API_KEY. CLI login requires standalone Node.js.`
     : `No API key for ${baseURL}: run grad login, pass \`apiKey\`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a \`grad local up\` stack.`;
 

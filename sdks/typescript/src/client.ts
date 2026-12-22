@@ -22,6 +22,7 @@ import {
   loadProfile,
   missingKeyMessage,
   normalizeBaseURL,
+  supportsCliLogin,
   validateBaseURL,
 } from "./config.js";
 import { GradUsageError } from "./errors.js";
@@ -138,7 +139,8 @@ const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
     );
   }
   let missingKey: string | undefined;
-  const login = apiKey === undefined && sameOwner && profile?.login && await isCliConfig(path, cliPath)
+  const cliAvailable = apiKey === undefined && await supportsCliLogin();
+  const login = cliAvailable && sameOwner && profile?.login && await isCliConfig(path, cliPath)
     ? new CliLogin(baseURL, profile.login.profile, profile.login.session)
     : undefined;
   if (login) apiKeySource = "login";
@@ -147,7 +149,7 @@ const resolveConfig = async (options: GradOptions): Promise<SessionConfig> => {
       profile?.apiKey !== undefined && !sameOwner
         ? ` (the key saved in profile '${name}' belongs to ${owner}, so it was not sent)`
         : "";
-    missingKey = missingKeyMessage(baseURL) + note;
+    missingKey = missingKeyMessage(baseURL, cliAvailable) + note;
   }
   return { baseURL, login, apiKey: apiKey === "" ? undefined : apiKey, apiKeySource, missingKey };
 };
