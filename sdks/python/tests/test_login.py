@@ -232,6 +232,9 @@ class HelperTests(unittest.TestCase):
             alias = Path(home) / "alias.json"
             alias.symlink_to(path)
             self.assertEqual(resolve_config(config_path=alias).login_session, "fixture-session")
+            hardlink = Path(home) / "hardlink.json"
+            os.link(path, hardlink)
+            self.assertIsNone(resolve_config(config_path=hardlink, require_key=False).login_session)
 
     def test_passwd_home_is_only_a_fallback_for_saved_keys(self):
         with (

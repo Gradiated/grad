@@ -153,6 +153,10 @@ impl ConfigFile {
                     ))
                 })
             }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(Error::Config(format!(
+                "config file {} is not valid UTF-8; fix it or run `grad login` again",
+                path.display()
+            ))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConfigFile::default()),
             Err(e) => Err(Error::io(path, e)),
         }

@@ -45,8 +45,9 @@ def _is_cli_config(path: Path) -> bool:
     if cli_path is None:
         return False
     try:
-        return path == cli_path or path.samefile(cli_path)
-    except OSError:
+        # A hard link stops following the CLI file after an atomic save.
+        return path == cli_path or path.resolve(strict=True) == cli_path.resolve(strict=True)
+    except (OSError, RuntimeError):
         return False
 
 

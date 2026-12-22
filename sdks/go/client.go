@@ -253,12 +253,20 @@ func isCLIConfig(path string) bool {
 	if path == cli {
 		return true
 	}
-	file, err := os.Stat(path)
+	// A hard link stops following the CLI file after an atomic save.
+	canonical := func(name string) (string, error) {
+		resolved, err := filepath.EvalSymlinks(name)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Abs(resolved)
+	}
+	file, err := canonical(path)
 	if err != nil {
 		return false
 	}
-	other, err := os.Stat(cli)
-	return err == nil && os.SameFile(file, other)
+	other, err := canonical(cli)
+	return err == nil && file == other
 }
 
 func readProfile(path, profile string, explicitFile, explicitProfile bool) (configProfile, error) {

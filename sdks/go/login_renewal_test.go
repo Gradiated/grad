@@ -324,7 +324,11 @@ func TestLoginConfigAlias(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !isCLIConfig(alias) || isCLIConfig(copy) {
+	hardlink := filepath.Join(home, "hardlink")
+	if err := os.Link(path, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	if !isCLIConfig(alias) || isCLIConfig(copy) || isCLIConfig(hardlink) {
 		t.Fatal("only aliases of the CLI file should qualify for login")
 	}
 }

@@ -2005,8 +2005,10 @@ fn sdk_credential_distinguishes_config_io_from_missing_or_invalid_profiles() {
     std::fs::create_dir_all(&path).unwrap();
     assert_eq!(issue(), Some(6));
     std::fs::remove_dir(&path).unwrap();
-    std::fs::write(&path, "{").unwrap();
-    assert_eq!(issue(), Some(1));
+    for corrupt in [b"{", b"\xff"] {
+        std::fs::write(&path, corrupt).unwrap();
+        assert_eq!(issue(), Some(1));
+    }
 }
 
 #[test]
