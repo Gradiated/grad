@@ -35,6 +35,8 @@ WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
   AND ($4::float8 IS NULL OR j.min_gpu_memory_gb IS NULL OR j.min_gpu_memory_gb<=$4)
   AND (j.kind<>'train' OR EXISTS (
       SELECT FROM grad_runs r WHERE r.id=j.id AND ($3::text[] IS NULL OR r.recipe_kind=ANY($3))
+      -- Pre-upgrade workers list the embedding recipe but retain the whole batch's activations.
+      AND ($5 OR $8 OR r.recipe_kind<>'embedding')
       AND ($6::text[] IS NULL OR r.resolved_config->>'model'=ANY($6))))
   -- Only known CPU-sized jobs can bypass a compatible but busy local GPU.
   AND NOT EXISTS (
@@ -46,6 +48,7 @@ WHERE ($8::bool OR t.task IS DISTINCT FROM 'embedding')
               AND busy.status='running' AND busy.lease_expires_at>now()))
         AND (j.kind='trainer' OR EXISTS (
             SELECT FROM grad_runs r WHERE r.id=j.id
+              AND (gpu.encoder_trainer OR r.recipe_kind<>'embedding')
               AND (gpu.recipes IS NULL OR r.recipe_kind=ANY(gpu.recipes))
               AND (gpu.models IS NULL OR r.resolved_config->>'model'=ANY(gpu.models)))))
 ORDER BY coalesce(a.n,0), j.created_at, j.id COLLATE "C"
