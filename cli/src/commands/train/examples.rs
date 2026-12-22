@@ -166,7 +166,11 @@ fn row(example: &RunExample, question: Option<&str>) -> Vec<String> {
             .map(|p| format!("{} min confidence", pct(p)))
             .unwrap_or_else(|| "-".into());
         (format!("{correct}/{} correct", answers.len()), confidence)
-    } else if let Some(e) = &example.embedding {
+    } else if let Some(e) = example
+        .embedding
+        .as_ref()
+        .filter(|e| e.rank > 0 && e.baseline_rank > 0)
+    {
         let verdict = match e.rank.cmp(&e.baseline_rank) {
             std::cmp::Ordering::Less => "improved",
             std::cmp::Ordering::Equal => "unchanged",
@@ -213,13 +217,16 @@ fn print_detail(out: &Out, example: &RunExample) {
         ("Truncated", opt(&example.truncated)),
     ]);
     if let Some(e) = &example.embedding {
+        let rank = |n: i64| if n > 0 { n.to_string() } else { "-".into() };
+        let document = |text: &str| text.chars().filter(|c| !c.is_control()).collect::<String>();
         out.kv(&[
-            ("Baseline rank", e.baseline_rank.to_string()),
-            ("Trained rank", e.rank.to_string()),
+            ("Baseline rank", rank(e.baseline_rank)),
             (
-                "Best relevant document",
-                e.positive.chars().filter(|c| !c.is_control()).collect(),
+                "Baseline best relevant document",
+                document(e.baseline_positive.as_deref().unwrap_or("-")),
             ),
+            ("Trained rank", rank(e.rank)),
+            ("Trained best relevant document", document(&e.positive)),
         ]);
     }
     if let Some(router) = &example.router {
@@ -301,9 +308,11 @@ fn print_detail(out: &Out, example: &RunExample) {
 
 #[test]
 fn embedding_rank_change() {
-    let example: RunExample = serde_json::from_value(serde_json::json!({
+    let mut example: RunExample = serde_json::from_value(serde_json::json!({
         "embedding": {"rank": 2, "baseline_rank": 5}
     }))
     .unwrap();
     assert_eq!(row(&example, None)[2..4], ["rank 5 -> 2", "improved"]);
+    example.embedding.as_mut().unwrap().rank = 0;
+    assert_eq!(row(&example, None)[2..4], ["-", "-"]);
 }

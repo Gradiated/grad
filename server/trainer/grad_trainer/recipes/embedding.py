@@ -305,7 +305,7 @@ class EncoderEngine(TorchTask):
         return out
 
 class EmbeddingTask(EncoderEngine):
-    selection_version = 2
+    selection_version = 3
 
     def __init__(
         self,
@@ -318,12 +318,17 @@ class EmbeddingTask(EncoderEngine):
         super().__init__(spec, workdir, base)
         self.train = self._pairs(train)
         pairs = self._pairs(held_out)
-        # The two query folds search the same held-out corpus. Split by what
-        # the encoder actually sees after prefixing, normalization and truncation.
-        self.documents = {}
+        # Both folds search the same documents. Use the tokens the encoder
+        # sees after prefixing and truncation, with a stable label for ties.
+        self.documents: dict[tuple[int, ...], str] = {}
         for pair in pairs:
-            self.documents[pair["positive_text"]] = pair["positive"]
-            self.documents.update(zip(pair["negative_texts"], pair["negatives"]))
+            for ids, text in zip(
+                [pair["positive"], *pair["negatives"]],
+                [pair["positive_text"], *pair["negative_texts"]],
+                strict=True,
+            ):
+                key = tuple(ids)
+                self.documents[key] = min(text, self.documents.get(key, text))
         self.held_out, self.report = two_folds(pairs, [str(p["query"]) for p in pairs], spec.split.seed)
         if pairs and not self.report:
             # One query cannot support independent model selection. Report the
@@ -414,13 +419,12 @@ class EmbeddingTask(EncoderEngine):
     def _retrieval(self, pairs: list[dict[str, Any]], *, baseline: bool = False) -> dict[str, Any]:
         # Sort the corpus independently of query order. Each query has one rank
         # and may have several relevant documents.
-        queries = {}
-        relevant: dict[str, dict[str, str | None]] = {}
-        for p in pairs:
-            queries[p["query_text"]] = p["query"]
-            relevant.setdefault(p["query_text"], {}).setdefault(p["positive_text"], p["record_id"])
-        corpus = sorted(self.documents)
-        index = {text: i for i, text in enumerate(corpus)}
+        corpus = sorted(self.documents, key=self.documents.__getitem__)
+        index = {ids: i for i, ids in enumerate(corpus)}
+        relevant: dict[tuple[int, ...], dict[int, dict[str, Any]]] = {}
+        for pair in pairs:
+            labels = relevant.setdefault(tuple(pair["query"]), {})
+            labels.setdefault(index[tuple(pair["positive"])], pair)
         was_training = self.model.training
         self.model.eval()
         ranks = []
@@ -428,23 +432,23 @@ class EmbeddingTask(EncoderEngine):
         recall = dict.fromkeys(RECALL_KS, 0.0)
         try:
             with torch.no_grad():
-                docs = self.encode([self.documents[t] for t in corpus], grad=False)
+                docs = self.encode([list(ids) for ids in corpus], grad=False)
                 # Bound score and sort buffers even for large validation sets.
                 width = max(1, min(256, 1_000_000 // len(corpus)))
-                texts = list(queries)
-                for start in range(0, len(texts), width):
-                    chunk = texts[start:start + width]
-                    q = self.encode([queries[t] for t in chunk], grad=False)
+                queries = list(relevant)
+                for start in range(0, len(queries), width):
+                    chunk = queries[start:start + width]
+                    q = self.encode([list(ids) for ids in chunk], grad=False)
                     order = (q @ docs.T).argsort(descending=True, stable=True)
                     # Invert the permutation in tensor space. Only copy the
                     # relevant ranks and three preview IDs per query to Python.
                     inverse = torch.empty_like(order)
                     inverse.scatter_(1, order, torch.arange(len(corpus), device=order.device).expand_as(order))
-                    offsets, targets = zip(*((i, index[t]) for i, text in enumerate(chunk) for t in relevant[text]))
+                    offsets, targets = zip(*((i, doc) for i, query in enumerate(chunk) for doc in relevant[query]))
                     hits: list[list[tuple[int, int]]] = [[] for _ in chunk]
                     for i, pos, doc in zip(offsets, inverse[list(offsets), list(targets)].tolist(), targets):
                         hits[i].append((pos + 1, doc))
-                    for text, found, preview in zip(chunk, hits, order[:, :3].tolist()):
+                    for query, found, preview in zip(chunk, hits, order[:, :3].tolist()):
                         found.sort()
                         positions = [pos for pos, _ in found]
                         for k in RECALL_KS:
@@ -454,20 +458,24 @@ class EmbeddingTask(EncoderEngine):
                         ndcg.append(sum(1 / math.log2(i + 1) for i in positions if i <= 10)
                                     / sum(1 / math.log2(i + 2) for i in range(min(10, len(found)))))
                         if pairs is self.report and len(ranks) <= 500:
-                            results = [corpus[i][:512] for i in preview]
-                            title = corpus[found[0][1]]
-                            positive = title[:512]
-                            record_id = relevant[text][title]
+                            labels = relevant[query]
+                            results = [
+                                (labels[i]["positive_text"] if i in labels else self.documents[corpus[i]])[:512]
+                                for i in preview
+                            ]
+                            match = labels[found[0][1]]
+                            positive = match["positive_text"][:512]
                             if baseline:
                                 self.examples.append({
-                                    "id": str(len(ranks)), "record_id": record_id,
-                                    "messages": [{"role": "user", "content": text}],
+                                    "id": str(len(ranks)), "record_id": match["record_id"],
+                                    "messages": [{"role": "user", "content": match["query_text"]}],
                                     "embedding": {"positive": positive, "baseline_positive": positive,
                                                   "baseline_rank": rank, "baseline_results": results},
                                 })
                             else:
                                 example = self.examples[len(ranks) - 1]
-                                example["record_id"] = record_id
+                                example["record_id"] = match["record_id"]
+                                example["messages"][0]["content"] = match["query_text"]
                                 example["embedding"].update(rank=rank, results=results, positive=positive)
         finally:
             self.model.train(was_training)
@@ -498,8 +506,8 @@ class EmbeddingTask(EncoderEngine):
                 "pooling": self.pooling,
                 "train_pairs": len(self.train),
                 "eval_pairs": len(self.report),
-                "selection_examples": len(self.held_out),
-                "eval_examples": len({p["query_text"] for p in self.report}),
+                "selection_examples": len({tuple(p["query"]) for p in self.held_out}),
+                "eval_examples": len({tuple(p["query"]) for p in self.report}),
                 "dropped_records": self.dropped,
                 "warnings": ([] if metrics else ["No held-out pairs for independent reporting: retrieval metrics are null."])
                 + ([f"{self.dropped} records had no 'query' and 'positive' and were skipped."] if self.dropped else []),

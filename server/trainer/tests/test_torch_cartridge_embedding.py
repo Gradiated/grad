@@ -377,6 +377,39 @@ class InteractiveEncoderTests(TorchCase):
         self.assertEqual(task.final_report()["corpus_size"], 2)
         self.assertEqual(task.evaluate().metrics["corpus_size"], 2)
 
+    def test_retrieval_merges_token_equivalent_queries_and_documents(self):
+        import torch
+        from grad_trainer.config import parse_train_spec
+        from grad_trainer.recipes.embedding import EmbeddingTask
+
+        pairs = [
+            {"id": "a", "query": "api key", "positive": "open settings", "negatives": ["create  new"]},
+            {"id": "b", "query": "api  key", "positive": "create new", "negatives": ["open  settings"]},
+        ]
+        task = EmbeddingTask(parse_train_spec("embedding", EMBEDDING), TRIPLETS[:8], pairs, self.tmpdir())
+        task.encode = lambda rows, grad: torch.ones(len(rows), 4)
+        metrics = task.final_report()
+        self.assertEqual((metrics["eval_examples"], metrics["eval_pairs"], metrics["corpus_size"]), (1, 2, 2))
+        self.assertEqual((metrics["mrr"], metrics["recall_at_1"]), (1., 0.5))
+        example, = task.report_examples()
+        self.assertEqual(example["record_id"], "b")
+        self.assertEqual(example["messages"][0]["content"], pairs[1]["query"])
+        self.assertEqual(example["embedding"]["positive"], pairs[1]["positive"])
+        self.assertEqual(example["embedding"]["results"], ["create new", "open settings"])
+
+    def test_resume_discards_scores_from_the_old_retrieval_corpus(self):
+        from grad_trainer.runner_types import ResumeState
+
+        recorder = Recorder(self.tmpdir(), stop_after=1)
+        run_recipe("embedding", EMBEDDING, TRIPLETS, self.tmpdir(), recorder=recorder)
+        step, _, checkpoint, _ = recorder.checkpoints[-1]
+        path = checkpoint / "trainer_state" / "loop.json"
+        state = json.loads(path.read_text())
+        state.update(selection_version=2, best_step=step, best_score=2.0)
+        path.write_text(json.dumps(state))
+        out = run_recipe("embedding", EMBEDDING, TRIPLETS, self.tmpdir(), resume=ResumeState(step, checkpoint))
+        self.assertGreater(out.eval_report["best_step"], step)
+
     def test_collapsed_vectors_do_not_get_perfect_recall(self):
         import torch
         from grad_trainer.config import parse_train_spec
