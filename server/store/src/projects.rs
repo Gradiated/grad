@@ -2,15 +2,15 @@ use crate::{Store, StoreError};
 use serde_json::Value;
 
 impl Store {
-    pub async fn projects(&self, ws: &str) -> Result<Vec<Value>, StoreError> {
+    pub async fn projects(&self, ws: &str, name: Option<&str>) -> Result<Vec<Value>, StoreError> {
         let db = self.db().await?;
         db.query_one("SELECT grad_ensure_project($1)", &[&ws])
             .await?;
         let rows = db
             .query(
                 "SELECT jsonb_build_object('id',id,'name',name) FROM grad_projects
-             WHERE workspace_id=$1 ORDER BY lower(name)",
-                &[&ws],
+             WHERE workspace_id=$1 AND ($2::text IS NULL OR lower(name)=lower($2)) ORDER BY lower(name)",
+                &[&ws, &name],
             )
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())

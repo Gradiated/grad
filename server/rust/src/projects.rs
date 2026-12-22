@@ -3,7 +3,7 @@ use crate::{
     AppState, Principal,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     Extension, Json,
 };
 use serde::Deserialize;
@@ -21,7 +21,14 @@ fn valid_name(name: &str) -> Result<&str> {
 
 pub(crate) async fn resolve(state: &AppState, ws: &str, name: Option<&Value>) -> Result<String> {
     let selected = name
-        .map(|value| valid_name(value.as_str().unwrap_or_default()))
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            valid_name(
+                value
+                    .as_str()
+                    .ok_or_else(|| Problem::invalid("Expected project to be a string."))?,
+            )
+        })
         .transpose()?;
     state.store.resolve_project(ws, selected).await?.ok_or_else(|| {
         if selected.is_none() {
@@ -33,10 +40,13 @@ pub(crate) async fn resolve(state: &AppState, ws: &str, name: Option<&Value>) ->
 }
 
 pub(super) async fn list(
+    Query(query): Query<crate::common::List>,
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
 ) -> Result<Json<Value>> {
-    let projects = state.store.projects(user.require("runs:read")?).await?;
+    let ws = user.require("runs:read")?;
+    let name = query.name.as_deref().map(valid_name).transpose()?;
+    let projects = state.store.projects(ws, name).await?;
     Ok(Json(json!({"projects": projects})))
 }
 
@@ -85,7 +95,7 @@ pub(super) async fn move_run(
     Json(body): Json<Move>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:write")?;
-    let name = Value::String(body.project);
+    let name = Value::String(valid_name(&body.project)?.into());
     let project = resolve(&state, ws, Some(&name)).await?;
     if !state.store.move_run(ws, &id, &project).await? {
         return Err(Problem::missing("run", "run_not_found", &id));

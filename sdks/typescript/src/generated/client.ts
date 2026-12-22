@@ -481,6 +481,11 @@ export type ListIntegrationsResponse = {
   nextCursor: string | null;
 };
 
+export interface ListProjectsParams {
+  /** Match a project name using workspace name comparison rules. */
+  name?: string | undefined;
+}
+
 export interface ListRunCheckpointsParams {
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
@@ -528,6 +533,8 @@ export interface ListRunMetricsParams {
 }
 
 export interface ListRunsParams {
+  /** Restrict results to this project ID before pagination. */
+  projectId?: string | undefined;
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
   cursor?: string | undefined;
@@ -581,6 +588,8 @@ export type ListTrainerSnapshotsResponse = {
 };
 
 export interface ListTrainersParams {
+  /** Restrict results to this project ID before pagination. */
+  projectId?: string | undefined;
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
   cursor?: string | undefined;
@@ -1306,8 +1315,8 @@ export class ApiClient {
    *
    * `GET /v1/projects`
    */
-  async listProjects(options?: RequestOptions): Promise<ProjectList> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/projects` }, options);
+  async listProjects(params?: ListProjectsParams, options?: RequestOptions): Promise<ProjectList> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/projects`, query: [["name", params?.name]] }, options);
     return data as ProjectList;
   }
 
@@ -1364,7 +1373,7 @@ export class ApiClient {
    * `GET /v1/runs`
    */
   async listRuns(params?: ListRunsParams, options?: RequestOptions): Promise<ListRunsResponse> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/runs`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["status", params?.status], ["q", params?.q]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/runs`, query: [["project_id", params?.projectId], ["limit", params?.limit], ["cursor", params?.cursor], ["status", params?.status], ["q", params?.q]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "Run" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListRunsResponse;
   }
 
@@ -1414,7 +1423,7 @@ export class ApiClient {
    * `GET /v1/trainers`
    */
   async listTrainers(params?: ListTrainersParams, options?: RequestOptions): Promise<ListTrainersResponse> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/trainers`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/trainers`, query: [["project_id", params?.projectId], ["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "Trainer" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListTrainersResponse;
   }
 

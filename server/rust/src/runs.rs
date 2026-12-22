@@ -28,7 +28,7 @@ pub(super) async fn list(
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    Ok(Resource::Run.json(state.store.runs(ws, &query.query()?).await?))
+    Ok(Resource::Run.json(state.store.runs(ws, &query.run_query()?).await?))
 }
 
 pub(super) async fn trainers(
@@ -37,7 +37,7 @@ pub(super) async fn trainers(
     Query(query): Query<List>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    Ok(Resource::Trainer.json(state.store.trainers(ws, &query.query()?).await?))
+    Ok(Resource::Trainer.json(state.store.trainers(ws, &query.run_query()?).await?))
 }
 
 pub(super) async fn evals(
@@ -316,6 +316,9 @@ async fn replay(
     // identity, without admitting another job or publishing label artifacts.
     let conflict = || Problem::from(StoreError::IdempotencyReused);
     let Json(request) = Json::<Value>::from_bytes(raw).map_err(|_| conflict())?;
+    if !request["project"].is_null() {
+        return Err(conflict());
+    }
     let versions = state
         .store
         .legacy_run_versions(ws, key, &request)

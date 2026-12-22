@@ -1973,11 +1973,25 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             search,
             page: p,
         } => {
+            let explicit = project.is_some();
             let selected = if all_projects {
                 None
             } else {
                 super::projects::selection(project, None)?
             };
+            let project_id = if let Some(name) = selected {
+                match c.projects().list_named(Some(&name)).await {
+                    Ok(index) => Some(super::projects::resolve(&index, &name)?.id),
+                    Err(SdkError::NotFound(_) | SdkError::FeatureUnavailable(_)) if !explicit => {
+                        out.warn("This server does not support projects. Showing all runs.");
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                None
+            };
+            let project_id = project_id.as_deref();
             let mut runs_page: Page<Run> = Page::default();
             let mut trainers_page: Page<Trainer> = Page::default();
             let mut fetched_runs = false;
@@ -1989,7 +2003,10 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
                         status: managed_statuses,
                         search: search.clone(),
                     };
-                    runs_page = c.runs().list(&filter, &page(&p)).await?;
+                    runs_page = c
+                        .runs()
+                        .list_in_project(&filter, &page(&p), project_id)
+                        .await?;
                     fetched_runs = true;
                 }
             }
@@ -1999,14 +2016,21 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
             {
                 let primary = kind == RunListKind::Interactive || !fetched_runs;
                 if primary {
-                    trainers_page = c.trainers().list(search.as_deref(), &page(&p)).await?;
+                    trainers_page = c
+                        .trainers()
+                        .list_in_project(search.as_deref(), &page(&p), project_id)
+                        .await?;
                     fetched_trainers_primary = true;
                 } else if p.cursor.is_none() {
                     let tp = ListParams {
                         limit: p.limit,
                         cursor: None,
                     };
-                    match c.trainers().list(search.as_deref(), &tp).await {
+                    match c
+                        .trainers()
+                        .list_in_project(search.as_deref(), &tp, project_id)
+                        .await
+                    {
                         Ok(pg) => trainers_page = pg,
                         Err(
                             SdkError::NotFound(_)
@@ -2020,15 +2044,6 @@ pub async fn runs(ctx: &Ctx, action: RunsCmd) -> CliResult {
 
             let raw_runs_len = runs_page.data.len();
             let raw_trainers_len = trainers_page.data.len();
-            if let Some(name) = selected {
-                let project = super::projects::resolve(&c.projects().list().await?, &name)?;
-                runs_page
-                    .data
-                    .retain(|r| r.project_id.as_deref() == Some(&project.id));
-                trainers_page
-                    .data
-                    .retain(|r| r.project_id.as_deref() == Some(&project.id));
-            }
             let (visible_trainers, hidden_samples) =
                 filter_trainers(trainers_page.data, samples, &status, search.as_deref());
             let limit = if kind == RunListKind::All {

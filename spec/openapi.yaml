@@ -14279,6 +14279,15 @@ paths:
       operationId: listProjects
       summary: List projects in this workspace
       tags: *a3
+      parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: false
+          description: Match a project name using workspace name comparison rules.
+          name: name
+          in: query
       responses:
         "200":
           description: Workspace projects.
@@ -14547,6 +14556,14 @@ paths:
       summary: List training runs (newest first)
       tags: *a3
       parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: false
+          description: Restrict results to this project ID before pagination.
+          name: project_id
+          in: query
         - schema:
             type: integer
             minimum: 1
@@ -19596,6 +19613,14 @@ paths:
       summary: List trainers (newest first)
       tags: *a10
       parameters:
+        - schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+          required: false
+          description: Restrict results to this project ID before pagination.
+          name: project_id
+          in: query
         - schema:
             type: integer
             minimum: 1

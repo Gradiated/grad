@@ -3188,6 +3188,12 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "project_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Restrict results to this project ID before pagination."
+          },
           "limit": {
             "type": "integer",
             "minimum": 1,
@@ -3215,6 +3221,11 @@
         "additionalProperties": false
       },
       "arguments": [
+        {
+          "name": "project_id",
+          "field": "project_id",
+          "location": "query"
+        },
         {
           "name": "limit",
           "field": "limit",
@@ -5075,6 +5086,12 @@
       "inputSchema": {
         "type": "object",
         "properties": {
+          "project_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Restrict results to this project ID before pagination."
+          },
           "limit": {
             "type": "integer",
             "minimum": 1,
@@ -5098,6 +5115,11 @@
         "additionalProperties": false
       },
       "arguments": [
+        {
+          "name": "project_id",
+          "field": "project_id",
+          "location": "query"
+        },
         {
           "name": "limit",
           "field": "limit",

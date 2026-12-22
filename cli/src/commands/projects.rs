@@ -18,7 +18,7 @@ fn name(value: &str) -> CliResult<String> {
     Ok(value.into())
 }
 
-fn read(file: &Path) -> CliResult<Option<DocumentMut>> {
+fn read(file: &Path, discover: bool) -> CliResult<Option<DocumentMut>> {
     if file.is_symlink() || (file.try_exists()? && !file.is_file()) {
         return Err(CliError::usage("grad.toml must be a regular file."));
     }
@@ -26,24 +26,28 @@ fn read(file: &Path) -> CliResult<Option<DocumentMut>> {
         return Ok(None);
     }
     let invalid = || {
-        CliError::usage(format!(
-            "Invalid {}. Expected [project] with a name.",
-            file.display()
-        ))
+        if discover {
+            Ok(None)
+        } else {
+            Err(CliError::usage(format!(
+                "Invalid {}. Expected [project] with a name.",
+                file.display()
+            )))
+        }
     };
     if file.metadata()?.len() > 65536 {
-        return Err(invalid());
+        return invalid();
     }
-    let doc = fs::read_to_string(file)?
-        .parse::<DocumentMut>()
-        .map_err(|_| invalid())?;
+    let Ok(doc) = fs::read_to_string(file)?.parse::<DocumentMut>() else {
+        return invalid();
+    };
     if doc
         .get("project")
         .and_then(|p| p.get("name"))
         .and_then(|v| v.as_str())
         .is_none()
     {
-        return Err(invalid());
+        return invalid();
     }
     Ok(Some(doc))
 }
@@ -61,7 +65,7 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
         None => env::current_dir()?,
     };
     for dir in start.ancestors() {
-        if let Some(doc) = read(&dir.join("grad.toml"))? {
+        if let Some(doc) = read(&dir.join("grad.toml"), true)? {
             return name(doc["project"]["name"].as_str().unwrap()).map(Some);
         }
         let git = dir.join(".git");
@@ -74,7 +78,7 @@ pub fn selection(explicit: Option<String>, entry: Option<&Path>) -> CliResult<Op
 
 fn link(project: &Project) -> CliResult {
     let file = Path::new("grad.toml");
-    let existing = read(file)?;
+    let existing = read(file, false)?;
     let replace = existing.is_some();
     let mut doc = existing.unwrap_or_default();
     if !replace {
@@ -92,11 +96,7 @@ fn link(project: &Project) -> CliResult {
 }
 
 pub fn resolve(index: &ProjectList, value: &str) -> CliResult<Project> {
-    let Some(project) = index
-        .projects
-        .iter()
-        .find(|p| p.name.to_lowercase() == value.to_lowercase())
-    else {
+    let [project] = index.projects.as_slice() else {
         return Err(CliError::usage(format!(
             "Project '{}' not found in this workspace. Check grad projects list or use grad projects create.",
             sanitize_inline_text(value)
@@ -131,16 +131,19 @@ pub async fn execute(ctx: &Ctx, action: ProjectsCmd) -> CliResult {
         }
         ProjectsCmd::Create { name: value, link } => {
             if link {
-                read(Path::new("grad.toml"))?;
+                read(Path::new("grad.toml"), false)?;
             }
             (api.create(&name(&value)?).await?, link)
         }
-        ProjectsCmd::Link { name: value } => (resolve(&api.list().await?, &name(&value)?)?, true),
+        ProjectsCmd::Link { name: value } => (
+            resolve(&api.list_named(Some(&name(&value)?)).await?, &value)?,
+            true,
+        ),
         ProjectsCmd::Move {
             run_id,
             name: value,
         } => {
-            let project = resolve(&api.list().await?, &name(&value)?)?;
+            let project = resolve(&api.list_named(Some(&name(&value)?)).await?, &value)?;
             api.move_run(&run_id, &project.name).await?;
             out.line(format!(
                 "Moved {} to {}",

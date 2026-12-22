@@ -8375,6 +8375,13 @@ fn workspace_project_cli() {
     let srv = MockServer::start(|r| {
         let project = json!({"id":"p","name":"Exp A"});
         match (r.method.as_str(), r.path()) {
+            ("GET", "/v1/projects") if r.query().contains("name=Default+project") => Reply::json(
+                200,
+                json!({"projects":[{"id":"d","name":"Default project"}]}),
+            ),
+            ("GET", "/v1/projects") if r.query().contains("name=Exp+A") => {
+                Reply::json(200, json!({"projects":[project]}))
+            }
             ("GET", "/v1/projects") => Reply::json(
                 200,
                 json!({"projects":[project, {"id":"d","name":"Default project"}]}),
@@ -8386,7 +8393,14 @@ fn workspace_project_cli() {
                 first["project_id"] = "p".into();
                 let mut second = run_obj("run_2", "second", "queued");
                 second["project_id"] = "d".into();
-                Reply::json(200, json!({"data":[first,second],"next_cursor":null}))
+                let rows = if r.query().contains("project_id=p") {
+                    vec![first]
+                } else if r.query().contains("project_id=d") {
+                    vec![second]
+                } else {
+                    vec![first, second]
+                };
+                Reply::json(200, json!({"data":rows,"next_cursor":null}))
             }
             _ => handler(r),
         }
@@ -8451,6 +8465,29 @@ fn workspace_project_cli() {
 }
 
 #[test]
+fn workspace_project_legacy_server() {
+    let sb = Sandbox::new("projects-legacy");
+    let srv = MockServer::start(|r| match r.path() {
+        "/v1/projects" => Reply::problem(404, "not_found", "Old server"),
+        "/v1/runs" => Reply::json(
+            200,
+            json!({"data":[run_obj("run_1","first","queued")],"next_cursor":null}),
+        ),
+        _ => handler(r),
+    });
+    let grad = || sb.grad(Some(&srv.url));
+    std::fs::write(sb.path("grad.toml"), "[project]\nname='linked'").unwrap();
+    let result = run(grad(), &["--json", "runs", "list", "--kind", "managed"]);
+    expect(&result, 0);
+    assert_eq!(result.json()["data"]["data"][0]["id"], "run_1");
+    assert!(result.json()["warnings"]
+        .to_string()
+        .contains("Showing all runs"));
+    let explicit = run(grad(), &["runs", "list", "--project", "linked"]);
+    assert_ne!(explicit.code, 0);
+}
+
+#[test]
 fn workspace_project_discovery() {
     let sb = Sandbox::new("project-root");
     let nested = sb.path("repo/nested");
@@ -8465,6 +8502,10 @@ fn workspace_project_discovery() {
     assert_eq!(current(), "No project configured.");
     std::fs::write(sb.path("repo/grad.toml"), "[project]\nname='repo'").unwrap();
     assert_eq!(current(), "repo");
+    for text in ["[tool]\nother=true", "[project]", "not toml"] {
+        std::fs::write(nested.join("grad.toml"), text).unwrap();
+        assert_eq!(current(), "repo");
+    }
     std::fs::write(nested.join("grad.toml"), "[project]\nname='inner'").unwrap();
     assert_eq!(current(), "inner");
     std::fs::write(

@@ -267,7 +267,7 @@ grad runs list --all-projects
 grad projects move run_123 "Default project"
 ```
 
-Grad migrates existing runs to an ordinary project named **Default project**. It creates the same initial project when a workspace first uses projects. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Filters apply to the fetched page. Use the next cursor to see more. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
+Grad migrates existing runs to an ordinary project named **Default project**. It creates the same initial project when a workspace first uses projects. When only one project exists, Grad selects it automatically. Otherwise, choose a project before launching. With no selection, `grad runs list` shows all projects. Grad filters by project before pagination. On older servers without project support, an implicit folder or environment selection produces a warning and lists all runs. An explicit `--project` still requires project support. Direct `grad train --local` records the selected name in `plan.json` without contacting a server.
 
 `grad run` passes the name through `GRAD_PROJECT`. Use a Python SDK with project support to apply it to Grad submissions. The launcher leaves ordinary Python training loops alone. An unknown project stops submission. The server assigns the project when it creates the run. Moving a run leaves existing model artifacts in the workspace with their original `provenance.source_project_id`.
 

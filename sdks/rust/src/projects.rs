@@ -25,7 +25,14 @@ impl Client {
 
 impl Projects<'_> {
     pub async fn list(&self) -> Result<ProjectList> {
-        self.0.t().json(Req::get("/v1/projects")).await
+        self.list_named(None).await
+    }
+
+    pub async fn list_named(&self, name: Option<&str>) -> Result<ProjectList> {
+        self.0
+            .t()
+            .json(Req::get("/v1/projects").opt_param("name", name))
+            .await
     }
 
     pub async fn create(&self, name: &str) -> Result<Project> {

@@ -1269,8 +1269,14 @@ func (c *Client) ListIntegrations(ctx context.Context, params *ListIntegrationsP
 // ListProjects calls GET /v1/projects.
 //
 // List projects in this workspace.
-func (c *Client) ListProjects(ctx context.Context, opts ...RequestOption) (*ProjectList, error) {
-	spec := RequestSpec{Method: "GET", Path: "/v1/projects"}
+func (c *Client) ListProjects(ctx context.Context, params *ListProjectsParams, opts ...RequestOption) (*ProjectList, error) {
+	q := url.Values{}
+	if params != nil {
+		if params.Name != nil {
+			q.Add("name", FormatScalar(*params.Name))
+		}
+	}
+	spec := RequestSpec{Method: "GET", Path: "/v1/projects", Query: q}
 	var out ProjectList
 	if err := c.T.DoJSON(ctx, spec, &out, opts...); err != nil {
 		return nil, err
@@ -1430,6 +1436,9 @@ func (c *Client) ListRunMetrics(ctx context.Context, id string, params *ListRunM
 func (c *Client) ListRuns(ctx context.Context, params *ListRunsParams, opts ...RequestOption) (*ListRunsResponse, error) {
 	q := url.Values{}
 	if params != nil {
+		if params.ProjectID != nil {
+			q.Add("project_id", FormatScalar(*params.ProjectID))
+		}
 		if params.Limit != nil {
 			q.Add("limit", FormatScalar(*params.Limit))
 		}
@@ -1550,6 +1559,9 @@ func (c *Client) ListTrainerSnapshots(ctx context.Context, id string, opts ...Re
 func (c *Client) ListTrainers(ctx context.Context, params *ListTrainersParams, opts ...RequestOption) (*ListTrainersResponse, error) {
 	q := url.Values{}
 	if params != nil {
+		if params.ProjectID != nil {
+			q.Add("project_id", FormatScalar(*params.ProjectID))
+		}
 		if params.Limit != nil {
 			q.Add("limit", FormatScalar(*params.Limit))
 		}

@@ -4385,7 +4385,7 @@ async fn projects_backfill_both_run_kinds_and_preserve_model_origins() {
         )
         .await
         .is_err());
-    let (a, b) = tokio::join!(s.projects("new"), s.projects("new"));
+    let (a, b) = tokio::join!(s.projects("new", None), s.projects("new", None));
     assert_eq!(a.unwrap(), b.unwrap());
     drop(c);
     db.cleanup().await;

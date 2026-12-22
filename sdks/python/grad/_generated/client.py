@@ -3977,9 +3977,9 @@ class GeneratedApiClient:
         """List integrations."""
         return cast("ListIntegrationsResponse", self._t.request("GET", "/v1/integrations", query={"limit": limit, "cursor": cursor, "provider": provider}, timeout=timeout))
 
-    def list_projects(self, *, timeout: float | None = None) -> ProjectList:
+    def list_projects(self, *, name: str | None = None, timeout: float | None = None) -> ProjectList:
         """List projects in this workspace."""
-        return cast("ProjectList", self._t.request("GET", "/v1/projects", timeout=timeout))
+        return cast("ProjectList", self._t.request("GET", "/v1/projects", query={"name": name}, timeout=timeout))
 
     def list_run_checkpoints(self, id: str, *, limit: int | None = None, cursor: str | None = None, timeout: float | None = None) -> ListRunCheckpointsResponse:
         """List unexpired checkpoints of a run (best and final never expire)."""
@@ -4002,9 +4002,9 @@ class GeneratedApiClient:
         """Training step metrics as JSON pages."""
         return cast("MetricsPage", self._t.request("GET", f"/v1/runs/{quote_path_param(id, 'id')}/metrics", query={"cursor": cursor, "after_step": after_step, "limit": limit, "max_points": max_points}, timeout=timeout))
 
-    def list_runs(self, *, limit: int | None = None, cursor: str | None = None, status: str | None = None, q: str | None = None, timeout: float | None = None) -> ListRunsResponse:
+    def list_runs(self, *, project_id: str | None = None, limit: int | None = None, cursor: str | None = None, status: str | None = None, q: str | None = None, timeout: float | None = None) -> ListRunsResponse:
         """List training runs (newest first)."""
-        return cast("ListRunsResponse", self._t.request("GET", "/v1/runs", query={"limit": limit, "cursor": cursor, "status": status, "q": q}, timeout=timeout))
+        return cast("ListRunsResponse", self._t.request("GET", "/v1/runs", query={"project_id": project_id, "limit": limit, "cursor": cursor, "status": status, "q": q}, timeout=timeout))
 
     def list_sources(self, *, limit: int | None = None, cursor: str | None = None, dataset: str | None = None, timeout: float | None = None) -> ListSourcesResponse:
         """List sources (newest first), optionally for one dataset."""
@@ -4022,9 +4022,9 @@ class GeneratedApiClient:
         """List a trainer's pending and live snapshots."""
         return cast("ListTrainerSnapshotsResponse", self._t.request("GET", f"/v1/trainers/{quote_path_param(id, 'id')}/snapshots", timeout=timeout))
 
-    def list_trainers(self, *, limit: int | None = None, cursor: str | None = None, q: str | None = None, timeout: float | None = None) -> ListTrainersResponse:
+    def list_trainers(self, *, project_id: str | None = None, limit: int | None = None, cursor: str | None = None, q: str | None = None, timeout: float | None = None) -> ListTrainersResponse:
         """List trainers (newest first)."""
-        return cast("ListTrainersResponse", self._t.request("GET", "/v1/trainers", query={"limit": limit, "cursor": cursor, "q": q}, timeout=timeout))
+        return cast("ListTrainersResponse", self._t.request("GET", "/v1/trainers", query={"project_id": project_id, "limit": limit, "cursor": cursor, "q": q}, timeout=timeout))
 
     def list_usage(self, *, limit: int | None = None, cursor: str | None = None, from_: str | None = None, to: str | None = None, run_id: str | None = None, eval_id: str | None = None, kind: Literal['training', 'trainer', 'eval', 'scoring', 'labeling', 'teacher'] | None = None, timeout: float | None = None) -> ListUsageResponse:
         """List billed usage, newest first (filter by period, run, eval or kind): one record per billed increment of a run or eval attempt."""

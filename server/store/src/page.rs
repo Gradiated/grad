@@ -10,6 +10,7 @@ pub struct RunQuery {
     pub cursor: Option<String>,
     pub status: Vec<String>,
     pub q: Option<String>,
+    pub project_id: Option<String>,
 }
 
 impl Default for RunQuery {
@@ -19,6 +20,7 @@ impl Default for RunQuery {
             cursor: None,
             status: Vec::new(),
             q: None,
+            project_id: None,
         }
     }
 }
@@ -119,6 +121,12 @@ impl Store {
             }
             _ => "",
         };
+        let project_filter = if let Some(id) = &query.project_id {
+            args.push(id);
+            format!("AND j.project_id = ${}", args.len())
+        } else {
+            String::new()
+        };
         let matches_name = match filter {
             Filter::Import => "name = $2",
             _ => "strpos(lower(name), lower($2)) > 0 OR j.id = $2",
@@ -127,7 +135,7 @@ impl Store {
             r#"{select} AND j.workspace_id = $1
             AND ($2::text IS NULL OR {matches_name})
             AND ($3::text IS NULL OR (j.created_at, j.id COLLATE "C") < ($3::text::timestamptz, $4::text))
-            {predicate}
+            {predicate} {project_filter}
             ORDER BY j.created_at DESC, j.id COLLATE "C" DESC LIMIT $5"#
         );
         let rows = self.db().await?.query(&sql, &args).await?;

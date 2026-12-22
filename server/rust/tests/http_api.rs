@@ -240,7 +240,7 @@ async fn exercise(url: String) {
         )
         .await
         .unwrap();
-    let interactive = json!({"model":"test/tiny-qwen3","max_cost_usd":1.0});
+    let interactive = json!({"model":"test/tiny-qwen3","max_cost_usd":1.0,"project":null});
     let submit_trainer = || {
         api.request(Method::POST, "/v1/trainers")
             .header("Idempotency-Key", "interactive-project")
@@ -251,20 +251,44 @@ async fn exercise(url: String) {
     let seed = api.get("/v1/projects").await["projects"][0].clone();
     assert_eq!(seed["name"], "Default project");
     assert_eq!(run["project_id"], seed["id"]);
+    let mut invalid = request.clone();
+    invalid["project"] = json!(17);
+    api.post("/v1/runs", &invalid, 422).await;
     let second = api
         .post("/v1/projects", &json!({"name":"Ablation"}), 201)
         .await;
+    assert_eq!(
+        api.get("/v1/projects?name=ABLATION").await["projects"],
+        json!([second])
+    );
+    assert_eq!(
+        api.get("/v1/projects?name=unknown").await["projects"],
+        json!([])
+    );
     api.post("/v1/projects", &json!({"name":"ablation"}), 409)
         .await;
     api.post("/v1/runs", &request, 422).await;
     api.post("/v1/trainers", &interactive, 422).await;
     let move_trainer = format!("/v1/run-projects/{}", trainer["id"].as_str().unwrap());
-    data(
+    let moved = data(
         api.request(Method::PUT, &move_trainer)
-            .json(&json!({"project":"Ablation"})),
+            .json(&json!({"project":format!("{}Ablation", " ".repeat(200))})),
         200,
     )
     .await;
+    assert_eq!(moved["project"], "Ablation");
+    let first_id = seed["id"].as_str().unwrap();
+    let second_id = second["id"].as_str().unwrap();
+    assert_eq!(
+        api.get(&format!("/v1/trainers?project_id={first_id}"))
+            .await["data"],
+        json!([])
+    );
+    assert_eq!(
+        api.get(&format!("/v1/trainers?project_id={second_id}"))
+            .await["data"][0]["id"],
+        trainer["id"]
+    );
     let replayed = data(submit_trainer(), 202).await;
     assert_eq!(replayed["id"], trainer["id"]);
     assert_eq!(replayed["project_id"], second["id"]);
@@ -272,6 +296,17 @@ async fn exercise(url: String) {
     named["project"] = "ablation".into();
     let named_run = api.post("/v1/runs", &named, 202).await;
     assert_eq!(named_run["project_id"], second["id"]);
+    let filtered = api
+        .get(&format!("/v1/runs?project_id={first_id}&limit=1"))
+        .await;
+    assert_eq!(filtered["data"][0]["project_id"], seed["id"]);
+    let filtered = api
+        .get(&format!(
+            "/v1/runs?project_id={second_id}&limit=1&status=queued"
+        ))
+        .await;
+    assert_eq!(filtered["data"][0]["id"], named_run["id"]);
+    assert_eq!(filtered["next_cursor"], Value::Null);
     let target = format!("/v1/run-projects/{}", run["id"].as_str().unwrap());
     data(
         api.request(Method::PUT, &target)
@@ -459,6 +494,9 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         .unwrap(),
         1
     );
+    let changed = body.replacen('{', r#"{"project":"unknown","#, 1);
+    let conflict = data(request(path, &changed), 422).await;
+    assert_eq!(conflict["code"], "idempotency_key_reused");
     // A matching legacy request needs the original dataset to verify its hash.
     // An unavailable part is retryable. A known mismatch is still a conflict.
     let dataset_id = dataset["id"].as_str().unwrap();

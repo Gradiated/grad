@@ -2843,6 +2843,12 @@ type ListIntegrationsResponse struct {
 	NextCursor *string `json:"next_cursor"`
 }
 
+// ListProjectsParams holds the query and header parameters of ListProjects.
+type ListProjectsParams struct {
+	// Name Match a project name using workspace name comparison rules.
+	Name *string
+}
+
 // ListRunCheckpointsParams holds the query and header parameters of ListRunCheckpoints.
 type ListRunCheckpointsParams struct {
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
@@ -2918,6 +2924,8 @@ type ListRunMetricsParams struct {
 
 // ListRunsParams holds the query and header parameters of ListRuns.
 type ListRunsParams struct {
+	// ProjectID Restrict results to this project ID before pagination.
+	ProjectID *string
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
 	Limit  *int
 	Cursor *string
@@ -2979,6 +2987,8 @@ type ListTrainerSnapshotsResponse struct {
 
 // ListTrainersParams holds the query and header parameters of ListTrainers.
 type ListTrainersParams struct {
+	// ProjectID Restrict results to this project ID before pagination.
+	ProjectID *string
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
 	Limit  *int
 	Cursor *string
