@@ -253,35 +253,48 @@ class ValidatorTests(unittest.TestCase):
 class GRPOUnitTests(unittest.TestCase):
     def test_special_reasoning_tokens_and_explicit_references(self) -> None:
         class Tokenizer:
-            vocab = ["<think>", "</think>", "x", "4", "<eos>"]
-            all_special_ids = [0, 1, 4]
+            vocab = ["<think>", "</think>", "x", "4", "<eos>", "Label .", "Use </think> to close.", " x", " 4"]
 
             def encode(self, text, **kwargs):
                 return [self.vocab.index(text)]
 
             def decode(self, ids, *, skip_special_tokens, **kwargs):
-                return "".join(self.vocab[i] for i in ids if not skip_special_tokens or i in (2, 3))
+                text = "".join(self.vocab[i] for i in ids if not skip_special_tokens or i not in (0, 1, 4))
+                text = text.removeprefix(" ")  # Metaspace drops a leading space on each decode.
+                return text.replace(" .", ".") if kwargs.get("clean_up_tokenization_spaces", True) else text
 
         task = object.__new__(GRPOTask)
         task.tokenizer = Tokenizer()
-        task._tags, task._controls = _reasoning_tokens(task.tokenizer)
+        task._tags = _reasoning_tokens(task.tokenizer)
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "exact_match"})
         sample = {"tokens": [0, 2, 1, 3, 4], "text": "x4"}
         self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, sample), 1.0)
+        spaced = {"tokens": [0, 7, 1, 8, 4], "text": "x 4"}
+        self.assertEqual(task._reward({"reference": "<think> x</think> 4", "in_reasoning": False}, spaced), 1.0)
         item = {"reference": "<think>\nx</think>4", "in_reasoning": True}
         sample = {"tokens": [2, 1, 3, 4], "text": "x4"}
         self.assertEqual(task._reward(item, sample), 1.0)
         self.assertEqual(task._reward({"reference": "x</think>4", "in_reasoning": True}, sample), 1.0)
         stray = {"tokens": [1, 3, 4], "text": "4"}
         self.assertEqual(task._reward({"reference": "4", "in_reasoning": False}, stray), 1.0)
+        for ref, rollout in (
+            ("<think>x</think>4", sample),
+            ("Label.", {"tokens": [2, 1, 5, 4], "text": "xLabel."}),
+            ("Use </think> to close.", {"tokens": [2, 1, 6, 4], "text": "xUse </think> to close."}),
+            ('{"tag":"</think>"}', {"tokens": [], "text": 'x</think>{"tag":"</think>"}'}),
+            ("a</think>b<think>c</think>d", {"tokens": [], "text": "a</think>b<think>c</think>d"}),
+        ):
+            self.assertEqual(task._reward({"reference": ref, "in_reasoning": True}, rollout), 1.0)
         task.settings, task.score_fn = resolve_grpo_settings({"validator": "contains"})
         self.assertEqual(task._reward({"reference": "<think>", "in_reasoning": True}, sample), 0.0)
-        task.settings, task.score_fn = resolve_grpo_settings({"validator": "choice"})
-        trace = {"reference": "<think>Answer: B</think>C", "in_reasoning": False}
-        self.assertEqual(task._reward(trace, {"tokens": [], "text": "<think>Answer: A</think>C"}), 1.0)
-        for validator in ("math", "final_number"):
+        unfinished = {"tokens": [], "text": "x</think> <think>unfinished"}
+        self.assertEqual(task._reward({"reference": "x</think>", "in_reasoning": True}, unfinished), 0.0)
+        # Match the server: a trace-bearing reference is supplied verbatim to the validator.
+        for validator in ("choice", "math", "final_number"):
             task.settings, task.score_fn = resolve_grpo_settings({"validator": validator})
-            self.assertEqual(task._reward(item, {"tokens": [], "text": "4</think>wrong"}), 0.0)
+            trace = {"reference": "<think>Answer: B</think>C", "in_reasoning": False}
+            text = "<think>Answer: A</think>C"
+            self.assertEqual(task._reward(trace, {"tokens": [], "text": text}), task.score_fn(text, trace["reference"]))
         for validator in ("json", "regex", "non_empty"):
             params = {"validator": validator}
             if validator == "regex":

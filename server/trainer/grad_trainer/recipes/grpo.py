@@ -175,19 +175,17 @@ def _apply_system_prompt(messages: list[dict[str, Any]], system_prompt: str | No
     return [{"role": "system", "content": system_prompt}] + messages
 
 
-def _reasoning_tokens(tokenizer: Any) -> tuple[dict[int, str], set[int]]:
-    """Identify special reasoning delimiters and the other control tokens to omit."""
-    special = set(getattr(tokenizer, "all_special_ids", ()))
-    special.update(i for i, t in getattr(tokenizer, "added_tokens_decoder", {}).items() if t.special)
+def _reasoning_tokens(tokenizer: Any) -> dict[int, str]:
+    """Identify reasoning delimiters hidden by the sampler's decode."""
     tags = {}
     for tag in ("<think>", "</think>"):
         ids = tokenizer.encode(tag, add_special_tokens=False)
         if len(ids) == 1 and decode_raw(tokenizer, ids) == tag and not tokenizer.decode(ids, skip_special_tokens=True):
             tags[ids[0]] = tag
-    return tags, special.difference(tags)
+    return tags
 
 
-def answer_text(reply: str, *, in_reasoning: bool) -> str | None:
+def _answer_start(reply: str, *, in_reasoning: bool) -> int | None:
     """Skip leading reasoning blocks, returning None if generation stopped inside one.
 
     Qwen3.5+ can open the first block in the prompt. Scan by offset to avoid
@@ -199,7 +197,7 @@ def answer_text(reply: str, *, in_reasoning: bool) -> str | None:
         while start < len(reply) and reply[start].isspace():
             start += 1
         if not in_reasoning and not reply.startswith("<think>", start):
-            return reply[start:] if after_block else reply
+            return start if after_block else 0
         end = reply.find("</think>", start)
         if end == -1:
             return None
@@ -240,7 +238,7 @@ class GRPOTask(TorchTask):
         )
         self.tokenizer = self.engine.tokenizer
         try:
-            self._tags, self._controls = _reasoning_tokens(self.tokenizer)
+            self._tags = _reasoning_tokens(self.tokenizer)
         except Exception:
             self.engine.close()
             raise
@@ -312,38 +310,75 @@ class GRPOTask(TorchTask):
             out.append({"prompt_ids": prompt_ids, "reference": ref, "in_reasoning": in_reasoning})
         return out
 
-    def _reply_text(self, sample: dict[str, Any]) -> str:
-        """Restore hidden reasoning tags while still dropping EOS and other special tokens."""
+    def _reply_text(self, sample: dict[str, Any]) -> tuple[str, list[tuple[int, int]]]:
+        """Restore only hidden reasoning delimiters, recording their character spans."""
         tokens = sample["tokens"]
         if not self._tags or self._tags.keys().isdisjoint(tokens):
-            return sample["text"]
-        return decode_raw(self.tokenizer, [t for t in tokens if t not in self._controls])
+            return sample["text"], []
+        parts = []
+        spans = []
+        start = offset = 0
+        for i, token in enumerate(tokens):
+            if token in self._tags:
+                text = self.tokenizer.decode(tokens[start:i], skip_special_tokens=True)
+                tag = self._tags[token]
+                parts.extend((text, tag))
+                offset += len(text)
+                spans.append((offset, offset + len(tag)))
+                offset += len(tag)
+                start = i + 1
+        parts.append(self.tokenizer.decode(tokens[start:], skip_special_tokens=True))
+        return "".join(parts), spans
+
+    def _trace_text(self, tokens: list[int]) -> str:
+        """Decode a literal trace in one pass so spaces after special tags survive.
+
+        Only explicit trace targets need this path. Ask the tokenizer which
+        controls it hides, including on wrappers without all_special_ids.
+        """
+        decode = self.tokenizer.decode
+        controls = {
+            token for token in set(tokens).difference(self._tags)
+            if not decode([token], skip_special_tokens=True) and decode([token], skip_special_tokens=False)
+        }
+        return decode([token for token in tokens if token not in controls], skip_special_tokens=False)
 
     def _reward(self, item: dict[str, Any], sample: dict[str, Any]) -> float:
-        """Only literal text validators can target a complete reasoning trace."""
         ref = item["reference"]
         opened = item["in_reasoning"]
-        reply = self._reply_text(sample)
-        if self.settings.validator not in PROMPT_ONLY_VALIDATORS and ref and "</think>" in ref:
-            full_trace = ref.lstrip().startswith("<think>")
-            partial_trace = opened and "<think>" not in ref
-            if full_trace or partial_trace:
-                if self.settings.validator in ("exact_match", "contains"):
-                    if opened and full_trace:
-                        reply = "<think>\n" + reply
-                    return float(self.score_fn(reply, ref))
-                ref = answer_text(ref, in_reasoning=partial_trace)
-
-        answer = answer_text(reply, in_reasoning=opened)
-        if answer is None:
+        reply, hidden = self._reply_text(sample)
+        start = _answer_start(reply, in_reasoning=opened)
+        if start is None:
             return 0.0
-        # The sampler normally hides these control tokens. Restore them only
-        # for boundary detection, never as part of an answer-only score.
-        if not opened and not reply.lstrip().startswith("<think>"):
+
+        # As in server evals, leave explicit trace references intact. Only
+        # reconstruct a prompt opener for a reference with a complete block.
+        validator = self.settings.validator
+        if hidden and validator not in PROMPT_ONLY_VALIDATORS and ref and ("<think>" in ref or "</think>" in ref):
+            trace = self._trace_text(sample["tokens"])
+        else:
+            trace = reply
+        if validator not in PROMPT_ONLY_VALIDATORS and ref and "<think>" in ref:
+            if opened and ref.lstrip().startswith("<think>") and "</think>" in ref:
+                trace = "<think>" + ("\n" if ref.lstrip().startswith("<think>\n") else "") + trace
+            return float(self.score_fn(trace, ref))
+
+        # An exact reference can include the generated trace without the
+        # prompt's opening tag. A literal closing tag in an answer is also valid.
+        if validator == "exact_match" and ref and "</think>" in ref and trace.strip() == ref.strip():
+            return 1.0
+
+        if not start:
             answer = sample["text"]
         else:
-            for tag in self._tags.values():
-                answer = answer.replace(tag, "")
+            # Remove only special token spans, preserving tags spelled as ordinary text.
+            parts = []
+            for left, right in hidden:
+                if left >= start:
+                    parts.append(reply[start:left])
+                    start = right
+            parts.append(reply[start:])
+            answer = "".join(parts)
         return float(self.score_fn(answer, ref))
 
     # -- loop protocol ----------------------------------------------------------------------
