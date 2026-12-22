@@ -9534,6 +9534,7 @@ components:
           default: lora
         rank:
           type: integer
+          description: LoRA rank. Inkling 2 Mini supports ranks up to 32.
           minimum: 1
           maximum: 256
           default: 32

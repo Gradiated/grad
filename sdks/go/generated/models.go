@@ -5571,9 +5571,10 @@ type Trainer struct {
 
 // TrainerAdapter Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings.
 type TrainerAdapter struct {
-	Kind  *TrainerAdapterKind `json:"kind,omitempty"`
-	Rank  *int                `json:"rank,omitempty"`
-	Alpha *int                `json:"alpha,omitempty"`
+	Kind *TrainerAdapterKind `json:"kind,omitempty"`
+	// Rank LoRA rank. Inkling 2 Mini supports ranks up to 32.
+	Rank  *int `json:"rank,omitempty"`
+	Alpha *int `json:"alpha,omitempty"`
 	// TrainMultimodalProjector Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false).
 	TrainMultimodalProjector *bool `json:"train_multimodal_projector,omitempty"`
 }

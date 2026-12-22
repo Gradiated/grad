@@ -2749,6 +2749,7 @@ export interface Trainer {
 /** Which weights to update. Language models use LoRA. Encoders update all weights with encoder_full. A trainer from an artifact or checkpoint inherits those settings. */
 export interface TrainerAdapter {
   kind?: "lora" | "encoder_full" | undefined;
+  /** LoRA rank. Inkling 2 Mini supports ranks up to 32. */
   rank?: number | undefined;
   alpha?: number | undefined;
   /** Also attach LoRA adapters to multimodal-to-language projector/merger linear layers while keeping vision/audio encoder backbones frozen (multimodal models only; default false). */
