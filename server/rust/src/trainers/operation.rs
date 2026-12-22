@@ -127,7 +127,12 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Resu
         );
     let document_key = |v: &Value| {
         let s = v.as_str().unwrap_or_default();
-        if plain_bge && s.bytes().all(|b| b == b' ' || b.is_ascii_alphanumeric()) {
+        // Preserve special tokens such as [CLS] and controls BERT drops.
+        if plain_bge
+            && s.bytes().all(|b| {
+                matches!(b, b' ' | b'\t' | b'\n' | b'\r') || (b.is_ascii_graphic() && b != b'[')
+            })
+        {
             s.split_ascii_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -138,7 +143,13 @@ fn encoder_tokens(kind: &str, body: &Value, max: usize, trainer: &Value) -> Resu
     };
     let mut docs = std::collections::HashSet::new();
     let mut count = 0;
-    let text = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    // Python's str.strip also considers the four ASCII separators blank.
+    let text = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            s.chars()
+                .any(|c| !c.is_whitespace() && !matches!(c, '\u{1c}'..='\u{1f}'))
+        })
+    };
     for row in rows {
         if !backward {
             fields(row, &["query", "document"])?;

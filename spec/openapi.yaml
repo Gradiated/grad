@@ -10106,7 +10106,10 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Datum"
-            description: Encoder training requires a query and a positive. Document-only rows are for forward.
+            description: >-
+              Encoder training accepts up to 512 rows. Each row needs a nonblank query and positive and
+              may include up to 32 nonblank negatives. Send at most 1024 texts in total, with at least
+              two distinct documents after tokenization. Document-only rows are for forward.
             not:
               required: [document]
             dependentRequired:
@@ -10555,6 +10558,13 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Datum"
+            description: >-
+              Encoder forward accepts up to 512 rows. Send exactly one nonblank query or document
+              per row. Use forward_backward for positives and negatives.
+            not:
+              anyOf:
+                - required: [positive]
+                - required: [negatives]
           maxItems: 4096
         weights:
           type: string
