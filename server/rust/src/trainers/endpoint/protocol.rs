@@ -64,6 +64,7 @@ pub(super) struct Turn {
     emitted: Vec<String>,
     deferred: Vec<bool>,
     starts_in_think: bool,
+    inkling: bool,
 }
 
 // Normalize compatibility API spellings only. Grad-native requests stay strict.
@@ -159,7 +160,12 @@ impl Turn {
                     .iter()
                     .any(|tag| rev.starts_with(tag))
             });
-        let defer = starts_in_think
+        // Inkling deltas have already lost their channel markers. Only the
+        // final parsed message can separate reasoning from answer text.
+        let inkling = trainer["template_revision"] == "inkling2@1"
+            || trainer["model"] == "thinkingmachines/inkling-2-mini";
+        let defer = inkling
+            || starts_in_think
             || request["stop"]
                 .as_array()
                 .is_some_and(|stops| stops.iter().any(Value::is_string));
@@ -184,6 +190,7 @@ impl Turn {
             emitted: vec![String::new(); n],
             deferred: vec![defer; n],
             starts_in_think,
+            inkling,
         })
     }
 
@@ -202,6 +209,14 @@ impl Turn {
             .enumerate()
         {
             outputs += trajectory::count(&sample["tokens"])?;
+            if self.inkling && (sample["parsed"] == false || !sample["message"].is_object()) {
+                return Err(Problem::new(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid_model_output",
+                    "Invalid model output",
+                    "Could not separate Inkling response channels.",
+                ));
+            }
             let answer = answer::normalize(self, sample);
             let reason = if answer["tool_calls"]
                 .as_array()

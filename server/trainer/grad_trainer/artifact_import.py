@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -446,13 +447,14 @@ def check_lora(root: Path, base: ResolvedModel, config: dict[str, Any]) -> dict[
         encoded = json.dumps(canonical, separators=(",", ":")).encode()
         encoded += b" " * (-len(encoded) % 8)
         path = root / weights
-        temporary = path.with_suffix(".normalized")
-        with path.open("rb") as source, temporary.open("xb") as target:
-            source.seek(int.from_bytes(source.read(8), "little"), 1)
-            target.write(len(encoded).to_bytes(8, "little"))
-            target.write(encoded)
-            shutil.copyfileobj(source, target)
-        temporary.replace(path)
+        with tempfile.TemporaryDirectory(dir=root) as work:
+            temporary = Path(work) / weights
+            with path.open("rb") as source, temporary.open("xb") as target:
+                source.seek(int.from_bytes(source.read(8), "little"), 1)
+                target.write(len(encoded).to_bytes(8, "little"))
+                target.write(encoded)
+                shutil.copyfileobj(source, target)
+            temporary.replace(path)
     cfg.update(base_model_name_or_path=base.repo, revision=base.revision)
     (root / name).write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
     return {"kind": "lora", "rank": rank, "alpha": alpha, "target_modules": sorted(targets)}

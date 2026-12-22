@@ -1,6 +1,10 @@
 use super::*;
 
 fn turn(protocol: Protocol, body: Value) -> Result<Turn> {
+    turn_with_template(protocol, body, "qwen3@3")
+}
+
+fn turn_with_template(protocol: Protocol, body: Value, revision: &str) -> Result<Turn> {
     let grant = Grant {
         ws: "ws".into(),
         trainer: "trainer".into(),
@@ -11,7 +15,7 @@ fn turn(protocol: Protocol, body: Value) -> Result<Turn> {
     };
     Turn::new(
         protocol,
-        &json!({"model":"example","step":12}),
+        &json!({"model":"example","step":12,"template_revision":revision}),
         &grant,
         &body,
         "demo",
@@ -231,4 +235,29 @@ fn effort_survives_continuation_for_both_protocols() {
         body["reasoning_effort"] = json!("invalid");
         assert!(turn(protocol, body).is_err());
     }
+}
+
+#[test]
+fn inkling_stream_defers_unmarked_deltas_until_channels_are_parsed() {
+    let mut t = turn_with_template(
+        Protocol::Chat,
+        json!({"messages":[{"role":"user","content":"q"}],"stream":true}),
+        "inkling2@1",
+    )
+    .unwrap();
+    for text in ["plan", "answer"] {
+        assert!(t.delta(&json!({"index":0,"delta_text":text})).is_empty());
+    }
+    assert!(t.emitted[0].is_empty());
+    let mut group = answer(
+        json!({"content":"answer","reasoning_content":"plan"}),
+        "stop",
+    );
+    let reply = t.finish(&group).unwrap();
+    let message = &reply["choices"][0]["message"];
+    assert_eq!(message["content"], "answer");
+    assert_eq!(message["reasoning_content"], "plan");
+    assert_eq!(t.end(&reply).len(), 2);
+    group["samples"][0]["parsed"] = json!(false);
+    assert!(t.finish(&group).is_err());
 }

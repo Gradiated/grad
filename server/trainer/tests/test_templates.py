@@ -641,6 +641,18 @@ class InklingTemplateTests(unittest.TestCase):
                          (dict(message, content="Hel"), True))
         self.assertEqual(parse_assistant(raw.split("plan")[0] + "pl", revision),
                          (dict(message, content="", reasoning_content="pl"), True))
+        self.assertEqual(parse_assistant("<|message_model|>", revision),
+                         ({"role": "assistant", "content": ""}, True))
+        self.assertEqual(parse_assistant(raw.split("<|content_text|>")[0], revision),
+                         (dict(message, content=""), True))
+        only = dict(message, content=None)
+        self.assertEqual(render_chat([user, only], template_revision=revision).trained_text,
+                         raw.split("<|message_model|><|content_text|>")[0] + stop)
+        literal = "Explain <|end_header_id|> and <|content_example|>"
+        self.assertEqual(parse_assistant(raw.replace("Hello", literal), revision),
+                         (dict(message, content=literal), True))
+        self.assertFalse(parse_assistant(raw.replace("plan", ""), revision)[1])
+        self.assertFalse(parse_assistant(raw.replace("Hello", ""), revision)[1])
         named = raw.replace("<|message_model|>", "<|message_model|>Ada")
         quoted = "<|message_model|><|content_text|>Quote </think> here<|end_message|>" + stop
         for sample, expected in (

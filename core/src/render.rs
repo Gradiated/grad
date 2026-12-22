@@ -341,6 +341,9 @@ impl<'a> Renderer<'a> {
                 || !array(&m["tool_calls"]).is_empty()
                 || !matches!(role, "system" | "assistant" | "user")
                 || !(m["content"].is_string()
+                    || (role == "assistant"
+                        && m["content"].is_null()
+                        && !reasoning(m, "").0.trim().is_empty())
                     || m["content"].as_array().is_some_and(|parts| {
                         parts.iter().all(|part| {
                             matches!(part["type"].as_str(), Some("text" | "input_text"))

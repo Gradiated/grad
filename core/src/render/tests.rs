@@ -214,6 +214,11 @@ fn inkling_text_parts_and_empty_answer_warning() {
             .unwrap()
             .empty_answer
     );
+    messages[0]["content"][0]["type"] = json!("input_text");
+    messages[1] = json!({"role":"assistant","content":null,"reasoning_content":"plan"});
+    crate::media::validate(&json!({"messages":messages}), &recipe, &model).unwrap();
+    let result = renderer.render(array(&messages), &[], true).unwrap();
+    assert!(result.reasoning && !result.empty_answer);
     messages[0]["content"][0]["type"] = json!("image_url");
     assert!(renderer.render(array(&messages), &[], true).is_err());
 }

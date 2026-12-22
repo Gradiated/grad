@@ -301,7 +301,12 @@ def render_chat(
                 and isinstance(part.get("text"), str) for part in content
             )
 
-        if tools or any(m["role"] == "tool" or m.get("tool_calls") or not plain(m.get("content")) for m in messages):
+        def reasoning_only(msg: dict[str, Any]) -> bool:
+            return msg["role"] == "assistant" and msg.get("content") is None and bool(_split_reasoning(msg)[0].strip())
+
+        if tools or any(m["role"] == "tool" or m.get("tool_calls") or not (
+            plain(m.get("content")) or reasoning_only(m)
+        ) for m in messages):
             raise RecipeDataError("Inkling supports plain text messages only.")
         # Inkling generates its own message_model header. The pinned template
         # adds no generation suffix, and controls thinking via the effort level.
@@ -1300,6 +1305,8 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
     answer = ""
     remaining = body
     prefix = "<|message_model|>"
+    if not terminated and body == prefix:
+        return _message(""), True
     name, marker, _ = body.removeprefix(prefix).partition("<|content_")
     if not body.startswith(prefix) or not marker or "<|" in name:
         return _message(body), False
@@ -1309,13 +1316,17 @@ def _parse_inkling(body: str, *, terminated: bool) -> tuple[dict[str, Any], bool
             continue
         # A token limit or user stop can end the final channel before its delimiter.
         value, end, remaining = remaining[len(header):].partition("<|end_message|>")
-        if (terminated and not end) or any(tag in value for tag in ("<|message_", "<|content_", "<|end_")):
+        controls = ("<|message_model|>", "<|message_user|>", "<|message_system|>", "<|message_tool|>",
+                    "<|content_text|>", "<|content_thinking|>", "<|content_model_end_sampling|>")
+        if (terminated and not end) or any(tag in value for tag in controls):
+            return _message(body), False
+        if end and not value and (channel == "thinking" or reasoning):
             return _message(body), False
         if channel == "thinking":
             reasoning = value
         else:
             answer = value
-    if remaining or not body:
+    if remaining and not (not terminated and reasoning and remaining == prefix + name):
         return _message(body), False
     message = _message(answer, reasoning)
     if name:
