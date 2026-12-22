@@ -25,8 +25,8 @@ impl Store {
     }
 
     pub async fn public_catalog(&self, ws: &str) -> Result<Value> {
-        let rows=self.db().await?.query("SELECT DISTINCT p.slug FROM grad_projects p JOIN grad_publications b
-            ON p.id=b.project_id WHERE p.workspace_id=$1 AND b.listed AND b.revoked_at IS NULL ORDER BY p.slug LIMIT 500",&[&ws]).await?;
+        let rows=self.db().await?.query("SELECT DISTINCT CASE WHEN p.name ~ '^[a-z0-9][a-z0-9._-]{0,63}$' AND left(p.name,4)<>'prj_' THEN p.name ELSE p.id END FROM grad_projects p JOIN grad_publications b
+            ON p.id=b.project_id WHERE p.workspace_id=$1 AND b.listed AND b.revoked_at IS NULL ORDER BY 1 LIMIT 500",&[&ws]).await?;
         let data = rows
             .iter()
             .map(|r| r.try_get::<_, String>(0))
@@ -124,7 +124,7 @@ impl Store {
             .await?
             .query(
                 "SELECT b.id FROM grad_publications b JOIN grad_projects p ON p.id=b.project_id
-             WHERE p.workspace_id=$1 AND p.slug=$2 AND b.listed AND b.revoked_at IS NULL
+             WHERE p.workspace_id=$1 AND CASE WHEN left($2,4)='prj_' THEN p.id=$2 ELSE p.name=$2 END AND b.listed AND b.revoked_at IS NULL
              ORDER BY b.created_at DESC LIMIT 100",
                 &[&ws, &slug],
             )

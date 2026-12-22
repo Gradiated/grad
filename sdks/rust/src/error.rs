@@ -193,6 +193,8 @@ pub enum Error {
     PaginationLimit { path: String, pages: usize },
     /// Invalid client configuration (base URL, config file, missing key).
     Config(String),
+    /// A temporary outage prevented the CLI from renewing a login grant.
+    LoginUnavailable,
     /// Invalid argument passed to an SDK call.
     InvalidInput(String),
     /// A router call failed (`Router::select` returns it only with `strict`).
@@ -267,6 +269,7 @@ impl Error {
             Error::PaginationLoop { .. } => "pagination_loop".into(),
             Error::PaginationLimit { .. } => "pagination_limit".into(),
             Error::Config(_) => "config_error".into(),
+            Error::LoginUnavailable => "login_unavailable".into(),
             Error::InvalidInput(_) => "invalid_input".into(),
             Error::Router(_) => "router_error".into(),
             Error::Model(m) => m.code.clone(),
@@ -294,7 +297,7 @@ impl Error {
     /// Whether retrying the same request later could succeed.
     pub fn is_transient(&self) -> bool {
         match self {
-            Error::Connection { .. } | Error::Timeout { .. } => true,
+            Error::Connection { .. } | Error::Timeout { .. } | Error::LoginUnavailable => true,
             Error::RateLimit(_) | Error::Server(_) => true,
             Error::Api(b) => b.status == 408,
             _ => false,
@@ -450,6 +453,7 @@ impl fmt::Display for Error {
                 path, pages
             ),
             Error::Config(msg) => write!(f, "{}", msg),
+            Error::LoginUnavailable => f.write_str(crate::login::ERROR),
             Error::InvalidInput(msg) => write!(f, "{}", msg),
             Error::Io { path, source } => write!(f, "{}: {}", path.display(), source),
         }

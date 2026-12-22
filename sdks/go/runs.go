@@ -64,6 +64,7 @@ func IsTerminal(s RunStatus) bool {
 
 // RunParams describes a training run.
 type RunParams struct {
+	Project string
 	// Dataset is a *Dataset or DatasetName("name").
 	Dataset DatasetRef
 	// Name is the output name; artifacts are versioned under it.
@@ -97,7 +98,7 @@ func (p RunParams) wire() (*generated.PlanRunRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	req := &generated.PlanRunRequest{Dataset: p.Dataset.datasetName(), Name: p.Name, Recipe: spec, MaxCostUSD: optFloat(p.MaxCostUSD)}
+	req := &generated.PlanRunRequest{Dataset: p.Dataset.datasetName(), Project: optString(p.Project), Name: p.Name, Recipe: spec, MaxCostUSD: optFloat(p.MaxCostUSD)}
 	if p.Split != nil {
 		s := p.Split.splitSpec()
 		req.Split = &s

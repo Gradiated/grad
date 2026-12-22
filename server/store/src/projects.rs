@@ -1,53 +1,96 @@
 use crate::{Store, StoreError};
 use serde_json::{json, Value};
 
-type Result<T> = std::result::Result<T, StoreError>;
-
 impl Store {
-    pub async fn projects(&self, ws: &str) -> Result<Value> {
-        let rows = self.db().await?.query(
-            "SELECT to_jsonb(p) || jsonb_build_object('run_count',count(j.id),
-               'active',count(*) FILTER(WHERE j.status IN ('queued','running')),
-               'last_activity',max(j.updated_at))
-             FROM grad_projects p LEFT JOIN grad_jobs j ON j.project_id=p.id
-             AND NOT EXISTS (SELECT 1 FROM grad_trainers t WHERE t.id=j.id AND t.mode='sample')
-             WHERE p.workspace_id=$1 GROUP BY p.id ORDER BY max(j.updated_at) DESC NULLS LAST,p.slug",
-            &[&ws]).await?;
-        let data = rows
-            .iter()
-            .map(|r| r.try_get::<_, Value>(0))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(json!({"data":data}))
+    pub async fn projects(&self, ws: &str, name: Option<&str>) -> Result<Vec<Value>, StoreError> {
+        let db = self.db().await?;
+        let rows = db
+            .query(
+                "SELECT source || jsonb_build_object('id',id,'name',name) FROM grad_projects
+             WHERE workspace_id=$1 AND ($2::text IS NULL OR lower(name)=lower($2)) ORDER BY lower(name)",
+                &[&ws, &name],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
     }
 
     pub async fn create_project(
         &self,
         ws: &str,
-        input: &Value,
+        name: &str,
         key: Option<&str>,
-    ) -> Result<(Value, bool)> {
-        let mut client = self.db().await?;
-        let tx = client.transaction().await?;
-        if let Some(saved) = replay(&tx, ws, key, &json!(["project", input])).await? {
-            return Ok(saved);
-        }
-        let row=tx.query_opt(
-            "INSERT INTO grad_projects AS p(workspace_id,slug,name,origin,repository,directory,git_ref)
-             SELECT $1,d->>'slug',coalesce(d->>'name',d->>'slug'),d->>'origin',d->>'repository',d->>'directory',d->>'git_ref'
-             FROM (SELECT $2::jsonb AS d) v
-             ON CONFLICT(workspace_id,slug) DO UPDATE SET slug=excluded.slug
-             WHERE (p.origin,p.repository,p.directory,p.git_ref) IS NOT DISTINCT FROM
-                   (excluded.origin,excluded.repository,excluded.directory,excluded.git_ref)
-             RETURNING to_jsonb(p)", &[&ws,input]).await?.ok_or(StoreError::Conflict)?;
-        finish(tx, ws, key, row.try_get(0)?).await
+    ) -> Result<Option<(Value, bool)>, StoreError> {
+        self.create_project_with_source(ws, name, key, &json!({}))
+            .await
     }
 
-    pub async fn project_id(&self, ws: &str, reference: &str) -> Result<String> {
+    pub async fn create_project_with_source(
+        &self,
+        ws: &str,
+        name: &str,
+        key: Option<&str>,
+        source: &Value,
+    ) -> Result<Option<(Value, bool)>, StoreError> {
+        let db = self.db().await?;
+        let row = db
+            .query_opt(
+                "INSERT INTO grad_projects(workspace_id,name,idempotency_key,source) VALUES ($1,$2,$3,$4)
+             ON CONFLICT DO NOTHING RETURNING source || jsonb_build_object('id',id,'name',name)",
+                &[&ws, &name, &key, source],
+            )
+            .await?;
+        if let Some(row) = row {
+            return Ok(Some((row.get(0), false)));
+        }
+        if let Some(key) = key {
+            if let Some(row) = db
+                .query_opt(
+                    "SELECT source || jsonb_build_object('id',id,'name',name), source FROM grad_projects
+                 WHERE workspace_id=$1 AND idempotency_key=$2",
+                    &[&ws, &key],
+                )
+                .await?
+            {
+                let prior: Value = row.get(0);
+                if prior["name"] != name || row.get::<_, Value>(1) != *source {
+                    return Err(StoreError::IdempotencyReused);
+                }
+                return Ok(Some((prior, true)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub async fn resolve_project(
+        &self,
+        ws: &str,
+        name: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        let db = self.db().await?;
+        let rows = db
+            .query(
+                "SELECT id FROM grad_projects WHERE workspace_id=$1
+             AND ($2::text IS NULL OR lower(name)=lower($2)) LIMIT 2",
+                &[&ws, &name],
+            )
+            .await?;
+        match rows.as_slice() {
+            [] => Ok(None),
+            [row] => Ok(Some(row.get(0))),
+            _ => Err(StoreError::ProjectRequired),
+        }
+    }
+}
+
+type StoreResult<T> = std::result::Result<T, StoreError>;
+
+impl Store {
+    pub async fn project_id(&self, ws: &str, reference: &str) -> StoreResult<String> {
         let row = self
             .db()
             .await?
             .query_opt(
-                "SELECT id FROM grad_projects WHERE workspace_id=$1 AND (id=$2 OR slug=$2)",
+                "SELECT id FROM grad_projects WHERE workspace_id=$1 AND CASE WHEN left($2,4)='prj_' THEN id=$2 ELSE lower(name)=lower($2) END",
                 &[&ws, &reference],
             )
             .await?
@@ -55,7 +98,12 @@ impl Store {
         Ok(row.try_get(0)?)
     }
 
-    pub async fn project_runs(&self, ws: &str, project: &str, run: Option<&str>) -> Result<Value> {
+    pub async fn project_runs(
+        &self,
+        ws: &str,
+        project: &str,
+        run: Option<&str>,
+    ) -> StoreResult<Value> {
         let id = self.project_id(ws, project).await?;
         let rows = self
             .db()
@@ -72,23 +120,9 @@ impl Store {
 
 pub(crate) async fn record(
     tx: &crate::db::Transaction<'_>,
-    ws: &str,
     id: &str,
     input: &Value,
-) -> Result<()> {
-    if let Some(project) = input["project_id"].as_str() {
-        if tx
-            .execute(
-                "UPDATE grad_jobs SET project_id=$3 WHERE id=$1 AND workspace_id=$2
-          AND EXISTS(SELECT 1 FROM grad_projects WHERE workspace_id=$2 AND id=$3)",
-                &[&id, &ws, &project],
-            )
-            .await?
-            != 1
-        {
-            return Err(StoreError::NotFound);
-        }
-    }
+) -> StoreResult<()> {
     if let Some(launch) = input.get("launch") {
         tx.execute(
             "INSERT INTO grad_run_inputs(job_id,launch) VALUES($1,$2)",
@@ -106,7 +140,7 @@ pub(crate) async fn replay(
     ws: &str,
     key: Option<&str>,
     request: &Value,
-) -> Result<Option<(Value, bool)>> {
+) -> StoreResult<Option<(Value, bool)>> {
     let Some(key) = key else { return Ok(None) };
     let digest = crate::blobs::hash(request.to_string());
     let saved=tx.query_opt("INSERT INTO grad_project_receipts AS r(workspace_id,request_key,request_hash)
@@ -121,7 +155,7 @@ pub(crate) async fn finish(
     ws: &str,
     key: Option<&str>,
     result: Value,
-) -> Result<(Value, bool)> {
+) -> StoreResult<(Value, bool)> {
     if let Some(key) = key {
         tx.execute(
             "UPDATE grad_project_receipts SET result=$3 WHERE workspace_id=$1 AND request_key=$2",

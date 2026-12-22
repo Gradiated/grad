@@ -68,7 +68,7 @@ fn python(script: &Path) -> CliResult<Command> {
     }))
 }
 
-pub fn run(ctx: &super::Ctx, file: &Path, args: &[String], project: Option<String>) -> CliResult {
+pub fn run(ctx: &super::Ctx, project: Option<String>, file: &Path, args: &[String]) -> CliResult {
     if !file.is_file() || file.extension().is_none_or(|ext| ext != "py") {
         return Err(CliError::usage(
             "Expected a Python file. Use grad run train.py or grad runs to manage existing runs.",
@@ -81,8 +81,10 @@ pub fn run(ctx: &super::Ctx, file: &Path, args: &[String], project: Option<Strin
     }
     let script = std::path::absolute(file)?;
     let mut cmd = python(&script)?;
-    if let Some(root) = super::projects::repository::root(script.parent().unwrap())? {
-        cmd.current_dir(&root).env("GRAD_PROJECT_ROOT", root);
+    let explicit = project.is_some();
+    let (root, selected) = super::projects::launch(project, &script)?;
+    if let Some(root) = root.as_ref() {
+        cmd.current_dir(root).env("GRAD_PROJECT_ROOT", root);
     } else {
         cmd.env_remove("GRAD_PROJECT_ROOT");
     }
@@ -91,8 +93,9 @@ pub fn run(ctx: &super::Ctx, file: &Path, args: &[String], project: Option<Strin
     }
     cmd.env("GRAD_LAUNCH_SCRIPT", &script)
         .env("GRAD_LAUNCH_ID", crate::oauth::random_base64url(16));
-    if let Some(project) = project {
-        cmd.env("GRAD_PROJECT", project);
+    if let Some(name) = selected {
+        cmd.env("GRAD_PROJECT_EXPLICIT", if explicit { "1" } else { "0" });
+        cmd.env("GRAD_PROJECT", name);
     }
     cmd.arg(script).args(args);
     // Replace ourselves so signals reach the same process as a direct invocation.

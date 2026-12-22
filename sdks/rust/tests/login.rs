@@ -23,6 +23,23 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
                 .with_header("Location", "/api/v1/credentials/current");
         }
         let auth = r.header("authorization").unwrap_or_default();
+        if r.path() == "/v1/runs/run_retry" {
+            assert_eq!(auth, "Bearer grada_retry");
+            return Reply::json(200, json!({"id":"run_retry","status":"completed"}));
+        }
+        if r.path() == "/v1/artifact-imports/imp_1" {
+            return Reply::json(
+                200,
+                json!({"id":"imp_1","status":"completed","artifact_id":"art_1"}),
+            );
+        }
+        if r.path() == "/v1/artifacts/art_1" {
+            if auth == "Bearer grada_retry" {
+                return Reply::problem(401, "unauthorized", "expired");
+            }
+            assert_eq!(auth, "Bearer grada_recovered");
+            return Reply::json(200, json!({"id":"art_1","name":"model","version":"1"}));
+        }
         record.lock().unwrap().push(auth.to_owned());
         Reply::json(
             if matches!(
@@ -190,7 +207,8 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
     assert_eq!(repeated.models().list().await.unwrap_err().status(), 401);
     fs::write(&state, "outage").unwrap();
     let error = repeated.models().list().await.unwrap_err();
-    assert!(matches!(error, grad::Error::Config(_)));
+    assert!(matches!(error, grad::Error::LoginUnavailable));
+    assert!(error.is_transient());
 
     fs::write(&state, "double").unwrap();
     let twice = Client::new();
@@ -242,12 +260,20 @@ async fn renews_sdk_grant_before_expiry_and_once_on_401() {
 [ "$(dd bs=1 count=1 2>/dev/null)" = '?' ] || exit 1
 printf '+'
 [ "$(cat)" = '!' ] || exit 1
+if [ -f "$XDG_CONFIG_HOME/outage" ]; then
+    rm "$XDG_CONFIG_HOME/outage"
+    exit 6
+fi
 if [ ! -f "$XDG_CONFIG_HOME/attempted" ]; then
     touch "$XDG_CONFIG_HOME/attempted"
     sleep 0.2
     exit 1
 fi
-echo '{"access_token":"grada_retry","expires_in":300}'
+if [ -f "$XDG_CONFIG_HOME/recover" ]; then
+    echo '{"access_token":"grada_recovered","expires_in":300}'
+else
+    echo '{"access_token":"grada_retry","expires_in":300}'
+fi
 "#,
     )
     .unwrap();
@@ -258,8 +284,32 @@ echo '{"access_token":"grada_retry","expires_in":300}'
     let isolated = Client::builder().ignore_env(true).build().unwrap();
     let models = isolated.models();
     let (first, second) = tokio::join!(models.list(), models.list());
-    assert!(first.is_err() && second.is_err());
+    assert!(!first.unwrap_err().is_transient());
+    assert!(!second.unwrap_err().is_transient());
     models.list().await.unwrap();
+
+    fs::write(home.join("outage"), "").unwrap();
+    let wait = grad::WaitOptions {
+        interval: std::time::Duration::from_millis(5),
+        timeout: Some(std::time::Duration::from_secs(5)),
+        max_transient_errors: 1,
+        ..Default::default()
+    };
+    let polling = Client::builder().ignore_env(true).build().unwrap();
+    let run = polling.runs().wait("run_retry", &wait).await.unwrap();
+    assert_eq!(run.id, "run_retry");
+    assert_eq!(server.count("GET", "/v1/runs/run_retry"), 1);
+
+    fs::write(home.join("outage"), "").unwrap();
+    fs::write(home.join("recover"), "").unwrap();
+    let artifact = polling
+        .artifacts()
+        .wait_import("imp_1", &wait)
+        .await
+        .unwrap();
+    assert_eq!(artifact.id, "art_1");
+    assert_eq!(server.count("GET", "/v1/artifact-imports/imp_1"), 1);
+    assert_eq!(server.count("GET", "/v1/artifacts/art_1"), 2);
 
     fs::remove_dir_all(home).unwrap();
     assert_eq!(

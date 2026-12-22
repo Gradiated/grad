@@ -1,6 +1,7 @@
 # Projects and checkpoint forks
 
-A project is a directory of Python code. A repository can contain many projects.
+A workspace project groups runs and trainers in Grad. You can link a directory
+to a project by name. A repository can contain many such directories.
 Commit a small `grad.toml` where each starts.
 
 ```toml
@@ -8,8 +9,7 @@ Commit a small `grad.toml` where each starts.
 name = "reasoning"
 ```
 
-A plain script also works. On the first SDK training request under `grad run`,
-Grad can derive the name from its directory. Discovery starts at the entrypoint,
+A plain script also works. Discovery starts at the entrypoint,
 walks to the nearest manifest or association, and stops at the Git boundary.
 Use ordinary Python imports for shared code. No experiment registry is involved.
 
@@ -23,26 +23,31 @@ GitHub fork or upstream remote. For projects using other relative imports or
 submodules, clone the full repository with Git instead.
 
 ```sh
-grad projects list
+grad projects list --local
+grad projects create reasoning
 grad run reasoning/train.py
 cd reasoning
-grad projects list --workspace
+grad projects list
 grad runs list
-grad runs list --all
+grad runs list --all-projects
+grad runs list .  # exported records on disk
 grad runs compare baseline group-8
 grad runs compare main:baseline HEAD:group-8
 ```
 
-Use `grad run --project SLUG train.py` to override the destination for one launch.
-Options after the filename belong to the script. The Python SDK honors its
-explicit project argument, then GRAD_PROJECT, then the generated association,
-then a unique accessible repository/path match or a new project. Project links
-carry a server URL, workspace ID and project ID. Use `grad unlink` to remove one
-and `grad link --project SLUG` to select an existing destination. Git origin
-metadata never grants read or write access to a repository. Ambiguous matches
-require explicit selection. Never commit `.grad/`.
+Use `grad run --project NAME train.py` to override the destination for one launch.
+Options after the filename belong to the script. Use `grad projects link NAME`
+to write the workspace project name to `grad.toml`. An explicit SDK project ID
+takes precedence over a name. The CLI uses the flag, then `GRAD_PROJECT`, then
+a workspace-bound link or the nearest manifest. Without a selection Grad uses
+the only project, seeds an empty workspace on the first successful submission,
+or asks you to choose when several projects exist.
 
-Clients without a project continue using their workspace's default project.
+For checkpoint workflows, `grad link --project NAME` and `client.projects.current()`
+can also pin the server, workspace and project ID in `.grad/project.json`.
+Use `grad unlink` to remove that private binding. It leaves `grad.toml` intact.
+Git origin metadata never grants access to a repository. Never commit `.grad/`.
+
 A script can start several trainers, each with a separate run ID and cost cap.
 The CLI supplies a launch ID and entrypoint. A driver can record additional
 settings and input digests in the private launch, including a bounded UTF-8
@@ -149,8 +154,9 @@ explicitly depends on that public link. A private child grants no parent rights.
 
 For a self-hosted upgrade, apply migrations 0043–0046 using the normal server
 migrator before using the new clients. Plan for the historical jobs update and
-constraint validation on large installations. The trigger assigns defaults for
-older writers. Index creation runs concurrently. Roll back clients and server
+constraint validation on large installations. Migrations 0043 and 0044 provide
+workspace membership and its index. Migrations 0045 and 0046 add launch inputs
+and publication grants. Upgrade all writers before adding a second project. Roll back clients and server
 first, retain the additive tables and trigger, and keep published object data.
 Revoke outstanding links before removing public routes. Do not drop project
 or grant data during a rolling rollback.

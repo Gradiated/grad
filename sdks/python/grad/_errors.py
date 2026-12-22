@@ -34,6 +34,7 @@ __all__ = [
     "GradAPIError",
     "GradApiError",
     "GradConfigError",
+    "LoginUnavailable",
     "GradError",
     "ImportFailedError",
     "InferenceUnavailableError",
@@ -90,6 +91,13 @@ class GradError(Exception):
 
 class GradConfigError(GradError, ValueError):
     """The client is misconfigured (missing API key, malformed base URL or config file)."""
+
+
+class LoginUnavailable(GradConfigError):
+    """The CLI could not renew a grant due to a temporary outage."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="login_unavailable")
 
 
 class NotAvailableInV0Error(GradError, NotImplementedError):

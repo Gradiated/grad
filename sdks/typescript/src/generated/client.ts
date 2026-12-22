@@ -63,7 +63,9 @@ import type {
   PostEvalOutputsResponse,
   PostEvalScoresRequest,
   PostEvalScoresResponse,
+  Project,
   ProjectExecution,
+  ProjectList,
   PromoteCheckpointRequest,
   PromoteModelVersion,
   PublishModelVersion,
@@ -75,6 +77,7 @@ import type {
   RunCounts,
   RunEventsPage,
   RunExamplesPage,
+  RunProject,
   SampleRequest,
   SaveStateRequest,
   ScoreDatasetRequest,
@@ -91,7 +94,6 @@ import type {
   TrainerOp,
   TrainerRenderRequest,
   TrainerSessionsResponse,
-  TrainingProject,
   UpdateCheckpointRequest,
   UpdateIntegrationRequest,
   UpdateSourceRequest,
@@ -111,7 +113,7 @@ export const CODEC: CodecTable = {
   "ArtifactDownloadUrl": { o: [["expiresAt", "expires_at", 0], ["sizeBytes", "size_bytes", 0]] },
   "ArtifactImport": { o: [["workspaceId", "workspace_id", 0], ["baseModel", "base_model", 0], ["source", "source", { o: [["uploadId", "upload_id", 0]] }], ["artifactId", "artifact_id", 0], ["errorCode", "error_code", 0], ["createdAt", "created_at", 0], ["updatedAt", "updated_at", 0]] },
   "ArtifactImportSource": { u: { o: { o: [["uploadId", "upload_id", 0]] } } },
-  "ArtifactProvenance": { o: [["runId", "run_id", 0], ["trainerId", "trainer_id", 0]] },
+  "ArtifactProvenance": { o: [["sourceProjectId", "source_project_id", 0], ["runId", "run_id", 0], ["trainerId", "trainer_id", 0]] },
   "AttemptEvent": { o: [["runId", "run_id", 0], ["resumeStep", "resume_step", 0], ["maxAttempts", "max_attempts", 0]] },
   "BaseArtifact": { o: [["recipeKind", "recipe_kind", 0]] },
   "ChatMessage": { o: [["reasoningContent", "reasoning_content", 0], ["toolCalls", "tool_calls", 0], ["toolCallId", "tool_call_id", 0]] },
@@ -193,7 +195,9 @@ export const CODEC: CodecTable = {
   "PostEvalScoresRequest": { o: [["scores", "scores", { a: { o: [["outputId", "output_id", 0]] } }]] },
   "PostEvalScoresResponse": { o: [["pendingLocalScores", "pending_local_scores", 0]] },
   "PpoLoss": { o: [["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0]] },
+  "Project": { o: [["gitRef", "git_ref", 0]] },
   "ProjectExecution": { o: [["projectId", "project_id", 0], ["totalSteps", "total_steps", 0], ["parentArtifact", "parent_artifact", 0], ["parentId", "parent_id", 0], ["finalArtifact", "final_artifact", 0], ["parentPublication", "parent_publication", 0], ["parentProjectId", "parent_project_id", 0], ["parentStep", "parent_step", 0], ["parentCheckpoint", "parent_checkpoint", 0], ["costUsd", "cost_usd", 0], ["createdAt", "created_at", 0], ["finishedAt", "finished_at", 0]] },
+  "ProjectList": { o: [["matchedName", "matched_name", 0], ["projects", "projects", { a: "Project" }]] },
   "PromoteModelVersion": { o: [["versionId", "version_id", 0]] },
   "PushDatasetRequest": { o: [["records", "records", { a: "DatasetRecord" }], ["uploadId", "upload_id", 0]] },
   "RecipeSpec": { o: [["adapter", "adapter", "AdapterSpec"], ["lrScale", "lr_scale", 0], ["batchSize", "batch_size", 0], ["trainOn", "train_on", 0], ["preserveThinking", "preserve_thinking", 0], ["reasoningEffort", "reasoning_effort", 0], ["checkpointTtlDays", "checkpoint_ttl_days", 0], ["maxQualityDrop", "max_quality_drop", 0], ["scoreRange", "score_range", 0], ["contextText", "context_text", 0], ["numTokens", "num_tokens", 0], ["rollout", "rollout", "RolloutSpec"], ["optimizer", "optimizer", "OptimizerSpec"], ["evalEvery", "eval_every", 0], ["loss", "loss", "LossSpec"], ["matryoshkaDims", "matryoshka_dims", 0], ["queryPrefix", "query_prefix", 0], ["docPrefix", "doc_prefix", 0], ["maxSeqLen", "max_seq_len", 0], ["maxNewTokens", "max_new_tokens", 0], ["slotToken", "slot_token", 0], ["validatorPattern", "validator_pattern", 0], ["systemPrompt", "system_prompt", 0], ["groupSize", "group_size", 0], ["maxTokens", "max_tokens", 0], ["klCoef", "kl_coef", 0], ["clipLow", "clip_low", 0], ["clipHigh", "clip_high", 0], ["skipZeroVar", "skip_zero_var", 0], ["maxSteps", "max_steps", 0], ["loggers", "loggers", { a: "LoggerSpec" }]] },
@@ -255,7 +259,6 @@ export const CODEC: CodecTable = {
   "TrainerSessionTrajectory": { o: [["rolloutId", "rollout_id", 0], ["sessionId", "session_id", 0], ["segments", "segments", { a: "TrainerSessionSegment" }], ["finishReason", "finish_reason", 0], ["usage", "usage", { o: [["promptTokens", "prompt_tokens", 0], ["completionTokens", "completion_tokens", 0], ["costUsd", "cost_usd", 0]] }]] },
   "TrainerSessionsResponse": { o: [["data", "data", { a: "TrainerSessionTrajectory" }]] },
   "TrainerUsage": { o: [["costUsd", "cost_usd", 0], ["promptTokens", "prompt_tokens", 0], ["sampledTokens", "sampled_tokens", 0]] },
-  "TrainingProject": { o: [["workspaceId", "workspace_id", 0], ["runCount", "run_count", 0], ["lastActivity", "last_activity", 0], ["gitRef", "git_ref", 0]] },
   "TrajectoryInput": { o: [["messages", "messages", { a: "ChatMessage" }]] },
   "TrajectoryOutput": { o: [["turns", "turns", { a: "ChatMessage" }]] },
   "UpdateCheckpointRequest": { o: [["ttlS", "ttl_s", 0]] },
@@ -523,9 +526,10 @@ export type ListProjectRunsResponse = {
   data: Array<ProjectExecution>;
 };
 
-export type ListProjectsResponse = {
-  data: Array<TrainingProject>;
-};
+export interface ListProjectsParams {
+  /** Match a project name using workspace name comparison rules. */
+  name?: string | undefined;
+}
 
 export type ListPublicProjectsResponse = Record<string, unknown>;
 
@@ -580,6 +584,8 @@ export interface ListRunMetricsParams {
 }
 
 export interface ListRunsParams {
+  /** Restrict results to this project ID before pagination. */
+  projectId?: string | undefined;
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
   cursor?: string | undefined;
@@ -633,6 +639,8 @@ export type ListTrainerSnapshotsResponse = {
 };
 
 export interface ListTrainersParams {
+  /** Restrict results to this project ID before pagination. */
+  projectId?: string | undefined;
   /** Page size (default 50). Values above 200 are clamped to 200. */
   limit?: number | undefined;
   cursor?: string | undefined;
@@ -890,13 +898,13 @@ export class ApiClient {
   }
 
   /**
-   * Create a workspace project or return the existing project with matching origin
+   * Create a workspace project
    *
    * `POST /v1/projects`
    */
-  async createProject(body: CreateProjectRequest, options?: RequestOptions): Promise<TrainingProject> {
+  async createProject(body: CreateProjectRequest, options?: RequestOptions): Promise<Project> {
     const data = await this.transport.json({ method: "POST", path: `/v1/projects`, json: convertKeys(CODEC, "CreateProjectRequest", body, "encode"), idempotent: true }, options);
-    return convertKeys(CODEC, "TrainingProject", data, "decode") as TrainingProject;
+    return convertKeys(CODEC, "Project", data, "decode") as Project;
   }
 
   /**
@@ -1416,17 +1424,17 @@ export class ApiClient {
   }
 
   /**
-   * List projects in this workspace with counts excluding sample-only trainers
+   * List projects in this workspace
    *
    * `GET /v1/projects`
    */
-  async listProjects(options?: RequestOptions): Promise<ListProjectsResponse> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/projects` }, options);
-    return convertKeys(CODEC, { o: [["data", "data", { a: "TrainingProject" }]] }, data, "decode") as ListProjectsResponse;
+  async listProjects(params?: ListProjectsParams, options?: RequestOptions): Promise<ProjectList> {
+    const data = await this.transport.json({ method: "GET", path: `/v1/projects`, query: [["name", params?.name]] }, options);
+    return convertKeys(CODEC, "ProjectList", data, "decode") as ProjectList;
   }
 
   /**
-   * Discover project slugs with listed publications
+   * Discover projects with listed publications
    *
    * `GET /v1/public-projects/{owner}`
    */
@@ -1508,7 +1516,7 @@ export class ApiClient {
    * `GET /v1/runs`
    */
   async listRuns(params?: ListRunsParams, options?: RequestOptions): Promise<ListRunsResponse> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/runs`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["status", params?.status], ["q", params?.q]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/runs`, query: [["project_id", params?.projectId], ["limit", params?.limit], ["cursor", params?.cursor], ["status", params?.status], ["q", params?.q]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "Run" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListRunsResponse;
   }
 
@@ -1558,7 +1566,7 @@ export class ApiClient {
    * `GET /v1/trainers`
    */
   async listTrainers(params?: ListTrainersParams, options?: RequestOptions): Promise<ListTrainersResponse> {
-    const data = await this.transport.json({ method: "GET", path: `/v1/trainers`, query: [["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q]] }, options);
+    const data = await this.transport.json({ method: "GET", path: `/v1/trainers`, query: [["project_id", params?.projectId], ["limit", params?.limit], ["cursor", params?.cursor], ["q", params?.q]] }, options);
     return convertKeys(CODEC, { o: [["data", "data", { a: "Trainer" }], ["nextCursor", "next_cursor", 0]] }, data, "decode") as ListTrainersResponse;
   }
 
@@ -1580,6 +1588,16 @@ export class ApiClient {
   async logTrainerMetrics(id: string, body: LogTrainerMetricsRequest, options?: RequestOptions): Promise<TrainerMetricPoint> {
     const data = await this.transport.json({ method: "POST", path: `/v1/trainers/${encodePathParam(id, "id")}/metrics`, json: body, idempotent: true }, options);
     return data as TrainerMetricPoint;
+  }
+
+  /**
+   * Move a managed run or interactive trainer to a named workspace project
+   *
+   * `PUT /v1/run-projects/{id}`
+   */
+  async moveRunToProject(id: string, body: RunProject, options?: RequestOptions): Promise<RunProject> {
+    const data = await this.transport.json({ method: "PUT", path: `/v1/run-projects/${encodePathParam(id, "id")}`, json: body }, options);
+    return data as RunProject;
   }
 
   /**

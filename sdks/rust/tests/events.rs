@@ -134,6 +134,80 @@ async fn follows_typed_events_and_reconnects_without_repeats() {
     assert_eq!(run.phase, Some(RunPhase::Queued));
 }
 
+#[test]
+fn stopping_does_not_lock_a_resumed_snapshot_in_a_terminal_state() {
+    let mut run = Run {
+        status: RunStatus::Running,
+        ..Run::default()
+    };
+    for (phase, expected) in [
+        (RunPhase::Stopping, RunStatus::Running),
+        (RunPhase::Queued, RunStatus::Queued),
+        (RunPhase::Starting, RunStatus::Running),
+    ] {
+        RunEvent::Phase(PhaseEvent {
+            phase: phase.clone(),
+            ..PhaseEvent::default()
+        })
+        .apply(&mut run);
+        assert_eq!(run.phase, Some(phase));
+        assert_eq!(run.status, expected);
+    }
+}
+
+#[tokio::test]
+async fn stale_completion_snapshot_falls_back_to_polling() {
+    let mut done = page()["data"].as_array().unwrap().last().unwrap().clone();
+    let run = done["run"].clone();
+    done["run"]["status"] = json!("running");
+    let srv = MockServer::start(move |req| {
+        if req.path().ends_with("/events") {
+            stream(format!("event: completed\ndata: {done}\n\n"))
+        } else {
+            Reply::json(200, run.clone())
+        }
+    });
+    let mut received = false;
+    let run = client(&srv.url)
+        .runs()
+        .wait_with_events(
+            "run_1",
+            &WaitOptions::default().timeout(Duration::from_secs(3)),
+            |ev| {
+                received = matches!(ev, RunEvent::Completed(_));
+            },
+        )
+        .await
+        .unwrap();
+    assert!(received);
+    assert_eq!(run.status, RunStatus::Completed);
+    assert_eq!(srv.count("GET", "/v1/runs/run_1"), 1);
+}
+
+#[tokio::test]
+async fn event_timeout_keeps_the_last_phase_without_an_extra_request() {
+    for (phase, expected) in [("queued", "queued"), ("stopping", "cancelled")] {
+        let srv = MockServer::start(move |_| {
+            stream(
+                blocks()[..2]
+                    .concat()
+                    .replace(r#""queued""#, &format!(r#""{phase}""#)),
+            )
+        });
+        let err = client(&srv.url)
+            .runs()
+            .wait_with_events(
+                "run_1",
+                &WaitOptions::default().timeout(Duration::from_millis(500)),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::WaitTimeout { status, .. } if status == expected));
+        assert_eq!(srv.count("GET", "/v1/runs/run_1"), 0);
+    }
+}
+
 #[tokio::test]
 async fn gives_up_after_its_reconnect_budget_in_a_row() {
     let (all, conns) = (blocks(), Arc::new(AtomicUsize::new(0)));

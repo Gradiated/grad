@@ -32,7 +32,7 @@ class NegativeCrossEntropy(losses.CustomLoss):
         return total / torch.stack([w.sum() for w in out.weights]).sum()
 
 
-class TrainerLiveTests(_LiveCase):
+class CheckpointForkLiveTests(_LiveCase):
     worker = "torch"
 
     def test_checkpoint_children_reproduce_or_diverge_without_replaying_prefix(self) -> None:
@@ -49,6 +49,7 @@ class TrainerLiveTests(_LiveCase):
                 projects = list(pool.map(lambda _: client.projects.create("demo", repository="org/repo", directory="examples/demo"), range(4)))
             project = projects[0]["id"]
             self.assertEqual({row["id"] for row in projects}, {project})
+            client.projects.create("Second project")
             launch = {"id": "test-launch", "files": {"train.py": "print('private')"}}
             with client.trainers.create(LLM, max_cost_usd=1, adapter=grad.adapters.LoRA(4, alpha=8), project_id=project, launch=launch) as parent:
                 self.assertEqual(parent.project_id, project)
@@ -128,7 +129,7 @@ class TrainerLiveTests(_LiveCase):
                     self.assertAlmostEqual(clone.forward(rows).result().loss, uninterrupted, places=6)
             ids = {parent.id}
             for batch in (rows[1:2], rows[:1]):
-                with client.trainers.resume(saved, max_cost_usd=0.5) as child:
+                with client.trainers.resume(saved, max_cost_usd=0.5, project_id=project) as child:
                     self.assertNotIn(child.id, ids)
                     ids.add(child.id)
                     self.assertEqual(child.step, 1)
@@ -142,9 +143,13 @@ class TrainerLiveTests(_LiveCase):
                         self.assertNotAlmostEqual(result, uninterrupted, places=6)
             self.assertEqual(parent.usage().tokens, billed)
             self.assertEqual(client.trainers.get(parent.id).step, 2)
-            children = [r for r in client.projects.runs("default") if r["parent_id"] == parent.id]
+            children = [r for r in client.projects.runs(project) if r["parent_id"] == parent.id]
             self.assertEqual({r["id"] for r in children}, ids - {parent.id})
             self.assertTrue(all(r["parent_step"] == 1 and r["parent_project_id"] == project for r in children))
+
+
+class TrainerLiveTests(_LiveCase):
+    worker = "torch"
 
     def test_encoder_loop(self) -> None:
         client = Grad()

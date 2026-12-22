@@ -1,6 +1,9 @@
 //! Project selection and free, non-executing source checkout.
 pub(crate) mod cache;
 mod fork;
+mod workspace;
+pub(super) use workspace::launch;
+pub use workspace::{execute, listing_project_id, listing_selection, selection, submission};
 pub(super) mod repository;
 use super::Ctx;
 use crate::output::{CliError, CliResult};
@@ -78,21 +81,32 @@ async fn scoped(ctx: &Ctx, v: &Value) -> CliResult {
     }
     Ok(())
 }
-pub async fn selection(ctx: &Ctx, project: Option<String>) -> CliResult<Option<String>> {
-    if let Some(target) = project.or_else(|| std::env::var("GRAD_PROJECT").ok()) {
-        return Ok(Some(target));
+async fn record_selection(ctx: &Ctx, project: Option<String>, offline: bool) -> CliResult<String> {
+    if let Some(target) = project.or_else(|| {
+        std::env::var("GRAD_PROJECT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }) {
+        return workspace::name(&target);
     }
     if let Some(link) = read("project.json")? {
         scoped(ctx, &link).await?;
         return link["project_id"]
             .as_str()
-            .map(|s| Some(s.into()))
+            .map(String::from)
             .ok_or_else(|| CliError::usage("Invalid project association."));
     }
-    if repository::name()?.is_some() || repository::here()?.join("runs").is_dir() {
-        return Ok(Some(".".into()));
+    if offline && repository::here()?.join("runs").is_dir() {
+        return Ok(".".into());
     }
-    Ok(None)
+    if let Some(name) = selection(None, None)? {
+        return Ok(name);
+    }
+    let index = ctx.client().await?.projects().list().await?;
+    match index.projects.as_slice() {
+        [one] => Ok(one.id.clone()),
+        _ => Err(CliError::usage("Select a project with --project NAME.")),
+    }
 }
 pub async fn link(ctx: &Ctx, project: Option<String>) -> CliResult {
     if read("project.json")?.is_some() {
@@ -110,18 +124,17 @@ pub async fn link(ctx: &Ctx, project: Option<String>) -> CliResult {
                 .and_then(|d| d.file_name().map(|s| s.to_string_lossy().to_lowercase()))
                 .unwrap_or_default()
         });
-    let p = match items(&c.projects().await?)?
-        .into_iter()
-        .find(|p| p["slug"] == slug || p["id"] == slug)
-    {
-        Some(p) => p,
-        None => c.create_project(&slug).await?,
+    let index = c.projects().list_named(Some(&slug)).await?;
+    let p = if index.projects.is_empty() {
+        c.projects().create(&slug).await?
+    } else {
+        workspace::resolve(&index, &slug)?
     };
-    let value = json!({"workspace_id":ws,"base_url":c.base_url().trim_end_matches('/'),"project_id":p["id"],"slug":p["slug"]});
-    repository::init(&dir, &label(&p["slug"]))?;
+    let value = json!({"workspace_id":ws,"base_url":c.base_url().trim_end_matches('/'),"project_id":p.id,"name":p.name});
+    repository::init(&dir, &p.name)?;
     save_new(&state(&dir)?.join("project.json"), &value)?;
     ctx.out
-        .line(format!("Linked project {}", label(&p["slug"])));
+        .line(format!("Linked project {}", label(&value["name"])));
     ctx.out.done(&value)
 }
 pub fn unlink(ctx: &Ctx) -> CliResult {
@@ -136,40 +149,22 @@ pub fn unlink(ctx: &Ctx) -> CliResult {
     ctx.out.line("Unlinked this directory.");
     ctx.out.done(&json!({"linked":false}))
 }
-pub async fn list(ctx: &Ctx, workspace: bool) -> CliResult {
-    if !workspace {
-        let rows = repository::discover()?;
-        ctx.out.table(
-            &["PROJECT", "DIRECTORY", "RUNS"],
-            rows.iter()
-                .map(|p| {
-                    vec![
-                        label(&p["name"]),
-                        label(&p["directory"]),
-                        label(&p["run_count"]),
-                    ]
-                })
-                .collect(),
-        );
-        ctx.out.line(format!("{} projects", rows.len()));
-        return ctx.out.done(&json!({"data":rows}));
-    }
-    let value = ctx.client().await?.projects().await?;
+fn local_list(ctx: &Ctx) -> CliResult {
+    let rows = repository::discover()?;
     ctx.out.table(
-        &["PROJECT", "RUNS", "ACTIVE", "SOURCE"],
-        items(&value)?
-            .iter()
+        &["PROJECT", "DIRECTORY", "RUNS"],
+        rows.iter()
             .map(|p| {
                 vec![
-                    label(&p["slug"]),
+                    label(&p["name"]),
+                    label(&p["directory"]),
                     label(&p["run_count"]),
-                    label(&p["active"]),
-                    label(&p["origin"]),
                 ]
             })
             .collect(),
     );
-    ctx.out.done(&value)
+    ctx.out.line(format!("{} projects", rows.len()));
+    ctx.out.done(&json!({"data":rows}))
 }
 fn valid(part: &str) -> bool {
     !part.is_empty()
@@ -345,9 +340,7 @@ pub async fn compare(
     let target = if git_only {
         ".".into()
     } else {
-        selection(ctx, project)
-            .await?
-            .unwrap_or_else(|| "default".into())
+        record_selection(ctx, project, true).await?
     };
     let data = if git_only {
         vec![]

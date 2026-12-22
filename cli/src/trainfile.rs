@@ -403,6 +403,7 @@ pub fn build_request(rf: RunFile) -> CliResult<PlanRunRequest> {
         }
     };
     Ok(PlanRunRequest {
+        project: None,
         dataset,
         name,
         recipe,

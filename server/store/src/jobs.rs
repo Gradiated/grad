@@ -215,14 +215,15 @@ impl Store {
             .as_f64()
             .ok_or(StoreError::InvalidRecord)?;
         let memory = plan["min_gpu_memory_gb"].as_f64();
+        let project = plan["project_id"].as_str();
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let id = new_id("run");
         let inserted = tx.execute(
-            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'train','queued',$6,$7,$3,$4,now(),now(),$5)
+            "INSERT INTO grad_jobs(id,workspace_id,kind,status,max_attempts,payload,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb,project_id)
+            VALUES ($1,$2,'train','queued',$6,$7,$3,$4,now(),now(),$5,$8)
             ON CONFLICT (workspace_id, idempotency_key) DO NOTHING",
-            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts,&payload]).await?;
+            &[&id,&workspace,&idempotency_key,&fingerprint,&memory,&self.policy.max_attempts,&payload,&project]).await?;
         if inserted == 0 {
             tx.rollback().await?;
             drop(client);
@@ -247,7 +248,7 @@ impl Store {
                 config["label_eval_id"] = json!(label_id);
             }
             self.check_admission(&tx, workspace, "train").await?;
-            crate::projects::record(&tx, workspace, &id, plan).await?;
+            crate::projects::record(&tx, &id, plan).await?;
             let created = tx.execute(
                 "INSERT INTO grad_runs (id,name,dataset_id,dataset_name,dataset_version,recipe_kind,resolved_config,max_cost_usd,price_per_million_tokens,total_steps,price_version)
                  SELECT $1,$2,id,name,$4,$5,$6,$7,$8,$9,$11 FROM grad_datasets WHERE id=$3 AND workspace_id=$10 AND ready_version >= $4",

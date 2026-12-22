@@ -16,6 +16,7 @@ mod login;
 #[rustfmt::skip]
 pub mod generated;
 pub mod models;
+pub mod projects;
 pub mod recipes;
 mod resources;
 pub mod router_input;
@@ -28,7 +29,6 @@ pub mod usage;
 mod util;
 
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -160,7 +160,8 @@ impl ClientBuilder {
     {
         self.token_refresher = Some(transport::TokenRefresher {
             refresh: Arc::new(move |force, current| {
-                Box::pin(refresher(force, current)) as Pin<Box<dyn Future<Output = _> + Send>>
+                let future = refresher(force, current);
+                Box::pin(async move { future.await.map_err(Error::Config) })
             }),
             reject_sdk_grant: None,
         });
@@ -473,19 +474,6 @@ impl Client {
                 "/v1/checkpoints/{}/state",
                 util::encode_segment(id)
             )))
-            .await
-    }
-
-    /// Create a project or resolve the same slug and origin.
-    pub async fn create_project(&self, slug: &str) -> Result<serde_json::Value> {
-        self.transport
-            .json(transport::Req::post("/v1/projects").json(serde_json::json!({"slug":slug})))
-            .await
-    }
-
-    pub async fn projects(&self) -> Result<serde_json::Value> {
-        self.transport
-            .json(transport::Req::get("/v1/projects"))
             .await
     }
 

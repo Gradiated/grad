@@ -175,7 +175,13 @@ async fn exercise(url: String) {
     let mut quantized = request.clone();
     quantized["recipe"]["adapter"] = json!({"kind":"lora","quantization":"nf4"});
     reject_managed_nf4(&api, &quantized).await;
+    let before = api.get("/v1/projects").await;
+    assert_eq!(before["projects"], json!([]));
+    let mut scoped = request.clone();
+    scoped["project"] = json!("missing");
+    api.post("/v1/runs/plan", &scoped, 422).await;
     let plan = api.post("/v1/runs/plan", &request, 200).await;
+    assert_eq!(api.get("/v1/projects").await, before);
     let run = api.post("/v1/runs", &request, 202).await;
     assert_eq!(run["resolved_config"], plan["resolved_config"]);
     let path = format!("/v1/runs/{}", run["id"].as_str().unwrap());
@@ -240,12 +246,156 @@ async fn exercise(url: String) {
         )
         .await
         .unwrap();
+    let interactive = json!({"model":"test/tiny-qwen3","max_cost_usd":1.0,"project":null});
+    let submit_trainer = || {
+        api.request(Method::POST, "/v1/trainers")
+            .header("Idempotency-Key", "interactive-project")
+            .json(&interactive)
+    };
+    let trainer = data(submit_trainer(), 202).await;
+    assert_eq!(trainer["project_id"], run["project_id"]);
+    let seed = api.get("/v1/projects").await["projects"][0].clone();
+    assert_eq!(seed["name"], "Default project");
+    assert_eq!(run["project_id"], seed["id"]);
+    let mut invalid = request.clone();
+    invalid["project"] = json!(17);
+    api.post("/v1/runs", &invalid, 422).await;
+    let create = || {
+        api.request(Method::POST, "/v1/projects")
+            .header("idempotency-key", "create-ablation")
+            .json(&json!({"name":"Ablation"}))
+    };
+    let created = create().send().await.unwrap();
+    assert_eq!(created.status(), 201);
+    assert!(!created.headers().contains_key("idempotent-replayed"));
+    let second = created.json::<Value>().await.unwrap();
+    let replay = create().send().await.unwrap();
+    assert_eq!(replay.status(), 201);
+    assert_eq!(replay.headers()["idempotent-replayed"], "true");
+    assert_eq!(replay.json::<Value>().await.unwrap(), second);
+    assert_eq!(
+        api.get("/v1/projects?name=ABLATION").await["projects"],
+        json!([second])
+    );
+    assert_eq!(
+        api.get("/v1/projects?name=unknown").await["projects"],
+        json!([])
+    );
+    api.post("/v1/projects", &json!({"name":"line\u{2028}break"}), 422)
+        .await;
+    assert_eq!(
+        api.get("/v1/projects?name=ABLATION").await["matched_name"],
+        "ABLATION"
+    );
+    api.post("/v1/projects", &json!({"name":"ablation"}), 409)
+        .await;
+    let missing = api.post("/v1/runs/plan", &request, 422).await;
+    assert!(missing["detail"]
+        .as_str()
+        .unwrap()
+        .contains("project field"));
+    scoped["project"] = Value::Null;
+    api.post("/v1/runs/plan", &scoped, 422).await;
+    scoped["project"] = json!("Ablation");
+    api.post("/v1/runs/plan", &scoped, 200).await;
+    let mut by_id = scoped.clone();
+    by_id["project_id"] = second["id"].clone();
+    api.post("/v1/runs/plan", &by_id, 422).await;
+    by_id.as_object_mut().unwrap().remove("project");
+    by_id["launch"] = json!({"files":{"train.py":"private"}});
+    let preview = api.post("/v1/runs/plan", &by_id, 200).await;
+    assert!(preview.get("launch").is_none());
+    assert!(preview.get("project_id").is_none());
+    by_id["launch"] = json!("invalid");
+    api.post("/v1/runs/plan", &by_id, 422).await;
+    api.post("/v1/runs", &request, 422).await;
+    api.post("/v1/trainers", &interactive, 422).await;
+    for (id, code) in [
+        ("trn_missing", "trainer_not_found"),
+        ("run_missing", "run_not_found"),
+    ] {
+        let error = data(
+            api.request(Method::PUT, &format!("/v1/run-projects/{id}"))
+                .json(&json!({"project":"Ablation"})),
+            404,
+        )
+        .await;
+        assert_eq!(error["code"], code);
+    }
+    let issued = api
+        .post(
+            "/v1/keys",
+            &json!({"name":"writer","scopes":["runs:write"]}),
+            201,
+        )
+        .await;
+    let writer = Api {
+        url: api.url.clone(),
+        key: issued["secret"].as_str().unwrap().to_owned(),
+        client: api.client.clone(),
+    };
+    assert_eq!(
+        writer.get("/v1/projects").await["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let move_trainer = format!("/v1/run-projects/{}", trainer["id"].as_str().unwrap());
+    let moved = data(
+        writer
+            .request(Method::PUT, &move_trainer)
+            .json(&json!({"project":format!("{}aBLation", " ".repeat(200))})),
+        200,
+    )
+    .await;
+    assert_eq!(moved["project"], "Ablation");
+    let first_id = seed["id"].as_str().unwrap();
+    let second_id = second["id"].as_str().unwrap();
+    assert_eq!(
+        api.get(&format!("/v1/trainers?project_id={first_id}"))
+            .await["data"],
+        json!([])
+    );
+    assert_eq!(
+        api.get(&format!("/v1/trainers?project_id={second_id}"))
+            .await["data"][0]["id"],
+        trainer["id"]
+    );
+    let replayed = data(submit_trainer(), 202).await;
+    assert_eq!(replayed["id"], trainer["id"]);
+    assert_eq!(replayed["project_id"], second["id"]);
+    let mut named = request.clone();
+    named["project"] = "ablation".into();
+    let named_run = api.post("/v1/runs", &named, 202).await;
+    assert_eq!(named_run["project_id"], second["id"]);
+    let filtered = api
+        .get(&format!("/v1/runs?project_id={first_id}&limit=1"))
+        .await;
+    assert_eq!(filtered["data"][0]["project_id"], seed["id"]);
+    let filtered = api
+        .get(&format!(
+            "/v1/runs?project_id={second_id}&limit=1&status=queued"
+        ))
+        .await;
+    assert_eq!(filtered["data"][0]["id"], named_run["id"]);
+    assert_eq!(filtered["next_cursor"], Value::Null);
+    let target = format!("/v1/run-projects/{}", run["id"].as_str().unwrap());
+    data(
+        api.request(Method::PUT, &target)
+            .json(&json!({"project":"Ablation"})),
+        200,
+    )
+    .await;
+    assert_eq!(api.get(&path).await["project_id"], second["id"]);
     let other = Api {
         url: api.url,
         key: reader,
         client: api.client,
     };
     assert_eq!(other.get("/v1/runs").await["data"], json!([]));
+    assert_eq!(other.get("/v1/projects").await["projects"], json!([]));
+    other.post("/v1/projects", &json!({"name":"no"}), 403).await;
     data(other.request(Method::GET, &path), 404).await;
     data(other.request(Method::POST, &format!("{path}/cancel")), 403).await;
     client
@@ -414,6 +564,9 @@ async fn run_retries(api: &Api, db: &tokio_postgres::Client) {
         .unwrap(),
         1
     );
+    let changed = body.replacen('{', r#"{"project":"unknown","#, 1);
+    let conflict = data(request(path, &changed), 422).await;
+    assert_eq!(conflict["code"], "idempotency_key_reused");
     // A matching legacy request needs the original dataset to verify its hash.
     // An unavailable part is retryable. A known mismatch is still a conflict.
     let dataset_id = dataset["id"].as_str().unwrap();
@@ -579,6 +732,11 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
     store.complete(&claim, Ok(&file)).await.unwrap();
     assert_eq!(api.get(&path).await["status"], "completed");
     let artifact = api.get("/v1/artifacts/smoke@latest").await;
+    assert!(run["project_id"].is_string());
+    assert_eq!(
+        artifact["provenance"]["source_project_id"],
+        run["project_id"]
+    );
     let mut continuation = request.clone();
     continuation["recipe"]["model"] = "smoke@latest".into();
     reject_managed_nf4(api, &continuation).await;

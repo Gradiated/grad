@@ -125,6 +125,8 @@ export type ArtifactImportStatus = "queued" | "running" | "completed" | "failed"
 export const ArtifactImportStatusValues = ["queued", "running", "completed", "failed"] as const;
 
 export interface ArtifactProvenance {
+  /** Project of the producing run or trainer at artifact creation. Unset for external models. */
+  sourceProjectId?: string | null | undefined;
   /** run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`. */
   source: "run" | "trainer" | "upload" | "import";
   /** source=run: the run that trained it. */
@@ -354,13 +356,11 @@ export interface CreateIntegrationRequest {
 }
 
 export interface CreateProjectRequest {
-  slug: string;
-  name?: string | undefined;
   origin?: string | undefined;
-  /** Informational owner/repository. Grants no access. */
   repository?: string | undefined;
   directory?: string | undefined;
   gitRef?: string | undefined;
+  name: string;
 }
 
 export interface CreateSourceRequest {
@@ -391,7 +391,9 @@ export interface CreateTrainerEndpointTokenRequest {
 
 /** Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding. */
 export interface CreateTrainerRequest {
-  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  /** Workspace project name. Required when several projects exist. */
+  project?: string | null | undefined;
+  /** Stable workspace project ID, mutually exclusive with project. */
   projectId?: string | undefined;
   /** Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB. */
   launch?: Record<string, unknown> | undefined;
@@ -1630,7 +1632,9 @@ export interface PlanEvalResponse {
 }
 
 export interface PlanRunRequest {
-  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  /** Workspace project name. Required when several projects exist. */
+  project?: string | null | undefined;
+  /** Stable workspace project ID, mutually exclusive with project. */
   projectId?: string | undefined;
   /** Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB. */
   launch?: Record<string, unknown> | undefined;
@@ -1721,6 +1725,15 @@ export interface PpoLoss {
   clipHigh?: number | undefined;
 }
 
+export interface Project {
+  origin?: string | undefined;
+  repository?: string | undefined;
+  directory?: string | undefined;
+  gitRef?: string | undefined;
+  id: string;
+  name: string;
+}
+
 export interface ProjectExecution {
   id: string;
   projectId: string;
@@ -1744,6 +1757,12 @@ export interface ProjectExecution {
   launch?: Record<string, unknown> | null | undefined;
   checkpoints?: Array<Record<string, unknown>> | undefined;
   metrics?: Array<Record<string, unknown>> | undefined;
+}
+
+export interface ProjectList {
+  /** The requested name when Grad applied the case-insensitive name filter. */
+  matchedName?: string | undefined;
+  projects: Array<Project>;
 }
 
 export interface PromoteCheckpointRequest {
@@ -2210,7 +2229,7 @@ export interface RouterSplitCounts {
 }
 
 export interface Run {
-  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  /** Project containing this run in its workspace. */
   projectId?: string | undefined;
   /** Run id (`run_` and 24 hex characters). */
   id: string;
@@ -2342,6 +2361,10 @@ export interface RunInterruption {
 export type RunPhase = "queued" | "waiting_for_compute" | "starting" | "loading_model" | "training" | "evaluating" | "checkpointing" | "uploading" | "completing" | "stopping";
 
 export const RunPhaseValues = ["queued", "waiting_for_compute", "starting", "loading_model", "training", "evaluating", "checkpointing", "uploading", "completing", "stopping"] as const;
+
+export interface RunProject {
+  project: string;
+}
 
 /** stopped_budget: the run reached its max_cost_usd (resume with a higher cap). stopped_balance: the workspace ran out of balance on Cloud (top up, then resume; the cap is unchanged). Both keep their checkpoints. */
 export type RunStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "stopped_budget" | "stopped_balance";
@@ -2687,7 +2710,7 @@ export interface TrainableModel {
 }
 
 export interface Trainer {
-  /** Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project. */
+  /** Project containing this run in its workspace. */
   projectId?: string | undefined;
   /** `trn_` and 24 hex. */
   id: string;
@@ -2967,20 +2990,6 @@ export interface TrainerUsage {
   costUsd: number;
   promptTokens?: number | undefined;
   sampledTokens?: number | undefined;
-}
-
-export interface TrainingProject {
-  id: string;
-  workspaceId: string;
-  slug: string;
-  name: string;
-  runCount?: number | undefined;
-  active?: number | undefined;
-  lastActivity?: string | null | undefined;
-  origin?: string | null | undefined;
-  repository?: string | null | undefined;
-  directory?: string | null | undefined;
-  gitRef?: string | null | undefined;
 }
 
 export interface TrajectoryInput {

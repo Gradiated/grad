@@ -1255,6 +1255,11 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
                 ..Default::default()
             },
         },
+        Command::Projects { .. } => CommandMeta {
+            command: "projects",
+            command_group: "projects",
+            ..Default::default()
+        },
         Command::Run { .. } => CommandMeta {
             command: "run",
             command_group: "run",
@@ -1264,7 +1269,6 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
         | Command::Pull { .. }
         | Command::Push { .. }
         | Command::Diff { .. }
-        | Command::Projects { .. }
         | Command::Link { .. }
         | Command::Unlink => CommandMeta {
             command: "other",

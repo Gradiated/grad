@@ -6,6 +6,7 @@ import io
 import json
 import socket
 import sys
+import threading
 import time
 import types
 import unittest
@@ -13,10 +14,13 @@ from datetime import datetime
 from typing import Any
 from unittest import mock
 
+import httpx
+
 from _fakes import Reply, fixture, json_reply, make_client, refused
 
 import grad
 from grad import _progress
+from grad._login import CliLogin
 from grad._models import run_event_from_api
 
 PAGE = fixture("run-events-page.json")
@@ -99,6 +103,102 @@ class EventsIteratorTests(unittest.TestCase):
         self.assertEqual(sender.sent[0].header("Accept"), "text/event-stream")
         self.assertIsNone(sender.sent[0].header("Last-Event-ID"))
 
+    def test_first_event_connection_retries_a_temporary_login_outage(self) -> None:
+        path = f"GET /v1/runs/{RID}/events"
+        client, sender, clock = make_client({path: sse_reply(frame(EVENTS[-1]))})
+        login = CliLogin("https://training.example", "work", "fixture-session")
+        with client, mock.patch.object(client._transport, "_login_for", return_value=login), mock.patch.object(
+            login, "_exchange", side_effect=[ConnectionError, ("grada_new", 300)]
+        ):
+            run = client.runs.wait(RID, timeout=5, progress=False, on_event=lambda _: None)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(sender.paths(), [path])
+        self.assertEqual(len(clock.sleeps), 1)
+
+    def test_login_and_stream_retries_share_the_event_deadline(self) -> None:
+        client, sender, clock = make_client({
+            f"GET /v1/runs/{RID}/events": Reply(503, headers={"retry-after": "2"}),
+        })
+        login = mock.Mock()
+
+        def renew(*_args: Any, **_kwargs: Any) -> str:
+            clock.now += 0.75
+            return "grant"
+
+        login.token.side_effect = renew
+        with client, mock.patch.object(client._transport, "_login_for", return_value=login), mock.patch.object(
+            sender, "handle_request", wraps=sender.handle_request
+        ) as send:
+            self.assertEqual(list(client.runs.events(RID, follow=True, timeout=1)), [])
+            self.assertEqual(send.call_count, 1)
+            self.assertLessEqual(send.call_args.args[0].extensions["timeout"]["read"], 0.25)
+            self.assertEqual(clock.sleeps, [0.25])
+
+    def test_late_event_headers_leave_the_stream_with_the_worker_for_cleanup(self) -> None:
+        release, closed = threading.Event(), threading.Event()
+
+        class LateBody(httpx.SyncByteStream):
+            def close(self) -> None:
+                closed.set()
+
+        def delayed(_request: httpx.Request) -> httpx.Response:
+            release.wait(3)
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=LateBody())
+
+        with grad.Grad(api_key="", _env={}, _http_transport=httpx.MockTransport(delayed)) as client:
+            try:
+                self.assertEqual(list(client.runs.events(RID, follow=True, timeout=0.2)), [])
+            finally:
+                release.set()
+            self.assertTrue(closed.wait(2))
+
+    def test_interrupted_event_startup_closes_late_and_published_streams(self) -> None:
+        join = threading.Thread.join
+        for published in (False, True):
+            release, closed = threading.Event(), threading.Event()
+
+            class Body(httpx.SyncByteStream):
+                def close(self) -> None:
+                    closed.set()
+
+            def delayed(_request: httpx.Request) -> httpx.Response:
+                release.wait(3)
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body())
+
+            def interrupt(worker: threading.Thread, timeout: float) -> None:
+                if published:
+                    release.set()
+                    join(worker, timeout)
+                    self.assertFalse(worker.is_alive())
+                raise KeyboardInterrupt
+
+            with self.subTest(published=published), grad.Grad(api_key="", _env={}, _http_transport=httpx.MockTransport(delayed)) as client:
+                try:
+                    with mock.patch.object(threading.Thread, "join", interrupt), self.assertRaises(KeyboardInterrupt):
+                        list(client.runs.events(RID, follow=True, timeout=5))
+                finally:
+                    release.set()
+                self.assertTrue(closed.wait(2))
+
+    def test_event_reader_closes_the_stream_without_buffering_past_completion(self) -> None:
+        closed = threading.Event()
+
+        class Body(httpx.SyncByteStream):
+            def __iter__(self) -> Any:
+                yield frame(EVENTS[-1]).encode()
+                raise AssertionError("read past the terminal event")
+
+            def close(self) -> None:
+                closed.set()
+
+        def stream(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body())
+
+        with grad.Grad(api_key="", _env={}, _http_transport=httpx.MockTransport(stream)) as client:
+            events = list(client.runs.events(RID, follow=True, timeout=1))
+            self.assertEqual([e.seq for e in events], [EVENTS[-1]["seq"]])
+            self.assertTrue(closed.is_set())
+
     def test_reconnects_resume_after_the_last_seq_invisibly(self) -> None:
         cut = "".join(frame(e) for e in EVENTS[:8])
         again = "".join(frame(e) for e in EVENTS[6:])  # the server replays two: deduped
@@ -163,6 +263,65 @@ class WaitEventsTests(unittest.TestCase):
             statuses,
             [("queued", "queued"), ("queued", "waiting_for_compute"), ("running", "starting"), ("running", "training"), ("completed", None)],
         )
+
+    def test_terminal_status_survives_an_event_stream_without_completion(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, sender, _ = make_client({status: FINAL_RUN, f"{status}/events": sse_reply(": ping\n\n")})
+        seen: list[grad.Run] = []
+        with client:
+            run = client.runs.wait(RID, timeout=1, on_status=seen.append, on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(seen, [run])
+        self.assertEqual(sender.paths(), [status, f"{status}/events"])
+        self.assertNotEqual(sender.sent[-1].headers.get("accept"), "text/event-stream")
+
+    def test_terminal_phase_closes_stream_and_delivers_remaining_events_once(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, sender, clock = make_client({
+            status: [run_with(status="running"), FINAL_RUN],
+            f"{status}/events": [sse_reply(frame(EVENTS[0]) + ": ping\n\n"), PAGE],
+        })
+        seen: list[grad.RunEvent] = []
+        with client:
+            run = client.runs.wait(RID, on_status=lambda _: None, on_event=seen.append, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual([e.seq for e in seen], [e["seq"] for e in EVENTS])
+        self.assertEqual(clock.sleeps, [])
+        self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+
+    def test_terminal_status_survives_unavailable_event_history(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, _, _ = make_client({status: FINAL_RUN, f"{status}/events": refused()}, max_retries=0)
+        with client:
+            run = client.runs.wait(RID, on_status=lambda _: None, on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+
+    def test_active_history_without_a_phase_reopens_live_following(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, sender, _ = make_client({
+            status: [run_with(status="stopped_budget"), run_with(status="queued")],
+            f"{status}/events": [{"status": "queued", "data": []}, sse_reply(frame(EVENTS[-1]))],
+        })
+        seen: list[str] = []
+        with client:
+            run = client.runs.wait(RID, timeout=5, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+        self.assertEqual(run.status, "completed")
+        self.assertEqual(seen, ["stopped_budget", "queued", "completed"])
+        self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+
+    def test_resumed_run_replaces_an_earlier_budget_stop_before_timeout(self) -> None:
+        status = f"GET /v1/runs/{RID}"
+        client, sender, _ = make_client({
+            status: [run_with(status="stopped_budget"), run_with(status="running", phase="training")],
+            f"{status}/events": [{"data": EVENTS[:1]}, sse_reply(": ping\n\n")],
+        })
+        seen: list[str] = []
+        with client, self.assertRaises(grad.WaitTimeoutError) as ctx:
+            client.runs.wait(RID, timeout=1, on_status=lambda run: seen.append(run.status), on_event=lambda _: None, progress=False)
+        self.assertEqual(ctx.exception.resource.status, "running")
+        self.assertEqual(seen, ["stopped_budget", "running"])
+        self.assertEqual(sender.paths(), [status, f"{status}/events", status, f"{status}/events"])
+        self.assertEqual(sender.sent[-1].headers.get("last-event-id"), str(EVENTS[0]["seq"]))
 
     def test_wait_follows_until_terminal_even_if_the_stream_ends_early(self) -> None:
         client, _, _ = make_client(

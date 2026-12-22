@@ -1,5 +1,5 @@
 //! Project boundaries and portable records. Discovery never runs project code.
-use super::{items, label, resolve, selection, valid, Ctx};
+use super::{items, label, record_selection, resolve, valid, Ctx};
 use crate::output::{CliError, CliResult};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -8,64 +8,29 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn manifest(dir: &Path) -> CliResult<Option<String>> {
-    let file = dir.join("grad.toml");
-    if file.is_symlink() {
-        return Err(CliError::usage("grad.toml must be a regular file."));
-    }
-    if !file.try_exists()? {
+pub(super) fn manifest(dir: &Path) -> CliResult<Option<String>> {
+    let Some(doc) = super::workspace::read(&dir.join("grad.toml"), true)? else {
         return Ok(None);
-    }
-    if !file.is_file() || file.metadata()?.len() > 65536 {
-        return Err(CliError::usage("Invalid project manifest."));
-    }
-    let doc = fs::read_to_string(&file)?
-        .parse::<toml::Value>()
-        .map_err(|_| CliError::usage(format!("Invalid {}.", file.display())))?;
-    let name = doc
-        .get("project")
-        .and_then(|v| v.get("name"))
-        .and_then(|v| v.as_str())
-        .filter(|s| {
-            valid(s)
-                && s.len() <= 64
-                && s.as_bytes()[0].is_ascii_alphanumeric()
-                && !s.starts_with("prj_")
-                && s.to_ascii_lowercase() == *s
-        })
-        .ok_or_else(|| {
-            CliError::usage(format!(
-                "Expected a lowercase [project] name in {}.",
-                file.display()
-            ))
-        })?;
-    Ok(Some(name.into()))
+    };
+    super::workspace::name(doc["project"]["name"].as_str().unwrap()).map(Some)
 }
 
-pub(in crate::commands) fn root(start: &Path) -> CliResult<Option<PathBuf>> {
-    for d in start.ancestors() {
-        if manifest(d)?.is_some() || d.join(".grad/project.json").is_file() {
-            return Ok(Some(d.into()));
-        }
-        if d.join(".git").exists() {
-            break;
-        }
-    }
-    Ok(None)
-}
 pub(super) fn here() -> CliResult<PathBuf> {
     let cwd = std::env::current_dir()?;
-    Ok(root(&cwd)?.unwrap_or(cwd))
+    Ok(super::workspace::discover(&cwd, true)?
+        .map(|(root, _)| root)
+        .unwrap_or(cwd))
 }
 pub(super) fn name() -> CliResult<Option<String>> {
     manifest(&here()?)
 }
 
 pub(super) fn init(dir: &Path, slug: &str) -> CliResult {
-    if manifest(dir)?.is_none() && valid(slug) {
+    if !dir.join("grad.toml").try_exists()? {
         use std::io::Write;
-        fs::File::create_new(dir.join("grad.toml"))?
-            .write_all(format!("[project]\nname = \"{slug}\"\n").as_bytes())?;
+        fs::File::create_new(dir.join("grad.toml"))?.write_all(
+            format!("[project]\nname = {}\n", toml_edit::Value::from(slug)).as_bytes(),
+        )?;
     }
     Ok(())
 }
@@ -273,10 +238,7 @@ pub(in crate::commands) async fn export(
     state_step: Option<u32>,
     include_source: bool,
 ) -> CliResult {
-    let reference = selection(ctx, project)
-        .await?
-        .filter(|s| s != ".")
-        .unwrap_or_else(|| "default".into());
+    let reference = record_selection(ctx, project, false).await?;
     let c = ctx.client().await?;
     let id = if run.starts_with("trn_") || run.starts_with("run_") {
         run

@@ -196,6 +196,8 @@ const (
 
 // ArtifactProvenance is generated from the OpenAPI schema.
 type ArtifactProvenance struct {
+	// SourceProjectID Project of the producing run or trainer at artifact creation. Unset for external models.
+	SourceProjectID *string `json:"source_project_id,omitempty"`
 	// Source run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
 	Source ArtifactProvenanceSource `json:"source"`
 	// RunID source=run: the run that trained it.
@@ -613,13 +615,11 @@ type CreateIntegrationRequest struct {
 
 // CreateProjectRequest is generated from the OpenAPI schema.
 type CreateProjectRequest struct {
-	Slug   string  `json:"slug"`
-	Name   *string `json:"name,omitempty"`
-	Origin *string `json:"origin,omitempty"`
-	// Repository Informational owner/repository. Grants no access.
+	Origin     *string `json:"origin,omitempty"`
 	Repository *string `json:"repository,omitempty"`
 	Directory  *string `json:"directory,omitempty"`
 	GitRef     *string `json:"git_ref,omitempty"`
+	Name       string  `json:"name"`
 }
 
 // CreatePublicationRequest is generated from the OpenAPI schema.
@@ -672,7 +672,9 @@ const (
 
 // CreateTrainerRequest Requests default to language. Select task embedding for an encoder. Saved starts inherit the adapter. The preview adapter kind encoder_full also selects embedding.
 type CreateTrainerRequest struct {
-	// ProjectID Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+	// Project Workspace project name. Required when several projects exist.
+	Project *string `json:"project,omitempty"`
+	// ProjectID Stable workspace project ID, mutually exclusive with project.
 	ProjectID *string `json:"project_id,omitempty"`
 	// Launch Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
 	Launch map[string]any `json:"launch,omitempty"`
@@ -2913,9 +2915,10 @@ type ListProjectRunsResponse struct {
 	Data      []ProjectExecution `json:"data"`
 }
 
-// ListProjectsResponse is generated from the OpenAPI schema.
-type ListProjectsResponse struct {
-	Data []TrainingProject `json:"data"`
+// ListProjectsParams holds the query and header parameters of ListProjects.
+type ListProjectsParams struct {
+	// Name Match a project name using workspace name comparison rules.
+	Name *string
 }
 
 // ListRunCheckpointsParams holds the query and header parameters of ListRunCheckpoints.
@@ -2996,6 +2999,8 @@ type ListRunMetricsParams struct {
 
 // ListRunsParams holds the query and header parameters of ListRuns.
 type ListRunsParams struct {
+	// ProjectID Restrict results to this project ID before pagination.
+	ProjectID *string
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
 	Limit  *int
 	Cursor *string
@@ -3057,6 +3062,8 @@ type ListTrainerSnapshotsResponse struct {
 
 // ListTrainersParams holds the query and header parameters of ListTrainers.
 type ListTrainersParams struct {
+	// ProjectID Restrict results to this project ID before pagination.
+	ProjectID *string
 	// Limit Page size (default 50). Values above 200 are clamped to 200.
 	Limit  *int
 	Cursor *string
@@ -3529,7 +3536,9 @@ const (
 
 // PlanRunRequest is generated from the OpenAPI schema.
 type PlanRunRequest struct {
-	// ProjectID Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+	// Project Workspace project name. Required when several projects exist.
+	Project *string `json:"project,omitempty"`
+	// ProjectID Stable workspace project ID, mutually exclusive with project.
 	ProjectID *string `json:"project_id,omitempty"`
 	// Launch Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
 	Launch map[string]any `json:"launch,omitempty"`
@@ -3653,6 +3662,16 @@ const (
 	PpoLossTypePpo PpoLossType = "ppo"
 )
 
+// Project is generated from the OpenAPI schema.
+type Project struct {
+	Origin     *string `json:"origin,omitempty"`
+	Repository *string `json:"repository,omitempty"`
+	Directory  *string `json:"directory,omitempty"`
+	GitRef     *string `json:"git_ref,omitempty"`
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+}
+
 // ProjectExecution is generated from the OpenAPI schema.
 type ProjectExecution struct {
 	ID                string           `json:"id"`
@@ -3677,6 +3696,13 @@ type ProjectExecution struct {
 	Launch            map[string]any   `json:"launch,omitempty"`
 	Checkpoints       []map[string]any `json:"checkpoints,omitzero"`
 	Metrics           []map[string]any `json:"metrics,omitzero"`
+}
+
+// ProjectList is generated from the OpenAPI schema.
+type ProjectList struct {
+	// MatchedName The requested name when Grad applied the case-insensitive name filter.
+	MatchedName *string   `json:"matched_name,omitempty"`
+	Projects    []Project `json:"projects"`
 }
 
 // PromoteCheckpointRequest is generated from the OpenAPI schema.
@@ -4729,7 +4755,7 @@ type RouterSplitCounts struct {
 
 // Run is generated from the OpenAPI schema.
 type Run struct {
-	// ProjectID Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+	// ProjectID Project containing this run in its workspace.
 	ProjectID *string `json:"project_id,omitempty"`
 	// ID Run id (`run_` and 24 hex characters).
 	ID          string `json:"id"`
@@ -4962,6 +4988,11 @@ const (
 	RunPhaseTypeCompleting        RunPhaseType = "completing"
 	RunPhaseTypeStopping          RunPhaseType = "stopping"
 )
+
+// RunProject is generated from the OpenAPI schema.
+type RunProject struct {
+	Project string `json:"project"`
+}
 
 // RunStatus stopped_budget: the run reached its max_cost_usd (resume with a higher cap). stopped_balance: the workspace ran out of balance on Cloud (top up, then resume; the cap is unchanged). Both keep their checkpoints.
 type RunStatus string
@@ -5551,7 +5582,7 @@ const (
 
 // Trainer is generated from the OpenAPI schema.
 type Trainer struct {
-	// ProjectID Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+	// ProjectID Project containing this run in its workspace.
 	ProjectID *string `json:"project_id,omitempty"`
 	// ID `trn_` and 24 hex.
 	ID   string `json:"id"`
@@ -6071,21 +6102,6 @@ type TrainerUtilization struct {
 	TrainS  float64 `json:"train_s"`
 	SampleS float64 `json:"sample_s"`
 	ReadyS  float64 `json:"ready_s"`
-}
-
-// TrainingProject is generated from the OpenAPI schema.
-type TrainingProject struct {
-	ID           string  `json:"id"`
-	WorkspaceID  string  `json:"workspace_id"`
-	Slug         string  `json:"slug"`
-	Name         string  `json:"name"`
-	RunCount     *int    `json:"run_count,omitempty"`
-	Active       *int    `json:"active,omitempty"`
-	LastActivity *string `json:"last_activity,omitempty"`
-	Origin       *string `json:"origin,omitempty"`
-	Repository   *string `json:"repository,omitempty"`
-	Directory    *string `json:"directory,omitempty"`
-	GitRef       *string `json:"git_ref,omitempty"`
 }
 
 // TrajectoryInput is generated from the OpenAPI schema.

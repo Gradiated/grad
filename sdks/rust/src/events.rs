@@ -60,6 +60,16 @@ pub struct PhaseEvent {
     pub gpu: Option<GpuInfo>,
 }
 
+impl PhaseEvent {
+    pub(crate) fn run_status(&self) -> RunStatus {
+        match self.phase {
+            RunPhase::Queued | RunPhase::WaitingForCompute => RunStatus::Queued,
+            RunPhase::Stopping => RunStatus::Cancelled,
+            _ => RunStatus::Running,
+        }
+    }
+}
+
 /// One training step's metrics.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -190,13 +200,11 @@ impl RunEvent {
             RunEvent::Phase(p) => {
                 run.phase = Some(p.phase.clone());
                 run.phase_since = Some(p.meta.timestamp.clone());
-                if !run.status.is_terminal() {
-                    run.status =
-                        if matches!(p.phase, RunPhase::Queued | RunPhase::WaitingForCompute) {
-                            RunStatus::Queued
-                        } else {
-                            RunStatus::Running
-                        };
+                // Only a completion snapshot can finalize the run. A stopping
+                // phase can be followed by a requeue in the same history.
+                let status = p.run_status();
+                if !run.status.is_terminal() && !status.is_terminal() {
+                    run.status = status;
                 }
             }
             RunEvent::Attempt(a) if a.event == AttemptKind::Interrupted => {
@@ -248,8 +256,8 @@ pub struct RunEventStream {
 }
 
 /// Dropped or refused event streams in a row before a followed stream gives up (the same in all four SDKs).
-/// It applies once the stream has been open: a first connection that fails (after the client's usual
-/// request retries) is returned at once.
+/// A temporary CLI renewal failure also uses this budget before the stream opens.
+/// Other initial connection failures surface after the usual request retries.
 pub const MAX_EVENT_RECONNECTS: u32 = 20;
 
 impl RunEventStream {
@@ -398,7 +406,10 @@ impl RunEventStream {
             }
             if self.resp.is_none() {
                 if let Err(e) = self.connect().await {
-                    if self.connected && e.is_transient() && self.failures < self.max_reconnects {
+                    if (self.connected || matches!(e, Error::LoginUnavailable))
+                        && e.is_transient()
+                        && self.failures < self.max_reconnects
+                    {
                         self.backoff().await;
                         continue;
                     }

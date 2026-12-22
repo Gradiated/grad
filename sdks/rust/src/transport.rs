@@ -162,8 +162,7 @@ impl Req {
     }
 }
 
-pub(crate) type TokenRefreshFuture =
-    Pin<Box<dyn Future<Output = std::result::Result<Option<String>, String>> + Send>>;
+pub(crate) type TokenRefreshFuture = Pin<Box<dyn Future<Output = Result<Option<String>>> + Send>>;
 
 pub(crate) type TokenRefreshFn = dyn Fn(bool, Option<String>) -> TokenRefreshFuture + Send + Sync;
 
@@ -661,7 +660,7 @@ impl Transport {
                     self.set_live_token(fresh.clone());
                     return Ok(Some(fresh));
                 }
-                Err(msg) if self.api_key.is_none() => return Err(Error::Config(msg)),
+                Err(error) if self.api_key.is_none() => return Err(error),
                 _ => (),
             }
         }
@@ -718,9 +717,7 @@ impl Transport {
                                     replay_token = Some(fresh);
                                     continue;
                                 }
-                                Err(msg) if self.api_key.is_none() => {
-                                    return Err(Error::Config(msg))
-                                }
+                                Err(error) if self.api_key.is_none() => return Err(error),
                                 _ => (),
                             }
                         }

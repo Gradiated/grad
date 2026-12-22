@@ -1,6 +1,6 @@
 // AUTO-GENERATED from spec/openapi.yaml by scripts/generate-sdks.mjs. DO NOT EDIT.
 const rules: [boolean, RegExp][] = [
-  [true, new RegExp("^(v1/artifact-imports|v1/artifacts|v1/base-models|v1/datasets|v1/environments|v1/evals|v1/imports|v1/runs|v1/trainers|v1/usage|v1/whoami)$")],
+  [true, new RegExp("^(v1/artifact-imports|v1/artifacts|v1/base-models|v1/datasets|v1/environments|v1/evals|v1/imports|v1/projects|v1/runs|v1/trainers|v1/usage|v1/whoami)$")],
   [false, new RegExp("^(v1/evals/plan)$")],
   [true, new RegExp("^(v1/runs/counts)$")],
   [false, new RegExp("^(v1/runs/plan)$")],

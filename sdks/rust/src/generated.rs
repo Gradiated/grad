@@ -62,7 +62,7 @@ macro_rules! string_enum {
 }
 
 pub(crate) const LOGIN_REDIRECTS: &[(bool, &str)] = &[
-    (true, "^(v1/artifact-imports|v1/artifacts|v1/base-models|v1/datasets|v1/environments|v1/evals|v1/imports|v1/runs|v1/trainers|v1/usage|v1/whoami)$"),
+    (true, "^(v1/artifact-imports|v1/artifacts|v1/base-models|v1/datasets|v1/environments|v1/evals|v1/imports|v1/projects|v1/runs|v1/trainers|v1/usage|v1/whoami)$"),
     (false, "^(v1/evals/plan)$"),
     (true, "^(v1/runs/counts)$"),
     (false, "^(v1/runs/plan)$"),
@@ -289,6 +289,9 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArtifactProvenance {
+    /// Project of the producing run or trainer at artifact creation. Unset for external models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_project_id: Option<String>,
     /// run: trained by a grad run; trainer: exported by a trainer (`trainer.export`); upload: files uploaded with `grad artifacts upload`; import: pulled from the Hugging Face Hub with `grad artifacts import`.
     pub source: ArtifactProvenanceSource,
     /// source=run: the run that trained it.
@@ -2210,7 +2213,10 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlanRunRequest {
-    /// Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+    /// Workspace project name. Required when several projects exist.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Stable workspace project ID, mutually exclusive with project.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Private immutable launch inputs including selected source files and resolved settings. Maximum 900 KB.
@@ -3214,7 +3220,7 @@ pub struct RouterSplitCounts {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Run {
-    /// Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+    /// Project containing this run in its workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// Run id (`run_` and 24 hex characters).
@@ -3713,7 +3719,7 @@ string_enum! {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Trainer {
-    /// Stable workspace project ID. Requests may also specify a slug. Defaults to the workspace default project.
+    /// Project containing this run in its workspace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// `trn_` and 24 hex.

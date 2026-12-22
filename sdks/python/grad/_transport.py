@@ -152,6 +152,10 @@ class PollExpired(TimeoutError):
     """The enclosing wait ran out of time during a request or retry."""
 
 
+class PollWriteResponseError(APIConnectionError):
+    """The server acknowledged a write but its response body was lost."""
+
+
 class Transport:
     """The policy layer over one pooled ``httpx.Client``."""
 
@@ -301,16 +305,21 @@ class Transport:
             raise GradConfigError("Inference and workspace operations require a workspace API key. Set GRADIATED_API_KEY.")
         return self._login
 
-    def _poll_get(
-        self, url: str, headers: dict[str, str], body: bytes | None, timeout: float, deadline: float,
-        login: CliLogin | None, token: str, replay: bool,
+    def _poll_request(
+        self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float, deadline: float,
+        login: CliLogin | None, token: str, replay: bool, streaming: bool,
     ) -> httpx.Response:
-        """Bound the complete exchange, including a body that never stops trickling."""
+        """Bound a poll through its body, or through headers for a live event stream."""
         from .deployed import timed_request
 
-        def unauthorized() -> bool:
+        write_response: httpx.Response | None = None
+
+        def on_headers(resp: httpx.Response) -> bool:
+            nonlocal write_response
+            if method == "POST":
+                write_response = resp
             # The worker may see headers even if the body outlasts the poll.
-            if login is None:
+            if resp.status_code != 401 or login is None:
                 return False
             login.reject(token)
             return replay
@@ -319,16 +328,28 @@ class Transport:
         remaining = deadline - self.clock.monotonic()
         if remaining <= 0:
             raise PollExpired
+        # Score submissions are the only poll writes. Once admitted, give
+        # the batch its normal HTTP timeout. Login and retries still use
+        # the original wait deadline, including after a 401.
+        if method == "POST":
+            remaining = max(remaining, timeout)
         try:
             response, _ = timed_request(
-                self.http, "GET", url, headers=headers, content=body,
+                self.http, method, url, headers=headers, content=body, stream_success=streaming,
                 deadline=started + remaining, slots=self._poll_slots,
-                attempt_timeout=min(timeout, remaining), on_unauthorized=unauthorized,
+                attempt_timeout=min(timeout, remaining), on_headers=on_headers,
             )
-        except TimeoutError as exc:
-            if time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline:
+        except (httpx.TransportError, httpx.DecodingError, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) and (time.monotonic() >= started + remaining or self.clock.monotonic() >= deadline):
                 raise PollExpired from exc
-            raise httpx.TimeoutException(str(exc)) from exc
+            if write_response is not None:
+                if not write_response.is_success:
+                    return httpx.Response(write_response.status_code, headers=write_response.headers, content=b"", request=write_response.request)
+                # Retrying the send here could submit an accepted score batch twice.
+                raise PollWriteResponseError("Lost the response to an acknowledged write.", method=method, url=url, cause=exc) from exc
+            if isinstance(exc, TimeoutError):
+                raise httpx.TimeoutException(str(exc)) from exc
+            raise
         return response
 
     def _execute(
@@ -344,12 +365,9 @@ class Transport:
         streaming: bool = False,
     ) -> httpx.Response:
         """Send with retries; return the streaming 2xx response (the caller reads or closes it)."""
-        deadline = self._poll_deadline.get() if method == "GET" else None
+        deadline = self._poll_deadline.get() if fileobj is None else None
         if deadline == float("inf"):
             deadline = None  # An unbounded wait only needs the usual HTTP timeouts.
-        login_deadline = deadline
-        if streaming:
-            deadline = None  # The event reader enforces its own deadline without buffering the stream.
         keyed = any(name.lower() == "idempotency-key" for name in headers)
         start = fileobj.tell() if fileobj is not None and fileobj.seekable() else None
         login = self._login_for(url, headers) if auth else None
@@ -358,10 +376,10 @@ class Transport:
         attempt = 0
         while True:
             if login:
-                if login_deadline is None:
+                if deadline is None:
                     token = login.token(rejected)
                 else:
-                    remaining = login_deadline - self.clock.monotonic()
+                    remaining = deadline - self.clock.monotonic()
                     if remaining <= 0:
                         raise PollExpired
                     try:
@@ -380,8 +398,8 @@ class Transport:
                     request = self.http.build_request(method, url, headers=headers, content=content, timeout=httpx.Timeout(timeout))
                     resp = self.http.send(request, stream=True)
                 else:
-                    resp = self._poll_get(
-                        url, headers, body, timeout, deadline, login, token, replayable and rejected is None,
+                    resp = self._poll_request(
+                        method, url, headers, body, timeout, deadline, login, token, replayable and rejected is None, streaming,
                     )
             except httpx.TransportError as exc:
                 if replayable and self._retry_failure(method, exc, attempt, keyed=keyed):

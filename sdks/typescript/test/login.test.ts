@@ -605,6 +605,35 @@ it.each([
   }
 });
 
+it.skipIf(process.platform === "win32")("joins a replacement already running when a shared grant is rejected", async () => {
+  const home = mkdtempSync(join(tmpdir(), "grad-replacement-"));
+  const baseURL = "https://training.example";
+  try {
+    vi.stubEnv("XDG_CONFIG_HOME", home);
+    vi.stubEnv("TEST_GRAD_URL", baseURL);
+    vi.stubEnv("PATH", resolve("../../spec/fixtures/auth/cli") + ":/bin:/usr/bin");
+    writeFileSync(join(home, "exchange"), "short");
+    const login = new CliLogin(baseURL, "work", "fixture-session");
+    const exchange = login["exchange"].bind(login);
+    let replacement: Promise<string> | undefined;
+    login["exchange"] = vi.fn(() => {
+      const result = exchange();
+      // Deliver a concurrent 401 after publication but before waiters resume.
+      void result.then(token => {
+        if (token === "grada_rejected") queueMicrotask(() => { replacement = login.token(token); });
+      });
+      return result;
+    });
+
+    await expect(Promise.all([login.token(), login.token()])).resolves.toEqual(["grada_current", "grada_current"]);
+    await expect(replacement).resolves.toBe("grada_current");
+    expect(login["exchange"]).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform === "win32")("serves short requests while one proactive CLI renewal is paused", async () => {
   const home = mkdtempSync(join(tmpdir(), "grad-proactive-"));
   const timers = vi.spyOn(globalThis, "setTimeout");

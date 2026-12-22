@@ -84,14 +84,17 @@ def project_name(root: Path) -> str:
             Path(tmp.name).unlink(missing_ok=True)
     with file.open("rb") as stream:
         name = tomllib.load(stream).get("project", {}).get("name")
-    if not isinstance(name, str) or not re.fullmatch(r"(?!prj_)[a-z0-9][a-z0-9._-]{0,63}", name):
-        raise GradConfigError("Expected a lowercase [project] name in grad.toml.")
-    return name
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 200 or not name.strip().isprintable():
+        raise GradConfigError("Expected a valid [project] name in grad.toml.")
+    return name.strip()
 
 
 def _resolve(client: Grad, root: Path, who: Whoami | None = None) -> str:
-    if override := os.getenv("GRAD_PROJECT"):
-        return override
+    if isinstance(client.project, str) and client.project:
+        index = client.wire.list_projects(name=client.project)
+        if index.get("matched_name") != client.project or len(index["projects"]) != 1:
+            raise GradConfigError("Unknown project. Check grad projects list.")
+        return str(index["projects"][0]["id"])
     if who is None:
         who = client.whoami()
     ws = who.workspace_id
@@ -115,23 +118,24 @@ def _resolve(client: Grad, root: Path, who: Whoami | None = None) -> str:
         p for p in available if repo and (str(p.get("repository") or "").lower(), p.get("directory") or "") == repo
     ]
     if len(matches) > 1:
-        raise GradConfigError("Multiple projects match this repository path. Use grad link --project SLUG.")
+        raise GradConfigError("Multiple projects match this repository path. Use grad link --project NAME.")
     if matches:
         project = matches[0]
     else:
-        existing = next((p for p in available if p["slug"] == slug), None)
+        existing = next((p for p in available if p["name"] == slug), None)
         if existing and (existing.get("repository") or existing.get("origin") != fork.get("origin")):
-            raise GradConfigError(f"Project {slug} has a different source. Use grad link --project SLUG.")
+            raise GradConfigError(f"Project {slug} has a different source. Use grad link --project NAME.")
         project = existing or client.projects.create(slug, origin=fork.get("origin"))
-    _link(root, {**target, "project_id": project["id"], "slug": project["slug"]})
-    print(f"Workspace  {who.workspace_name or ws}\nProject    {project['slug']}\nLinked project", file=sys.stderr)
+    _link(root, {**target, "project_id": project["id"], "name": project["name"]})
+    print(f"Workspace  {who.workspace_name or ws}\nProject    {project['name']}\nLinked project", file=sys.stderr)
     return str(project["id"])
 
 
 def prepare(client: Grad, body: dict[str, Any]) -> None:
-    explicit = body.get("project_id") or os.getenv("GRAD_PROJECT")
-    if explicit:
-        body["project_id"] = explicit
+    if "project_id" not in body:
+        selected = client._submission_project()
+        if selected is not None:
+            body["project"] = selected
     script = os.getenv("GRAD_LAUNCH_SCRIPT")
     launch_id = os.getenv("GRAD_LAUNCH_ID")
     if body.get("mode") == "sample":
@@ -142,7 +146,7 @@ def prepare(client: Grad, body: dict[str, Any]) -> None:
             _upstream(project_root(Path.cwd()), body["launch"])
         return
     root = project_root(Path(script).resolve().parent)
-    if not explicit:
+    if "project_id" not in body and "project" not in body and (root / ".grad/project.json").is_file():
         body["project_id"] = _resolve(client, root)
     launch = body.setdefault("launch", {})
     launch.setdefault("id", launch_id)

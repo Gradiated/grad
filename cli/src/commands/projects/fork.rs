@@ -186,7 +186,7 @@ async fn project(
     let link = json!({
         "base_url":client.base_url().trim_end_matches('/'),
         "workspace_id":client.whoami().await?.workspace_id,
-        "project_id":run["project_id"], "slug":target
+        "project_id":run["project_id"], "name":target
     });
     Ok((item, Origin::Workspace { link }))
 }

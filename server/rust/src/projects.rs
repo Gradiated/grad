@@ -1,47 +1,90 @@
 use crate::{
-    auth::Principal,
-    common::{check_slug, idempotency},
+    common::idempotency,
     error::{Problem, Result},
-    AppState,
+    AppState, Principal,
 };
 use axum::{
     extract::{Path, Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, HeaderValue, StatusCode},
     Extension, Json,
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
-type Write = (HeaderMap, Json<Value>);
+fn valid_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if !(1..=200).contains(&name.chars().count())
+        || name.chars().any(char::is_control)
+        || name.contains(['\u{2028}', '\u{2029}'])
+    {
+        return Err(Problem::invalid(
+            "Expected a project name of 1 to 200 characters.",
+        ));
+    }
+    Ok(name)
+}
 
-fn response((result, replayed): (Value, bool)) -> Write {
-    (crate::datasets::replay_headers(replayed), Json(result))
+pub(crate) async fn resolve(
+    state: &AppState,
+    ws: &str,
+    name: Option<&Value>,
+) -> Result<Option<String>> {
+    let selected = name
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            valid_name(
+                value
+                    .as_str()
+                    .ok_or_else(|| Problem::invalid("Expected project to be a string."))?,
+            )
+        })
+        .transpose()?;
+    let project = state.store.resolve_project(ws, selected).await?;
+    if selected.is_some() && project.is_none() {
+        return Err(Problem::invalid(
+            "Unknown project. Check grad projects list.",
+        ));
+    }
+    // Pin the sole project before publishing labels. Only an empty workspace
+    // needs the insert trigger to assign a project.
+    Ok(project)
 }
 
 pub(super) async fn list(
+    Query(query): Query<crate::common::List>,
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
 ) -> Result<Json<Value>> {
-    Ok(Json(
-        state.store.projects(user.require("runs:read")?).await?,
-    ))
+    let ws = user.require("runs:read")?;
+    let name = query.name.as_deref().map(valid_name).transpose()?;
+    let projects = state.store.projects(ws, name).await?;
+    let mut body = json!({"projects": projects});
+    if let Some(name) = name {
+        body["matched_name"] = name.into();
+    }
+    Ok(Json(body))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Create {
+    name: String,
+    origin: Option<String>,
+    repository: Option<String>,
+    directory: Option<String>,
+    git_ref: Option<String>,
 }
 
 pub(super) async fn create(
     State(state): State<AppState>,
     Extension(user): Extension<Principal>,
     headers: HeaderMap,
-    Json(input): Json<Value>,
-) -> Result<Write> {
+    Json(body): Json<Create>,
+) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     let ws = user.require("runs:write")?;
-    let slug = input["slug"].as_str().unwrap_or_default();
-    if check_slug(slug).is_err() || slug.starts_with("prj_") {
-        return Err(Problem::invalid(
-            "Use a lowercase project slug, up to 64 characters. The prj_ prefix is reserved.",
-        ));
-    }
+    let mut input = json!({"origin":body.origin,"repository":body.repository,"directory":body.directory,"git_ref":body.git_ref});
+    input.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     for (field, limit) in [
-        ("name", 128),
         ("origin", 160),
         ("repository", 180),
         ("directory", 256),
@@ -69,12 +112,58 @@ pub(super) async fn create(
     {
         return Err(Problem::invalid("A directory or ref needs a repository."));
     }
-    Ok(response(
-        state
-            .store
-            .create_project(ws, &input, idempotency(&headers)?)
-            .await?,
-    ))
+    let (project, replayed) = state
+        .store
+        .create_project_with_source(ws, valid_name(&body.name)?, idempotency(&headers)?, &input)
+        .await?
+        .ok_or_else(|| {
+            Problem::new(
+                StatusCode::CONFLICT,
+                "project_exists",
+                "Project exists",
+                "Choose another project name.",
+            )
+        })?;
+    let mut response_headers = HeaderMap::new();
+    if replayed {
+        response_headers.insert("idempotent-replayed", HeaderValue::from_static("true"));
+    }
+    Ok((StatusCode::CREATED, response_headers, Json(project)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Move {
+    project: String,
+}
+
+pub(super) async fn move_run(
+    State(state): State<AppState>,
+    Extension(user): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<Move>,
+) -> Result<Json<Value>> {
+    let ws = user.require("runs:write")?;
+    let name = valid_name(&body.project)?;
+    let matches = state.store.projects(ws, Some(name)).await?;
+    let project = matches
+        .first()
+        .ok_or_else(|| Problem::invalid("Unknown project. Check grad projects list."))?;
+    let project_id = project["id"].as_str().ok_or_else(Problem::internal)?;
+    if !state.store.move_run(ws, &id, project_id).await? {
+        return Err(if id.starts_with("trn_") {
+            Problem::missing("trainer", "trainer_not_found", &id)
+        } else {
+            Problem::missing("run", "run_not_found", &id)
+        });
+    }
+    Ok(Json(json!({"project": project["name"]})))
+}
+
+type Write = (HeaderMap, Json<Value>);
+
+fn response((result, replayed): (Value, bool)) -> Write {
+    (crate::datasets::replay_headers(replayed), Json(result))
 }
 
 #[derive(Deserialize)]
@@ -97,13 +186,27 @@ pub(super) async fn runs(
     ))
 }
 
-pub(super) async fn resolve(state: &AppState, ws: &str, input: &mut Value) -> Result<()> {
+pub(crate) async fn destination(
+    state: &AppState,
+    ws: &str,
+    input: &Value,
+) -> Result<Option<String>> {
     if let Some(value) = input.get("project_id") {
-        let reference = value
+        if !input["project"].is_null() {
+            return Err(Problem::invalid(
+                "Select a project by name or ID, not both.",
+            ));
+        }
+        let id = value
             .as_str()
-            .ok_or_else(|| Problem::invalid("Expected a project ID or slug."))?;
-        input["project_id"] = state.store.project_id(ws, reference).await?.into();
+            .filter(|v| v.starts_with("prj_"))
+            .ok_or_else(|| Problem::invalid("Expected a project ID."))?;
+        return Ok(Some(state.store.project_id(ws, id).await?));
     }
+    resolve(state, ws, input.get("project")).await
+}
+
+pub(crate) fn validate_launch(input: &Value) -> Result<()> {
     if let Some(launch) = input.get("launch") {
         if !launch.is_object() || launch.to_string().len() > 900_000 {
             return Err(Problem::invalid(

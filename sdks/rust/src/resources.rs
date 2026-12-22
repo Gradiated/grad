@@ -1659,9 +1659,21 @@ impl Runs<'_> {
 
     /// Runs matching `f`, newest first (one page).
     pub async fn list(&self, f: &RunFilter, p: &ListParams) -> Result<Page<Run>> {
+        self.list_in_project(f, p, None).await
+    }
+
+    pub async fn list_in_project(
+        &self,
+        f: &RunFilter,
+        p: &ListParams,
+        project_id: Option<&str>,
+    ) -> Result<Page<Run>> {
         get(
             self.c,
-            Req::get("/v1/runs").query(f.query()).query(p.query()),
+            Req::get("/v1/runs")
+                .opt_param("project_id", project_id)
+                .query(f.query())
+                .query(p.query()),
         )
         .await
     }
@@ -1833,28 +1845,42 @@ impl Runs<'_> {
         check_path_param("run id", id)?;
         let poll = Poller::new(opts);
         let mut stream = self.events(id, true);
+        let mut status = String::from("unknown");
         loop {
             let next = poll
-                .read("run", id, "unknown", async { Ok(stream.next().await) })
+                .read("run", id, &status, async { Ok(stream.next().await) })
                 .await?;
             match next {
                 Some(Ok(ev)) => {
                     on_event(&ev);
-                    if let RunEvent::Completed(done) = ev {
-                        return finish_run(done.run);
+                    match ev {
+                        RunEvent::Phase(phase) => status = phase.run_status().as_str().to_owned(),
+                        RunEvent::Completed(done) if done.run.status.is_terminal() => {
+                            return finish_run(done.run)
+                        }
+                        RunEvent::Completed(done) => {
+                            status = done.run.status.as_str().to_owned();
+                            break;
+                        }
+                        _ => (),
                     }
                 }
                 Some(Err(e)) => return Err(e),
-                None => return finish_run(poll.read("run", id, "unknown", self.get(id)).await?),
+                None => break,
             }
         }
+        drop(stream);
+        self.poll_run(id, poll, status).await
     }
 
     /// Poll until terminal. `completed` returns the run; `failed`, `cancelled`
     /// `stopped_budget` and `stopped_balance` return [`Error::RunFailed`] carrying the run.
     pub async fn wait(&self, id: &str, opts: &WaitOptions) -> Result<Run> {
-        let mut poll = Poller::new(opts);
-        let mut status = String::from("unknown");
+        self.poll_run(id, Poller::new(opts), String::from("unknown"))
+            .await
+    }
+
+    async fn poll_run(&self, id: &str, mut poll: Poller, mut status: String) -> Result<Run> {
         loop {
             match poll.read("run", id, &status, self.get(id)).await {
                 Ok(run) if run.status.is_terminal() => return finish_run(run),
@@ -2080,11 +2106,16 @@ impl Artifacts<'_> {
                 .await
             {
                 Ok(job) => match (&job.status, &job.artifact_id) {
-                    (ArtifactImportStatus::Completed, Some(artifact)) => {
-                        return poll
+                    (ArtifactImportStatus::Completed, Some(artifact)) => loop {
+                        match poll
                             .read("artifact import", id, "completed", self.get(artifact))
                             .await
-                    }
+                        {
+                            Ok(result) => return Ok(result),
+                            Err(e) => poll.on_error(e)?,
+                        }
+                        poll.sleep().await;
+                    },
                     (ArtifactImportStatus::Completed | ArtifactImportStatus::Failed, _) => {
                         return Err(Error::ArtifactImportFailed(Box::new(job)))
                     }
@@ -2516,9 +2547,19 @@ impl Trainers<'_> {
     /// Trainers whose name contains `search` (any case) or whose id is exactly it,
     /// newest first (one page).
     pub async fn list(&self, search: Option<&str>, p: &ListParams) -> Result<Page<Trainer>> {
+        self.list_in_project(search, p, None).await
+    }
+
+    pub async fn list_in_project(
+        &self,
+        search: Option<&str>,
+        p: &ListParams,
+        project_id: Option<&str>,
+    ) -> Result<Page<Trainer>> {
         get(
             self.c,
             Req::get("/v1/trainers")
+                .opt_param("project_id", project_id)
                 .opt_param("q", search)
                 .query(p.query()),
         )

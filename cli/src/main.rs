@@ -33,11 +33,12 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Config { action } => auth::config(ctx, action),
         Command::Models { action } => data::models(ctx, action).await,
         Command::Datasets { action } => data::datasets(ctx, action).await,
+        Command::Projects { action } => projects::execute(ctx, action).await,
         Command::Run { command, project } => run::run(
             ctx,
+            project,
             std::path::Path::new(&command[0]),
             &command[1..],
-            project,
         ),
         Command::Fork {
             input,
@@ -65,9 +66,6 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
         Command::Pull { checkpoint } => projects::cache::status(ctx, checkpoint, "pull"),
         Command::Push { checkpoint } => projects::cache::status(ctx, Some(checkpoint), "push"),
         Command::Diff { reference } => projects::cache::diff(ctx, &reference),
-        Command::Projects {
-            action: cli::ProjectsCmd::List { workspace },
-        } => projects::list(ctx, workspace).await,
         Command::Link { project } => projects::link(ctx, project).await,
         Command::Unlink => projects::unlink(ctx),
         Command::Papers { action } => library::papers(ctx, action),

@@ -161,27 +161,47 @@ impl Store {
         Ok(row.try_get(0)?)
     }
 
+    /// A retry with an implicit selection still identifies the original trainer
+    /// after a move or the creation of a second project.
+    pub async fn replay_trainer(
+        &self,
+        ws: &str,
+        key: &str,
+        input: &Value,
+    ) -> Result<Option<Value>> {
+        let row = self.db().await?.query_opt(
+            "SELECT id, request_hash FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND kind='trainer'",
+            &[&ws,&key],
+        ).await?;
+        let Some(row) = row else { return Ok(None) };
+        if row.get::<_, Option<&str>>(1) != Some(hash(input.to_string()).as_str()) {
+            return Err(StoreError::Conflict);
+        }
+        self.trainer(ws, row.get(0)).await.map(Some)
+    }
+
     pub async fn create_trainer(
         &self,
         ws: &str,
         input: &Value,
         task: TrainerTask,
         key: Option<&str>,
+        project: Option<&str>,
     ) -> Result<Value> {
         let mut client = self.db().await?;
         let tx = client.transaction().await?;
         let mut id = new_id("trn");
         let digest = hash(input.to_string());
         let memory = input["min_gpu_memory_gb"].as_f64();
-        let created=tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb)
-            VALUES ($1,$2,'trainer','queued',$6,$3,$4,now(),now(),$5) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
-            &[&id,&ws,&key,&digest,&memory,&self.policy.max_attempts]).await?;
+        let created=tx.execute("INSERT INTO grad_jobs (id,workspace_id,kind,status,max_attempts,idempotency_key,request_hash,created_at,updated_at,min_gpu_memory_gb,project_id)
+            VALUES ($1,$2,'trainer','queued',$6,$3,$4,now(),now(),$5,$7) ON CONFLICT(workspace_id,idempotency_key) DO NOTHING",
+            &[&id,&ws,&key,&digest,&memory,&self.policy.max_attempts,&project]).await?;
         if created == 0 {
             id=tx.query_opt("SELECT id FROM grad_jobs WHERE workspace_id=$1 AND idempotency_key=$2 AND request_hash=$3 AND kind='trainer'",
                 &[&ws,&key,&digest]).await?.ok_or(StoreError::Conflict)?.try_get(0)?;
         } else {
             self.check_admission(&tx, ws, "trainer").await?;
-            crate::projects::record(&tx, ws, &id, input).await?;
+            crate::projects::record(&tx, &id, input).await?;
             tx.execute("INSERT INTO grad_trainers(id,name,model,mode,task,adapter,max_cost_usd,idle_timeout_s,
                 autosave_every,max_seq_len,price_per_million_tokens,price_version,from_artifact_id,from_checkpoint_id,
                 state_checkpoint_id,step,total_steps,max_snapshots,snapshot_ttl_s,checkpoint_ttl_s)

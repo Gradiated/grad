@@ -447,13 +447,16 @@ fn projects_are_inspectable_across_git_revisions_without_login_or_execution() {
         }
     }
     assert_eq!(
-        run(repo, &["projects", "list"])["data"]
+        run(repo, &["projects", "list", "--local"])["data"]
             .as_array()
             .unwrap()
             .len(),
         2
     );
-    assert_eq!(run(&project, &["runs", "list"])["data"][0]["id"], "after");
+    assert_eq!(
+        run(&project, &["runs", "list", "."])["data"][0]["id"],
+        "after"
+    );
     let comparison = run(
         &project,
         &["runs", "compare", "prior:baseline", "HEAD:baseline"],
@@ -463,10 +466,10 @@ fn projects_are_inspectable_across_git_revisions_without_login_or_execution() {
     fs::write(run_dir.join("metrics.jsonl"), "changed").unwrap();
     // Discovery counts records without decoding their history.
     assert_eq!(
-        run(&project, &["projects", "list"])["data"][0]["run_count"],
+        run(&project, &["projects", "list", "--local"])["data"][0]["run_count"],
         1
     );
-    assert_error(&project, &["runs", "list"], "digest");
+    assert_error(&project, &["runs", "list", "."], "digest");
     assert!(!project.join(".grad").exists());
 }
 
