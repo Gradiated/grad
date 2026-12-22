@@ -1399,8 +1399,10 @@ def inkling_prompt_assistants(text: str) -> list[dict[str, Any]]:
 
 
 def _inkling_name_visible(name: str, messages: Sequence[dict[str, Any]]) -> bool:
+    # Only assistant names survive rendering. System/user metadata cannot
+    # affect delivery or replay because raw token prompts omit it entirely.
     return bool(_INKLING_SHORT_NAME.fullmatch(name)) or any(
-        m.get("role") in ("assistant", "system") and m.get("name") == name for m in messages
+        m.get("role") == "assistant" and m.get("name") == name for m in messages
     )
 
 
@@ -1577,6 +1579,8 @@ def _inkling_continuation_suffix(
             expected = actual
         pos += len(expected)
         if pos == len(history):
+            if next(assistant_indices, None) is not None:
+                return None
             return "".join(s.text for s in chat.segments[i + 1:])
     return None
 
@@ -1629,7 +1633,7 @@ def render_continuation_with_media(
         chat = expand_rendered(chat, processor)
     rendered = chat.text
     history = decode_raw(tokenizer, prefix)
-    if rendered.startswith(history):
+    if template_revision != "inkling2@1" and rendered.startswith(history):
         delta = tokenizer(rendered[len(history) :], add_special_tokens=False)["input_ids"]
         return [*map(int, prefix), *map(int, delta)], False, chat.media
     if template_revision == "inkling2@1":

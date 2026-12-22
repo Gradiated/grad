@@ -654,18 +654,28 @@ class InklingTemplateTests(unittest.TestCase):
                 edited = [*messages[:-2], dict(visible, **change), messages[-1]]
                 self.assertTrue(render_continuation(tok, prefix, edited, template_revision=revision)[1])
 
-        # A previously supplied display name survives delivery. Omitting it is an edit.
-        for prior in (dict(msg), {"role": "system", "name": name, "content": "Hi"}):
-            context = [prior, {"role": "user", "content": "Next"}]
-            delivered, parsed = parse_sample(raw, revision, None, context)
-            self.assertTrue(parsed)
-            self.assertEqual(delivered["name"], name)
+        from grad_trainer.templates import inkling_prompt_assistants
+
+        # The same system message with and without a name renders identically.
+        # Token and message sampling must therefore deliver the same reply.
+        user = {"role": "user", "content": "Next"}
+        for role in ("system", "assistant"):
+            context = [{"role": role, "name": name, "content": "Hi"}, user]
             prompt = render_chat(context, template_revision=revision, add_generation_prompt=True).text
+            delivered, parsed = parse_sample(raw, revision, None, inkling_prompt_assistants(prompt))
+            self.assertTrue(parsed)
+            self.assertEqual(parse_sample(raw, revision, None, context), (delivered, True))
+            self.assertEqual("name" in delivered, role == "assistant")
             prefix = tok(prompt + raw)["input_ids"]
-            continuation = [*context, delivered, {"role": "user", "content": "Again"}]
-            self.assertFalse(render_continuation(tok, prefix, continuation, template_revision=revision)[1])
-            del delivered["name"]
-            self.assertTrue(render_continuation(tok, prefix, continuation, template_revision=revision)[1])
+            continuation = [*context, delivered, user]
+            continued, reset = render_continuation(tok, prefix, continuation, template_revision=revision)
+            self.assertFalse(reset)
+            self.assertEqual(continued[:len(prefix)], prefix)
+            extra = [*continuation, {"role": "assistant", "content": "extra"}, user]
+            self.assertTrue(render_continuation(tok, prefix, extra, template_revision=revision)[1])
+            if role == "assistant":
+                del delivered["name"]
+                self.assertTrue(render_continuation(tok, prefix, continuation, template_revision=revision)[1])
 
     def test_only_a_native_token_can_resume_an_inkling_sample(self):
         from unittest.mock import Mock
@@ -724,7 +734,7 @@ class InklingTemplateTests(unittest.TestCase):
             self.assertEqual(rendered.trained_text, raw.replace("<|message_model|>", "<|message_model|>" + name))
             self.assertEqual(parse_assistant(rendered.trained_text, revision), (dict(message, name=name), True))
             history = [user, dict(message, name=name), user]
-            for supplied in (history, [{"role": "system", "name": name}], inkling_prompt_assistants(rendered.text)):
+            for supplied in (history, inkling_prompt_assistants(rendered.text)):
                 self.assertEqual(parse_sample(rendered.trained_text, revision, None, supplied),
                                  (dict(message, name=name), True))
             self.assertEqual(inkling_prompt_assistants(rendered.text.removesuffix(stop)), [])
