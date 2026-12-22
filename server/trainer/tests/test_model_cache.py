@@ -111,11 +111,14 @@ class ModelCacheTest(unittest.TestCase):
     def test_stable_metadata_reuses_digest_after_refresh(self):
         path, marker = self.seed_marker()
         spec = cache.INFERENCE_MODELS[self.model]
-        with patch.object(cache, "valid", wraps=cache.valid) as verify:
+        # A restore can preserve a future mtime. The ctime precedes verification.
+        future = path.stat().st_ctime_ns + 86400_000_000_000
+        os.utime(path, ns=(future, future))
+        later = path.stat().st_ctime_ns + 2_000_000_000
+        with patch.object(cache, "valid", wraps=cache.valid) as verify, patch.object(
+            cache, "verification_tick", return_value=later
+        ):
             self.assertEqual(cache.cached_bytes(self.root, spec), 6)
-            # Simulate publication on a later filesystem tick.
-            later = path.stat().st_ctime_ns + 2_000_000_000
-            os.utime(marker, ns=(later, later))
             self.assertEqual(cache.cached_bytes(self.root, spec), 6)
             verify.assert_called_once()
             replacement = self.folder / "replacement"
@@ -128,9 +131,9 @@ class ModelCacheTest(unittest.TestCase):
         original = b"a" * 16384
         path.write_bytes(original)
         identity = cache.fingerprint(path)
-        meta = dict(size=len(original), digest=hashlib.sha256(original).hexdigest(), verified=identity)
+        meta = dict(size=len(original), digest=hashlib.sha256(original).hexdigest(), verified=identity, verified_at=identity[3])
         cache.publish(marker, {"revision": self.folder.name, "files": {path.name: meta}})
-        tick = identity[-1]
+        tick = identity[3] + 2_000_000_000  # The marker is published on a later tick.
         os.utime(marker, ns=(tick, tick))
         with path.open("r+b") as stream:
             stream.seek(8192)
@@ -143,3 +146,16 @@ class ModelCacheTest(unittest.TestCase):
             with patch.object(cache, "emit") as emit, cache.locked(self.root, wait_for=self.model):
                 emit.assert_called_once_with({"event": "download.waiting", "model": self.model})
                 self.assertEqual(lock.call_args.args[1], cache.fcntl.LOCK_EX)
+
+    def test_configured_lock_timeout(self):
+        with cache.locked(self.root):
+            with patch.dict(os.environ, GRAD_MODEL_LOCK_TIMEOUT_SECONDS="0"):
+                with self.assertRaises(cache.SetupError) as error:
+                    with cache.locked(self.root, wait_for=self.model):
+                        self.fail("unexpected lock acquisition")
+                self.assertEqual(error.exception.code, "model_busy")
+            with patch.dict(os.environ, GRAD_MODEL_LOCK_TIMEOUT_SECONDS="nan"):
+                with self.assertRaises(cache.SetupError) as error:
+                    with cache.locked(self.root, wait_for=self.model):
+                        self.fail("unexpected lock acquisition")
+                self.assertEqual(error.exception.code, "invalid_timeout")

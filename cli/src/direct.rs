@@ -190,11 +190,23 @@ pub(crate) async fn invoke_runtime(
     if let Some(task) = events {
         let diagnostic = task.await.unwrap_or_default();
         if !result.status.success() {
-            let reason = diagnostic.unwrap_or(if request["offline"] == true {
-                "Check installed dependencies or retry without --offline."
+            let reason = if result.status.code().is_none() {
+                let mut message = "Check system logs for the termination cause.".to_owned();
+                if let Some(hint) = diagnostic {
+                    message.push_str(&format!(
+                        " Earlier runtime diagnostic (possibly unrelated): {hint}"
+                    ));
+                }
+                message
             } else {
-                "Check Python dependencies with grad doctor."
-            });
+                diagnostic
+                    .unwrap_or(if request["offline"] == true {
+                        "Check installed dependencies or retry without --offline."
+                    } else {
+                        "Check Python dependencies with grad doctor."
+                    })
+                    .to_owned()
+            };
             return Err(CliError::general(
                 "runtime_failed",
                 format!("Local runtime failed ({}). {reason}", result.status),

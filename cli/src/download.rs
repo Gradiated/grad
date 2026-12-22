@@ -107,7 +107,10 @@ pub async fn listen(stderr: tokio::process::ChildStderr, mode: Mode) -> Option<&
             bar = false;
         }
         match state {
-            State::Waiting => eprintln!("Waiting for another operation on {model}…"),
+            State::Waiting => {
+                announced = Some(phase);
+                eprintln!("Waiting for another operation on {model}…");
+            }
             State::Started => {
                 let destination = event.destination.as_deref().unwrap_or_default();
                 let remaining = total - done;
@@ -183,20 +186,24 @@ fn runtime_diagnostic(line: &str) -> Option<&'static str> {
 }
 
 fn update_diagnostic(previous: Option<&'static str>, line: &str) -> Option<&'static str> {
-    let line = line.trim();
-    if line.starts_with("Traceback (") || line.starts_with("error:") {
-        return runtime_diagnostic(line);
-    }
-    if line.to_ascii_lowercase().contains("warning:") {
+    let text = line.trim();
+    if text.is_empty() || text.starts_with("Caused by:") || text.starts_with("╰") {
         return previous;
     }
-    runtime_diagnostic(line).or(previous)
+    if text.starts_with("except ") || text.to_ascii_lowercase().contains("warning:") {
+        return None;
+    }
+    let continuation = line.starts_with(char::is_whitespace);
+    runtime_diagnostic(text).or(if continuation { previous } else { None })
 }
 
 #[test]
 fn diagnostic_survives_causes_but_not_an_unrelated_traceback() {
     let reason = update_diagnostic(None, "error: Failed to fetch");
     assert!(reason.is_some());
+    assert_eq!(update_diagnostic(reason, "Segmentation fault"), None);
+    assert_eq!(update_diagnostic(None, "    except ImportError:"), None);
+    assert_eq!(update_diagnostic(reason, "╰─▶ unexpected EOF"), reason);
     assert_eq!(
         update_diagnostic(reason, "  Caused by: unexpected EOF"),
         reason

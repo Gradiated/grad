@@ -5,6 +5,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -53,6 +54,31 @@ class Transfer:
         )
 
 
+def wait_for_lock(lock, model):
+    value = os.environ.get("GRAD_MODEL_LOCK_TIMEOUT_SECONDS")
+    if value is None:
+        emit({"event": "download.waiting", "model": model})
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return
+    try:
+        timeout = float(value)
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError
+    except ValueError:
+        raise SetupError("invalid_timeout", "GRAD_MODEL_LOCK_TIMEOUT_SECONDS must be finite and nonnegative.") from None
+    deadline = time.monotonic() + timeout
+    if timeout:
+        emit({"event": "download.waiting", "model": model})
+    while (remaining := deadline - time.monotonic()) > 0:
+        time.sleep(min(remaining, 0.25))
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            continue
+    raise SetupError("model_busy", f"Timed out waiting for {model}. Retry when the active operation finishes.")
+
+
 @contextmanager
 def locked(root, *, wait_for=None):
     root.mkdir(parents=True, exist_ok=True)
@@ -62,8 +88,7 @@ def locked(root, *, wait_for=None):
         except BlockingIOError:
             if wait_for is None:
                 raise SetupError("model_busy", "Model is in use. Retry after the active operation finishes.") from None
-            emit({"event": "download.waiting", "model": wait_for})
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            wait_for_lock(lock, wait_for)
         yield
 
 
@@ -135,6 +160,17 @@ def fingerprint(path):
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns]
 
 
+def verification_tick(root):
+    # Sample the cache filesystem's own clock before hashing. Never advance an
+    # earlier shard's verification time when publishing a later shard.
+    lock = root / ".lock"
+    try:
+        lock.touch()
+        return lock.stat().st_ctime_ns
+    except OSError:
+        return 0  # Read-only: validate now, without assuming the result is reusable.
+
+
 def publish(marker, saved):
     # Only the holder of the model lock replaces the marker.
     temp = marker.with_suffix(".tmp")
@@ -146,7 +182,6 @@ def cached_bytes(root, spec, *, verify=True):
     """Listing checks presence. Pull and generation also verify integrity under the model lock."""
     try:
         marker = root / "current.json"
-        published = marker.stat().st_mtime_ns
         saved = json.loads(marker.read_text())
         if saved["revision"] != spec.revision:
             return None
@@ -161,12 +196,13 @@ def cached_bytes(root, spec, *, verify=True):
                 return None
             if verify:
                 identity = fingerprint(path)
-                # Same-tick writes can preserve both timestamps. Only reuse a digest
-                # when the file strictly predates the marker that recorded it.
-                if meta.get("verified") != identity or max(identity[-2:]) >= published:
+                # ctime tracks writes even if the original mtime was restored.
+                # A future mtime is part of identity, never a freshness cutoff.
+                if meta.get("verified") != identity or identity[3] >= meta.get("verified_at", 0):
+                    tick = verification_tick(root)
                     if not valid(path, meta) or fingerprint(path) != identity:
                         return None
-                    meta["verified"] = identity
+                    meta.update(verified=identity, verified_at=tick)
                     changed = True
             total += meta["size"]
         if changed:
@@ -198,7 +234,7 @@ def prepare(args, root):
         progress.event("cached")
         return dest
     if args.get("offline") or is_offline():
-        raise SetupError("offline_cache_miss", f"Missing local weights. Run grad models pull {model}")
+        raise SetupError("offline_cache_miss", f"Local weights are missing or failed verification. Run grad models pull {model}")
     import httpx2 as httpx
     from huggingface_hub import try_to_load_from_cache
 
@@ -217,8 +253,9 @@ def prepare(args, root):
                     except OSError:
                         pass
             identity = fingerprint(path) if path.is_file() else None
+            tick = verification_tick(root) if identity else 0
             if valid(path, meta) and identity == fingerprint(path):
-                meta["verified"] = identity
+                meta.update(verified=identity, verified_at=tick)
                 progress.done += meta["size"]
                 continue
             part = path.with_name(name + ".partial")
@@ -240,7 +277,6 @@ def prepare(args, root):
         for name in pending:
             url = f"https://huggingface.co/{spec.repo}/resolve/{spec.revision}/{quote(name)}"
             fetch(client, url, dest / name, files[name], progress)
-            files[name]["verified"] = fingerprint(dest / name)
         publish(marker, {"revision": spec.revision, "files": files})
         progress.event("completed")
         return dest
