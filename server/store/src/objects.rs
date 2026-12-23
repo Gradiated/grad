@@ -733,57 +733,147 @@ fn status_of(text: &str) -> Option<http::StatusCode> {
     http::StatusCode::from_bytes(rest.get(..3)?.as_bytes()).ok()
 }
 
-/// The S3 error code in a response body, if it has one: the code if S3
-/// documents it or it's a plain CamelCase word, as S3's and MinIO's are,
-/// else "other". A code is the store's text, so a secret echoed into one
-/// (base64, hex, or with '_' or '-') isn't repeated.
+/// The S3 error code in a response body, if it has one: the code if it's on
+/// S3's documented list (Amazon S3 User Guide, "List of error codes"), a code
+/// this module names, or a MinIO code ("XMinio..."), else "other". A code is
+/// the store's text, so nothing else is repeated: a secret echoed into one,
+/// whatever it looks like, isn't.
 fn s3_code(body: &str) -> Option<&str> {
     const KNOWN: &[&str] = &[
+        "AccessControlListNotSupported",
         "AccessDenied",
+        "AccessPointAlreadyOwnedByYou",
         "AccountProblem",
+        "AllAccessDisabled",
+        "AmbiguousGrantByEmailAddress",
+        "AuthorizationHeaderMalformed",
+        "AuthorizationQueryParametersError",
         "BadDigest",
+        "BucketAlreadyExists",
+        "BucketAlreadyOwnedByYou",
+        "BucketHasAccessPointsAttached",
+        "BucketNotEmpty",
+        "ClientTokenConflict",
+        "ConditionalRequestConflict",
+        "ConnectionClosedByRequester",
+        "CredentialsNotSupported",
+        "CrossLocationLoggingProhibited",
+        "DeviceNotActiveError",
+        "EndpointNotFound",
         "EntityTooLarge",
         "EntityTooSmall",
         "ExpiredToken",
+        "IllegalLocationConstraintException",
+        "IllegalVersioningConfigurationException",
         "IncompleteBody",
+        "IncorrectEndpoint",
+        "IncorrectNumberOfFilesInPostRequest",
+        "InlineDataTooLarge",
         "InternalError",
         "InvalidAccessKeyId",
+        "InvalidAccessPoint",
+        "InvalidAccessPointAliasError",
+        "InvalidAddressingHeader",
         "InvalidArgument",
+        "InvalidBucketAclWithObjectOwnership",
         "InvalidBucketName",
+        "InvalidBucketOwnerAWSAccountID",
+        "InvalidBucketState",
         "InvalidDigest",
+        "InvalidEncryptionAlgorithmError",
+        "InvalidHostHeader",
+        "InvalidHttpMethod",
+        "InvalidLocationConstraint",
         "InvalidObjectState",
         "InvalidPart",
         "InvalidPartOrder",
+        "InvalidPayer",
+        "InvalidPolicyDocument",
         "InvalidRequest",
+        "InvalidSecurity",
+        "InvalidSessionException",
+        "InvalidSignature",
+        "InvalidStorageClass",
+        "InvalidTag",
+        "InvalidTargetBucketForLogging",
         "InvalidToken",
+        "InvalidURI",
         "KeyTooLongError",
+        "MalformedACLError",
+        "MalformedPOSTRequest",
+        "MalformedPolicy",
         "MalformedXML",
+        "MaxMessageLengthExceeded",
+        "MaxPostPreDataLengthExceededError",
+        "MetadataTooLarge",
         "MethodNotAllowed",
+        "MissingAuthenticationToken",
         "MissingContentLength",
+        "MissingRequestBodyError",
+        "MissingSecurityHeader",
+        "NoLoggingStatusForKey",
+        "NoSuchAccessPoint",
+        "NoSuchAsyncRequest",
         "NoSuchBucket",
+        "NoSuchBucketPolicy",
+        "NoSuchCORSConfiguration",
         "NoSuchKey",
+        "NoSuchLifecycleConfiguration",
+        "NoSuchMultiRegionAccessPoint",
+        "NoSuchObjectLockConfiguration",
+        "NoSuchPart",
+        "NoSuchTagSet",
         "NoSuchUpload",
+        "NoSuchVersion",
+        "NoSuchWebsiteConfiguration",
+        "NoTransformationDefined",
+        "NotDeviceOwnerError",
         "NotImplemented",
+        "NotModified",
+        "NotSignedUp",
+        "ObjectLockConfigurationNotFoundError",
         "OperationAborted",
+        "OwnershipControlsNotFoundError",
         "PermanentRedirect",
+        "PermanentRedirectControlError",
         "PreconditionFailed",
+        "Redirect",
+        "RequestHeaderSectionTooLarge",
+        "RequestIsNotMultiPartContent",
         "RequestTimeTooSkewed",
         "RequestTimeout",
+        "RequestTorrentOfBucketError",
+        "ResponseInterrupted",
+        "RestoreAlreadyInProgress",
+        "ServerSideEncryptionConfigurationNotFoundError",
         "ServiceUnavailable",
         "SignatureDoesNotMatch",
         "SlowDown",
+        "TagPolicyException",
         "TemporaryRedirect",
+        "TokenCodeInvalidError",
+        "TokenRefreshRequired",
+        "TooManyAccessPoints",
+        "TooManyBuckets",
+        "TooManyMultiRegionAccessPointregionsError",
+        "TooManyMultiRegionAccessPoints",
+        "UnauthorizedAccessError",
+        "UnexpectedContent",
+        "UnexpectedIPError",
+        "UnresolvableGrantByEmailAddress",
+        "UnsupportedArgument",
+        "UnsupportedSignature",
+        "UserKeyMustBeSpecified",
         "XAmzContentChecksumMismatch",
         "XAmzContentSHA256Mismatch",
     ];
     let start = body.find("<Code>")? + "<Code>".len();
     let code = &body[start..];
     let code = &code[..code.find("</Code>")?];
-    let camel = (1..=64).contains(&code.len())
-        && code.starts_with(|c: char| c.is_ascii_uppercase())
-        && code.chars().all(|c| c.is_ascii_alphanumeric())
-        && code.chars().any(|c| c.is_ascii_lowercase());
-    Some(match KNOWN.contains(&code) || camel {
+    let minio = code.strip_prefix("XMinio").is_some_and(|rest| {
+        (1..=58).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_alphanumeric())
+    });
+    Some(match KNOWN.contains(&code) || minio {
         true => code,
         false => "other",
     })
@@ -2454,13 +2544,12 @@ mod tests {
                 clients.internal.put(&path, payload).await.unwrap_err()
             }
         };
-        // Nothing listening.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // Nothing listening: a port bound, and held, but not listened on.
+        let held = tokio::net::TcpSocket::new_v4().unwrap();
+        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = held.local_addr().unwrap().port();
         let refused = put(client(format!("http://127.0.0.1:{port}"))).await;
+        drop(held);
         let logged = described(&refused, true);
         assert!(
             logged.contains("PUT") && logged.contains("connect"),
@@ -2622,11 +2711,18 @@ mod tests {
             described(&e, false),
             "Generic LocalFileSystem error: No space left on device"
         );
-        // Codes S3 and MinIO use are kept; what looks like a secret isn't.
+        // Codes S3 documents and MinIO codes are kept; anything else isn't.
         assert_eq!(s3_code("<Code>SlowDown</Code>"), Some("SlowDown"));
         let minio = "<Code>XMinioStorageFull</Code>";
         assert_eq!(s3_code(minio), Some("XMinioStorageFull"));
-        for secret in ["key_secret", "deadbeef0123", "ABCDEF0123", "QUJD+/="] {
+        let secrets = [
+            "key_secret",
+            "deadbeef0123",
+            "ABCDEF0123",
+            "QUJD+/=",
+            "Je7MtGbClwBF2Zp9Utk",
+        ];
+        for secret in secrets {
             let body = format!("<Code>{secret}</Code>");
             assert_eq!(s3_code(&body), Some("other"), "{secret}");
         }
