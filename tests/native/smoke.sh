@@ -311,8 +311,16 @@ try:
         raise AssertionError("Legacy server fixture did not start")
     subprocess.run([grad, "--profile", "local", "datasets", "create", "legacy"], env=env, check=True)
     assert json.loads(path.read_text())["profiles"]["local"] == previous
-    subprocess.run([grad, "ui", "--stop"], env=env, check=True)
-    assert server.wait(timeout=10) == 0
+    # A separate config can be running SQLite during a legacy export.
+    current = dict(env, XDG_CONFIG_HOME=str(Path.home() / "current-config"))
+    try:
+        subprocess.run([grad, "--profile", "local", "runs", "list"], env=current, check=True)
+        state = json.loads((root.parent / "workspace/server.json").read_text())
+        subprocess.run([grad, "--profile", "local", "ui", "--stop"], env=env, check=True)
+        assert Path(state["socket"]).is_socket(), "Stopped the unrelated SQLite workspace"
+        assert server.wait(timeout=10) == 0
+    finally:
+        subprocess.run([grad, "ui", "--stop"], env=current, check=True)
 finally:
     if server.poll() is None:
         server.kill()

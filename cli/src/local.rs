@@ -62,7 +62,7 @@ fn available_port(previous: Option<&Profile>) -> CliResult<u16> {
         .and_then(|u| url::Url::parse(u).ok())
         .and_then(|u| u.port());
     // Keep the archived profile usable with the previous server binary.
-    let legacy = saved.filter(|_| previous.is_some_and(|p| p.extra.contains_key("secrets_key")));
+    let legacy = saved.filter(|_| previous.is_some_and(is_legacy));
     if pinned.is_some() && pinned == legacy {
         return Err(CliError::usage("GRAD_PORT selects the port reserved for the previous local PostgreSQL profile. Unset GRAD_PORT or choose another port."));
     }
@@ -118,7 +118,7 @@ pub(crate) fn uses_workspace(cmd: &Command) -> bool {
 
 pub(crate) fn managed(profile: &Profile) -> bool {
     (profile.extra.get("workspace").and_then(|v| v.as_str()) == Some("sqlite")
-        || profile.extra.contains_key("secrets_key"))
+        || is_legacy(profile))
         && profile.base_url.as_deref().is_some_and(config::is_loopback)
         && profile
             .api_key
@@ -167,8 +167,18 @@ fn defaults_to_local(file: &ConfigFile) -> bool {
     })
 }
 
-fn legacy_root() -> CliResult<PathBuf> {
-    Ok(data_dir()?.join("native"))
+fn is_legacy(profile: &Profile) -> bool {
+    profile.extra.contains_key("secrets_key")
+}
+
+// An export can use a separate config while sharing the same data directory.
+// Always connect to and stop the server belonging to this config.
+fn profile_root(profile: Option<&Profile>) -> CliResult<PathBuf> {
+    if profile.is_some_and(is_legacy) {
+        Ok(data_dir()?.join("native"))
+    } else {
+        root()
+    }
 }
 
 pub(crate) async fn client() -> CliResult<Client> {
@@ -183,16 +193,8 @@ pub(crate) async fn client() -> CliResult<Client> {
             "The local profile points to another server.",
         ));
     }
-    let old = previous
-        .as_ref()
-        .is_some_and(|p| p.extra.contains_key("secrets_key"));
-    // A previous release may still own the local profile. Keep it usable
-    // for exports until the user explicitly stops that server.
-    let active = if old {
-        control::running_at(&legacy_root()?)?
-    } else {
-        running()?
-    };
+    let old = previous.as_ref().is_some_and(is_legacy);
+    let active = control::running_at(&profile_root(previous.as_ref())?)?;
     let key = previous
         .as_ref()
         .filter(|_| !old || active.is_some())
@@ -282,12 +284,9 @@ fn publish(
 
 pub(crate) async fn stop(ctx: &Ctx) -> CliResult {
     let _guard = control::command_lock().await?;
-    let directory = if running()?.is_some() {
-        root()?
-    } else {
-        legacy_root()?
-    };
-    control::stop_at(&directory).await?;
+    let config = ConfigFile::load(&config_path()?)?;
+    let profile = config.profiles.get(LOCAL_PROFILE).filter(|p| managed(p));
+    control::stop_at(&profile_root(profile)?).await?;
     ctx.out.line("Local workspace stopped.");
     ctx.out.done(&json!({"running":false}))
 }
