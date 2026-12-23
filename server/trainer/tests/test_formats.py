@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from grad_trainer.import_runner import detect_source, normalize_traces, normalize_traces_with_stats, parse_row
@@ -230,6 +231,155 @@ class ConnectorEdgeCaseTests(unittest.TestCase):
         self.assertEqual(rec["session_id"], "c1")
         plain = {"attributes": {"gen_ai.input.messages": "just text"}}
         self.assertEqual(normalize_traces([plain])[0]["messages"], [{"role": "user", "content": "just text"}])
+
+    def test_otel_genai_semconv_tool_calls(self) -> None:
+        """Every part of a tool-calling exchange is mapped (semantic conventions v1.37+)."""
+        inputs = [
+            {"role": "user", "parts": [{"type": "text", "content": "Weather in Paris?"}]},
+            {"role": "assistant", "parts": [{"type": "tool_call", "id": "c1", "name": "get_weather", "arguments": {"city": "Paris"}}]},
+            {"role": "tool", "parts": [
+                {"type": "tool_call_response", "id": "c1", "response": {"sky": "pluie légère"}},
+                {"type": "tool_call_response", "id": "c0", "result": "ok"},  # Pydantic AI's key
+            ]},
+        ]
+        outputs = [{"role": "assistant", "finish_reason": "tool_call", "parts": [
+            {"type": "text", "content": "Checking again."},
+            {"type": "tool_call", "id": "c2", "name": "get_weather", "arguments": '{"city": "Lyon"}'},
+            {"type": "tool_call", "name": "get_time"},
+        ]}]
+        parameters = {"type": "object", "properties": {"city": {"type": "string"}}}
+        definitions = [
+            {"type": "function", "name": "get_weather", "description": "Weather", "parameters": parameters},
+            {"name": "get_time", "input_schema": parameters},
+            {"type": "web_search", "name": "web_search"},
+        ]
+        system = [{"type": "text", "content": "Be brief."}, {"type": "text", "content": "Use tools."}]
+        structured = {
+            "gen_ai.system_instructions": system,
+            "gen_ai.input.messages": inputs,
+            "gen_ai.output.messages": outputs,
+            "gen_ai.tool.definitions": definitions,
+        }
+
+        def otlp(value: object) -> dict:
+            if isinstance(value, dict):
+                return {"kvlistValue": {"values": [{"key": k, "value": otlp(v)} for k, v in value.items()]}}
+            if isinstance(value, list):
+                return {"arrayValue": {"values": [otlp(v) for v in value]}}
+            return {"stringValue": value}
+
+        encodings = {
+            "structured": structured,
+            "json": {k: json.dumps(v) for k, v in structured.items()},
+            "otlp": [{"key": k, "value": otlp(v)} for k, v in structured.items()],
+        }
+
+        def call(name: str, arguments: object, **ids: str) -> dict:
+            return {**ids, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+        for encoding, attributes in encodings.items():
+            with self.subTest(encoding=encoding):
+                rec = normalize_traces([{"attributes": attributes}])[0]
+                self.assertEqual(
+                    rec["messages"],
+                    [
+                        {"role": "system", "content": "Be brief.\nUse tools."},
+                        {"role": "user", "content": "Weather in Paris?"},
+                        {"role": "assistant", "content": None, "tool_calls": [call("get_weather", {"city": "Paris"}, id="c1")]},
+                        {"role": "tool", "content": '{"sky": "pluie légère"}', "tool_call_id": "c1"},
+                        {"role": "tool", "content": "ok", "tool_call_id": "c0"},
+                        {
+                            "role": "assistant",
+                            "content": "Checking again.",
+                            "tool_calls": [call("get_weather", '{"city": "Lyon"}', id="c2"), call("get_time", {})],
+                        },
+                    ],
+                )
+                self.assertEqual(
+                    rec["tools"],
+                    [
+                        {"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": parameters}},
+                        {"type": "function", "function": {"name": "get_time", "parameters": parameters}},
+                    ],
+                )
+
+    def test_otel_system_instructions_do_not_repeat_or_stand_alone(self) -> None:
+        chat = [{"role": "system", "content": "from history"}, {"role": "user", "content": "q"}]
+        rec = normalize_traces([{"attributes": {"gen_ai.system_instructions": "s", "gen_ai.input.messages": chat}}])[0]
+        self.assertEqual(rec["messages"], chat)
+        self.assertEqual(normalize_traces([{"attributes": {"gen_ai.system_instructions": "s"}}]), [])
+
+    def test_otel_indexed_tool_calls(self) -> None:
+        """OpenLLMetry and OpenInference write one attribute per field of each tool call."""
+        parameters = {"type": "object", "properties": {"city": {"type": "string"}}}
+        tool = {"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": parameters}}
+        arguments = '{"city": "Paris"}'
+        openllmetry = {
+            "gen_ai.prompt.0.role": "user",
+            "gen_ai.prompt.0.content": "Weather?",
+            "gen_ai.prompt.1.role": "assistant",
+            "gen_ai.prompt.1.tool_calls.0.id": "c1",
+            "gen_ai.prompt.1.tool_calls.0.name": "get_weather",
+            "gen_ai.prompt.1.tool_calls.0.arguments": arguments,
+            "gen_ai.prompt.2.role": "tool",
+            "gen_ai.prompt.2.content": "rain",
+            "gen_ai.prompt.2.tool_call_id": "c1",
+            "gen_ai.completion.0.finish_reason": "tool_calls",
+            "gen_ai.completion.0.tool_calls.0.id": "c2",
+            "gen_ai.completion.0.tool_calls.0.name": "get_weather",
+            "gen_ai.completion.0.tool_calls.0.arguments": arguments,
+            "llm.request.functions.0.name": "get_weather",
+            "llm.request.functions.0.description": "Weather",
+            "llm.request.functions.0.parameters": json.dumps(parameters),
+        }
+        call = "message.tool_calls.0.tool_call"
+        openinference = {
+            "llm.input_messages.0.message.role": "user",
+            "llm.input_messages.0.message.contents.0.message_content.type": "text",
+            "llm.input_messages.0.message.contents.0.message_content.text": "Weather?",
+            f"llm.input_messages.1.{call}.id": "c1",
+            f"llm.input_messages.1.{call}.function.name": "get_weather",
+            f"llm.input_messages.1.{call}.function.arguments": arguments,
+            "llm.input_messages.1.message.role": "assistant",
+            "llm.input_messages.2.message.role": "tool",
+            "llm.input_messages.2.message.content": "rain",
+            "llm.input_messages.2.message.tool_call_id": "c1",
+            "llm.output_messages.0.message.role": "assistant",
+            f"llm.output_messages.0.{call}.id": "c2",
+            f"llm.output_messages.0.{call}.function.name": "get_weather",
+            f"llm.output_messages.0.{call}.function.arguments": arguments,
+            "llm.tools.0.tool.json_schema": json.dumps(tool),
+        }
+
+        def nested_call(call_id: str) -> dict:
+            return {"role": "assistant", "tool_calls": [{"tool_call": {"id": call_id, "function": {"name": "get_weather", "arguments": arguments}}}]}
+
+        nested = {
+            "llm": {
+                "input_messages": [
+                    {"message": {"role": "user", "contents": [{"message_content": {"type": "text", "text": "Weather?"}}]}},
+                    {"message": nested_call("c1")},
+                    {"message": {"role": "tool", "content": "rain", "tool_call_id": "c1"}},
+                ],
+                "output_messages": [{"message": nested_call("c2")}],
+                "tools": [{"tool": {"json_schema": tool}}],
+            }
+        }
+        for exporter, attributes in (("openllmetry", openllmetry), ("openinference", openinference), ("nested", nested)):
+            with self.subTest(exporter=exporter):
+                rec = normalize_traces([{"attributes": attributes}])[0]
+                user, asked, result, answer = rec["messages"]
+                self.assertEqual(user, {"role": "user", "content": "Weather?"})
+                self.assertEqual(result, {"role": "tool", "content": "rain", "tool_call_id": "c1"})
+                for msg, call_id in ((asked, "c1"), (answer, "c2")):
+                    self.assertEqual(msg["role"], "assistant")
+                    self.assertEqual(
+                        msg["tool_calls"],
+                        [{"id": call_id, "type": "function", "function": {"name": "get_weather", "arguments": arguments}}],
+                    )
+                self.assertEqual(rec["tools"], [tool])
+        # With content capture off, a completion is only its finish reason: still no messages.
+        self.assertEqual(normalize_traces([{"attributes": {"gen_ai.completion.0.finish_reason": "stop"}}]), [])
 
     def test_tool_calls_and_anthropic_blocks_are_kept(self) -> None:
         call = [{"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}]

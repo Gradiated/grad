@@ -5,7 +5,8 @@
 - ``openai_chat``: OpenAI chat fine-tuning JSONL (``messages`` + ``tools``)
 - ``otel``: OpenTelemetry GenAI spans (``gen_ai.prompt.N.*`` and ``gen_ai.input.messages``) and
   OpenInference spans (``llm.input_messages.N.message.*``); attributes may be a dict or an
-  OTLP JSON list of ``{key, value: {stringValue|intValue|...}}``
+  OTLP JSON list of ``{key, value: {stringValue|intValue|...}}``. Tool calls, tool results, tool
+  definitions and system instructions are mapped to ``messages`` and ``tools``
 
 Provider formats (Langfuse, LangSmith, ...) live in ``grad_trainer.providers``, one class each.
 """
@@ -15,7 +16,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, message, record_metadata
+from .records import NATIVE_FIELDS, coerce_messages, coerce_scores, drop_none, maybe_json, message, record_metadata
 
 _SHAREGPT_ROLES: dict[str, str] = {
     "human": "user",
@@ -197,16 +198,23 @@ def _otlp_value(value: Any) -> Any:
         return int(value["intValue"])
     if "arrayValue" in value:
         return [_otlp_value(v) for v in value["arrayValue"].get("values", [])]
+    if "kvlistValue" in value:
+        return {str(kv["key"]): _otlp_value(kv.get("value")) for kv in value["kvlistValue"].get("values", [])}
     return value
+
+
+# Lists of objects that flatten to ``name.0.field`` keys, and objects that stay whole.
+_INDEXED_LISTS = ("input_messages", "output_messages", "tool_calls", "contents", "tools")
+_JSON_FIELDS = ("arguments", "parameters", "json_schema")
 
 
 def _flatten(value: dict[str, Any], prefix: str = "") -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in value.items():
         name = f"{prefix}{key}"
-        if isinstance(val, dict):
+        if isinstance(val, dict) and not name.endswith(_JSON_FIELDS):
             out.update(_flatten(val, f"{name}."))
-        elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(("input_messages", "output_messages")):
+        elif isinstance(val, list) and val and all(isinstance(v, dict) for v in val) and key.endswith(_INDEXED_LISTS):
             for i, item in enumerate(val):
                 out.update(_flatten(item, f"{name}.{i}."))
         else:
@@ -224,18 +232,70 @@ def otel_attributes(row: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
-def _indexed_messages(attrs: dict[str, Any], prefix: str, role_key: str, content_key: str, default_role: str) -> list[dict[str, Any]]:
+def _indexed(attrs: dict[str, Any], prefix: str) -> list[dict[str, Any]]:
+    """The objects of a flattened list, in index order (``prefix.0.field``, ``prefix.1.field``, ...)."""
+    items: dict[int, dict[str, Any]] = {}
+    for key, val in attrs.items():
+        if key.startswith(f"{prefix}."):
+            index, _, field = key[len(prefix) + 1 :].partition(".")
+            if index.isdecimal() and field:
+                items.setdefault(int(index), {})[field] = val
+    return [items[i] for i in sorted(items)]
+
+
+def _tool_call(call_id: Any, name: Any, arguments: Any) -> dict[str, Any]:
+    call = {"type": "function", "function": {"name": str(name or ""), "arguments": {} if arguments in (None, "") else arguments}}
+    return call if call_id is None else {"id": str(call_id), **call}
+
+
+def _indexed_messages(attrs: dict[str, Any], prefix: str, default_role: str) -> list[dict[str, Any]]:
+    """Messages with one attribute per field: OpenLLMetry (``0.content``, ``0.tool_calls.0.name``)
+    and OpenInference (``0.message.content``, ``0.message.tool_calls.0.tool_call.function.name``)."""
     messages = []
-    idx = 0
-    while f"{prefix}.{idx}.{content_key}" in attrs or f"{prefix}.{idx}.{role_key}" in attrs:
+    for item in _indexed(attrs, prefix):
+        msg = {key.removeprefix("message."): val for key, val in item.items()}
+        calls = [
+            {key.removeprefix("tool_call.").removeprefix("function."): val for key, val in call.items()}
+            for call in _indexed(msg, "tool_calls")
+        ]
+        blocks = _indexed(msg, "contents")
+        if not (calls or blocks or "role" in msg or "content" in msg):
+            continue  # only a finish reason: the exporter didn't capture content
+        content = msg.get("content")
+        if not content and blocks:
+            texts = [b.get("message_content.text") for b in blocks if b.get("message_content.type", "text") == "text"]
+            content = "".join(str(t) for t in texts if t is not None)
         messages.append(
-            {
-                "role": str(attrs.get(f"{prefix}.{idx}.{role_key}", default_role)),
-                "content": str(attrs.get(f"{prefix}.{idx}.{content_key}", "")),
-            }
+            message(
+                {
+                    "role": msg.get("role", default_role),
+                    "content": None if content is None else str(content),
+                    "tool_calls": [_tool_call(c.get("id"), c.get("name"), c.get("arguments")) for c in calls],
+                    "tool_call_id": msg.get("tool_call_id"),
+                    "name": msg.get("name"),
+                },
+                default_role,
+            )
         )
-        idx += 1
     return messages
+
+
+def _parts_messages(msg: dict[str, Any], default_role: str) -> list[dict[str, Any]]:
+    """A semantic conventions message (``role`` and typed ``parts``): each tool response becomes a
+    ``tool`` message of its own, followed by the message's text and tool calls."""
+    parts = [p for p in msg["parts"] if isinstance(p, dict)]
+    out = []
+    for part in parts:
+        if part.get("type") == "tool_call_response":
+            result = part.get("response", part.get("result"))  # Pydantic AI writes ``result``
+            content = result if result is None or isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            out.append(message({"content": content, "tool_call_id": part.get("id"), "name": part.get("name")}, "tool"))
+    calls = [_tool_call(p.get("id"), p.get("name"), p.get("arguments")) for p in parts if p.get("type") == "tool_call"]
+    text = "".join(str(p.get("content") or "") for p in parts if p.get("type") == "text")
+    if text or calls or not out:
+        role = msg.get("role", default_role)
+        out.append(message({"role": role, "content": text or (None if calls else ""), "tool_calls": calls, "name": msg.get("name")}, role))
+    return out
 
 
 def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
@@ -248,8 +308,7 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
         out = []
         for msg in value:
             if isinstance(msg, dict) and isinstance(msg.get("parts"), list):
-                text = "".join(str(p.get("content", "")) for p in msg["parts"] if isinstance(p, dict) and p.get("type") == "text")
-                out.append({"role": str(msg.get("role", default_role)), "content": text})
+                out.extend(_parts_messages(msg, default_role))
             elif isinstance(msg, dict):
                 out.append(message(msg, default_role))
         return out
@@ -257,20 +316,53 @@ def _json_messages(value: Any, default_role: str) -> list[dict[str, Any]]:
 
 
 def otel_messages(attrs: dict[str, Any]) -> list[dict[str, Any]]:
-    messages = _indexed_messages(attrs, "gen_ai.prompt", "role", "content", "user")
-    messages += _indexed_messages(attrs, "gen_ai.completion", "role", "content", "assistant")
+    messages = _indexed_messages(attrs, "gen_ai.prompt", "user")
+    messages += _indexed_messages(attrs, "gen_ai.completion", "assistant")
     if not messages:  # OpenInference
-        messages = _indexed_messages(attrs, "llm.input_messages", "message.role", "message.content", "user")
-        messages += _indexed_messages(attrs, "llm.output_messages", "message.role", "message.content", "assistant")
+        messages = _indexed_messages(attrs, "llm.input_messages", "user")
+        messages += _indexed_messages(attrs, "llm.output_messages", "assistant")
     if not messages and "gen_ai.input.messages" in attrs:  # current GenAI semantic conventions
         messages = _json_messages(attrs["gen_ai.input.messages"], "user")
         messages += _json_messages(attrs.get("gen_ai.output.messages"), "assistant")
+        system = _system_instructions(attrs.get("gen_ai.system_instructions"))
+        if system and messages and messages[0]["role"] != "system":
+            messages.insert(0, {"role": "system", "content": system})
     return messages
+
+
+def _system_instructions(value: Any) -> str:
+    value = maybe_json(value)
+    if isinstance(value, list):
+        return "\n".join(str(p["content"]) for p in value if isinstance(p, dict) and p.get("type") == "text" and p.get("content"))
+    return value if isinstance(value, str) else ""
+
+
+def otel_tools(attrs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The span's function tools in OpenAI format. Exporters write each tool as its provider does:
+    OpenAI's nested or flat form, or Anthropic's ``input_schema``."""
+    raw = maybe_json(attrs.get("gen_ai.tool.definitions"))
+    if not isinstance(raw, list):
+        raw = [t.get("tool.json_schema") for t in _indexed(attrs, "llm.tools")]  # OpenInference
+        raw = raw or _indexed(attrs, "llm.request.functions")  # OpenLLMetry
+    tools = []
+    for tool in map(maybe_json, raw):
+        if not isinstance(tool, dict):
+            continue
+        if isinstance(tool.get("function"), dict):
+            tools.append(tool)
+        elif tool.get("name") and tool.get("type", "function") in ("function", "custom"):  # not a hosted tool
+            parameters = maybe_json(tool.get("parameters", tool.get("input_schema")))
+            function = drop_none(name=tool["name"], description=tool.get("description"), parameters=parameters)
+            tools.append({"type": "function", "function": function})
+    return tools
 
 
 def parse_otel(row: dict[str, Any]) -> dict[str, Any]:
     attrs = otel_attributes(row)
     record: dict[str, Any] = {"messages": otel_messages(attrs)}
+    tools = otel_tools(attrs)
+    if tools:
+        record["tools"] = tools
     session = attrs.get("session.id") or attrs.get("gen_ai.conversation.id") or row.get("trace_id") or row.get("traceId")
     if session:
         record["session_id"] = str(session)
