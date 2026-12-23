@@ -1,7 +1,7 @@
 //! Validate inline media and inspect image headers without decoding pixels.
 //! Planning uses the model's image marker, while the trainer receives the original bytes.
 use crate::{invalid, render::array, request::Recipe, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::Engine;
 use serde_json::Value;
 
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -30,15 +30,24 @@ impl ImageEstimate {
 
 fn dimensions(part: &Value) -> Option<imagesize::ImageSize> {
     let (_, data) = part["image_url"]["url"].as_str()?.split_once(";base64,")?;
-    // Most headers fit in 96 bytes. JPEG metadata may precede the frame
-    // dimensions, so retry with a larger bounded prefix when needed.
-    let probe = |n: usize| {
-        let header = STANDARD
-            .decode(&data.as_bytes()[..data.len().min(n)])
-            .ok()?;
-        imagesize::blob_size(&header).ok()
+    // Scan progressively so normal headers stay cheap but JPEG metadata can
+    // span the whole validated image. Match image_uri's padding-bit tolerance.
+    const ENGINE: base64::engine::GeneralPurpose = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        base64::engine::general_purpose::PAD.with_decode_allow_trailing_bits(true),
+    );
+    let limit = data.len().min(MAX_IMAGE_BYTES.div_ceil(3) * 4);
+    let mut end = 128.min(limit);
+    let size = loop {
+        let header = ENGINE.decode(&data.as_bytes()[..end]).ok()?;
+        if let Ok(size) = imagesize::blob_size(&header) {
+            break size;
+        }
+        if end == limit || !header.starts_with(&[0xff, 0xd8]) {
+            return None;
+        }
+        end = (end * 8).min(limit);
     };
-    let size = probe(128).or_else(|| probe(256 * 1024))?;
     // External eval targets may resize images above the trainer's pixel
     // limit. Probe only dimensions here and leave training limits intact.
     (size.width.checked_mul(size.height)? > 0).then_some(size)
@@ -157,6 +166,20 @@ pub fn validate(record: &Value, recipe: &Recipe, model: &Value) -> Result<bool> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
+
+    #[test]
+    fn jpeg_frame_after_large_metadata_uses_real_dimensions() {
+        let mut bytes = vec![0xff, 0xd8];
+        for _ in 0..5 {
+            bytes.extend([0xff, 0xed, 0xff, 0xff]);
+            bytes.resize(bytes.len() + 65533, 0);
+        }
+        bytes.extend([0xff, 0xc0, 0, 11, 8, 8, 192, 5, 0, 1, 1, 17, 0, 0xff, 0xd9]);
+        let url = format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes));
+        let image = ImageEstimate::from_part(&serde_json::json!({"image_url":{"url":url}}));
+        assert_eq!(image.tokens("qwen3.5@1"), 2800);
+    }
 
     #[test]
     fn large_eval_images_are_resized_to_the_model_budget() {
