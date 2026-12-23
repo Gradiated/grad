@@ -535,11 +535,11 @@ impl object_store::client::HttpService for Noted {
 }
 
 /// A store request's error, with when the request began. It stands in for
-/// the error's own source, so the error's chain reads as it did unmarked.
-/// That holds for its messages, not its types: the source itself is no
-/// longer in the chain, so a downcast to it (a reqwest or io error) finds
-/// nothing. Nothing here or in object_store downcasts past the HttpError,
-/// whose kind is kept.
+/// the HttpError's direct source, so the chain reads as it did unmarked.
+/// That holds for its messages, not for that one source's type: a downcast
+/// at that level (to the reqwest or io error there) finds nothing, while its
+/// own causes still downcast normally. As of object_store 0.12.5 nothing
+/// here or there downcasts past the HttpError, whose kind is kept.
 #[derive(Debug)]
 struct Started {
     at: Instant,
@@ -557,9 +557,10 @@ impl Started {
 
 impl std::fmt::Display for Started {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // An HttpError always has a source (`HttpError::new` takes one).
         match std::error::Error::source(&self.error) {
             Some(source) => write!(f, "{source}"),
-            None => write!(f, "{}", self.error),
+            None => Ok(()),
         }
     }
 }
