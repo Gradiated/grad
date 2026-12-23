@@ -1049,7 +1049,7 @@ impl Objects {
         use tokio::io::AsyncReadExt;
         let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
         let store = self.open()?;
-        // The caller gets a bare Storage, so the store's own error is logged.
+        // The caller gets a bare error, so its cause is logged.
         let key = path.to_string();
         let failed = |error: &dyn std::fmt::Display| {
             eprintln!("Multipart PUT {key} failed: {error}");
@@ -1061,7 +1061,11 @@ impl Objects {
         let mut written = 0;
         loop {
             let read = reader.read(&mut buf).await;
-            let count = read.map_err(|e| read_failed(written, e))?;
+            let count = read.map_err(|e| {
+                let path = file.display();
+                eprintln!("Multipart PUT {key}: reading {path} failed: {e}");
+                read_failed(written, e)
+            })?;
             if count == 0 {
                 break;
             }
