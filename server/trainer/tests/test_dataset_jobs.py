@@ -133,13 +133,26 @@ class FoldTest(_FoldHarness):
             with self.assertRaises(pa.ArrowInvalid), dataset_sql.connect() as con:
                 list(dataset_sql.training_batches(con, plan))
 
+    def test_training_normalizes_different_delta_schemas(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from grad_trainer.records import MergedDataset
+
+        files = [self._part([{"id": k, "group_id": k}]) for k in ("a", "b")]
+        path = files[1]["url"]
+        table = pq.read_table(path)
+        pq.write_table(table.set_column(table.schema.get_field_index("payload"), "payload", table["payload"].cast(pa.large_string())), path)
+        ds = MergedDataset.from_plan({"deltas": [dict(f, bucket=0) for f in files]}, self.dir / "train", self._download)
+        self.assertEqual([r["group_id"] for r in ds], ["a", "b"])
+
     def test_training_keeps_base_delta_reconciliation(self) -> None:
         from grad_trainer.records import MergedDataset
 
-        self._fold([self._part([{"id": "a", "group_id": "original"}])], "major", 0)
+        self._fold([self._part([{"id": "a", "group_id": "original"}, {"id": "b", "group_id": "base"}])], "major", 0)
         self._fold([self._part([{"id": "a", "group_id": "new"}])], "minor", 0)
         ds = MergedDataset.from_plan({"base": self.base, "deltas": self.delta}, self.dir / "train", self._download)
-        self.assertEqual(ds.heads[:], [{"id": "a", "group_id": "new"}])
+        self.assertEqual(ds.heads[:], [{"id": "b", "group_id": "base"}, {"id": "a", "group_id": "new"}])
 
     def test_minor_then_major_folds_equal_the_reference_merge(self) -> None:
         rng = random.Random(3)
