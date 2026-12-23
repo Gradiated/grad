@@ -923,7 +923,7 @@ fn storage_metrics(body: &mut String, ops: &StorageOps) {
         body,
         "grad_storage_operations_cancelled_total",
         "counter",
-        "Object storage operations whose caller stopped waiting, or held a read past the store client's request timeout, before they finished, by operation. They're left out of grad_storage_operation_duration_seconds, except a getStream, which is timed until the object opens and can be cancelled mid-read.",
+        "Object storage operations whose caller stopped waiting before they finished, by operation. They're left out of grad_storage_operation_duration_seconds.",
     );
     for (op, count) in &ops.cancelled {
         let _ = writeln!(
@@ -1382,10 +1382,8 @@ mod tests {
              # HELP grad_storage_operation_errors_total Object storage operations that failed, by operation.\n\
              # TYPE grad_storage_operation_errors_total counter\n\
              # HELP grad_storage_operations_cancelled_total Object storage operations whose caller stopped \
-             waiting, or held a read past the store client's request timeout, before they finished, by \
-             operation. They're left out of \
-             grad_storage_operation_duration_seconds, except a getStream, which is timed until the object \
-             opens and can be cancelled mid-read.\n\
+             waiting before they finished, by operation. They're left out of \
+             grad_storage_operation_duration_seconds.\n\
              # TYPE grad_storage_operations_cancelled_total counter\n"
         );
         let mut put = Histogram::new(STORAGE_DURATION_BUCKETS);

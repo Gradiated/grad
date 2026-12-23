@@ -233,14 +233,15 @@ async fn exercise(addr: std::net::SocketAddr, s3: grad_test_stack::Bucket) {
     assert_eq!(rise(&failed, &after, &errors("get")), 1);
     assert_eq!(rise(&failed, &after, &errors("head")), 0);
 
-    // A missing bucket counts, and callers see nothing about it: NotFound on
-    // a read, Storage on a write. SeaweedFS creates a bucket on its first
-    // put, so a put can't show it here.
+    // A missing bucket counts, but callers see only NotFound. SeaweedFS
+    // creates a bucket on its first put, so a put can't show it here.
     let absent = named("grad-absent", &s3.secret_access_key);
-    let read = absent.get("ws/metrics/a").await.map(drop);
-    assert!(matches!(read, Err(StoreError::NotFound)), "{read:?}");
-    let write = absent.delete("ws/metrics/a").await;
-    assert!(matches!(write, Err(StoreError::Storage)), "{write:?}");
+    for result in [
+        absent.get("ws/metrics/a").await.map(drop),
+        absent.delete("ws/metrics/a").await,
+    ] {
+        assert!(matches!(result, Err(StoreError::NotFound)), "{result:?}");
+    }
     let gone = scrape().await;
     for op in ["get", "delete"] {
         assert_eq!(rise(&gone, &failed, &errors(op)), 1, "{op}");

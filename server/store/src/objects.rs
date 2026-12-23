@@ -43,25 +43,13 @@ pub struct S3Clients {
     internal: Arc<AmazonS3>,
     public: Arc<AmazonS3>,
     http: reqwest::Client,
-    /// object_store's per-request timeout, unless disabled.
-    timeout: Option<std::time::Duration>,
 }
 impl S3Clients {
     fn new(builder: AmazonS3Builder, public_endpoint: Option<String>) -> Result<Self, StoreError> {
-        // A timed-out read tells whose time it was by its request's deadline,
-        // which the client marks on the request's errors.
-        let builder = builder.with_http_connector(Noting::default());
         let region = builder
             .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
             .unwrap_or_else(|| "us-east-1".to_owned());
         let http = build_http_client(&builder)?;
-        // object_store's default client options carry a 30 s timeout, so
-        // there's a value here unless it was disabled.
-        let timeout = builder
-            .get_config_value(&object_store::aws::AmazonS3ConfigKey::Client(
-                object_store::ClientConfigKey::Timeout,
-            ))
-            .and_then(|value| humantime::parse_duration(&value).ok());
         let internal = Arc::new(
             builder
                 .clone()
@@ -83,7 +71,6 @@ impl S3Clients {
             internal,
             public,
             http,
-            timeout,
         })
     }
 }
@@ -179,16 +166,6 @@ impl From<StoreError> for Failure {
 impl Failure {
     fn local(e: std::io::Error) -> Self {
         Self::Local(e.into())
-    }
-    /// The caller's error for `op`. A missing bucket is NotFound where a key
-    /// can be missing, as on a read, and Storage on a write (put, copy,
-    /// delete), which a missing bucket fails, so callers answer it as a
-    /// failure, not a missing resource.
-    fn for_caller(self, op: &str) -> StoreError {
-        match self {
-            Self::NoBucket if [PUT, "copy", "delete"].contains(&op) => StoreError::Storage,
-            failure => failure.into_error(),
-        }
     }
     fn into_error(self) -> StoreError {
         match self {
@@ -288,7 +265,7 @@ async fn observe<T>(
         }
         Err(Failure::Reached(_)) => (),
     }
-    result.map_err(|failure| failure.for_caller(op))
+    result.map_err(Failure::into_error)
 }
 
 /// Every object under some prefixes.
@@ -384,629 +361,11 @@ impl Drop for Pages {
     }
 }
 
-/// An object's bytes after getStream opened it. A read error counts as a
-/// failed getStream, unless the client cut the request short for the reader.
-/// The store client's request timeout runs over the whole request, the
-/// reader's time away included, so a timeout counts as cancelled if the
-/// reader was away for most of the timeout before the request's deadline, as
-/// does any error after the reader stayed away longer than the timeout, and a
-/// stream dropped after its first read and before its last byte. A deleted
-/// object is an answer, a missing bucket isn't.
-struct Body {
-    op: &'static str,
-    bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
-    /// Bytes still to come. A reader that knows the size, like a response
-    /// with a Content-Length, can stop at the last byte without asking for
-    /// the end.
-    left: u64,
-    /// The reader's time away over the store client's request timeout, if
-    /// it has one.
-    absence: Option<Absence>,
-    /// When the reader last got bytes, or the object opened.
-    handed: Instant,
-    /// The reader's current read has begun.
-    reading: bool,
-    /// The reader stayed away longer than the request timeout before its
-    /// current read.
-    stalled: bool,
-    /// The reader asked for bytes. One that never did, like a HEAD
-    /// response, didn't wait on the read.
-    asked: bool,
-    /// The stream failed, delivered its last byte or ended. A 0-byte
-    /// object settles when its stream ends.
-    settled: bool,
-}
-
-impl Body {
-    fn new(
-        op: &'static str,
-        bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
-        size: u64,
-        timeout: Option<std::time::Duration>,
-    ) -> Self {
-        Self {
-            op,
-            bytes,
-            left: size,
-            absence: timeout.map(Absence::new),
-            handed: Instant::now(),
-            reading: false,
-            stalled: false,
-            asked: false,
-            settled: false,
-        }
-    }
-}
-
-impl Stream for Body {
-    type Item = object_store::Result<bytes::Bytes>;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        this.asked = true;
-        if !this.reading {
-            this.reading = true;
-            let now = Instant::now();
-            let away = now - this.handed;
-            this.stalled = this.absence.as_ref().is_some_and(|a| away > a.window);
-            if let Some(absence) = &mut this.absence {
-                absence.add(this.handed, now);
-            }
-        }
-        let poll = this.bytes.poll_next_unpin(cx);
-        match &poll {
-            Poll::Ready(Some(Ok(bytes))) => {
-                (this.handed, this.reading) = (Instant::now(), false);
-                this.left = this.left.saturating_sub(bytes.len() as u64);
-                this.settled |= this.left == 0;
-            }
-            Poll::Ready(Some(Err(e))) if !this.settled => {
-                this.settled = true;
-                let deleted = matches!(e, object_store::Error::NotFound { .. }) && !no_bucket(e);
-                // The reader's pace ran the request out of time: it was away
-                // for most of the timeout before the deadline of the request
-                // that timed out. A timeout before that deadline, like on
-                // connecting, isn't the reader's.
-                let paced = timed_out(e)
-                    && (this.absence.as_ref().zip(began(e))).is_some_and(|(a, began)| {
-                        let deadline = began + a.window;
-                        deadline <= Instant::now() && a.within(deadline) > a.window / 2
-                    });
-                if !deleted {
-                    if this.stalled || paced {
-                        crate::metrics::cancel_storage(this.op);
-                    } else {
-                        crate::metrics::count_storage_error(this.op);
-                    }
-                }
-            }
-            Poll::Ready(None) => {
-                // Short of the object's size: the store gave too few bytes.
-                if !this.settled && this.left > 0 {
-                    crate::metrics::count_storage_error(this.op);
-                }
-                this.settled = true;
-            }
-            _ => (),
-        }
-        poll
-    }
-}
-
-impl Drop for Body {
-    fn drop(&mut self) {
-        if self.asked && !self.settled {
-            crate::metrics::cancel_storage(self.op);
-        }
-    }
-}
-
-/// object_store's own HTTP client, marking each request's errors with when
-/// the request began, so a read that times out knows the deadline of the
-/// request that did. A credential request is made while its reader waits,
-/// so the timeout before its deadline holds none of the reader's absence.
-#[derive(Debug, Default)]
-struct Noting(object_store::client::ReqwestConnector);
-
-impl object_store::client::HttpConnector for Noting {
-    fn connect(
-        &self,
-        options: &object_store::ClientOptions,
-    ) -> object_store::Result<object_store::client::HttpClient> {
-        let client = self.0.connect(options)?;
-        Ok(object_store::client::HttpClient::new(Noted(client)))
-    }
-}
-
-#[derive(Debug)]
-struct Noted(object_store::client::HttpClient);
-
-impl object_store::client::HttpService for Noted {
-    // The trait is an async_trait one, spelled out.
-    fn call<'life0, 'async_trait>(
-        &'life0 self,
-        req: object_store::client::HttpRequest,
-    ) -> Pin<
-        Box<
-            dyn Future<
-                    Output = Result<
-                        object_store::client::HttpResponse,
-                        object_store::client::HttpError,
-                    >,
-                > + Send
-                + 'async_trait,
-        >,
-    >
-    where
-        'life0: 'async_trait,
-        Self: 'async_trait,
-    {
-        Box::pin(async move {
-            let began = Instant::now();
-            match self.0.execute(req).await {
-                Ok(resp) => Ok(resp.map(|body| {
-                    object_store::client::HttpResponseBody::new(Marked { body, began })
-                })),
-                Err(e) => Err(Started::mark(e, began)),
-            }
-        })
-    }
-}
-
-/// A store request's error, with when the request began. It stands in for
-/// the HttpError's direct source, so the chain reads as it did unmarked.
-/// That holds for its messages, not for that one source's type: a downcast
-/// at that level (to the reqwest or io error there) finds nothing, while its
-/// own causes still downcast normally. As of object_store 0.12.5 nothing
-/// there downcasts past the HttpError, whose kind is kept. `described`
-/// reads that hidden source, and the kind, from the `Started` itself.
-#[derive(Debug)]
-struct Started {
-    at: Instant,
-    error: object_store::client::HttpError,
-}
-
-impl Started {
-    fn mark(
-        error: object_store::client::HttpError,
-        at: Instant,
-    ) -> object_store::client::HttpError {
-        object_store::client::HttpError::new(error.kind(), Self { at, error })
-    }
-}
-
-impl std::fmt::Display for Started {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // An HttpError always has a source (`HttpError::new` takes one).
-        match std::error::Error::source(&self.error) {
-            Some(source) => write!(f, "{source}"),
-            None => Ok(()),
-        }
-    }
-}
-
-impl std::error::Error for Started {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        std::error::Error::source(&self.error).and_then(std::error::Error::source)
-    }
-}
-
-/// A response's body, marking its errors with when its request began.
-struct Marked {
-    body: object_store::client::HttpResponseBody,
-    began: Instant,
-}
-
-impl http_body::Body for Marked {
-    type Data = bytes::Bytes;
-    type Error = object_store::client::HttpError;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
-        let this = self.get_mut();
-        let began = this.began;
-        let frame = Pin::new(&mut this.body).poll_frame(cx);
-        frame.map(|frame| frame.map(|frame| frame.map_err(|e| Started::mark(e, began))))
-    }
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
-    }
-}
-
-/// When the request that an error ended began, if the error says.
-fn began(e: &object_store::Error) -> Option<Instant> {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(e) = source {
-        if let Some(started) = e.downcast_ref::<Started>() {
-            return Some(started.at);
-        }
-        source = e.source();
-    }
-    None
-}
-
-/// A store error for a log. A `remote` store's error text can echo what a
-/// request carried, so only typed facts from its chain and object_store's
-/// own fixed wording are given: its variant, the step that failed, how a
-/// failed request went (method, time, retries, HTTP status and S3 code) and
-/// the kinds of HTTP and io errors in it. A local error is whole.
-fn described(e: &(dyn std::error::Error + 'static), remote: bool) -> String {
-    use object_store::client::HttpError;
-    if !remote {
-        return e.to_string();
-    }
-    let mut facts = Vec::new();
-    if let Some(e) = e.downcast_ref::<object_store::Error>() {
-        facts.push(variant(e));
-    }
-    let io = |e: &(dyn std::error::Error + 'static)| {
-        let io = e.downcast_ref::<std::io::Error>();
-        io.map(|io| format!("io {:?}", io.kind()))
-    };
-    let mut source = Some(e);
-    while let Some(err) = source {
-        // Read, never logged.
-        let text = err.to_string();
-        facts.extend(step_of(&text));
-        facts.extend(request_of(&text));
-        if let Some(status) = status_of(&text) {
-            facts.push(format!("HTTP {status}"));
-            facts.extend(s3_code(&text).map(|code| format!("code {code}")));
-        } else if text.starts_with("Server returned error response") {
-            facts.push("error response".to_owned());
-            facts.extend(s3_code(&text).map(|code| format!("code {code}")));
-        }
-        if let Some(http) = err.downcast_ref::<HttpError>() {
-            facts.push(format!("{:?}", http.kind()).to_lowercase());
-        }
-        // A marked request's HttpError hides behind its mark, whatever wraps
-        // it: object_store's request error is transparent to it.
-        if let Some(started) = err.downcast_ref::<Started>() {
-            facts.push(format!("{:?}", started.error.kind()).to_lowercase());
-            facts.extend(std::error::Error::source(&started.error).and_then(io));
-        }
-        facts.extend(io(err));
-        source = err.source();
-    }
-    let mut seen = std::collections::HashSet::new();
-    facts.retain(|fact| seen.insert(fact.clone()));
-    match facts.is_empty() {
-        true => "an unknown error".to_owned(),
-        false => facts.join(", "),
-    }
-}
-
-/// The step an object_store S3 client error names, in its own fixed wording
-/// ("Error performing complete multipart request", "Got invalid multipart
-/// response"; aws/client.rs): letters and spaces only.
-fn step_of(text: &str) -> Option<String> {
-    let head = text.split(": ").next()?;
-    let fixed = ["Error performing ", "Error getting ", "Got invalid "];
-    let named = fixed.iter().any(|prefix| head.starts_with(prefix));
-    let plain = head.chars().all(|c| c.is_ascii_alphabetic() || c == ' ');
-    (named && plain).then(|| head.to_lowercase())
-}
-
-/// How a failed request went, from object_store's own fixed start to its
-/// message ("Error performing PUT {uri} in 1.2s, after 3 retries, ..."; the
-/// uri is ours): its method, time and retries.
-fn request_of(text: &str) -> Vec<String> {
-    let request = || {
-        let rest = text.strip_prefix("Error performing ")?;
-        let (method, rest) = rest.split_once(' ')?;
-        ["GET", "PUT", "POST", "DELETE", "HEAD"]
-            .contains(&method)
-            .then_some(())?;
-        let head = rest.split(" - ").next()?;
-        let after = head.split_once(" in ")?.1;
-        let took = after.split(',').next()?.trim();
-        let timed = took
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | 'µ'));
-        let mut facts = vec![match timed && !took.is_empty() {
-            true => format!("{method} in {took}"),
-            false => method.to_owned(),
-        }];
-        let retries = after
-            .split(", after ")
-            .nth(1)
-            .and_then(|r| r.split(' ').next());
-        if let Some(retries) = retries.and_then(|r| r.parse::<u32>().ok()) {
-            facts.push(format!("after {retries} retries"));
-        }
-        Some(facts)
-    };
-    request().unwrap_or_default()
-}
-
-/// An object_store error's variant, in words.
-fn variant(e: &object_store::Error) -> String {
-    use object_store::Error;
-    let named = match e {
-        Error::Generic { store, .. } => return format!("{store} error"),
-        Error::NotFound { .. } => "not found",
-        Error::AlreadyExists { .. } => "already exists",
-        Error::Precondition { .. } => "precondition failed",
-        Error::NotModified { .. } => "not modified",
-        Error::PermissionDenied { .. } => "permission denied",
-        Error::Unauthenticated { .. } => "unauthenticated",
-        Error::NotImplemented => "not implemented",
-        Error::NotSupported { .. } => "not supported",
-        Error::InvalidPath { .. } => "invalid path",
-        _ => "store error",
-    };
-    named.to_owned()
-}
-
-/// The HTTP status a failed request's error starts with, rebuilt from its
-/// number.
-fn status_of(text: &str) -> Option<http::StatusCode> {
-    let rest = text.strip_prefix("Server returned non-2xx status code: ")?;
-    http::StatusCode::from_bytes(rest.get(..3)?.as_bytes()).ok()
-}
-
-/// The S3 error code in a response body, if it has one: the code if it's on
-/// S3's documented list (Amazon S3 User Guide, "List of error codes"), a code
-/// this module names, or a MinIO code ("XMinio..."), else "other". A code is
-/// the store's text, so nothing else is repeated: a secret echoed into one,
-/// whatever it looks like, isn't.
-fn s3_code(body: &str) -> Option<&str> {
-    const KNOWN: &[&str] = &[
-        "AccessControlListNotSupported",
-        "AccessDenied",
-        "AccessPointAlreadyOwnedByYou",
-        "AccountProblem",
-        "AllAccessDisabled",
-        "AmbiguousGrantByEmailAddress",
-        "AuthorizationHeaderMalformed",
-        "AuthorizationQueryParametersError",
-        "BadDigest",
-        "BucketAlreadyExists",
-        "BucketAlreadyOwnedByYou",
-        "BucketHasAccessPointsAttached",
-        "BucketNotEmpty",
-        "ClientTokenConflict",
-        "ConditionalRequestConflict",
-        "ConnectionClosedByRequester",
-        "CredentialsNotSupported",
-        "CrossLocationLoggingProhibited",
-        "DeviceNotActiveError",
-        "EndpointNotFound",
-        "EntityTooLarge",
-        "EntityTooSmall",
-        "ExpiredToken",
-        "IllegalLocationConstraintException",
-        "IllegalVersioningConfigurationException",
-        "IncompleteBody",
-        "IncorrectEndpoint",
-        "IncorrectNumberOfFilesInPostRequest",
-        "InlineDataTooLarge",
-        "InternalError",
-        "InvalidAccessKeyId",
-        "InvalidAccessPoint",
-        "InvalidAccessPointAliasError",
-        "InvalidAddressingHeader",
-        "InvalidArgument",
-        "InvalidBucketAclWithObjectOwnership",
-        "InvalidBucketName",
-        "InvalidBucketOwnerAWSAccountID",
-        "InvalidBucketState",
-        "InvalidDigest",
-        "InvalidEncryptionAlgorithmError",
-        "InvalidHostHeader",
-        "InvalidHttpMethod",
-        "InvalidLocationConstraint",
-        "InvalidObjectState",
-        "InvalidPart",
-        "InvalidPartOrder",
-        "InvalidPayer",
-        "InvalidPolicyDocument",
-        "InvalidRequest",
-        "InvalidSecurity",
-        "InvalidSessionException",
-        "InvalidSignature",
-        "InvalidStorageClass",
-        "InvalidTag",
-        "InvalidTargetBucketForLogging",
-        "InvalidToken",
-        "InvalidURI",
-        "KeyTooLongError",
-        "MalformedACLError",
-        "MalformedPOSTRequest",
-        "MalformedPolicy",
-        "MalformedXML",
-        "MaxMessageLengthExceeded",
-        "MaxPostPreDataLengthExceededError",
-        "MetadataTooLarge",
-        "MethodNotAllowed",
-        "MissingAuthenticationToken",
-        "MissingContentLength",
-        "MissingRequestBodyError",
-        "MissingSecurityHeader",
-        "NoLoggingStatusForKey",
-        "NoSuchAccessPoint",
-        "NoSuchAsyncRequest",
-        "NoSuchBucket",
-        "NoSuchBucketPolicy",
-        "NoSuchCORSConfiguration",
-        "NoSuchKey",
-        "NoSuchLifecycleConfiguration",
-        "NoSuchMultiRegionAccessPoint",
-        "NoSuchObjectLockConfiguration",
-        "NoSuchPart",
-        "NoSuchTagSet",
-        "NoSuchUpload",
-        "NoSuchVersion",
-        "NoSuchWebsiteConfiguration",
-        "NoTransformationDefined",
-        "NotDeviceOwnerError",
-        "NotImplemented",
-        "NotModified",
-        "NotSignedUp",
-        "ObjectLockConfigurationNotFoundError",
-        "OperationAborted",
-        "OwnershipControlsNotFoundError",
-        "PermanentRedirect",
-        "PermanentRedirectControlError",
-        "PreconditionFailed",
-        "Redirect",
-        "RequestHeaderSectionTooLarge",
-        "RequestIsNotMultiPartContent",
-        "RequestTimeTooSkewed",
-        "RequestTimeout",
-        "RequestTorrentOfBucketError",
-        "ResponseInterrupted",
-        "RestoreAlreadyInProgress",
-        "ServerSideEncryptionConfigurationNotFoundError",
-        "ServiceUnavailable",
-        "SignatureDoesNotMatch",
-        "SlowDown",
-        "TagPolicyException",
-        "TemporaryRedirect",
-        "TokenCodeInvalidError",
-        "TokenRefreshRequired",
-        "TooManyAccessPoints",
-        "TooManyBuckets",
-        "TooManyMultiRegionAccessPointregionsError",
-        "TooManyMultiRegionAccessPoints",
-        "UnauthorizedAccessError",
-        "UnexpectedContent",
-        "UnexpectedIPError",
-        "UnresolvableGrantByEmailAddress",
-        "UnsupportedArgument",
-        "UnsupportedSignature",
-        "UserKeyMustBeSpecified",
-        "XAmzContentChecksumMismatch",
-        "XAmzContentSHA256Mismatch",
-    ];
-    let start = body.find("<Code>")? + "<Code>".len();
-    let code = &body[start..];
-    let code = &code[..code.find("</Code>")?];
-    let minio = code.strip_prefix("XMinio").is_some_and(|rest| {
-        (1..=58).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_alphanumeric())
-    });
-    Some(match KNOWN.contains(&code) || minio {
-        true => code,
-        false => "other",
-    })
-}
-
-/// Whether the store client's request timeout ended a request.
-fn timed_out(e: &object_store::Error) -> bool {
-    use object_store::client::{HttpError, HttpErrorKind};
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
-    while let Some(e) = source {
-        let kind = e.downcast_ref::<HttpError>().map(HttpError::kind);
-        if kind == Some(HttpErrorKind::Timeout) {
-            return true;
-        }
-        source = e.source();
-    }
-    false
-}
-
-/// A reader's time away from a stream with a request timeout, kept in slots
-/// of 1/32 of the timeout, two timeouts back, so the timeout before a
-/// deadline that has already passed can still be read.
-struct Absence {
-    window: std::time::Duration,
-    since: Instant,
-    /// The slot number and nanoseconds away in it, at the slot number
-    /// modulo `KEPT`.
-    slots: [(u64, u64); Absence::KEPT],
-}
-
-impl Absence {
-    /// Slots in one timeout.
-    const SLOTS: u128 = 32;
-    const KEPT: usize = 2 * Self::SLOTS as usize;
-
-    fn new(window: std::time::Duration) -> Self {
-        Self {
-            window,
-            since: Instant::now(),
-            slots: [(0, 0); Self::KEPT],
-        }
-    }
-
-    fn width(&self) -> u128 {
-        (self.window.as_nanos() / Self::SLOTS).max(1)
-    }
-
-    fn nanos(&self, at: Instant) -> u128 {
-        at.saturating_duration_since(self.since).as_nanos()
-    }
-
-    /// Notes the reader away from `from` until `to`.
-    fn add(&mut self, from: Instant, to: Instant) {
-        let width = self.width();
-        let end = self.nanos(to);
-        // Time before the slots kept can't matter.
-        let kept = width * Self::KEPT as u128;
-        let mut at = self.nanos(from).max(end.saturating_sub(kept));
-        while at < end {
-            let slot = at / width;
-            let next = ((slot + 1) * width).min(end);
-            let entry = &mut self.slots[(slot % Self::KEPT as u128) as usize];
-            if u128::from(entry.0) != slot {
-                *entry = (slot as u64, 0);
-            }
-            entry.1 += (next - at) as u64;
-            at = next;
-        }
-    }
-
-    /// The time away over the timeout up to `at`, to within a slot.
-    fn within(&self, at: Instant) -> std::time::Duration {
-        let last = self.nanos(at) / self.width();
-        let away = (self.slots.iter())
-            .filter(|(slot, _)| {
-                let slot = u128::from(*slot);
-                slot <= last && slot + Self::SLOTS > last
-            })
-            .map(|(_, nanos)| nanos)
-            .sum();
-        std::time::Duration::from_nanos(away)
-    }
-}
-
-/// Failures last logged, by the storage directory that has one going on.
-type Failures = std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>>;
-static OPEN_FAILED: Failures = std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// Notes the state of `dir`'s failure, logged once while it lasts, `None`
-/// once it ends. Whether this one is news, and so worth logging.
-fn news(failures: &Failures, dir: &std::path::Path, now: Option<String>) -> bool {
-    let mut failures = failures
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match now {
-        Some(now) => {
-            // Bounded: a directory dropped from it only logs its failure again.
-            if failures.len() >= 64 && !failures.contains_key(dir) {
-                failures.pop_first();
-            }
-            failures.insert(dir.to_owned(), now.clone()) != Some(now)
-        }
-        None => {
-            failures.remove(dir);
-            false
-        }
-    }
-}
-
 impl Objects {
     pub fn local(root: PathBuf) -> Self {
         Self::Local(root)
     }
-    /// An S3 bucket; `public_endpoint` signs the links clients follow. The
-    /// store's requests go through object_store's own HTTP client, wrapped to
-    /// time them, so an HTTP connector set on `builder` isn't kept.
+    /// An S3 bucket; `public_endpoint` signs the links clients follow.
     pub fn s3(
         builder: AmazonS3Builder,
         public_endpoint: Option<String>,
@@ -1025,22 +384,10 @@ impl Objects {
         match self {
             Self::S3(s) => Ok(s.internal.clone()),
             Self::Local(dir) => {
-                // The caller gets a bare error, so its cause is logged: once
-                // while the same failure lasts, since every op opens it.
-                let failed = |error: &dyn std::fmt::Display| {
-                    let shown = dir.display();
-                    let message = format!("Opening storage directory {shown} failed: {error}");
-                    if news(&OPEN_FAILED, dir, Some(message.clone())) {
-                        report!("{message}");
-                    }
-                    StoreError::Storage
-                };
-                std::fs::create_dir_all(dir).map_err(|e| failed(&e))?;
-                let store = object_store::local::LocalFileSystem::new_with_prefix(dir);
-                let store = store.map_err(|e| failed(&e))?;
-                // Open again, so the next failure is news.
-                news(&OPEN_FAILED, dir, None);
-                Ok(Arc::new(store))
+                std::fs::create_dir_all(dir)?;
+                Ok(Arc::new(
+                    object_store::local::LocalFileSystem::new_with_prefix(dir).map_err(err)?,
+                ))
             }
         }
     }
@@ -1324,21 +671,14 @@ impl Objects {
         impl futures_util::Stream<Item = Result<bytes::Bytes, object_store::Error>> + Send + 'static,
         StoreError,
     > {
-        self.body("getStream", key).await
-    }
-    /// An object's bytes, with `op` timed until the object opens, as in the
-    /// TypeScript server. Body counts how the read after it ends.
-    async fn body(&self, op: &'static str, key: &str) -> Result<Body, StoreError> {
         let path = Self::path(key)?;
-        let open = async { self.open()?.get(&path).await.map_err(failure) };
-        let opened = observe(op, open).await?;
-        let size = opened.range.end - opened.range.start;
-        let timeout = match self {
-            Self::S3(clients) => clients.timeout,
-            Self::Local(_) => None,
-        };
-        let bytes = opened.into_stream();
-        Ok(Body::new(op, bytes, size, timeout))
+        // Timed until the object opens, as in the TypeScript server: how the
+        // read after it ends isn't counted.
+        observe("getStream", async {
+            let object = self.open()?.get(&path).await.map_err(failure)?;
+            Ok(object.into_stream())
+        })
+        .await
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
         if matches!(self, Self::S3(_)) {
@@ -1376,35 +716,19 @@ impl Objects {
     }
 
     /// A store error, on a part or at shutdown, is the store's failure, a
-    /// missing bucket's too, and its caller gets Storage, as from any put:
-    /// publishing a training artifact fails its run on that.
+    /// missing bucket's too, and its caller gets Storage, as from the
+    /// presigned PUT: publishing a training artifact fails its run on that.
     async fn put_file_multipart(&self, path: Path, file: &std::path::Path) -> Result<(), Failure> {
         use tokio::io::AsyncReadExt;
-        // The caller gets a bare error, so its cause is logged.
-        let key = path.to_string();
-        let opened = tokio::fs::File::open(file).await;
-        let mut reader = opened.map_err(|e| {
-            let path = file.display();
-            report!("Multipart PUT {key}: opening {path} failed: {e}");
-            Failure::local(e)
-        })?;
+        let mut reader = tokio::fs::File::open(file).await.map_err(Failure::local)?;
         let store = self.open()?;
-        let remote = matches!(self, Self::S3(_));
-        let failed = |error: &(dyn std::error::Error + 'static)| {
-            report!("Multipart PUT {key} failed: {}", described(error, remote));
-            StoreError::Storage
-        };
         let mut writer =
             object_store::buffered::BufWriter::with_capacity(store, path, MULTIPART_AFTER);
         let mut buf = vec![0; 1024 * 1024];
         let mut written = 0;
         loop {
             let read = reader.read(&mut buf).await;
-            let count = read.map_err(|e| {
-                let path = file.display();
-                report!("Multipart PUT {key}: reading {path} failed: {e}");
-                read_failed(written, e)
-            })?;
+            let count = read.map_err(|e| read_failed(written, e))?;
             if count == 0 {
                 break;
             }
@@ -1412,16 +736,12 @@ impl Objects {
             writer
                 .put(bytes::Bytes::copy_from_slice(&buf[..count]))
                 .await
-                .map_err(|e| failed(&e))?;
+                .map_err(|_| StoreError::Storage)?;
         }
         // Shutting the writer down completes the upload in the store.
-        // The writer's io::Error wraps the store's.
         tokio::io::AsyncWriteExt::shutdown(&mut writer)
             .await
-            .map_err(|e| match e.get_ref() {
-                Some(store) => failed(store),
-                None => failed(&e),
-            })?;
+            .map_err(|_| StoreError::Storage)?;
         Ok(())
     }
 
@@ -1461,11 +781,9 @@ impl Objects {
                     .min(5_000);
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            let handle = tokio::fs::File::open(file).await.map_err(|e| {
-                let path = file.display();
-                report!("S3 PUT {key}: opening {path} failed: {e}");
-                blame(true, store_failed, reached)
-            })?;
+            let handle = tokio::fs::File::open(file)
+                .await
+                .map_err(|_| blame(true, store_failed, reached))?;
             let read = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
             let body = Source::new(read, size);
             let source = body.state();
@@ -1529,9 +847,7 @@ impl Objects {
                             continue;
                         }
                         let path = file.display();
-                        let code = s3_code(&body).map(|code| format!(", code {code}"));
-                        let code = code.unwrap_or_default();
-                        report!("S3 PUT {key}: reading {path} failed: {cause} ({status}{code})");
+                        report!("S3 PUT {key}: reading {path} failed: {cause} ({status})");
                         return Err(blame(true, store_failed, reached));
                     }
                     store_failed = true;
@@ -1543,9 +859,8 @@ impl Objects {
                     if retryable && !last {
                         continue;
                     }
-                    let code = s3_code(&body).map(|code| format!(", code {code}"));
-                    let code = code.unwrap_or_default();
-                    report!("S3 PUT {key} failed ({status}{code})");
+                    // Not the body: it can echo what the request carried.
+                    report!("S3 PUT {key} failed ({status})");
                     return Err(StoreError::Storage.into());
                 }
                 Ok(Err(error)) => {
@@ -2019,363 +1334,6 @@ mod tests {
         assert_eq!(cancelled.get("test-walk-dropped"), Some(&1));
     }
 
-    #[tokio::test]
-    async fn a_timed_out_read_is_blamed_on_whoever_held_the_request() {
-        use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey};
-        use std::time::Duration;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        // A store that sends an object's first byte, 2.8 s late for
-        // ws/slow, and never the rest. For ws/reset it closes the connection
-        // after 2 s, and answers the range retry with two more bytes, 1.4 s
-        // apart. Times are against a 4 s request timeout.
-        tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                tokio::spawn(async move {
-                    let (mut got, mut buf) = (Vec::new(), [0; 4096]);
-                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
-                        match socket.read(&mut buf).await {
-                            Ok(0) | Err(_) => return,
-                            Ok(read) => got.extend_from_slice(&buf[..read]),
-                        }
-                    }
-                    let got = String::from_utf8_lossy(&got).to_ascii_lowercase();
-                    let modified = "ETag: \"e\"\r\nLast-Modified: Tue, 22 Dec 2026 00:00:00 GMT";
-                    if got.contains("\r\nrange:") {
-                        let head = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Length: 9\r\n\
-                            Content-Range: bytes 1-9/10\r\n{modified}\r\n\r\ny"
-                        );
-                        let _ = socket.write_all(head.as_bytes()).await;
-                        tokio::time::sleep(Duration::from_millis(1400)).await;
-                        let _ = socket.write_all(b"z").await;
-                        std::future::pending::<()>().await;
-                    }
-                    let head =
-                        format!("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n{modified}\r\n\r\n");
-                    let _ = socket.write_all(head.as_bytes()).await;
-                    if got.contains("/slow ") {
-                        tokio::time::sleep(Duration::from_millis(2800)).await;
-                    }
-                    let _ = socket.write_all(b"x").await;
-                    if got.contains("/reset ") {
-                        tokio::time::sleep(Duration::from_millis(2000)).await;
-                        return;
-                    }
-                    std::future::pending::<()>().await;
-                });
-            }
-        });
-        let builder = AmazonS3Builder::new()
-            .with_access_key_id("fixture")
-            .with_secret_access_key("fixture")
-            .with_region("us-east-1")
-            .with_bucket_name("grad")
-            .with_allow_http(true)
-            .with_endpoint(format!("http://{addr}"))
-            .with_config(AmazonS3ConfigKey::Client(ClientConfigKey::Timeout), "4s");
-        let client = |max_retries, unsigned| {
-            let retry = object_store::RetryConfig {
-                max_retries,
-                ..Default::default()
-            };
-            let builder = builder.clone().with_retry(retry);
-            Objects::s3(direct(builder.with_skip_signature(unsigned)), None).unwrap()
-        };
-        // Retrying signs its requests; unsigned doesn't, as with
-        // AWS_SKIP_SIGNATURE.
-        let (objects, retrying, unsigned) = (client(0, false), client(1, false), client(0, true));
-        let read = |op, key| {
-            let objects = &objects;
-            async move { objects.body(op, key).await.unwrap() }
-        };
-        let outcome = |op: &str| {
-            let ops = crate::metrics::storage_ops();
-            let n =
-                |m: &std::collections::BTreeMap<&'static str, u64>| m.get(op).copied().unwrap_or(0);
-            (n(&ops.errors), n(&ops.cancelled))
-        };
-        // The reader waited on the store until the timeout: the store's failure.
-        let mut waited = read("test-timeout-waited", "ws/a").await;
-        assert!(waited.next().await.unwrap().is_ok());
-        assert!(waited.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-timeout-waited"), (1, 0));
-        // The reader was away for most of it: cancelled. Its requests are
-        // unsigned, which are timed too; the retry below signs its own.
-        let mut away = unsigned.body("test-timeout-away", "ws/a").await.unwrap();
-        assert!(away.next().await.unwrap().is_ok());
-        tokio::time::sleep(Duration::from_millis(2800)).await;
-        assert!(away.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-timeout-away"), (0, 1));
-        // The store held most of it, and the deadline passed once the reader
-        // had left: the store's failure, though the reader saw it 2 s late.
-        let mut slow = read("test-timeout-slow", "ws/slow").await;
-        assert!(slow.next().await.unwrap().is_ok());
-        tokio::time::sleep(Duration::from_millis(3200)).await;
-        assert!(slow.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-timeout-slow"), (1, 0));
-        // A read cut off by the store goes on, on object_store's retry, a
-        // new request with its own deadline. That one passed while the
-        // reader was away for most of the retry's timeout: cancelled, though
-        // the first request's deadline came early in the absence.
-        let mut reset = retrying
-            .body("test-timeout-reset", "ws/reset")
-            .await
-            .unwrap();
-        // All three bytes, however the client splits them.
-        let mut got = Vec::new();
-        while got.len() < 3 {
-            got.extend_from_slice(&reset.next().await.unwrap().unwrap());
-        }
-        assert_eq!(got, b"xyz");
-        tokio::time::sleep(Duration::from_millis(3500)).await;
-        assert!(reset.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-timeout-reset"), (0, 1));
-    }
-
-    #[test]
-    fn a_request_s_errors_say_when_it_began() {
-        use object_store::client::{HttpError, HttpErrorKind};
-        // The mark rides on the error the request ended with, however
-        // object_store wraps it, and keeps its kind and message.
-        let at = Instant::now() - std::time::Duration::from_secs(5);
-        // A cause with a cause of its own, so the chain has three levels.
-        #[derive(Debug)]
-        struct Cause(std::io::Error);
-        impl std::fmt::Display for Cause {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("request failed")
-            }
-        }
-        impl std::error::Error for Cause {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(&self.0)
-            }
-        }
-        let timed_out = || {
-            let cause = Cause(std::io::Error::other("connection reset"));
-            HttpError::new(HttpErrorKind::Timeout, cause)
-        };
-        let marked = Started::mark(timed_out(), at);
-        assert_eq!(marked.kind(), HttpErrorKind::Timeout);
-        // Its whole chain reads as the unmarked error's does.
-        let chain = |e: &dyn std::error::Error| {
-            let mut chain = vec![e.to_string()];
-            let mut source = e.source();
-            while let Some(e) = source {
-                chain.push(e.to_string());
-                source = e.source();
-            }
-            chain
-        };
-        let unmarked = chain(&timed_out());
-        assert_eq!(unmarked.len(), 3);
-        assert_eq!(chain(&marked), unmarked);
-        let wrapped = object_store::Error::Generic {
-            store: "S3",
-            source: Box::new(marked),
-        };
-        assert_eq!(began(&wrapped), Some(at));
-        assert_eq!(began(&object_store::Error::NotImplemented), None);
-    }
-
-    #[test]
-    fn an_absence_sums_the_last_window() {
-        use std::time::Duration;
-        let mut absence = Absence::new(Duration::from_secs(32));
-        let since = absence.since;
-        let at = |secs| since + Duration::from_secs(secs);
-        absence.add(at(0), at(10));
-        assert_eq!(absence.within(at(10)), Duration::from_secs(10));
-        assert_eq!(absence.within(at(50)), Duration::ZERO);
-        // A long absence fills the window, to within a slot.
-        absence.add(at(60), at(200));
-        let away = absence.within(at(200));
-        assert!(away >= Duration::from_secs(31) && away <= Duration::from_secs(32));
-        // A timeout back can still be read.
-        let away = absence.within(at(180));
-        assert!(away >= Duration::from_secs(31) && away <= Duration::from_secs(32));
-    }
-
-    /// A request made while the reader waits, like a retry or a credential
-    /// fetch, times out on a window of the reader's wait: the store's.
-    #[tokio::test]
-    async fn a_request_made_while_the_reader_waits_times_out_on_the_store() {
-        use std::time::Duration;
-        let window = Duration::from_secs(1);
-        let bytes = futures_util::stream::iter([0, 1])
-            .then(|n| async move {
-                if n == 0 {
-                    return Ok(bytes::Bytes::from_static(b"x"));
-                }
-                let began = Instant::now();
-                tokio::time::sleep(Duration::from_millis(1300)).await;
-                let e = object_store::client::HttpError::new(
-                    object_store::client::HttpErrorKind::Timeout,
-                    std::io::Error::other("timed out"),
-                );
-                let source = Box::new(Started::mark(e, began));
-                Err(object_store::Error::Generic {
-                    store: "S3",
-                    source,
-                })
-            })
-            .boxed();
-        let mut body = Body::new("test-read-requested", bytes, 2, Some(window));
-        assert!(body.next().await.unwrap().is_ok());
-        // Away for more than half a timeout, but before the request began.
-        // Set, not slept, so the read starts at once: only the request's own
-        // wait is real, and running late there changes nothing.
-        body.absence.as_mut().unwrap().since -= Duration::from_secs(5);
-        body.handed -= Duration::from_millis(600);
-        assert!(body.next().await.unwrap().is_err());
-        let errors = crate::metrics::storage_ops().errors;
-        assert_eq!(errors.get("test-read-requested"), Some(&1));
-    }
-
-    #[tokio::test]
-    async fn a_read_after_open_counts_how_it_ends() {
-        use std::time::Duration;
-        let outcome = |op: &str| {
-            let ops = crate::metrics::storage_ops();
-            let n =
-                |m: &std::collections::BTreeMap<&'static str, u64>| m.get(op).copied().unwrap_or(0);
-            (n(&ops.errors), n(&ops.cancelled))
-        };
-        let thirty = Some(Duration::from_secs(30));
-        let failing = || {
-            let chunks = [
-                Ok(bytes::Bytes::from_static(b"x")),
-                Err(object_store::Error::NotImplemented),
-            ];
-            futures_util::stream::iter(chunks).boxed()
-        };
-        // A store error while the reader keeps reading counts.
-        let read = Body::new("test-read-error", failing(), 2, thirty);
-        assert_eq!(read.collect::<Vec<_>>().await.len(), 2);
-        assert_eq!(outcome("test-read-error"), (1, 0));
-        // After the reader stayed away past the request timeout, the client
-        // cut the request short for it: cancelled.
-        let mut slow = Body::new("test-read-stalled", failing(), 2, thirty);
-        assert!(slow.next().await.unwrap().is_ok());
-        slow.handed -= Duration::from_secs(31);
-        assert!(slow.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-read-stalled"), (0, 1));
-        // The request timeout runs over the whole request: it's the reader's
-        // if the reader was away for most of it.
-        // A request timeout on an S3 request that began `ago`.
-        let timeout = |ago: Duration| {
-            let source = object_store::client::HttpError::new(
-                object_store::client::HttpErrorKind::Timeout,
-                std::io::Error::other("timed out"),
-            );
-            let source = Started::mark(source, Instant::now() - ago);
-            let chunks = [
-                Ok(bytes::Bytes::from_static(b"x")),
-                Err(object_store::Error::Generic {
-                    store: "S3",
-                    source: Box::new(source),
-                }),
-            ];
-            futures_util::stream::iter(chunks).boxed()
-        };
-        let ran_out = timeout(Duration::from_secs(30));
-        let mut paced = Body::new("test-read-paced", ran_out, 2, thirty);
-        assert!(paced.next().await.unwrap().is_ok());
-        paced.absence.as_mut().unwrap().since -= Duration::from_secs(60);
-        paced.handed -= Duration::from_secs(20);
-        assert!(paced.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-read-paced"), (0, 1));
-        // A timeout before the request's deadline, like a retry's on
-        // connecting, is the store's, however long the reader was away.
-        let early = timeout(Duration::ZERO);
-        let mut early = Body::new("test-read-early", early, 2, thirty);
-        assert!(early.next().await.unwrap().is_ok());
-        early.absence.as_mut().unwrap().since -= Duration::from_secs(60);
-        early.handed -= Duration::from_secs(20);
-        assert!(early.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-read-early"), (1, 0));
-        // One the reader waited through is the store's, and so is another
-        // error after the same time away.
-        let waited = timeout(Duration::from_secs(30));
-        let waited = Body::new("test-read-waited", waited, 2, thirty);
-        assert_eq!(waited.collect::<Vec<_>>().await.len(), 2);
-        assert_eq!(outcome("test-read-waited"), (1, 0));
-        let mut other = Body::new("test-read-away", failing(), 2, thirty);
-        assert!(other.next().await.unwrap().is_ok());
-        other.absence.as_mut().unwrap().since -= Duration::from_secs(60);
-        other.handed -= Duration::from_secs(20);
-        assert!(other.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-read-away"), (1, 0));
-        // A storage directory has no request timeout, so a pause can't cause one.
-        let mut local = Body::new("test-read-local", failing(), 2, None);
-        assert!(local.next().await.unwrap().is_ok());
-        local.handed -= Duration::from_secs(31);
-        assert!(local.next().await.unwrap().is_err());
-        assert_eq!(outcome("test-read-local"), (1, 0));
-        // An object deleted mid-read is an answer.
-        let gone = object_store::Error::NotFound {
-            path: "ws/a/b".into(),
-            source: "deleted".into(),
-        };
-        let deleted = Body::new(
-            "test-read-deleted",
-            futures_util::stream::iter([Err(gone)]).boxed(),
-            1,
-            thirty,
-        );
-        assert_eq!(deleted.collect::<Vec<_>>().await.len(), 1);
-        assert_eq!(outcome("test-read-deleted"), (0, 0));
-        // A stream read to its end counts nothing; one dropped before it is cancelled.
-        let whole = || futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"x"))]).boxed();
-        assert_eq!(
-            Body::new("test-read-whole", whole(), 1, thirty)
-                .collect::<Vec<_>>()
-                .await
-                .len(),
-            1
-        );
-        assert_eq!(outcome("test-read-whole"), (0, 0));
-        let mut part = Body::new("test-read-dropped", failing(), 2, thirty);
-        assert!(part.next().await.unwrap().is_ok());
-        drop(part);
-        assert_eq!(outcome("test-read-dropped"), (0, 1));
-        // A stream ending short of the object's size: the store's failure.
-        let short = Body::new("test-read-short", whole(), 3, thirty);
-        assert_eq!(short.collect::<Vec<_>>().await.len(), 1);
-        assert_eq!(outcome("test-read-short"), (1, 0));
-        // An empty object's error still counts; read to its end, nothing.
-        let empty = futures_util::stream::iter([Err(object_store::Error::NotImplemented)]).boxed();
-        let empty = Body::new("test-read-empty", empty, 0, thirty);
-        assert_eq!(empty.collect::<Vec<_>>().await.len(), 1);
-        let ended = Body::new(
-            "test-read-empty",
-            futures_util::stream::empty().boxed(),
-            0,
-            thirty,
-        );
-        assert_eq!(ended.collect::<Vec<_>>().await.len(), 0);
-        assert_eq!(outcome("test-read-empty"), (1, 0));
-        // Dropped at its last byte, as a response with a Content-Length
-        // drops it, or before its first read, as a HEAD response does.
-        let mut sized = Body::new("test-read-sized", whole(), 1, thirty);
-        assert!(sized.next().await.unwrap().is_ok());
-        drop(sized);
-        drop(Body::new("test-read-sized", failing(), 2, thirty));
-        assert_eq!(outcome("test-read-sized"), (0, 0));
-        // object_store's default request timeout reaches the S3 reader.
-        let builder = AmazonS3Builder::new()
-            .with_access_key_id("fixture")
-            .with_secret_access_key("fixture")
-            .with_region("us-east-1")
-            .with_bucket_name("grad");
-        let Objects::S3(clients) = Objects::s3(builder, None).unwrap() else {
-            unreachable!()
-        };
-        assert_eq!(clients.timeout, thirty);
-    }
-
     /// A fake S3 that answers each PUT with the next of `replies`, after
     /// running `before` on the request number, and hangs once they run out.
     async fn fake_store(
@@ -2545,237 +1503,6 @@ mod tests {
         assert_eq!(kind(&failed(5 << 20)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER - 1)), "local");
         assert_eq!(kind(&failed(MULTIPART_AFTER)), "reached");
-    }
-
-    /// Real object_store errors, not chains built by hand.
-    #[tokio::test]
-    async fn a_remote_store_s_real_failures_are_described_by_their_kinds() {
-        use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey, PutPayload};
-        let client = |endpoint: String| {
-            let builder = AmazonS3Builder::new()
-                .with_access_key_id("fixture")
-                .with_secret_access_key("fixture")
-                .with_region("us-east-1")
-                .with_bucket_name("grad")
-                .with_allow_http(true)
-                .with_endpoint(endpoint)
-                .with_config(AmazonS3ConfigKey::Client(ClientConfigKey::Timeout), "1s")
-                .with_retry(object_store::RetryConfig {
-                    max_retries: 0,
-                    ..Default::default()
-                });
-            let Objects::S3(clients) = Objects::s3(direct(builder), None).unwrap() else {
-                unreachable!()
-            };
-            clients
-        };
-        let path = Objects::path("ws/a").unwrap();
-        let put = |clients: Arc<S3Clients>| {
-            let path = path.clone();
-            async move {
-                let payload = PutPayload::from_static(b"x");
-                clients.internal.put(&path, payload).await.unwrap_err()
-            }
-        };
-        // Nothing listening: a port bound, and held, but not listened on.
-        let held = tokio::net::TcpSocket::new_v4().unwrap();
-        held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = held.local_addr().unwrap().port();
-        let refused = put(client(format!("http://127.0.0.1:{port}"))).await;
-        drop(held);
-        let logged = described(&refused, true);
-        assert!(
-            logged.contains("PUT") && logged.contains("connect"),
-            "{logged}"
-        );
-        // A store that never answers.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                open.push(socket);
-            }
-        });
-        let logged = described(&put(client(format!("http://{addr}"))).await, true);
-        assert!(logged.contains("timeout"), "{logged}");
-        // A missing bucket.
-        let body = "<Error><Code>NoSuchBucket</Code><Token-0>secret</Token-0></Error>";
-        let reply = format!(
-            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let Objects::S3(clients) = fake_store(vec![reply.leak()], |_| ()).await else {
-            unreachable!()
-        };
-        let logged = described(&put(clients).await, true);
-        assert!(
-            logged.ends_with("HTTP 404 Not Found, code NoSuchBucket"),
-            "{logged}"
-        );
-        assert!(
-            logged.contains("PUT in ") && !logged.contains("secret"),
-            "{logged}"
-        );
-    }
-
-    #[test]
-    fn a_missing_bucket_fails_a_write_and_misses_a_read() {
-        assert!(matches!(
-            Failure::NoBucket.for_caller(PUT),
-            StoreError::Storage
-        ));
-        assert!(matches!(
-            Failure::NoBucket.for_caller("delete"),
-            StoreError::Storage
-        ));
-        assert!(matches!(
-            Failure::NoBucket.for_caller("get"),
-            StoreError::NotFound
-        ));
-    }
-
-    #[test]
-    fn a_lasting_failure_is_news_once() {
-        let failures = Failures::default();
-        let (x, y) = (std::path::Path::new("/x"), std::path::Path::new("/y"));
-        let failure = || Some("Opening storage directory /x failed: denied".to_owned());
-        assert!(news(&failures, x, failure()));
-        assert!(!news(&failures, x, failure()));
-        // Another directory opening doesn't end this one's failure.
-        assert!(!news(&failures, y, None));
-        assert!(!news(&failures, x, failure()));
-        // Another failure is news; so is the same one after it ended.
-        let full = Some("Opening storage directory /x failed: full".to_owned());
-        assert!(news(&failures, x, full));
-        assert!(!news(&failures, x, None));
-        assert!(news(&failures, x, failure()));
-        // It holds at most 64 directories.
-        for n in 0..100 {
-            let dir = PathBuf::from(format!("/d{n}"));
-            news(&failures, &dir, failure());
-        }
-        assert_eq!(failures.lock().unwrap().len(), 64);
-    }
-
-    #[test]
-    fn a_logged_store_error_keeps_its_code_not_its_body() {
-        use object_store::client::{HttpError, HttpErrorKind};
-        // An error whose message ends with its source's, as object_store's do.
-        #[derive(Debug)]
-        struct Layer(
-            &'static str,
-            Option<Box<dyn std::error::Error + Send + Sync>>,
-        );
-        impl std::fmt::Display for Layer {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(self.0)?;
-                match &self.1 {
-                    Some(source) => write!(f, "{source}"),
-                    None => Ok(()),
-                }
-            }
-        }
-        impl std::error::Error for Layer {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                self.1.as_deref().map(|e| e as _)
-            }
-        }
-        let layer = |text, source: Option<Box<dyn std::error::Error + Send + Sync>>| {
-            Some(Box::new(Layer(text, source)) as Box<dyn std::error::Error + Send + Sync>)
-        };
-        let s3 = |source: Option<Box<dyn std::error::Error + Send + Sync>>| {
-            object_store::Error::Generic {
-                store: "S3",
-                source: source.unwrap(),
-            }
-        };
-        // A failed request under object_store's own "Error performing"
-        // layers: only its status and a known code, never the body.
-        let body = "Server returned non-2xx status code: 404 Not Found: <Error>\
-            <Code>NoSuchBucket</Code>Error performing secret</Error>";
-        let retry = layer(
-            "Error performing PUT http://s3/a in 1ms - ",
-            layer(body, None),
-        );
-        let e = s3(layer(
-            "Error performing complete multipart request: a: ",
-            retry,
-        ));
-        let logged = described(&e, true);
-        assert_eq!(
-            logged,
-            "S3 error, error performing complete multipart request, PUT in 1ms, \
-             HTTP 404 Not Found, code NoSuchBucket"
-        );
-        // A code S3 doesn't document is the store's text: not repeated.
-        let body = "Server returned error response: <Error><Code>key_secret</Code></Error>";
-        let e = s3(layer(
-            "Error performing POST http://s3/a in 1ms - ",
-            layer(body, None),
-        ));
-        assert_eq!(
-            described(&e, true),
-            "S3 error, POST in 1ms, error response, code other"
-        );
-        // Transport failures give their kinds, a reset connection its io kind.
-        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
-        let http = HttpError::new(HttpErrorKind::Interrupted, reset);
-        let e = s3(layer("Error getting response body: ", Some(Box::new(http))));
-        assert_eq!(
-            described(&e, true),
-            "S3 error, error getting response body, interrupted, io ConnectionReset"
-        );
-        // Under object_store's transparent request error, a marked request's
-        // HttpError shows only through its mark.
-        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
-        let started = Started {
-            at: Instant::now(),
-            error: HttpError::new(HttpErrorKind::Timeout, timed_out),
-        };
-        let retry = layer(
-            "Error performing PUT http://s3/a in 2s, after 3 retries, max_retries: 3 - ",
-            Some(Box::new(started)),
-        );
-        assert_eq!(
-            described(&s3(retry), true),
-            "S3 error, PUT in 2s, after 3 retries, timeout, io TimedOut"
-        );
-        // A response object_store couldn't parse gives nothing of it.
-        let e = s3(layer(
-            "Got invalid multipart response: ",
-            layer("unexpected `secret`", None),
-        ));
-        assert_eq!(
-            described(&e, true),
-            "S3 error, got invalid multipart response"
-        );
-        // A local error, like a full disk, is whole.
-        let disk = std::io::Error::other("No space left on device");
-        let e = object_store::Error::Generic {
-            store: "LocalFileSystem",
-            source: Box::new(disk),
-        };
-        assert_eq!(
-            described(&e, false),
-            "Generic LocalFileSystem error: No space left on device"
-        );
-        // Codes S3 documents and MinIO codes are kept; anything else isn't.
-        assert_eq!(s3_code("<Code>SlowDown</Code>"), Some("SlowDown"));
-        let minio = "<Code>XMinioStorageFull</Code>";
-        assert_eq!(s3_code(minio), Some("XMinioStorageFull"));
-        let secrets = [
-            "key_secret",
-            "deadbeef0123",
-            "ABCDEF0123",
-            "QUJD+/=",
-            "Je7MtGbClwBF2Zp9Utk",
-        ];
-        for secret in secrets {
-            let body = format!("<Code>{secret}</Code>");
-            assert_eq!(s3_code(&body), Some("other"), "{secret}");
-        }
-        assert_eq!(s3_code("<html>Bad Gateway</html>"), None);
     }
 
     #[tokio::test]
