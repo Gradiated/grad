@@ -251,6 +251,7 @@ class GRPOTask(TorchTask):
         with setup_step("tokenize"):
             self.train_items = self._encode_items(train)
             train_media_skips, train_other_skips = self.skipped_media_over_context, self.skipped_records
+            self._train_media_skips = train_media_skips
             self.observed_modalities = {"text"} | {m.kind for it in self.train_items for m in it["media"]}
             self.eval_items = self._encode_items(held_out)
         if not self.train_items:
@@ -698,9 +699,11 @@ class GRPOTask(TorchTask):
                 "and were left-truncated."
             )
         if self.skipped_media_over_context:
+            held_out = self.skipped_media_over_context - self._train_media_skips
             warnings.append(
-                f"{self.skipped_media_over_context} image prompts did not fit max_seq_len - max_tokens "
-                "and were skipped whole rather than truncated."
+                f"{self.skipped_media_over_context} image prompts did not fit max_seq_len - max_tokens and were "
+                f"skipped whole rather than truncated ({self._train_media_skips} training, {held_out} held-out, "
+                "which are left out of evaluation)."
             )
         if self._media_token_groups:
             warnings.append(
