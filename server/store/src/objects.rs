@@ -679,7 +679,9 @@ impl Objects {
     pub fn local(root: PathBuf) -> Self {
         Self::Local(root)
     }
-    /// An S3 bucket; `public_endpoint` signs the links clients follow.
+    /// An S3 bucket; `public_endpoint` signs the links clients follow. The
+    /// store's requests go through object_store's own HTTP client, wrapped to
+    /// time them, so an HTTP connector set on `builder` isn't kept.
     pub fn s3(
         builder: AmazonS3Builder,
         public_endpoint: Option<String>,
@@ -1756,9 +1758,12 @@ mod tests {
             .body("test-timeout-reset", "ws/reset")
             .await
             .unwrap();
-        for _ in ["x", "y", "z"] {
-            assert!(reset.next().await.unwrap().is_ok());
+        // All three bytes, however the client splits them.
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            got.extend_from_slice(&reset.next().await.unwrap().unwrap());
         }
+        assert_eq!(got, b"xyz");
         tokio::time::sleep(Duration::from_millis(3500)).await;
         assert!(reset.next().await.unwrap().is_err());
         assert_eq!(outcome("test-timeout-reset"), (0, 1));
