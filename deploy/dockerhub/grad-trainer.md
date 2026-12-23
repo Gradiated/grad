@@ -36,7 +36,7 @@ The CPU image is built for linux/amd64 and linux/arm64, the CUDA image for linux
 | `GRAD_POLL_INTERVAL_S` | `1.0` | Seconds between polls for work. |
 | `GRAD_WORKER_METRICS_PORT` | off | Serve Prometheus worker metrics on this port. |
 | `GRAD_RECLAIM_GRACE_SECONDS` | `25` | Time to save a checkpoint after SIGTERM; when it runs out, the run is handed back without it. |
-| `GRAD_SETUP_STALL_SECONDS` | `600` | A run whose model load shows no progress this long (the worker reads or writes no bytes, does no CPU work and finishes no setup batch) is handed back and the worker restarts; a slow download still counts as progress. `0` turns it off. |
+| `GRAD_SETUP_STALL_SECONDS` | `600` | A run whose model load shows no progress this long (the worker and its child processes move no bytes to or from storage, read almost nothing from sockets, do no CPU work and finish no setup batch) is handed back and the worker restarts; a slow download still counts as progress. `0` turns it off. |
 | `GRAD_TERMINATION_NOTICE` | off | `aws` polls EC2 instance metadata for a termination notice. |
 | `GRAD_MODELS_MIRROR` | none | A directory or `s3://` prefix holding base weights, for air-gapped installs. |
 | `GRAD_SOURCES_EGRESS_ALLOW` | none | CIDRs a source sync or logger may reach on private addresses. |

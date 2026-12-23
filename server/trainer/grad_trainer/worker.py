@@ -81,12 +81,13 @@ UNANSWERED_GIVE_UP_S = 30 * 60.0
 #: A hand-back waits at most this long for the step report in flight: the hand-back carries the
 #: attempt's tokens itself, and a hung tracker call must not keep a reclaimed or hung worker up.
 _HAND_BACK_SETTLE_S = 10.0
-#: Loading (the claim to the first step) with no sign of progress this long is hung: this
-#: process read and wrote (almost) nothing, from sockets or files, used no CPU and finished no
-#: setup batch (``telemetry.note_progress``).
+#: Loading (the claim to the first step) with no sign of progress this long is hung: the
+#: worker and its child processes moved no bytes to or from storage, read (almost) nothing from
+#: sockets, used no CPU and finished no setup batch (``telemetry.note_progress``).
 SETUP_STALL_S = 600.0
-#: Progress thresholds, averaged over one probe interval: bytes this process read or wrote
-#: (above its own heartbeats and notes), or the share of one CPU core it used.
+#: Progress thresholds, averaged over one probe interval: bytes the worker's processes read or
+#: wrote (above its own heartbeats and notes; storage bytes count at any rate), or the share
+#: of one CPU core they used.
 _SETUP_IO_BYTES_PER_S = 16 * 1024
 _SETUP_CPU_SHARE = 0.25
 
@@ -516,19 +517,24 @@ def _now_iso() -> str:
 
 @dataclass(frozen=True)
 class _SetupProbe:
-    """What this worker process is doing while it loads, sampled once per heartbeat."""
+    """What this worker's process tree is doing while it loads, sampled once per heartbeat."""
 
     at: float
     cpu_s: float
     io_bytes: int | None
+    storage_bytes: int | None
     ticks: int
 
     def moved_since(self, prev: "_SetupProbe") -> bool:
-        """True when anything shows the load is still going: bytes arriving or written (a
-        download, however slow or bursty, reads its sockets; a load reads its files), CPU
-        work (tokenizing, copying weights), or a finished setup batch (a pass on the GPU)."""
+        """True when anything shows the load is still going: any bytes reaching or read from
+        storage (a download writing its file, however slowly), bytes arriving faster than our
+        own heartbeats (a download buffering in memory), CPU work (tokenizing, copying
+        weights, a sampler process starting) or a finished setup batch (a pass on the GPU)."""
         if self.ticks != prev.ticks:
             return True
+        if self.storage_bytes is not None and prev.storage_bytes is not None:
+            if self.storage_bytes > prev.storage_bytes:
+                return True
         elapsed = max(self.at - prev.at, 1e-6)
         if self.io_bytes is not None and prev.io_bytes is not None:
             if (self.io_bytes - prev.io_bytes) / elapsed > _SETUP_IO_BYTES_PER_S:
@@ -536,15 +542,37 @@ class _SetupProbe:
         return (self.cpu_s - prev.cpu_s) / elapsed > _SETUP_CPU_SHARE
 
 
-def _process_io_bytes(path: str = "/proc/self/io") -> int | None:
-    """Bytes this process has read and written, sockets and files alike (rchar + wchar), plus
-    storage reads a memory-mapped load faults in (read_bytes); None where the kernel has no
-    /proc/self/io (macOS)."""
-    try:
-        fields = dict(line.split(":", 1) for line in Path(path).read_text().splitlines() if ":" in line)
-        return sum(int(fields[k]) for k in ("rchar", "wchar", "read_bytes"))
-    except (OSError, KeyError, ValueError):
-        return None
+def _process_tree_activity(root: int | None = None, proc: str = "/proc") -> tuple[float, int, int] | None:
+    """(CPU seconds, bytes read and written, storage bytes) of ``root`` (this process) and its
+    descendants, such as a sampler it started: rchar + wchar count sockets and files alike,
+    read_bytes + write_bytes only what reached or came from storage (including a memory-mapped
+    load). None where the kernel has no /proc/<pid>/io (macOS)."""
+    root = os.getpid() if root is None else root
+    base = Path(proc)
+    children: dict[int, list[int]] = {}
+    for entry in base.iterdir() if base.is_dir() else ():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            children.setdefault(int(fields[1]), []).append(int(entry.name))
+        except (OSError, IndexError, ValueError):  # exited while listing
+            continue
+    tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    cpu, io_bytes, storage, seen, todo = 0.0, 0, 0, False, [root]
+    while todo:
+        pid = todo.pop()
+        todo.extend(children.get(pid, ()))
+        try:
+            stat = (base / str(pid) / "stat").read_text().rpartition(")")[2].split()
+            io = dict(line.split(":", 1) for line in (base / str(pid) / "io").read_text().splitlines() if ":" in line)
+            cpu += (int(stat[11]) + int(stat[12])) / tick
+            io_bytes += int(io["rchar"]) + int(io["wchar"])
+            storage += int(io["read_bytes"]) + int(io["write_bytes"])
+            seen = seen or pid == root
+        except (OSError, IndexError, KeyError, ValueError):
+            continue
+    return (cpu, io_bytes, storage) if seen else None
 
 
 class _Heartbeat(threading.Thread):
@@ -882,8 +910,10 @@ class TrainerWorker:
         return idle if idle > self.setup_stall_s else None
 
     def _setup_probe(self, state: _JobState) -> _SetupProbe:
+        activity = _process_tree_activity()
+        cpu, io_bytes, storage = activity if activity else (time.process_time(), None, None)
         return _SetupProbe(
-            at=time.monotonic(), cpu_s=time.process_time(), io_bytes=_process_io_bytes(), ticks=progress_ticks()
+            at=time.monotonic(), cpu_s=cpu, io_bytes=io_bytes, storage_bytes=storage, ticks=progress_ticks()
         )
 
     def _abandon_stalled(self, state: _JobState, idle: float, message: str | None = None) -> None:

@@ -1420,7 +1420,7 @@ class WorkerProtocolTests(unittest.TestCase):
         srv = self.server(jobs=[train_job()])
         worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None, load_sleep=1.5), setup_stall_s=0.3)
         worker._setup_probe = lambda state: worker_module._SetupProbe(  # type: ignore[method-assign]
-            at=time.monotonic(), cpu_s=0.0, io_bytes=10, ticks=0
+            at=time.monotonic(), cpu_s=0.0, io_bytes=10, storage_bytes=5, ticks=0
         )
         exits: list[int] = []
         worker._exit = exits.append
@@ -1437,7 +1437,7 @@ class WorkerProtocolTests(unittest.TestCase):
         worker = self.worker(srv, StubRunner(steps=1, checkpoint_at=None, load_sleep=1.0), setup_stall_s=0.3)
         started = time.monotonic()
         worker._setup_probe = lambda state: worker_module._SetupProbe(  # type: ignore[method-assign]
-            at=time.monotonic(), cpu_s=0.0, io_bytes=int((time.monotonic() - started) * 300_000), ticks=0
+            at=time.monotonic(), cpu_s=0.0, io_bytes=int((time.monotonic() - started) * 300_000), storage_bytes=0, ticks=0
         )
         exits: list[int] = []
         worker._exit = exits.append
@@ -1448,7 +1448,9 @@ class WorkerProtocolTests(unittest.TestCase):
         # Without /proc/self/io (macOS) a slow download would look idle: never flag it. A probe
         # that raises must not end the heartbeat thread (the lease would expire).
         for probe in (
-            lambda state: worker_module._SetupProbe(at=time.monotonic(), cpu_s=0.0, io_bytes=None, ticks=0),
+            lambda state: worker_module._SetupProbe(
+                at=time.monotonic(), cpu_s=0.0, io_bytes=None, storage_bytes=None, ticks=0
+            ),
             lambda state: (_ for _ in ()).throw(RuntimeError("no HOME")),
         ):
             srv = self.server(jobs=[train_job()])
@@ -1463,19 +1465,34 @@ class WorkerProtocolTests(unittest.TestCase):
 
     def test_setup_progress_signals(self) -> None:
         probe = worker_module._SetupProbe
-        idle = probe(at=0.0, cpu_s=1.0, io_bytes=1_000_000, ticks=4)
-        later = dict(at=60.0, cpu_s=2.0, io_bytes=1_060_000, ticks=4)  # heartbeats: about 1 KB/s
+        idle = probe(at=0.0, cpu_s=1.0, io_bytes=1_000_000, storage_bytes=500, ticks=4)
+        later = dict(at=60.0, cpu_s=2.0, io_bytes=1_060_000, storage_bytes=500, ticks=4)  # heartbeats: about 1 KB/s
         self.assertFalse(probe(**later).moved_since(idle))  # 1 CPU second a minute: background threads
         self.assertTrue(probe(**{**later, "io_bytes": 1_000_000 + 60 * 300_000}).moved_since(idle))  # a throttled download
-        self.assertTrue(probe(**{**later, "cpu_s": 31.0}).moved_since(idle))  # tokenizing
+        self.assertTrue(probe(**{**later, "storage_bytes": 500 + 60 * 4096}).moved_since(idle))  # 4 KiB/s written to disk
+        self.assertTrue(probe(**{**later, "cpu_s": 31.0}).moved_since(idle))  # tokenizing, a sampler starting
         self.assertTrue(probe(**{**later, "ticks": 5}).moved_since(idle))  # a feature batch on the GPU
-        self.assertFalse(probe(**{**later, "io_bytes": None}).moved_since(idle))  # unreadable: no evidence
+        self.assertFalse(probe(**{**later, "io_bytes": None, "storage_bytes": None}).moved_since(idle))  # unreadable
 
-    def test_process_io_bytes_reads_proc_self_io(self) -> None:
-        sample = Path(self.tmp.name) / "io"
-        sample.write_text("rchar: 100\nwchar: 20\nsyscr: 5\nsyscw: 2\nread_bytes: 3\nwrite_bytes: 4\ncancelled_write_bytes: 0\n")
-        self.assertEqual(worker_module._process_io_bytes(str(sample)), 123)
-        self.assertIsNone(worker_module._process_io_bytes(str(Path(self.tmp.name) / "missing")))
+    def test_process_tree_activity_sums_the_worker_and_its_children(self) -> None:
+        proc = Path(self.tmp.name) / "proc"
+        tick = os.sysconf("SC_CLK_TCK")
+
+        def pid(n: int, ppid: int, cpu_ticks: int, rchar: int, write_bytes: int, comm: str = "python") -> None:
+            d = proc / str(n)
+            d.mkdir(parents=True)
+            (d / "stat").write_text(f"{n} ({comm}) S {ppid} 1 1 0 -1 0 0 0 0 0 {cpu_ticks} 0 0 0\n")
+            (d / "io").write_text(f"rchar: {rchar}\nwchar: 0\nread_bytes: 0\nwrite_bytes: {write_bytes}\n")
+
+        pid(10, 1, tick, 1000, 7)
+        pid(11, 10, 2 * tick, 500, 3, comm="vllm (worker)")  # a sampler child; parentheses in its name
+        pid(12, 11, tick, 100, 0)  # a grandchild
+        pid(20, 1, 9 * tick, 99_999, 99)  # another worker's process: not ours
+        (proc / "self").mkdir()
+        cpu, io_bytes, storage = worker_module._process_tree_activity(10, str(proc))  # type: ignore[misc]
+        self.assertEqual((round(cpu, 3), io_bytes, storage), (4.0, 1600, 10))
+        self.assertIsNone(worker_module._process_tree_activity(99, str(proc)))
+        self.assertIsNone(worker_module._process_tree_activity(10, str(Path(self.tmp.name) / "missing")))
 
     def test_setup_stall_from_the_environment(self) -> None:
         srv = self.server()
