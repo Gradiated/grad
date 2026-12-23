@@ -81,6 +81,14 @@ UNANSWERED_GIVE_UP_S = 30 * 60.0
 #: A hand-back waits at most this long for the step report in flight: the hand-back carries the
 #: attempt's tokens itself, and a hung tracker call must not keep a reclaimed or hung worker up.
 _HAND_BACK_SETTLE_S = 10.0
+#: Loading (the claim to the first step) with no sign of progress this long is hung: no bytes
+#: written to the model cache or the job directory, no CPU work, no GPU memory change or use.
+SETUP_STALL_S = 600.0
+#: Progress thresholds for one probe interval: GPU memory moved by more than this, GPU busy
+#: above this, or the process used more than this share of one CPU core.
+_SETUP_GPU_MEMORY_DELTA_BYTES = 64 * 1024 * 1024
+_SETUP_GPU_BUSY = 0.05
+_SETUP_CPU_SHARE = 0.25
 
 
 def _log(message: str, level: str = "info", **fields: Any) -> None:
@@ -472,6 +480,9 @@ class _JobState:
     # Triton cache entries when the first step started: more later means it is compiling kernels.
     triton_entries: int | None = None
     setup_progress: "_SetupProgress | None" = None
+    # The last setup progress probe (_setup_stalled) and when setup last showed progress.
+    setup_probe: "_SetupProbe | None" = None
+    setup_active_at: float | None = None
     # The step report in flight (sent while the next step trains).
     progress: Future[dict[str, Any]] | None = None
     # Compute reclaimed: save by this monotonic deadline, then hand the job back.
@@ -503,6 +514,60 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+@dataclass(frozen=True)
+class _SetupProbe:
+    """What a loading job is doing, sampled once per heartbeat (see ``_setup_stalled``)."""
+
+    at: float
+    cpu_s: float
+    disk_bytes: int | None
+    gpu_memory_bytes: int | None
+    gpu_utilization: float | None
+
+    def moved_since(self, prev: "_SetupProbe") -> bool:
+        """True when anything shows the load is still going: a download writing to disk, a
+        tokenizer or loader using the CPU, weights reaching the GPU, or the GPU computing."""
+        elapsed = max(self.at - prev.at, 1e-6)
+        if self.disk_bytes is not None and prev.disk_bytes is not None and self.disk_bytes != prev.disk_bytes:
+            return True
+        if (
+            self.gpu_memory_bytes is not None
+            and prev.gpu_memory_bytes is not None
+            and abs(self.gpu_memory_bytes - prev.gpu_memory_bytes) > _SETUP_GPU_MEMORY_DELTA_BYTES
+        ):
+            return True
+        if (self.gpu_utilization or 0.0) > _SETUP_GPU_BUSY:
+            return True
+        return (self.cpu_s - prev.cpu_s) / elapsed > _SETUP_CPU_SHARE
+
+
+def _tree_bytes(roots: Sequence[Path]) -> int | None:
+    """Total size of the regular files under ``roots`` (symlinks not followed); None when
+    nothing could be read."""
+    total, seen = 0, False
+    stack = [str(root) for root in roots]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                seen = True
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:  # removed while walking: a download renaming its parts
+                        continue
+        except OSError:
+            continue
+    return total if seen else None
+
+
+def _hf_home(env: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if env is None else env
+    return Path(env.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
+
+
 class _Heartbeat(threading.Thread):
     def __init__(
         self, worker: "TrainerWorker", state: _JobState, interval_s: float
@@ -519,6 +584,7 @@ class _Heartbeat(threading.Thread):
             # After a failure, retry fast (1-5 s) instead of a full interval, so
             # the lease is renewed as soon as the server is back.
             wait = min(self.interval_s, random.uniform(1.0, 5.0))
+            stats = self.worker.telemetry.heartbeat_stats()
             try:
                 resp = self.worker.client.post_json(
                     f"/v1/trainer-jobs/{self.state.job_id}/heartbeat",
@@ -526,7 +592,7 @@ class _Heartbeat(threading.Thread):
                         "worker_id": self.worker.worker_id,
                         "attempt": self.state.attempt,
                         "lease_seconds": self.worker.lease_seconds,
-                        "stats": self.worker.telemetry.heartbeat_stats(),
+                        "stats": stats,
                     },
                 )
             except WorkerAuthError as exc:
@@ -550,6 +616,15 @@ class _Heartbeat(threading.Thread):
             idle = self.worker._stalled(self.state)
             if idle is not None:
                 self.worker._abandon_stalled(self.state, idle)
+                return
+            idle = self.worker._setup_stalled(self.state, stats)
+            if idle is not None:
+                self.worker._abandon_stalled(
+                    self.state,
+                    idle,
+                    f"Loading the model showed no progress for {idle / 60:.0f} min (no download, CPU "
+                    "or GPU activity); the worker is restarting, and the run is retried.",
+                )
                 return
 
 
@@ -617,6 +692,7 @@ class TrainerWorker:
         termination_notice: str | None = None,
         gpu: dict[str, Any] | None | bool = True,
         stall_min_s: float = 1800.0,
+        setup_stall_s: float = SETUP_STALL_S,
         max_jobs: int | None = None,
         setup_notice_s: float = 15.0,
         setup_progress_interval_s: float = 30.0,
@@ -664,6 +740,8 @@ class TrainerWorker:
         self._gpu: dict[str, Any] | None | bool = gpu
         # A training step this much past the run's pace (at least stall_min_s) is hung.
         self.stall_min_s = stall_min_s
+        # Loading with no sign of progress for this long is hung (0 turns the check off).
+        self.setup_stall_s = setup_stall_s
         self.setup_notice_s = setup_notice_s
         self.setup_progress_interval_s = max(0.05, setup_progress_interval_s)
         if max_jobs is not None and max_jobs < 0:
@@ -780,17 +858,50 @@ class TrainerWorker:
     def _stalled(self, state: _JobState) -> float | None:
         """Seconds since training last moved, when that is far past its pace (a hung step: a
         wedged GPU, a stuck read). Only the training phase is timed: a model download or a large
-        eval has no pace to compare against."""
+        eval has no pace to compare against (``_setup_stalled`` watches loading by its progress)."""
         if state.phase != "training" or state.handed_back or state.completing:
             return None
         since = max(t for t in (state.phase_at, state.last_step_at, 0.0) if t is not None)
         idle = time.monotonic() - since
         return idle if idle > max(self.stall_min_s, 10 * (state.step_seconds or 0.0)) else None
 
-    def _abandon_stalled(self, state: _JobState, idle: float) -> None:
+    def _setup_stalled(self, state: _JobState, stats: Mapping[str, Any]) -> float | None:
+        """Seconds since loading last showed progress (``_SetupProbe.moved_since``), when past
+        ``setup_stall_s``: a download that stopped, a hung read. A slow download or a long
+        feature pass keeps moving, so it is never flagged however long it takes."""
+        if (
+            self.setup_stall_s <= 0
+            or state.kind != "train"
+            or state.phase != "loading_model"
+            or state.last_step_at is not None
+            or state.handed_back
+            or state.completing
+        ):
+            state.setup_probe = state.setup_active_at = None
+            return None
+        probe = self._setup_probe(state, stats)
+        prev, state.setup_probe = state.setup_probe, probe
+        if prev is None or state.setup_active_at is None or probe.moved_since(prev):
+            state.setup_active_at = probe.at
+            return None
+        idle = probe.at - state.setup_active_at
+        return idle if idle > self.setup_stall_s else None
+
+    def _setup_probe(self, state: _JobState, stats: Mapping[str, Any]) -> _SetupProbe:
+        memory = stats.get("gpu_memory_used_bytes")
+        utilization = stats.get("gpu_utilization")
+        return _SetupProbe(
+            at=time.monotonic(),
+            cpu_s=time.process_time(),
+            disk_bytes=_tree_bytes([_hf_home(), self.workdir]),
+            gpu_memory_bytes=int(memory) if isinstance(memory, (int, float)) else None,
+            gpu_utilization=float(utilization) if isinstance(utilization, (int, float)) else None,
+        )
+
+    def _abandon_stalled(self, state: _JobState, idle: float, message: str | None = None) -> None:
         """The heartbeat would keep a hung run's lease forever: hand it back, then exit so the
         container restarts (the training thread can't be interrupted, and its GPU may be wedged)."""
-        message = (
+        message = message or (
             f"No training step finished in {idle / 60:.0f} min (last step {state.step}); the worker "
             "is restarting, and the run resumes from its last checkpoint."
         )
@@ -2120,6 +2231,7 @@ def worker_from_env(env: Mapping[str, str]) -> TrainerWorker:
         termination_notice=env.get("GRAD_TERMINATION_NOTICE") or None,
         gpu=_gpu_from_env(env.get("GRAD_WORKER_GPU")),
         max_jobs=int(env["GRAD_MAX_JOBS"]) if env.get("GRAD_MAX_JOBS", "").strip() else None,
+        setup_stall_s=float(env.get("GRAD_SETUP_STALL_SECONDS", "").strip() or SETUP_STALL_S),
         # Not for local workers: they start for a run, and the user's GPU is not ours to keep busy.
         prewarm_kernels=env.get("GRAD_KERNEL_PREWARM", "1").strip() != "0" and not env.get("GRAD_LOCAL_WORKER_MARKER"),
     )

@@ -55,7 +55,9 @@ class StubRunner:
         late_writer: bool = False,
         send_reason: bool = True,
         checkpoint_metadata: dict[str, Any] | None = None,
+        load_sleep: float = 0.0,
     ) -> None:
+        self.load_sleep = load_sleep  # seconds in loading_model before the first step
         self.examples = examples or []
         self.steps = steps
         self.checkpoint_at = checkpoint_at  # "on_stop": checkpoint the step a stop lands on
@@ -96,6 +98,7 @@ class StubRunner:
         )
         if len(self.calls) <= self.oom_runs:
             raise GPUOutOfMemoryError("qwen/qwen3-8b", int(config.get("micro_batch_tokens") or 16384), "FakeGPU (80.0 GiB)")
+        time.sleep(self.load_sleep)
         start = resume.step + 1 if resume else 1
         tokens = 0
         status = self.status
