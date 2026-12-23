@@ -312,6 +312,21 @@ We've implemented popular training methods for you using the Trainer API:
 
 See more in the [paper library](https://gradiated.com/papers).
 
+## Run a text model
+
+```sh
+grad models list --local
+grad models recommend
+grad infer qwen/qwen3.5-0.8b "What is two plus two?" --local
+echo "What is two plus two?" | grad infer qwen/qwen3.5-0.8b --local --offline --json
+```
+
+A fresh install runs locally. The first call prepares the existing Python runtime and downloads verified weights. Pause with Ctrl+C and repeat to resume. To download ahead of time, run `grad models pull qwen/qwen3.5-0.8b`. Use `--max-download-gb 2` to limit uncached model files to 2 GB. Runtime dependencies are separate. Use `grad models remove MODEL` or `grad models prune` to preview cleanup, then repeat with `--yes` to apply.
+
+`cached_locally` indicates that the pinned files are present at the expected sizes. Pull and inference verify changed files before use. Concurrent pulls and inference for the same model wait for the active operation. Set `GRAD_MODEL_LOCK_TIMEOUT_SECONDS` to bound the wait, or use `0` to fail immediately if busy.
+
+`grad target` shows where inference runs. Signing in with `grad login` selects Cloud only when the login grants inference access and no target is saved. Training-only logins leave the target unchanged. A saved local target survives login and logout. A Cloud API key also selects Cloud when no target is saved. Cloud requests send the prompt to Gradiated and can incur charges. Use `grad target local` or `grad target cloud` to switch persistently, or pass `--local` or `--cloud` to override once. These settings apply to inference. Unflagged `grad models list` and `grad models get` query the training server. Use `--local` or `--cloud` for the inference catalog, or `grad capabilities` for the active inference target.
+
 ## Train locally
 
 Install the Grad release. The Rust CLI includes the training planner and Python trainer sources. Grad reuses uv when available. On Linux and macOS (x86-64 or arm64), it downloads a checksum-verified copy if needed, then caches Python and the dependencies for the selected device. A direct run needs no login, Docker, Node.js or Grad server.

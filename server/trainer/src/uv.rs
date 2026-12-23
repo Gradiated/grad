@@ -34,7 +34,7 @@ fn release(os: &str, arch: &str) -> io::Result<(&'static str, &'static str)> {
     }
 }
 
-pub(super) fn resolve(cache: &Path) -> io::Result<PathBuf> {
+pub(super) fn resolve(cache: &Path, offline: bool) -> io::Result<PathBuf> {
     let exe = format!("uv{}", std::env::consts::EXE_SUFFIX);
     if let Some(path) = std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
@@ -47,7 +47,7 @@ pub(super) fn resolve(cache: &Path) -> io::Result<PathBuf> {
     let (platform, digest) = release(std::env::consts::OS, std::env::consts::ARCH)?;
     let dest = install_path(cache, platform)?;
     if !dest.is_file() {
-        if std::env::var("UV_OFFLINE").as_deref() == Ok("1") {
+        if offline || std::env::var("UV_OFFLINE").as_deref() == Ok("1") {
             return Err(io::Error::other(
                 "Offline mode requires uv or GRAD_TRAINER_PYTHON.",
             ));

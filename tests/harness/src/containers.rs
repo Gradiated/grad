@@ -16,7 +16,7 @@ const S3: &str = "chrislusf/seaweedfs:4.47@sha256:ce9e796f1fe6f06968f4c04bdaf8f6
 const VALKEY: &str = "valkey/valkey:8.1.9-alpine3.24@sha256:4934d214fd7e091d4ee77b398945b3fd62c6dd0ac71d8b79e2e3cbad8364f3b1";
 const LABEL: &str = "io.gradiated.test-stack=1";
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bucket {
     pub endpoint: String,
@@ -172,57 +172,8 @@ impl Services {
         .await?;
         containers.push(vk);
         let redis = format!("redis://{addr}");
-        let access_key_id = format!("gradtest{}", Uuid::new_v4().simple());
-        let secret_access_key = Uuid::new_v4().simple().to_string();
-        let path = root.join("s3.json");
-        fs::write(
-            &path,
-            serde_json::to_vec(&json!({"identities":[{
-                "name":"grad","credentials":[{"accessKey":access_key_id,"secretKey":secret_access_key}],
-                "actions":["Admin","Read","Write","List","Tagging"]
-            }]}))?,
-        )?;
-        // The non-root service reads only this bind-mounted file from the private scratch directory.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
-        }
-        let (seaweed, addr) = start(
-            "gradr8-s3",
-            8333,
-            &[
-                "--tmpfs",
-                "/data:rw,mode=1777,size=12g",
-                "-v",
-                &format!("{}:/etc/seaweedfs/s3.json:ro", path.display()),
-            ],
-            concat!(
-                "wget -q -O /dev/null http://127.0.0.1:8333/healthz && ",
-                "wget -q -O /dev/null http://127.0.0.1:8888/buckets/grad-test/"
-            ),
-            S3,
-            &[
-                "mini",
-                "-dir=/data",
-                "-s3.config=/etc/seaweedfs/s3.json",
-                "-bucket=grad-test",
-                "-webdav=false",
-                "-admin.ui=false",
-                "-s3.port.iceberg=0",
-                "-s3.port.lance=0",
-                "-master.telemetry=false",
-            ],
-        )
-        .await?;
+        let (seaweed, s3) = bucket_container(root).await?;
         containers.push(seaweed);
-        let s3 = Bucket {
-            endpoint: format!("http://{addr}"),
-            bucket: "grad-test",
-            region: "us-east-1",
-            access_key_id,
-            secret_access_key,
-        };
         Ok(Self {
             database,
             redis,
@@ -230,4 +181,79 @@ impl Services {
             _containers: containers,
         })
     }
+}
+
+async fn bucket_container(root: &Path) -> Result<(Container, Bucket)> {
+    let access_key_id = format!("gradtest{}", Uuid::new_v4().simple());
+    let secret_access_key = Uuid::new_v4().simple().to_string();
+    let path = root.join("s3.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({"identities":[{
+            "name":"grad","credentials":[{"accessKey":access_key_id,"secretKey":secret_access_key}],
+            "actions":["Admin","Read","Write","List","Tagging"]
+        }]}))?,
+    )?;
+    // The non-root service reads only this bind-mounted file from the private scratch directory.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    }
+    // Unique per bucket, so one process can start several.
+    let name = format!("gradr8-s3-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let (seaweed, addr) = start(
+        &name,
+        8333,
+        &[
+            "--tmpfs",
+            "/data:rw,mode=1777,size=12g",
+            "-v",
+            &format!("{}:/etc/seaweedfs/s3.json:ro", path.display()),
+        ],
+        concat!(
+            "wget -q -O /dev/null http://127.0.0.1:8333/healthz && ",
+            "wget -q -O /dev/null http://127.0.0.1:8888/buckets/grad-test/"
+        ),
+        S3,
+        &[
+            "mini",
+            "-dir=/data",
+            "-s3.config=/etc/seaweedfs/s3.json",
+            "-bucket=grad-test",
+            "-webdav=false",
+            "-admin.ui=false",
+            "-s3.port.iceberg=0",
+            "-s3.port.lance=0",
+            "-master.telemetry=false",
+        ],
+    )
+    .await?;
+    let s3 = Bucket {
+        endpoint: format!("http://{addr}"),
+        bucket: "grad-test",
+        region: "us-east-1",
+        access_key_id,
+        secret_access_key,
+    };
+    Ok((seaweed, s3))
+}
+
+/// A disposable bucket and nothing else, for tests that need real S3.
+pub struct TestBucket {
+    pub s3: Bucket,
+    _container: Container,
+    _config: tempfile::TempDir,
+}
+
+/// Starts the stack's SeaweedFS bucket alone. Needs Docker.
+pub async fn bucket() -> Result<TestBucket> {
+    let _ = reap_stale();
+    let config = tempfile::tempdir()?;
+    let (container, s3) = bucket_container(config.path()).await?;
+    Ok(TestBucket {
+        s3,
+        _container: container,
+        _config: config,
+    })
 }

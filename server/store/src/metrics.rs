@@ -256,6 +256,77 @@ pub(crate) fn time(f: impl FnOnce(&mut JobTimings)) {
     f(&mut TIMINGS.lock().unwrap_or_else(PoisonError::into_inner));
 }
 
+/// The ops whose 404 counts: neither can miss a key.
+pub(crate) const PUT: &str = "put";
+pub(crate) const LIST_OLDER: &str = "listOlder";
+
+/// Every grad_storage_operation_* `op`, named as the TypeScript server named
+/// them. The presigners come last: only an S3 bucket has them.
+pub const STORAGE_OPS: [&str; 10] = [
+    PUT,
+    "get",
+    "getRange",
+    "getStream",
+    "head",
+    LIST_OLDER,
+    "delete",
+    "copy",
+    "presignUpload",
+    "presignDownload",
+];
+
+/// grad_storage_operation_duration_seconds buckets, as the TypeScript server's.
+pub const STORAGE_DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30.,
+];
+
+/// Object storage calls by `op`: their durations and unexpected failures.
+#[derive(Clone, Debug, Default)]
+pub struct StorageOps {
+    pub durations: BTreeMap<&'static str, Histogram>,
+    pub errors: BTreeMap<&'static str, u64>,
+    /// Calls whose caller stopped waiting before they finished.
+    pub cancelled: BTreeMap<&'static str, u64>,
+}
+
+static STORAGE: Mutex<StorageOps> = Mutex::new(StorageOps {
+    durations: BTreeMap::new(),
+    errors: BTreeMap::new(),
+    cancelled: BTreeMap::new(),
+});
+
+/// The object storage calls this process has made since it started.
+pub fn storage_ops() -> StorageOps {
+    STORAGE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// One call's duration, and its failure, under one lock, so a scrape sees
+/// both or neither.
+pub(crate) fn observe_storage(op: &'static str, seconds: f64, failed: bool) {
+    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    ops.durations
+        .entry(op)
+        .or_insert_with(|| Histogram::new(STORAGE_DURATION_BUCKETS))
+        .observe(seconds);
+    if failed {
+        *ops.errors.entry(op).or_default() += 1;
+    }
+}
+
+pub(crate) fn count_storage_error(op: &'static str) {
+    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    *ops.errors.entry(op).or_default() += 1;
+}
+
+/// A call its caller stopped waiting for: no outcome, so no duration either.
+pub(crate) fn cancel_storage(op: &'static str) {
+    let mut ops = STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
+    *ops.cancelled.entry(op).or_default() += 1;
+}
+
 pub const KINDS: [&str; 6] = ["train", "trainer", "import", "sync", "dataset", "eval"];
 pub const STATES: [&str; 7] = [
     "queued",
@@ -274,6 +345,7 @@ pub struct Kind {
     pub oldest_seconds: Option<f64>,
     pub fair_share_wait: Option<f64>,
     pub over_limit: i64,
+    pub queued_gpu_gb: f64,
     pub workers: i64,
     pub worker_phases: BTreeMap<String, u64>,
     pub tokens_per_second: f64,
@@ -440,6 +512,7 @@ impl Store {
                    WHEN j.status='queued' AND j.kind='eval'
                      AND (j.payload->>'eval_retry_at')::timestamptz>now() THEN 'rate_limited'
                    WHEN j.status='queued' AND p.phase='waiting_for_compute' THEN 'waiting_for_compute' ELSE j.status END AS state,
+              j.id, j.created_at, j.min_gpu_memory_gb,
               j.workspace_id, CASE WHEN j.kind='eval' AND j.status='queued'
                   THEN greatest(j.updated_at,(j.payload->>'eval_retry_at')::timestamptz)
                   ELSE j.updated_at END AS updated_at,
@@ -447,7 +520,12 @@ impl Store {
             FROM grad_jobs j LEFT JOIN LATERAL (
                 SELECT e.payload->>'phase' AS phase FROM grad_job_events e WHERE e.job_id=j.id AND e.type='phase' ORDER BY e.seq DESC LIMIT 1
             ) p ON j.status='queued'
-            WHERE j.status IN ('queued','running','awaiting_outputs','awaiting_scores') OR j.worker_id IS NOT NULL
+            WHERE (j.status IN ('queued','running','awaiting_outputs','awaiting_scores') OR j.worker_id IS NOT NULL)
+              -- Match remote lease recovery before counting queued jobs or sizing GPUs.
+              -- Local claims can fail an expired run sooner based on its attempt number.
+              AND NOT (j.status='running' AND j.lease_expires_at IS NOT NULL AND j.lease_expires_at<=now()
+                AND (j.kind='trainer' OR (j.kind='train' AND
+                  (j.failed_attempts+1>=j.max_attempts OR j.preemptions>=$3))))
         ), grouped AS (
             SELECT pool,kind,state,workspace_id,count(*) AS n,
               count(*) FILTER(WHERE state IN ('queued','waiting_for_compute') OR leased) AS open,
@@ -458,19 +536,28 @@ impl Store {
                 count(*) FILTER(WHERE state IN ('queued','waiting_for_compute')) AS q,
                 count(*) FILTER(WHERE state='running' AND leased) AS r, coalesce(($1::jsonb->>pool)::int,8) AS cap
             FROM jobs GROUP BY 1,2
+        ), ranked AS (
+            SELECT pool, workspace_id, min_gpu_memory_gb,
+              row_number() OVER (PARTITION BY pool,workspace_id ORDER BY created_at,id COLLATE \"C\") AS position
+            FROM jobs WHERE pool IN ('train','trainer') AND state IN ('queued','waiting_for_compute')
+        ), gpu AS (
+            SELECT pool, workspace_id, max(min_gpu_memory_gb) AS gpu_gb
+            FROM ranked JOIN demand USING(pool,workspace_id)
+            WHERE position<=cap-r GROUP BY pool,workspace_id
         )
-        SELECT kind,state,CASE WHEN $2 THEN workspace_id END,sum(n)::bigint,sum(open)::bigint,max(age)::float8,NULL::text[]
+        SELECT kind,state,CASE WHEN $2 THEN workspace_id END,sum(n)::bigint,sum(open)::bigint,max(age)::float8,NULL::text[],NULL::float8
             FROM grouped GROUP BY 1,2,3
         UNION ALL
         SELECT pool,'cap',NULL,sum(greatest(0,q-greatest(0,cap-r)))::bigint,0,
-            (max(EXTRACT(epoch FROM now()-oldest)) FILTER(WHERE q>0 AND r<cap))::float8,NULL::text[]
-            FROM demand GROUP BY pool
+            (max(EXTRACT(epoch FROM now()-oldest)) FILTER(WHERE q>0 AND r<cap))::float8,NULL::text[],
+            coalesce(max(gpu_gb),0)
+            FROM demand LEFT JOIN gpu USING(pool,workspace_id) GROUP BY pool
         UNION ALL
         SELECT kind,'worker',NULL,count(DISTINCT worker_id),0,
             (max(EXTRACT(epoch FROM now()-coalesce(billed_at,updated_at))) FILTER (WHERE status='running'))::float8,
-            array_agg(id || ':' || attempt)
+            array_agg(id || ':' || attempt),NULL::float8
             FROM grad_jobs WHERE worker_id IS NOT NULL AND lease_expires_at>now() GROUP BY kind",
-            &[(&self.limits.running(),Type::JSONB),(&by_workspace,Type::BOOL)])).await?;
+            &[(&self.limits.running(),Type::JSONB),(&by_workspace,Type::BOOL),(&self.policy.max_preemptions,Type::INT4)])).await?;
         let mut leased = BTreeMap::new();
         for row in rows {
             let kind: &str = row.try_get(0)?;
@@ -488,6 +575,7 @@ impl Store {
                 }
                 "cap" => {
                     entry.over_limit = n;
+                    entry.queued_gpu_gb = row.try_get(7)?;
                     entry.fair_share_wait = age;
                 }
                 _ => {

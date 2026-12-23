@@ -8,7 +8,14 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 ## Unreleased
 
 - Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.
+
+- `grad login` keeps your saved local inference target.
+
+- Run a prompt with `grad infer`, switch between local and Cloud with `grad target`, and manage resumable local model downloads with `grad models`.
+
 - Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
+
+- grad-server exports `grad_storage_operation_duration_seconds` and `grad_storage_operation_errors_total` again, so the object storage alert and dashboard panels work. `grad_storage_operations_cancelled_total` counts the calls whose caller stopped waiting.
 
 ## [0.8.0] - 2026-12-22
 

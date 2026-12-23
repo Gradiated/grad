@@ -184,6 +184,21 @@ def _run(stdout):
     )
     try:
         with contextlib.redirect_stdout(sys.stderr):
+            if args["action"] == "inference":
+                from .one_shot import run
+                from .model_cache import SetupError
+
+                try:
+                    result = run(args)
+                except SetupError as exc:
+                    result = {"error": exc.code, "message": str(exc)}
+                except Exception as exc:
+                    result = {
+                        "error": "runtime_failed",
+                        "message": f"Local inference failed ({type(exc).__name__}). Run grad doctor.",
+                    }
+                print(json.dumps(result), file=stdout)
+                return
             if args["action"] == "fetch":
                 fetch(args["dataset"], Path(args["path"]))
                 print("{}", file=stdout)

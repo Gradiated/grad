@@ -79,20 +79,33 @@ async fn prepare(ctx: &Ctx, args: &mut Value, dir: &Path) -> CliResult<Runtime> 
 }
 
 async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<Value>> {
+    invoke_runtime(ctx, request, mode, None).await
+}
+
+pub(crate) async fn invoke_runtime(
+    ctx: &Ctx,
+    request: &Value,
+    mode: Runtime,
+    progress: Option<crate::download::Mode>,
+) -> CliResult<Option<Value>> {
     let cache = crate::local::data_dir()?.join("runtime");
     let mode = if request["qlora"] == true {
         Runtime::Nf4
     } else {
         mode
     };
-    let mut cmd = grad_runtime::command(&cache, request["device"].as_str(), mode).map_err(
-        |error| match error.kind() {
-            std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
-                CliError::usage(error.to_string())
-            }
-            _ => error.into(),
-        },
-    )?;
+    let mut cmd = grad_runtime::command_with_offline(
+        &cache,
+        request["device"].as_str(),
+        mode,
+        request["offline"] == true,
+    )
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
+            CliError::usage(error.to_string())
+        }
+        _ => error.into(),
+    })?;
     cmd.env(
         "GRAD_DEV_MODELS",
         std::env::var("GRAD_DEV_MODELS").unwrap_or_else(|_| "1".into()),
@@ -101,6 +114,10 @@ async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<V
     // the caller's Python environment, including any installed dependencies.
     if let Some(path) = std::env::var_os("PATH") {
         cmd.env("GRAD_TOOL_PATH", path);
+    }
+    if progress.is_some() {
+        cmd.stderr(Stdio::piped())
+            .env("HF_HUB_DISABLE_TELEMETRY", "1");
     }
     let foreground = request["action"] == "serve";
     if !foreground {
@@ -120,6 +137,8 @@ async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<V
                 "Cannot start native training. Install uv or check GRAD_TRAINER_PYTHON ({e})"
             ))
         })?;
+    let events = progress
+        .map(|mode| tokio::spawn(crate::download::listen(child.stderr.take().unwrap(), mode)));
     #[cfg(unix)]
     let pid = rustix::process::Pid::from_raw(child.id().unwrap() as i32).unwrap();
     let runtime = async {
@@ -155,6 +174,9 @@ async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<V
             }
         };
         if let Some(signal) = interrupted {
+            if let Some(task) = events {
+                let _ = task.await;
+            }
             return Err(if foreground && !ctx.out.json {
                 CliError::silent_exit(if signal == Signal::INT { 130 } else { 143 })
             } else if signal == Signal::INT {
@@ -165,6 +187,32 @@ async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<V
         }
         result
     };
+    if let Some(task) = events {
+        let diagnostic = task.await.unwrap_or_default();
+        if !result.status.success() {
+            let reason = if result.status.code().is_none() {
+                let mut message = "Check system logs for the termination cause.".to_owned();
+                if let Some(hint) = diagnostic {
+                    message.push_str(&format!(
+                        " Earlier runtime diagnostic (possibly unrelated): {hint}"
+                    ));
+                }
+                message
+            } else {
+                diagnostic
+                    .unwrap_or(if request["offline"] == true {
+                        "Check installed dependencies or retry without --offline."
+                    } else {
+                        "Check Python dependencies with grad doctor."
+                    })
+                    .to_owned()
+            };
+            return Err(CliError::general(
+                "runtime_failed",
+                format!("Local runtime failed ({}). {reason}", result.status),
+            ));
+        }
+    }
     if !result.status.success() {
         return Err(if ctx.out.json {
             CliError::general(

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use super::eval::{load_rubric, wait_eval};
 use super::{more_hint, on_interrupt, page, Ctx};
 use crate::cli::{
-    DatasetImportCmd, DatasetsCmd, ImportArgs, ImportWaitArgs, ImportsCmd, ModelsCmd, RenderArgs,
+    DatasetImportCmd, DatasetsCmd, ImportArgs, ImportWaitArgs, ImportsCmd, RenderArgs,
 };
 use crate::output::{bytes, join, thousands, usd, when, CliError, CliResult, Out, EXIT_NOT_FOUND};
 use crate::tui::inline::{
@@ -153,87 +153,90 @@ fn format_calibrated_lrs(lrs: &BTreeMap<String, f64>) -> String {
         .join(", ")
 }
 
-pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
+pub async fn list_models(ctx: &Ctx, recipe: Option<String>) -> CliResult {
     let c = ctx.client().await?;
-    match action {
-        ModelsCmd::List { recipe } => {
-            let mut models = c.models().list().await?;
-            if let Some(r) = recipe {
-                let kind = recipes::parse_kind(&r).ok_or_else(|| {
-                    CliError::usage(format!(
-                        "unknown recipe '{}'; expected one of {}",
-                        r,
-                        recipes::RECIPE_NAMES
-                    ))
-                })?;
-                models.retain(|m| m.recipes.contains(&kind));
-            }
-            ctx.out.table(
-                &[
-                    "id",
-                    "family",
-                    "modalities",
-                    "adapters",
-                    "recipes",
-                    "context",
-                    "$/1M tokens",
-                ],
-                models
-                    .iter()
-                    .map(|m| {
-                        let mods = if m.modalities.is_empty() {
-                            "text".to_string()
-                        } else {
-                            join(&m.modalities)
-                        };
-                        vec![
-                            m.id.clone(),
-                            m.family.to_string(),
-                            mods,
-                            join(&m.adapters),
-                            format_recipes(&m.recipes),
-                            thousands(m.max_context_tokens),
-                            format!("{:.2}", m.price_per_million_tokens_usd),
-                        ]
-                    })
-                    .collect(),
-            );
-            ctx.out.done(&models)
-        }
-        ModelsCmd::Get { model } => {
-            let m = c.models().get(&model).await?;
-            let mods = if m.modalities.is_empty() {
-                "text".to_string()
-            } else {
-                join(&m.modalities)
-            };
-            let min_gpu = m
-                .min_gpu_memory_gb
-                .map(|gb| format!("{:.0} GB", gb))
-                .unwrap_or_else(|| "-".into());
-            let template_rev = if m.template_revision.is_empty() {
-                "-".to_string()
-            } else {
-                m.template_revision.clone()
-            };
-            ctx.out.kv(&[
-                ("id", m.id.clone()),
-                ("family", m.family.to_string()),
-                ("modalities", mods),
-                ("adapters", join(&m.adapters)),
-                ("recipes", format_recipes(&m.recipes)),
-                ("context", thousands(m.max_context_tokens)),
-                ("template revision", template_rev),
-                ("min GPU memory", min_gpu),
-                ("calibrated LRs", format_calibrated_lrs(&m.calibrated_lrs)),
-                (
-                    "$/1M tokens",
-                    format!("{:.2}", m.price_per_million_tokens_usd),
-                ),
-            ]);
-            ctx.out.done(&m)
-        }
+    let mut models = c.models().list().await?;
+    if let Some(r) = recipe {
+        let kind = recipes::parse_kind(&r).ok_or_else(|| {
+            CliError::usage(format!(
+                "unknown recipe '{}'; expected one of {}",
+                r,
+                recipes::RECIPE_NAMES
+            ))
+        })?;
+        models.retain(|m| m.recipes.contains(&kind));
     }
+    ctx.out.table(
+        &[
+            "id",
+            "family",
+            "modalities",
+            "adapters",
+            "recipes",
+            "context",
+            "$/1M tokens",
+        ],
+        models
+            .iter()
+            .map(|m| {
+                let mods = if m.modalities.is_empty() {
+                    "text".to_string()
+                } else {
+                    join(&m.modalities)
+                };
+                vec![
+                    m.id.clone(),
+                    m.family.to_string(),
+                    mods,
+                    join(&m.adapters),
+                    format_recipes(&m.recipes),
+                    thousands(m.max_context_tokens),
+                    format!("{:.2}", m.price_per_million_tokens_usd),
+                ]
+            })
+            .collect(),
+    );
+    ctx.out.done(&models)
+}
+
+pub async fn get_model(ctx: &Ctx, model: String) -> CliResult {
+    let c = ctx.client().await?;
+    let m = match c.models().get(&model).await {
+        Err(grad_sdk::Error::NotFound(_)) if model != model.to_ascii_lowercase() => {
+            c.models().get(&model.to_ascii_lowercase()).await?
+        }
+        result => result?,
+    };
+    let mods = if m.modalities.is_empty() {
+        "text".to_string()
+    } else {
+        join(&m.modalities)
+    };
+    let min_gpu = m
+        .min_gpu_memory_gb
+        .map(|gb| format!("{:.0} GB", gb))
+        .unwrap_or_else(|| "-".into());
+    let template_rev = if m.template_revision.is_empty() {
+        "-".to_string()
+    } else {
+        m.template_revision.clone()
+    };
+    ctx.out.kv(&[
+        ("id", m.id.clone()),
+        ("family", m.family.to_string()),
+        ("modalities", mods),
+        ("adapters", join(&m.adapters)),
+        ("recipes", format_recipes(&m.recipes)),
+        ("context", thousands(m.max_context_tokens)),
+        ("template revision", template_rev),
+        ("min GPU memory", min_gpu),
+        ("calibrated LRs", format_calibrated_lrs(&m.calibrated_lrs)),
+        (
+            "$/1M tokens",
+            format!("{:.2}", m.price_per_million_tokens_usd),
+        ),
+    ]);
+    ctx.out.done(&m)
 }
 
 async fn render(ctx: &Ctx, a: RenderArgs) -> CliResult {

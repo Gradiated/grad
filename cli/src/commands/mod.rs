@@ -12,6 +12,7 @@ pub mod envs_shell;
 pub mod envs_verify;
 pub mod eval;
 pub mod feedback;
+pub mod inference;
 pub mod integrations;
 pub mod library;
 pub mod projects;
