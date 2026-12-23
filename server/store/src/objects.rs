@@ -610,62 +610,127 @@ fn began(e: &object_store::Error) -> Option<Instant> {
     None
 }
 
-/// A store error's message with nothing the store sent back in it, which can
-/// echo what a request carried. A failed request's own error ends the
-/// message (object_store's `RetryError`, "Error performing ...", has it as
-/// its source; client/retry.rs), and keeps only its status and the body's S3
-/// error code. A `remote` error that came from no request, like a response
-/// object_store couldn't parse, drops its deepest cause, which can quote
-/// what came back. A local one is kept whole.
-fn scrubbed(e: &(dyn std::error::Error + 'static), remote: bool) -> String {
-    let message = e.to_string();
-    let mut deepest = e;
+/// A store error for a log. A `remote` store's error text can echo what a
+/// request carried, so only typed facts from its chain are given: its
+/// object_store variant, a failed request's HTTP status and allowlisted S3
+/// code, and the kinds of HTTP and io errors in it. A local error is whole.
+fn described(e: &(dyn std::error::Error + 'static), remote: bool) -> String {
+    use object_store::client::HttpError;
+    if !remote {
+        return e.to_string();
+    }
+    let mut facts = Vec::new();
+    if let Some(e) = e.downcast_ref::<object_store::Error>() {
+        facts.push(variant(e));
+    }
     let mut source = Some(e);
     while let Some(err) = source {
-        if err.to_string().starts_with("Error performing ") {
-            let request = err.source().map(ToString::to_string);
-            let kept = request.as_deref().and_then(|r| message.strip_suffix(r));
-            if let (Some(kept), Some(request)) = (kept, &request) {
-                return format!("{kept}{}", request_summary(request));
-            }
+        // Read, never logged: a failed request's error starts with its
+        // status (object_store's `RequestError`, client/retry.rs).
+        let text = err.to_string();
+        if let Some(status) = status_of(&text) {
+            facts.push(format!("HTTP {status}"));
+            facts.push(format!("code {}", s3_code(&text)));
+        } else if text.starts_with("Server returned error response") {
+            facts.push("error response".to_owned());
+            facts.push(format!("code {}", s3_code(&text)));
         }
-        deepest = err;
+        if let Some(http) = err.downcast_ref::<HttpError>() {
+            facts.push(format!("{:?}", http.kind()).to_lowercase());
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>() {
+            facts.push(format!("io {:?}", io.kind()));
+        }
         source = err.source();
     }
-    if !remote || std::ptr::addr_eq(deepest, e) {
-        return message;
-    }
-    let cause = deepest.to_string();
-    let kept = message.strip_suffix(&cause).unwrap_or_default();
-    kept.trim_end_matches([':', ' ']).to_owned()
-}
-
-/// A failed request's own error, without the store's response body.
-fn request_summary(request: &str) -> String {
-    const STATUS: &str = "Server returned non-2xx status code: ";
-    const RESPONSE: &str = "Server returned error response";
-    let code = error_code(request).map_or(String::new(), |code| format!(" ({code})"));
-    if let Some(rest) = request.strip_prefix(STATUS) {
-        let status = rest.split(':').next().unwrap_or_default();
-        format!("{STATUS}{status}{code}")
-    } else if request.starts_with(RESPONSE) {
-        format!("{RESPONSE}{code}")
-    } else {
-        // The client's own failure, like a reset connection: nothing came back.
-        request.to_owned()
+    let mut seen = std::collections::HashSet::new();
+    facts.retain(|fact| seen.insert(fact.clone()));
+    match facts.is_empty() {
+        true => "an unknown error".to_owned(),
+        false => facts.join(", "),
     }
 }
 
-/// The S3 error code in a response body, if it has a plain one.
-fn error_code(body: &str) -> Option<&str> {
-    let start = body.find("<Code>")? + "<Code>".len();
-    let code = &body[start..];
-    let code = &code[..code.find("</Code>")?];
-    let plain = (1..=64).contains(&code.len())
-        && code
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    plain.then_some(code)
+/// An object_store error's variant, in words.
+fn variant(e: &object_store::Error) -> String {
+    use object_store::Error;
+    let named = match e {
+        Error::Generic { store, .. } => return format!("{store} error"),
+        Error::NotFound { .. } => "not found",
+        Error::AlreadyExists { .. } => "already exists",
+        Error::Precondition { .. } => "precondition failed",
+        Error::NotModified { .. } => "not modified",
+        Error::PermissionDenied { .. } => "permission denied",
+        Error::Unauthenticated { .. } => "unauthenticated",
+        Error::NotImplemented => "not implemented",
+        Error::NotSupported { .. } => "not supported",
+        Error::InvalidPath { .. } => "invalid path",
+        _ => "store error",
+    };
+    named.to_owned()
+}
+
+/// The HTTP status a failed request's error starts with, rebuilt from its
+/// number.
+fn status_of(text: &str) -> Option<http::StatusCode> {
+    let rest = text.strip_prefix("Server returned non-2xx status code: ")?;
+    http::StatusCode::from_bytes(rest.get(..3)?.as_bytes()).ok()
+}
+
+/// The S3 error code in a response body, if it's one S3 documents, or
+/// "other": a code is the store's text, so only known ones are repeated.
+fn s3_code(body: &str) -> &'static str {
+    const KNOWN: &[&str] = &[
+        "AccessDenied",
+        "AccountProblem",
+        "BadDigest",
+        "EntityTooLarge",
+        "EntityTooSmall",
+        "ExpiredToken",
+        "IncompleteBody",
+        "InternalError",
+        "InvalidAccessKeyId",
+        "InvalidArgument",
+        "InvalidBucketName",
+        "InvalidDigest",
+        "InvalidObjectState",
+        "InvalidPart",
+        "InvalidPartOrder",
+        "InvalidRequest",
+        "InvalidToken",
+        "KeyTooLongError",
+        "MalformedXML",
+        "MethodNotAllowed",
+        "MissingContentLength",
+        "NoSuchBucket",
+        "NoSuchKey",
+        "NoSuchUpload",
+        "NotImplemented",
+        "OperationAborted",
+        "PermanentRedirect",
+        "PreconditionFailed",
+        "RequestTimeTooSkewed",
+        "RequestTimeout",
+        "ServiceUnavailable",
+        "SignatureDoesNotMatch",
+        "SlowDown",
+        "TemporaryRedirect",
+        "XAmzContentChecksumMismatch",
+        "XAmzContentSHA256Mismatch",
+    ];
+    let code = (|| {
+        let start = body.find("<Code>")? + "<Code>".len();
+        let code = &body[start..];
+        Some(&code[..code.find("</Code>")?])
+    })();
+    match code {
+        Some(code) => KNOWN
+            .iter()
+            .find(|known| **known == code)
+            .copied()
+            .unwrap_or("other"),
+        None => "none",
+    }
 }
 
 /// Whether the store client's request timeout ended a request.
@@ -1152,7 +1217,7 @@ impl Objects {
         let store = self.open()?;
         let remote = matches!(self, Self::S3(_));
         let failed = |error: &(dyn std::error::Error + 'static)| {
-            report!("Multipart PUT {key} failed: {}", scrubbed(error, remote));
+            report!("Multipart PUT {key} failed: {}", described(error, remote));
             StoreError::Storage
         };
         let mut writer =
@@ -1290,8 +1355,10 @@ impl Objects {
                             continue;
                         }
                         let path = file.display();
-                        let code = error_code(&body).unwrap_or("no error code");
-                        report!("S3 PUT {key}: reading {path} failed: {cause} ({status}: {code})");
+                        let code = s3_code(&body);
+                        report!(
+                            "S3 PUT {key}: reading {path} failed: {cause} ({status}, code {code})"
+                        );
                         return Err(blame(true, store_failed, reached));
                     }
                     store_failed = true;
@@ -1303,8 +1370,8 @@ impl Objects {
                     if retryable && !last {
                         continue;
                     }
-                    let code = error_code(&body).unwrap_or("no error code");
-                    report!("S3 PUT {key} failed ({status}): {code}");
+                    let code = s3_code(&body);
+                    report!("S3 PUT {key} failed ({status}, code {code})");
                     return Err(StoreError::Storage.into());
                 }
                 Ok(Err(error)) => {
@@ -2305,94 +2372,83 @@ mod tests {
 
     #[test]
     fn a_logged_store_error_keeps_its_code_not_its_body() {
+        use object_store::client::{HttpError, HttpErrorKind};
         // An error whose message ends with its source's, as object_store's do.
         #[derive(Debug)]
-        struct Layer(&'static str, &'static str, Option<Box<Layer>>);
+        struct Layer(
+            &'static str,
+            Option<Box<dyn std::error::Error + Send + Sync>>,
+        );
         impl std::fmt::Display for Layer {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(self.0)?;
-                match &self.2 {
-                    Some(source) => write!(f, "{}{source}", self.1),
+                match &self.1 {
+                    Some(source) => write!(f, "{source}"),
                     None => Ok(()),
                 }
             }
         }
         impl std::error::Error for Layer {
             fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                self.2.as_deref().map(|e| e as _)
+                self.1.as_deref().map(|e| e as _)
             }
         }
-        let layer = |text, sep, source| Some(Box::new(Layer(text, sep, source)));
-        let failed = |key, request| {
-            let retry = layer(
-                "Error performing PUT http://s3/grad/a in 1ms",
-                " - ",
-                request,
-            );
-            Layer(key, ": ", retry)
+        let layer = |text, source: Option<Box<dyn std::error::Error + Send + Sync>>| {
+            Some(Box::new(Layer(text, source)) as Box<dyn std::error::Error + Send + Sync>)
         };
-        // The body's markers and a key's can't move the cut.
+        let s3 = |source: Option<Box<dyn std::error::Error + Send + Sync>>| {
+            object_store::Error::Generic {
+                store: "S3",
+                source: source.unwrap(),
+            }
+        };
+        // A failed request under object_store's own "Error performing"
+        // layers: only its status and a known code, never the body.
         let body = "Server returned non-2xx status code: 404 Not Found: <Error>\
-            <Code>NoSuchBucket</Code>Server returned error response: secret</Error>";
-        let e = failed(
-            "Object at location Server returned error response not found",
-            layer(body, "", None),
+            <Code>NoSuchBucket</Code>Error performing secret</Error>";
+        let retry = layer(
+            "Error performing PUT http://s3/a in 1ms - ",
+            layer(body, None),
         );
-        let logged = scrubbed(&e, true);
-        assert!(logged.starts_with("Object at location Server returned error response"));
-        assert!(
-            logged.ends_with(
-                "1ms - Server returned non-2xx status code: 404 Not Found (NoSuchBucket)"
-            ),
-            "{logged}"
-        );
-        assert!(!logged.contains("secret"));
-        let body =
-            "Server returned error response: <Error><Code>Quota-Exceeded</Code>secret</Error>";
-        let logged = scrubbed(&failed("Generic S3 error", layer(body, "", None)), true);
-        assert!(
-            logged.ends_with("Server returned error response (Quota-Exceeded)"),
-            "{logged}"
-        );
-        // The client's own failure has nothing from the store.
-        let reset = scrubbed(
-            &failed(
-                "Generic S3 error",
-                layer("HTTP error: connection reset", "", None),
-            ),
-            true,
-        );
-        assert!(
-            reset.ends_with("1ms - HTTP error: connection reset"),
-            "{reset}"
-        );
-        // A remote error from no request drops its deepest cause; a local
-        // one, like a full disk, is whole.
-        let parse = layer("unexpected `secret`", "", None);
-        let e = Layer(
-            "Generic S3 error",
-            ": ",
-            layer("Got invalid multipart response", ": ", parse),
-        );
+        let e = s3(layer(
+            "Error performing complete multipart request: a: ",
+            retry,
+        ));
+        let logged = described(&e, true);
+        assert_eq!(logged, "S3 error, HTTP 404 Not Found, code NoSuchBucket");
+        // A code S3 doesn't document is the store's text: not repeated.
+        let body = "Server returned error response: <Error><Code>key_secret</Code></Error>";
+        let e = s3(layer(
+            "Error performing POST http://s3/a in 1ms - ",
+            layer(body, None),
+        ));
+        assert_eq!(described(&e, true), "S3 error, error response, code other");
+        // Transport failures give their kinds, a reset connection its io kind.
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let http = HttpError::new(HttpErrorKind::Interrupted, reset);
+        let e = s3(layer("Error getting response body: ", Some(Box::new(http))));
         assert_eq!(
-            scrubbed(&e, true),
-            "Generic S3 error: Got invalid multipart response"
+            described(&e, true),
+            "S3 error, interrupted, io ConnectionReset"
         );
-        let disk = Layer(
-            "Generic LocalFileSystem error",
-            ": ",
-            layer("No space left on device", "", None),
-        );
+        // A response object_store couldn't parse gives nothing of it.
+        let e = s3(layer(
+            "Got invalid multipart response: ",
+            layer("unexpected `secret`", None),
+        ));
+        assert_eq!(described(&e, true), "S3 error");
+        // A local error, like a full disk, is whole.
+        let disk = std::io::Error::other("No space left on device");
+        let e = object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(disk),
+        };
         assert_eq!(
-            scrubbed(&disk, false),
+            described(&e, false),
             "Generic LocalFileSystem error: No space left on device"
         );
-        // Only a plain code is kept.
-        assert_eq!(error_code("<Code>secret token</Code>"), None);
-        assert_eq!(
-            error_code("<Code>Access_Denied</Code>"),
-            Some("Access_Denied")
-        );
+        assert_eq!(s3_code("<Code>SlowDown</Code>"), "SlowDown");
+        assert_eq!(s3_code("no code"), "none");
     }
 
     #[tokio::test]
