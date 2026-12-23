@@ -82,16 +82,35 @@ python3 -c 'import json; records = json.load(open("before.json"))["data"]; asser
 grad_cli datasets import file ./example.jsonl --dataset native-import --timeout 30
 grad_cli --json datasets records native-import > imported.json
 python3 -c 'import json; records = json.load(open("imported.json"))["data"]; assert records["total"] == len(records["data"]) == 1'
+cat > layouts.jsonl <<'JSONL'
+{"instruction":"Hey","input":"there","output":"Hi!","id":42}
+{"conversations":[{"from":"human","value":"hello"},{"from":"gpt","value":"hi"}],"system":"Be brief"}
+{"question":"2+2","answer":"4"}
+{"problem":"3+3","solution":"6"}
+JSONL
+grad_cli datasets import file ./layouts.jsonl --dataset layouts --timeout 30
+grad_cli --json datasets records layouts > layouts.json
+grad_cli --json datasets imports list --dataset native-import --limit 1 > filtered.json
+python3 - <<'PY'
+import json
+rows = json.load(open("layouts.json"))["data"]["data"]
+assert len(rows) == 4
+assert any(r.get("prompt") == "Hey\n\nthere" and r["completion"] == "Hi!" and r["id"] == "42" for r in rows)
+assert any([m["role"] for m in r.get("messages", [])] == ["system","user","assistant"] for r in rows)
+assert {r["expected_output"] for r in rows if "expected_output" in r} == {"4","6"}
+jobs = json.load(open("filtered.json"))["data"]["data"]
+assert [job["dataset"] for job in jobs] == ["native-import"]
+PY
 grad_cli ui --stop
 echo "Reading the dataset after shutdown must restart the API automatically"
 grad_cli --json datasets records native-smoke > after.json
 cmp before.json after.json
-cp "$native/server.json" status.json
 echo "Recover SQLite after an abrupt exit"
-python3 - <<'PYTHON'
-import json, os, signal, time
+crash_workspace() {
+  python3 - "$native/server.json" <<'PYTHON'
+import json, os, signal, sys, time
 from pathlib import Path
-pid = json.loads(Path("status.json").read_text())["pid"]
+pid = json.loads(Path(sys.argv[1]).read_text())["pid"]
 assert pid > 1
 os.kill(pid, signal.SIGKILL)
 for _ in range(100):
@@ -101,6 +120,8 @@ for _ in range(100):
         break
     time.sleep(0.05)
 PYTHON
+}
+crash_workspace
 grad_cli --json datasets records native-smoke > recovered.json
 cmp before.json recovered.json
 test ! -d "$XDG_DATA_HOME/gradiated/local/postgres"
@@ -113,9 +134,12 @@ done > tiny.jsonl
 # Hold the device until cancelled. Record only the snapshot size.
 cat > hold-trainer <<'PY'
 #!/usr/bin/env python3
-import json, sys, time
+import fcntl, json, os, sys, time
 from pathlib import Path
+lock = (Path.home() / "device").open("w")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 job = json.load(sys.stdin)
+(Path.home() / (job["config"]["name"] + ".pid")).write_text(str(os.getpid()))
 rows = json.loads(Path(job["records_path"]).read_text())
 (Path.home() / job["config"]["name"]).write_text(str(len(rows)))
 time.sleep(60)
@@ -143,6 +167,26 @@ grad_cli datasets push tiny ./example.jsonl
 grad_cli runs cancel first
 wait_for_snapshot second
 grad_cli runs cancel second
+echo "Killing the workspace must release the device before queued training resumes"
+grad_cli datasets push held ./tiny.jsonl
+grad_cli train --dataset held --model test/tiny-qwen3 --recipe sft --name interrupted
+wait_for_snapshot interrupted
+grad_cli train --dataset held --model test/tiny-qwen3 --recipe sft --name pending
+crash_workspace
+GRAD_SMOKE_PYTHON="$work/hold-trainer" grad_cli --json runs inspect interrupted > interrupted.json
+wait_for_snapshot pending
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+assert json.loads(Path("interrupted.json").read_text())["data"]["status"] == "failed"
+try:
+    os.kill(int((Path.home() / "interrupted.pid").read_text()), 0)
+except ProcessLookupError:
+    pass
+else:
+    raise AssertionError("Previous trainer still alive after recovery")
+PY
+grad_cli runs cancel pending
 grad_cli ui --stop
 grad_cli --json runs inspect first > cancelled.json
 python3 -c 'import json; assert json.load(open("cancelled.json"))["data"]["status"] == "cancelled"'
@@ -153,6 +197,7 @@ if [[ ${GRAD_SMOKE_TRAIN:-0} == 1 ]]; then
   grad_cli ui --stop
   grad_cli --json runs inspect smoke > run.json
   grad_cli --json runs metrics smoke > metrics.json
+  grad_cli --json artifacts get smoke@latest > artifact.json
   grad_cli artifacts download smoke@latest --output ./adapter
   python3 - <<'PY'
 import json
@@ -162,7 +207,7 @@ assert run["status"] == "completed" and run["artifact_id"].startswith("smoke@")
 assert run["project_id"] and run["dataset_version"] == 1
 assert run["current_step"] == run["total_steps"] > 0
 assert json.loads(Path("metrics.json").read_text())["data"]["data"][-1]["step"] == run["total_steps"]
-assert (Path("adapter") / "manifest.json").is_file()
+assert json.loads(Path("artifact.json").read_text())["data"]["manifest"] == json.loads(Path("adapter/manifest.json").read_text())
 PY
 fi
 echo "Training catalog restarts the workspace and direct inference stays independent"
@@ -188,7 +233,7 @@ python3 - <<'PY'
 import json, os, secrets
 from pathlib import Path
 path = Path(os.environ["XDG_CONFIG_HOME"]) / "gradiated/config.json"
-previous = {"base_url": "http://127.0.0.1:18787", "api_key": "grad_local_" + secrets.token_hex(24),
+previous = {"base_url": "http://127.0.0.1:18787", "api_key": "custom_" + secrets.token_hex(24),
             "secrets_key": secrets.token_hex(32)}
 path.write_text(json.dumps({"profiles": {"local": previous, "local-postgres": {"base_url": "https://example.org"}}}))
 path.chmod(0o600)
@@ -201,6 +246,7 @@ path = Path(os.environ["XDG_CONFIG_HOME"]) / "gradiated/config.json"
 profiles = json.loads(path.read_text())["profiles"]
 assert profiles["local-postgres"]["base_url"] == "https://example.org"
 assert profiles["local-postgres-2"]["secrets_key"]
+assert profiles["local-postgres-2"]["base_url"] != profiles["local"]["base_url"]
 assert profiles["local-postgres-2"]["api_key"] != profiles["local"]["api_key"]
 assert profiles["local"]["workspace"] == "sqlite"
 assert json.loads(Path("upgraded.json").read_text())["data"]["data"] == []

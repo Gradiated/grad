@@ -152,3 +152,118 @@ async fn interrupted_training_stays_failed_and_can_move_projects() {
     );
     api.stop().await;
 }
+
+#[tokio::test]
+async fn pushing_earlier_content_restores_records_and_merges_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let api = Api::start(dir.path()).await;
+    let push = |text: &str, metadata: Value| {
+        api.request(Method::POST, "datasets/tiny/records")
+            .json(&json!({"records":[{"id":"fixed","prompt":"Same","completion":text}],"metadata":metadata}))
+    };
+    json_response(push("A", json!({"stable":1,"label":"A"}))).await;
+    let updated = json_response(push("B", json!({"label":"B"}))).await;
+    assert_eq!(updated["metadata"], json!({"stable":1,"label":"B"}));
+    let restored = json_response(push("A", json!({}))).await;
+    assert_eq!(restored["version"], 3);
+    let same = json_response(push("A", json!({"label":"restored"}))).await;
+    assert_eq!(same["version"], 3);
+    assert_eq!(
+        api.get("datasets/tiny").await["metadata"],
+        json!({"stable":1,"label":"restored"})
+    );
+    let records = api.get("datasets/tiny/records").await;
+    assert_eq!(records["total"], 1);
+    assert_eq!(records["data"][0]["completion"], "A");
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn metric_curve_samples_training_and_eval_in_one_page() {
+    let dir = tempfile::tempdir().unwrap();
+    Api::start(dir.path()).await.stop().await;
+    let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO runs VALUES('run_curve',?)",
+        [json!({"id":"run_curve","status":"completed"})],
+    )
+    .unwrap();
+    for step in 1..=8 {
+        let mut metric = json!({"step":step});
+        if step == 3 {
+            metric["eval_loss"] = json!(0.1);
+        }
+        db.execute(
+            "INSERT INTO events(run,body) VALUES('run_curve',?)",
+            [json!({"type":"metric","step":step,"metric":metric})],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let api = Api::start(dir.path()).await;
+    let page = api.get("runs/run_curve/metrics?max_points=2&limit=1").await;
+    let steps: Vec<_> = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["step"].as_i64().unwrap())
+        .collect();
+    assert_eq!(steps, [3, 4, 8]);
+    assert!(page["next_cursor"].is_null());
+    let tail = api.get("runs/run_curve/metrics?after_step=7").await;
+    assert_eq!(tail["data"][0]["step"], 8);
+    assert!(api
+        .request(Method::GET, "runs/run_curve/metrics?max_points=1")
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .is_client_error());
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn workspace_expires_only_old_published_uploads() {
+    let dir = tempfile::tempdir().unwrap();
+    let uploads = dir.path().join("uploads/local");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let old = uploads.join("a".repeat(64));
+    let fresh = uploads.join("b".repeat(64));
+    let unrelated = uploads.join("note");
+    for path in [&old, &unrelated] {
+        std::fs::File::create(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    std::fs::File::create(&fresh).unwrap();
+    let api = Api::start(dir.path()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while old.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(fresh.exists() && unrelated.exists());
+    api.stop().await;
+}
+
+#[tokio::test]
+async fn queue_write_failure_does_not_take_down_reader_api() {
+    let dir = tempfile::tempdir().unwrap();
+    Api::start(dir.path()).await.stop().await;
+    let db = rusqlite::Connection::open(dir.path().join("workspace.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO runs VALUES('run_test',?)",
+        [json!({"id":"run_test","status":"queued"})],
+    )
+    .unwrap();
+    db.execute_batch("CREATE TRIGGER reject_claim BEFORE UPDATE ON runs BEGIN SELECT RAISE(ABORT,'write failure'); END;").unwrap();
+    drop(db);
+    let api = Api::start(dir.path()).await;
+    for _ in 0..3 {
+        assert_eq!(api.get("runs/run_test").await["status"], "queued");
+    }
+    api.stop().await;
+}

@@ -68,6 +68,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd,flag,kinds] if cmd=="worker" && flag=="--kinds" && kinds=="eval"=> grad_server::evals::remote_worker(shutdown()).await,
         [cmd] if cmd == "local" => local().await,
+        [cmd] if cmd == "local-trainer" => {
+            let root = env::var_os("GRAD_STORAGE_DIR").ok_or("Missing GRAD_STORAGE_DIR")?;
+            Ok(grad_server::workspace::supervise(&PathBuf::from(root)).await?)
+        }
         [] => Ok(grad_server::serve(Config::from_env()?,shutdown()).await?),
         [cmd] if cmd == "--help" || cmd == "-h" => {
             println!("grad-server [local | migrate | health live | health ready | worker --kinds eval]\nSet DATABASE_URL and ADMIN_API_KEY_HASH to serve. The migration command only needs DATABASE_URL.");

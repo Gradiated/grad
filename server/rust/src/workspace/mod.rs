@@ -1,9 +1,12 @@
 //! Single-user loopback API. Choose this composition once, before serving.
 //! The client protocol, UI, planner and trainer are shared with hosted Grad.
 mod datasets;
+mod formats;
 mod jobs;
 mod runs;
 mod store;
+mod trainer;
+pub use trainer::supervise;
 
 use crate::{
     auth,
@@ -34,6 +37,7 @@ struct Workspace {
     root: Arc<PathBuf>,
     wake: Arc<Notify>,
     uploads: Uploads,
+    staging: Arc<tokio::sync::Mutex<()>>,
     tickets: Tickets<Ticket>,
     downloads: Tickets<crate::artifacts::Download>,
     origin: Arc<str>,
@@ -56,6 +60,7 @@ pub async fn serve(
     let state = Workspace {
         db,
         uploads: Uploads::new(root.clone()),
+        staging: Default::default(),
         root: Arc::new(root),
         wake: Default::default(),
         tickets: Tickets::new(),
@@ -95,11 +100,10 @@ pub async fn serve(
     tokio::pin!(stop);
     let mut serving = std::pin::pin!(server.into_future());
     tokio::select! {
-        result=&mut serving=> return Ok(result?),
-        _=&mut stop=>{},
-        result = jobs::work(state) => return result.map_err(|e| {
-            ServerError::Listener(std::io::Error::other(e.detail().to_owned()))
-        }),
+        result = &mut serving => return Ok(result?),
+        _ = &mut stop => {},
+        _ = jobs::work(&state) => unreachable!(),
+        _ = datasets::cleanup(&state) => unreachable!(),
     }
     let _ = done.send(());
     // A client may still be following a run over an open event stream.

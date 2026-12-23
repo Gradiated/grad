@@ -239,7 +239,12 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
 
     let plain = cli.global.plain;
     let mut global = cli.global.clone();
-    if matches!(&cli.command, Command::Train(args) if args.cloud) && global.profile.is_none() {
+    if cli
+        .command
+        .training_submission()
+        .is_some_and(|args| args.cloud)
+        && global.profile.is_none()
+    {
         // Preserve environment-only authentication on machines without a saved login.
         let default = grad_sdk::config::DEFAULT_PROFILE;
         if grad_sdk::ConfigFile::default_path()

@@ -130,6 +130,7 @@ pub(super) fn page(data: Vec<Value>, offset: usize, limit: usize) -> Result<Valu
 
 pub(super) fn list(db: &Connection, table: &'static str, query: common::List) -> Result<Value> {
     let name = query.name.clone();
+    let dataset = query.dataset.clone().filter(|_| table == "imports");
     let filter = query.run_query()?;
     let limit = filter.limit as usize;
     if limit == 0 {
@@ -142,13 +143,15 @@ pub(super) fn list(db: &Connection, table: &'static str, query: common::List) ->
          AND (?2='[]' OR body->>'status' IN (SELECT value FROM json_each(?2)))
          AND (?3='' OR instr(lower(body->>'name'),?3) OR body->>'id'=?3)
          AND (?4 IS NULL OR body->>'name'=?4)
-         ORDER BY rowid DESC LIMIT ?5 OFFSET ?6"
+         AND (?5 IS NULL OR body->>'dataset'=?5)
+         ORDER BY rowid DESC LIMIT ?6 OFFSET ?7"
     ))?;
     let args = params![
         filter.project_id,
         json!(filter.status),
         filter.q.unwrap_or_default().to_lowercase(),
         name,
+        dataset,
         filter.limit + 1,
         i64::try_from(offset).map_err(|_| grad_store::StoreError::InvalidCursor)?
     ];

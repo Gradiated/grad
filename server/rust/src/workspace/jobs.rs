@@ -1,11 +1,7 @@
 //! Single-device FIFO. Only the directory owner can claim work. Notifications
 //! are hints; SQLite is authoritative across shutdowns and cancellations.
 use super::{datasets, runs, store, Workspace};
-use crate::{
-    error::{Problem, Result},
-    executor::Trainer,
-};
-use grad_runtime::Runtime;
+use crate::error::{Problem, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -14,12 +10,24 @@ use tokio::{
     process::Command,
 };
 
-pub(super) async fn work(s: Workspace) -> Result<()> {
+pub(super) async fn work(s: &Workspace) {
+    loop {
+        if let Err(error) = process_queue(s).await {
+            eprintln!(
+                "Local training queue paused. Retrying in 5s. {}",
+                error.detail()
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
+}
+
+async fn process_queue(s: &Workspace) -> Result<()> {
     // Don't silently repeat optimizer steps after a crash. Unclaimed runs
     // are still queued and will pin the same version on the next launch.
     s.db.transaction(|db| {
         db.execute(
-            "UPDATE runs SET body=json_set(body,'$.status','failed','$.phase',NULL,
+            "UPDATE runs SET body=json_set(body,'$.status','failed','$.phase',NULL,'$.phase_since',NULL,
             '$.error','Local trainer interrupted.','$.finished_at',?1,'$.updated_at',?1)
             WHERE body->>'status'='running'",
             [store::now()],
@@ -33,7 +41,7 @@ pub(super) async fn work(s: Workspace) -> Result<()> {
             s.wake.notified().await;
             continue;
         };
-        let result = run_until_cancelled(&s, &id, run).await;
+        let result = run_until_cancelled(s, &id, run).await;
         s.db.transaction(move |db| finish(db, &id, result)).await?;
     }
 }
@@ -63,10 +71,10 @@ async fn run_until_cancelled(s: &Workspace, id: &str, run: Value) -> Result<Valu
     let mut task = std::pin::pin!(execute(s, id, run));
     loop {
         tokio::select! {
-            result=&mut task=>return result,
-            _=s.wake.notified()=>{
-                let id=id.to_owned();
-                if s.db.transaction(move |db|Ok(runs::find(db,&id)?["status"]!="running")).await? {
+            result = &mut task => return result,
+            _ = s.wake.notified() => {
+                let id = id.to_owned();
+                if s.db.transaction(move |db| Ok(runs::find(db, &id)?["status"] != "running")).await? {
                     return Err(Problem::invalid("Cancelled"))
                 }
             }
@@ -88,48 +96,34 @@ async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
     let dir = s.root.join("runs").join(id);
     let path = dir.join("records.json");
     let config = &run["resolved_config"];
-    let mode = if config["adapter"]["quantization"] == "nf4" {
-        Runtime::Nf4
-    } else {
-        Runtime::Standard
-    };
-    let cache = s
-        .root
-        .parent()
-        .ok_or_else(Problem::internal)?
-        .join("runtime");
     let request = json!({"action":"execute","run_id":id,"directory":dir,"records_path":path,"config":config,"report_result":true});
-    let (cmd, _snapshot) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+    let _snapshot = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         std::fs::create_dir_all(&dir)?;
         let file = std::fs::File::create_new(&path)?;
         let snapshot = tempfile::TempPath::try_from_path(path)?;
         let mut writer = std::io::BufWriter::new(file);
         serde_json::to_writer(&mut writer, &records)?;
         std::io::Write::flush(&mut writer)?;
-        Ok((grad_runtime::command(&cache, None, mode)?, snapshot))
+        Ok(snapshot)
     })
     .await
     .map_err(|_| Problem::internal())?
     .map_err(|_| Problem::invalid("Cannot prepare the local trainer."))?;
-    let mut cmd = Command::from(cmd);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = Trainer(
-        cmd.kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|_| Problem::invalid("Cannot launch the local trainer."))?,
-    );
-    child
-        .0
-        .stdin
-        .take()
-        .ok_or_else(Problem::internal)?
-        .write_all(request.to_string().as_bytes())
+    // Keep the write end alive until this future completes or is dropped.
+    // The supervisor must survive the API long enough to reap the trainer.
+    let mut child = Command::new(std::env::current_exe().map_err(|_| Problem::internal())?)
+        .arg("local-trainer")
+        .env("GRAD_STORAGE_DIR", s.root.as_ref())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|_| Problem::invalid("Cannot launch the local trainer."))?;
+    let mut owner = child.stdin.take().ok_or_else(Problem::internal)?;
+    owner
+        .write_all(format!("{request}\n").as_bytes())
         .await
         .map_err(|_| Problem::internal())?;
-    let mut stdout = BufReader::new(child.0.stdout.take().ok_or_else(Problem::internal)?).lines();
+    let mut stdout = BufReader::new(child.stdout.take().ok_or_else(Problem::internal)?).lines();
     let mut result = None;
     while let Some(line) = stdout.next_line().await.map_err(|_| Problem::internal())? {
         let mut item: Value =
@@ -153,12 +147,15 @@ async fn execute(s: &Workspace, id: &str, run: Value) -> Result<Value> {
             run["current_step"] = step.into();
             run["tokens_processed"] = item["tokens"].as_u64().unwrap_or_default().into();
             run["latest_metric"] = item;
-            run["phase"] = "training".into();
+            if run["phase"] != "training" {
+                run["phase"] = "training".into();
+                run["phase_since"] = store::now().into();
+            }
             runs::save(db, &id, &mut run)
         })
         .await?;
     }
-    let status = child.0.wait().await.map_err(|_| Problem::internal())?;
+    let status = child.wait().await.map_err(|_| Problem::internal())?;
     if !status.success() {
         return Err(Problem::invalid(format!(
             "Local trainer exited ({status}). Check the workspace log."

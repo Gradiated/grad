@@ -52,8 +52,28 @@ pub(super) async fn receive(
 ) -> Result<StatusCode> {
     let ticket = s.tickets.resolve(&token)?;
     let temp = s.uploads.stream(&ticket, body).await?;
+    let _guard = s.staging.lock().await;
     s.uploads.publish(ticket, temp).await?;
     Ok(StatusCode::OK)
+}
+
+pub(super) async fn cleanup(s: &Workspace) {
+    use std::time::Duration;
+    loop {
+        {
+            // Serialize expiry with atomic publication of a new upload of the
+            // same digest. Streaming and decoding stay outside this lock.
+            let _guard = s.staging.lock().await;
+            if let Err(e) = s
+                .uploads
+                .expire("local", Duration::from_secs(24 * 3600))
+                .await
+            {
+                eprintln!("Cannot clean up local uploads. {e}");
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
 }
 
 async fn index(State(s): State<Workspace>, Query(q): Query<List>) -> Result<Json<Value>> {
@@ -194,16 +214,26 @@ fn append(
     rows: Vec<Value>,
     job: Option<&str>,
 ) -> Result<Value> {
-    insert(db, name, metadata)?;
+    insert(db, name, json!({}))?;
     let mut data = dataset(db, name)?;
+    if let Value::Object(fields) = metadata {
+        data["metadata"]
+            .as_object_mut()
+            .ok_or_else(Problem::internal)?
+            .extend(fields);
+    }
     let digest = hex::encode(Sha256::digest(
         serde_json::to_vec(&rows).map_err(|_| Problem::internal())?,
     ));
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM versions WHERE dataset=? AND digest=?)",
-        params![name, digest],
+        "SELECT EXISTS(SELECT 1 FROM versions WHERE dataset=? AND digest=? AND version=?)",
+        params![name, digest, data["version"]],
         |r| r.get::<_, bool>(0),
     )? {
+        db.execute(
+            "UPDATE datasets SET body=? WHERE name=?",
+            params![data, name],
+        )?;
         return Ok(data);
     }
     let version = data["version"].as_u64().ok_or_else(Problem::internal)? + 1;
@@ -245,7 +275,12 @@ async fn push(
 ) -> Result<(StatusCode, HeaderMap, Json<Value>)> {
     common::check_slug(&name)?;
     let records = match (req.records, req.upload_id, req.format.as_deref()) {
-        (Some(rows), None, None) if rows.len() <= 50000 => rows,
+        (Some(rows), None, None) if (1..=50_000).contains(&rows.len()) => rows,
+        (Some(_), None, None) => {
+            return Err(Problem::invalid(
+                "Provide 1 to 50,000 inline records or a staged JSONL upload.",
+            ))
+        }
         (None, Some(sha), format) => s.uploads.read("local", &sha, format).await?,
         _ => return Err(Problem::invalid("Expected dataset records or an upload.")),
     };
@@ -275,10 +310,11 @@ async fn import(
     let sha = source["upload_id"].as_str().ok_or_else(|| {
         Problem::unsupported("Import a local file or use a hosted server for connected imports.")
     })?;
-    let rows = datasets::validate(
+    let rows = datasets::validate_with(
         s.uploads
             .read("local", sha, source["format"].as_str())
             .await?,
+        super::formats::normalize,
     )
     .await?;
     let (result, replayed) =

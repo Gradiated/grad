@@ -383,16 +383,26 @@ async fn submit(
         .await?)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub(super) struct History {
-    cursor: Option<String>,
-    limit: Option<u32>,
-    after_step: Option<i64>,
-    max_points: Option<u32>,
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+    pub after_step: Option<i64>,
+    pub max_points: Option<u32>,
 }
 
 impl History {
-    fn limit(&self) -> Result<u32> {
+    pub fn sampling(&self) -> Result<Option<u32>> {
+        if self.after_step.is_some_and(|s| s < -1) {
+            return Err(Problem::invalid("after_step must be >= -1."));
+        }
+        match self.max_points {
+            Some(2..=5000) | None => Ok(self.max_points),
+            Some(_) => Err(Problem::invalid("max_points must be between 2 and 5000.")),
+        }
+    }
+
+    pub fn limit(&self) -> Result<u32> {
         match self.limit {
             None => Ok(1000),
             Some(0) => Err(Problem::invalid("limit must be positive.")),
@@ -408,18 +418,14 @@ pub(super) async fn metrics(
     Query(q): Query<History>,
 ) -> Result<Json<Value>> {
     let ws = user.require("runs:read")?;
-    if q.after_step.is_some_and(|s| s < -1) {
-        return Err(Problem::invalid("after_step must be >= -1."));
-    }
     let cursor = q.cursor.as_deref();
-    let page = match q.max_points {
-        Some(points @ 2..=5000) => {
+    let page = match q.sampling()? {
+        Some(points) => {
             state
                 .store
                 .metric_curve(ws, &id, cursor, points, q.after_step)
                 .await?
         }
-        Some(_) => return Err(Problem::invalid("max_points must be between 2 and 5000.")),
         None => {
             state
                 .store

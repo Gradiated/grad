@@ -148,7 +148,7 @@ def train(args: dict, device: Device, stdout) -> dict:
         retried = True
     result = {"artifact": str(bundle), "sha256": info.sha256, "format": output.artifact_format}
     if queued and args.get("report_result"):
-        result["manifest"] = output.manifest
+        result["manifest"] = info.manifest
         result["eval_report"] = output.eval_report
     if fmt := args.get("export"):
         from .exporter import export

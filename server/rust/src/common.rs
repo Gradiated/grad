@@ -12,6 +12,7 @@ pub(super) struct List {
     pub q: Option<String>,
     pub status: Option<String>,
     pub name: Option<String>,
+    pub dataset: Option<String>,
     pub project_id: Option<String>,
 }
 

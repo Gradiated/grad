@@ -4,6 +4,7 @@ use super::{
     Workspace,
 };
 use crate::artifacts::{download_ticket, Download};
+use crate::runs::History;
 use crate::{
     common::{self, List},
     error::{Problem, Result},
@@ -16,7 +17,6 @@ use axum::{
     Json, Router,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(super) fn routes() -> Router<Workspace> {
@@ -109,6 +109,7 @@ async fn create(
 
 fn enqueue(db: &Connection, req: Value) -> Result<Value> {
     let project_id = project(db, req.get("project"))?;
+    let max_cost = req["max_cost_usd"].clone();
     let (data, plan) = resolve(db, req)?;
     let config = &plan["resolved_config"];
     let id = store::id("run");
@@ -117,6 +118,9 @@ fn enqueue(db: &Connection, req: Value) -> Result<Value> {
             "dataset_name":data["name"],"dataset_id":data["id"],"dataset_version":data["version"],
             "recipe_kind":config["recipe_kind"],"resolved_config":config,"created_at":now,"updated_at":now,
             "status":"queued","phase":"queued","phase_since":now,"attempt":0,"max_attempts":1,
+            "max_cost_usd":max_cost,"last_interruption":null,"workers_online":null,
+            "autoscaling":null,"queue_position":null,"queue_message":null,"latest_metric":null,
+            "eval_report":null,"artifact_id":null,"error":null,"finished_at":null,
             "price_per_million_tokens":0,"cost_usd":0,"tokens_processed":0,"current_step":0,
             "total_steps":plan["estimated_steps"],"checkpoint_evals":[],"min_gpu_memory_gb":plan["min_gpu_memory_gb"]});
     db.execute("INSERT INTO runs VALUES(?,?)", params![id, run])?;
@@ -142,6 +146,9 @@ pub(super) fn find(db: &Connection, id: &str) -> Result<Value> {
 }
 
 pub(super) fn save(db: &Connection, id: &str, run: &mut Value) -> Result<()> {
+    if run["phase"].is_null() {
+        run["phase_since"] = Value::Null;
+    }
     run["updated_at"] = store::now().into();
     db.execute("UPDATE runs SET body=? WHERE id=?", params![&*run, id])?;
     Ok(())
@@ -196,40 +203,34 @@ async fn cancel(State(s): State<Workspace>, Path(id): Path<String>) -> Result<Js
     Ok(run)
 }
 
-#[derive(Deserialize, Default)]
-struct History {
-    cursor: Option<String>,
-    limit: Option<usize>,
-    after_step: Option<i64>,
-    max_points: Option<usize>,
-}
-
 async fn history(s: Workspace, id: String, q: History, metrics: bool) -> Result<Value> {
     let start = i64::try_from(common::position(q.cursor.as_deref())?)
         .map_err(|_| grad_store::StoreError::InvalidCursor)?;
-    let limit = q.max_points.or(q.limit).unwrap_or(1000).min(5000);
-    if limit == 0 {
-        return Err(Problem::invalid("limit must be positive."));
-    }
+    let sample = if metrics { q.sampling()? } else { None };
+    let after = q.after_step.unwrap_or(-1);
     s.db.transaction(move |db| {
         let run = find(db, &id)?;
-        let mut stmt = db.prepare(
-            "SELECT seq,body FROM events WHERE run=? AND seq>?
-             AND (NOT ? OR (body->>'type'='metric' AND body->>'step'>?))
-             ORDER BY seq LIMIT ?",
-        )?;
-        let mut rows = stmt.query(params![
-            id,
-            start,
-            metrics,
-            q.after_step.unwrap_or(-1),
-            (limit + 1) as i64
-        ])?;
+        let mut stmt;
+        let (mut rows, limit) = if let Some(points) = sample {
+            stmt = db.prepare(include_str!("metric_curve.sql"))?;
+            (stmt.query(params![id, start, points, after])?, None)
+        } else {
+            let limit = q.limit()?;
+            stmt = db.prepare(
+                "SELECT seq,body FROM events WHERE run=?1 AND seq>?2
+             AND (NOT ?3 OR (body->>'type'='metric' AND body->>'step'>?4))
+             ORDER BY seq LIMIT ?5",
+            )?;
+            (
+                stmt.query(params![id, start, metrics, after, limit + 1])?,
+                Some(limit as usize),
+            )
+        };
         let mut data = Vec::new();
         let mut seq = start;
         let mut more = false;
         while let Some(row) = rows.next()? {
-            if data.len() == limit {
+            if Some(data.len()) == limit {
                 more = true;
                 break;
             }

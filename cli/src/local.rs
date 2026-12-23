@@ -61,9 +61,11 @@ fn available_port(previous: Option<&Profile>) -> CliResult<u16> {
         .and_then(|p| p.base_url.as_deref())
         .and_then(|u| url::Url::parse(u).ok())
         .and_then(|u| u.port());
+    // Keep the archived profile usable with the previous server binary.
+    let legacy = saved.filter(|_| previous.is_some_and(|p| p.extra.contains_key("secrets_key")));
     let preferred = pinned.or(saved).unwrap_or(DEFAULT_PORT);
     let bind = |p| std::net::TcpListener::bind(("127.0.0.1", p));
-    if preferred != 0 && bind(preferred).is_ok() {
+    if Some(preferred) != legacy && bind(preferred).is_ok() {
         return Ok(preferred);
     }
     if pinned.is_some() {
@@ -71,7 +73,12 @@ fn available_port(previous: Option<&Profile>) -> CliResult<u16> {
             "Cannot bind 127.0.0.1:{preferred}. Choose a free port with GRAD_PORT."
         )));
     }
-    Ok(bind(0)?.local_addr()?.port())
+    let candidate = bind(0)?;
+    let port = candidate.local_addr()?.port();
+    if Some(port) == legacy {
+        return Ok(bind(0)?.local_addr()?.port());
+    }
+    Ok(port)
 }
 
 fn server_binary() -> CliResult<PathBuf> {
@@ -90,18 +97,20 @@ fn server_binary() -> CliResult<PathBuf> {
 /// Only commands with a local workspace implementation may default to it.
 /// Actual startup is lazy, when the command asks for an SDK client.
 pub(crate) fn uses_workspace(cmd: &Command) -> bool {
-    match cmd {
-        Command::Train(args) => !args.cloud && !args.direct,
+    if let Some(args) = cmd.training_submission() {
+        return !args.cloud && !args.direct;
+    }
+    matches!(
+        cmd,
         // Only training catalog lookups ask for a client. Inference reads its bundled catalog.
         Command::Models { .. }
-        | Command::Datasets { .. }
-        | Command::Projects { .. }
-        | Command::Runs { .. }
-        | Command::Artifacts { .. }
-        | Command::Ui(_)
-        | Command::Whoami => true,
-        _ => false,
-    }
+            | Command::Datasets { .. }
+            | Command::Projects { .. }
+            | Command::Runs { .. }
+            | Command::Artifacts { .. }
+            | Command::Ui(_)
+            | Command::Whoami
+    )
 }
 
 pub(crate) fn managed(profile: &Profile) -> bool {
@@ -111,7 +120,7 @@ pub(crate) fn managed(profile: &Profile) -> bool {
         && profile
             .api_key
             .as_deref()
-            .is_some_and(|key| key.starts_with("grad_local_"))
+            .is_some_and(|key| !key.trim().is_empty())
         && profile.access_token.is_none()
 }
 
@@ -266,4 +275,22 @@ pub(crate) async fn stop(ctx: &Ctx) -> CliResult {
     control::stop().await?;
     ctx.out.line("Local workspace stopped.");
     ctx.out.done(&json!({"running":false}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_workspace;
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn cloud_submissions_bypass_workspace_even_when_local_is_the_default() {
+        for args in [&["grad", "train"][..], &["grad", "runs", "create"]] {
+            let implicit = Cli::try_parse_from(args).unwrap();
+            assert!(uses_workspace(&implicit.command));
+            let cloud = Cli::try_parse_from(args.iter().copied().chain(["--cloud"])).unwrap();
+            assert!(cloud.command.training_submission().unwrap().cloud);
+            assert!(!uses_workspace(&cloud.command));
+        }
+    }
 }

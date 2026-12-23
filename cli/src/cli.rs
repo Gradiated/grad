@@ -776,6 +776,18 @@ GRAD_TELEMETRY_DISABLED=1).")]
     InternalTelemetrySend,
 }
 
+impl Command {
+    pub fn training_submission(&self) -> Option<&TrainArgs> {
+        match self {
+            Self::Train(args)
+            | Self::Runs {
+                action: RunsCmd::Create(args),
+            } => Some(args),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum TelemetryCmd {
     /// Show whether anonymous telemetry is enabled and print the anonymous install ID

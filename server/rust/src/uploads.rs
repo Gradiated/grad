@@ -64,6 +64,34 @@ impl Uploads {
             .join(sha))
     }
 
+    pub(crate) async fn expire(
+        &self,
+        workspace: &str,
+        age: std::time::Duration,
+    ) -> std::io::Result<()> {
+        let dir = self.directory.join(grad_store::workspace_key(workspace));
+        let mut files = match tokio::fs::read_dir(dir).await {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        while let Some(file) = files.next_entry().await? {
+            if validate_hash(&file.file_name().to_string_lossy()).is_err() {
+                continue;
+            }
+            let meta = file.metadata().await?;
+            if meta.is_file()
+                && meta
+                    .modified()?
+                    .elapsed()
+                    .is_ok_and(|elapsed| elapsed >= age)
+            {
+                tokio::fs::remove_file(file.path()).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn read(
         &self,
         workspace: &str,

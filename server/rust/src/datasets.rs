@@ -249,12 +249,20 @@ pub(super) async fn push(
     Ok(push_response(dataset, replayed))
 }
 
-pub(crate) async fn validate(mut records: Vec<Value>) -> Result<Vec<Value>> {
+pub(crate) async fn validate(records: Vec<Value>) -> Result<Vec<Value>> {
+    validate_with(records, |_| {}).await
+}
+
+pub(crate) async fn validate_with(
+    mut records: Vec<Value>,
+    normalize: fn(&mut Value),
+) -> Result<Vec<Value>> {
     if records.is_empty() || records.len() > 200_000 {
         return Err(Problem::invalid("Provide 1 to 200,000 records."));
     }
     tokio::task::spawn_blocking(move || {
         for (i, record) in records.iter_mut().enumerate() {
+            normalize(record);
             if let Some(scores) = record.get_mut("scores").and_then(Value::as_object_mut) {
                 for score in scores.values_mut() {
                     if let Some(boolean) = score.as_bool() {
