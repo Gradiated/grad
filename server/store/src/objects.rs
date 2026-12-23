@@ -513,8 +513,8 @@ impl object_store::client::HttpService for Noted {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        let began = Instant::now();
         Box::pin(async move {
+            let began = Instant::now();
             match self.0.execute(req).await {
                 Ok(resp) => Ok(resp.map(|body| {
                     object_store::client::HttpResponseBody::new(Marked { body, began })
@@ -525,7 +525,8 @@ impl object_store::client::HttpService for Noted {
     }
 }
 
-/// A store request's error, with when the request began.
+/// A store request's error, with when the request began. It stands in for
+/// the error's own source, so the error reads as it did unmarked.
 #[derive(Debug)]
 struct Started {
     at: Instant,
@@ -543,9 +544,8 @@ impl Started {
 
 impl std::fmt::Display for Started {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The error's own message, without its "HTTP error" prefix again.
         match std::error::Error::source(&self.error) {
-            Some(inner) => write!(f, "{inner}"),
+            Some(source) => write!(f, "{source}"),
             None => write!(f, "{}", self.error),
         }
     }
@@ -553,7 +553,7 @@ impl std::fmt::Display for Started {
 
 impl std::error::Error for Started {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.error)
+        std::error::Error::source(&self.error).and_then(std::error::Error::source)
     }
 }
 
@@ -1775,10 +1775,23 @@ mod tests {
         // The mark rides on the error the request ended with, however
         // object_store wraps it, and keeps its kind and message.
         let at = Instant::now() - std::time::Duration::from_secs(5);
-        let timed_out = HttpError::new(HttpErrorKind::Timeout, std::io::Error::other("timed out"));
-        let marked = Started::mark(timed_out, at);
+        let timed_out = || {
+            let cause = std::io::Error::other(Box::new(std::io::Error::other("connection reset")));
+            HttpError::new(HttpErrorKind::Timeout, cause)
+        };
+        let marked = Started::mark(timed_out(), at);
         assert_eq!(marked.kind(), HttpErrorKind::Timeout);
-        assert_eq!(marked.to_string(), "HTTP error: timed out");
+        // Its whole chain reads as the unmarked error's does.
+        let chain = |e: &dyn std::error::Error| {
+            let mut chain = vec![e.to_string()];
+            let mut source = e.source();
+            while let Some(e) = source {
+                chain.push(e.to_string());
+                source = e.source();
+            }
+            chain
+        };
+        assert_eq!(chain(&marked), chain(&timed_out()));
         let wrapped = object_store::Error::Generic {
             store: "S3",
             source: Box::new(marked),
