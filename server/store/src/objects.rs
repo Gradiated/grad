@@ -539,7 +539,8 @@ impl object_store::client::HttpService for Noted {
 /// That holds for its messages, not for that one source's type: a downcast
 /// at that level (to the reqwest or io error there) finds nothing, while its
 /// own causes still downcast normally. As of object_store 0.12.5 nothing
-/// here or there downcasts past the HttpError, whose kind is kept.
+/// there downcasts past the HttpError, whose kind is kept. `described`
+/// reads that hidden source, and the kind, from the `Started` itself.
 #[derive(Debug)]
 struct Started {
     at: Instant,
@@ -611,9 +612,10 @@ fn began(e: &object_store::Error) -> Option<Instant> {
 }
 
 /// A store error for a log. A `remote` store's error text can echo what a
-/// request carried, so only typed facts from its chain are given: its
-/// object_store variant, a failed request's HTTP status and allowlisted S3
-/// code, and the kinds of HTTP and io errors in it. A local error is whole.
+/// request carried, so only typed facts from its chain and object_store's
+/// own fixed wording are given: its variant, the step that failed, how a
+/// failed request went (method, time, retries, HTTP status and S3 code) and
+/// the kinds of HTTP and io errors in it. A local error is whole.
 fn described(e: &(dyn std::error::Error + 'static), remote: bool) -> String {
     use object_store::client::HttpError;
     if !remote {
@@ -623,24 +625,33 @@ fn described(e: &(dyn std::error::Error + 'static), remote: bool) -> String {
     if let Some(e) = e.downcast_ref::<object_store::Error>() {
         facts.push(variant(e));
     }
+    let io = |e: &(dyn std::error::Error + 'static)| {
+        let io = e.downcast_ref::<std::io::Error>();
+        io.map(|io| format!("io {:?}", io.kind()))
+    };
     let mut source = Some(e);
     while let Some(err) = source {
-        // Read, never logged: a failed request's error starts with its
-        // status (object_store's `RequestError`, client/retry.rs).
+        // Read, never logged.
         let text = err.to_string();
+        facts.extend(step_of(&text));
+        facts.extend(request_of(&text));
         if let Some(status) = status_of(&text) {
             facts.push(format!("HTTP {status}"));
-            facts.push(format!("code {}", s3_code(&text)));
+            facts.extend(s3_code(&text).map(|code| format!("code {code}")));
         } else if text.starts_with("Server returned error response") {
             facts.push("error response".to_owned());
-            facts.push(format!("code {}", s3_code(&text)));
+            facts.extend(s3_code(&text).map(|code| format!("code {code}")));
         }
         if let Some(http) = err.downcast_ref::<HttpError>() {
             facts.push(format!("{:?}", http.kind()).to_lowercase());
         }
-        if let Some(io) = err.downcast_ref::<std::io::Error>() {
-            facts.push(format!("io {:?}", io.kind()));
+        // A marked request's HttpError hides behind its mark, whatever wraps
+        // it: object_store's request error is transparent to it.
+        if let Some(started) = err.downcast_ref::<Started>() {
+            facts.push(format!("{:?}", started.error.kind()).to_lowercase());
+            facts.extend(std::error::Error::source(&started.error).and_then(io));
         }
+        facts.extend(io(err));
         source = err.source();
     }
     let mut seen = std::collections::HashSet::new();
@@ -649,6 +660,49 @@ fn described(e: &(dyn std::error::Error + 'static), remote: bool) -> String {
         true => "an unknown error".to_owned(),
         false => facts.join(", "),
     }
+}
+
+/// The step an object_store S3 client error names, in its own fixed wording
+/// ("Error performing complete multipart request", "Got invalid multipart
+/// response"; aws/client.rs): letters and spaces only.
+fn step_of(text: &str) -> Option<String> {
+    let head = text.split(": ").next()?;
+    let fixed = ["Error performing ", "Error getting ", "Got invalid "];
+    let named = fixed.iter().any(|prefix| head.starts_with(prefix));
+    let plain = head.chars().all(|c| c.is_ascii_alphabetic() || c == ' ');
+    (named && plain).then(|| head.to_lowercase())
+}
+
+/// How a failed request went, from object_store's own fixed start to its
+/// message ("Error performing PUT {uri} in 1.2s, after 3 retries, ..."; the
+/// uri is ours): its method, time and retries.
+fn request_of(text: &str) -> Vec<String> {
+    let request = || {
+        let rest = text.strip_prefix("Error performing ")?;
+        let (method, rest) = rest.split_once(' ')?;
+        ["GET", "PUT", "POST", "DELETE", "HEAD"]
+            .contains(&method)
+            .then_some(())?;
+        let head = rest.split(" - ").next()?;
+        let after = head.split_once(" in ")?.1;
+        let took = after.split(',').next()?.trim();
+        let timed = took
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | 'µ'));
+        let mut facts = vec![match timed && !took.is_empty() {
+            true => format!("{method} in {took}"),
+            false => method.to_owned(),
+        }];
+        let retries = after
+            .split(", after ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next());
+        if let Some(retries) = retries.and_then(|r| r.parse::<u32>().ok()) {
+            facts.push(format!("after {retries} retries"));
+        }
+        Some(facts)
+    };
+    request().unwrap_or_default()
 }
 
 /// An object_store error's variant, in words.
@@ -677,9 +731,11 @@ fn status_of(text: &str) -> Option<http::StatusCode> {
     http::StatusCode::from_bytes(rest.get(..3)?.as_bytes()).ok()
 }
 
-/// The S3 error code in a response body, if it's one S3 documents, or
-/// "other": a code is the store's text, so only known ones are repeated.
-fn s3_code(body: &str) -> &'static str {
+/// The S3 error code in a response body, if it has one: the code if S3
+/// documents it or it's a plain CamelCase word, as S3's and MinIO's are,
+/// else "other". A code is the store's text, so a secret echoed into one
+/// (base64, hex, or with '_' or '-') isn't repeated.
+fn s3_code(body: &str) -> Option<&str> {
     const KNOWN: &[&str] = &[
         "AccessDenied",
         "AccountProblem",
@@ -718,19 +774,17 @@ fn s3_code(body: &str) -> &'static str {
         "XAmzContentChecksumMismatch",
         "XAmzContentSHA256Mismatch",
     ];
-    let code = (|| {
-        let start = body.find("<Code>")? + "<Code>".len();
-        let code = &body[start..];
-        Some(&code[..code.find("</Code>")?])
-    })();
-    match code {
-        Some(code) => KNOWN
-            .iter()
-            .find(|known| **known == code)
-            .copied()
-            .unwrap_or("other"),
-        None => "none",
-    }
+    let start = body.find("<Code>")? + "<Code>".len();
+    let code = &body[start..];
+    let code = &code[..code.find("</Code>")?];
+    let camel = (1..=64).contains(&code.len())
+        && code.starts_with(|c: char| c.is_ascii_uppercase())
+        && code.chars().all(|c| c.is_ascii_alphanumeric())
+        && code.chars().any(|c| c.is_ascii_lowercase());
+    Some(match KNOWN.contains(&code) || camel {
+        true => code,
+        false => "other",
+    })
 }
 
 /// Whether the store client's request timeout ended a request.
@@ -1360,10 +1414,9 @@ impl Objects {
                             continue;
                         }
                         let path = file.display();
-                        let code = s3_code(&body);
-                        report!(
-                            "S3 PUT {key}: reading {path} failed: {cause} ({status}, code {code})"
-                        );
+                        let code = s3_code(&body).map(|code| format!(", code {code}"));
+                        let code = code.unwrap_or_default();
+                        report!("S3 PUT {key}: reading {path} failed: {cause} ({status}{code})");
                         return Err(blame(true, store_failed, reached));
                     }
                     store_failed = true;
@@ -1375,8 +1428,9 @@ impl Objects {
                     if retryable && !last {
                         continue;
                     }
-                    let code = s3_code(&body);
-                    report!("S3 PUT {key} failed ({status}, code {code})");
+                    let code = s3_code(&body).map(|code| format!(", code {code}"));
+                    let code = code.unwrap_or_default();
+                    report!("S3 PUT {key} failed ({status}{code})");
                     return Err(StoreError::Storage.into());
                 }
                 Ok(Err(error)) => {
@@ -2362,6 +2416,79 @@ mod tests {
         assert_eq!(kind(&failed(MULTIPART_AFTER)), "reached");
     }
 
+    /// Real object_store errors, not chains built by hand.
+    #[tokio::test]
+    async fn a_remote_store_s_real_failures_are_described_by_their_kinds() {
+        use object_store::{aws::AmazonS3ConfigKey, ClientConfigKey, PutPayload};
+        let client = |endpoint: String| {
+            let builder = AmazonS3Builder::new()
+                .with_access_key_id("fixture")
+                .with_secret_access_key("fixture")
+                .with_region("us-east-1")
+                .with_bucket_name("grad")
+                .with_allow_http(true)
+                .with_endpoint(endpoint)
+                .with_config(AmazonS3ConfigKey::Client(ClientConfigKey::Timeout), "1s")
+                .with_retry(object_store::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                });
+            let Objects::S3(clients) = Objects::s3(direct(builder), None).unwrap() else {
+                unreachable!()
+            };
+            clients
+        };
+        let path = Objects::path("ws/a").unwrap();
+        let put = |clients: Arc<S3Clients>| {
+            let path = path.clone();
+            async move {
+                let payload = PutPayload::from_static(b"x");
+                clients.internal.put(&path, payload).await.unwrap_err()
+            }
+        };
+        // Nothing listening.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let refused = put(client(format!("http://127.0.0.1:{port}"))).await;
+        let logged = described(&refused, true);
+        assert!(
+            logged.contains("PUT") && logged.contains("connect"),
+            "{logged}"
+        );
+        // A store that never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let logged = described(&put(client(format!("http://{addr}"))).await, true);
+        assert!(logged.contains("timeout"), "{logged}");
+        // A missing bucket.
+        let body = "<Error><Code>NoSuchBucket</Code><Token-0>secret</Token-0></Error>";
+        let reply = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let Objects::S3(clients) = fake_store(vec![reply.leak()], |_| ()).await else {
+            unreachable!()
+        };
+        let logged = described(&put(clients).await, true);
+        assert!(
+            logged.ends_with("HTTP 404 Not Found, code NoSuchBucket"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("PUT in ") && !logged.contains("secret"),
+            "{logged}"
+        );
+    }
+
     #[test]
     fn a_lasting_failure_is_news_once() {
         let failures = Failures::default();
@@ -2424,28 +2551,53 @@ mod tests {
             retry,
         ));
         let logged = described(&e, true);
-        assert_eq!(logged, "S3 error, HTTP 404 Not Found, code NoSuchBucket");
+        assert_eq!(
+            logged,
+            "S3 error, error performing complete multipart request, PUT in 1ms, \
+             HTTP 404 Not Found, code NoSuchBucket"
+        );
         // A code S3 doesn't document is the store's text: not repeated.
         let body = "Server returned error response: <Error><Code>key_secret</Code></Error>";
         let e = s3(layer(
             "Error performing POST http://s3/a in 1ms - ",
             layer(body, None),
         ));
-        assert_eq!(described(&e, true), "S3 error, error response, code other");
+        assert_eq!(
+            described(&e, true),
+            "S3 error, POST in 1ms, error response, code other"
+        );
         // Transport failures give their kinds, a reset connection its io kind.
         let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         let http = HttpError::new(HttpErrorKind::Interrupted, reset);
         let e = s3(layer("Error getting response body: ", Some(Box::new(http))));
         assert_eq!(
             described(&e, true),
-            "S3 error, interrupted, io ConnectionReset"
+            "S3 error, error getting response body, interrupted, io ConnectionReset"
+        );
+        // Under object_store's transparent request error, a marked request's
+        // HttpError shows only through its mark.
+        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let started = Started {
+            at: Instant::now(),
+            error: HttpError::new(HttpErrorKind::Timeout, timed_out),
+        };
+        let retry = layer(
+            "Error performing PUT http://s3/a in 2s, after 3 retries, max_retries: 3 - ",
+            Some(Box::new(started)),
+        );
+        assert_eq!(
+            described(&s3(retry), true),
+            "S3 error, PUT in 2s, after 3 retries, timeout, io TimedOut"
         );
         // A response object_store couldn't parse gives nothing of it.
         let e = s3(layer(
             "Got invalid multipart response: ",
             layer("unexpected `secret`", None),
         ));
-        assert_eq!(described(&e, true), "S3 error");
+        assert_eq!(
+            described(&e, true),
+            "S3 error, got invalid multipart response"
+        );
         // A local error, like a full disk, is whole.
         let disk = std::io::Error::other("No space left on device");
         let e = object_store::Error::Generic {
@@ -2456,8 +2608,15 @@ mod tests {
             described(&e, false),
             "Generic LocalFileSystem error: No space left on device"
         );
-        assert_eq!(s3_code("<Code>SlowDown</Code>"), "SlowDown");
-        assert_eq!(s3_code("no code"), "none");
+        // Codes S3 and MinIO use are kept; what looks like a secret isn't.
+        assert_eq!(s3_code("<Code>SlowDown</Code>"), Some("SlowDown"));
+        let minio = "<Code>XMinioStorageFull</Code>";
+        assert_eq!(s3_code(minio), Some("XMinioStorageFull"));
+        for secret in ["key_secret", "deadbeef0123", "ABCDEF0123", "QUJD+/="] {
+            let body = format!("<Code>{secret}</Code>");
+            assert_eq!(s3_code(&body), Some("other"), "{secret}");
+        }
+        assert_eq!(s3_code("<html>Bad Gateway</html>"), None);
     }
 
     #[tokio::test]
