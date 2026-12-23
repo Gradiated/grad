@@ -877,7 +877,13 @@ fn news(failures: &Failures, dir: &std::path::Path, now: Option<String>) -> bool
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match now {
-        Some(now) => failures.insert(dir.to_owned(), now.clone()) != Some(now),
+        Some(now) => {
+            // Bounded: a directory dropped from it only logs its failure again.
+            if failures.len() >= 64 && !failures.contains_key(dir) {
+                failures.pop_first();
+            }
+            failures.insert(dir.to_owned(), now.clone()) != Some(now)
+        }
         None => {
             failures.remove(dir);
             false
@@ -2504,6 +2510,12 @@ mod tests {
         assert!(news(&failures, x, full));
         assert!(!news(&failures, x, None));
         assert!(news(&failures, x, failure()));
+        // It holds at most 64 directories.
+        for n in 0..100 {
+            let dir = PathBuf::from(format!("/d{n}"));
+            news(&failures, &dir, failure());
+        }
+        assert_eq!(failures.lock().unwrap().len(), 64);
     }
 
     #[test]
