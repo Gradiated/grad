@@ -118,8 +118,11 @@ test("x-internal operations and the schemas only they use are left out of the pu
 
   const spec = await generateAllTargets(specPath);
   const internal = spec.ir.operations.filter((o) => o.internal).map((o) => o.id).sort();
-  // Worker protocol ops.
-  assert.deepEqual(internal.filter((id) => !/Trainer|ImportRecords|ImportPart/.test(id)), []);
+  // The standalone inference API and worker operations live outside the authenticated SDK.
+  assert.deepEqual(internal.filter((id) => !/Trainer|ImportRecords|ImportPart/.test(id)), [
+    "localInferenceChatCompletions", "localInferenceHealth", "localInferenceMessages",
+    "localInferenceModels", "localInferenceResponses",
+  ]);
   assert.ok(internal.length >= 8, `trainer-job ops are x-internal (${internal.length})`);
   assert.ok(!spec.files["sdks/typescript/src/generated/models.ts"].includes("export interface ClaimJobRequest"));
 });

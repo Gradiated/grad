@@ -1,0 +1,193 @@
+//! Release-pinned assets. Downloads are resumable, published only after verification.
+use super::*;
+use crate::{cli::DownloadArgs, download::Mode};
+mod cache;
+use cache::fetch;
+pub(super) use cache::{acquire, event};
+use std::{collections::BTreeMap, fs, sync::LazyLock};
+
+#[derive(Deserialize)]
+struct Catalog {
+    engines: BTreeMap<String, Asset>,
+    models: BTreeMap<String, BTreeMap<String, Asset>>,
+}
+#[derive(Deserialize)]
+struct Asset {
+    url: String,
+    bytes: u64,
+    sha256: String,
+}
+static RELEASES: LazyLock<Catalog> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("releases.json")).expect("native release metadata")
+});
+
+fn platform(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("macos-arm64"),
+        ("linux", "x86_64") => Some("ubuntu-x64"),
+        ("linux", "aarch64") => Some("ubuntu-arm64"),
+        _ => None,
+    }
+}
+pub fn supported() -> bool {
+    cfg!(unix)
+        && (std::env::var_os("GRAD_LLAMA_SERVER").is_some()
+            || platform(std::env::consts::OS, std::env::consts::ARCH).is_some())
+}
+fn engine() -> CliResult<&'static Asset> {
+    let key=platform(std::env::consts::OS,std::env::consts::ARCH).ok_or_else(||CliError::usage("No native runtime for this platform. Set GRAD_LLAMA_SERVER to an installed llama-server."))?;
+    Ok(&RELEASES.engines[key])
+}
+fn weights() -> CliResult<PathBuf> {
+    Ok(root()?.join("weights"))
+}
+fn file(asset: &Asset) -> CliResult<PathBuf> {
+    Ok(weights()?.join(format!("{}.gguf", asset.sha256)))
+}
+impl Asset {
+    fn cached(&self) -> bool {
+        file(self).is_ok_and(|p| p.metadata().is_ok_and(|m| m.len() == self.bytes))
+    }
+}
+pub fn cached(id: &str) -> bool {
+    RELEASES
+        .models
+        .get(id)
+        .is_some_and(|v| v.values().any(Asset::cached))
+}
+pub fn variants(id: &str) -> Value {
+    let Some(variants) = RELEASES.models.get(id) else {
+        return Value::Null;
+    };
+    let mut result = json!({});
+    for (q, a) in variants {
+        result[q] = json!({"bytes":a.bytes,"cached":a.cached()});
+    }
+    result
+}
+pub(super) fn binary() -> CliResult<PathBuf> {
+    if let Some(path) = std::env::var_os("GRAD_LLAMA_SERVER") {
+        return Ok(fs::canonicalize(path)?);
+    }
+    Ok(root()?.join(&engine()?.sha256).join("llama-server"))
+}
+pub(super) async fn install(bin: &Path, mode: Mode, id: &str, opts: &DownloadArgs) -> CliResult {
+    if bin.is_file() {
+        return Ok(());
+    }
+    let a = engine()?;
+    let archive = root()?.join(format!("{}.tgz", a.sha256));
+    let _guard = acquire(&archive, mode, id).await?;
+    if bin.is_file() {
+        return Ok(());
+    }
+    fetch(a, &archive, mode, id, "runtime", opts).await?;
+    let dir = tempfile::tempdir_in(root()?)?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&archive)?));
+    tar.unpack(dir.path())?;
+    let vendor = fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .map(|d| d.path())
+        .find(|d| d.join("llama-server").is_file())
+        .ok_or_else(|| err("Invalid runtime archive"))?;
+    fs::rename(vendor, bin.parent().unwrap())?;
+    let _ = fs::remove_file(archive);
+    Ok(())
+}
+
+// Capture settings per worker so a long-lived manager never inherits the
+// caller's entire environment or freezes device selection at daemon startup.
+pub(super) fn worker_env() -> CliResult<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    if std::env::var_os("GRAD_LLAMA_SERVER").is_none() {
+        return Ok(vars);
+    }
+    for (name, value) in std::env::vars_os() {
+        let Ok(name) = name.into_string() else {
+            continue;
+        };
+        if matches!(
+            name.as_str(),
+            "CUDA_VISIBLE_DEVICES"
+                | "HIP_VISIBLE_DEVICES"
+                | "ROCR_VISIBLE_DEVICES"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_LIBRARY_PATH"
+                | "HSA_OVERRIDE_GFX_VERSION"
+        ) || name.starts_with("GGML_")
+        {
+            let value = value.into_string().map_err(|_| {
+                CliError::usage(format!("{name} must be UTF-8 for a custom llama-server"))
+            })?;
+            vars.insert(name, value);
+        }
+    }
+    Ok(vars)
+}
+pub fn cleanup(model: Option<&str>, yes: bool) -> CliResult<Vec<PathBuf>> {
+    let mut removed = vec![];
+    if !weights()?.is_dir() {
+        return Ok(removed);
+    }
+    for entry in fs::read_dir(weights()?)? {
+        let p = entry?.path();
+        let Some(hash) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !matches!(
+                p.extension().and_then(|x| x.to_str()),
+                Some("gguf" | "partial")
+            )
+        {
+            continue;
+        }
+        let owner = RELEASES
+            .models
+            .iter()
+            .find(|(_, v)| v.values().any(|a| a.sha256 == hash))
+            .map(|(k, _)| k.as_str());
+        if owner != model {
+            continue;
+        }
+        if yes {
+            let _guard = cache::lock(&p)?;
+            fs::remove_file(&p)?;
+            let _ = fs::remove_file(p.with_extension("verified"));
+        }
+        removed.push(p);
+    }
+    Ok(removed)
+}
+
+pub(super) fn variant(id: &str, q: &str) -> CliResult<(u64, bool)> {
+    let a = asset(id, q)?;
+    Ok((a.bytes, a.cached()))
+}
+fn asset(id: &str, q: &str) -> CliResult<&'static Asset> {
+    RELEASES
+        .models
+        .get(id)
+        .and_then(|v| v.get(q))
+        .ok_or_else(|| err(format!("Missing {q} release for {id}")))
+}
+pub(super) async fn materialize(
+    id: &str,
+    quant: &str,
+    mode: Mode,
+    opts: &DownloadArgs,
+) -> CliResult<PathBuf> {
+    let a = asset(id, quant)?;
+    fs::create_dir_all(weights()?)?;
+    let path = file(a)?;
+    let _guard = acquire(&path, mode, id).await?;
+    fetch(a, &path, mode, id, "weights", opts).await?;
+    Ok(path)
+}
+
+#[test]
+fn managed_platforms() {
+    assert_eq!(platform("macos", "aarch64"), Some("macos-arm64"));
+    assert_eq!(platform("macos", "x86_64"), None);
+}

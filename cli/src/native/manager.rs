@@ -1,0 +1,373 @@
+//! Serialise cold starts for admission. Warm requests never wait for another
+//! model to start. Worker processes and HTTP routing have separate owners.
+mod api;
+mod worker;
+use self::api::api;
+pub(super) use self::worker::Handle;
+use self::worker::{Revision, Worker};
+use super::*;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+    time::Instant,
+};
+use tokio::{
+    net::{TcpSocket, UnixListener},
+    sync::Mutex,
+};
+
+type Shared = Arc<Mutex<Manager>>;
+
+// The startup lock admits one pending load. Its settings disappear automatically
+// when the load finishes, fails, or the requesting connection goes away.
+struct Pending {
+    id: String,
+    settings: plan::Settings,
+    reserved: u64,
+    serving: bool,
+}
+
+#[derive(Default)]
+struct Manager {
+    startup: Arc<Mutex<()>>,
+    pending: Weak<Pending>,
+    cancel_loads: tokio::sync::watch::Sender<()>,
+    workers: BTreeMap<String, Worker>,
+    public: Option<(u16, tokio::task::JoinHandle<()>)>,
+}
+impl Manager {
+    fn available(&self, pending_bytes: u64) -> u64 {
+        let reserved = self
+            .workers
+            .values()
+            .map(Worker::reserved)
+            .fold(pending_bytes, u64::saturating_add);
+        memory::available_memory(reserved)
+    }
+
+    fn close_unused(&mut self) {
+        if !self.workers.values().any(Worker::public) {
+            if let Some((_, task)) = self.public.take() {
+                task.abort()
+            }
+        }
+    }
+    fn visible(&self, public_only: bool) -> impl Iterator<Item = &Worker> {
+        self.workers
+            .values()
+            .filter(move |w| !public_only || w.public())
+    }
+
+    fn list(&self) -> Value {
+        let rows: Vec<_> = self
+            .visible(false)
+            .map(|w| {
+                let endpoint = self
+                    .public
+                    .as_ref()
+                    .filter(|_| w.public())
+                    .map(|(port, _)| format!("http://127.0.0.1:{port}/v1"));
+                json!({
+                    "model":w.spec.model, "quantization":w.spec.quant, "context":w.spec.context,
+                    "pid":w.pid(), "endpoint":endpoint, "busy":w.active()
+                })
+            })
+            .collect();
+        json!(rows)
+    }
+
+    async fn apply(state: Shared, op: Control) -> CliResult<Value> {
+        let mut m = state.lock().await;
+        match op {
+            Control::Plan => {
+                let mut loaded: BTreeMap<_, _> = m
+                    .workers
+                    .iter()
+                    .map(|(id, w)| (id.clone(), w.settings()))
+                    .collect();
+                let pending = m.pending.upgrade();
+                if let Some(p) = &pending {
+                    loaded.insert(p.id.clone(), p.settings.clone());
+                }
+                return Ok(json!(Snapshot {
+                    available: m.available(pending.map_or(0, |p| p.reserved)),
+                    loaded
+                }));
+            }
+            Control::Load {
+                spec,
+                access,
+                worker_env,
+            } => {
+                return Self::load(&state, m, spec, access, worker_env).await;
+            }
+            Control::Release { model, owner } => {
+                if m.workers.get_mut(&model).is_some_and(|w| w.release(owner)) {
+                    m.workers.remove(&model);
+                }
+            }
+            Control::StopAll => {
+                m.cancel_loads.send_replace(());
+                m.pending = Weak::new();
+                m.workers.clear();
+            }
+            Control::Stop { model } => {
+                if m.workers.remove(&model).is_none() {
+                    return Err(err("Model is not running"));
+                }
+            }
+            Control::List => (),
+        }
+        m.close_unused();
+        Ok(m.list())
+    }
+
+    async fn load(
+        state: &Shared,
+        mut m: tokio::sync::MutexGuard<'_, Manager>,
+        spec: Spec,
+        access: Access,
+        worker_env: BTreeMap<String, String>,
+    ) -> CliResult<Value> {
+        let id = spec.model.clone();
+        // Only a competing serve can own the next public listener.
+        let waiting_for_port = matches!(access, Access::Serve { .. })
+            && m.public.is_none()
+            && m.pending.upgrade().is_some_and(|p| p.serving);
+        if !waiting_for_port
+            && m.workers.contains_key(&id)
+            && m.reusable(&spec, &Revision::read(&spec.path)?)?
+        {
+            return m.attach(state, &id, access, None);
+        }
+        let startup = m.startup.clone();
+        let mut cancellation = m.cancel_loads.subscribe();
+        drop(m);
+        let _guard = startup.lock().await;
+        let cancelled = || err("Model startup cancelled by grad stop --all");
+        if cancellation.has_changed().unwrap_or(true) {
+            return Err(cancelled());
+        }
+        let mut m = state.lock().await;
+        // Another request may have satisfied this load while we queued.
+        let revision = Revision::read(&spec.path)?;
+        if m.reusable(&spec, &revision)? {
+            return m.attach(state, &id, access, None);
+        }
+        let socket = m.reserve_port(access)?;
+        let required = memory::estimate(revision.bytes, spec.context);
+        let pending = Arc::new(Pending {
+            id: id.clone(),
+            reserved: revision.reservation(spec.context),
+            serving: matches!(access, Access::Serve { .. }),
+            settings: plan::Settings {
+                context: spec.context,
+                quant: spec.quant.clone(),
+                estimated_bytes: required,
+                in_use: true,
+            },
+        });
+        m.pending = Arc::downgrade(&pending);
+        let previous = m.workers.remove(&id);
+        drop(m);
+        let replacing = previous.is_some();
+        if let Some(old) = previous {
+            // Both copies may not fit. Release the old mappings before loading.
+            old.stop().await?;
+        }
+        let reload_error = |mut error: CliError| {
+            if replacing {
+                error
+                    .message
+                    .push_str(" The previous idle worker was stopped for this reload.");
+            }
+            error
+        };
+        memory::check(required, state.lock().await.available(0)).map_err(reload_error)?;
+        let worker = tokio::select! {
+            _ = cancellation.changed() => return Err(cancelled()),
+            result = Worker::spawn(spec, revision, worker_env) => result.map_err(reload_error)?,
+        };
+        let mut m = state.lock().await;
+        if cancellation.has_changed().unwrap_or(true) {
+            return Err(cancelled());
+        }
+        drop(pending);
+        m.workers.insert(id.clone(), worker);
+        let result = m.attach(state, &id, access, socket).map_err(reload_error);
+        if result.is_err() {
+            m.workers.remove(&id);
+        }
+        result
+    }
+
+    fn reusable(&self, spec: &Spec, revision: &Revision) -> CliResult<bool> {
+        let Some(w) = self.workers.get(&spec.model) else {
+            return Ok(false);
+        };
+        if w.matches(spec, revision) {
+            return Ok(true);
+        }
+        if w.in_use() {
+            let id = &spec.model;
+            return Err(err(format!(
+                "{id} is in use with different weights or settings (current context {}, requested {}). Stop it with grad stop {id} before reloading.",
+                w.spec.context, spec.context
+            )));
+        }
+        Ok(false)
+    }
+
+    fn reserve_port(&self, access: Access) -> CliResult<Option<TcpSocket>> {
+        let Access::Serve { port, .. } = access else {
+            return Ok(None);
+        };
+        if let Some((current, _)) = &self.public {
+            if port != *current {
+                return Err(err(format!("Grad is already serving on port {current}")));
+            }
+            return Ok(None);
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        // A successful TCP connect should mean the model is ready.
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket
+            .bind(addr)
+            .map_err(|e| err(format!("Cannot serve on {addr}: {e}")))?;
+        // Preserve fast restarts after TIME_WAIT but exclude another binder
+        // using SO_REUSEADDR throughout the (potentially long) cold start.
+        socket.set_reuseaddr(false)?;
+        Ok(Some(socket))
+    }
+
+    fn attach(
+        &mut self,
+        state: &Shared,
+        id: &str,
+        access: Access,
+        reserved: Option<TcpSocket>,
+    ) -> CliResult<Value> {
+        if let Access::Serve { port, .. } = access {
+            // A shared listener may have closed while this worker was starting.
+            let socket = match reserved {
+                Some(socket) => Some(socket),
+                None => self.reserve_port(access)?,
+            };
+            if let Some(socket) = socket {
+                socket.set_reuseaddr(true)?;
+                let listener = socket.listen(1024)?;
+
+                let app = api(state.clone(), true);
+                self.public = Some((
+                    port,
+                    tokio::spawn(async move {
+                        let _ = axum::serve(listener, app).await;
+                    }),
+                ));
+            }
+        }
+        self.workers
+            .get_mut(id)
+            .expect("loaded worker")
+            .attach(access);
+        Ok(self.list())
+    }
+}
+pub(super) async fn run() -> CliResult {
+    let path = socket()?;
+    let guard = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.with_extension("lock"))?;
+    if guard.try_lock().is_err() {
+        return Ok(());
+    }
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    let state = Shared::default();
+    let app = api(state.clone(), false);
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    let mut used = Instant::now();
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let service = axum::serve(listener, app).into_future();
+    tokio::pin!(service);
+    loop {
+        tokio::select! {
+            _=terminate.recv()=>break,
+            result=&mut service=>{result?;break},
+            _=interval.tick()=>{
+                let Ok(mut m)=state.try_lock() else {continue};
+                m.workers.retain(|_,w|w.retain());
+                m.close_unused();
+                if !m.workers.is_empty() || m.startup.try_lock().is_err(){used=Instant::now()}
+                if used.elapsed()>Duration::from_secs(15){break}
+            }
+        }
+    }
+    let _ = fs::remove_file(path);
+    let mut m = state.lock().await;
+    m.workers.clear();
+    m.close_unused();
+    Ok(())
+}
+use std::future::IntoFuture;
+
+#[tokio::test]
+async fn plans_only_inherit_pending_settings_for_the_lifetime_of_a_load() {
+    let state = Shared::default();
+    let pending = Arc::new(Pending {
+        id: "reload".into(),
+        settings: plan::Settings {
+            context: 16384,
+            quant: "file".into(),
+            estimated_bytes: 4096,
+            in_use: true,
+        },
+        reserved: 1024,
+        serving: false,
+    });
+    state.lock().await.pending = Arc::downgrade(&pending);
+    let plan = || Manager::apply(state.clone(), Control::Plan);
+    assert_eq!(plan().await.unwrap()["loaded"]["reload"]["context"], 16384);
+    assert_eq!(
+        Manager::apply(state.clone(), Control::List).await.unwrap(),
+        json!([])
+    );
+    drop(pending);
+    assert_eq!(plan().await.unwrap()["loaded"], json!({}));
+}
+
+#[tokio::test]
+async fn stop_all_invalidates_queued_loads() {
+    let state = Shared::default();
+    let startup = state.lock().await.startup.clone();
+    let guard = startup.lock().await;
+    let request = Control::Load {
+        spec: Spec {
+            binary: "unused".into(),
+            path: "unused".into(),
+            model: "queued".into(),
+            quant: "q4".into(),
+            context: 8192,
+        },
+        worker_env: Default::default(),
+        access: Access::Serve {
+            port: 8000,
+            owner: None,
+        },
+    };
+    let pending = Manager::apply(state.clone(), request);
+    tokio::pin!(pending);
+    // Poll up to the startup lock before processing the stop request.
+    assert!(matches!(
+        futures_util::poll!(&mut pending),
+        std::task::Poll::Pending
+    ));
+    Manager::apply(state.clone(), Control::StopAll)
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(pending.await.unwrap_err().message.contains("cancelled"));
+    assert!(state.lock().await.public.is_none());
+}

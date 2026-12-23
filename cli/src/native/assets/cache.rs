@@ -1,0 +1,239 @@
+//! Lock, verify and atomically publish pinned files.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{io::Write, time::Instant};
+
+pub(super) fn lock(path: &Path) -> CliResult<fs::File> {
+    let f = fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.with_extension("lock"))?;
+    f.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::Error(io) => io.into(),
+        std::fs::TryLockError::WouldBlock => CliError::general(
+            "model_busy",
+            "Another operation is preparing these files. Retry shortly.",
+        ),
+    })?;
+    Ok(f)
+}
+pub(in crate::native) async fn acquire(path: &Path, mode: Mode, id: &str) -> CliResult<fs::File> {
+    let started = Instant::now();
+    let mut waiting = false;
+    let timeout = std::env::var("GRAD_MODEL_LOCK_TIMEOUT_SECONDS")
+        .ok()
+        .map(|s| {
+            s.parse::<f64>()
+                .ok()
+                .and_then(|v| Duration::try_from_secs_f64(v).ok())
+                .ok_or_else(|| {
+                    CliError::usage(
+                        "GRAD_MODEL_LOCK_TIMEOUT_SECONDS must be finite and nonnegative",
+                    )
+                })
+        })
+        .transpose()?;
+    loop {
+        match lock(path) {
+            Err(e) if e.code == "model_busy" && timeout.is_none_or(|t| started.elapsed() < t) => {
+                if !waiting {
+                    event(mode, "waiting", id, "lock", 0, 0);
+                    waiting = true;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            result => return result,
+        }
+    }
+}
+fn verified(path: &Path, asset: &Asset) -> CliResult<bool> {
+    if !path.is_file() || path.metadata()?.len() != asset.bytes {
+        return Ok(false);
+    }
+    let mut digest = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
+    Ok(hex::encode(digest.finalize()) == asset.sha256)
+}
+pub(in crate::native) fn event(
+    mode: Mode,
+    kind: &str,
+    id: &str,
+    component: &str,
+    done: u64,
+    total: u64,
+) {
+    if mode == Mode::Json {
+        eprintln!(
+            "{}",
+            json!({"event":format!("download.{kind}"),"component":component,"model":id,"bytes":done,"total_bytes":total})
+        );
+        return;
+    }
+    if mode == Mode::Tty && kind == "progress" {
+        let n = (done * 24 / total.max(1)).min(24) as usize;
+        eprint!(
+            "\r\x1b[2K{}{}  {:.2} / {:.2} GB",
+            "█".repeat(n),
+            "░".repeat(24 - n),
+            done as f64 / 1e9,
+            total as f64 / 1e9
+        );
+    } else if kind != "progress" {
+        if mode == Mode::Tty {
+            eprint!("\r\x1b[2K")
+        }
+        eprintln!(
+            "{id} · {component} {kind} · {:.2} / {:.2} GB",
+            done as f64 / 1e9,
+            total as f64 / 1e9
+        );
+    }
+}
+#[cfg(unix)]
+fn signature(p: &Path) -> CliResult<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = p.metadata()?;
+    Ok(format!(
+        "{}:{}:{}:{}:{}",
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.ctime(),
+        m.ctime_nsec()
+    ))
+}
+pub(super) async fn fetch(
+    asset: &Asset,
+    path: &Path,
+    mode: Mode,
+    id: &str,
+    component: &str,
+    options: &DownloadArgs,
+) -> CliResult {
+    let part = path.with_extension("partial");
+    let total = asset.bytes;
+    let mut done = part.metadata().map_or(0, |m| m.len());
+    if done > total {
+        fs::remove_file(&part)?;
+        done = 0
+    }
+    let report = |k: &str, n| event(mode, k, id, component, n, total);
+    if path.metadata().is_ok_and(|m| m.len() == total) {
+        let p = path.to_owned();
+        let a = asset.sha256.clone();
+        let stamp = path.with_extension("verified");
+        let sig = signature(path)?;
+        let valid = fs::read_to_string(&stamp).ok().as_ref() == Some(&sig)
+            || tokio::task::spawn_blocking(move || {
+                verified(
+                    &p,
+                    &Asset {
+                        sha256: a,
+                        bytes: total,
+                        url: String::new(),
+                    },
+                )
+            })
+            .await
+            .map_err(err)??;
+        if valid && signature(path)? == sig {
+            let _ = fs::write(stamp, sig);
+            report("cached", total);
+            return Ok(());
+        }
+    }
+    if options.offline {
+        return Err(CliError::general(
+            "offline_cache_miss",
+            format!("Missing or invalid {component}. Run grad models pull {id} online."),
+        ));
+    }
+    if component == "weights"
+        && options
+            .max_download_gb
+            .is_some_and(|v| (total - done) as f64 > v * 1e9)
+    {
+        return Err(CliError::general(
+            "download_limit",
+            format!("Need {} bytes, above --max-download-gb.", total - done),
+        ));
+    }
+    #[cfg(unix)]
+    if let Ok(stat) = rustix::fs::statvfs(path.parent().unwrap()) {
+        if stat.f_bavail.saturating_mul(stat.f_frsize) < total - done {
+            return Err(err("Insufficient disk space for download"));
+        }
+    }
+    report("started", done);
+    if done < total {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(90))
+            .build()
+            .map_err(err)?;
+        let mut req = client.get(&asset.url);
+        if done > 0 {
+            req = req.header("range", format!("bytes={done}-"))
+        }
+        let response = req.send().await.map_err(|e| err(e.without_url()))?;
+        if done > 0 && response.status() == 416 {
+            fs::remove_file(&part)?;
+            return Err(err(
+                "Registry rejected the resume offset. Retry to restart the download.",
+            ));
+        }
+        let mut response = response
+            .error_for_status()
+            .map_err(|e| err(e.without_url()))?;
+        if done > 0
+            && (response.status() != 206
+                || !response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.starts_with(&format!("bytes {done}-"))))
+        {
+            fs::remove_file(&part)?;
+            return Err(err(
+                "Model registry did not honor the resume offset. Retry to restart the download.",
+            ));
+        }
+        let mut out = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part)?;
+        let mut last = Instant::now();
+        while let Some(bytes) = response.chunk().await.map_err(|e| err(e.without_url()))? {
+            done += bytes.len() as u64;
+            if done > total {
+                return Err(err("Unexpected download size"));
+            }
+            out.write_all(&bytes)?;
+            if last.elapsed() >= Duration::from_millis(if mode == Mode::Tty { 150 } else { 1000 }) {
+                report("progress", done);
+                last = Instant::now()
+            }
+        }
+        out.sync_all()?;
+    }
+    report("verifying", done);
+    if done != total {
+        return Err(err("Interrupted download. Repeat to resume."));
+    }
+    if !verified(&part, asset)? {
+        fs::remove_file(part)?;
+        return Err(err("SHA-256 mismatch. Download discarded."));
+    }
+    fs::rename(part, path)?;
+    if let Ok(sig) = signature(path) {
+        let _ = fs::write(path.with_extension("verified"), sig);
+    }
+    report("completed", total);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn signature(_: &Path) -> CliResult<String> {
+    Err(unsupported())
+}

@@ -53,6 +53,8 @@ pub struct Ctx {
     pub out: Out,
     #[cfg(unix)]
     pub shutdown: tokio::sync::broadcast::Sender<rustix::process::Signal>,
+    #[cfg(unix)]
+    terminal: tokio::sync::Mutex<()>,
 }
 
 impl Ctx {
@@ -62,7 +64,29 @@ impl Ctx {
             out,
             #[cfg(unix)]
             shutdown: tokio::sync::broadcast::Sender::new(2),
+            #[cfg(unix)]
+            terminal: Default::default(),
         }
+    }
+
+    #[cfg(unix)]
+    pub fn child_handles_interrupt(&self) -> bool {
+        self.terminal.try_lock().is_err()
+    }
+
+    /// The terminal sends SIGINT to the entire foreground process group.
+    /// Let an interactive child decide whether that cancels a turn or exits.
+    pub async fn run_foreground(
+        &self,
+        cmd: &mut tokio::process::Command,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        let _terminal = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            Some(self.terminal.lock().await)
+        } else {
+            None
+        };
+        cmd.kill_on_drop(true).status().await
     }
 
     /// Build an API client from flags, env and the config file without refreshing OAuth tokens.

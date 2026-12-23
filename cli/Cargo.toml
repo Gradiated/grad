@@ -4,7 +4,7 @@ version = "0.8.0"
 edition = "2021"
 license = "MIT"
 description = "CLI for the Gradiated training and serving platform"
-rust-version = "1.88"
+rust-version = "1.96.1"
 repository = "https://github.com/Gradiated/grad"
 homepage = "https://gradiated.com/docs/training/"
 keywords = ["llm", "fine-tuning", "lora", "cli", "gradiated"]
@@ -15,6 +15,13 @@ name = "grad"
 path = "src/main.rs"
 
 [dependencies]
+axum = "0.8.9"
+async-stream = "0.3"
+futures-util = "0.3"
+flate2 = "1"
+tar = "0.4"
+rusqlite = {version = "0.38", features = ["bundled"]}
+switchyard-translation = "=0.3.0"
 grad-core = { path = "../core", version = "=0.8.0" }
 grad-runtime = { path = "../server/trainer", version = "=0.8.0" }
 base64 = "0.22"
@@ -26,7 +33,7 @@ getrandom = "0.2"
 grad_sdk = { package = "grad-sdk", path = "../sdks/rust", version = "=0.8.0" }
 hex = "0.4"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -46,5 +53,4 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 assert_cmd = "2"
-flate2 = "1.0"
 regex = "1"

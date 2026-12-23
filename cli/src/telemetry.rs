@@ -1121,7 +1121,14 @@ pub fn extract_command_meta(cmd: &Command, global: &Global) -> CommandMeta {
             target_mode_override: Some("none"),
             ..Default::default()
         },
-        Command::Infer(_) | Command::Target { .. } | Command::Capabilities { .. } => CommandMeta {
+        Command::Chat(_)
+        | Command::Launch { .. }
+        | Command::Ps
+        | Command::Stop { .. }
+        | Command::Logs { .. }
+        | Command::Infer(_)
+        | Command::Target { .. }
+        | Command::Capabilities { .. } => CommandMeta {
             skip_telemetry: true,
             ..Default::default()
         },

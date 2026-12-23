@@ -1584,6 +1584,22 @@ fn inference_login_required() -> CliError {
     )
 }
 
+/// A credential for inference only. Training tokens never enter this type.
+#[derive(Clone)]
+pub enum InferenceAuth {
+    Login(std::sync::Arc<InferenceSession>),
+    ApiKey(String),
+}
+
+impl InferenceAuth {
+    pub async fn token(&self) -> CliResult<String> {
+        match self {
+            Self::Login(session) => session.clone().token().await,
+            Self::ApiKey(key) => Ok(key.clone()),
+        }
+    }
+}
+
 /// Chat keeps its separate access token in memory. Only the rotated refresh
 /// token is shared with the training profile, under the same cross-process lock.
 pub struct InferenceSession {

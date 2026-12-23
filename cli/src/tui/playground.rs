@@ -1,12 +1,6 @@
-//! Full-screen interactive playground opened after `grad deploy` in an interactive terminal.
-//!
-//! Lets you chat directly with your freshly deployed model (with live SSE streaming, TTFT and
-//! tok/s telemetry, starter prompts, slash commands, and a live deployment inspector), then press
-//! `Esc` to exit cleanly and print the copyable curl / Python instructions on the primary screen.
-//!
-//! Reuses the native-ANSI palette and terminal lifecycle from [`super`] so light and dark themes
-//! both work cleanly (`NO_COLOR=1` drops colors).
-
+//! Interactive chat for local workers, Cloud models and deployments.
+//! Deployment details and code snippets are available only after deploy.
+use crate::oauth::InferenceAuth;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,7 +13,7 @@ use crossterm::execute;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
@@ -38,22 +32,69 @@ const WIDE_THRESHOLD: u16 = 96;
 const TICK_MS: u64 = 80;
 const TOAST_TICKS: u64 = 45; // ~3.6s
 
-/// Deployment details and credentials handed to the interactive playground.
-#[derive(Debug, Clone)]
 pub struct PlaygroundConfig {
     pub served: String,
     pub call_as: String,
+    pub surface: Surface,
+    pub endpoint: String,
+    pub chat_template_kwargs: Option<Value>,
+}
+
+pub enum Surface {
+    Local,
+    Cloud(InferenceAuth),
+    Deployment(Deployment),
+}
+pub struct Deployment {
+    pub auth: Option<InferenceAuth>,
     pub version: String,
     pub status: String,
     pub artifact_id: String,
     pub format: String,
     pub base_model: String,
-    pub endpoint: String,
-    pub chat_template_kwargs: Option<Value>,
-    pub auth_token: Option<String>,
-    pub auth_is_api_key: bool,
     pub curl: String,
     pub python: String,
+}
+impl Surface {
+    fn auth(&self) -> Option<&InferenceAuth> {
+        match self {
+            Self::Local => None,
+            Self::Cloud(auth) => Some(auth),
+            Self::Deployment(d) => d.auth.as_ref(),
+        }
+    }
+
+    fn deployment(&self) -> Option<&Deployment> {
+        if let Self::Deployment(d) = self {
+            Some(d)
+        } else {
+            None
+        }
+    }
+    fn supports(&self, cmd: &str) -> bool {
+        match cmd.trim() {
+            "/copy" => self.deployment().is_some(),
+            "/key" => !matches!(self, Self::Local),
+            _ => true,
+        }
+    }
+    fn commands(&self) -> impl Iterator<Item = &'static str> + '_ {
+        [
+            "/clear",
+            "/copy",
+            "/exit",
+            "/help",
+            "/info",
+            "/key ",
+            "/max-tokens ",
+            "/retry",
+            "/system ",
+            "/temp ",
+            "/thinking",
+        ]
+        .into_iter()
+        .filter(|cmd| self.supports(cmd))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +120,7 @@ pub struct ChatMessage {
     pub content: String,
     pub reasoning: String,
     pub streaming: bool,
+    incomplete: bool,
     pub stats: Option<TurnStats>,
     pub tone: Tone,
 }
@@ -367,6 +409,7 @@ impl Model {
             role: Role::User,
             content: prompt,
             reasoning: String::new(),
+            incomplete: false,
             streaming: false,
             stats: None,
             tone: Tone::Plain,
@@ -375,6 +418,7 @@ impl Model {
             role: Role::Assistant,
             content: String::new(),
             reasoning: String::new(),
+            incomplete: true,
             streaming: true,
             stats: None,
             tone: Tone::Plain,
@@ -465,6 +509,7 @@ impl Model {
 
         if let Some(msg) = msg_opt {
             msg.streaming = false;
+            msg.incomplete = stopped;
             msg.stats = Some(TurnStats {
                 ttft_ms,
                 total_ms,
@@ -516,6 +561,7 @@ impl Model {
             role: Role::Notice,
             content: error,
             reasoning: String::new(),
+            incomplete: false,
             streaming: false,
             stats: None,
             tone: Tone::Bad,
@@ -528,6 +574,7 @@ impl Model {
             role: Role::Notice,
             content: text.into(),
             reasoning: String::new(),
+            incomplete: false,
             streaming: false,
             stats: None,
             tone,
@@ -540,6 +587,9 @@ impl Model {
     /// failed or was stopped before producing text is skipped so chat templates never
     /// receive consecutive user messages.
     pub fn api_messages(&self) -> Vec<Value> {
+        self.transcript(false)
+    }
+    fn transcript(&self, completed_only: bool) -> Vec<Value> {
         let mut out = Vec::new();
         if let Some(sys) = &self.system_prompt {
             out.push(json!({"role": "system", "content": sys}));
@@ -549,6 +599,9 @@ impl Model {
             match msg.role {
                 Role::User => {
                     pending_user = Some(&msg.content);
+                }
+                Role::Assistant if completed_only && (msg.incomplete || msg.content.is_empty()) => {
+                    pending_user = None;
                 }
                 Role::Assistant if !msg.streaming && !msg.content.is_empty() => {
                     if let Some(user_text) = pending_user.take() {
@@ -564,7 +617,7 @@ impl Model {
                 _ => {}
             }
         }
-        if let Some(user_text) = pending_user {
+        if let Some(user_text) = pending_user.filter(|_| !completed_only) {
             out.push(json!({"role": "user", "content": user_text}));
         }
         out
@@ -618,7 +671,10 @@ impl Model {
                 self.show_sidebar = !self.show_sidebar;
                 return Action::None;
             }
-            KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('t')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && self.cfg.surface.supports("/copy") =>
+            {
                 self.snippet_tab = match self.snippet_tab {
                     SnippetTab::Curl => SnippetTab::Python,
                     SnippetTab::Python => SnippetTab::Curl,
@@ -782,22 +838,11 @@ impl Model {
     }
 
     fn complete_slash_command(&mut self) {
-        const COMMANDS: [&str; 10] = [
-            "/clear",
-            "/copy",
-            "/exit",
-            "/help",
-            "/info",
-            "/key ",
-            "/max-tokens ",
-            "/retry",
-            "/system ",
-            "/temp ",
-        ];
         let typed = self.input.text.trim();
-        let matches: Vec<&str> = COMMANDS
-            .iter()
-            .copied()
+        let matches: Vec<_> = self
+            .cfg
+            .surface
+            .commands()
             .filter(|cmd| cmd.starts_with(typed))
             .collect();
         if matches.len() == 1 {
@@ -831,6 +876,10 @@ impl Model {
             Some((c, r)) => (c, r.trim()),
             None => (raw, ""),
         };
+        if !self.cfg.surface.supports(cmd) {
+            self.set_toast(Tone::Warn, "Command unavailable for this chat");
+            return Action::None;
+        }
         match cmd {
             "/exit" | "/quit" | "/q" => Action::Exit,
             "/help" | "/?" => {
@@ -934,8 +983,12 @@ impl Model {
                 if rest.is_empty() {
                     self.set_toast(Tone::Warn, "Usage: /key grad_...");
                 } else {
-                    self.cfg.auth_token = Some(rest.to_string());
-                    self.cfg.auth_is_api_key = true;
+                    let key = InferenceAuth::ApiKey(rest.to_string());
+                    match &mut self.cfg.surface {
+                        Surface::Cloud(auth) => *auth = key,
+                        Surface::Deployment(d) => d.auth = Some(key),
+                        Surface::Local => return Action::None,
+                    }
                     self.set_toast(
                         Tone::Good,
                         "API key set for this playground session (not saved to disk)",
@@ -971,7 +1024,12 @@ impl Model {
 }
 
 fn default_starter_prompts(cfg: &PlaygroundConfig) -> Vec<String> {
-    let lower = format!("{} {}", cfg.served, cfg.artifact_id).to_ascii_lowercase();
+    let lower = format!(
+        "{} {}",
+        cfg.served,
+        cfg.surface.deployment().map_or("", |d| &d.artifact_id)
+    )
+    .to_ascii_lowercase();
     if lower.contains("yoda") {
         vec![
             "Explain why small fine-tuned models beat frontier models.".into(),
@@ -1047,9 +1105,11 @@ pub fn draw(f: &mut Frame, m: &Model) {
 }
 
 fn draw_header(f: &mut Frame, r1: Rect, r2: Rect, m: &Model) {
-    let (badge_icon, badge_text, badge_color) = match m.cfg.status.as_str() {
-        "production" => ("✓", "live in production", GOOD),
-        _ => ("✓", "tested on serving", ACCENT),
+    let (badge_icon, badge_text, badge_color) = match &m.cfg.surface {
+        Surface::Local => ("●", "local", GOOD),
+        Surface::Cloud(_) => ("●", "cloud", ACCENT),
+        Surface::Deployment(d) if d.status == "production" => ("✓", "live in production", GOOD),
+        Surface::Deployment(_) => ("✓", "tested on serving", ACCENT),
     };
     let left1 = Line::from(vec![
         Span::styled(badge_icon, fg(badge_color).add_modifier(Modifier::BOLD)),
@@ -1064,16 +1124,21 @@ fn draw_header(f: &mut Frame, r1: Rect, r2: Rect, m: &Model) {
     ]);
     row(f, r1, left1, right1);
 
-    let mut left2 = vec![
-        Span::styled("  version ", dim()),
-        Span::raw(m.cfg.version.clone()),
-    ];
-    if !m.cfg.base_model.is_empty() {
-        left2.push(sep());
-        left2.push(Span::styled(m.cfg.format.clone(), dim()));
-        left2.push(Span::styled(" · ", dim()));
-        left2.push(Span::styled(m.cfg.base_model.clone(), dim()));
-    }
+    let left2 = if let Some(d) = m.cfg.surface.deployment() {
+        let mut left2 = vec![
+            Span::styled("  version ", dim()),
+            Span::raw(d.version.clone()),
+        ];
+        if !d.base_model.is_empty() {
+            left2.push(sep());
+            left2.push(Span::styled(d.format.clone(), dim()));
+            left2.push(Span::styled(" · ", dim()));
+            left2.push(Span::styled(d.base_model.clone(), dim()));
+        }
+        left2
+    } else {
+        vec![Span::styled("  /help for commands", dim())]
+    };
     let right2 = if let Some(active) = &m.active {
         let elapsed = active.started_at.elapsed().as_secs_f64();
         let spin = SPINNER[(m.tick as usize) % SPINNER.len()];
@@ -1097,7 +1162,7 @@ fn draw_header(f: &mut Frame, r1: Rect, r2: Rect, m: &Model) {
             Span::styled("ready", dim()),
             Span::styled(format!("  ·  temp {:.1}", m.temperature), dim()),
         ];
-        if m.cfg.auth_is_api_key && m.cfg.auth_token.is_none() {
+        if m.cfg.surface.deployment().is_some_and(|d| d.auth.is_none()) {
             spans = vec![
                 Span::styled("▲", fg(WARN)),
                 Span::raw(" "),
@@ -1179,11 +1244,15 @@ fn draw_welcome(f: &mut Frame, area: Rect, m: &Model) {
         ),
     ]));
     lines.push(Line::from(vec![Span::styled(
-        "  Send a message below to test your deployed model live.",
+        match m.cfg.surface {
+            Surface::Local => "  Messages run on this machine.",
+            Surface::Cloud(_) => "  Messages are sent to Gradiated Cloud.",
+            Surface::Deployment(_) => "  Send a message below to test your deployed model live.",
+        },
         dim(),
     )]));
 
-    if !m.cfg.auth_is_api_key {
+    if matches!(m.cfg.surface.auth(), Some(InferenceAuth::Login(_))) {
         lines.push(Line::from(Span::styled(
             "  Signed in with grad login",
             dim(),
@@ -1222,7 +1291,11 @@ fn draw_welcome(f: &mut Frame, area: Rect, m: &Model) {
         Span::styled("  Press ", dim()),
         Span::styled("Esc", bold()),
         Span::styled(
-            " any time to exit and print copyable curl & Python snippets.",
+            if m.cfg.surface.supports("/copy") {
+                " any time to exit and print copyable curl & Python snippets."
+            } else {
+                " to exit."
+            },
             dim(),
         ),
     ]));
@@ -1363,40 +1436,50 @@ fn draw_sidebar(f: &mut Frame, area: Rect, m: &Model) {
     ])
     .areas(area);
 
-    // 1. Deployment card
-    let d_block = panel("Deployment");
-    let d_inner = d_block.inner(deploy_box);
-    f.render_widget(d_block, deploy_box);
-    let max_val = d_inner.width.saturating_sub(9) as usize;
-    let status_span = if m.cfg.status == "production" {
-        Span::styled("● production", fg(GOOD))
+    if let Some(d) = m.cfg.surface.deployment() {
+        // 1. Deployment card
+        let d_block = panel("Deployment");
+        let d_inner = d_block.inner(deploy_box);
+        f.render_widget(d_block, deploy_box);
+        let max_val = d_inner.width.saturating_sub(9) as usize;
+        let status_span = if d.status == "production" {
+            Span::styled("● production", fg(GOOD))
+        } else {
+            Span::styled(format!("● {}", d.status), fg(ACCENT))
+        };
+        let d_lines = vec![
+            Line::from(vec![Span::styled("status  ", dim()), status_span]),
+            Line::from(vec![
+                Span::styled("model   ", dim()),
+                Span::styled(truncate_end(&m.cfg.call_as, max_val), fg(ACCENT)),
+            ]),
+            Line::from(kv("version", truncate_end(&d.version, max_val))),
+            Line::from(kv(
+                "base   ",
+                truncate_end(
+                    if d.base_model.is_empty() {
+                        &d.format
+                    } else {
+                        &d.base_model
+                    },
+                    max_val,
+                ),
+            )),
+        ];
+        f.render_widget(Paragraph::new(d_lines), d_inner);
     } else {
-        Span::styled(format!("● {}", m.cfg.status), fg(ACCENT))
-    };
-    let d_lines = vec![
-        Line::from(vec![Span::styled("status  ", dim()), status_span]),
-        Line::from(vec![
-            Span::styled("model   ", dim()),
-            Span::styled(truncate_end(&m.cfg.call_as, max_val), fg(ACCENT)),
-        ]),
-        Line::from(kv("version", truncate_end(&m.cfg.version, max_val))),
-        Line::from(kv(
-            "base   ",
-            truncate_end(
-                if m.cfg.base_model.is_empty() {
-                    &m.cfg.format
-                } else {
-                    &m.cfg.base_model
-                },
-                max_val,
-            ),
-        )),
-    ];
-    f.render_widget(Paragraph::new(d_lines), d_inner);
-
+        let block = panel("Model");
+        let inner = block.inner(deploy_box);
+        f.render_widget(block, deploy_box);
+        f.render_widget(
+            Paragraph::new(m.cfg.call_as.as_str()).wrap(Wrap { trim: false }),
+            inner,
+        );
+    }
     // 2. Session stats & sampling params card
     let s_block = panel("Session");
     let s_inner = s_block.inner(session_box);
+    let max_val = s_inner.width.saturating_sub(9) as usize;
     f.render_widget(s_block, session_box);
     let avg_ttft = m
         .ttft_sum_ms
@@ -1433,6 +1516,9 @@ fn draw_sidebar(f: &mut Frame, area: Rect, m: &Model) {
     ];
     f.render_widget(Paragraph::new(s_lines), s_inner);
 
+    if !m.cfg.surface.supports("/copy") {
+        return;
+    }
     // 3. Quick-use snippet preview card
     let tab_label = match m.snippet_tab {
         SnippetTab::Curl => "curl",
@@ -1511,23 +1597,11 @@ fn draw_sidebar(f: &mut Frame, area: Rect, m: &Model) {
     f.render_widget(Paragraph::new(q_lines), q_inner);
 }
 
-fn matching_slash_hints(input: &str) -> String {
-    const COMMANDS: [&str; 10] = [
-        "/clear",
-        "/copy",
-        "/exit",
-        "/help",
-        "/info",
-        "/key",
-        "/max-tokens",
-        "/retry",
-        "/system",
-        "/temp",
-    ];
+fn matching_slash_hints(input: &str, surface: &Surface) -> String {
     let prefix = input.split_whitespace().next().unwrap_or("/");
-    let hits: Vec<&str> = COMMANDS
-        .iter()
-        .copied()
+    let hits: Vec<_> = surface
+        .commands()
+        .map(str::trim)
         .filter(|c| c.starts_with(prefix))
         .take(5)
         .collect();
@@ -1553,7 +1627,7 @@ fn draw_composer(f: &mut Frame, area: Rect, m: &Model) {
             Span::raw(" "),
         ])
     } else if m.input.text.starts_with('/') {
-        let hints = matching_slash_hints(&m.input.text);
+        let hints = matching_slash_hints(&m.input.text, &m.cfg.surface);
         Line::from(vec![
             Span::styled(" Command ", fg(ACCENT).add_modifier(Modifier::BOLD)),
             Span::styled(format!("─ {hints} "), dim()),
@@ -1635,7 +1709,14 @@ fn draw_footer(f: &mut Frame, area: Rect, m: &Model, wide: bool) {
     } else {
         let mut spans = vec![
             Span::styled("Esc", bold()),
-            Span::styled(" exit & show instructions  ", dim()),
+            Span::styled(
+                if m.cfg.surface.supports("/copy") {
+                    " exit & show instructions  "
+                } else {
+                    " exit  "
+                },
+                dim(),
+            ),
             Span::styled("/clear", bold()),
             Span::styled(" reset  ", dim()),
             Span::styled("/temp", bold()),
@@ -1676,17 +1757,14 @@ fn draw_help_modal(f: &mut Frame, area: Rect, m: &Model) {
         ])
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::styled("Keys", bold()),
         k("Enter", "send message (Shift+Enter or Ctrl-J for newline)"),
-        k("Esc", "stop streaming, or exit & print usage instructions"),
+        k("Esc", "stop streaming or exit"),
         k("1 / 2 / 3", "send a starter prompt (when chat is empty)"),
         k("Up / Down", "recall previous prompts"),
         k("PgUp / PgDn", "scroll conversation history"),
-        k(
-            "Ctrl-I / Ctrl-T",
-            "toggle inspector sidebar / switch curl ↔ Python",
-        ),
+        k("Ctrl-I", "toggle inspector sidebar"),
         Line::default(),
         Line::styled("Slash commands", bold()),
         k("/clear", "clear conversation history"),
@@ -1697,15 +1775,21 @@ fn draw_help_modal(f: &mut Frame, area: Rect, m: &Model) {
         ),
         k("/max-tokens <n>", "set max completion tokens"),
         k("/system <text>", "set system prompt (/system off to clear)"),
-        k("/copy", "copy curl snippet to clipboard"),
-        k("/key <grad_..>", "set API key for this playground session"),
-        k("/exit", "exit and print full curl + Python instructions"),
+    ];
+    if m.cfg.surface.supports("/copy") {
+        lines.push(k("/copy", "copy snippet (Ctrl-T switches curl and Python)"));
+    }
+    if m.cfg.surface.supports("/key") {
+        lines.push(k("/key <grad_..>", "set API key for this session"));
+    }
+    lines.extend([
+        k("/exit", "exit chat"),
         Line::default(),
         Line::styled(
             format!("Model: {}   (press Esc or Enter to close)", m.cfg.call_as),
             dim(),
         ),
-    ];
+    ]);
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -1878,6 +1962,7 @@ struct ParsedSseChunk {
     prompt_tokens: Option<u64>,
     completion_tokens: Option<u64>,
     done: bool,
+    finished: bool,
 }
 
 /// Parse one SSE `data: ...` payload line from an OpenAI-compatible chat completion stream.
@@ -1895,6 +1980,9 @@ fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
     let value: Value = serde_json::from_str(trimmed).ok()?;
     let mut out = ParsedSseChunk::default();
     if let Some(choice) = value.get("choices").and_then(|c| c.get(0)) {
+        out.finished = choice["finish_reason"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty());
         if let Some(delta) = choice.get("delta") {
             if let Some(c) = delta.get("content").and_then(Value::as_str) {
                 out.content.push_str(c);
@@ -1915,14 +2003,11 @@ fn parse_sse_data(payload: &str) -> Option<ParsedSseChunk> {
     Some(out)
 }
 
-type ChatLogin = std::sync::Arc<crate::oauth::InferenceSession>;
-
 struct ChatRequest {
-    oauth: Option<ChatLogin>,
+    auth: Option<InferenceAuth>,
     http: reqwest::Client,
     endpoint: String,
     chat_template_kwargs: Option<Value>,
-    auth_token: Option<String>,
     model: String,
     messages: Vec<Value>,
     temperature: f64,
@@ -1934,11 +2019,10 @@ struct ChatRequest {
 
 async fn run_chat_request(req_cfg: ChatRequest) {
     let ChatRequest {
-        oauth,
+        auth,
         http,
         endpoint,
         chat_template_kwargs,
-        auth_token,
         model,
         messages,
         temperature,
@@ -1947,8 +2031,12 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         gen_id,
         tx,
     } = req_cfg;
-    let auth_token = if let Some(login) = oauth.clone() {
-        match login.token().await {
+    let oauth = match &auth {
+        Some(InferenceAuth::Login(session)) => Some(session),
+        _ => None,
+    };
+    let auth_token = if let Some(auth) = &auth {
+        match auth.token().await {
             Ok(token) => Some(token),
             Err(err) => {
                 let error = match err.code.as_str() {
@@ -1971,7 +2059,7 @@ async fn run_chat_request(req_cfg: ChatRequest) {
             }
         }
     } else {
-        auth_token
+        None
     };
     let send_once = |stream: bool| {
         let mut body = json!({
@@ -2059,14 +2147,18 @@ async fn run_chat_request(req_cfg: ChatRequest) {
         let mut completion_tokens = None;
         let mut saw_done = false;
 
-        let handle_line = |line_bytes: &[u8],
-                           prompt_tokens: &mut Option<u64>,
-                           completion_tokens: &mut Option<u64>,
-                           saw_done: &mut bool| {
+        // Some endpoints close after finish_reason. Others send usage before
+        // [DONE], so keep reading through the finish chunk until EOF or [DONE].
+        let mut saw_finish = false;
+        let mut handle_line = |line_bytes: &[u8],
+                               prompt_tokens: &mut Option<u64>,
+                               completion_tokens: &mut Option<u64>,
+                               saw_done: &mut bool| {
             let line = String::from_utf8_lossy(line_bytes);
             let line = line.trim_end_matches('\r');
             if let Some(data) = line.strip_prefix("data:") {
                 if let Some(chunk) = parse_sse_data(data) {
+                    saw_finish |= chunk.finished;
                     if let Some(p) = chunk.prompt_tokens {
                         *prompt_tokens = Some(p);
                     }
@@ -2127,6 +2219,13 @@ async fn run_chat_request(req_cfg: ChatRequest) {
                     return;
                 }
             }
+        }
+        if !saw_done && !saw_finish {
+            let _ = tx.send(StreamEvent::Failed {
+                id: gen_id,
+                error: "Stream ended before completion. Use /retry.".into(),
+            });
+            return;
         }
         let _ = tx.send(StreamEvent::Done {
             id: gen_id,
@@ -2192,7 +2291,7 @@ fn format_http_error(status: u16, body: &str, oauth: bool) -> String {
     match status {
         401 | 403 if oauth => format!("{detail}\nHint: Use /retry to renew access. If denied again, check workspace permissions or run grad login."),
         401 | 403 => format!(
-            "{detail}\nHint: Inference requires a Gradiated API key (`grad_...`). Run `/key <your-key>` here, or press Esc to see curl/Python instructions."
+            "{detail}\nHint: Inference requires a Gradiated API key (`grad_...`). Run `/key <your-key>` here, or run grad login."
         ),
         503 => format!(
             "{detail}\nHint: Serving may still be warming up the adapter. Wait a moment and run `/retry`."
@@ -2251,16 +2350,47 @@ impl Drop for BracketedPasteGuard {
 
 /// Launch the interactive deploy playground on the alternate screen.
 /// Returns cleanly once the user presses `Esc` / `Ctrl-C` / `/exit`, restoring the terminal.
-pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<()> {
+pub async fn run(cfg: PlaygroundConfig) -> CliResult<()> {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| CliError::general("http_client_error", e.to_string()))?;
 
+    run_session(cfg, http, None).await
+}
+
+pub async fn run_session(
+    cfg: PlaygroundConfig,
+    http: reqwest::Client,
+    session: Option<crate::native::history::Session>,
+) -> CliResult {
     let mut term = Term::enter()?;
     let _paste_guard = BracketedPasteGuard::enter();
     let mut model = Model::new(cfg);
+    if let Some(history) = &session {
+        for message in &history.messages {
+            let content = message["content"].as_str().unwrap_or_default().to_owned();
+            let role = match message["role"].as_str() {
+                Some("user") => Role::User,
+                Some("assistant") => Role::Assistant,
+                Some("system") => {
+                    model.system_prompt = Some(content);
+                    continue;
+                }
+                _ => continue,
+            };
+            model.messages.push(ChatMessage {
+                role,
+                content,
+                reasoning: String::new(),
+                incomplete: false,
+                streaming: false,
+                stats: None,
+                tone: Tone::Plain,
+            });
+        }
+    }
 
     let (ev_tx, mut ev_rx) = unbounded_channel::<Event>();
     let (stream_tx, mut stream_rx) = unbounded_channel::<StreamEvent>();
@@ -2321,9 +2451,10 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                                 dirty = true;
                             }
                             Action::CopySnippet(tab) => {
+                                let Some(deployment)=model.cfg.surface.deployment() else {continue};
                                 let (label, snippet) = match tab {
-                                    SnippetTab::Curl => ("curl", model.cfg.curl.as_str()),
-                                    SnippetTab::Python => ("Python", model.cfg.python.as_str()),
+                                    SnippetTab::Curl => ("curl", deployment.curl.as_str()),
+                                    SnippetTab::Python => ("Python", deployment.python.as_str()),
                                 };
                                 if copy_to_clipboard(snippet) {
                                     model.set_toast(
@@ -2346,8 +2477,7 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                                     http: http.clone(),
                                     endpoint: model.cfg.endpoint.clone(),
                                     chat_template_kwargs: model.cfg.chat_template_kwargs.clone(),
-                                    oauth: if model.cfg.auth_is_api_key { None } else { oauth.clone() },
-                                    auth_token: model.cfg.auth_token.clone(),
+                                    auth: model.cfg.surface.auth().cloned(),
                                     model: model.cfg.call_as.clone(),
                                     messages: payload_messages,
                                     temperature: model.temperature,
@@ -2383,8 +2513,13 @@ pub async fn run(cfg: PlaygroundConfig, oauth: Option<ChatLogin>) -> CliResult<(
                     StreamEvent::Done { id, prompt_tokens, completion_tokens } => {
                         if model.active.as_ref().is_some_and(|a| a.id == id) {
                             active_task = None;
+                            model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
+                            if let Some(session)=&session {
+                                if let Err(e)=session.save(&model.transcript(true)){
+                                    model.push_notice(Tone::Bad,format!("Chat not saved. {}",e.message));
+                                }
+                            }
                         }
-                        model.finish_turn(id, prompt_tokens, completion_tokens, false, Instant::now());
                     }
                     StreamEvent::Failed { id, error } => {
                         if model.active.as_ref().is_some_and(|a| a.id == id) {
@@ -2446,17 +2581,18 @@ mod tests {
         PlaygroundConfig {
             served: "acme/yoda".into(),
             call_as: "acme/yoda".into(),
-            version: "2026-12-14-1".into(),
-            status: "production".into(),
-            artifact_id: "yoda@2026-12-14-1".into(),
-            format: "peft_lora".into(),
-            base_model: "qwen/qwen3.5-0.8b".into(),
             endpoint: "https://api.gradiated.com/v1/chat/completions".into(),
             chat_template_kwargs: None,
-            auth_token: Some("grad_test_key".into()),
-            auth_is_api_key: true,
-            curl: "curl https://api.gradiated.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -d '{\"model\":\"acme/yoda\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'".into(),
-            python: "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=\"https://api.gradiated.com/v1\", api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model=\"acme/yoda\", messages=[{\"role\": \"user\", \"content\": \"Hello\"}])\nprint(reply.choices[0].message.content)".into(),
+            surface: Surface::Deployment(Deployment {
+                auth: Some(InferenceAuth::ApiKey("grad_test_key".into())),
+                version: "2026-12-14-1".into(),
+                status: "production".into(),
+                artifact_id: "yoda@2026-12-14-1".into(),
+                format: "peft_lora".into(),
+                base_model: "qwen/qwen3.5-0.8b".into(),
+                curl: "curl https://api.gradiated.com/v1/chat/completions \\\n  -H \"Authorization: Bearer $GRADIATED_API_KEY\" \\\n  -d '{\"model\":\"acme/yoda\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'".into(),
+                python: "import os\nfrom openai import OpenAI\n\nclient = OpenAI(base_url=\"https://api.gradiated.com/v1\", api_key=os.environ[\"GRADIATED_API_KEY\"])\nreply = client.chat.completions.create(model=\"acme/yoda\", messages=[{\"role\": \"user\", \"content\": \"Hello\"}])\nprint(reply.choices[0].message.content)".into(),
+            }),
         }
     }
 
@@ -2557,6 +2693,50 @@ mod tests {
     }
 
     #[test]
+    fn chat_controls_follow_the_connection() {
+        let mut cfg = sample_config();
+        cfg.surface = Surface::Local;
+        let mut m = Model::new(cfg);
+        let screen = render_to_string(&m, 115, 31);
+        assert!(screen.contains("local"));
+        for hint in [
+            "Deployment",
+            "Quick use",
+            "Signed in",
+            "print copyable",
+            "deployed model",
+            "/copy",
+            "/key",
+        ] {
+            assert!(!screen.contains(hint), "{hint} should be absent: {screen}");
+        }
+        assert!(matches!(m.handle_slash_command("/copy"), Action::None));
+        m.handle_slash_command("/key fixture");
+        assert!(m.cfg.surface.auth().is_none());
+        assert!(!matching_slash_hints("/c", &m.cfg.surface).contains("/copy"));
+        m.cfg.surface = Surface::Cloud(InferenceAuth::ApiKey("fixture".into()));
+        assert!(matching_slash_hints("/k", &m.cfg.surface).contains("/key"));
+        assert!(!matching_slash_hints("/c", &m.cfg.surface).contains("/copy"));
+    }
+
+    #[test]
+    fn history_omits_interrupted_turns() {
+        let mut m = Model::new(sample_config());
+        let t = Instant::now();
+        for outcome in ["stop", "fail", "ok"] {
+            let id = m.start_turn(outcome.into(), t);
+            m.append_delta(id, "reply", "", t);
+            if outcome == "fail" {
+                m.fail_turn(id, "failure".into());
+            } else {
+                m.finish_turn(id, None, None, outcome == "stop", t);
+            }
+        }
+        let history = m.transcript(true);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["content"], "ok");
+    }
+    #[test]
     fn key_handling_starter_prompts_slash_commands_and_esc() {
         let mut m = Model::new(sample_config());
 
@@ -2594,6 +2774,78 @@ mod tests {
         // Esc closes help modal without exiting playground.
         assert_eq!(m.handle_key(key(KeyCode::Esc)), Action::None);
         assert!(!m.show_help);
+    }
+
+    async fn stream_ending(tail: &'static str) -> StreamEvent {
+        use axum::{http::HeaderMap, routing::post, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/chat",
+            post(move |headers: HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                let first =
+                    r#"data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}"#;
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("{first}\n\n{tail}"),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (tx, mut rx) = unbounded_channel();
+        run_chat_request(ChatRequest {
+            auth: Surface::Local.auth().cloned(),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            endpoint,
+            chat_template_kwargs: None,
+            model: "fixture".into(),
+            messages: vec![json!({"role":"user","content":"Hello"})],
+            temperature: 0.0,
+            max_tokens: 32,
+            try_stream: true,
+            gen_id: 1,
+            tx,
+        })
+        .await;
+        server.abort();
+        assert!(
+            matches!(rx.recv().await, Some(StreamEvent::Delta {content, ..}) if content == "partial")
+        );
+        let last = rx.recv().await.unwrap();
+        assert!(rx.recv().await.is_none());
+        last
+    }
+
+    #[tokio::test]
+    async fn truncated_local_stream_never_completes_a_turn() {
+        assert!(matches!(
+            stream_ending("").await,
+            StreamEvent::Failed { id: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn finish_reason_allows_clean_eof_and_preserves_trailing_usage() {
+        let finish = r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        assert!(matches!(
+            stream_ending(finish).await,
+            StreamEvent::Done { id: 1, .. }
+        ));
+        let with_usage = concat!(
+            r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"completion_tokens":12}}"#,
+            "\n\n",
+            "data: [DONE]\n\n"
+        );
+        assert!(matches!(
+            stream_ending(with_usage).await,
+            StreamEvent::Done {
+                completion_tokens: Some(12),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -2639,12 +2891,15 @@ mod tests {
         assert!(m.messages.is_empty());
 
         // /key updates auth token in-memory and marks it as API key.
-        m.cfg.auth_is_api_key = false;
-        m.cfg.auth_token = None;
+        let Surface::Deployment(d) = &mut m.cfg.surface else {
+            panic!("expected deployment")
+        };
+        d.auth = None;
         m.input.set("/key grad_new_session_key".into());
         assert_eq!(m.handle_key(key(KeyCode::Enter)), Action::None);
-        assert_eq!(m.cfg.auth_token.as_deref(), Some("grad_new_session_key"));
-        assert!(m.cfg.auth_is_api_key);
+        assert!(
+            matches!(m.cfg.surface.auth(), Some(InferenceAuth::ApiKey(key)) if key == "grad_new_session_key")
+        );
 
         // Ctrl-T switches Quick use sidebar between curl and Python.
         assert_eq!(m.snippet_tab, SnippetTab::Curl);

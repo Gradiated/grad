@@ -9,7 +9,6 @@ enum Operation {
     Status,
     Infer(Generation),
     Pull { model: String },
-    Recommend,
     Remove { model: String, yes: bool },
     Prune { yes: bool },
 }
@@ -51,9 +50,6 @@ async fn call<T: DeserializeOwned>(
             request.model.clone(),
             super::catalog::size(&request.model)?.parameter_billions,
         )]),
-        Operation::Recommend => super::catalog::ids()
-            .map(|id| Ok((id.to_owned(), super::catalog::size(id)?.parameter_billions)))
-            .collect::<CliResult<_>>()?,
         _ => BTreeMap::new(),
     };
     let request = Request {
@@ -90,7 +86,7 @@ pub(super) async fn installed(ctx: &Ctx) -> CliResult<BTreeSet<String>> {
     }
     call(ctx, Operation::Status, None).await
 }
-pub(super) async fn generate(
+pub(super) async fn legacy_generate(
     ctx: &Ctx,
     request: Generation,
     download: DownloadArgs,
@@ -105,15 +101,129 @@ pub(super) struct Report {
     details: BTreeMap<String, serde_json::Value>,
 }
 pub(super) async fn pull(ctx: &Ctx, model: String, download: DownloadArgs) -> CliResult<Report> {
-    call(ctx, Operation::Pull { model }, Some(download)).await
+    if legacy(&model, &download)? {
+        return call(ctx, Operation::Pull { model }, Some(download)).await;
+    }
+    let spec = crate::native::prepare(
+        ctx,
+        &crate::native::ModelRef::Catalog(model),
+        &download,
+        crate::native::Usage::Pull,
+    )
+    .await?;
+    let summary = format!(
+        "{} ({}) ready at {}",
+        spec.model,
+        spec.quant,
+        spec.path.display()
+    );
+    Ok(Report {
+        summary,
+        details: BTreeMap::from([
+            ("model".into(), spec.model.into()),
+            ("path".into(), spec.path.display().to_string().into()),
+            ("quantization".into(), spec.quant.into()),
+        ]),
+    })
 }
-pub(super) async fn recommend(ctx: &Ctx) -> CliResult<Report> {
-    call(ctx, Operation::Recommend, None).await
+pub(super) async fn recommend(_ctx: &Ctx) -> CliResult<Report> {
+    let state = crate::native::snapshot().await;
+    let available = state.available;
+    let mut rows = Vec::new();
+    let mut lines =
+        vec!["Estimated memory including context (8192 tokens unless already loaded)".to_string()];
+    for id in super::catalog::ids() {
+        let plan = state.recommend(id, crate::native::Usage::Text, &DownloadArgs::default())?;
+        let (q, bytes, fits) = (plan.quant, plan.bytes, plan.fits);
+        let label = match fits {
+            Some(true) => "fits",
+            Some(false) => "too large",
+            None => "unknown",
+        };
+        lines.push(format!("{id}  {q}  {:.1} GB  {label}", bytes as f64 / 1e9));
+        rows.push(
+            serde_json::json!({"model":id,"estimated_bytes":bytes,"context":plan.context,"fits":fits,"quantization":q}),
+        );
+    }
+    Ok(Report {
+        summary: lines.join("\n"),
+        details: BTreeMap::from([
+            ("memory_bytes".into(), available.into()),
+            ("models".into(), rows.into()),
+            (
+                "device".into(),
+                if cfg!(target_os = "macos") {
+                    "metal"
+                } else {
+                    "cpu"
+                }
+                .into(),
+            ),
+        ]),
+    })
 }
 pub(super) async fn cleanup(ctx: &Ctx, model: Option<String>, yes: bool) -> CliResult<Report> {
-    let op = match model {
-        Some(model) => Operation::Remove { model, yes },
-        None => Operation::Prune { yes },
+    let root = cache_root()?;
+    let legacy = model
+        .as_ref()
+        .map_or_else(|| root.is_dir(), |id| root.join(id).is_dir());
+    let report = if legacy {
+        let op = match &model {
+            Some(id) => Operation::Remove {
+                model: id.clone(),
+                yes,
+            },
+            None => Operation::Prune { yes },
+        };
+        Some(call::<Report>(ctx, op, None).await?)
+    } else {
+        None
     };
-    call(ctx, op, None).await
+    let paths = crate::native::assets::cleanup(model.as_deref(), yes)?;
+    let Some(mut report) = report else {
+        return Ok(Report {
+            summary: format!(
+                "{} {} local files",
+                if yes {
+                    "Removed"
+                } else {
+                    "Preview (repeat with --yes to remove)"
+                },
+                paths.len()
+            ),
+            details: BTreeMap::from([
+                ("paths".into(), serde_json::json!(paths)),
+                ("applied".into(), yes.into()),
+            ]),
+        });
+    };
+    if let Some(existing) = report
+        .details
+        .get_mut("paths")
+        .and_then(|v| v.as_array_mut())
+    {
+        existing.extend(paths.iter().map(|p| serde_json::json!(p)));
+    }
+    if !paths.is_empty() {
+        report
+            .summary
+            .push_str(&format!(" and {} native files", paths.len()))
+    }
+    Ok(report)
+}
+
+pub(super) fn legacy(model: &str, opts: &DownloadArgs) -> CliResult<bool> {
+    if !super::catalog::ids().any(|id| id == model)
+        || opts.context.is_some()
+        || matches!(
+            opts.quantization,
+            Some(crate::cli::Quantization::Q4 | crate::cli::Quantization::Q8)
+        )
+    {
+        return Ok(false);
+    }
+    Ok(!crate::native::assets::supported()
+        || (opts.offline
+            && !crate::native::assets::cached(model)
+            && cache_root()?.join(model).join("current.json").is_file()))
 }

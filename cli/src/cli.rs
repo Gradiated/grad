@@ -29,6 +29,11 @@ pub const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "papers",
             "train",
             "infer",
+            "chat",
+            "launch",
+            "ps",
+            "stop",
+            "logs",
             "capabilities",
             "target",
             "serve",
@@ -360,6 +365,40 @@ Credentials are written to $XDG_CONFIG_HOME/gradiated/config.json (mode 0600).")
 
     /// Generate one answer from a catalog model (prompt argument or piped stdin)
     Infer(InferArgs),
+    /// Chat with a local or hosted model, or resume a conversation
+    Chat(ChatArgs),
+    /// Show active local models and the loopback endpoint
+    Ps,
+    /// Stop one local model or all local models
+    Stop {
+        /// Running model ID or GGUF path
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        model: Option<String>,
+        /// Stop every local model
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show recent local model lifecycle events
+    Logs {
+        /// Filter by model ID or GGUF path
+        model: Option<String>,
+    },
+    /// Start a coding agent with a temporary Grad connection
+    Launch {
+        /// Installed coding agent to start
+        #[arg(value_enum)]
+        agent: CodingAgent,
+        /// Model ID or local GGUF path
+        #[arg(long)]
+        model: String,
+        #[command(flatten)]
+        target: TargetArgs,
+        #[command(flatten)]
+        download: DownloadArgs,
+        /// Arguments passed through to the agent after --
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Show or change the default inference target without logging out
     Target {
         /// Persist this target for future inference
@@ -443,10 +482,15 @@ Examples:
 -f takes the flat YAML written by `grad runs get RUN --yaml`; flags override it.
 --wait streams live metrics and prints the results and next commands.")]
     Train(Box<TrainArgs>),
-    /// Serve a local Grad bundle on loopback at /v1/chat/completions
+    /// Serve models on a shared loopback API or run a local Grad bundle
     Serve {
-        /// Local .grad.tar.gz artifact
+        /// Model ID, local GGUF, or .grad.tar.gz artifact
         bundle: PathBuf,
+        /// Keep serving after this command exits
+        #[arg(long)]
+        detach: bool,
+        #[command(flatten)]
+        download: DownloadArgs,
         /// Listen on this loopback port
         #[arg(long, default_value_t = 8000)]
         port: u16,
@@ -982,8 +1026,14 @@ pub struct TargetArgs {
     pub cloud: bool,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 pub struct DownloadArgs {
+    /// Local weights (auto selects the best fit)
+    #[arg(long, value_enum)]
+    pub quantization: Option<Quantization>,
+    /// Local context window in tokens
+    #[arg(long, value_parser=clap::value_parser!(u32).range(512..=262144))]
+    pub context: Option<u32>,
     /// Only use installed dependencies and weights
     #[arg(long)]
     pub offline: bool,
@@ -3352,4 +3402,40 @@ pub enum ToolFormat {
     Json,
     Table,
     Csv,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum Quantization {
+    Auto,
+    Q4,
+    Q8,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+pub enum CodingAgent {
+    Codex,
+    Claude,
+    Opencode,
+}
+
+#[derive(Args, Debug)]
+pub struct ChatArgs {
+    /// Model ID or local GGUF path
+    pub model: Option<String>,
+    /// Resume by ID or continue the most recent chat
+    #[arg(long,num_args=0..=1,default_missing_value="latest", conflicts_with_all=["ephemeral","model","list"])]
+    pub resume: Option<String>,
+    /// List saved chats
+    #[arg(long, conflicts_with_all=["model","ephemeral"])]
+    pub list: bool,
+    /// Filter saved chats by message text
+    #[arg(long, requires = "list")]
+    pub search: Option<String>,
+    /// Keep this conversation out of history
+    #[arg(long)]
+    pub ephemeral: bool,
+    #[command(flatten)]
+    pub target: TargetArgs,
+    #[command(flatten)]
+    pub download: DownloadArgs,
 }

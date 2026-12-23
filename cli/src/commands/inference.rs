@@ -1,14 +1,21 @@
 //! CLI orchestration for the inference catalog and one-shot generation.
+mod bridge;
 mod catalog;
 mod cloud;
+mod connection;
 mod local;
+mod sessions;
 pub(crate) mod target;
 
 use super::{auth, data, Ctx};
 use crate::cli::{DownloadArgs, InferArgs, ModelsCmd, TargetArgs};
+use crate::native::{ModelRef, Usage};
 use crate::output::{CliError, CliResult};
 use catalog::canonical;
+use connection::Route;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+pub use sessions::{chat, launch, serve};
 use std::io::{IsTerminal, Read};
 use target::Target;
 
@@ -66,17 +73,51 @@ pub async fn models(ctx: &Ctx, action: ModelsCmd) -> CliResult {
     ctx.out.line(&report.summary);
     ctx.out.done(&report)
 }
+fn model_ref(raw: &str) -> CliResult<ModelRef> {
+    match ModelRef::file(raw)? {
+        Some(file) => Ok(file),
+        None => Ok(ModelRef::Catalog(canonical(raw)?)),
+    }
+}
+
 pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
-    let model = canonical(&args.model)?;
+    let model = model_ref(&args.model)?;
     if !(0.0..=2.0).contains(&args.temperature) {
         return Err(CliError::usage("Temperature must be between 0 and 2"));
     }
-    let target = target::current(ctx, &args.target)?;
-    if target == Target::Cloud && (args.download.offline || args.download.max_download_gb.is_some())
-    {
-        return Err(CliError::usage("Local download options require --local"));
-    }
-    let prompt = match args.prompt {
+    let target = target::current(ctx, &args.target)?.generation()?;
+    let route = Route::resolve(target, &model, &args.download)?;
+    let prompt = read_prompt(args.prompt).await?;
+    let answer = if target == Target::Local && local::legacy(model.id(), &args.download)? {
+        local::legacy_generate(
+            ctx,
+            Generation {
+                model: model.id().to_owned(),
+                prompt,
+                temperature: args.temperature,
+                max_tokens: args.max_tokens,
+            },
+            args.download,
+        )
+        .await?
+    } else {
+        let body = json!({
+            "messages":[{"role":"user","content":prompt}],
+            "temperature":args.temperature,
+            "max_tokens":args.max_tokens,
+        });
+        route
+            .run(ctx, Usage::Text, async |connection| {
+                connection.complete(model.id(), body).await
+            })
+            .await?
+    };
+    ctx.out.line(&answer.text);
+    ctx.out.done(&answer)
+}
+
+async fn read_prompt(input: Option<String>) -> CliResult<String> {
+    let prompt = match input {
         Some(p) => p,
         None if std::io::stdin().is_terminal() => {
             return Err(CliError::usage(
@@ -101,21 +142,5 @@ pub async fn infer(ctx: &Ctx, args: InferArgs) -> CliResult {
     if prompt.trim().is_empty() || prompt.len() > 4_194_304 {
         return Err(CliError::usage("Provide a non-empty prompt up to 4 MiB"));
     }
-    let request = Generation {
-        model,
-        prompt,
-        temperature: args.temperature,
-        max_tokens: args.max_tokens,
-    };
-    let answer = match target {
-        Target::Local => local::generate(ctx, request, args.download).await?,
-        Target::Cloud => cloud::generate(ctx, &request).await?,
-        Target::Server => {
-            return Err(CliError::usage(
-                "Server profiles require --local or --cloud",
-            ))
-        }
-    };
-    ctx.out.line(&answer.text);
-    ctx.out.done(&answer)
+    Ok(prompt)
 }

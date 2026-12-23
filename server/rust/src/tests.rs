@@ -449,6 +449,24 @@ async fn published_contract_matches_the_native_routes() {
             .keys()
             .filter(|s| matches!(s.as_str(), "get" | "post" | "put" | "delete" | "patch"))
         {
+            // The CLI's inference listener owns these operations. The
+            // authenticated training server must never serve them.
+            let operation = &item[method];
+            if operation["servers"][0]["url"] == "http://127.0.0.1:{port}" {
+                assert!(matches!(
+                    (method.as_str(), path.as_str()),
+                    ("get", "/health" | "/v1/models")
+                        | (
+                            "post",
+                            "/v1/chat/completions" | "/v1/messages" | "/v1/responses"
+                        )
+                ));
+                assert_eq!(operation["security"], serde_json::json!([]));
+                assert!(!allowed
+                    .split(',')
+                    .any(|m| m.trim().eq_ignore_ascii_case(method)));
+                continue;
+            }
             assert!(
                 allowed
                     .split(',')

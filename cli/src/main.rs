@@ -8,6 +8,7 @@ mod direct;
 mod docs;
 mod download;
 mod local;
+mod native;
 mod oauth;
 mod output;
 mod telemetry;
@@ -51,13 +52,23 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
             action: cli::BenchmarksCmd::Pull(a),
         } => library::pull(ctx, library::Resource::Benchmark, a),
         Command::Envs { action } => envs::envs(ctx, action).await,
-        Command::Serve { bundle, port } => {
-            direct::run(
-                ctx,
-                serde_json::json!({"action":"serve","bundle":bundle,"port":port}),
-            )
-            .await
-        }
+        Command::Chat(a) => inference::chat(ctx, a).await,
+        Command::Launch {
+            agent,
+            model,
+            target,
+            download,
+            args,
+        } => inference::launch(ctx, agent, model, target, download, args).await,
+        Command::Ps => native::status(ctx, None, false).await,
+        Command::Stop { model, all } => native::status(ctx, model, all).await,
+        Command::Logs { model } => native::logs(ctx, model),
+        Command::Serve {
+            bundle,
+            port,
+            detach,
+            download,
+        } => inference::serve(ctx, bundle, port, detach, download).await,
         Command::Train(a) => train::train(ctx, *a).await,
         Command::Runs { action } => train::runs(ctx, action).await,
         Command::Eval(a) => eval::eval(ctx, *a).await,
@@ -100,6 +111,11 @@ async fn dispatch(cli: Cli, ctx: &Ctx) -> CliResult {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    #[cfg(unix)]
+    if argv.len() == 2 && argv[1] == "__inference_manager" {
+        telemetry::close_inherited_fds();
+        return native::daemon();
+    }
     if argv.len() == 2 && argv[1] == "__telemetry-send" {
         telemetry::close_inherited_fds();
         if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -244,6 +260,9 @@ async fn main_cli(argv: Vec<String>) -> ExitCode {
     let download_command = matches!(
         cli.command,
         Command::Infer(_)
+            | Command::Chat(_)
+            | Command::Launch { .. }
+            | Command::Serve { .. }
             | Command::Models {
                 action: cli::ModelsCmd::Pull { .. }
             }
@@ -320,6 +339,9 @@ async fn run_command(cli: Cli, ctx: &Ctx) -> CliResult {
             _ = interrupt.recv() => Signal::INT,
             _ = terminate.recv() => Signal::TERM,
         };
+        if signal == Signal::INT && ctx.child_handles_interrupt() {
+            continue;
+        }
         if ctx.shutdown.send(signal).is_err() {
             if signal == Signal::TERM {
                 return Err(CliError::silent_exit(143));

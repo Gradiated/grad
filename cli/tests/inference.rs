@@ -2,13 +2,19 @@ use serde_json::Value;
 use std::process::Command;
 use tempfile::TempDir;
 
-fn grad(home: &TempDir) -> Command {
+fn isolated_grad(home: &TempDir) -> Command {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("grad"));
     cmd.env_clear()
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", home.path())
-        .env("GRAD_TELEMETRY_DISABLED", "1")
-        .arg("--json");
+        .env("GRAD_TELEMETRY_DISABLED", "1");
+    cmd
+}
+
+fn grad(home: &TempDir) -> Command {
+    let mut cmd = isolated_grad(home);
+    cmd.arg("--json");
     cmd
 }
 fn result(cmd: &mut Command, args: &[&str]) -> Value {
@@ -313,11 +319,7 @@ fn scoped_recipe_filters_follow_training_aliases() {
 #[test]
 fn noninteractive_failure_is_json_lines_without_json_flag() {
     let h = TempDir::new().unwrap();
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("grad"))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", h.path())
-        .env("GRAD_TELEMETRY_DISABLED", "1")
+    let out = isolated_grad(&h)
         .env("GRAD_TRAINER_PYTHON", "python3")
         .args([
             "models",
@@ -349,4 +351,494 @@ fn cloud_v1_profile_keeps_its_own_credentials() {
     std::fs::write(dir.join("config.json"),r#"{"profiles":{"default":{},"team":{"base_url":"https://api.gradiated.com/v1/","api_key":"fixture"}},"default_profile":"team"}"#).unwrap();
     let selected = result(&mut grad(&h), &["target", "cloud"]);
     assert_eq!(selected["data"]["target"], "cloud");
+}
+
+#[test]
+fn native_catalog_is_readable_without_python() {
+    let h = TempDir::new().unwrap();
+    let data = result(grad(&h).env("PATH", ""), &["models", "recommend"]);
+    let models = data["data"]["models"].as_array().unwrap();
+    assert!(!models.is_empty());
+    for row in models {
+        let id = row["model"].as_str().unwrap();
+        let catalog = result(&mut grad(&h), &["models", "get", id, "--local"]);
+        for q in ["q4", "q8"] {
+            assert!(
+                catalog["data"]["quantizations"][q]["bytes"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+struct StopWorkers<'a>(&'a TempDir);
+#[cfg(unix)]
+impl Drop for StopWorkers<'_> {
+    fn drop(&mut self) {
+        let _ = grad(self.0).args(["stop", "--all"]).output();
+    }
+}
+
+#[cfg(unix)]
+fn fake_worker(home: &TempDir) -> std::path::PathBuf {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let worker = home.path().join("llama-server");
+    fs::write(&worker,r#"#!/usr/bin/env python3
+import sys,socketserver,http.server,json,os,pathlib,time
+weights=pathlib.Path(sys.argv[sys.argv.index('-m')+1])
+if weights.name=='slow.gguf':
+ gate=weights.with_suffix('.waiting')
+ gate.touch()
+ deadline=time.monotonic()+10
+ while gate.exists():
+  if time.monotonic()>deadline: sys.exit(1)
+  time.sleep(0.02)
+revision=weights.read_text() if weights.name=='revision.gguf' else None
+if sys.argv[sys.argv.index('--alias')+1].endswith('.grad.tar.gz'):
+ assert os.environ.get('HIP_VISIBLE_DEVICES')=='2'
+ assert os.environ.get('GGML_TEST')=='fixture'
+ assert 'GRAD_API_KEY' not in os.environ
+ if sys.platform.startswith("linux"):
+  assert '/extra/libs' in os.environ['LD_LIBRARY_PATH'].split(':')
+class Handler(http.server.BaseHTTPRequestHandler):
+ def do_GET(self):
+  self.send_response(200)
+  self.end_headers()
+ def do_POST(self):
+  req=json.loads(self.rfile.read(int(self.headers['content-length'])))
+  self.send_response(200)
+  self.end_headers()
+  msg={'role':'assistant','content':revision or str(len(req['messages']))}
+  self.wfile.write(json.dumps({'model':req['model'],'object':'chat.completion','id':'chatcmpl-fixture','created':1,'choices':[{'index':0,'message':msg,'finish_reason':'stop'}],'usage':{'prompt_tokens':3,'completion_tokens':1,'total_tokens':4}}).encode())
+ def log_message(self,*args): pass
+socketserver.UnixStreamServer(sys.argv[sys.argv.index('--host')+1],Handler).serve_forever()
+"#).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    worker
+}
+
+#[cfg(unix)]
+#[test]
+fn converted_bundle_reuses_active_quantization_and_custom_worker_environment() {
+    use sha2::{Digest, Sha256};
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let bundle = home.path().join("adapter.grad.tar.gz");
+    std::fs::write(&bundle, b"fixture").unwrap();
+    let model = bundle.to_str().unwrap();
+    let digest = hex::encode(Sha256::digest(b"fixture"));
+    let dir = home
+        .path()
+        .join(".local/share/gradiated/local/inference-v2/bundles")
+        .join(format!("{digest}-q8_0"));
+    let run = |args: &[&str]| {
+        result(
+            grad(&home)
+                .env("GRAD_LLAMA_SERVER", &worker)
+                .env("GRAD_API_KEY", "fixture")
+                .env("GGML_TEST", "fixture")
+                .env("LD_LIBRARY_PATH", "/extra/libs")
+                .env("HIP_VISIBLE_DEVICES", "2"),
+            args,
+        )
+    };
+    assert_eq!(run(&["ps"])["ok"], true);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.gguf"), b"fixture").unwrap();
+    let first = run(&[
+        "infer",
+        model,
+        "hello",
+        "--local",
+        "--offline",
+        "--quantization",
+        "q8",
+    ]);
+    assert_eq!(first["ok"], true);
+    let ps = run(&["ps"]);
+    assert_eq!(ps["data"][0]["quantization"], "q8_0");
+    assert_eq!(
+        result(
+            grad(&home)
+                .env("GRAD_LLAMA_SERVER", &worker)
+                .env_remove("HIP_VISIBLE_DEVICES")
+                .env_remove("GGML_TEST")
+                .env("LD_LIBRARY_PATH", "/other/libs"),
+            &["infer", model, "again", "--local", "--offline"]
+        )["ok"],
+        true
+    );
+    assert_eq!(ps, run(&["ps"]));
+    assert_eq!(run(&["stop", "--all"])["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn launched_clients_can_only_call_the_selected_model_with_the_session_key() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let model = home.path().canonicalize().unwrap().join("private.gguf");
+    let blob = home.path().join("blob");
+    fs::write(&blob, "fixture").unwrap();
+    std::os::unix::fs::symlink(&blob, &model).unwrap();
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    assert_eq!(
+        run(&[
+            "infer",
+            model.to_str().unwrap(),
+            "test",
+            "--local",
+            "--offline"
+        ])["ok"],
+        true
+    );
+    let initial = run(&["ps"]);
+    assert_eq!(initial["data"][0]["context"], 8192);
+    let mut agent_pid = None;
+    let path = std::env::join_paths(
+        std::iter::once(home.path().to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for agent in ["codex", "claude", "opencode"] {
+        let executable = home.path().join(agent);
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
+import json, os, re, sys, urllib.error, urllib.request
+
+env = os.environ
+assert not {"GRAD_API_KEY", "GRADIATED_API_KEY", "GRADIATED_TOKEN"} & env.keys()
+agent = os.path.basename(sys.argv[0])
+model = sys.argv[sys.argv.index("--model") + 1]
+body = {"messages": [{"role": "user", "content": "test"}], "max_tokens": 8}
+if agent == "codex":
+    url = re.search(r'base_url = "([^"]+)"', " ".join(sys.argv))[1] + "/responses"
+    key = env["GRAD_SESSION_TOKEN"]
+    body = {"input": "test"}
+elif agent == "claude":
+    assert "ANTHROPIC_API_KEY" not in env
+    url = env["ANTHROPIC_BASE_URL"] + "/v1/messages"
+    key = env["ANTHROPIC_AUTH_TOKEN"]
+else:
+    config = json.loads(env["OPENCODE_CONFIG_CONTENT"])["provider"]["grad"]
+    model = model.split("/", 1)[1]
+    assert model in config["models"]
+    url = config["options"]["baseURL"] + "/chat/completions"
+    key = config["options"]["apiKey"]
+assert url.startswith("http://127.0.0.1:") and key and key != "fixture"
+for selected, token, expected in [(model, "wrong", 403), ("other", key, 403), (model, key, 200)]:
+    data = json.dumps(dict(body, model=selected)).encode()
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=10) as res:
+            assert res.status == expected and json.load(res)["model"] == model
+    except urllib.error.HTTPError as error:
+        assert error.code == expected
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = grad(&home)
+            .env("PATH", &path)
+            .env("GRAD_API_KEY", "fixture")
+            .env("GRADIATED_API_KEY", "fixture")
+            .env("GRADIATED_TOKEN", "fixture")
+            .env("ANTHROPIC_API_KEY", "fixture")
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .args(["launch", agent, "--local", "--offline", "--model"])
+            .arg(&model)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{agent}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let current = run(&["ps"]);
+        let workers = current["data"].as_array().unwrap();
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0]["model"], model.to_str().unwrap());
+        assert_eq!(workers[0]["context"], 32768);
+        let pid = workers[0]["pid"].as_u64().unwrap();
+        assert_ne!(initial["data"][0]["pid"], pid);
+        assert_eq!(pid, *agent_pid.get_or_insert(pid));
+    }
+    assert_eq!(result(&mut grad(&home), &["stop", "--all"])["ok"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn occupied_port_preserves_the_idle_worker_before_reload() {
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let model = home.path().join("idle.gguf");
+    std::fs::write(&model, "weights").unwrap();
+    let id = model.to_str().unwrap();
+    assert_eq!(
+        run(&["infer", id, "prompt", "--local", "--offline"])["ok"],
+        true
+    );
+    let before = run(&["ps"]);
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = occupied.local_addr().unwrap().port().to_string();
+    let serve = || {
+        run(&[
+            "serve",
+            id,
+            "--detach",
+            "--offline",
+            "--context",
+            "4096",
+            "--port",
+            &port,
+        ])
+    };
+    assert!(serve()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("127.0.0.1:{port}")));
+    assert_eq!(run(&["ps"]), before);
+    drop(occupied);
+    assert_eq!(serve()["ok"], true);
+    assert_eq!(run(&["ps"])["data"][0]["context"], 4096);
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_gguf_refreshes_idle_workers_but_preserves_served_models() {
+    use std::fs;
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let model = home.path().join("revision.gguf");
+    let id = model.to_str().unwrap();
+    let replace = |value: &str| {
+        let next = home.path().join("new");
+        fs::write(&next, value).unwrap();
+        fs::rename(next, &model).unwrap();
+    };
+    let infer = || run(&["infer", id, "test", "--local", "--offline"]);
+    replace("v1");
+    assert_eq!(infer()["data"]["text"], "v1");
+    replace("v2");
+    assert_eq!(infer()["data"]["text"], "v2");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    assert_eq!(
+        run(&["serve", id, "--detach", "--offline", "--port", &port])["ok"],
+        true
+    );
+    let serving = run(&["ps"]);
+    // Some sync tools restore mtime after an in-place, same-size rewrite.
+    let modified = model.metadata().unwrap().modified().unwrap();
+    fs::write(&model, "v3").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&model)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert!(infer()["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("in use"));
+    assert_eq!(run(&["ps"]), serving);
+    assert_eq!(run(&["stop", id])["ok"], true);
+    assert_eq!(infer()["data"]["text"], "v3");
+}
+
+#[cfg(unix)]
+#[test]
+fn warm_inference_and_serve_can_finish_during_a_private_cold_start() {
+    use std::{
+        fs, thread,
+        time::{Duration, Instant},
+    };
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let warm = home.path().join("warm.gguf");
+    let slow = home.path().join("slow.gguf");
+    for path in [&warm, &slow] {
+        fs::write(path, "fixture").unwrap();
+    }
+    let infer = |model: &std::path::Path| {
+        let mut cmd = grad(&home);
+        cmd.env("GRAD_LLAMA_SERVER", &worker)
+            .arg("infer")
+            .arg(model)
+            .args(["test", "--local", "--offline"]);
+        cmd
+    };
+    assert!(infer(&warm).output().unwrap().status.success());
+    let mut pending = infer(&slow)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let gate = slow.with_extension("waiting");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !gate.exists() {
+        assert!(Instant::now() < deadline, "second worker never started");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The slow worker can't become ready until this request returns.
+    let response = infer(&warm).output().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let served = result(
+        grad(&home).env("GRAD_LLAMA_SERVER", &worker),
+        &[
+            "serve",
+            warm.to_str().unwrap(),
+            "--offline",
+            "--detach",
+            "--port",
+            &port,
+        ],
+    );
+    assert_eq!(served["ok"], true);
+    fs::remove_file(gate).unwrap();
+    let status = pending.wait().unwrap();
+    assert!(response.status.success() && status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn native_manager_isolates_private_workers_and_resumes_history() {
+    use std::{fs, io::Write, process::Stdio};
+    let home = TempDir::new().unwrap();
+    let worker = fake_worker(&home);
+    let _stop = StopWorkers(&home);
+    let model = home.path().join("a.gguf");
+    let other = home.path().join("b.gguf");
+    fs::write(&model, "fixture").unwrap();
+    let blob = home.path().join("blob");
+    fs::write(&blob, "fixture").unwrap();
+    std::os::unix::fs::symlink(&blob, &other).unwrap();
+    let id = model.canonicalize().unwrap().display().to_string();
+    let private = other.display().to_string();
+    let run = |args: &[&str]| result(grad(&home).env("GRAD_LLAMA_SERVER", &worker), args);
+    let chat = |args: &[&str]| {
+        let mut child = grad(&home)
+            .env("GRAD_LLAMA_SERVER", &worker)
+            .arg("chat")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"unique phrase")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"].clone()
+    };
+    let first = chat(&[&private, "--offline"]);
+    assert_eq!(first["text"], "1");
+    assert_eq!(chat(&["--resume", "latest"])["text"], "3");
+    assert!(chat(&[&private, "--ephemeral"])["id"].is_null());
+    assert_eq!(
+        run(&["chat", "--list", "--search", "unique"])["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(run(&["chat", "--resume", "latest", "--cloud"])["ok"], false);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let alias = home.path().join("alias.gguf");
+    std::os::unix::fs::symlink(&model, &alias).unwrap();
+    let args = [
+        "serve",
+        alias.to_str().unwrap(),
+        "--quantization",
+        "auto",
+        "--port",
+        &port,
+        "--detach",
+        "--offline",
+    ];
+    assert_eq!(run(&args)["ok"], true);
+    let ps = run(&["ps"]);
+    assert_eq!(run(&["stop", " "])["ok"], false);
+    assert_eq!(run(&["stop", ""])["ok"], false);
+    assert_eq!(
+        run(&["chat", "--list", "--search", "assistant"])["data"],
+        serde_json::json!([])
+    );
+    assert_eq!(ps["data"].as_array().unwrap().len(), 2);
+    assert_eq!(run(&args)["ok"], true);
+    assert_eq!(ps, run(&["ps"]));
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let c=reqwest::Client::builder().no_proxy().build().unwrap();
+        let base=format!("http://127.0.0.1:{port}");
+        let models=c.get(format!("{base}/v1/models")).send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(models["data"].as_array().unwrap().len(),1);
+        assert_eq!(models["data"][0]["id"],id);
+        assert_eq!(c.post(format!("{base}/control")).send().await.unwrap().status(),404);
+        assert_eq!(c.get(format!("{base}/health")).header("origin","https://example.com").send().await.unwrap().status(),403);
+        for path in ["messages","chat/completions","responses"]{
+            let mut body=serde_json::json!({"model":id,"max_tokens":8,"messages":[{"role":"user","content":"test"}]});
+            if path=="responses"{body=serde_json::json!({"model":id,"input":"test"})}
+            let url=format!("{base}/v1/{path}");
+            assert_eq!(c.post(&url).json(&body).send().await.unwrap().status(),200);
+            body["model"]=private.clone().into();
+            assert_eq!(c.post(&url).json(&body).send().await.unwrap().status(),404);
+        }
+    });
+    assert_eq!(run(&["stop", &id])["ok"], true);
+    assert_eq!(run(&["stop", "--all"])["data"], serde_json::json!([]));
+    assert!(!run(&["logs"]).to_string().contains("unique phrase"));
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_bundle_keeps_legacy_server_with_converter_installed() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = TempDir::new().unwrap();
+    let script = home.path().join("python");
+    fs::write(&script,"#!/bin/sh\nread -r request || :\ncase \"$request\" in *serve*) exit 0;; *) exit 1;; esac\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(&script, home.path().join("convert_hf_to_gguf.py")).unwrap();
+    let bundle = home.path().join("test.grad.tar.gz");
+    fs::write(&bundle, "test").unwrap();
+    let out = grad(&home)
+        .env("PATH", home.path())
+        .env("GRAD_TRAINER_PYTHON", &script)
+        .arg("serve")
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

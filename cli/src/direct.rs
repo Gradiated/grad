@@ -82,6 +82,16 @@ async fn invoke(ctx: &Ctx, request: &Value, mode: Runtime) -> CliResult<Option<V
     invoke_runtime(ctx, request, mode, None).await
 }
 
+pub(crate) async fn export_for_inference(
+    ctx: &Ctx,
+    mut request: Value,
+    quantizer: &Path,
+) -> CliResult {
+    request["quantizer_dir"] = json!(quantizer.parent());
+    invoke(ctx, &request, Runtime::Standard).await?;
+    Ok(())
+}
+
 pub(crate) async fn invoke_runtime(
     ctx: &Ctx,
     request: &Value,
@@ -113,7 +123,14 @@ pub(crate) async fn invoke_runtime(
     // uv prepends its own interpreter to PATH. External conversion tools need
     // the caller's Python environment, including any installed dependencies.
     if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("GRAD_TOOL_PATH", path);
+        let mut tools = std::env::split_paths(&path).collect::<Vec<_>>();
+        if let Some(dir) = request["quantizer_dir"].as_str() {
+            tools.push(dir.into());
+        }
+        cmd.env(
+            "GRAD_TOOL_PATH",
+            std::env::join_paths(tools).map_err(|_| CliError::usage("Invalid tool path"))?,
+        );
     }
     if progress.is_some() {
         cmd.stderr(Stdio::piped())

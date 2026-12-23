@@ -1,0 +1,161 @@
+//! Byte budgets used by both planning and final worker admission.
+use super::{err, CliResult};
+pub fn estimate(bytes: u64, context: u32) -> u64 {
+    bytes.saturating_add(512 * 1024 * 1024 + u64::from(context) * 65536)
+}
+
+pub fn fits(required: u64, available: u64) -> bool {
+    available == 0 || required <= available.saturating_mul(9) / 10
+}
+pub fn check(required: u64, available: u64) -> CliResult {
+    if fits(required, available) {
+        Ok(())
+    } else {
+        Err(err(format!("Insufficient memory. Estimated {required} bytes with {available} available. Stop another model or reduce context or quantization.")))
+    }
+}
+fn host_budget(host: u64, reserved: u64) -> u64 {
+    if host == 0 {
+        0
+    } else {
+        host.saturating_sub(reserved).max(1)
+    }
+}
+
+pub(super) fn available_memory(reserved: u64) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        static RAM: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                .unwrap_or_default()
+        });
+        host_budget(*RAM, reserved)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        linux_budget(reserved)
+    }
+}
+#[cfg(not(target_os = "macos"))]
+fn linux_budget(reserved: u64) -> u64 {
+    use std::{fs, path::Path};
+    let linux = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let host = linux
+        .lines()
+        .find(|l| l.starts_with("MemAvailable:"))
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .unwrap_or_default()
+        * 1024;
+    let root = Path::new("/sys/fs/cgroup");
+    let group = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let relative = group
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .unwrap_or("");
+    // MemAvailable includes reclaimable mappings. A cgroup's working set
+    // already includes active weights, so reserve them only on the host side.
+    let mut budget = host_budget(host, reserved);
+    // A nested cgroup can share a tighter parent limit with sibling workers.
+    for path in Path::new(relative).ancestors() {
+        if !path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        let dir = root.join(path);
+        let read = |name: &str| {
+            fs::read_to_string(dir.join(name))
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
+        if let Some(cap) = read("memory.max") {
+            let used = read("memory.current").map(|current| {
+                let stats = fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+                working_set(current, &stats, reserved)
+            });
+            budget = headroom(budget, Some(cap), used);
+        }
+    }
+    budget
+}
+// A just-downloaded GGUF is already charged to memory.current. Discount
+// clean inactive file pages that the kernel can reclaim under pressure.
+#[cfg(any(test, not(target_os = "macos")))]
+fn working_set(current: u64, stats: &str, reserved: u64) -> u64 {
+    let count = |key: &str| {
+        stats
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(' ')?;
+                (name == key)
+                    .then(|| value.trim().parse::<u64>().ok())
+                    .flatten()
+            })
+            .unwrap_or_default()
+    };
+    // Keep mapped weights charged even if their pages have aged off the active list.
+    let inactive = count("inactive_file");
+    let mapped = count("file_mapped").min(reserved);
+    let reclaimable = inactive
+        .saturating_sub(mapped.saturating_sub(count("active_file")))
+        .saturating_sub(count("file_dirty"))
+        .saturating_sub(count("file_writeback"));
+    current.saturating_sub(reclaimable)
+}
+#[cfg(any(test, not(target_os = "macos")))]
+fn headroom(host: u64, limit: Option<u64>, used: Option<u64>) -> u64 {
+    // Zero denotes an unknown budget elsewhere. Keep a known exhausted budget finite.
+    let remaining = limit.map(|cap| cap.saturating_sub(used.unwrap_or_default()).max(1));
+    if host == 0 {
+        return remaining.unwrap_or_default();
+    }
+    host.min(remaining.unwrap_or(u64::MAX))
+}
+
+#[test]
+fn memory_budget_accounts_for_existing_cgroup_usage() {
+    assert_eq!(headroom(100, Some(75), Some(25)), 50);
+    assert_eq!(headroom(20, Some(75), Some(25)), 20);
+    assert_eq!(headroom(100, Some(75), Some(80)), 1);
+    assert_eq!(headroom(100, None, Some(25)), 100);
+}
+
+#[test]
+fn loaded_weights_are_reserved_once_on_each_budget() {
+    // Eight units of mapped weights in a group with a limit of sixteen.
+    let host = host_budget(64, 8);
+    assert_eq!(host, 56);
+    for active in [0, 3, 8] {
+        let stats = format!(
+            "file_mapped 8\nactive_file {active}\ninactive_file {}",
+            10 - active
+        );
+        let used = working_set(10, &stats, 8);
+        assert_eq!(headroom(host, Some(16), Some(used)), 8);
+        assert_eq!(headroom(host_budget(13, 8), Some(16), Some(used)), 5);
+    }
+    assert_eq!(host_budget(8, 8), 1);
+    assert_eq!(host_budget(0, 8), 0);
+}
+
+#[test]
+fn cached_weights_do_not_consume_the_budget_twice() {
+    let stats = "anon 250
+file 1600
+active_file 200
+inactive_file 1400
+file_dirty 10
+file_writeback 20
+";
+    assert_eq!(working_set(1850, stats, 0), 480);
+    assert_eq!(working_set(1850, "", 0), 1850);
+    assert_eq!(
+        working_set(120, "inactive_file 100\nfile_dirty 120", 0),
+        120
+    );
+}
