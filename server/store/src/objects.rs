@@ -1992,7 +1992,14 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
-                let body = read_request(&mut socket).await;
+                let mut body = read_request(&mut socket).await;
+                // Bytes past the Content-Length can come in a later read.
+                let mut more = [0; 64 * 1024];
+                let late = std::time::Duration::from_millis(100);
+                let read = tokio::io::AsyncReadExt::read(&mut socket, &mut more);
+                if let Ok(Ok(read)) = tokio::time::timeout(late, read).await {
+                    body.extend_from_slice(&more[..read]);
+                }
                 kept.lock().unwrap().push(body);
                 before(n);
                 if let Some(reply) = replies.get(n) {
