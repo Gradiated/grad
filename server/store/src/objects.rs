@@ -1032,10 +1032,8 @@ impl Objects {
             let handle = tokio::fs::File::open(file)
                 .await
                 .map_err(|_| blame(true, store_failed, reached))?;
-            let body = Source::new(tokio_util::io::ReaderStream::with_capacity(
-                handle,
-                64 * 1024,
-            ));
+            let read = tokio_util::io::ReaderStream::with_capacity(handle, 64 * 1024);
+            let body = Source::new(read, size);
             let source = body.state();
             let mut req = clients
                 .http
@@ -1056,6 +1054,9 @@ impl Objects {
                 Ok(Ok(resp)) if resp.status().is_success() => return Ok(()),
                 Ok(Ok(resp)) => {
                     let (status, answered) = (resp.status(), Instant::now());
+                    // What the file had done when the store answered, before
+                    // its error body arrives.
+                    let seen = noted(&source).clone();
                     let body = read_error_body(resp).await;
                     // Older S3-compatible backends without flexible checksum support
                     // return 501 Not Implemented; AWS S3 always supports SHA256.
@@ -1087,7 +1088,7 @@ impl Objects {
                     }
                     // An answer about the body can be the file's failure, and
                     // is retried like the file's failures below.
-                    let cause = noted(&source).answered(size, status, &body, began, answered);
+                    let cause = seen.answered(size, status, &body, began, answered);
                     if let Some(cause) = cause {
                         if !last {
                             continue;
@@ -1233,14 +1234,18 @@ async fn in_time(
     checked.unwrap_or(Some("can't be read again in time"))
 }
 
-/// An upload's source file as a request body. reqwest reports the file's own
-/// failures like the network's, so the file notes what it saw.
+/// An upload's source file as a request body, stopped at its signed size so
+/// that a file that grew sends the same bytes over HTTP/1 and HTTP/2.
+/// reqwest reports the file's own failures like the network's, so the file
+/// notes what it saw.
 struct Source<S> {
     bytes: S,
+    /// Signed bytes still to send.
+    left: u64,
     state: Arc<std::sync::Mutex<SourceState>>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SourceState {
     sent: u64,
     ended: bool,
@@ -1254,9 +1259,10 @@ struct SourceState {
 }
 
 impl<S> Source<S> {
-    fn new(bytes: S) -> Self {
+    fn new(bytes: S, size: u64) -> Self {
         Self {
             bytes,
+            left: size,
             state: Arc::default(),
         }
     }
@@ -1265,8 +1271,7 @@ impl<S> Source<S> {
 impl SourceState {
     /// Why the file, not the store, failed the attempt, if it did: a read
     /// failed, or the file ended short of its signed size. A file that grew
-    /// still sent its signed bytes, since the client stops at the
-    /// Content-Length.
+    /// still sent its signed bytes, since its stream stops at them.
     fn local_failure(&self, size: u64) -> Option<String> {
         match &self.error {
             Some(error) => Some(error.clone()),
@@ -1335,7 +1340,14 @@ impl<S: Stream<Item = std::io::Result<bytes::Bytes>> + Unpin> Stream for Source<
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        let poll = this.bytes.poll_next_unpin(cx);
+        if this.left == 0 {
+            return Poll::Ready(None);
+        }
+        let mut poll = this.bytes.poll_next_unpin(cx);
+        if let Poll::Ready(Some(Ok(bytes))) = &mut poll {
+            bytes.truncate(this.left.min(bytes.len() as u64) as usize);
+            this.left -= bytes.len() as u64;
+        }
         let mut state = noted(&this.state);
         match &poll {
             Poll::Pending => {
@@ -2049,6 +2061,12 @@ mod tests {
             ..SourceState::default()
         };
         assert!(answered(&held, bad, timeout).is_none());
+        // The verdict is the file's state when the store answered: a read
+        // that finishes while the error body arrives doesn't undo a stall.
+        let mut later = stalled.clone();
+        (later.reading, later.gave) = (None, Some(now));
+        assert!(answered(&later, bad, timeout).is_none());
+        assert!(answered(&stalled, bad, timeout).is_some());
         // A read still in progress counts toward the wait on the file.
         let mut waiting = SourceState {
             waited: Duration::from_secs(10),
@@ -2057,6 +2075,24 @@ mod tests {
         assert_eq!(waiting.waited(), Duration::from_secs(10));
         waiting.reading = Some(Instant::now() - Duration::from_secs(5));
         assert!(waiting.waited() >= Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn a_source_stops_at_its_signed_size() {
+        let chunks = |chunks: Vec<&'static [u8]>| {
+            futures_util::stream::iter(chunks.into_iter().map(|c| Ok(bytes::Bytes::from(c))))
+        };
+        // A file that grew sends only its signed bytes.
+        let grew = Source::new(chunks(vec![b"byt", b"es and more"]), 5);
+        let state = grew.state();
+        let sent: Vec<_> = grew.map(Result::unwrap).collect().await;
+        assert_eq!(sent.concat(), b"bytes");
+        assert!(noted(&state).local_failure(5).is_none());
+        // One that ended short is still the file's failure.
+        let short = Source::new(chunks(vec![b"byt"]), 5);
+        let state = short.state();
+        assert_eq!(short.collect::<Vec<_>>().await.len(), 1);
+        assert!(noted(&state).local_failure(5).is_some());
     }
 
     fn kind(result: &Result<(), Failure>) -> &'static str {
