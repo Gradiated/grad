@@ -1909,6 +1909,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "http-body",
  "humantime",
  "md-5 0.10.6",
  "object_store",

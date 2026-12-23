@@ -39,7 +39,8 @@ pub struct S3Clients {
 }
 impl S3Clients {
     fn new(builder: AmazonS3Builder, public_endpoint: Option<String>) -> Result<Self, StoreError> {
-        // A timed-out read tells whose time it was by its request's deadline.
+        // A timed-out read tells whose time it was by its request's deadline,
+        // which the client marks on the request's errors.
         let builder = builder.with_http_connector(Noting::default());
         let region = builder
             .get_config_value(&object_store::aws::AmazonS3ConfigKey::Region)
@@ -380,9 +381,6 @@ struct Body {
     /// The reader's time away over the store client's request timeout, if
     /// it has one.
     absence: Option<Absence>,
-    /// When the stream's latest request began. object_store retries a read
-    /// that failed on a new request, with its own deadline.
-    requested: Requested,
     /// When the reader last got bytes, or the object opened.
     handed: Instant,
     /// The reader's current read has begun.
@@ -403,14 +401,12 @@ impl Body {
         bytes: BoxStream<'static, object_store::Result<bytes::Bytes>>,
         size: u64,
         timeout: Option<std::time::Duration>,
-        requested: Requested,
     ) -> Self {
         Self {
             op,
             bytes,
             left: size,
             absence: timeout.map(Absence::new),
-            requested,
             handed: Instant::now(),
             reading: false,
             stalled: false,
@@ -435,8 +431,7 @@ impl Stream for Body {
                 absence.add(this.handed, now);
             }
         }
-        let (bytes, requested) = (&mut this.bytes, this.requested.clone());
-        let poll = REQUESTED.sync_scope(requested, || bytes.poll_next_unpin(cx));
+        let poll = this.bytes.poll_next_unpin(cx);
         match &poll {
             Poll::Ready(Some(Ok(bytes))) => {
                 (this.handed, this.reading) = (Instant::now(), false);
@@ -450,9 +445,8 @@ impl Stream for Body {
                 // for most of the timeout before the deadline of the request
                 // that timed out. A timeout before that deadline, like on
                 // connecting, isn't the reader's.
-                let began = *start(&this.requested);
                 let paced = timed_out(e)
-                    && (this.absence.as_ref()).is_some_and(|a| {
+                    && (this.absence.as_ref().zip(began(e))).is_some_and(|(a, began)| {
                         let deadline = began + a.window;
                         deadline <= Instant::now() && a.within(deadline) > a.window / 2
                     });
@@ -479,16 +473,9 @@ impl Drop for Body {
     }
 }
 
-/// When a stream's latest request to the store began.
-type Requested = Arc<std::sync::Mutex<Instant>>;
-
-tokio::task_local! {
-    /// Where the store client notes when a request begins, for the stream
-    /// that sends it.
-    static REQUESTED: Requested;
-}
-
-/// object_store's own HTTP client, noting when each request begins.
+/// object_store's own HTTP client, marking each S3 request's errors with
+/// when the request began, so a read that times out knows the deadline of
+/// the request that did. Credential requests aren't S3's and go unmarked.
 #[derive(Debug, Default)]
 struct Noting(object_store::client::ReqwestConnector);
 
@@ -506,8 +493,7 @@ impl object_store::client::HttpConnector for Noting {
 struct Noted(object_store::client::HttpClient);
 
 impl object_store::client::HttpService for Noted {
-    // The trait is an async_trait one, spelled out so that the time is
-    // noted when object_store makes the request.
+    // The trait is an async_trait one, spelled out.
     fn call<'life0, 'async_trait>(
         &'life0 self,
         req: object_store::client::HttpRequest,
@@ -526,16 +512,99 @@ impl object_store::client::HttpService for Noted {
         'life0: 'async_trait,
         Self: 'async_trait,
     {
-        let _ = REQUESTED.try_with(|requested| *start(requested) = Instant::now());
-        Box::pin(self.0.execute(req))
+        let (began, s3) = (Instant::now(), signed_for_s3(&req));
+        Box::pin(async move {
+            let sent = self.0.execute(req).await;
+            if !s3 {
+                return sent;
+            }
+            match sent {
+                Ok(resp) => Ok(resp.map(|body| {
+                    object_store::client::HttpResponseBody::new(Marked { body, began })
+                })),
+                Err(e) => Err(Started::mark(e, began)),
+            }
+        })
     }
 }
 
-/// A lock on a request's start that a panicked holder can't poison.
-fn start(requested: &Requested) -> std::sync::MutexGuard<'_, Instant> {
-    requested
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Whether a request is signed for S3, as data requests are and credential
+/// requests aren't.
+fn signed_for_s3(req: &object_store::client::HttpRequest) -> bool {
+    let auth = req.headers().get(http::header::AUTHORIZATION);
+    let auth = auth.and_then(|auth| auth.to_str().ok());
+    auth.is_some_and(|auth| auth.contains("/s3/aws4_request"))
+}
+
+/// An S3 request's error, with when the request began.
+#[derive(Debug)]
+struct Started {
+    at: Instant,
+    error: object_store::client::HttpError,
+}
+
+impl Started {
+    fn mark(
+        error: object_store::client::HttpError,
+        at: Instant,
+    ) -> object_store::client::HttpError {
+        object_store::client::HttpError::new(error.kind(), Self { at, error })
+    }
+}
+
+impl std::fmt::Display for Started {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The error's own message, without its "HTTP error" prefix again.
+        match std::error::Error::source(&self.error) {
+            Some(inner) => write!(f, "{inner}"),
+            None => write!(f, "{}", self.error),
+        }
+    }
+}
+
+impl std::error::Error for Started {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// An S3 response's body, marking its errors with when its request began.
+struct Marked {
+    body: object_store::client::HttpResponseBody,
+    began: Instant,
+}
+
+impl http_body::Body for Marked {
+    type Data = bytes::Bytes;
+    type Error = object_store::client::HttpError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let began = this.began;
+        let frame = Pin::new(&mut this.body).poll_frame(cx);
+        frame.map(|frame| frame.map(|frame| frame.map_err(|e| Started::mark(e, began))))
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// When the S3 request that an error ended began, if the error says.
+fn began(e: &object_store::Error) -> Option<Instant> {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(e) = source {
+        if let Some(started) = e.downcast_ref::<Started>() {
+            return Some(started.at);
+        }
+        source = e.source();
+    }
+    None
 }
 
 /// Whether the store client's request timeout ended a request.
@@ -933,16 +1002,15 @@ impl Objects {
     /// TypeScript server. Body counts how the read after it ends.
     async fn body(&self, op: &'static str, key: &str) -> Result<Body, StoreError> {
         let path = Self::path(key)?;
-        let requested = Requested::new(Instant::now().into());
         let open = async { self.open()?.get(&path).await.map_err(failure) };
-        let opened = observe(op, REQUESTED.scope(requested.clone(), open)).await?;
+        let opened = observe(op, open).await?;
         let size = opened.range.end - opened.range.start;
         let timeout = match self {
             Self::S3(clients) => clients.timeout,
             Self::Local(_) => None,
         };
         let bytes = opened.into_stream();
-        Ok(Body::new(op, bytes, size, timeout, requested))
+        Ok(Body::new(op, bytes, size, timeout))
     }
     pub async fn put_file(&self, key: &str, file: &std::path::Path) -> Result<(), StoreError> {
         if matches!(self, Self::S3(_)) {
@@ -1682,6 +1750,40 @@ mod tests {
     }
 
     #[test]
+    fn an_s3_request_s_errors_say_when_it_began() {
+        use object_store::client::{HttpError, HttpErrorKind};
+        let request = |auth: Option<&str>| {
+            let mut req = http::Request::new(object_store::client::HttpRequestBody::empty());
+            if let Some(auth) = auth {
+                let auth = http::HeaderValue::from_str(auth).unwrap();
+                req.headers_mut().insert(http::header::AUTHORIZATION, auth);
+            }
+            req
+        };
+        // Only S3 data requests are signed for S3: credential requests, to
+        // STS or instance metadata, aren't marked.
+        let s3 = "AWS4-HMAC-SHA256 Credential=AK/20261223/us-east-1/s3/aws4_request, \
+            SignedHeaders=host, Signature=0";
+        let sts = "AWS4-HMAC-SHA256 Credential=AK/20261223/us-east-1/sts/aws4_request";
+        assert!(signed_for_s3(&request(Some(s3))));
+        assert!(!signed_for_s3(&request(Some(sts))));
+        assert!(!signed_for_s3(&request(None)));
+        // The mark rides on the error the request ended with, however
+        // object_store wraps it, and keeps its kind and message.
+        let at = Instant::now() - std::time::Duration::from_secs(5);
+        let timed_out = HttpError::new(HttpErrorKind::Timeout, std::io::Error::other("timed out"));
+        let marked = Started::mark(timed_out, at);
+        assert_eq!(marked.kind(), HttpErrorKind::Timeout);
+        assert_eq!(marked.to_string(), "HTTP error: timed out");
+        let wrapped = object_store::Error::Generic {
+            store: "S3",
+            source: Box::new(marked),
+        };
+        assert_eq!(began(&wrapped), Some(at));
+        assert_eq!(began(&object_store::Error::NotImplemented), None);
+    }
+
+    #[test]
     fn an_absence_sums_the_last_window() {
         use std::time::Duration;
         let mut absence = Absence::new(Duration::from_secs(32));
@@ -1717,35 +1819,25 @@ mod tests {
             futures_util::stream::iter(chunks).boxed()
         };
         // A store error while the reader keeps reading counts.
-        let read = Body::new(
-            "test-read-error",
-            failing(),
-            2,
-            thirty,
-            Requested::new(Instant::now().into()),
-        );
+        let read = Body::new("test-read-error", failing(), 2, thirty);
         assert_eq!(read.collect::<Vec<_>>().await.len(), 2);
         assert_eq!(outcome("test-read-error"), (1, 0));
         // After the reader stayed away past the request timeout, the client
         // cut the request short for it: cancelled.
-        let mut slow = Body::new(
-            "test-read-stalled",
-            failing(),
-            2,
-            thirty,
-            Requested::new(Instant::now().into()),
-        );
+        let mut slow = Body::new("test-read-stalled", failing(), 2, thirty);
         assert!(slow.next().await.unwrap().is_ok());
         slow.handed -= Duration::from_secs(31);
         assert!(slow.next().await.unwrap().is_err());
         assert_eq!(outcome("test-read-stalled"), (0, 1));
         // The request timeout runs over the whole request: it's the reader's
         // if the reader was away for most of it.
-        let timeout = || {
+        // A request timeout on an S3 request that began `ago`.
+        let timeout = |ago: Duration| {
             let source = object_store::client::HttpError::new(
                 object_store::client::HttpErrorKind::Timeout,
                 std::io::Error::other("timed out"),
             );
+            let source = Started::mark(source, Instant::now() - ago);
             let chunks = [
                 Ok(bytes::Bytes::from_static(b"x")),
                 Err(object_store::Error::Generic {
@@ -1755,9 +1847,8 @@ mod tests {
             ];
             futures_util::stream::iter(chunks).boxed()
         };
-        let requested = |ago: Duration| Requested::new((Instant::now() - ago).into());
-        let ran_out = requested(Duration::from_secs(30));
-        let mut paced = Body::new("test-read-paced", timeout(), 2, thirty, ran_out);
+        let ran_out = timeout(Duration::from_secs(30));
+        let mut paced = Body::new("test-read-paced", ran_out, 2, thirty);
         assert!(paced.next().await.unwrap().is_ok());
         paced.absence.as_mut().unwrap().since -= Duration::from_secs(60);
         paced.handed -= Duration::from_secs(20);
@@ -1765,13 +1856,8 @@ mod tests {
         assert_eq!(outcome("test-read-paced"), (0, 1));
         // A timeout before the request's deadline, like a retry's on
         // connecting, is the store's, however long the reader was away.
-        let mut early = Body::new(
-            "test-read-early",
-            timeout(),
-            2,
-            thirty,
-            requested(Duration::ZERO),
-        );
+        let early = timeout(Duration::ZERO);
+        let mut early = Body::new("test-read-early", early, 2, thirty);
         assert!(early.next().await.unwrap().is_ok());
         early.absence.as_mut().unwrap().since -= Duration::from_secs(60);
         early.handed -= Duration::from_secs(20);
@@ -1779,35 +1865,18 @@ mod tests {
         assert_eq!(outcome("test-read-early"), (1, 0));
         // One the reader waited through is the store's, and so is another
         // error after the same time away.
-        let waited = Body::new(
-            "test-read-waited",
-            timeout(),
-            2,
-            thirty,
-            Requested::new(Instant::now().into()),
-        );
+        let waited = timeout(Duration::from_secs(30));
+        let waited = Body::new("test-read-waited", waited, 2, thirty);
         assert_eq!(waited.collect::<Vec<_>>().await.len(), 2);
         assert_eq!(outcome("test-read-waited"), (1, 0));
-        let mut other = Body::new(
-            "test-read-away",
-            failing(),
-            2,
-            thirty,
-            Requested::new(Instant::now().into()),
-        );
+        let mut other = Body::new("test-read-away", failing(), 2, thirty);
         assert!(other.next().await.unwrap().is_ok());
         other.absence.as_mut().unwrap().since -= Duration::from_secs(60);
         other.handed -= Duration::from_secs(20);
         assert!(other.next().await.unwrap().is_err());
         assert_eq!(outcome("test-read-away"), (1, 0));
         // A storage directory has no request timeout, so a pause can't cause one.
-        let mut local = Body::new(
-            "test-read-local",
-            failing(),
-            2,
-            None,
-            Requested::new(Instant::now().into()),
-        );
+        let mut local = Body::new("test-read-local", failing(), 2, None);
         assert!(local.next().await.unwrap().is_ok());
         local.handed -= Duration::from_secs(31);
         assert!(local.next().await.unwrap().is_err());
@@ -1822,54 +1891,29 @@ mod tests {
             futures_util::stream::iter([Err(gone)]).boxed(),
             1,
             thirty,
-            Requested::new(Instant::now().into()),
         );
         assert_eq!(deleted.collect::<Vec<_>>().await.len(), 1);
         assert_eq!(outcome("test-read-deleted"), (0, 0));
         // A stream read to its end counts nothing; one dropped before it is cancelled.
         let whole = || futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"x"))]).boxed();
         assert_eq!(
-            Body::new(
-                "test-read-whole",
-                whole(),
-                1,
-                thirty,
-                Requested::new(Instant::now().into())
-            )
-            .collect::<Vec<_>>()
-            .await
-            .len(),
+            Body::new("test-read-whole", whole(), 1, thirty)
+                .collect::<Vec<_>>()
+                .await
+                .len(),
             1
         );
         assert_eq!(outcome("test-read-whole"), (0, 0));
-        let mut part = Body::new(
-            "test-read-dropped",
-            failing(),
-            2,
-            thirty,
-            Requested::new(Instant::now().into()),
-        );
+        let mut part = Body::new("test-read-dropped", failing(), 2, thirty);
         assert!(part.next().await.unwrap().is_ok());
         drop(part);
         assert_eq!(outcome("test-read-dropped"), (0, 1));
         // Dropped at its last byte, as a response with a Content-Length
         // drops it, or before its first read, as a HEAD response does.
-        let mut sized = Body::new(
-            "test-read-sized",
-            whole(),
-            1,
-            thirty,
-            Requested::new(Instant::now().into()),
-        );
+        let mut sized = Body::new("test-read-sized", whole(), 1, thirty);
         assert!(sized.next().await.unwrap().is_ok());
         drop(sized);
-        drop(Body::new(
-            "test-read-sized",
-            failing(),
-            2,
-            thirty,
-            Requested::new(Instant::now().into()),
-        ));
+        drop(Body::new("test-read-sized", failing(), 2, thirty));
         assert_eq!(outcome("test-read-sized"), (0, 0));
         // object_store's default request timeout reaches the S3 reader.
         let builder = AmazonS3Builder::new()
