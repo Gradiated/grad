@@ -56,7 +56,7 @@ struct Workspace {
     staging: Arc<tokio::sync::Mutex<()>>,
     tickets: Tickets<Ticket>,
     downloads: Tickets<crate::artifacts::Download>,
-    exports: Tickets<String>,
+    exports: Tickets<views::ExportFile>,
     export_lock: Arc<tokio::sync::Mutex<()>>,
     origin: Arc<str>,
 }

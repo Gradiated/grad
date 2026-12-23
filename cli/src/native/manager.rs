@@ -127,7 +127,9 @@ impl Manager {
         let mut lifetime = worker.lifetime.subscribe();
         let startup = m.startup.clone();
         drop(m);
-        let stopped = || err("Model stopped during recovery");
+        // The lifetime survives same-model recovery. Never route a queued
+        // generation to an unrelated replacement that reused the model ID.
+        let stopped = || err("Model stopped or replaced during recovery");
         let _guard = tokio::select! {
             _ = lifetime.changed() => return Err(stopped()),
             guard = startup.lock() => guard,
@@ -146,7 +148,14 @@ impl Manager {
         }
         // A generation may only revive the exact model. A new serve can
         // explicitly replace a dead worker without rebinding its live port.
-        let serving = old.public();
+        let serving = old.public()
+            || matches!(
+                request,
+                Recovery::Load {
+                    access: Access::Serve { .. },
+                    ..
+                }
+            );
         let (spec, env, allow_change) = match request {
             Recovery::Generate { .. } => (&old.spec, &old.worker_env, false),
             Recovery::Load { spec, env, access } => {
@@ -157,12 +166,14 @@ impl Manager {
         };
         let revision = match Revision::read(&spec.path) {
             Ok(revision) => revision,
-            Err(error) => {
+            Err(error) if matches!(request, Recovery::Load { .. }) => return Err(error),
+            Err(_) => {
                 m.evict(id);
-                return Err(error);
+                return Err(err("Model weights are unavailable. Serve the model again."));
             }
         };
-        if !allow_change && !old.matches(spec, &revision) {
+        let replacing = !old.matches(spec, &revision);
+        if !allow_change && replacing {
             if !matches!(request, Recovery::Generate { .. }) {
                 return Err(err("Model is in use with different weights or settings. Finish active sessions or stop it before reloading."));
             }
@@ -181,7 +192,20 @@ impl Manager {
             result = Worker::spawn(spec, revision, env) => result,
         };
         let mut m = state.lock().await;
-        let mut worker = result.inspect_err(|_| m.evict(id))?;
+        let mut worker = match result {
+            Ok(worker) => worker,
+            // A refused replacement must not revoke the previous owners.
+            Err(error) if replacing => return Err(error),
+            Err(error) => {
+                m.evict(id);
+                return Err(match request {
+                    Recovery::Generate { .. } => {
+                        err("Model restart failed. Serve the model again.")
+                    }
+                    Recovery::Load { .. } => error,
+                });
+            }
+        };
         let old = m.workers.get_mut(id).ok_or_else(stopped)?;
         worker.inherit_owners(old);
         *old = worker;

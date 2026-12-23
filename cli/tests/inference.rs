@@ -397,6 +397,7 @@ if weights.name=='slow.gguf' or weights.with_suffix('.pause').exists():
   if time.monotonic()>deadline: sys.exit(1)
   time.sleep(0.02)
 revision=weights.read_text() if weights.name=='revision.gguf' else None
+if revision=='unloadable': sys.exit(1)
 if sys.argv[sys.argv.index('--alias')+1].endswith('.grad.tar.gz'):
  assert os.environ.get('HIP_VISIBLE_DEVICES')=='2'
  assert os.environ.get('GGML_TEST')=='fixture'
@@ -988,11 +989,18 @@ async fn dead_worker_uses_new_weights_only_on_explicit_load() {
     };
     std::fs::write(&model, "first").unwrap();
     serve();
-    replace("replacement");
+    replace("unloadable");
     let other_port = if port == "12345" { "12346" } else { "12345" };
     let wrong_port = run(&["serve", id, "--detach", "--offline", "--port", other_port]);
     assert_eq!(wrong_port["ok"], false);
     assert!(run(&["ps"])["data"][0]["pid"].is_null());
+    let refused = run(&["serve", id, "--detach", "--offline", "--port", &port]);
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        run(&["ps"])["data"][0]["endpoint"],
+        format!("http://127.0.0.1:{port}/v1")
+    );
+    std::fs::write(&model, "replacement").unwrap();
     serve();
     assert_eq!(
         run(&["infer", id, "test", "--local", "--offline"])["data"]["text"],

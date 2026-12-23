@@ -13,6 +13,7 @@ use axum::{
     Json, Router,
 };
 use grad_store::{DatasetRecords, Objects, StoreError};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -104,7 +105,7 @@ async fn export(
         return Ok((
             StatusCode::ACCEPTED,
             replay_headers(true),
-            grant(&s, saved)?,
+            grant(&s, saved).await?,
         ));
     }
     let options: Export = serde_json::from_value(body)
@@ -118,7 +119,7 @@ async fn export(
     let data = grad_store::encode_export(ds.records, format, options.include_raw).await?;
     let id = store::id("djob");
     let now = store::now();
-    let manifest = json!({"id":id,"dataset":ds.name,"version":ds.version,"format":format,
+    let manifest = json!({"id":id,"dataset":ds.name,"dataset_id":ds.id,"version":ds.version,"format":format,
         "include_raw":options.include_raw,"status":"completed","created_at":now,"finished_at":now,"error":null,
         "files":[{"rows":count,"bytes":data.len()}]});
     let storage = files(&s);
@@ -130,12 +131,45 @@ async fn export(
     Ok((
         StatusCode::ACCEPTED,
         replay_headers(replayed),
-        grant(&s, saved)?,
+        grant(&s, saved).await?,
     ))
 }
 
-fn grant(s: &Workspace, mut manifest: Value) -> Result<Json<Value>> {
-    let id = manifest["id"].as_str().ok_or_else(Problem::internal)?;
+// Both the stored manifest and issued tickets refer to one dataset incarnation.
+// A name can be reused while a download URL or an idempotency key is still live.
+#[derive(Clone, Deserialize)]
+pub(super) struct ExportFile {
+    id: String,
+    dataset: String,
+    dataset_id: String,
+}
+
+impl ExportFile {
+    async fn check(&self, s: &Workspace) -> Result<()> {
+        let name = self.dataset.clone();
+        let dataset_id = self.dataset_id.clone();
+        s.db.transaction(move |db| {
+            if datasets::dataset(db, &name)?["id"] != dataset_id {
+                return Err(Problem::new(
+                    StatusCode::GONE,
+                    "dataset_deleted",
+                    "Dataset deleted",
+                    "The original dataset was deleted. Create a new export.",
+                ));
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+async fn grant(s: &Workspace, mut manifest: Value) -> Result<Json<Value>> {
+    let file = ExportFile::deserialize(&manifest).map_err(|_| Problem::internal())?;
+    file.check(s).await?;
+    manifest
+        .as_object_mut()
+        .ok_or_else(Problem::internal)?
+        .remove("dataset_id");
     let created = time::OffsetDateTime::parse(
         manifest["created_at"]
             .as_str()
@@ -152,7 +186,7 @@ fn grant(s: &Workspace, mut manifest: Value) -> Result<Json<Value>> {
             "Create a new export.",
         ));
     }
-    let (token, _) = s.exports.issue_for(id.to_owned(), DOWNLOAD_LIFETIME)?;
+    let (token, _) = s.exports.issue_for(file, DOWNLOAD_LIFETIME)?;
     manifest["files"][0]["url"] = json!(format!("{}/exports/{token}", s.origin));
     Ok(Json(manifest))
 }
@@ -176,10 +210,11 @@ async fn get_export(
     if manifest["dataset"] != name || manifest["id"] != id {
         return Err(missing());
     }
-    grant(&s, manifest)
+    grant(&s, manifest).await
 }
 
 pub(super) async fn receive(State(s): State<Workspace>, Path(token): Path<String>) -> Result<Body> {
-    let id = s.exports.resolve(&token)?;
-    Ok(Body::from_stream(files(&s).stream(&id).await?))
+    let file = s.exports.resolve(&token)?;
+    file.check(&s).await?;
+    Ok(Body::from_stream(files(&s).stream(&file.id).await?))
 }

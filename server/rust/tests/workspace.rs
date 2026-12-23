@@ -615,6 +615,31 @@ async fn export_retry_keeps_snapshot_and_refreshes_download_after_restart() {
         export(&api, "parquet").send().await.unwrap().status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    assert!(retry.get("dataset_id").is_none());
+    let path = format!("datasets/tiny/exports/{}", retry["id"].as_str().unwrap());
+    let outstanding = api.get(&path).await;
+    api.request(Method::DELETE, "datasets/tiny")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    json_response(push(&api, "replacement")).await;
+    for request in [
+        export(&api, "jsonl"),
+        api.request(Method::GET, &path),
+        api.client
+            .get(outstanding["files"][0]["url"].as_str().unwrap()),
+    ] {
+        assert_eq!(request.send().await.unwrap().status(), StatusCode::GONE);
+    }
+    let fresh = json_response(
+        api.request(Method::POST, "datasets/tiny/exports")
+            .header("idempotency-key", "new-export")
+            .json(&json!({})),
+    )
+    .await;
+    assert_ne!(fresh["id"], retry["id"]);
     api.stop().await;
 }
 
