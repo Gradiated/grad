@@ -1514,6 +1514,19 @@ class WorkerProtocolTests(unittest.TestCase):
                     pass
         self.assertGreater(telemetry.progress_ticks(), before)
 
+    def test_a_reload_after_an_out_of_memory_retry_is_watched(self) -> None:
+        srv = self.server()
+        worker = self.worker(srv)
+        state = worker_module._JobState(job_id="run_1", attempt=1)
+        worker._current = state
+        state.phase, state.phase_at, state.last_step_at = "loading_model", 20.0, 10.0  # reloading after step 40
+        self.assertTrue(worker._still_loading(state))
+        state.phase_at = 5.0  # a stale loading phase from before the last step
+        self.assertFalse(worker._still_loading(state))
+        state.stop.set()  # cancelled: the watchdog stands down
+        state.phase_at = 20.0
+        self.assertFalse(worker._still_loading(state))
+
     def test_setup_progress_signals(self) -> None:
         probe = worker_module._SetupProbe
         idle = probe(at=0.0, cpu_s=1.0, io_bytes=1_000_000, storage_bytes=500, ticks=4)

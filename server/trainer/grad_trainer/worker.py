@@ -58,7 +58,7 @@ from .parts import Part, PartWriter, validate_part
 from .records import MergedDataset
 from .sources import redact
 from .runner_types import BaseArtifact, Budget, ResumeState, RunCallbacks
-from .telemetry import WorkerTelemetry, progress_ticks, recording_setup, setup_step, setup_summary
+from .telemetry import WorkerTelemetry, note_progress, progress_ticks, recording_setup, setup_step, setup_summary
 
 PROTOCOL_VERSION = "grad.trainer-protocol/1"
 JOB_KINDS = ("train", "import", "trainer", "dataset")
@@ -355,6 +355,7 @@ class ProtocolClient:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
                 if not retryable or attempt == attempts:
                     raise
+                note_progress()  # a bounded retry: not a hung load
                 self.sleep(next(delays))
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -399,6 +400,7 @@ class ProtocolClient:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
                 if not retryable or attempt == attempts:
                     raise
+                note_progress()  # a bounded retry: not a hung load
                 self.sleep(next(delays))
 
     def put_file(
@@ -423,6 +425,7 @@ class ProtocolClient:
                 retryable = isinstance(exc, ServerUnreachable) or exc.transient
                 if not retryable or attempt == attempts:
                     raise
+                note_progress()  # a bounded retry: not a hung load
                 self.sleep(next(delays))
 
 
@@ -542,6 +545,11 @@ class _SetupProbe:
         return (self.cpu_s - prev.cpu_s) / elapsed > _SETUP_CPU_SHARE
 
 
+#: Bytes this process read while scanning /proc for ``_process_tree_activity``: subtracted, so the
+#: probe never counts its own reads as progress.
+_SCAN_READ_BYTES = [0]
+
+
 def _process_tree_activity(root: int | None = None, proc: str = "/proc") -> tuple[float, int, int] | None:
     """(CPU seconds, bytes read and written, storage bytes) of ``root`` (this process) and its
     descendants, such as a sampler it started: rchar + wchar count sockets and files alike,
@@ -549,6 +557,27 @@ def _process_tree_activity(root: int | None = None, proc: str = "/proc") -> tupl
     load). None where the kernel has no /proc/<pid>/io (macOS)."""
     root = os.getpid() if root is None else root
     base = Path(proc)
+    tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+    def sample(pid: int) -> tuple[float, int, int] | None:
+        try:
+            stat = (base / str(pid) / "stat").read_text().rpartition(")")[2].split()
+            io = dict(line.split(":", 1) for line in (base / str(pid) / "io").read_text().splitlines() if ":" in line)
+            return (
+                (int(stat[11]) + int(stat[12])) / tick,
+                int(io["rchar"]) + int(io["wchar"]),
+                int(io["read_bytes"]) + int(io["write_bytes"]),
+            )
+        except (OSError, IndexError, KeyError, ValueError):
+            return None
+
+    # The root first, less what earlier scans read: scanning /proc counts in the root's rchar.
+    own = sample(root)
+    if own is None:
+        return None
+    mine = root == os.getpid()
+    if mine:
+        own = (own[0], own[1] - _SCAN_READ_BYTES[0], own[2])
     children: dict[int, list[int]] = {}
     for entry in base.iterdir() if base.is_dir() else ():
         if not entry.name.isdigit():
@@ -558,21 +587,19 @@ def _process_tree_activity(root: int | None = None, proc: str = "/proc") -> tupl
             children.setdefault(int(fields[1]), []).append(int(entry.name))
         except (OSError, IndexError, ValueError):  # exited while listing
             continue
-    tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
-    cpu, io_bytes, storage, seen, todo = 0.0, 0, 0, False, [root]
+    cpu, io_bytes, storage = own
+    todo = list(children.get(root, ()))
     while todo:
         pid = todo.pop()
         todo.extend(children.get(pid, ()))
-        try:
-            stat = (base / str(pid) / "stat").read_text().rpartition(")")[2].split()
-            io = dict(line.split(":", 1) for line in (base / str(pid) / "io").read_text().splitlines() if ":" in line)
-            cpu += (int(stat[11]) + int(stat[12])) / tick
-            io_bytes += int(io["rchar"]) + int(io["wchar"])
-            storage += int(io["read_bytes"]) + int(io["write_bytes"])
-            seen = seen or pid == root
-        except (OSError, IndexError, KeyError, ValueError):
-            continue
-    return (cpu, io_bytes, storage) if seen else None
+        child = sample(pid)
+        if child is not None:  # exited while scanning
+            cpu, io_bytes, storage = cpu + child[0], io_bytes + child[1], storage + child[2]
+    if mine:
+        after = sample(root)
+        if after is not None:
+            _SCAN_READ_BYTES[0] += max(0, after[1] - _SCAN_READ_BYTES[0] - own[1])
+    return cpu, io_bytes, storage
 
 
 class _Heartbeat(threading.Thread):
@@ -883,7 +910,8 @@ class TrainerWorker:
                 self._current is state
                 and not state.stop.is_set()
                 and state.phase == "loading_model"
-                and state.last_step_at is None
+                # The first load, or a reload after a step (the out-of-memory retry).
+                and (state.last_step_at is None or (state.phase_at or 0.0) >= state.last_step_at)
                 and not state.handed_back
                 and not state.completing
             )
