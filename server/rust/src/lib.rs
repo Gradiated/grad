@@ -30,6 +30,7 @@ mod tickets;
 mod trainers;
 mod ui;
 mod uploads;
+pub mod workspace;
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -235,8 +236,7 @@ fn router(
         .merge(sources::routes())
         .route("/trainers", get(runs::trainers))
         .route("/runs", get(runs::list).post(runs::create))
-        .route("/projects", get(projects::list).post(projects::create))
-        .route("/run-projects/{id}", put(projects::move_run))
+        .merge(projects::routes(state.store.clone()))
         .route("/runs/counts", get(runs::counts))
         .route("/runs/plan", post(runs::plan))
         .route("/runs/{id}", get(runs::get))

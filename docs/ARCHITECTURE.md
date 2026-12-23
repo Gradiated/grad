@@ -6,11 +6,11 @@
 
 The Rust CLI and native HTTP server share `grad-core` for validation, model selection and planning. `grad-runtime` packages Python sources and backend dependency locks. A direct run consumes an immutable local record snapshot and writes its plan, metrics and canonical bundle to the project. Its last complete optimizer checkpoint is retained until publication. Conversion happens only when exporting or serving.
 
-`grad local` starts the Rust server on loopback with a private PostgreSQL cluster or a dedicated database specified by `GRAD_DATABASE_URL`. It also starts a private Valkey server unless `REDIS_URL` is set. Local files hold dataset parts and bundles. A Python worker starts on demand for the selected device and uses the same HTTP lease protocol as hosted workers. The server embeds the dashboard and runs the evaluation loop locally.
+For a local workspace, the CLI starts a single loopback API on first use. The workspace owns a SQLite database in WAL mode. It keeps records, projects, queue state, run events and artifact metadata there. The trainer reads a pinned snapshot and writes bundles on disk. A process lock enforces a single scheduler. SQLite transactions end before training, network transfers or stream waits. The hosted and local routers share the SDK protocol, project handlers, event stream, upload checks, artifact downloads, dashboard, planner and trainer.
 
 The CLI and server ship as native binaries. Compose and Helm run the same Rust server with S3-compatible storage, a separate `grad-server worker --kinds eval` process and Python trainers. The TypeScript dashboard is compiled before distribution. The Rust server embeds the published OpenAPI contract. The SDK generator and the Rust record schema generator read the same document.
 
-## System overview
+## Hosted system overview
 
 ```mermaid
 flowchart TB

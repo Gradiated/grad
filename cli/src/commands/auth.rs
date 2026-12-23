@@ -103,6 +103,11 @@ pub async fn login(ctx: &Ctx, args: LoginArgs) -> CliResult {
     let file = ConfigFile::load(&path)?;
     let name = profile_name(ctx);
     let existing = file.profiles.get(&name).cloned().unwrap_or_default();
+    if name == "local" && crate::local::managed(&existing) {
+        return Err(CliError::usage(
+            "Grad manages the local workspace. Use another profile name to sign in to a server.",
+        ));
+    }
     let base_url = config::normalize_base_url(
         &ctx.global
             .base_url
@@ -451,6 +456,11 @@ pub async fn logout(ctx: &Ctx) -> CliResult {
                 .filter(|s| !s.trim().is_empty())
         })
         .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
+    if name == "local" && file.profiles.get(&name).is_some_and(crate::local::managed) {
+        return Err(CliError::usage(
+            "The local workspace has no login. Use `grad ui --stop` to shut it down.",
+        ));
+    }
     let mut revoked = false;
     let mut was_oauth = false;
 
@@ -763,63 +773,6 @@ fn expiry(raw: &str) -> CliResult<String> {
     }
     let at = std::time::SystemTime::now() + std::time::Duration::from_secs(count * unit);
     Ok(oauth::format_rfc3339_utc(at))
-}
-
-/// Update a local profile and preserve its previous settings on a backend change.
-pub fn save_profile<T>(
-    name: &str,
-    backup: bool,
-    update: impl FnOnce(&mut Profile) -> T,
-) -> CliResult<T> {
-    let path = config_path()?;
-    let _lock = ConfigFile::lock(&path)?;
-    let mut file = ConfigFile::load(&path)?;
-    if let Some(previous) = file.profiles.get(name).filter(|_| backup) {
-        let mut archive = format!("{name}-compose");
-        let mut suffix = 1;
-        while file.profiles.get(&archive).is_some_and(|p| p != previous) {
-            suffix += 1;
-            archive = format!("{name}-compose-{suffix}");
-        }
-        let previous = previous.clone();
-        file.profiles.entry(archive).or_insert(previous);
-    }
-    let value = update(file.profiles.entry(name.to_string()).or_default());
-    file.save(&path)?;
-    tighten_config_dir(&path);
-    Ok(value)
-}
-
-/// Set `default_profile` to `name` when no default profile is configured yet
-/// and no `GRADIATED_API_KEY` / `GRAD_API_KEY` / `GRADIATED_BASE_URL` env vars
-/// are active in this shell. Returns `(is_default, made_default)`.
-pub fn set_default_profile_if_unset(name: &str) -> CliResult<(bool, bool)> {
-    let path = config_path()?;
-    let _lock = ConfigFile::lock(&path)?;
-    let mut file = ConfigFile::load(&path)?;
-    let mut made_default = false;
-    let has_env_auth = [
-        config::ENV_API_KEY,
-        config::ENV_API_KEY_ALT,
-        config::ENV_BASE_URL,
-    ]
-    .iter()
-    .any(|v| std::env::var(v).ok().is_some_and(|s| !s.trim().is_empty()));
-    let has_explicit_default = file
-        .default_profile
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty());
-    let has_default_profile = file.profiles.get(DEFAULT_PROFILE).is_some_and(|p| {
-        p.has_credentials() || p.base_url.as_deref().is_some_and(|u| !u.trim().is_empty())
-    });
-    if !has_env_auth && !has_explicit_default && !has_default_profile {
-        file.default_profile = Some(name.to_string());
-        made_default = true;
-        file.save(&path)?;
-        tighten_config_dir(&path);
-    }
-    let is_default = file.default_profile.as_deref() == Some(name);
-    Ok((is_default, made_default))
 }
 
 #[cfg(all(test, unix))]

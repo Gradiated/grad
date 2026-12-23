@@ -202,7 +202,8 @@ fn visible(mut row: Value) -> Option<Value> {
     Some(row)
 }
 
-pub(crate) fn merge(rows: Vec<Value>) -> Vec<Value> {
+/// Apply score updates and hide internal source fields for a versioned snapshot.
+pub fn merge(rows: Vec<Value>) -> Vec<Value> {
     merge_for_source(rows)
         .into_iter()
         .filter_map(visible)

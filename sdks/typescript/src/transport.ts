@@ -198,7 +198,7 @@ export const parseRetryAfterMs = (
 };
 
 export const CLOUD_TRAINING_UNAVAILABLE =
-  "Gradiated Cloud training isn't available yet; run `grad local up` or point at your server with --base-url or GRADIATED_BASE_URL.";
+  "Gradiated Cloud training isn't available yet; run `grad --profile local ui --no-open` or point at your server with --base-url or GRADIATED_BASE_URL.";
 
 const CODE_HINTS: Record<string, string> = {
   checkpoint_expired: "Checkpoint expired; pass a longer ttlS or call checkpoints.update(id, { ttlS: null }) to keep it permanent.",

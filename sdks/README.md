@@ -16,7 +16,7 @@ Every SDK and the CLI cover the full control-plane API: datasets, trace sources,
 
 - **Choose Python** if you are running client-side RL environments (`Environment`, `ToolsEnvironment`, `MCP`, `ContextCompactor`), PyTorch `CustomLoss`, `SnapshotProxy` for external agent harnesses, `grad.distillation`, `inspect-ai`/`verifiers` adapters, or Python-function eval scorers.
 - **Choose TypeScript, Go, or Rust** for application backends, data pipelines, CI automation, or custom trainer/sampling loops integrated into non-Python services.
-- **Choose the CLI** for interactive exploration, local stacks (`grad local up`), shell scripts, and coding agents (`--json` emits one structured envelope on stdout).
+- **Choose the CLI** for interactive exploration, local workspaces (`grad ui`), shell scripts, and coding agents (`--json` emits one structured envelope on stdout).
 
 ## Shared guarantees
 
@@ -24,7 +24,7 @@ All four SDKs and the CLI follow identical rules so switching between them has z
 
 - **Configuration precedence (highest first):**
   1. Explicit constructor/flag arguments (`api_key`, `base_url`)
-  2. Selected profile (`profile` argument or `GRADIATED_PROFILE`, e.g. `local` after `grad local up`)
+  2. Selected profile (`profile` argument or `GRADIATED_PROFILE`, e.g. `local` after `grad --profile local ui --no-open`)
   3. Environment variables (`GRADIATED_API_KEY`, `GRADIATED_BASE_URL`)
   4. The `default` profile in `$XDG_CONFIG_HOME/gradiated/config.json`
   5. `https://api.gradiated.com`

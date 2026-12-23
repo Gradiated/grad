@@ -50,7 +50,7 @@ pub(crate) fn unauthorized() -> Problem {
     )
 }
 
-fn key_hash(headers: &HeaderMap) -> Result<[u8; 32]> {
+pub(crate) fn key_hash(headers: &HeaderMap) -> Result<[u8; 32]> {
     let mut keys = headers.get_all(AUTHORIZATION).iter();
     let value = keys.next().ok_or_else(unauthorized)?;
     if keys.next().is_some() {

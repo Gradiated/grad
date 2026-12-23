@@ -253,17 +253,6 @@ pub(crate) async fn invoke_runtime(
     Ok(Some(data))
 }
 
-pub async fn device_info(ctx: &Ctx, selector: Option<&str>) -> CliResult<Value> {
-    invoke(
-        ctx,
-        &json!({"action":"device", "device":selector}),
-        Runtime::Probe,
-    )
-    .await?
-    .filter(|value| value["id"].is_string() && value["name"].is_string())
-    .ok_or_else(|| CliError::general("runtime_output", "Missing device information"))
-}
-
 pub async fn run(ctx: &Ctx, mut request: Value) -> CliResult {
     let out = &ctx.out;
     if request["action"] == "serve" {

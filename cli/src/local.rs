@@ -1,18 +1,18 @@
-//! One native server owns the local database, trainer and dashboard.
+//! Resolve the local workspace at the SDK boundary. File-only operations never
+//! need the loopback API, a Python interpreter or a configured profile.
 mod control;
-
-use crate::cli::LocalCmd;
-use crate::commands::auth::{config_path, save_profile, set_default_profile_if_unset};
-use crate::commands::Ctx;
-use crate::output::{CliError, CliResult};
-use grad_sdk::ConfigFile;
-use serde_json::json;
-use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
-use std::time::Duration;
-
+use crate::{
+    cli::{Command, Global},
+    commands::{auth::config_path, Ctx},
+    output::{CliError, CliResult},
+};
 pub(crate) use control::running;
-
+use grad_sdk::{
+    config::{self, Profile},
+    Client, ConfigFile,
+};
+use serde_json::json;
+use std::path::PathBuf;
 const LOCAL_PROFILE: &str = "local";
 const DEFAULT_PORT: u16 = 18787;
 
@@ -35,89 +35,53 @@ pub(crate) fn data_dir() -> CliResult<PathBuf> {
         .join("local"))
 }
 
-/// The profile `grad local up` and `reset` write: always `local`, whatever
-/// `--profile` or GRADIATED_PROFILE selects, so they never rewrite another
-/// profile's key or URL. They refuse when the selected profile, or `local`
-/// itself, points at a server that isn't on this machine.
-fn local_profile(ctx: &Ctx) -> CliResult<&'static str> {
-    let path = crate::commands::auth::config_path()?;
-    let file = grad_sdk::ConfigFile::load(&path)?;
-    let selected = ctx
-        .global
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty());
-    for name in selected.into_iter().chain([LOCAL_PROFILE]) {
-        let url = file.profiles.get(name).and_then(|p| p.base_url.as_deref());
-        if let Some(url) = url.filter(|u| !grad_sdk::config::is_loopback(u)) {
-            return Err(CliError::usage(format!(
-                "profile '{}' points at {}, not a local stack; `grad local` only writes the '{}' profile, for a server on this machine",
-                name, url, LOCAL_PROFILE
-            ))
-            .hint(if name == LOCAL_PROFILE {
-                "Point the 'local' profile back at this machine (`grad login --profile local --base-url http://127.0.0.1:18787`) or remove it (`grad --profile local logout`)."
-            } else {
-                "Unset GRADIATED_PROFILE or pass --profile local."
-            }));
-        }
-    }
-    if let Some(name) = selected.filter(|n| *n != LOCAL_PROFILE) {
-        ctx.out.note(format!(
-            "grad local uses the '{}' profile, not '{}'",
-            LOCAL_PROFILE, name
-        ));
-    }
-    Ok(LOCAL_PROFILE)
-}
-
 fn new_key(prefix: &str) -> String {
     let mut buf = [0u8; 24];
     getrandom::getrandom(&mut buf).expect("OS random number generator unavailable");
     format!("{}{}", prefix, hex::encode(buf))
 }
 
-fn new_secrets_key() -> String {
-    use base64::Engine;
-    let mut buf = [0u8; 32];
-    getrandom::getrandom(&mut buf).expect("OS random number generator unavailable");
-    base64::engine::general_purpose::STANDARD.encode(buf)
-}
-
 fn root() -> CliResult<PathBuf> {
-    Ok(data_dir()?.join("native"))
+    Ok(data_dir()?.join("workspace"))
 }
 
-fn requested_port(requested: Option<u16>) -> CliResult<Option<u16>> {
-    Ok(match (requested, std::env::var("GRAD_PORT")) {
-        (None, Ok(raw)) if !raw.trim().is_empty() => Some(
-            raw.trim()
+fn available_port(previous: Option<&Profile>) -> CliResult<u16> {
+    let pinned = std::env::var("GRAD_PORT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.trim()
                 .parse::<u16>()
-                .map_err(|_| CliError::usage("GRAD_PORT must be a port number (1-65535)"))?,
-        ),
-        (value, _) => value,
-    })
-}
-
-fn available_port(pinned: Option<u16>) -> CliResult<u16> {
-    let config = ConfigFile::load(&config_path()?)?;
-    let saved = config
-        .profiles
-        .get(LOCAL_PROFILE)
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| CliError::usage("GRAD_PORT must be a port number (1-65535)"))
+        })
+        .transpose()?;
+    let saved = previous
         .and_then(|p| p.base_url.as_deref())
         .and_then(|u| url::Url::parse(u).ok())
         .and_then(|u| u.port());
+    // Keep the archived profile usable with the previous server binary.
+    let legacy = saved.filter(|_| previous.is_some_and(is_legacy));
+    if pinned.is_some() && pinned == legacy {
+        return Err(CliError::usage("GRAD_PORT selects the port reserved for the previous local PostgreSQL profile. Unset GRAD_PORT or choose another port."));
+    }
     let preferred = pinned.or(saved).unwrap_or(DEFAULT_PORT);
     let bind = |p| std::net::TcpListener::bind(("127.0.0.1", p));
-    if preferred != 0 && bind(preferred).is_ok() {
+    if Some(preferred) != legacy && bind(preferred).is_ok() {
         return Ok(preferred);
     }
     if pinned.is_some() {
         return Err(CliError::usage(format!(
-            "Cannot bind 127.0.0.1:{preferred}. Choose a free port with --port or GRAD_PORT."
+            "Cannot bind 127.0.0.1:{preferred}. Choose a free port with GRAD_PORT."
         )));
     }
-    Ok(bind(0)?.local_addr()?.port())
+    let candidate = bind(0)?;
+    let port = candidate.local_addr()?.port();
+    if Some(port) == legacy {
+        return Ok(bind(0)?.local_addr()?.port());
+    }
+    Ok(port)
 }
 
 fn server_binary() -> CliResult<PathBuf> {
@@ -133,159 +97,232 @@ fn server_binary() -> CliResult<PathBuf> {
     Ok(path)
 }
 
-pub async fn native(ctx: &Ctx, port: Option<u16>, device: Option<String>) -> CliResult {
-    start(ctx, port, device, false, false, 180).await
+/// Only commands with a local workspace implementation may default to it.
+/// Actual startup is lazy, when the command asks for an SDK client.
+pub(crate) fn uses_workspace(cmd: &Command) -> bool {
+    if let Some(args) = cmd.training_submission() {
+        return !args.cloud && !args.direct;
+    }
+    matches!(
+        cmd,
+        // Only training catalog lookups ask for a client. Inference reads its bundled catalog.
+        Command::Models { .. }
+            | Command::Datasets { .. }
+            | Command::Projects { .. }
+            | Command::Runs { .. }
+            | Command::Artifacts { .. }
+            | Command::Ui(_)
+            | Command::Whoami
+    )
 }
 
-async fn start(
-    ctx: &Ctx,
-    requested: Option<u16>,
-    device: Option<String>,
-    detach: bool,
-    no_wait: bool,
-    timeout: u64,
-) -> CliResult {
-    let profile = local_profile(ctx)?;
-    let _guard = control::command_lock()?;
-    let detached = detach || no_wait || ctx.out.json;
-    let timeout = Duration::from_secs(timeout);
-    let requested = requested_port(requested)?;
-    let device = device.or_else(|| {
-        std::env::var("GRAD_TRAINER_DEVICE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-    });
-    if let Some(active) = running()? {
-        if !detached
-            || requested.is_some_and(|p| p != active.port)
-            || device
-                .as_deref()
-                .is_some_and(|d| d != "auto" && d != active.device)
-        {
-            return Err(CliError::usage(format!(
-                "Grad is already running at {} on {}. Stop it with `grad local down` before restarting.",
-                active.url(), active.device
-            )));
-        }
-        return control::wait_for_start(
-            ctx,
-            active.pid,
-            None,
-            no_wait,
-            timeout,
-            control::startup_log(),
-        )
-        .await;
-    }
-    let executable = server_binary()?;
-    let port = available_port(requested)?;
-    let info = crate::direct::device_info(ctx, device.as_deref()).await?;
-    let base = format!("http://127.0.0.1:{port}");
-    let dir = data_dir()?;
-    let root = root()?;
-    // Previous installations can still need their original URL and storage
-    // credentials to export data. Never modify their files or volumes.
-    let legacy = !root.join("server.json").exists()
-        && (dir.join("ports.json").exists() || dir.join("docker-compose.yml").exists());
-    let (admin, secrets) = save_profile(profile, legacy, |p| {
-        let admin = p
+pub(crate) fn managed(profile: &Profile) -> bool {
+    (profile.extra.get("workspace").and_then(|v| v.as_str()) == Some("sqlite")
+        || is_legacy(profile))
+        && profile.base_url.as_deref().is_some_and(config::is_loopback)
+        && profile
             .api_key
-            .clone()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| new_key("grad_local_"));
-        let secrets = p
-            .extra
-            .get("secrets_key")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(new_secrets_key);
-        p.api_key = Some(admin.clone());
-        p.base_url = Some(base.clone());
-        p.extra.insert("secrets_key".into(), json!(secrets));
-        (grad_sdk::sha256_hex(admin.as_bytes()), secrets)
-    })?;
-    set_default_profile_if_unset(profile)?;
-    let mut cmd = std::process::Command::new(executable);
-    cmd.arg("local")
-        .env("HOST", "127.0.0.1")
-        .env("PORT", port.to_string())
-        .env_remove("DATABASE_URL")
-        .env_remove("GRAD_LOCAL_DETACHED")
-        .env("AUTH_MODE", "api_key")
-        .env("ADMIN_API_KEY_HASH", admin)
-        .env("GRAD_STORAGE_DIR", root)
-        .env("GRAD_LOCAL_POSTGRES_CACHE", dir.join("postgres"))
-        .env("GRAD_LOCAL_WORKER", "1")
-        .env("GRAD_SECRETS_KEY", secrets)
-        .env("GRAD_DEV_MODELS", "1")
-        .env("MIGRATE_ON_BOOT", "true")
-        .env("DEFAULT_WORKSPACE_ID", "local")
-        .env("GRAD_TRAINER_DEVICE", info["id"].as_str().unwrap())
-        .env("GRAD_LOCAL_DEVICE_INFO", info.to_string());
-    if detached {
-        return control::launch(ctx, cmd, no_wait, timeout).await;
+            .as_deref()
+            .is_some_and(|key| !key.trim().is_empty())
+        && profile.access_token.is_none()
+}
+
+pub(crate) fn selected(global: &Global) -> CliResult<bool> {
+    if global.base_url.is_some() || global.api_key.is_some() {
+        return Ok(false);
     }
-    ctx.out.note(format!(
-        "Starting Grad at {base} on {} (profile local). Ctrl-C stops the server.",
-        info["id"].as_str().unwrap()
-    ));
-    #[cfg(unix)]
+    let file = ConfigFile::load(&config_path()?)?;
+    let available = file.profiles.get(LOCAL_PROFILE).is_none_or(managed);
+    if let Some(profile) = &global.profile {
+        return Ok(profile == LOCAL_PROFILE && available);
+    }
+    if [
+        config::ENV_BASE_URL,
+        config::ENV_API_KEY,
+        config::ENV_API_KEY_ALT,
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok_and(|s| !s.trim().is_empty()))
     {
-        use std::os::unix::process::CommandExt;
-        Err(cmd.exec().into())
+        return Ok(false);
     }
-    #[cfg(not(unix))]
-    if cmd.status()?.success() {
-        Ok(())
+    Ok(available && defaults_to_local(&file))
+}
+
+// A saved inference target has no bearing on the training profile.
+fn defaults_to_local(file: &ConfigFile) -> bool {
+    let name = file
+        .default_profile
+        .as_deref()
+        .unwrap_or(config::DEFAULT_PROFILE);
+    if name == LOCAL_PROFILE {
+        return true;
+    }
+    file.profiles.get(name).is_none_or(|profile| {
+        !profile.has_credentials()
+            && profile
+                .base_url
+                .as_deref()
+                .is_none_or(|url| config::normalize_base_url(url) == config::DEFAULT_BASE_URL)
+    })
+}
+
+fn is_legacy(profile: &Profile) -> bool {
+    profile.extra.contains_key("secrets_key")
+}
+
+// An export can use a separate config while sharing the same data directory.
+// Always connect to and stop the server belonging to this config.
+fn profile_root(profile: Option<&Profile>) -> CliResult<PathBuf> {
+    if profile.is_some_and(is_legacy) {
+        Ok(data_dir()?.join("native"))
     } else {
-        Err(CliError::silent_exit(1))
+        root()
     }
 }
 
-pub async fn local(ctx: &Ctx, action: LocalCmd) -> CliResult {
-    match action {
-        LocalCmd::Up {
-            detach,
-            device,
-            port,
-            no_wait,
-            timeout,
-        } => start(ctx, port, device, detach, no_wait, timeout).await,
-        LocalCmd::Status => control::status(ctx, running()?).await,
-        LocalCmd::Logs { follow, tail } => control::logs(ctx, follow, tail).await,
-        LocalCmd::Down => {
-            let _guard = control::command_lock()?;
-            control::stop().await?;
-            ctx.out.line("Grad is stopped. Local data was kept.");
-            ctx.out
-                .done(&json!({"running":false, "profile":LOCAL_PROFILE}))
+pub(crate) async fn client() -> CliResult<Client> {
+    let _guard = control::command_lock().await?;
+    let path = config_path()?;
+    let previous = ConfigFile::load(&path)?
+        .profiles
+        .get(LOCAL_PROFILE)
+        .cloned();
+    if previous.as_ref().is_some_and(|p| !managed(p)) {
+        return Err(CliError::usage(
+            "The local profile points to another server.",
+        ));
+    }
+    let old = previous.as_ref().is_some_and(is_legacy);
+    let active = control::running_at(&profile_root(previous.as_ref())?)?;
+    let key = previous
+        .as_ref()
+        .filter(|_| !old || active.is_some())
+        .and_then(|p| p.api_key.clone())
+        .unwrap_or_else(|| new_key("grad_local_"));
+    let server = if let Some(active) = active {
+        if previous.as_ref().and_then(|p| p.base_url.as_deref()) != Some(&active.url()) {
+            return Err(CliError::usage(
+                "Local workspace profile changed. Run `grad ui --stop` to reconnect.",
+            ));
         }
-        LocalCmd::Reset { yes } => {
-            local_profile(ctx)?;
-            let _guard = control::command_lock()?;
-            if !yes {
-                if ctx.global.is_non_interactive() || !std::io::stdin().is_terminal() {
-                    return Err(CliError::usage(
-                        "`grad local reset` deletes local data. Pass --yes to confirm.",
-                    ));
-                }
-                write!(
-                    std::io::stderr().lock(),
-                    "Delete the local database and artifacts? [y/N] "
-                )?;
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                if !matches!(answer.trim(), "y" | "Y" | "yes") {
-                    return Err(CliError::usage("aborted"));
-                }
-            }
-            control::reset().await?;
-            ctx.out.line(
-                "Deleted the managed local database and files. Run `grad local up` to start fresh.",
-            );
-            ctx.out
-                .done(&json!({"running":false,"profile":LOCAL_PROFILE}))
+        active
+    } else {
+        let port = available_port(previous.as_ref())?;
+        let mut cmd = std::process::Command::new(server_binary()?);
+        cmd.arg("local")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("PORT", port.to_string())
+            .env("GRAD_STORAGE_DIR", root()?)
+            .env("ADMIN_API_KEY_HASH", grad_sdk::sha256_hex(key.as_bytes()))
+            .env("GRAD_DEV_MODELS", "1");
+        for name in [
+            config::ENV_API_KEY,
+            config::ENV_API_KEY_ALT,
+            config::ENV_BASE_URL,
+            "DATABASE_URL",
+            "GRAD_DATABASE_URL",
+            "REDIS_URL",
+            "GRAD_SECRETS_KEY",
+        ] {
+            cmd.env_remove(name);
+        }
+        let server = control::launch(cmd).await?;
+        if let Err(err) = publish(&path, &server.url(), &key, previous, old) {
+            control::stop_at(&root()?).await?;
+            return Err(err);
+        }
+        server
+    };
+    Ok(Client::builder()
+        .profile(LOCAL_PROFILE)
+        .base_url(server.url())
+        .api_key(key)
+        .build()?)
+}
+
+/// Publish only after readiness, under the same config lock as login. A prior
+/// native installation keeps both its profile and its untouched data tree.
+fn publish(
+    path: &std::path::Path,
+    url: &str,
+    key: &str,
+    previous: Option<Profile>,
+    old: bool,
+) -> CliResult {
+    let _lock = ConfigFile::lock(path)?;
+    let mut file = ConfigFile::load(path)?;
+    if file.profiles.get(LOCAL_PROFILE) != previous.as_ref() {
+        return Err(CliError::usage(
+            "Profile changed during startup. Retry the command.",
+        ));
+    }
+    if old {
+        let mut name = "local-postgres".to_string();
+        let mut n = 1;
+        while file.profiles.contains_key(&name) {
+            n += 1;
+            name = format!("local-postgres-{n}")
+        }
+        file.profiles.insert(name, previous.unwrap());
+        eprintln!("Previous Grad data preserved in the native directory. The SQLite workspace starts empty.");
+    }
+    file.profiles.insert(
+        LOCAL_PROFILE.into(),
+        Profile {
+            base_url: Some(url.into()),
+            api_key: Some(key.into()),
+            extra: [("workspace".into(), json!("sqlite"))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+    file.save(path)?;
+    Ok(())
+}
+
+pub(crate) async fn stop(ctx: &Ctx) -> CliResult {
+    let _guard = control::command_lock().await?;
+    let config = ConfigFile::load(&config_path()?)?;
+    let profile = config.profiles.get(LOCAL_PROFILE).filter(|p| managed(p));
+    control::stop_at(&profile_root(profile)?).await?;
+    ctx.out.line("Local workspace stopped.");
+    ctx.out.done(&json!({"running":false}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uses_workspace;
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn inference_target_does_not_redirect_workspace_commands() {
+        let mut config: super::ConfigFile = serde_json::from_value(serde_json::json!({
+            "inference_target":"local",
+            "profiles":{"default":{"api_key":"test-key","base_url":"https://api.gradiated.com"}}
+        }))
+        .unwrap();
+        assert!(!super::defaults_to_local(&config));
+        config
+            .extra
+            .insert("inference_target".into(), "cloud".into());
+        config.default_profile = Some("local".into());
+        assert!(super::defaults_to_local(&config));
+        config.default_profile = None;
+        config.profiles.clear();
+        assert!(super::defaults_to_local(&config));
+    }
+
+    #[test]
+    fn cloud_submissions_bypass_workspace_even_when_local_is_the_default() {
+        for args in [&["grad", "train"][..], &["grad", "runs", "create"]] {
+            let implicit = Cli::try_parse_from(args).unwrap();
+            assert!(uses_workspace(&implicit.command));
+            let cloud = Cli::try_parse_from(args.iter().copied().chain(["--cloud"])).unwrap();
+            assert!(cloud.command.training_submission().unwrap().cloud);
+            assert!(!uses_workspace(&cloud.command));
         }
     }
 }

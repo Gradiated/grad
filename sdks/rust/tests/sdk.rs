@@ -164,10 +164,11 @@ async fn no_key_for_a_remote_server_fails_before_sending() {
 
 #[tokio::test]
 async fn connection_errors_name_the_url_and_the_cause() {
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // Reserve the port without listening. Another test could otherwise
+    // bind its HTTP mock between dropping the listener and this request.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = socket.local_addr().unwrap().port();
     let c = client(&format!("http://127.0.0.1:{}", port)).with_max_retries(0);
     let e = c.models().list().await.unwrap_err();
     assert!(matches!(e, Error::Connection { .. }), "{:?}", e);
@@ -179,7 +180,7 @@ async fn connection_errors_name_the_url_and_the_cause() {
     );
     assert!(msg.contains("/v1/base-models"), "{}", msg);
     assert!(msg.to_lowercase().contains("refused"), "{}", msg);
-    assert!(msg.contains("grad local up"), "{}", msg);
+    assert!(msg.contains("grad --profile local ui --no-open"), "{}", msg);
     assert!(!msg.contains("network_error"));
     assert_eq!(e.status(), 0);
     assert_eq!(e.code(), "connection_error");

@@ -61,7 +61,7 @@ pub struct Profile {
     pub oauth_resource: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_scope: Option<String>,
-    /// Fields written by other tools (for example `grad local up`'s trainer key).
+    /// Fields written by other tools.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -518,7 +518,7 @@ pub fn refuse_login_tokens(api_key: Option<&str>) -> Result<()> {
 
 pub fn missing_key_message(base_url: &str) -> String {
     format!(
-        "No API key for {}: pass an API key, set {}, or export {}=local to use a `grad local up` stack.",
+        "No API key for {}: pass an API key, set {}, or export {}=local after starting the workspace with `grad --profile local ui --no-open`.",
         base_url, ENV_API_KEY, ENV_PROFILE
     )
 }
@@ -598,7 +598,7 @@ pub fn resolve(inputs: &ConfigInputs) -> Result<ResolvedConfig> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<none>".into());
         let command = if profile_name == "local" {
-            "grad local".to_owned()
+            "grad --profile local ui --no-open".to_owned()
         } else {
             format!("grad login --profile {profile_name}")
         };
@@ -717,7 +717,7 @@ mod tests {
         assert!(!is_loopback("https://api.gradiated.com"));
         assert_eq!(
             missing_key_message("https://x"),
-            "No API key for https://x: pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack."
+            "No API key for https://x: pass an API key, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`."
         );
     }
 

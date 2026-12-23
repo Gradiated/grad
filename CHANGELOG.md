@@ -7,6 +7,8 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
+- Local workspace commands start SQLite automatically. Use `grad ui` for the dashboard. A running PostgreSQL workspace stays accessible until `grad ui --stop`. Export data before switching to SQLite.
+
 - Run local models with llama.cpp, resume chats with `grad chat`, serve a shared loopback API with `grad serve --detach`, and connect coding agents using `grad launch`.
 
 - Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.

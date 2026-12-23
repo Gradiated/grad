@@ -103,7 +103,7 @@ class ErrorMappingTests(unittest.TestCase):
         err = error_from_response(status=404, headers={}, body=b"", method="GET", url=cloud)
         self.assertIsInstance(err, grad.FeatureUnavailableError)
         self.assertEqual((err.status, err.code), (404, "cloud_training_unavailable"))
-        self.assertIn("grad local up", str(err))
+        self.assertIn("grad --profile local ui --no-open", str(err))
         # A real problem body, or any other server, stays a plain NotFoundError.
         err = error_from_response(status=404, headers={}, body=b'{"code":"dataset_not_found"}', method="GET", url=cloud)
         self.assertIsInstance(err, grad.NotFoundError)
@@ -410,11 +410,11 @@ class ActionableHintsAndReprTests(unittest.TestCase):
             self_hosted_client.models.list()
         self.assertIn("GRAD_EXTRA_MODELS_JSON", str(sctx.exception))
 
-        # Localhost connection error includes actionable grad local up hint
+        # Localhost connection error includes actionable grad --profile local ui --no-open hint
         local_client, _, _ = make_client({"GET /v1/base-models": refused()}, base_url="http://127.0.0.1:18787")
         with self.assertRaises(grad.APIConnectionError) as lctx:
             local_client.models.list()
-        self.assertIn("grad local up", str(lctx.exception))
+        self.assertIn("grad --profile local ui --no-open", str(lctx.exception))
 
     def test_informative_secret_safe_reprs(self) -> None:
         from unittest import mock

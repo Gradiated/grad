@@ -84,7 +84,7 @@ describe("configuration", () => {
     const grad = new Grad({ configPath: file, fetch: (async (u: string) => { calls.push(u); return new Response("{}"); }) as typeof fetch });
     expect(await grad.config()).toEqual({ baseURL: "https://other.example", apiKeySource: "none" });
     await expect(grad.models.list()).rejects.toThrow(
-      "No API key for https://other.example: pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack. (the key saved in profile 'default' belongs to https://cloud.example, so it was not sent)",
+      "No API key for https://other.example: pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`. (the key saved in profile 'default' belongs to https://cloud.example, so it was not sent)",
     );
     expect(calls).toEqual([]);
     delete process.env.GRADIATED_BASE_URL;
@@ -128,7 +128,7 @@ describe("configuration", () => {
       return new Response(JSON.stringify({ data: [] }), { status: 200, headers: { "content-type": "application/json" } });
     }) as typeof fetch;
     const missing =
-      "No API key for https://api.test: pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local to use a `grad local up` stack.";
+      "No API key for https://api.test: pass `apiKey`, set GRADIATED_API_KEY, or export GRADIATED_PROFILE=local after starting the workspace with `grad --profile local ui --no-open`.";
 
     // Selected by name, or picked up as the default profile: no key, so nothing is sent.
     for (const grad of [new Grad({ configPath: file, profile: "cloud", fetch: fetchSpy }), new Grad({ configPath: file, fetch: fetchSpy })]) {

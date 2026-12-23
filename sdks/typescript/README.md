@@ -9,7 +9,7 @@ TypeScript SDK for `grad`: push datasets, preview and launch fine-tuning runs, s
 npm install @gradiated/grad
 export GRADIATED_API_KEY=grad_...  # or `grad login --api-key KEY` to save it in a profile
 # or for a local dev stack:
-grad local up -d                  # local stack with tiny CPU test models (brew install gradiated/tap/grad)
+grad --profile local ui --no-open                  # workspace with tiny CPU test models (brew install gradiated/tap/grad)
 export GRADIATED_PROFILE=local    # or set GRADIATED_BASE_URL + GRADIATED_API_KEY (or GRAD_API_KEY)
 ```
 
@@ -230,7 +230,7 @@ The router uses inline text, instructions and function call history. It preserve
 
 Configuration resolves in the standard order: constructor options (`new Grad({ baseURL, apiKey, profile, timeoutMs, maxRetries })`) → selected profile `api_key` (`profile` / `GRADIATED_PROFILE`) → `GRADIATED_API_KEY` / `GRAD_API_KEY` and `GRADIATED_BASE_URL` → profile `api_key` (`~/.config/gradiated/config.json`, bound to the profile's `base_url`) → `https://api.gradiated.com`. Every method accepts `{ signal }` (`AbortSignal`).
 
-The SDK's only credential is an API key: the `apiKey` option, `GRADIATED_API_KEY` (or `GRAD_API_KEY`), or a profile's `api_key`. It never reads, sends or refreshes OAuth tokens; a profile holding only the OAuth session from `grad login` counts as having no key. With no key for a remote server, every request fails with `GradUsageError` (`missing_api_key`) before anything is sent; a loopback server (such as `grad local up`) is called without authentication.
+The SDK's only credential is an API key: the `apiKey` option, `GRADIATED_API_KEY` (or `GRAD_API_KEY`), or a profile's `api_key`. It never reads, sends or refreshes OAuth tokens; a profile holding only the OAuth session from `grad login` counts as having no key. With no key for a remote server, every request fails with `GradUsageError` (`missing_api_key`) before anything is sent; a loopback server (such as `grad --profile local ui --no-open`) is called without authentication.
 
 Requests default to a 60 s per-attempt timeout (downloads and SSE streams use an idle timeout) and retry twice on `408`/`429`/`5xx` with jittered backoff honoring `Retry-After`. Every `POST` reuses one `Idempotency-Key` across retries (or `{ idempotencyKey }` on creates). Redirects leaving the API origin are refused.
 
