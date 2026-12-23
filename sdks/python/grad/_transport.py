@@ -264,9 +264,9 @@ class Transport:
                 cause=exc,
             )
         if is_loopback(self.base_url):
-            hint = "Is grad running? Start locally with `grad local up` or set GRADIATED_BASE_URL."
+            hint = "Is grad running? Start locally with `grad --profile local ui --no-open` or set GRADIATED_BASE_URL."
         else:
-            hint = "Check GRADIATED_BASE_URL (or Grad(base_url=...)); for a local stack run `grad local up`."
+            hint = "Check GRADIATED_BASE_URL (or Grad(base_url=...)); for a local stack run `grad --profile local ui --no-open`."
         return APIConnectionError(
             f"Cannot reach grad-server at {self.base_url} ({where}): {type(exc).__name__}: {exc}. {hint}",
             method=method,

@@ -42,8 +42,6 @@ impl Control {
             "port": env::var("PORT").ok().and_then(|s| s.parse::<u16>().ok()).unwrap_or(8787),
             "device": env::var("GRAD_TRAINER_DEVICE").unwrap_or_else(|_| "auto".into()),
             "socket": path,
-            "detached": env::var_os("GRAD_LOCAL_DETACHED").is_some(),
-            "managed_database": env::var_os("GRAD_DATABASE_URL").is_none(),
         });
         let file = tempfile::NamedTempFile::new_in(root)?;
         serde_json::to_writer(&file, &state)?;

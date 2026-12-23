@@ -7,19 +7,32 @@ Helm chart, the four SDKs and the CLI) shares one version, and the format follow
 
 ## Unreleased
 
-- Run local models with llama.cpp, resume chats with `grad chat`, serve a shared loopback API with `grad serve --detach`, and connect coding agents using `grad launch`.
-
-- Train GRPO on image prompts with image-capable models. Image prompts that do not fit the context are skipped whole instead of truncated.
-
-- `grad login` keeps your saved local inference target.
-
-- Run a prompt with `grad infer`, switch between local and Cloud with `grad target`, and manage resumable local model downloads with `grad models`.
-
 - Stream already merged delta files at training startup so large inline images need no second sort.
 
-- Local training resume errors identify changed resolved settings and distinguish changed records without printing their values.
+## [0.9.0] - 2026-12-23
 
-- grad-server exports `grad_storage_operation_duration_seconds` and `grad_storage_operation_errors_total` again, so the object storage alert and dashboard panels work. `grad_storage_operations_cancelled_total` counts the calls whose caller stopped waiting.
+### Breaking changes
+
+- The `grad local` commands have been removed. Local workspace commands start SQLite automatically. Use `grad --profile local ui` for the dashboard, add `--no-open` to start the API for SDKs, and run `grad ui --stop` to stop it. ([#302](https://github.com/Gradiated/grad/pull/302))
+
+**Upgrading a local PostgreSQL workspace**
+
+SQLite starts empty. Before switching, finish or cancel any active jobs and export the datasets and artifacts you need. If the previous server is running, the new CLI can still reach it with `--profile local` until you run `grad ui --stop`. If it is stopped, use the previous release to start it before switching. Grad preserves the old data and archives its profile. See the [upgrade instructions](https://github.com/Gradiated/grad/blob/v0.9.0/docs/SELF_HOSTING.md#upgrading-from-a-local-postgresql-workspace). Cloud and self-hosted servers continue to use PostgreSQL.
+
+### New features
+
+- Use `grad infer` for a single prompt, `grad target` to select local or Cloud inference, and `grad models pull` for resumable downloads. Signing in preserves an explicit inference target. ([#297](https://github.com/Gradiated/grad/pull/297))
+- Run local models with llama.cpp, resume conversations with `grad chat`, serve a loopback API with `grad serve --detach`, and connect Codex, Claude Code or OpenCode with `grad launch`. ([#299](https://github.com/Gradiated/grad/pull/299))
+- Train GRPO on image prompts with image-capable models. Grad skips image prompts that exceed the context window instead of truncating them. ([#295](https://github.com/Gradiated/grad/pull/295))
+
+### Improvements
+
+- The training autoscaler can see the GPU memory required by queued runs. ([#298](https://github.com/Gradiated/grad/pull/298))
+
+### Fixes
+
+- When local training cannot resume, Grad identifies changed settings and distinguishes changed records without printing their values. ([#256](https://github.com/Gradiated/grad/pull/256))
+- The server again exports `grad_storage_operation_duration_seconds` and `grad_storage_operation_errors_total` for object storage monitoring. Use `grad_storage_operations_cancelled_total` to count operations the caller stopped waiting for. ([#270](https://github.com/Gradiated/grad/pull/270))
 
 ## [0.8.0] - 2026-12-22
 

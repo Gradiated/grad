@@ -33,7 +33,7 @@ impl Executor {
     }
 }
 
-struct Trainer(Child);
+pub(crate) struct Trainer(pub(crate) Child);
 
 #[cfg(unix)]
 impl Trainer {
@@ -46,6 +46,14 @@ impl Trainer {
 
 impl Drop for Trainer {
     fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+impl Trainer {
+    pub(crate) fn terminate(&mut self) {
+        #[cfg(not(unix))]
+        let _ = self.0.start_kill();
         #[cfg(unix)]
         if let Some(pid) = self.pid() {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);

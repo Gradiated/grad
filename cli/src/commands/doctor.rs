@@ -205,7 +205,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
         Ok(v) => v,
         Err(e) => {
             let hint = if is_local {
-                "Start the local stack with `grad local up` (or check `grad local status`)."
+                "Open your local workspace with `grad --profile local ui`."
             } else {
                 "Verify --base-url / GRADIATED_BASE_URL and server reachability."
             };
@@ -252,7 +252,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
             "server",
             format!("ready in {} ms{}, but auth failed: {}", ms, ver, e),
             if is_local {
-                "Run `export GRADIATED_PROFILE=local` or `grad local reset`."
+                "Check the local profile or restart the workspace with `grad ui --stop` and `grad --profile local ui`."
             } else {
                 "Run `grad login` or create a new key with `grad keys create`."
             },
@@ -260,7 +260,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
         Err(e) if e.code() == "cloud_training_unavailable" => Check::warn(
             "server",
             format!("{} does not serve training yet", cfg.base_url),
-            "Run `grad local up -d && export GRADIATED_PROFILE=local` for a local stack.",
+            "Run `grad --profile local ui` for the local workspace.",
         ),
         Err(e) => Check::fail(
             "server",
@@ -268,7 +268,7 @@ async fn check_server(client_res: &Result<Client, SdkError>) -> Check {
                 "ready in {} ms{}, but /v1/base-models failed: {}",
                 ms, ver, e
             ),
-            "Check server logs (`grad local logs`).",
+            "Check the server logs.",
         ),
     }
 }
@@ -298,8 +298,12 @@ fn check_local() -> Check {
                 server.pid
             ),
         ),
-        Ok(None) => Check::pass("local", "Local server stopped"),
-        Err(e) => Check::warn("local", e.message, "Run `grad local status` for details."),
+        Ok(None) => Check::pass("local", "SQLite workspace starts on demand"),
+        Err(e) => Check::warn(
+            "local",
+            e.message,
+            "Check the local workspace directory permissions.",
+        ),
     }
 }
 

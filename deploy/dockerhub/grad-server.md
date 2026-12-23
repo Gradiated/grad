@@ -8,7 +8,7 @@ The [grad](https://github.com/Gradiated/grad) API server and web UI. grad turns 
 
 ## Usage
 
-For a local installation, use the Grad release and run `grad local`. This starts native processes without pulling any container images.
+For a local installation, use the Grad release and run `grad --profile local ui`. This starts native processes without pulling any container images.
 
 For a container deployment, see the [Compose configuration](https://github.com/Gradiated/grad/blob/main/server/docker-compose.yml) and the [setup instructions](https://github.com/Gradiated/grad/blob/main/docs/SELF_HOSTING.md#container-deployments).
 

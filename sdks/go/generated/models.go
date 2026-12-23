@@ -3545,7 +3545,7 @@ type PlanRunResponse struct {
 	EstimatedDurationS int `json:"estimated_duration_s"`
 	// MinGPUMemoryGb GPU memory (GB) this run needs: the base's min_gpu_memory_gb plus a teacher loaded beside it. Null when the base's requirement is unknown.
 	MinGPUMemoryGb *float64 `json:"min_gpu_memory_gb"`
-	// PricePerMillionTokens The base model's price, USD per million tokens.
+	// PricePerMillionTokens The base model's price, USD per million tokens. Zero for the local workspace.
 	PricePerMillionTokens float64 `json:"price_per_million_tokens"`
 	// TrainedTokenFraction The share of tokens that are trained on (the loss mask), the rest being prompt context.
 	TrainedTokenFraction float64 `json:"trained_token_fraction"`
@@ -4717,7 +4717,7 @@ type Run struct {
 	ResolvedConfig ResolvedRunConfig `json:"resolved_config"`
 	// MaxCostUSD Hard spend cap in USD (null: none). The run is never billed past it.
 	MaxCostUSD *float64 `json:"max_cost_usd"`
-	// PricePerMillionTokens USD per million tokens processed, fixed when the run was created.
+	// PricePerMillionTokens USD per million tokens processed, fixed when the run was created. Zero for the local workspace.
 	PricePerMillionTokens float64 `json:"price_per_million_tokens"`
 	// TokensProcessed Training tokens processed so far, over every attempt.
 	TokensProcessed int `json:"tokens_processed"`

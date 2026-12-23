@@ -1,0 +1,180 @@
+"""Real, isolated llama.cpp smoke test. Run after cargo build --bin grad."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path(__file__).resolve().parents[2]
+MODEL = "qwen/qwen3.5-0.8b"
+OPTIONS = ("--offline", "--quantization", "q4", "--context", "2048")
+PROMPT = "Reply with just the word blue."
+HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def seed(home, cache):
+    # Stage only raw downloads, never an extracted executable or a verification
+    # marker. The real offline pull will hash them against the built-in catalog.
+    release = json.loads((ROOT / "cli/src/native/releases.json").read_text())
+    target = {
+        ("Linux", "x86_64"): "ubuntu-x64",
+        ("Linux", "aarch64"): "ubuntu-arm64",
+        ("Darwin", "arm64"): "macos-arm64",
+    }[platform.system(), platform.machine()]
+    root = home / "data/gradiated/local/inference-v2"
+    root.mkdir(mode=0o700, parents=True)
+    (root / "weights").mkdir()
+    cache.mkdir(parents=True, exist_ok=True)
+    for asset, folder, ext in (
+        (release["engines"][target], root, ".tgz"),
+        (release["models"][MODEL]["q4"], root / "weights", ".gguf"),
+    ):
+        source = cache / (asset["sha256"] + ext)
+        if not source.exists():
+            with tempfile.NamedTemporaryFile(dir=cache) as tmp:
+                subprocess.run([
+                    "curl", "-q", "--proto", "=https", "-fsSL", "--retry", "3",
+                    "--max-time", "180", "--max-filesize", str(asset["bytes"]),
+                    "-o", tmp.name, asset["url"],
+                ], check=True, timeout=250)
+                os.link(tmp.name, source)
+        shutil.copyfile(source, folder / source.name)
+
+
+def stream_text(response, path):
+    assert response.headers.get_content_type() == "text/event-stream"
+    events = []
+    for line in response:
+        name = None
+        if line.startswith(b"event:"):
+            name = line[6:].strip().decode()
+            line = response.readline()
+        assert line.startswith(b"data:"), line
+        assert response.readline() in (b"\n", b"\r\n"), "Missing SSE frame delimiter"
+        if line[5:].strip() == b"[DONE]":
+            assert path == "chat/completions" and not response.read()
+            break
+        event = json.loads(line[5:])
+        if path != "chat/completions":
+            assert name == event["type"], (name, event)
+        events.append(event)
+    else:
+        assert path != "chat/completions", "Missing [DONE]"
+    if path == "chat/completions":
+        chunks = [event["choices"][0] for event in events]
+        assert chunks[-1]["finish_reason"] in ("stop", "length")
+        return "".join(c["delta"].get("content") or "" for c in chunks)
+    if path == "responses":
+        assert events[-1]["type"] == "response.completed", events[-1]
+        return "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+    assert events[-1]["type"] == "message_stop", events[-1]
+    return "".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta")
+
+
+def exercise_api(endpoint):
+    with HTTP.open(endpoint + "/health", timeout=5) as response:
+        assert json.load(response)["status"] == "ok"
+    with HTTP.open(endpoint + "/v1/models", timeout=5) as response:
+        assert [m["id"] for m in json.load(response)["data"]] == [MODEL]
+    for path in ("chat/completions", "responses", "messages"):
+        body = {"model": MODEL, "temperature": 0}
+        if path == "responses":
+            body.update(input=PROMPT, max_output_tokens=32)
+        else:
+            body.update(messages=[{"role": "user", "content": PROMPT}], max_tokens=32)
+        for stream in (False, True):
+            print(f"POST /v1/{path} stream={stream}", flush=True)
+            payload = json.dumps(dict(body, stream=stream)).encode()
+            request = urllib.request.Request(endpoint + "/v1/" + path, payload, {"Content-Type": "application/json"})
+            with HTTP.open(request, timeout=45) as response:
+                if stream:
+                    text = stream_text(response, path)
+                else:
+                    reply = json.load(response)
+                    assert reply["model"] == MODEL, reply
+                    if path == "chat/completions":
+                        text = reply["choices"][0]["message"]["content"]
+                    elif path == "responses":
+                        text = reply["output"][0]["content"][0]["text"]
+                    else:
+                        text = reply["content"][0]["text"]
+                assert text.strip(), (path, stream, text)
+
+
+def run(home, binary):
+    env = {
+        "HOME": str(home), "PATH": os.environ["PATH"], "DO_NOT_TRACK": "1",
+        "XDG_DATA_HOME": str(home / "data"), "XDG_CONFIG_HOME": str(home / "config"),
+    }
+
+    def grad(*args, prompt=""):
+        print("grad", *args, flush=True)
+        result = subprocess.run(
+            [binary, "--json", *args], input=prompt, text=True, cwd=home, env=env,
+            stdout=subprocess.PIPE, timeout=210, check=True,
+        )
+        output = json.loads(result.stdout)
+        assert output["ok"], output
+        return output["data"]
+
+    try:
+        assert grad("models", "pull", MODEL, *OPTIONS)["quantization"] == "q4"
+        assert grad("ps") == []
+        answer = grad("infer", MODEL, "--local", *OPTIONS, "--max-tokens", "32", prompt=PROMPT)
+        assert answer["target"] == "local" and answer["model"] == MODEL
+        assert answer["text"].strip() and 0 < answer["usage"]["completion_tokens"] <= 32
+        worker, = grad("ps")
+        assert worker["model"] == MODEL and worker["pid"] > 0 and worker["endpoint"] is None
+
+        chat = grad("chat", MODEL, "--local", *OPTIONS, prompt=PROMPT)
+        assert chat["id"] and chat["text"].strip()
+        resumed = grad("chat", "--resume", chat["id"], "--offline", prompt="Repeat that word.")
+        assert resumed["id"] == chat["id"] and resumed["text"].strip()
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            address = sock.getsockname()
+        endpoint = f"http://127.0.0.1:{address[1]}"
+        serve = ("serve", MODEL, "--detach", "--port", str(address[1]), *OPTIONS)
+        server = grad(*serve)
+        assert server["detached"] and server["endpoint"] == endpoint
+        serving, = grad("ps")
+        assert serving["pid"] == worker["pid"] and serving["endpoint"] == endpoint + "/v1"
+        exercise_api(endpoint)
+
+        grad("stop", MODEL)
+        assert grad("ps") == []
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                socket.create_connection(address, timeout=1).close()
+            except ConnectionRefusedError:
+                break
+            if time.monotonic() >= deadline:
+                raise AssertionError("The detached API is still listening after grad stop")
+            time.sleep(0.05)
+
+        # A cold detached start must also accept requests immediately.
+        grad(*serve)
+        exercise_api(endpoint)
+    finally:
+        grad("stop", "--all")
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run this smoke test with Python assertions enabled")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache", type=Path, default=ROOT / "target/inference-assets")
+    parser.add_argument("--grad", type=Path, default=ROOT / "target/debug/grad")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="grad-inference-") as directory:
+        seed(Path(directory), args.cache)
+        run(Path(directory), args.grad.resolve(strict=True))

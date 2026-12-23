@@ -355,10 +355,9 @@ jobs:
         with:
           name: native-macos
 
-      - name: Build and exercise the native stack
+      - name: Build and exercise the SQLite workspace
         run: |
           cargo build --locked --bin grad --bin grad-server
-          scripts/build-valkey target/debug
           GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
 
       - name: Save the Rust build cache
@@ -371,7 +370,7 @@ jobs:
 
   rust:
     name: Rust server, SDK and CLI (coverage gate)
-    runs-on: ubuntu-24.04 # Match the Linux release toolchain for musl and Valkey.
+    runs-on: ubuntu-24.04 # Match the Linux release toolchain for musl.
     permissions:
       contents: read
       id-token: write # Codecov OIDC upload
@@ -426,18 +425,11 @@ jobs:
           pnpm -C server/ui exec vite build
           echo "GRAD_UI_ASSETS=$PWD/server/ui/dist" >> "$GITHUB_ENV"
 
-      - name: Build the bundled Valkey server for native lifecycle tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          scripts/build-valkey "$RUNNER_TEMP/grad-valkey"
-          echo "GRAD_VALKEY_BIN=$RUNNER_TEMP/grad-valkey/grad-valkey-server" >> "$GITHUB_ENV"
-
       - name: Build native CLI, server and test harness
         run: cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
 
       - name: Exercise native startup, restart and shutdown
-        run: GRAD_SMOKE_IMPORT=1 GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
+        run: GRAD_BIN="$PWD/target/debug/grad" tests/native/smoke.sh
 
       - name: Install the reference worker dependencies
         run: scripts/install-jsonschema.sh
@@ -468,8 +460,9 @@ jobs:
           cargo install cargo-llvm-cov --locked --version 0.9.2
           export GRAD_TEST_STACK="$PWD/target/debug/grad-test-stack"
           export GRAD_TEST_NATIVE_SERVER="$PWD/target/llvm-cov-target/debug/grad-server"
-          export GRAD_TEST_MANAGED_POSTGRES=1
           cargo llvm-cov --locked --workspace --exclude grad-test-stack --no-report
+          LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/grad-%p-%m.profraw" \
+            GRAD_SMOKE_TRAIN=1 GRAD_BIN="$PWD/target/llvm-cov-target/debug/grad" tests/native/smoke.sh
           # Include the SDK driving the instrumented native server and eval worker.
           python3 -m pip install "httpx==0.29.0"
           LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/grad-%p-%m.profraw" \

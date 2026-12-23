@@ -18,7 +18,6 @@ mise install
 pnpm -C server/ui install --frozen-lockfile
 pnpm -C server/ui exec vite build
 cargo build --locked --bin grad --bin grad-server --bin grad-test-stack
-scripts/build-valkey target/debug  # Linux requires musl-tools
 ```
 
 If you want to run the live SDK, CLI, or Web UI browser tests, also install the reference worker's Python dependencies (`jsonschema`, `pyarrow`, and `duckdb`) using the mise-managed Python:
@@ -27,15 +26,15 @@ If you want to run the live SDK, CLI, or Web UI browser tests, also install the 
 mise exec -- scripts/install-jsonschema.sh
 ```
 
-Run the local stack as a regular user.
+Open the local workspace.
 
 ```bash
-target/debug/grad local up -d
+target/debug/grad --profile local ui --no-open
 export GRADIATED_PROFILE=local   # only needed if you already have a Cloud profile
 target/debug/grad doctor
 ```
 
-Use `target/debug/grad local down` to stop it. The local stack registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
+Use `target/debug/grad ui --stop` to stop it. The SQLite workspace registers `test/tiny-qwen3` and `test/tiny-bert` for fast CPU runs without a GPU.
 
 ## Repo layout
 

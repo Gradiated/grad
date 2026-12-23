@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Gradiated Training & Serving API
-  version: 0.8.0
+  version: 0.9.0
   description: |
     On Gradiated Cloud, authenticate user requests to /v1 with an Authorization
     bearer header containing a grad_ API key or a grada_ OAuth access token for
@@ -2241,8 +2241,8 @@ components:
             the base's requirement is unknown."
         price_per_million_tokens:
           type: number
-          exclusiveMinimum: 0
-          description: The base model's price, USD per million tokens.
+          minimum: 0
+          description: The base model's price, USD per million tokens. Zero for the local workspace.
         trained_token_fraction:
           type: number
           minimum: 0
@@ -3537,8 +3537,8 @@ components:
           description: "Hard spend cap in USD (null: none). The run is never billed past it."
         price_per_million_tokens:
           type: number
-          exclusiveMinimum: 0
-          description: USD per million tokens processed, fixed when the run was created.
+          minimum: 0
+          description: USD per million tokens processed, fixed when the run was created. Zero for the local workspace.
         tokens_processed:
           type: integer
           minimum: 0

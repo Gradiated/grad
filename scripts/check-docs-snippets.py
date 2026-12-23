@@ -5,7 +5,7 @@
     python3 scripts/check-docs-snippets.py --docs DOCS --cloud      # torch-worker blocks (uploads, adapters)
     python3 scripts/check-docs-snippets.py --docs DOCS --list       # show blocks, run nothing
     python3 scripts/check-docs-snippets.py --docs DOCS --offline    # skip the Hugging Face blocks
-    python3 scripts/check-docs-snippets.py --docs DOCS --local --only evaluations  # on `grad local up` with a configured dev inference endpoint
+    python3 scripts/check-docs-snippets.py --docs DOCS --local --only evaluations  # on a self-hosted profile with a configured dev inference endpoint
 
 It starts grad-test-stack (reference worker; with --cloud the fake Cloud API and
 the torch worker, since reference artifacts aren't real adapters), extracts every ```python
@@ -17,7 +17,7 @@ imports run online (with a small `limit` injected) unless --offline. Blocks that
 downloaded artifact with torch run in --cloud mode under GRAD_TRAINER_PYTHON. Stdlib + the
 Python SDK only (PYTHONPATH=sdks/python is set for the blocks; the SDK needs httpx).
 
---local runs every block (with and without --cloud) against a running `grad local up` (with a configured dev inference endpoint)
+--local runs every block (with and without --cloud) against a running self-hosted API (with a configured dev inference endpoint)
 stack instead (the 'local' profile, or --base-url/--api-key): its CPU torch trainer trains the
 seeds, and the configured dev inference endpoint answers the evals, so every catalog model becomes a dev model
 (the 8B-and-smaller Qwens test/tiny-qwen3, the larger ones test/tiny-qwen3-teacher) and every
@@ -92,7 +92,7 @@ SKIP = [
     ("", "from sentence_transformers import", "needs sentence-transformers"),
     ("", "vllm serve", "needs a GPU and vLLM"),
     ("", "sglang.launch_server", "needs a GPU and SGLang"),
-    ("", "grad local up", "starts a native server (the harness is already a local stack)"),
+    ("", "grad ui --stop", "the harness owns the workspace lifecycle"),
     ("self-hosting.mdx", "pg_dump", "backs up a real database and bucket"),
     ("", "helm upgrade", "needs a Kubernetes cluster"),
     ("", "kubectl ", "needs a Kubernetes cluster"),
@@ -102,7 +102,7 @@ SKIP = [
     ("", "from langsmith", "LangSmith SDK and account"),
     ("", "from posthog", "PostHog SDK and project"),
     ("", "posthog.capture", "PostHog SDK and project"),
-    ("self-hosting.mdx", "grad --profile local ui", "opens a browser on the `grad local up` profile (cli/tests/cli.rs covers grad ui)"),
+    ("self-hosting.mdx", "grad --profile local ui", "opens the local dashboard (cli/tests/cli.rs covers grad ui)"),
 ]
 # Hugging Face downloads: run online (the default), skipped with --offline.
 HF = ("from_hf(", "import hf ", "from_benchmark(", "import benchmark ")
@@ -331,7 +331,7 @@ class Runner:
         }
         for name, text in FILES.items():
             (work / name).write_text(text)
-        # The `local` profile `grad local up` writes, for blocks that `export GRADIATED_PROFILE=local`.
+        # A local profile pointing at the harness, for blocks that `export GRADIATED_PROFILE=local`.
         config = work / ".config" / "gradiated" / "config.json"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps({"profiles": {"local": {"base_url": base_url, "api_key": api_key}}}))
@@ -974,7 +974,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--docs", required=True, type=Path, help="product/website/src/docs/training in the docs repo (with --compile, also one .md file)")
     ap.add_argument("--cloud", action="store_true", help="run the blocks that need the torch worker (fake Cloud API)")
-    ap.add_argument("--local", action="store_true", help="run every block on `grad local up` with a configured dev inference endpoint (the 'local' profile)")
+    ap.add_argument("--local", action="store_true", help="run every block on a self-hosted profile with a configured dev inference endpoint (the 'local' profile)")
     ap.add_argument("--base-url", help="use a running stack instead of starting one (with --api-key)")
     ap.add_argument("--api-key", default="")
     ap.add_argument("--grad-bin", default=shutil.which("grad") or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "debug" / "grad"))

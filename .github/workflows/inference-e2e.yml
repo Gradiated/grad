@@ -1,0 +1,46 @@
+name: Local inference
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: inference-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  inference:
+    name: Real llama.cpp CPU inference and serving
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@9e7f7633ff6f6d6048a9418a68d48f288f50eb14 # v4.2.3
+        with:
+          install_args: rust
+
+      # Reuse the CLI job's compiled dependencies.
+      - uses: ./.github/actions/rust-cache
+        with:
+          name: cli
+
+      - run: cargo build --locked --bin grad
+
+      # Only raw, pinned files. Grad verifies both and installs the runtime
+      # in a brand new home on every run, even on a cache hit.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/inference-assets
+          key: inference-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cli/src/native/releases.json') }}
+
+      - name: Pull, infer, chat, serve and stop
+        timeout-minutes: 10
+        run: python3 tests/native/inference.py --cache "$RUNNER_TEMP/inference-assets"

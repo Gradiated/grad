@@ -777,7 +777,7 @@ async fn publish_and_download(api: &Api, store: &Store, dir: &std::path::Path, r
 
 #[cfg(unix)]
 #[tokio::test]
-async fn local_worker_processes_and_fences_jobs() {
+async fn self_hosted_worker_processes_and_fences_jobs() {
     with_database(worker).await;
 }
 
@@ -807,16 +807,13 @@ async fn worker(url: String) {
     };
     drop(listener);
     let mut server = Command::new(env!("CARGO_BIN_EXE_grad-server"))
-        .arg("local")
         .kill_on_drop(true)
         .env_clear()
-        .envs(
-            std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE" || k == "GRAD_VALKEY_BIN"),
-        )
+        .envs(std::env::vars_os().filter(|(k, _)| k == "LLVM_PROFILE_FILE"))
         .envs(std::env::var_os("GRAD_TEST_REDIS_URL").map(|url| ("REDIS_URL", url)))
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("PORT", addr.port().to_string())
-        .env("GRAD_DATABASE_URL", &url)
+        .env("DATABASE_URL", &url)
         .env("ADMIN_API_KEY_HASH", hex::encode(Sha256::digest(&api.key)))
         .env("GRAD_STORAGE_DIR", tmp.path())
         .env("GRAD_LOCAL_WORKER", "1")

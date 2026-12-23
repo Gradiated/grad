@@ -1,8 +1,5 @@
 #[cfg(unix)]
 mod local_control;
-mod postgres;
-#[cfg(unix)]
-mod valkey;
 
 use std::{env, io::Write, path::PathBuf, process::ExitCode};
 
@@ -44,26 +41,18 @@ async fn local() -> Result<(), Box<dyn std::error::Error>> {
     let stop = control.shutdown();
     #[cfg(not(unix))]
     let stop = shutdown();
-    tokio::pin!(stop);
-    let managed;
-    let url = match env::var("GRAD_DATABASE_URL") {
-        Ok(url) if !url.trim().is_empty() => url,
-        Err(env::VarError::NotPresent) => {
-            let db = directory.join("database");
-            managed = tokio::select! {
-                _ = &mut stop => return Ok(()),
-                result = postgres::Cluster::start(&db) => result?,
-            };
-            managed.url()
-        }
-        _ => return Err("Invalid GRAD_DATABASE_URL".into()),
-    };
-    let config = Config::local_from_env(url)?;
-    #[cfg(unix)]
-    if config.redis_url.is_none() {
-        return valkey::serve(config, &directory.join("valkey"), stop).await;
-    }
-    grad_server::serve(config, stop).await?;
+    let port = env::var("PORT")?.parse::<u16>()?;
+    let key = hex::decode(env::var("ADMIN_API_KEY_HASH")?)?
+        .try_into()
+        .map_err(|_| "Invalid local key")?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    // Execute the running image on Linux even after an installer unlinks
+    // it. Reading the symlink via current_exe() would give a deleted path.
+    #[cfg(target_os = "linux")]
+    let supervisor = PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let supervisor = env::current_exe()?;
+    grad_server::workspace::serve(listener, directory, supervisor, key, stop).await?;
     Ok(())
 }
 
@@ -85,6 +74,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         [cmd,flag,kinds] if cmd=="worker" && flag=="--kinds" && kinds=="eval"=> grad_server::evals::remote_worker(shutdown()).await,
         [cmd] if cmd == "local" => local().await,
+        [cmd] if cmd == "local-trainer" => {
+            let root = env::var_os("GRAD_STORAGE_DIR").ok_or("Missing GRAD_STORAGE_DIR")?;
+            Ok(grad_server::workspace::supervise(&PathBuf::from(root)).await?)
+        }
         [] => Ok(grad_server::serve(Config::from_env()?,shutdown()).await?),
         [cmd] if cmd == "--help" || cmd == "-h" => {
             println!("grad-server [local | migrate | health live | health ready | worker --kinds eval]\nSet DATABASE_URL and ADMIN_API_KEY_HASH to serve. The migration command only needs DATABASE_URL.");

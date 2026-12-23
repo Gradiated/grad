@@ -112,7 +112,7 @@ impl From<SdkError> for CliError {
         };
         let hint = match &e {
             SdkError::Connection { url, .. } => Some(if grad_sdk::config::is_loopback(url) {
-                "Is the local stack running? Start it with `grad local up`, or run `grad doctor`."
+                "Check the local endpoint or open the workspace with `grad --profile local ui`."
                     .to_string()
             } else {
                 "Check --base-url / GRADIATED_BASE_URL and network connectivity, or run `grad doctor`."
@@ -888,7 +888,7 @@ mod tests {
             .hint
             .as_deref()
             .unwrap()
-            .contains("grad local up"));
+            .contains("grad --profile local ui"));
 
         let conn_remote = CliError::from(SdkError::Connection {
             method: "GET".into(),
