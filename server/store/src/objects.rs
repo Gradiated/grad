@@ -984,11 +984,13 @@ impl Objects {
                 .await
                 .map_err(failure)?;
         }
-        // Shutting the writer down completes the upload in the store.
-        tokio::io::AsyncWriteExt::shutdown(&mut writer)
-            .await
-            .map_err(|_| StoreError::Storage)?;
-        Ok(())
+        // Shutting the writer down completes the upload in the store. Its
+        // error wraps the store's own.
+        let shutdown = tokio::io::AsyncWriteExt::shutdown(&mut writer).await;
+        shutdown.map_err(|e| match e.into_inner().map(|e| e.downcast()) {
+            Some(Ok(e)) => failure(*e),
+            _ => StoreError::Storage.into(),
+        })
     }
 
     async fn put_file_s3_single(
@@ -1874,6 +1876,25 @@ mod tests {
         let result = upload(&objects, &file, b"bytes").await;
         assert!(
             matches!(result, Err(Failure::Store(_))),
+            "{}",
+            kind(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_multipart_upload_to_a_missing_bucket_fails_on_the_bucket() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"bytes").unwrap();
+        let body = "<Error><Code>NoSuchBucket</Code></Error>";
+        let reply = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let objects = fake_store(vec![reply.leak()], |_| ()).await;
+        let path = Objects::path("artifacts/ws/a").unwrap();
+        let result = objects.put_file_multipart(path, file.path()).await;
+        assert!(
+            matches!(result, Err(Failure::NoBucket)),
             "{}",
             kind(&result)
         );
